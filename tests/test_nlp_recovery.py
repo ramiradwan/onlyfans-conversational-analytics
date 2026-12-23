@@ -22,6 +22,8 @@ from tests.continuous_analytics_fixture import ACCOUNT, content_identity, insert
 from tests.test_knowledge_contributions import data, durable_frame, seal, seal_legacy, _positive
 from tests.test_nlp_canonical_execution import execution as licensed_execution, authority_basis
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 
@@ -436,7 +438,7 @@ def test_real_dependency_mutations_share_visibility_gate_across_facades(data, li
     with ThreadPoolExecutor(max_workers=1) as pool:
         with (c.commit_guard(ticket) if literal else c.visibility(ticket)):
             future = pool.submit(change)
-            assert contended.wait(3)
+            assert contended.wait(TEST_WAIT_SECONDS)
             assert not future.done()
         future.result(timeout=5)
     with pytest.raises(ValueError):
@@ -595,7 +597,7 @@ def test_fresh_read_authorization_after_owner_or_source_guard_wait(data, boundar
     with ThreadPoolExecutor(max_workers=1) as pool:
         with held:
             future = pool.submit(operation)
-            assert attempted.wait(3)
+            assert attempted.wait(TEST_WAIT_SECONDS)
             if boundary == 'begin_epoch':
                 with c.authority.database.transaction() as db:
                     db.execute('UPDATE authorization_epoch SET value=value+1 WHERE singleton=1')

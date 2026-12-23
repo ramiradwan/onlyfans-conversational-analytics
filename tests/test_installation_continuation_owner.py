@@ -15,6 +15,8 @@ from app.provisioning.installation_continuation import RegisteredInstallationCon
 from app.security.hosted_grants import HostedGrantUnavailable
 from test_registered_continuation_context import owner, selected, NOW
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 
 pytestmark = [pytest.mark.ci_tier("integration")]
 CONTEXT = "019a0934-7800-7000-8000-000000000001"
@@ -226,7 +228,7 @@ def worker(owner):
 
 
 async def until(predicate):
-    async with asyncio.timeout(3):
+    async with asyncio.timeout(TEST_WAIT_SECONDS):
         while not predicate():
             await asyncio.sleep(0.01)
 
@@ -321,7 +323,7 @@ async def test_delayed_binding_does_not_block_newer_pushed_authority_state(owner
     started, release = Event(), Event()
     def delayed():
         started.set()
-        assert release.wait(3)
+        assert release.wait(TEST_WAIT_SECONDS)
     client.before_binding_return = delayed
     try:
         await service.prepare(session.journey_id)

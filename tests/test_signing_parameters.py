@@ -18,6 +18,8 @@ from app.security.signing_parameter_publications import (
 )
 from app.services.signing_parameters import SigningParameterService, DistributionUnavailable
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = [pytest.mark.ci_tier("fast")]
 ARCHIVE = ROOT / "extension/vendor/local-authenticated-read-connector-0.6.0-rc.6.tgz"
@@ -87,7 +89,7 @@ class MemoryPersistence:
     def save(self, state):
         if self.block:
             self.entered.set()
-            self.block.wait(3)
+            self.block.wait(TEST_WAIT_SECONDS)
         self.value = copy.deepcopy(state)
     def read_object(self, entry):
         return self.objects.get(entry["sha256"])
@@ -156,12 +158,12 @@ def test_metadata_retirement_does_not_drop_requests_arriving_during_promotion():
         entered, release = threading.Event(), threading.Event()
         promote = persistence.promote
         def blocked(*args):
-            entered.set(); release.wait(3); promote(*args)
+            entered.set(); release.wait(TEST_WAIT_SECONDS); promote(*args)
         persistence.promote = blocked
         service = SigningParameterService(persistence, vectors()["trust"], distribution,
                                           clock=lambda: distribution.fixture["now"])
         await service.start(); service.schedule("revision-1")
-        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
         service.schedule("late-arrival")
         release.set(); await service.task
         assert service.needed == {"late-arrival"}
@@ -214,11 +216,11 @@ def test_shutdown_drains_entered_object_promotion_before_replacement_owner():
         entered, release = threading.Event(), threading.Event()
         promote = persistence.promote
         def blocked(*args):
-            entered.set(); release.wait(3); promote(*args)
+            entered.set(); release.wait(TEST_WAIT_SECONDS); promote(*args)
         persistence.promote = blocked
         service = SigningParameterService(persistence, vectors()["trust"], distribution, clock=lambda: distribution.fixture["now"])
         await service.start(); await service.resolve(request())
-        assert await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
         closing = asyncio.create_task(service.close())
         await asyncio.sleep(0)
         assert not closing.done()
@@ -248,7 +250,7 @@ def test_rpc_is_nonblocking_coalesces_and_drains_clock_save():
         persistence.block = threading.Event()
         assert (await asyncio.wait_for(service.resolve(request()), 0.2))["status"] == "pending"
         assert (await asyncio.wait_for(service.resolve(request()), 0.2))["status"] == "pending"
-        assert await asyncio.wait_for(asyncio.to_thread(persistence.entered.wait, 1), 1.2)
+        assert await asyncio.wait_for(asyncio.to_thread(persistence.entered.wait, TEST_WAIT_SECONDS), TEST_WAIT_SECONDS)
         closing = asyncio.create_task(service.close())
         await asyncio.sleep(0)
         assert not closing.done()
@@ -292,7 +294,7 @@ def test_advancing_wall_clock_retries_reach_available_and_commit_each_decision()
         await service.task
         for _ in range(4):
             clock[0] += 1
-            result = await asyncio.wait_for(service.resolve(request()), 0.2)
+            result = await asyncio.wait_for(service.resolve(request()), TEST_WAIT_SECONDS)
             assert result["status"] == "available"
             assert persistence.value["clock_high_water"] >= clock[0]
         await service.close()

@@ -15,6 +15,8 @@ from app.onboarding.routes import SCOPED_SETUP_EVENT, SETUP_EVENT_PROFILE, Deskt
 from app.provisioning.events import events
 from test_desktop_coordinator import command, setup as coordinator_setup
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 
 @pytest.fixture
 def setup(tmp_path, auth_schema):
@@ -124,7 +126,8 @@ async def test_event_subscribes_before_read_and_retains_changes_while_sending(se
         await asyncio.Event().wait()
 
     with pytest.raises(ClientDisconnect):
-        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send), 1)
+        # The stream would send the changed snapshot at its 15-second repair.
+        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send), 5)
     assert [value["next_task"] for value in frames] == ["browser-access", "account-connection"]
     assert not active and len(events._listeners) == subscriptions_before
 
@@ -142,7 +145,7 @@ async def test_event_snapshot_reads_leave_the_event_loop_free(setup):
         # Other loop work, such as a sign-in effect's result, runs while the snapshot is read.
         ran = threading.Event()
         loop.call_soon_threadsafe(ran.set)
-        observed.append(ran.wait(1))
+        observed.append(ran.wait(TEST_WAIT_SECONDS))
         return original(*args, **kwargs)
 
     coordinator.read = read
@@ -274,7 +277,8 @@ async def test_scoped_setup_follows_committed_owner_without_step_publish(setup):
         else:
             raise OSError("closed")
     with pytest.raises(ClientDisconnect):
-        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, send), 2)
+        # A missing commit notification could otherwise be hidden by the 15-second stream repair.
+        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, send), 5)
     assert len(frames) == 2 and frames[1]["pending_operations"][0]["state"] == "accepted"
     assert not owner.calls and not response.active
 

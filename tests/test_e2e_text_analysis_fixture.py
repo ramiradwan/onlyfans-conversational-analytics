@@ -17,6 +17,8 @@ import pytest
 
 from app.core.server_loop import server_loop_factory
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = pytest.mark.ci_tier('integration')
 
 SOURCE = Path(__file__).resolve().parents[1]/'tools/e2e-capture/helpers/text_analysis_fixture.py'
@@ -223,14 +225,14 @@ def test_selected_loop_completes_owned_listener_after_peer_reset_or_queued_write
         try:
             peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
             peer.setblocking(False)
-            await asyncio.wait_for(loop.sock_connect(peer, server.sockets[0].getsockname()), 2)
-            transport = await asyncio.wait_for(accepted, 2)
+            await asyncio.wait_for(loop.sock_connect(peer, server.sockets[0].getsockname()), TEST_WAIT_SECONDS)
+            transport = await asyncio.wait_for(accepted, TEST_WAIT_SECONDS)
             if operation == 'reset':
                 peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('HH', 1, 0))
                 peer.close()
-                assert isinstance(await asyncio.wait_for(server_lost, 2), ConnectionResetError)
+                assert isinstance(await asyncio.wait_for(server_lost, TEST_WAIT_SECONDS), ConnectionResetError)
                 server.close()
-                assert await asyncio.wait_for(listener_type(server).wait_closed(), 2) is None
+                assert await asyncio.wait_for(listener_type(server).wait_closed(), TEST_WAIT_SECONDS) is None
             else:
                 client, _ = await loop.create_connection(ClientProtocol, sock=peer)
                 transport.get_extra_info('socket').setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65_536)
@@ -247,11 +249,11 @@ def test_selected_loop_completes_owned_listener_after_peer_reset_or_queued_write
                     assert 'server_listener_wait_returned' not in phases
                 client.resume_reading()
                 if operation == 'cancel_waiter':
-                    assert await asyncio.wait_for(listener_type(server).wait_closed(), 2) is None
+                    assert await asyncio.wait_for(listener_type(server).wait_closed(), TEST_WAIT_SECONDS) is None
                 else:
-                    assert await asyncio.wait_for(waiting, 2) is None
-                assert await asyncio.wait_for(server_lost, 2) is None
-                assert await asyncio.wait_for(client_lost, 2) is None
+                    assert await asyncio.wait_for(waiting, TEST_WAIT_SECONDS) is None
+                assert await asyncio.wait_for(server_lost, TEST_WAIT_SECONDS) is None
+                assert await asyncio.wait_for(client_lost, TEST_WAIT_SECONDS) is None
                 assert received == 8 * 1024 * 1024
             assert not server.is_serving() and not failures
             assert phases[-1] == 'server_listener_wait_returned'
@@ -264,7 +266,7 @@ def test_selected_loop_completes_owned_listener_after_peer_reset_or_queued_write
             server.close()
             server.close_clients()
             try:
-                await asyncio.wait_for(server.wait_closed(), 2)
+                await asyncio.wait_for(server.wait_closed(), TEST_WAIT_SECONDS)
             finally:
                 loop.set_exception_handler(previous)
 
@@ -443,20 +445,20 @@ def test_listener_gracefully_closes_real_attached_client_before_waiting(queued_w
                 try:
                     peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
                     peer.setblocking(False)
-                    await asyncio.wait_for(loop.sock_connect(peer, address), 2)
+                    await asyncio.wait_for(loop.sock_connect(peer, address), TEST_WAIT_SECONDS)
                     client, _ = await loop.create_connection(ClientProtocol, sock=peer)
                 except BaseException:
                     peer.close()
                     raise
             else:
                 client, _ = await loop.create_connection(ClientProtocol, address[0], address[1])
-            transport = await asyncio.wait_for(accepted, 2)
+            transport = await asyncio.wait_for(accepted, TEST_WAIT_SECONDS)
             if queued_writes:
                 transport.get_extra_info('socket').setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65_536)
                 # The second write exercises queued-buffer flow control even if the first send completes immediately.
                 transport.write(b'x' * (4 * 1024 * 1024))
                 transport.write(b'x' * (4 * 1024 * 1024))
-                await asyncio.wait_for(paused, 2)
+                await asyncio.wait_for(paused, TEST_WAIT_SECONDS)
             server.close()
             assert not server.is_serving() and not transport.is_closing()
             assert not server_lost.done()
@@ -479,10 +481,10 @@ def test_listener_gracefully_closes_real_attached_client_before_waiting(queued_w
                 else:
                     assert all(value is None for key, value in residual.items() if key != 'schema')
                 client.resume_reading()
-            result = await asyncio.wait_for(waiting, 2)
+            result = await asyncio.wait_for(waiting, TEST_WAIT_SECONDS)
             assert result is None and transport.is_closing()
             assert server_lost.done() and server_lost.result() is None
-            assert await asyncio.wait_for(client_lost, 2) is None
+            assert await asyncio.wait_for(client_lost, TEST_WAIT_SECONDS) is None
             assert received == (8 * 1024 * 1024 if queued_writes else 0)
             assert phases == ['server_listener_wait_entered', 'server_listener_wait_returned']
         finally:
@@ -491,7 +493,7 @@ def test_listener_gracefully_closes_real_attached_client_before_waiting(queued_w
                 client.close()
             server.close()
             server.close_clients()
-            await asyncio.wait_for(server.wait_closed(), 2)
+            await asyncio.wait_for(server.wait_closed(), TEST_WAIT_SECONDS)
 
     asyncio.run(run())
 
@@ -543,7 +545,7 @@ def test_listener_preserves_original_wait_arguments_result_and_fallback(close_av
         assert observed.token is attribute
         waiting = asyncio.create_task(observed.wait_closed(argument, selected=keyword))
         try:
-            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(entered.wait(), TEST_WAIT_SECONDS)
             assert not waiting.done()
             assert len(observations) == 1 and not observations[0].cancelled()
             assert phases == ['server_listener_wait_entered']
@@ -551,7 +553,7 @@ def test_listener_preserves_original_wait_arguments_result_and_fallback(close_av
             assert calls == expected + [('wait', (argument,), {'selected': keyword})]
         finally:
             release.set()
-            returned = await asyncio.wait_for(waiting, 2)
+            returned = await asyncio.wait_for(waiting, TEST_WAIT_SECONDS)
         assert returned is result
         assert observations[0].cancelled()
         assert phases == ['server_listener_wait_entered', 'server_listener_wait_returned']

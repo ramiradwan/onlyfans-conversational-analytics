@@ -21,6 +21,8 @@ from app.persistence.auth import SQLiteAuthenticationStore
 from app.provisioning.events import events
 from test_webauthn_access_state import ORIGIN, Clock, _application, _grant, _membership_reference, _store
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("fast")]
 
 PATH = "/api/v1/webauthn/session-state/events"
@@ -102,7 +104,7 @@ async def test_a_renewal_commit_reaches_an_open_stream_without_another_request(t
     listeners = len(events._listeners)
     stream = Stream(_streaming(store, clock))
     try:
-        assert await asyncio.wait_for(stream.status, 3) == 200
+        assert await asyncio.wait_for(stream.status, TEST_WAIT_SECONDS) == 200
         assert await stream.next() == "renewing"
         # The refresh worker commits from its own thread.
         renewed = _grant(clock, "membership_snapshot", 50)
@@ -130,11 +132,11 @@ async def test_access_stream_closes_during_a_commit_wake():
     await anext(frames)
     pending = asyncio.create_task(anext(frames))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), TEST_WAIT_SECONDS)
         wake.set()
         # Disconnect after the wake completes and before the next read.
         asyncio.get_running_loop().call_soon(pending.cancel)
-        done, _ = await asyncio.wait({pending}, timeout=1)
+        done, _ = await asyncio.wait({pending}, timeout=TEST_WAIT_SECONDS)
         assert pending in done and pending.cancelled()
     finally:
         if not pending.done():
@@ -150,7 +152,7 @@ async def test_a_validity_boundary_reaches_an_open_stream_without_a_commit(tmp_p
     timed = SQLiteAuthenticationStore(tmp_path / "auth.sqlite3", clock=flowing)
     stream = Stream(_streaming(timed, flowing))
     try:
-        assert await asyncio.wait_for(stream.status, 3) == 200
+        assert await asyncio.wait_for(stream.status, TEST_WAIT_SECONDS) == 200
         assert await stream.next() == "available"
         assert await stream.next() == "renewing"
     finally:
@@ -165,8 +167,8 @@ async def test_access_stream_refuses_other_sites_and_hosts(tmp_path, clock, rene
                     {"host": "attacker.example"}):
         stream = Stream(application, headers)
         try:
-            assert await asyncio.wait_for(stream.status, 3) == 403, headers
-            await asyncio.wait_for(stream.task, 3)
+            assert await asyncio.wait_for(stream.status, TEST_WAIT_SECONDS) == 403, headers
+            await asyncio.wait_for(stream.task, TEST_WAIT_SECONDS)
         finally:
             await stream.close()
 
@@ -180,13 +182,13 @@ async def test_closing_ends_every_stream_and_refuses_new_ones(tmp_path, clock, r
         for stream in streams:
             assert await stream.next() == "available"
         extra = Stream(application)
-        assert await asyncio.wait_for(extra.status, 3) == 429
-        await asyncio.wait_for(extra.task, 3)
+        assert await asyncio.wait_for(extra.status, TEST_WAIT_SECONDS) == 429
+        await asyncio.wait_for(extra.task, TEST_WAIT_SECONDS)
         application.state.webauthn_access_streams.close()
-        await asyncio.wait_for(asyncio.gather(*(stream.task for stream in streams)), 3)
+        await asyncio.wait_for(asyncio.gather(*(stream.task for stream in streams)), TEST_WAIT_SECONDS)
         late = Stream(application)
-        assert await asyncio.wait_for(late.status, 3) == 503
-        await asyncio.wait_for(late.task, 3)
+        assert await asyncio.wait_for(late.status, TEST_WAIT_SECONDS) == 503
+        await asyncio.wait_for(late.task, TEST_WAIT_SECONDS)
     finally:
         for stream in streams:
             await stream.close()
@@ -198,7 +200,8 @@ async def test_closing_ends_every_stream_and_refuses_new_ones(tmp_path, clock, r
 @pytest.mark.ci_tier("integration")
 @pytest.mark.windows_compat
 @pytest.mark.serial
-async def test_real_server_ends_an_open_access_stream_when_it_shuts_down(tmp_path, clock, renewal):
+async def test_real_server_ends_an_open_access_stream_when_it_shuts_down(tmp_path, clock, renewal, monkeypatch):
+    monkeypatch.setattr(webauthn_endpoints, "_KEEPALIVE_SECONDS", 3600)
     application = _streaming(_store(tmp_path, clock), clock)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -212,7 +215,7 @@ async def test_real_server_ends_an_open_access_stream_when_it_shuts_down(tmp_pat
                                headers={"Host": HOST, "Sec-Fetch-Site": "same-origin"})
     response = None
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
             while not server.started:
                 if serving.done():
                     await serving
@@ -220,10 +223,10 @@ async def test_real_server_ends_an_open_access_stream_when_it_shuts_down(tmp_pat
         response = await client.send(client.build_request("GET", PATH), stream=True)
         assert response.status_code == 200
         lines = response.aiter_lines()
-        assert await asyncio.wait_for(anext(lines), 3) == "event: access"
+        assert await asyncio.wait_for(anext(lines), TEST_WAIT_SECONDS) == "event: access"
         server.should_exit = True
         # Uvicorn waits for open responses, so an unclosed stream holds shutdown.
-        await asyncio.wait_for(serving, 3)
+        await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
         assert not application.state.webauthn_access_streams.active
     finally:
         if response is not None:
@@ -231,7 +234,7 @@ async def test_real_server_ends_an_open_access_stream_when_it_shuts_down(tmp_pat
         await client.aclose()
         server.should_exit = server.force_exit = True
         if not serving.done():
-            await asyncio.wait_for(serving, 3)
+            await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
         listener.close()
 
 @pytest.mark.asyncio

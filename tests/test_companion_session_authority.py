@@ -27,6 +27,8 @@ from app.security.companion_session_authority import (
 from test_companion_pairing_service import local, _awaiting
 from test_companion_pairing_proof import contract, grant_references, ORDER
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('fast')]
 
 
@@ -330,9 +332,9 @@ def test_operation_serializes_against_revocation_commit(admitted):
         with handle.operation() as policy:
             assert policy.identity.creator_account_id == local.account
             future = executor.submit(revoke)
-            assert started.wait(1)
+            assert started.wait(TEST_WAIT_SECONDS)
             assert not future.done()
-        future.result(timeout=3)
+        future.result(timeout=TEST_WAIT_SECONDS)
     with pytest.raises(CompanionSessionError):
         handle.current_policy()
 

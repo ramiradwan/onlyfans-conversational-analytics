@@ -29,6 +29,8 @@ from tests.text_analysis_preview_fixture import (
     prepare_preview,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 PATH = '/api/v1/nlp/client-intents'
 
@@ -271,7 +273,7 @@ def test_expired_session_after_actual_canonical_writer_wait_cannot_retain(
         with original():
             monkeypatch.setattr(x.repository.database, 'transaction', waiting)
             future = pool.submit(x.client.retain, policy, proposed)
-            assert attempted.wait(3)
+            assert attempted.wait(TEST_WAIT_SECONDS)
             x.f.clock.now += timedelta(days=91)
         with pytest.raises(ValueError):
             future.result(timeout=5)

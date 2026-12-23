@@ -25,6 +25,8 @@ from test_companion_pairing_service import (
     _agent_confirmation,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('fast')]
 
 ORIGIN = "http://bridge.localhost:17871"
@@ -90,7 +92,7 @@ class FakeService:
     def claim(self):
         self.claim_entered.set()
         if self.claim_release is not None:
-            self.claim_release.wait(2)
+            self.claim_release.wait(TEST_WAIT_SECONDS)
         self.claims += 1
         if self.claims > 1:
             self.state = "cancelled"
@@ -100,7 +102,7 @@ class FakeService:
     def offer(self, window, request):
         self.offer_entered.set()
         if self.offer_release is not None:
-            self.offer_release.wait(2)
+            self.offer_release.wait(TEST_WAIT_SECONDS)
         if self.aborted.is_set():
             self.late_completed.set()
             raise CompanionPairingError()
@@ -149,6 +151,30 @@ def application(monkeypatch):
 
 def http_headers():
     return {"Origin": ORIGIN, "X-CSRF-Token": csrf_token(POLICY)}
+
+
+def patch_route_asyncio(monkeypatch, **overrides):
+    monkeypatch.setattr(routes, "asyncio", SimpleNamespace(**(vars(routes.asyncio) | overrides)))
+
+
+def defer_route_timeout(monkeypatch, seconds):
+    deadline = None
+    loop = None
+
+    def timeout(delay):
+        nonlocal deadline, loop
+        if delay != seconds or deadline is not None:
+            return asyncio.timeout(delay)
+        loop = asyncio.get_running_loop()
+        deadline = asyncio.timeout(None)
+        return deadline
+
+    def expire():
+        assert deadline is not None
+        loop.call_soon_threadsafe(deadline.reschedule, loop.time())
+
+    patch_route_asyncio(monkeypatch, timeout=timeout)
+    return expire
 
 
 def socket_headers(**extras):
@@ -433,7 +459,14 @@ def test_websocket_first_frame_deadline_does_not_claim_a_window(
 
 def test_websocket_confirmation_deadline_aborts_window(application, monkeypatch):
     app, service = application
-    monkeypatch.setattr(routes, "STEP_TIMEOUT_SECONDS", 0.05)
+    input_step = routes._input_step
+
+    async def await_confirmation(*args):
+        with monkeypatch.context() as step:
+            step.setattr(routes, "STEP_TIMEOUT_SECONDS", 0.05)
+            return await input_step(*args)
+
+    monkeypatch.setattr(routes, "_input_step", await_confirmation)
     with client_for(app) as client:
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers()
@@ -442,7 +475,7 @@ def test_websocket_confirmation_deadline_aborts_window(application, monkeypatch)
             assert websocket.receive_json()["type"] == "pair.offer"
             with pytest.raises(WebSocketDisconnect):
                 websocket.receive_json()
-        assert service.aborted.wait(1)
+        assert service.aborted.wait(TEST_WAIT_SECONDS)
 
 
 def test_websocket_result_wait_preserves_confirmed_pairing(application):
@@ -454,7 +487,7 @@ def test_websocket_result_wait_preserves_confirmed_pairing(application):
             websocket.send_json(REQUEST)
             assert websocket.receive_json()["type"] == "pair.offer"
             websocket.send_json(CONFIRM)
-            assert service.agent_confirmed.wait(1)
+            assert service.agent_confirmed.wait(TEST_WAIT_SECONDS)
             service.state = "confirmed"
             assert websocket.receive_json() == {
                 "type": "pair.result",
@@ -478,14 +511,14 @@ def test_waiting_for_operator_aborts_on_disconnect_or_unexpected_frame(
             websocket.send_json(REQUEST)
             websocket.receive_json()
             websocket.send_json(CONFIRM)
-            assert service.agent_confirmed.wait(1)
+            assert service.agent_confirmed.wait(TEST_WAIT_SECONDS)
             if extra_frame:
                 websocket.send_json(CONFIRM)
                 with pytest.raises(WebSocketDisconnect):
                     websocket.receive_json()
             else:
                 websocket.close()
-        assert service.aborted.wait(1)
+        assert service.aborted.wait(TEST_WAIT_SECONDS)
 
 
 def test_second_connection_cancels_window_and_first_socket(application):
@@ -513,30 +546,40 @@ def test_second_connection_cancels_window_and_first_socket(application):
 def test_timeout_fences_late_thread_completion(application, monkeypatch, phase):
     app, service = application
     release = threading.Event()
+    entered = getattr(service, f"{phase}_entered")
     setattr(service, f"{phase}_release", release)
-    monkeypatch.setattr(routes, "STEP_TIMEOUT_SECONDS", 0.04)
+    steps = iter(("service", "claim", "offer"))
+
+    async def wait_for_step(tasks, *, timeout=None, return_when):
+        if timeout is not None and next(steps) == phase:
+            assert await asyncio.to_thread(entered.wait, 5)
+            timeout = 0
+        return await asyncio.wait(tasks, timeout=timeout, return_when=return_when)
+
+    patch_route_asyncio(monkeypatch, wait=wait_for_step)
     try:
         with client_for(app) as client:
             with client.websocket_connect(
                 "/ws/agent/pairing", headers=socket_headers()
             ) as websocket:
                 websocket.send_json(REQUEST)
-                assert getattr(service, f"{phase}_entered").wait(1)
+                assert entered.wait(5)
                 with pytest.raises(WebSocketDisconnect):
                     websocket.receive_json()
                 if phase == "offer":
-                    assert service.aborted.wait(1)
+                    assert service.aborted.wait(TEST_WAIT_SECONDS)
                 release.set()
-                assert service.aborted.wait(1)
+                assert service.aborted.wait(TEST_WAIT_SECONDS)
                 if phase == "offer":
-                    assert service.late_completed.wait(1)
+                    assert service.late_completed.wait(TEST_WAIT_SECONDS)
                 assert not service.offered.is_set()
     finally:
         release.set()
 
 
-def test_disconnect_aborts_while_signing_thread_is_still_working(application):
+def test_disconnect_aborts_while_signing_thread_is_still_working(application, monkeypatch):
     app, service = application
+    monkeypatch.setattr(routes, "STEP_TIMEOUT_SECONDS", 3600)
     service.offer_release = threading.Event()
     try:
         with client_for(app) as client:
@@ -544,11 +587,11 @@ def test_disconnect_aborts_while_signing_thread_is_still_working(application):
                 "/ws/agent/pairing", headers=socket_headers()
             ) as websocket:
                 websocket.send_json(REQUEST)
-                assert service.offer_entered.wait(1)
+                assert service.offer_entered.wait(TEST_WAIT_SECONDS)
                 websocket.close()
-            assert service.aborted.wait(1)
+                assert service.aborted.wait(TEST_WAIT_SECONDS)
             service.offer_release.set()
-            assert service.late_completed.wait(1)
+            assert service.late_completed.wait(TEST_WAIT_SECONDS)
             assert not service.offered.is_set()
     finally:
         service.offer_release.set()
@@ -562,15 +605,16 @@ def test_http_deadline_covers_service_work_and_fences_late_mutation(
     release = threading.Event()
     entered = threading.Event()
     finished = threading.Event()
+    expire = defer_route_timeout(monkeypatch, routes.STEP_TIMEOUT_SECONDS)
 
     def slow(*args):
         entered.set()
-        release.wait(2)
+        expire()
+        assert release.wait(5)
         finished.set()
         return service.public()
 
     monkeypatch.setattr(service, operation, slow)
-    monkeypatch.setattr(routes, "STEP_TIMEOUT_SECONDS", 0.04)
     try:
         with client_for(app) as client:
             if operation == "open":
@@ -591,11 +635,11 @@ def test_http_deadline_covers_service_work_and_fences_late_mutation(
             assert response.status_code == 408
             assert response.json() == {"detail": "pairing_state_refused"}
             if operation == "confirm":
-                assert service.aborted.wait(1)
+                assert service.aborted.wait(TEST_WAIT_SECONDS)
             release.set()
-            assert finished.wait(1)
+            assert finished.wait(TEST_WAIT_SECONDS)
             if operation != "status":
-                assert service.aborted.wait(1)
+                assert service.aborted.wait(TEST_WAIT_SECONDS)
             else:
                 assert not service.aborted.is_set()
     finally:
@@ -614,7 +658,7 @@ async def test_http_disconnect_fences_late_open_worker(monkeypatch):
 
     def slow():
         entered.set()
-        release.wait(2)
+        release.wait(TEST_WAIT_SECONDS)
         return service.public()
 
     task = asyncio.create_task(
@@ -627,19 +671,28 @@ async def test_http_disconnect_fences_late_open_worker(monkeypatch):
         )
     )
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
         disconnected.set()
         with pytest.raises(routes._Refusal):
             await task
         release.set()
-        assert await asyncio.to_thread(service.aborted.wait, 1)
+        assert await asyncio.to_thread(service.aborted.wait, TEST_WAIT_SECONDS)
     finally:
         release.set()
 
 
 def test_whole_window_deadline_bounds_operator_wait(application, monkeypatch):
     app, service = application
-    monkeypatch.setattr(routes, "WINDOW_TIMEOUT_SECONDS", 0.08)
+    expire = defer_route_timeout(monkeypatch, routes.WINDOW_TIMEOUT_SECONDS)
+    operator_wait_started = threading.Event()
+
+    async def wait_for_operator(tasks, *, timeout=None, return_when):
+        if timeout is None:
+            operator_wait_started.set()
+            expire()
+        return await asyncio.wait(tasks, timeout=timeout, return_when=return_when)
+
+    patch_route_asyncio(monkeypatch, wait=wait_for_operator)
     with client_for(app) as client:
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers()
@@ -647,10 +700,11 @@ def test_whole_window_deadline_bounds_operator_wait(application, monkeypatch):
             websocket.send_json(REQUEST)
             websocket.receive_json()
             websocket.send_json(CONFIRM)
-            assert service.agent_confirmed.wait(1)
+            assert service.agent_confirmed.wait(TEST_WAIT_SECONDS)
             with pytest.raises(WebSocketDisconnect):
                 websocket.receive_json()
-        assert service.aborted.wait(1)
+        assert operator_wait_started.is_set()
+        assert service.aborted.wait(TEST_WAIT_SECONDS)
 
 
 def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmation(
@@ -691,7 +745,7 @@ def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmatio
                 offer["brain_proof"],
             )
             websocket.send_json(_agent_confirmation(local, window))
-            assert verified.wait(1)
+            assert verified.wait(TEST_WAIT_SECONDS)
             status = client.get(f"/api/v1/companion/pairings/{public_id}")
             assert status.status_code == 200
             assert status.json()["state"] == "awaiting_confirmation"
@@ -732,7 +786,7 @@ def test_confirmed_outcome_racing_worker_completion_preserves_delivered_pairing(
 
     def pending_worker(*args):
         service.state = "confirmed"
-        release.wait(2)
+        release.wait(TEST_WAIT_SECONDS)
 
     monkeypatch.setattr(service, "confirm_agent", pending_worker)
     try:
@@ -788,7 +842,7 @@ async def test_disconnect_during_result_delivery_aborts_pending_pin(monkeypatch)
         service, "confirm_agent", lambda *args: setattr(service, "state", "confirmed")
     )
     monkeypatch.setattr(routes, "OUTCOME_POLL_SECONDS", 0.001)
-    await asyncio.wait_for(routes.companion_pairing_socket(socket), timeout=2)
+    await asyncio.wait_for(routes.companion_pairing_socket(socket), timeout=TEST_WAIT_SECONDS)
     assert service.aborted.is_set()
     assert socket.closed == [{"code": 1008, "reason": "pairing_state_refused"}]
 

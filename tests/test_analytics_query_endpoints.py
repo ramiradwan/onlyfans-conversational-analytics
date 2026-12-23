@@ -27,6 +27,8 @@ from app.api.security import csrf_token
 from app.services import insights_service
 from tests.test_analytics_evidence import _seed_repositories, policy, ACCOUNT, OTHER, LOCATION, NOW as FIXTURE_NOW
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 SOURCE_NOW = datetime.now(timezone.utc).replace(microsecond=0)
@@ -567,7 +569,7 @@ def test_locator_cleanup_does_not_hold_the_resource_lock(monkeypatch):
                 resources._lock.release()
         worker = Thread(target=acquire)
         worker.start()
-        worker.join(timeout=1)
+        worker.join(timeout=TEST_WAIT_SECONDS)
         original(value)
     monkeypatch.setattr(resources.evidence, "clear_account", clear)
     resources._remember(policy(OTHER))

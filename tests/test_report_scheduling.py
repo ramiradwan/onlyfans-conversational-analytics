@@ -409,8 +409,8 @@ async def test_report_work_observes_spacing_only_after_publication(monkeypatch):
             work.outcome = lambda key: result
             scheduler.request_report_maintenance('account')
             clock.advance(scheduler, 1)
-            await _eventually(lambda: len(work.runs) == index+1 and scheduler._reports.future is None)
-            await asyncio.sleep(0)
+            await _eventually(lambda: len(work.runs) == index+1 and scheduler._reports.future is None
+                              and len(delays) == index+1)
             assert delays[-1] == (scheduling.REPORT_SPACING_SECONDS if result.acknowledged else 1)
         assert not hasattr(scheduler, 'request_findings')
         assert not hasattr(scheduler, 'generation_pipeline')

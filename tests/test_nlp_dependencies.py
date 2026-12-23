@@ -26,6 +26,8 @@ from tests.test_nlp_artifact_store import example
 from tests.test_nlp_profile_authentication import keys, sign
 from tests.test_nlp_processing_publication import ConformanceAdapter
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = pytest.mark.ci_tier('integration')
 
 
@@ -202,7 +204,7 @@ def test_close_tracks_synchronous_prepare_and_closes_readiness(env):
 
     def block():
         entered.set()
-        assert release.wait(3)
+        assert release.wait(TEST_WAIT_SECONDS)
 
     def prepare():
         try:
@@ -213,13 +215,13 @@ def test_close_tracks_synchronous_prepare_and_closes_readiness(env):
     e.engine.before_prepare = block
     thread = threading.Thread(target=prepare)
     thread.start()
-    assert entered.wait(3)
+    assert entered.wait(TEST_WAIT_SECONDS)
     try:
         assert not e.service.close(0)
         assert not e.service.ready(e.profile)
     finally:
         release.set()
-        thread.join(3)
+        thread.join(TEST_WAIT_SECONDS)
     assert not thread.is_alive() and errors == ['stopped']
     assert e.service.close()
 
@@ -393,8 +395,8 @@ def test_observation_is_explicit_and_precedes_data_with_no_authority_lock(env):
                 entered.set()
         thread = threading.Thread(target=authority)
         thread.start()
-        assert entered.wait(1), 'Observation holds the authority gate'
-        thread.join(1)
+        assert entered.wait(TEST_WAIT_SECONDS), 'Observation holds the authority gate'
+        thread.join(TEST_WAIT_SECONDS)
     e.engine.before_observe = inspect
     op = e.service.acquire(e.profile.profile_id, e.profile.revision, plan_id=plan['operation_id'])
     e.service.thread.join(10)
@@ -1169,7 +1171,7 @@ async def test_model_operation_wakes_after_commit_and_bytes_do_not_change_stage(
             event.clear()
             op.update(state=state, saved_bytes=op.get('saved_bytes', 0) + 1)
             env.persistence.operation(op)
-            await asyncio.wait_for(event.wait(), 1)
+            await asyncio.wait_for(event.wait(), TEST_WAIT_SECONDS)
             assert op in env.persistence.operations()
             assert env.persistence.model_stage == (op['id'], state, True)
         event.clear()

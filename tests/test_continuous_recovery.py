@@ -12,6 +12,8 @@ from app.persistence.retention import CreatorVaultRetention
 from tests.test_continuous_analytics import ready
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cold_equal, insert_message
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 
@@ -454,8 +456,8 @@ async def test_summary_reads_while_all_build_workers_are_busy(ready, monkeypatch
             insert_message(db, "chat-0", "pending", NOW, 10)
             advance(db)
         await f.scheduler.schedule(ACCOUNT, f.source.account_revision(ACCOUNT))
-        assert await asyncio.to_thread(started.wait, 3)
-        update = await asyncio.wait_for(insights_service.build_analytics_update(ACCOUNT, None, None), 2)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
+        update = await asyncio.wait_for(insights_service.build_analytics_update(ACCOUNT, None, None), TEST_WAIT_SECONDS)
         assert update.creator_metrics.message_count == 9
     finally:
         release.set()
@@ -494,7 +496,7 @@ async def test_reconciliation_yields_during_question_and_finishes_its_checks(rea
     monkeypatch.setattr(scheduler._publication_closed, "wait", pause)
     question = asyncio.create_task(insights_service.answer_question(policy(ACCOUNT), {}))
     try:
-        assert await asyncio.to_thread(started.wait, 3)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
         assert await scheduler._projection_is_current(ACCOUNT, 1)
         release.set()
         await question
@@ -522,7 +524,7 @@ async def test_pending_revision_supersedes_an_older_currentness_check(ready, mon
     monkeypatch.setattr(ready.pipeline, "_prepare_questions", verify)
     probe = asyncio.create_task(scheduler._projection_is_current(ACCOUNT, 1))
     try:
-        assert await asyncio.to_thread(started.wait, 3)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
         with ready.repositories.database.transaction() as db:
             insert_message(db, "chat-0", "pending", NOW, 10)
             advance(db)
@@ -551,7 +553,7 @@ async def test_cancelled_published_read_keeps_storage_until_return(ready):
 
     read = asyncio.create_task(scheduler.run_read(held))
     try:
-        assert await asyncio.to_thread(started.wait, 3)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
         read.cancel()
         with pytest.raises(asyncio.CancelledError):
             await read
@@ -593,14 +595,14 @@ async def test_pending_arrivals_coalesce_while_a_published_read_is_open(ready, m
         build = f.pipeline.build_candidate
         monkeypatch.setattr(f.pipeline, "build_candidate", record)
         read = asyncio.create_task(_published(f, ACCOUNT, hold))
-        assert await asyncio.to_thread(started.wait, 3)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
         for i in range(8):
             with f.repositories.database.transaction() as db:
                 insert_message(db, "chat-0", f"arrival-{i}", NOW, 10+i)
                 advance(db)
             revision = f.source.account_revision(ACCOUNT)
             await f.scheduler.schedule(ACCOUNT, revision)
-        state = await asyncio.wait_for(f.scheduler.wait(ACCOUNT), 4)
+        state = await asyncio.wait_for(f.scheduler.wait(ACCOUNT), TEST_WAIT_SECONDS)
         assert state.availability == AvailabilityStatus.AVAILABLE
         assert revisions == [revision]
         release.set()

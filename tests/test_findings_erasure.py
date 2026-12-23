@@ -19,6 +19,8 @@ from tests.test_nlp_processing_publication import fixture
 from tests.test_report_maintenance import build, maintained
 from tests.test_text_analysis_execution_authority import make_authority_basis
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = pytest.mark.ci_tier("integration")
 
 
@@ -419,7 +421,7 @@ async def test_maintenance_timeout_retains_worker_then_drains_without_replay(
     task = asyncio.create_task(maintenance._owned(asyncio.to_thread(blocked)))
     monkeypatch.setattr(maintenance, "_DEFAULT_TASK", task)
     try:
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
         assert not await maintenance.shutdown_default_retention_maintenance(
             timeout=0.01
         )
@@ -608,7 +610,7 @@ async def test_cancelled_service_request_keeps_cleanup_owned(fixture, monkeypatc
     monkeypatch.setattr(maintenance, "_DEFAULT_TASK", None)
     request = asyncio.create_task(service.finish(ACCOUNT))
     try:
-        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
             await request
@@ -659,7 +661,7 @@ def test_absence_acknowledgement_serializes_new_store_creation(
         thread = threading.Thread(target=create)
         threads.append(thread)
         thread.start()
-        assert attempted.wait(2)
+        assert attempted.wait(TEST_WAIT_SECONDS)
         assert not created.wait(0.05)
         assert operations.acknowledge(ACCOUNT, revision, "absent", json.dumps(receipt))
 

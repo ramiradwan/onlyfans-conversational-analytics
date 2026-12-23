@@ -16,6 +16,8 @@ from app.security.hosted_grants import HostedGrantUnavailable
 from test_desktop_coordinator import command
 from test_webauthn_routes import _seeded_store, _policy, _register_public_key, INSTANT, ACCOUNT_ID, INSTALLATION_ID
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 
 
@@ -127,7 +129,8 @@ async def test_readiness_stream_observes_expiry_without_a_commit(setup, monkeypa
         await asyncio.Event().wait()
 
     with pytest.raises(ClientDisconnect):
-        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send), 1)
+        # A 15-second stream repair would also discover the expired authority.
+        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send), 5)
     assert frames[0]["analysis_readiness"]["availability"] == "current"
     assert frames[1]["analysis_readiness"] == {"availability": "unauthorized", "creator_account_id": None, "value": None}
     assert not active
@@ -240,31 +243,38 @@ async def test_runtime_browser_access_uses_the_exact_operator_task_and_creator(s
 
 
 @pytest.mark.asyncio
-async def test_watcher_survives_an_unavailable_fact_and_reconciles_later(tmp_path, auth_schema):
-    from test_desktop_coordinator import setup as core_setup
+async def test_watcher_survives_an_unavailable_fact_and_reconciles_later(tmp_path, auth_schema, monkeypatch):
+    from test_desktop_coordinator import setup as core_setup, start_watcher_at_idle
     from app.onboarding.coordinator import OperationResult
     from app.provisioning.events import events
 
     coordinator, owner, native, _ = core_setup.__wrapped__(tmp_path, auth_schema)
-    owner.result = OperationResult("waiting")
+    # The failed read leaves the same receipt and cannot publish an extra wake.
+    owner.result = OperationResult("outcome_unknown", "operation_unconfirmed")
     request = command(coordinator.read(native))
     await coordinator.command(native, request)
     await coordinator.drain()
     reads = asyncio.Event()
+    completed = asyncio.Event()
+    loop = asyncio.get_running_loop()
 
     def unavailable(operation):
-        reads.set()
+        loop.call_soon_threadsafe(reads.set)
         raise OSError("Owner read is unavailable")
 
+    def settled(operation, result):
+        if operation["operation_id"] == request["operation_id"] and result.state == "completed":
+            completed.set()
+
     owner.observe = unavailable
-    coordinator.start()
-    await asyncio.wait_for(reads.wait(), 1)
-    assert not coordinator._watcher.done()
-    owner.observe = lambda operation: OperationResult("completed")
-    events.publish()
-    for _ in range(100):
-        if coordinator.receipt(native, request["operation_id"])["state"] == "completed":
-            break
-        await asyncio.sleep(0)
-    assert coordinator.receipt(native, request["operation_id"])["state"] == "completed"
-    await coordinator.stop()
+    owner.settled = settled
+    try:
+        await start_watcher_at_idle(coordinator, monkeypatch)
+        assert reads.is_set()
+        assert not coordinator._watcher.done()
+        owner.observe = lambda operation: OperationResult("completed")
+        events.publish()
+        await asyncio.wait_for(completed.wait(), TEST_WAIT_SECONDS)
+        assert coordinator.receipt(native, request["operation_id"])["state"] == "completed"
+    finally:
+        await coordinator.stop()

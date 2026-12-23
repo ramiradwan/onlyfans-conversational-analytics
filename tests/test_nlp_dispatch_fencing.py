@@ -58,6 +58,8 @@ from tests.test_nlp_artifact_store import example
 from tests.test_nlp_child_transport import NONCE, ChannelOwner, Launcher
 from tests.text_analysis_execution_fixture import close_execution_fixture, command, make_execution_fixture
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 COLUMNS = ('begin', 'before_submit', 'check_to_register', 'queued', 'during_call', 'after_reply', 'replay')
@@ -422,7 +424,7 @@ def store_quarantined(m, p):
         finally:
             done.set()
     threading.Thread(target=mark, daemon=True).start()
-    if not done.wait(2):
+    if not done.wait(TEST_WAIT_SECONDS):
         raise TimeoutError('store_failure_waiting')
 
 
@@ -1872,7 +1874,7 @@ def test_stop_ends_a_call_queued_behind_a_write_whose_reply_arrived(monkeypatch,
         else:
             flag.append(True)
         # The call ends within the base's bound of two seconds while the earlier write still holds the writer.
-        ended = done.wait(2)
+        ended = done.wait(TEST_WAIT_SECONDS)
         elapsed = time.monotonic() - started
         assert ended and elapsed < 2, 'the queued call outlived its stop'
         assert outcome == ['nlp_cancelled'] and items[0].state == 'dropped'

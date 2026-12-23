@@ -34,6 +34,8 @@ from test_companion_session_authority import admitted, _sign
 from test_companion_pairing_service import local
 from test_companion_pairing_proof import contract, grant_references
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('fast')]
 
 EXTENSION_ID = "a" * 32
@@ -673,7 +675,7 @@ async def test_cancelled_initializer_closes_late_native_noise_result(route):
 
     def delayed():
         entered.set()
-        if not release.wait(3):
+        if not release.wait(TEST_WAIT_SECONDS):
             raise RuntimeError("test initializer release timed out")
         value = companion_session.create_noise_responder(route.snapshot.pin)
         values.append(value)
@@ -681,12 +683,12 @@ async def test_cancelled_initializer_closes_late_native_noise_result(route):
         return value
 
     task = asyncio.create_task(companion_session._owned(delayed))
-    assert await asyncio.to_thread(entered.wait, 1)
+    assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     release.set()
-    assert await asyncio.to_thread(returned.wait, 1)
+    assert await asyncio.to_thread(returned.wait, TEST_WAIT_SECONDS)
     for _ in range(100):
         if values[0].closed():
             break
@@ -704,17 +706,17 @@ async def test_cancelled_initializer_closes_late_authority_handle(route):
 
     def delayed():
         entered.set()
-        if not release.wait(3):
+        if not release.wait(TEST_WAIT_SECONDS):
             raise RuntimeError("test initializer release timed out")
         return Handle()
 
     task = asyncio.create_task(companion_session._owned(delayed))
-    assert await asyncio.to_thread(entered.wait, 1)
+    assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     release.set()
-    assert await asyncio.to_thread(closed.wait, 1)
+    assert await asyncio.to_thread(closed.wait, TEST_WAIT_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -1132,7 +1134,7 @@ async def test_unknown_methods_count_toward_session_limit(monkeypatch, forward_l
                 "type": "rpc.request", "id": identifier,
                 "method": FUTURE_METHOD, "params": {},
             })
-            assert await asyncio.wait_for(replies.get(), 2) == {
+            assert await asyncio.wait_for(replies.get(), TEST_WAIT_SECONDS) == {
                 "type": "rpc.response", "id": identifier, "error": "unknown_method",
             }
         await inbound.put({
@@ -1140,7 +1142,7 @@ async def test_unknown_methods_count_toward_session_limit(monkeypatch, forward_l
             "method": "agent.challenge", "params": {},
         })
         with pytest.raises(CompanionRecordError):
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, TEST_WAIT_SECONDS)
         assert closed == [1008]
         assert replies.empty()
     finally:

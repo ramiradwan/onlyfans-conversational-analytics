@@ -21,6 +21,8 @@ from tests.test_provisioning_completion import (
     grant, seed_verified_installation,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('fast')]
 
 
@@ -257,7 +259,7 @@ def test_inflight_attempt_is_single_and_late_commit_fails_deadline_or_shutdown(s
     renewal = lifecycle(store, client, clock)
     worker = threading.Thread(target=renewal.refresh, args=(reference.reference_id,), daemon=True)
     worker.start()
-    assert entered.wait(2)
+    assert entered.wait(TEST_WAIT_SECONDS)
     assert renewal.refresh(reference.reference_id).state == "unknown"
     assert client.calls == 1
     if stop:
@@ -265,7 +267,7 @@ def test_inflight_attempt_is_single_and_late_commit_fails_deadline_or_shutdown(s
     else:
         clock.advance(26)
     release.set()
-    worker.join(2)
+    worker.join(TEST_WAIT_SECONDS)
     assert not worker.is_alive()
     assert client.commits == 0
     renewal.close()
@@ -288,7 +290,7 @@ def test_runtime_stop_interrupts_backoff_and_closes_one_worker():
     worker = renewal._worker
     renewal.start()
     assert renewal._worker is worker and worker.daemon
-    assert called.wait(2)
+    assert called.wait(TEST_WAIT_SECONDS)
     asyncio.run(renewal.stop())
     assert not worker.is_alive()
     assert client.calls == 1 and client.closed == 1

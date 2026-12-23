@@ -1,5 +1,4 @@
 """The paired waiting window: advertised sessions only, opened on accept, ended unless dispatched."""
-import asyncio
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ from app.onboarding import timing
 from app.onboarding.companion import WaitingWindows
 from app.provisioning.events import events
 from test_companion_browser_controls import ACCOUNT, REPORT, Channel, link
+from tests.wait_support import wait_for_test_state
 
 pytestmark = [pytest.mark.ci_tier("fast")]
 ADVERTISEMENT = {"controls": ["browser.task.end"], "task_purposes": []}
@@ -67,11 +67,6 @@ def operation(action="auth.select", *, verb="select", browser=True, account=ACCO
     return {"operation_id": str(uuid4()), "action": action, "owner_scope_json": json.dumps(scope)}
 
 
-async def settle(rounds=10):
-    for _ in range(rounds):
-        await asyncio.sleep(0)
-
-
 @pytest.mark.asyncio
 async def test_waiting_advertisement_follows_the_end_advertisement_and_carries_nothing():
     channel = Channel()
@@ -110,11 +105,11 @@ async def test_an_accepted_sign_in_opens_its_window_at_once_and_ends_it_when_ref
     value = operation()
     operations.states[value["operation_id"]] = "accepted"
     windows.accepted(value)
-    await settle()
+    await wait_for_test_state(lambda: waits(channel))
     assert [(item["action"], item["operation_id"]) for item in waits(channel)] == [("browser.task.waiting", value["operation_id"])]
     operations.states[value["operation_id"]] = "refused"
     events.publish()
-    await settle()
+    await wait_for_test_state(lambda: len(waits(channel)) >= 2)
     assert [item["action"] for item in waits(channel)] == ["browser.task.waiting", "browser.task.waiting.end"]
 
 
@@ -127,10 +122,10 @@ async def test_a_dispatched_sign_in_keeps_its_window_and_any_other_delivery_ends
     for value in (kept, ended):
         operations.states[value["operation_id"]] = "waiting"
         windows.accepted(value)
-    await settle()
+    await wait_for_test_state(lambda: len(waits(channel)) >= 2)
     windows.delivered(kept["operation_id"], "dispatched")
     windows.delivered(ended["operation_id"], "unreachable")
-    await settle()
+    await wait_for_test_state(lambda: not windows._holds and len(waits(channel)) >= 3)
     actions = {(item["action"], item["operation_id"]) for item in waits(channel)}
     assert ("browser.task.waiting.end", kept["operation_id"]) not in actions
     assert ("browser.task.waiting.end", ended["operation_id"]) in actions
@@ -146,9 +141,9 @@ async def test_only_sign_in_selection_with_an_extension_and_a_paired_session_ope
                   operation("browser.access", verb=None)):
         operations.states[value["operation_id"]] = "accepted"
         windows.accepted(value)
-    await settle()
+    await wait_for_test_state(lambda: not windows._holds)
     assert waits(channel) == []
     operations._closed = True
     windows.accepted(operation())
-    await settle()
+    assert not windows._holds
     assert waits(channel) == []

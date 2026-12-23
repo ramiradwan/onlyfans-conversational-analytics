@@ -16,6 +16,8 @@ from app.security.hosted_grants import HostedGrantUnavailable
 from test_desktop_ceremonies import authorized, make_ceremony_setup
 from test_desktop_coordinator import command
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 
@@ -276,7 +278,7 @@ async def test_admission_ends_the_open_sign_in_task_after_one_probe_not_the_slow
     operation, _ = accept(auth)
     tasks = BrowserTasks(coordinator.admissions, extension_id="a" * 32)
     owner = coordinator.owner
-    unchanged, completed = asyncio.Event(), asyncio.Event()
+    unchanged, admitted, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     probes = []
 
     async def execute(current, *, reconcile, actor=None):
@@ -286,6 +288,8 @@ async def test_admission_ends_the_open_sign_in_task_after_one_probe_not_the_slow
         return await authentication.execute(current, authorize=authorized, read_guard=authorized, reconcile=reconcile)
 
     async def probe(current):
+        if unchanged.is_set():
+            await admitted.wait()
         changed = await authentication.probe(current["operation_id"], authorize=authorized)
         probes.append(changed)
         if not changed:
@@ -318,6 +322,7 @@ async def test_admission_ends_the_open_sign_in_task_after_one_probe_not_the_slow
         assert task_state() == "pending"
         probes.clear()
         client.attempts[client.current]["state"] = "admitted"
+        admitted.set()
         await asyncio.wait_for(completed.wait(), timeout=60)
         assert task_state() == "completed"
         assert probes == [True]
@@ -1112,14 +1117,14 @@ async def test_preparation_without_a_ceremony_does_not_start_a_wait_or_dirty_the
     coordinator._watcher = asyncio.create_task(coordinator._watch())
     coordinator._start(operation, reconcile=False, actor=None)
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), TEST_WAIT_SECONDS)
         events.publish()
         await asyncio.sleep(0.15)
         assert not coordinator._dirty
         assert not coordinator._waits
         assert not waiting.is_set()
         release.set()
-        await asyncio.wait_for(waiting.wait(), 2)
+        await asyncio.wait_for(waiting.wait(), TEST_WAIT_SECONDS)
         await _until(lambda: not coordinator._workers)
         assert ceremonies.browser_entry(operation["operation_id"]) is not None
         assert calls == [False]

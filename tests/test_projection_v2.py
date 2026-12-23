@@ -24,6 +24,8 @@ from app.persistence.retention import CreatorVaultRetention
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.transport.manager import InMemoryTransportManager
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
@@ -1057,7 +1059,7 @@ def test_background_projection_keeps_previous_generation_readable(monkeypatch) -
 
     async def exercise() -> None:
         task = manager.schedule_projection(ACCOUNT)
-        assert await asyncio.to_thread(entered.wait, 3)
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
         await asyncio.sleep(0)
         old_items, _, old_generation = repositories.projection.message_rows(
             ACCOUNT, "chat-1", before=None, limit=10

@@ -23,6 +23,8 @@ from app.nlp.v2 import _decode, WorkerRequest, WorkerInput, WorkerResponse
 from tests.test_nlp_artifact_store import example, store, streams
 from tests.test_nlp_processing_publication import ConformanceAdapter
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = pytest.mark.ci_tier('fast')
 NONCE = 'a' * 32
 
@@ -51,7 +53,7 @@ def test_failed_observation_retains_exact_drained_owner_after_launcher_removal(m
         launcher._owners.add(owner)
         owners.append(owner)
         owner.start()
-        owner._reader.join(1)
+        owner._reader.join(TEST_WAIT_SECONDS)
         assert not owner._reader.is_alive()
         return owner
 
@@ -260,7 +262,7 @@ def test_delayed_close_is_graceful_and_concurrent_close_is_budgeted():
     before = time.monotonic()
     assert client.close(0) is False
     assert time.monotonic() - before < .1
-    closing.join(2)
+    closing.join(TEST_WAIT_SECONDS)
     assert result == [True] and client.graceful
     owner.stdout.close()
 
@@ -301,7 +303,7 @@ def test_close_waits_for_the_final_write_within_its_deadline(monkeypatch, flush_
             assert drained
         else:
             assert not owner.graceful  # The physical owner was asked to abort.
-            join(3)
+            join(TEST_WAIT_SECONDS)
             assert client.close(3)
         assert flushed_while_open == [flush_in_time]
         assert client.graceful is flush_in_time
@@ -338,13 +340,13 @@ def test_cancel_ack_does_not_publish_completed_analysis():
             items=(WorkerInput(request_item_id='message', text=text, text_sha256=hashlib.sha256(text.encode()).hexdigest()),))
         with pytest.raises(ValueError, match='nlp_cancelled'):
             client.analyze(request, lambda: owner.entered.is_set())
-        assert owner.cancel_replied.wait(1)
+        assert owner.cancel_replied.wait(TEST_WAIT_SECONDS)
         assert [operation for operation, _ in owner.replies] == ['bootstrap', 'analyze', 'cancel']
         terminal, ack = owner.replies[-2:]
         assert terminal[1].request_id == request.request_id
         assert ack[1].target_request_id == request.request_id and ack[1].health == 'ready'
         with client._condition:
-            assert client._condition.wait_for(lambda: not client._pending or client._failed, timeout=1)
+            assert client._condition.wait_for(lambda: not client._pending or client._failed, timeout=TEST_WAIT_SECONDS)
         owner.cancellable = False
         recovered = _decode(WorkerResponse, client.analyze(request.model_copy(update={'request_id': 'after-cancel'}), lambda: False), 'response')
         assert recovered.request_id == 'after-cancel'
@@ -352,7 +354,7 @@ def test_cancel_ack_does_not_publish_completed_analysis():
             profile_sha256=request.profile_sha256, component_sha256=request.component_sha256)
         pending = client._submit('cancel', late_cancel,
             lambda body: adapter.validate_lifecycle(late_cancel, body))
-        assert pending.event.wait(1) and not pending.failed
+        assert pending.event.wait(TEST_WAIT_SECONDS) and not pending.failed
         assert adapter.validate_lifecycle(late_cancel, pending.body).health == 'ready'
         assert client.healthy
         assert client.close(2)
@@ -374,7 +376,7 @@ def test_cancellation_during_preparation_settles_before_reprepare():
             inference_threads=profile.resources.inference_threads)
         with pytest.raises(ValueError, match='nlp_cancelled'):
             client.prepare(request, cancelled=lambda: owner.entered.is_set())
-        assert owner.cancel_replied.wait(1)
+        assert owner.cancel_replied.wait(TEST_WAIT_SECONDS)
         assert owner.operations == ['bootstrap', 'prepare', 'cancel']
         assert [operation for operation, _ in owner.replies] == ['bootstrap', 'prepare', 'cancel']
         terminal, ack = owner.replies[-2:]
@@ -382,7 +384,7 @@ def test_cancellation_during_preparation_settles_before_reprepare():
         assert terminal[1].outcome == terminal[1].reason == 'cancelled'
         assert ack[1].target_request_id == request.request_id and ack[1].health == 'unloaded'
         with client._condition:
-            assert client._condition.wait_for(lambda: not client._pending or client._failed, timeout=1)
+            assert client._condition.wait_for(lambda: not client._pending or client._failed, timeout=TEST_WAIT_SECONDS)
         owner.cancellable_prepare = False
         recovered = _decode(adapter.PreparationResult,
             client.prepare(request.model_copy(update={'request_id': 'prepare-recovery'})), 'prepare')
@@ -468,7 +470,7 @@ def test_provider_serializes_session_residency_and_releases_after_close(tmp_path
         thread.start()
         time.sleep(.06)
         assert len(launcher.owners) == 1 and not second.is_set()
-    thread.join(3)
+    thread.join(TEST_WAIT_SECONDS)
     assert not thread.is_alive() and second.is_set() and not errors
     assert provider.drained(profile) and provider.close(2)
     for owner in launcher.owners:
@@ -531,7 +533,7 @@ def test_provider_observation_serializes_with_open_and_counts_until_drain(tmp_pa
         thread.start()
         time.sleep(.04)
         assert not entered.is_set() and not provider.drained(profile)
-    thread.join(2)
+    thread.join(TEST_WAIT_SECONDS)
     assert entered.is_set() and not thread.is_alive() and not errors
     assert provider.drained(profile) and provider.close(1)
     for owner in launcher.owners:
@@ -580,9 +582,9 @@ def test_provider_shutdown_cancels_active_observation_without_stale_success():
             errors.append(error)
     thread = threading.Thread(target=run)
     thread.start()
-    assert entered.wait(1) and not provider.drained(profile)
+    assert entered.wait(TEST_WAIT_SECONDS) and not provider.drained(profile)
     assert provider.close(1)
-    thread.join(1)
+    thread.join(TEST_WAIT_SECONDS)
     assert errors and not thread.is_alive() and not provider.current(profile.components[0].engine)
 
 

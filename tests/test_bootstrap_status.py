@@ -19,6 +19,8 @@ from app import packaged_entry
 from app.core import bootstrap_status as status
 from app.core import process_lifetime, startup_maintenance
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -308,7 +310,7 @@ def startup(monkeypatch, tmp_path):
             emitters[0].close()
         else:
             os.close(writer)
-        collector.join(timeout=2)
+        collector.join(timeout=TEST_WAIT_SECONDS)
         assert not collector.is_alive()
 
 
@@ -388,7 +390,7 @@ def test_heartbeat_terminal_race_preserves_pipe_order(monkeypatch, terminal, rea
         def gated_write(descriptor, data):
             if threading.current_thread() is heartbeat:
                 heartbeat_entered.set()
-                if not release.wait(2):
+                if not release.wait(TEST_WAIT_SECONDS):
                     raise RuntimeError("heartbeat write was not released")
             return real_write(descriptor, data)
 
@@ -412,15 +414,15 @@ def test_heartbeat_terminal_race_preserves_pipe_order(monkeypatch, terminal, rea
         monkeypatch.setattr(status.os, "write", gated_write)
         try:
             heartbeat.start()
-            assert heartbeat_entered.wait(2)
+            assert heartbeat_entered.wait(TEST_WAIT_SECONDS)
             finisher.start()
-            assert terminal_attempted.wait(2)
+            assert terminal_attempted.wait(TEST_WAIT_SECONDS)
             terminal_finished.wait(0.005)
         finally:
             release.set()
-            heartbeat.join(timeout=2)
+            heartbeat.join(timeout=TEST_WAIT_SECONDS)
             if finisher.ident is not None:
-                finisher.join(timeout=2)
+                finisher.join(timeout=TEST_WAIT_SECONDS)
             emitter.close()
             frames = [json.loads(line) for line in os.read(reader, status.MAX_TOTAL_BYTES).splitlines()]
             os.close(reader)

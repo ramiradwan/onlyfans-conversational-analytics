@@ -42,6 +42,8 @@ from app.persistence.projection_activation import (
     InMemoryProjectionActivationRepository,
 )
 
+from tests.wait_support import TEST_WAIT_SECONDS
+
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 
@@ -339,7 +341,7 @@ def test_expired_owner_renewal_and_reclaim_are_linearized(
 
     def paused_renewal(connection: sqlite3.Connection) -> None:
         renewal_locked.set()
-        assert allow_renewal.wait(timeout=3)
+        assert allow_renewal.wait(timeout=TEST_WAIT_SECONDS)
         original_renew_owned(connection)
 
     monkeypatch.setattr(writer, "_renew_owned", paused_renewal)
@@ -353,7 +355,7 @@ def test_expired_owner_renewal_and_reclaim_are_linearized(
             outcomes["renew"] = error
 
     def reclaim() -> None:
-        assert renewal_locked.wait(timeout=3)
+        assert renewal_locked.wait(timeout=TEST_WAIT_SECONDS)
         try:
             with harness.database.transaction() as connection:
                 now = datetime.now(timezone.utc)
@@ -384,11 +386,11 @@ def test_expired_owner_renewal_and_reclaim_are_linearized(
     renewing = threading.Thread(target=renew)
     reclaiming = threading.Thread(target=reclaim)
     renewing.start()
-    assert renewal_locked.wait(timeout=3)
+    assert renewal_locked.wait(timeout=TEST_WAIT_SECONDS)
     reclaiming.start()
     allow_renewal.set()
-    renewing.join(timeout=3)
-    reclaiming.join(timeout=3)
+    renewing.join(timeout=TEST_WAIT_SECONDS)
+    reclaiming.join(timeout=TEST_WAIT_SECONDS)
     assert not renewing.is_alive() and not reclaiming.is_alive()
 
     assert outcomes == {"renew": "won", "reclaim": 0}
@@ -408,7 +410,7 @@ def test_expired_owner_renewal_and_reclaim_are_linearized(
     def winning_reclaim() -> None:
         with harness.database.transaction() as connection:
             reclaim_locked.set()
-            assert release_reclaimer.wait(timeout=3)
+            assert release_reclaimer.wait(timeout=TEST_WAIT_SECONDS)
             now = datetime.now(timezone.utc)
             updated = connection.execute(
                 """
@@ -433,7 +435,7 @@ def test_expired_owner_renewal_and_reclaim_are_linearized(
         outcomes["winning_reclaim"] = updated.rowcount
 
     def late_renewal() -> None:
-        assert reclaim_locked.wait(timeout=3)
+        assert reclaim_locked.wait(timeout=TEST_WAIT_SECONDS)
         try:
             original_renew_owned_connection = harness.database.connect()
             try:
@@ -449,11 +451,11 @@ def test_expired_owner_renewal_and_reclaim_are_linearized(
     reclaimer = threading.Thread(target=winning_reclaim)
     late = threading.Thread(target=late_renewal)
     reclaimer.start()
-    assert reclaim_locked.wait(timeout=3)
+    assert reclaim_locked.wait(timeout=TEST_WAIT_SECONDS)
     late.start()
     release_reclaimer.set()
-    reclaimer.join(timeout=3)
-    late.join(timeout=3)
+    reclaimer.join(timeout=TEST_WAIT_SECONDS)
+    late.join(timeout=TEST_WAIT_SECONDS)
     assert not reclaimer.is_alive() and not late.is_alive()
 
     assert outcomes["winning_reclaim"] == 1
@@ -535,7 +537,7 @@ def test_heartbeat_ownership_loss_is_not_masked_as_writer_invalid(
     def pause_after_ownership_invalidation() -> None:
         original_invalidate_ownership()
         invalidated.set()
-        assert release_heartbeat.wait(timeout=3)
+        assert release_heartbeat.wait(timeout=TEST_WAIT_SECONDS)
 
     monkeypatch.setattr(
         writer,
@@ -553,7 +555,7 @@ def test_heartbeat_ownership_loss_is_not_masked_as_writer_invalid(
                 """,
                 ("sha256:" + "f" * 64, generation_id),
             )
-        assert invalidated.wait(timeout=3)
+        assert invalidated.wait(timeout=TEST_WAIT_SECONDS)
         with pytest.raises(GraphStoreError, match="graph_generation_ownership_lost"):
             writer._check_heartbeat()
     finally:
@@ -769,7 +771,7 @@ def test_inflight_algorithm_cannot_return_or_cache_after_generation_replacement(
 
     def delayed(*args, **kwargs):
         entered.set()
-        assert release.wait(timeout=3)
+        assert release.wait(timeout=TEST_WAIT_SECONDS)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(networkx_adapter.BoundedNetworkXAlgorithms, "centrality", delayed)
@@ -790,10 +792,10 @@ def test_inflight_algorithm_cannot_return_or_cache_after_generation_replacement(
 
     thread = threading.Thread(target=run)
     thread.start()
-    assert entered.wait(timeout=2)
+    assert entered.wait(timeout=TEST_WAIT_SECONDS)
     harness.publish([left], [], revision=2)
     release.set()
-    thread.join(timeout=3)
+    thread.join(timeout=TEST_WAIT_SECONDS)
     assert len(outcome) == 1 and isinstance(outcome[0], GraphStoreError)
     with harness.database.read() as connection:
         assert connection.execute(
