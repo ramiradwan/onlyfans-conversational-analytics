@@ -216,7 +216,7 @@ export class BridgeWebSocketService {
 
   setInboxWindow(change: Partial<InboxPosition>) {
     const next = { ...this.position, ...change };
-    if (this.position.start === next.start && this.position.selected === next.selected) return;
+    if (this.position.start === next.start && this.position.selected === next.selected && this.position.shown === next.shown) return;
     this.position = next;
     if (currentBinding()) this.requestResync('window');
   }

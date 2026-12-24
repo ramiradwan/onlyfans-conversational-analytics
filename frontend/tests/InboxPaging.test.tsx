@@ -11,7 +11,7 @@ import type {
   MessagePageResponse,
   StateSnapshotPayload,
 } from '../src/protocol';
-import { createMessageApi, type MessageApi } from '../src/services/messageApi';
+import { createMessageApi, MessageApiError, type MessageApi } from '../src/services/messageApi';
 import { startReadiness } from '../src/services/startupReadiness';
 import { websocketService } from '../src/services/websocketService';
 import { bridgeTransportStore, createBridgeTransportStore, type ConversationMessageState } from '../src/store/transportStore';
@@ -744,7 +744,7 @@ it('keeps the open conversation on screen through an update and follows the newe
   expect(document.querySelector('[data-message-scroll]')).toBe(stream);
   expect(shown()).toEqual(['new-1', 'new-2', 'new-3']);
   expect(scrollIntoView).toHaveBeenCalledWith({ block: 'end' });
-  expect(screen.queryByRole('button', { name: 'Return to latest' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Latest messages' })).toBeNull();
 });
 
 it.each([true, false])('keeps a scrolled-up creator at the same message and offers the latest only when it is missing, newest loaded %s', async loaded => {
@@ -764,7 +764,131 @@ it.each([true, false])('keeps a scrolled-up creator at the same message and offe
   await act(async () => next.resolve(later([message('new-0'), message('new-1'), ...(loaded ? [message('new-2')] : [])])));
   expect(stream.scrollTop).toBe(130);
   expect(scrollIntoView).not.toHaveBeenCalled();
-  expect(screen.queryAllByRole('button', { name: 'Return to latest' })).toHaveLength(loaded ? 0 : 1);
+  expect(screen.queryAllByRole('button', { name: 'Latest messages' })).toHaveLength(loaded ? 0 : 1);
+});
+
+it.each([false, true])('says which conversation is on the screen, narrow %s', async narrow => {
+  if (narrow) vi.stubGlobal('matchMedia', (query: string) => ({ matches: /max-width/.test(query), media: query, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn() }));
+  const change = vi.spyOn(websocketService, 'setInboxWindow').mockImplementation(() => undefined);
+  const store = bridgeTransportStore;
+  try {
+    store.bindAccount('creator-1');
+    store.applySnapshot(snapshot());
+    const { unmount } = render(<ThemeProvider theme={theme}><OperatorInboxView store={store} messageApi={{ getPage: vi.fn(async () => page([], null)) }} /></ThemeProvider>);
+    await act(async () => {});
+    if (narrow) {
+      // The list covers the conversation until one is opened.
+      expect(change).toHaveBeenLastCalledWith({ selected: null, shown: null });
+      fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
+      expect(change).toHaveBeenLastCalledWith({ selected: 'conversation-1', shown: 'conversation-1' });
+      fireEvent.click(screen.getByRole('button', { name: 'Back to conversations' }));
+      expect(change).toHaveBeenLastCalledWith({ selected: 'conversation-1', shown: null });
+    } else expect(change).toHaveBeenLastCalledWith({ selected: null, shown: 'conversation-1' });
+    unmount();
+    expect(change).toHaveBeenLastCalledWith({ selected: null, shown: null, start: '00' });
+  } finally { store.reset(); vi.unstubAllGlobals(); }
+});
+
+it('moves the conversation to a message outside the loaded page and keeps the shown ones until it arrives', async () => {
+  const next = Promise.withResolvers<MessagePageResponse>();
+  const getPage = vi.fn<MessageApi['getPage']>(() => next.promise);
+  const { store, stream, shown } = openInbox([message('new-0'), message('new-1')], getPage);
+  await act(async () => store.openMessage('conversation-1', 'far-1', 96));
+  expect(getPage).toHaveBeenCalledOnce();
+  expect(getPage.mock.calls[0][0]).toMatchObject({ around: 'far-1', generation: 'generation-1' });
+  expect(shown()).toEqual(['new-0', 'new-1']);
+  // Scrolling in the meantime does not change where it goes.
+  Object.defineProperty(stream, 'scrollHeight', { value: 900 });
+  stream.scrollTop = 100;
+  fireEvent.scroll(stream);
+  scrollIntoView.mockClear();
+  place(30);
+  await act(async () => next.resolve(page([message('far-0'), message('far-1'), message('far-2')], null)));
+  expect(shown()).toEqual(['far-0', 'far-1', 'far-2']);
+  expect(stream.scrollTop).toBe(100 + 30 - 96);
+  expect(scrollIntoView).not.toHaveBeenCalled();
+  expect(screen.getByRole('button', { name: 'Latest messages' })).toBeTruthy();
+});
+
+it('goes to the newest message when the opened one is gone', async () => {
+  const next = Promise.withResolvers<MessagePageResponse>();
+  const { store, stream, shown } = openInbox([message('new-1'), message('new-2')], vi.fn<MessageApi['getPage']>(() => next.promise));
+  Object.defineProperty(stream, 'scrollHeight', { value: 900 });
+  stream.scrollTop = 100;
+  fireEvent.scroll(stream);
+  await act(async () => store.openMessage('conversation-1', 'gone', 96));
+  scrollIntoView.mockClear();
+  await act(async () => next.resolve(page([message('new-1'), message('new-2')], null)));
+  expect(shown()).toEqual(['new-1', 'new-2']);
+  expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'end' });
+});
+
+it('still goes to the opened message when its page is read again after a failure', async () => {
+  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValueOnce(new MessageApiError('Refused.', 500));
+  const { store, shown } = openInbox([message('new-0'), message('new-1')], getPage);
+  await act(async () => store.openMessage('conversation-1', 'far-1', 96));
+  const retry = screen.getByRole('button', { name: 'Try again' });
+  getPage.mockImplementation(async () => page([message('far-0'), message('far-1'), message('far-2')], null));
+  scrollIntoView.mockClear();
+  place(30);
+  await act(async () => { fireEvent.click(retry); });
+  expect(getPage).toHaveBeenCalledTimes(2);
+  expect(getPage.mock.calls[1][0]).toMatchObject({ around: 'far-1', generation: 'generation-1' });
+  expect(shown()).toEqual(['far-0', 'far-1', 'far-2']);
+  expect(document.querySelector('[data-message-scroll]')!.scrollTop).toBe(30 - 96);
+  expect(scrollIntoView).not.toHaveBeenCalled();
+});
+
+it('moves to a loaded message without a read, and to the newest one when the message is gone', () => {
+  vi.useFakeTimers();
+  try {
+    const store = createBridgeTransportStore();
+    store.bindAccount('creator-1');
+    store.applySnapshot({ ...snapshot(), window: open });
+    store.setActiveConversation('conversation-1');
+    store.applyMessagePage(page([message('new-1'), message('new-2')], null));
+    const current = () => store.getState().messagePages['conversation-1'];
+    store.openMessage('conversation-1', 'new-1', 96);
+    expect(current()).toMatchObject({ projection, status: 'ready', reading: { messageId: 'new-1', pixelOffset: 96 } });
+    store.openMessage('conversation-1', 'gone', 96);
+    expect(current()).toMatchObject({ projection: null, status: 'idle', items: [{}, {}], reading: { messageId: 'gone' } });
+    expect(store.applyMessagePage(page([message('new-1'), message('new-2')], null), 'replace', store.beginMessagePage('conversation-1'))).toBe('applied');
+    expect(current().reading).toBeUndefined();
+    store.rememberMessage('conversation-1', 'new-2', 5);
+    // The old messages do not wait longer for the new place than for a new version.
+    store.openMessage('conversation-1', 'far', 96);
+    vi.advanceTimersByTime(2999);
+    expect(current().items).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(current().items).toHaveLength(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(['loaded', 'unloaded'])('marks the opened message, takes the lost focus and leads back to the %s newest message', newest => {
+  const marked = { messageId: 'a-1', words: 'garden', span: { start: 12, end: 18 } };
+  const state = { ...loaded(['a-0', 'a-1', 'a-2'], newest === 'unloaded'), reading: { messageId: 'a-1', pixelOffset: 96 } };
+  state.items[1].text = 'How is your garden?';
+  const reload = vi.fn(), onLatest = vi.fn();
+  const view = (mark: typeof marked | null) => <ThemeProvider theme={theme}><MessageStreamPane conversation={snapshot().conversations[0]} isLoading={false} isOnline={false}
+    messageState={state} marked={mark} onLoadOlder={vi.fn()} onReloadLatest={reload} onRetry={vi.fn()} onLatest={onLatest} /></ThemeProvider>;
+  const height = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(900);
+  vi.useFakeTimers({ now: new Date('2026-07-25T12:00:00Z') });
+  try {
+    const { rerender } = render(view(marked));
+    const row = document.querySelector<HTMLElement>('[data-message-id="a-1"]')!;
+    expect(document.activeElement).toBe(row);
+    expect([...document.querySelectorAll('mark')].map(item => item.textContent)).toEqual(['garden']);
+    expect(getComputedStyle(within(row).getByRole('article')).boxShadow).toContain('0 0 0 2px');
+    expect(screen.getByText('Showing the message from 19 Jul.')).toBeTruthy();
+    scrollIntoView.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Latest messages' }));
+    expect(onLatest).toHaveBeenCalledOnce();
+    expect(reload).toHaveBeenCalledTimes(newest === 'unloaded' ? 1 : 0);
+    expect(scrollIntoView).toHaveBeenCalledTimes(newest === 'unloaded' ? 0 : 1);
+    rerender(view(null));
+    expect(document.querySelector('mark')).toBeNull();
+    expect(screen.queryAllByRole('button', { name: 'Latest messages' })).toHaveLength(newest === 'unloaded' ? 1 : 0);
+  } finally { vi.useRealTimers(); height.mockRestore(); }
 });
 
 it.each(['limit', 'failure'])('removes kept messages after the %s', async end => {
@@ -817,7 +941,7 @@ const loaded = (ids: string[], latest = false): ConversationMessageState => ({ i
 const pane = (conversationId: string, state: ConversationMessageState | null, onReloadLatest = vi.fn(), probe = () => {}) => {
   function Probe() { useLayoutEffect(probe); return null; }
   return <ThemeProvider theme={theme}><MessageStreamPane conversation={{ ...snapshot().conversations[0], conversation_id: conversationId }}
-    isLoading={false} isOnline={false} messageState={state} onLoadOlder={vi.fn()} onReloadLatest={onReloadLatest} /><Probe /></ThemeProvider>;
+    isLoading={false} isOnline={false} messageState={state} onLoadOlder={vi.fn()} onReloadLatest={onReloadLatest} onRetry={vi.fn()} /><Probe /></ThemeProvider>;
 };
 
 it.each(['first', 'uncached', 'cached'])('opens a chat at its newest message, %s', kind => {
@@ -848,14 +972,14 @@ it('scrolls to the newest message in the frame that shows the messages', () => {
   expect(seen.at(-1)).toBe(1);
 });
 
-it('ends at the newest message after Return to latest', () => {
+it('ends at the newest message after Latest messages', () => {
   const reload = vi.fn();
   const { rerender } = render(pane('conversation-1', loaded(['a-1', 'a-2'], true), reload));
   const stream = document.querySelector<HTMLElement>('[data-message-scroll]')!;
   Object.defineProperty(stream, 'scrollHeight', { value: 900 });
   stream.scrollTop = 100;
   fireEvent.scroll(stream);
-  fireEvent.click(screen.getByRole('button', { name: 'Return to latest' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Latest messages' }));
   expect(reload).toHaveBeenCalledOnce();
   rerender(pane('conversation-1', null, reload));
   scrollIntoView.mockClear();

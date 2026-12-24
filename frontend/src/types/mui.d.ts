@@ -84,6 +84,7 @@ declare module '@mui/material/styles' {
       avatar: { fill: string; text: string };
       trust: { fill: string; ink: string; border: string };
       segment: { track: string; selected: string; elevation: string };
+      recency: Record<'newest' | 'recent' | 'earlier' | 'older', { fill: string; ink: string; note: string }>;
       tooltip: { fill: string; text: string };
       subtle: string;
       controlBorder: string;
@@ -102,6 +103,7 @@ declare module '@mui/material/styles' {
       incomingBorder: string;
       outgoingSurface: string;
       outgoingBorder: string;
+      mark: string;
     };
     chart: {
       sentiment: string;

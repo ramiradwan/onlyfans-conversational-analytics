@@ -40,6 +40,45 @@
       "title": "AnalyticsWindow",
       "type": "object"
     },
+    "ConversationReading": {
+      "additionalProperties": false,
+      "description": "How far the messages of this fan have been read.",
+      "properties": {
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "unread": {
+          "minimum": 0,
+          "title": "Unread",
+          "type": "integer"
+        },
+        "messages": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Messages"
+        },
+        "paused": {
+          "title": "Paused",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "complete",
+        "unread",
+        "messages",
+        "paused"
+      ],
+      "title": "ConversationReading",
+      "type": "object"
+    },
     "ConversationSubject": {
       "additionalProperties": false,
       "properties": {
@@ -65,6 +104,11 @@
           "title": "Messages",
           "type": "integer"
         },
+        "first_seen": {
+          "format": "date-time",
+          "title": "First Seen",
+          "type": "string"
+        },
         "last_seen": {
           "format": "date-time",
           "title": "Last Seen",
@@ -78,6 +122,20 @@
           "minItems": 1,
           "title": "Mentions",
           "type": "array"
+        },
+        "earlier": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Earlier"
         }
       },
       "required": [
@@ -85,8 +143,10 @@
         "label",
         "occurrences",
         "messages",
+        "first_seen",
         "last_seen",
-        "mentions"
+        "mentions",
+        "earlier"
       ],
       "title": "ConversationSubject",
       "type": "object"
@@ -418,6 +478,29 @@
       "title": "Conversations",
       "type": "array"
     },
+    "reading": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ConversationReading"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "most_raised": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Most Raised"
+    },
     "row_page": {
       "$ref": "#/$defs/ReportPageWithoutTotal_ConversationSubject_"
     }
@@ -430,6 +513,8 @@
     "availability",
     "unavailable_reason",
     "conversations",
+    "reading",
+    "most_raised",
     "row_page"
   ],
   "title": "ConversationSubjectsReport",

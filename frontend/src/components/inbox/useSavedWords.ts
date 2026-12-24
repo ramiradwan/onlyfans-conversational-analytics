@@ -1,0 +1,82 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import type { WantedWords } from './fanSubjects';
+import { literalKey } from '../../analytics/literalsContract';
+import type { ReportEvidence, SourceEvidence } from '../../analytics/questionContract';
+import { QuestionApiError } from '../../services/questionApi';
+import { ResultRead } from '../../store/resultRead';
+
+export type SavedWords = Pick<SourceEvidence, 'text' | 'location' | 'browser_span'>;
+type Read = (reference: ReportEvidence, signal: AbortSignal) => Promise<SourceEvidence>;
+
+/** The same version of a message has the same words in every report. */
+const wordsKey = ({ message_ref, source_version_digest, span }: ReportEvidence) =>
+  JSON.stringify([message_ref, source_version_digest, span?.start, span?.end]);
+
+const sameWords = ({ text, direction, browser_span }: SourceEvidence, phrase?: string) => phrase === undefined ? direction === 'outbound'
+  : direction === 'inbound' && browser_span && literalKey(text.slice(browser_span.start, browser_span.end)) === phrase;
+
+/** Reads the words behind references, one message at a time. */
+export function useSavedWords(evidence: Read, refused: () => void) {
+  const [words, setWords] = useState<ReadonlyMap<string, SavedWords>>(new Map());
+  const [repeats] = useState(() => new ResultRead('fan'));
+  const [attempt, setAttempt] = useState(0);
+  const saved = useRef(new Map<string, SavedWords>());
+  const running = useRef<{ key: string; controller: AbortController; done: Promise<ReadonlySet<string> | null> } | null>(null);
+  const latest = useRef(refused);
+  useEffect(() => { latest.current = refused; });
+
+  const read = useCallback(async (wanted: readonly WantedWords[], signal: AbortSignal) => {
+    const missing = new Set<string>();
+    for (const { reference, phrase } of wanted) {
+      const key = wordsKey(reference);
+      if (saved.current.has(key)) continue;
+      try {
+        const source = await evidence(reference, signal);
+        if (signal.aborted) return null;
+        if (sameWords(source, phrase)) saved.current.set(key, { text: source.text, location: source.location, browser_span: source.browser_span });
+        else missing.add(reference.message_ref);
+        repeats.reset();
+      } catch (error) {
+        if (signal.aborted) return null;
+        if (error instanceof QuestionApiError && error.missingEvidence) missing.add(reference.message_ref);
+        else if (error instanceof QuestionApiError && error.invalidatesReport) {
+          latest.current();
+          return null;
+        } else {
+          repeats.failed(error, () => setAttempt(last => last + 1));
+          break;
+        }
+      }
+    }
+    setWords(last => last.size === saved.current.size ? last : new Map(saved.current));
+    return missing;
+  }, [evidence, repeats]);
+
+  /** Answers with the messages that are missing. The last call names everything that is wanted and replaces an earlier one, which then has no answer. */
+  const load = useCallback((wanted: readonly WantedWords[]) => {
+    const key = wanted.map(({ reference }) => wordsKey(reference)).join();
+    if (running.current?.key === key) return running.current.done;
+    running.current?.controller.abort();
+    const controller = new AbortController();
+    const done = read(wanted, controller.signal).finally(() => {
+      if (running.current?.controller === controller) running.current = null;
+    });
+    running.current = { key, controller, done };
+    return done;
+  }, [read]);
+
+  const stop = useCallback(() => {
+    running.current?.controller.abort();
+    running.current = null;
+    repeats.reset();
+  }, [repeats]);
+  const clear = useCallback(() => {
+    stop();
+    saved.current.clear();
+    setWords(new Map());
+  }, [stop]);
+  useEffect(() => stop, [stop]);
+
+  return { load, clear, attempt, wordsOf: (reference: ReportEvidence) => words.get(wordsKey(reference)) };
+}

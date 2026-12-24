@@ -168,6 +168,11 @@ def prepare_optional_analytics():
         logger.warning("nlp_dependency_event reason_code=release_configuration_unavailable")
 
 
+def _open_conversations(creator_account_id: str) -> tuple[str, ...]:
+    manager = bridge_store.value
+    return () if manager is None else manager.open_conversations(creator_account_id)
+
+
 def configure_analytics_runtime(*, findings=_UNSET_FINDINGS):
     """Build the analytics runtime from application-owned resources."""
 
@@ -190,6 +195,7 @@ def configure_analytics_runtime(*, findings=_UNSET_FINDINGS):
         findings=requested_findings,
         dependencies=_dependency_configuration,
         require_startup_validation=settings.canonical_persistence_backend == "sqlite",
+        open_conversations=_open_conversations,
         post_commit_rebuild_enabled=(
             settings.canonical_persistence_backend == "sqlite"
         ),

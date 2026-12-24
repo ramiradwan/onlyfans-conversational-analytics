@@ -118,6 +118,8 @@ class FindingsRunner:
         self.cancellation_check = cancellation_check
         # Called with the account after each source of a residence commits. It must not block.
         self.source_committed = None
+        # Returns the conversations of the account that are open now. Their fans are read first.
+        self.open_conversations = lambda account: ()
         self.findings = FindingsStore(projections.database, clock=lease_clock, source=source)
         self._queue_changes = None
 
@@ -354,7 +356,8 @@ class FindingsRunner:
                     remaining = int(turn_deadline-now)
                     if remaining < 1:
                         return completed
-                    claim = self.findings.claim(account_id, connections=connections, deadline_seconds=120 if index==0 else min(120,remaining))
+                    claim = self.findings.claim(account_id, connections=connections, deadline_seconds=120 if index==0 else min(120,remaining),
+                                                open_conversations=self.open_conversations(account_id))
                     if claim is None:
                         return completed
                     settled = done = False

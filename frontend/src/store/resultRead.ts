@@ -51,6 +51,7 @@ export class ResultRead {
 
   failed(error: unknown, repeat: () => void, show?: () => void) {
     if (!canRepeat(error)) { this.reset(); return false; }
+    clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       if (!readiness() || readiness()?.[this.store] === 'ready') repeat();
     }, this.delay);

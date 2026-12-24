@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { openActivationReview, publishActivation } from './desktop-decision-fixtures.mjs';
+import { assertFanCard, FAN_CARD_SCREENS, prepareFanCard, showFanCard } from './fan-card-fixtures.mjs';
 
 export const FIXED_NOW = '2026-06-30T12:05:00.000Z';
 export const MODES = ['light', 'dark'];
@@ -293,6 +294,10 @@ return [
     },
   },
   ...['loading', 'fresh', 'syncing', 'populated'].map((state) => ({ workspace: 'inbox', state, ready: heading('Inbox') })),
+  ...Object.entries(FAN_CARD_SCREENS).map(([name, ready]) => ({
+    workspace: 'inbox', state: 'populated', variant: `fan-${name}`, query: { workspace: 'inbox', stability: 'subjects' },
+    prepare: page => prepareFanCard(page, name), act: page => showFanCard(page, name), ready, assert: page => assertFanCard(page, name),
+  })),
   ...['loading', 'fresh', 'syncing', 'populated'].map((state) => ({
     workspace: 'settings',
     state,

@@ -141,6 +141,224 @@ def test_backfill_refills_after_terminal_work_with_a_sustained_live_backlog(fixt
         assert after[field] == state[field]
 
 
+def _add_fan_messages(database, state, fan, messages, *, coverage='pending', lane='backfill'):
+    """Add messages of one fan to the queue inventory and to the report that lists what is unread."""
+    with database.transaction() as db:
+        db.executemany(
+            'INSERT INTO nlp_sources(account_ref,source_ref,source_version,speaker_ref,'
+            'conversation_id,message_id,seen_epoch,lane) VALUES(?,?,?,?,?,?,?,?)',
+            [(state['account_ref'], source, 'version', fan, f'chat-{fan}', f'{fan}-{sent_at}', state['scan_epoch'], lane)
+             for source, sent_at in messages])
+        db.executemany(
+            "INSERT INTO nlp_report_sources VALUES(?,?,?,?,'version',?,?,'pending',?,0,NULL,NULL,10000000,'inbound',"
+            "'conversation',1,NULL,0,NULL,NULL)",
+            [(state['account_ref'], f'{fan}-{sent_at}', f'chat-{fan}', source, fan, float(sent_at), coverage)
+             for source, sent_at in messages])
+
+
+def _claims(store, count, *open_conversations):
+    claimed = []
+    for _ in range(count):
+        claim = store.claim(ACCOUNT, open_conversations=open_conversations)
+        claimed.append((claim.conversation_id, claim.message_id))
+        store.abandon(claim, 'unsupported_input')
+    return claimed
+
+
+def _references(first, count):
+    # A source reference carries no order in time.
+    return [(f'{first + (index * 37) % count:064x}', index) for index in range(count)]
+
+
+def test_an_open_fan_is_read_newest_first_from_behind_a_full_queue(fixture, monkeypatch):
+    monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 8)
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'backfill')
+    _add_fan_messages(database, state, 'fan', _references(2000, 20))
+    claimed = _claims(store, 40, 'chat-fan')
+    of_fan = [message for chat, message in claimed if chat == 'chat-fan']
+    assert of_fan == [f'fan-{index}' for index in reversed(range(20))]
+    # The others keep every second claim, and the queue stays within its limit.
+    assert [chat for chat, _ in claimed[:6]] == ['chat-fan', 'chat'] * 3
+    with database.read() as db:
+        assert db.execute("SELECT count(*) FROM nlp_jobs WHERE state IN ('pending','running')").fetchone()[0] <= 256
+
+
+def test_a_closed_chat_ends_the_priority_and_another_chat_takes_it(fixture):
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    _add_fan_messages(database, state, 'first', _references(2000, 40), lane='live')
+    _add_fan_messages(database, state, 'second', _references(3000, 40), lane='live')
+    assert 'chat-first' in dict(_claims(store, 2, 'chat-first'))
+    assert 'chat-first' not in dict(_claims(store, 8))
+    assert _claims(store, 2, 'chat-second')[0] == ('chat-second', 'second-39')
+    # A chat without a fan in the report changes nothing.
+    assert dict(_claims(store, 4, 'chat-unknown')).keys() == {'chat'}
+
+
+@pytest.mark.parametrize('waiting', [0, 1])
+def test_a_new_message_in_another_chat_keeps_its_place_while_a_fan_is_open(fixture, waiting):
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'backfill')
+    _add_fan_messages(database, state, 'fan', _references(2000, 100))
+    _claims(store, 6 + waiting, 'chat-fan')
+    _add_fan_messages(database, state, 'other', [(f'{4000:064x}', 0)], lane='live')
+    # The queue is full, so the message enters it when the next claim has made room.
+    assert ('chat-other', 'other-0') in _claims(store, 4, 'chat-fan')
+
+
+@pytest.mark.parametrize('lane', ['live', 'backfill'])
+def test_the_only_backfill_message_of_another_chat_keeps_its_turn_while_a_fan_is_open(fixture, lane):
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    _add_fan_messages(database, state, 'other', [(f'{2000:064x}', 0)])
+    _add_fan_messages(database, state, 'fan', _references(3000, 100), lane=lane)
+    # Every fourth claim is for the backfill, and the open fan takes one claim between each of them.
+    claimed = _claims(store, 8, 'chat-fan')
+    assert [chat for chat, _ in claimed] == ['chat-fan', 'chat', 'chat-fan', 'chat', 'chat-fan', 'chat', 'chat-fan', 'chat-other']
+
+
+def test_two_open_fans_take_turns(fixture):
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    _add_fan_messages(database, state, 'first', _references(2000, 10), lane='live')
+    _add_fan_messages(database, state, 'second', _references(3000, 2), lane='live')
+    claimed = _claims(store, 10, 'chat-first', 'chat-second')
+    assert claimed[::2] == [('chat-first', 'first-9'), ('chat-second', 'second-1'), ('chat-first', 'first-8'),
+                            ('chat-second', 'second-0'), ('chat-first', 'first-7')]
+
+
+def _add_report_rows(database, state, fan, times, *, coverage):
+    """Messages that the report knows and the queue has no work for."""
+    record = (1, "'result'", "'digest'") if coverage == 'complete' else (0, 'NULL', 'NULL')
+    status = 'record' if coverage == 'complete' else 'pending'
+    with database.transaction() as db:
+        db.executemany(
+            f"INSERT INTO nlp_report_sources VALUES(?,?,?,?,'version',?,?,'{status}','{coverage}',0,{record[1]},{record[2]},"
+            f"10000000,'inbound','conversation',1,NULL,{record[0]},NULL,NULL)",
+            [(state['account_ref'], f'{fan}-read-{sent_at}', f'chat-{fan}', f'read-{fan}-{sent_at}', fan, float(sent_at))
+             for sent_at in times])
+
+
+def test_a_message_that_arrives_goes_before_the_older_ones_that_are_still_being_looked_for(fixture, monkeypatch):
+    monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 8)
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    _add_report_rows(database, state, 'fan', range(100, 130), coverage='complete')
+    _add_fan_messages(database, state, 'fan', _references(2000, 5), lane='live')
+    # Each claim looks through eight messages, so the unread ones after thirty read ones come with the fourth.
+    assert _claims(store, 5, 'chat-fan')[2:] == [('chat', 'message-2'), ('chat-fan', 'fan-4'), ('chat', 'message-3')]
+    _add_fan_messages(database, state, 'fan', [(f'{3000:064x}', 200)], lane='live')
+    assert _claims(store, 3, 'chat-fan')[::2] == [('chat-fan', 'fan-200'), ('chat-fan', 'fan-3')]
+
+
+def test_older_unread_messages_get_their_turn_while_others_keep_arriving(fixture, monkeypatch):
+    monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 8)
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    _add_report_rows(database, state, 'fan', range(100, 130), coverage='complete')
+    _add_fan_messages(database, state, 'fan', _references(2000, 5), lane='live')
+    claimed = []
+    for index in range(8):
+        _add_report_rows(database, state, 'fan', [1000 + index], coverage='complete')
+        claimed += _claims(store, 1, 'chat-fan')
+    # They come with the fourth look, as in a chat where nothing arrives.
+    assert claimed[3] == ('chat-fan', 'fan-4') and claimed[5] == ('chat-fan', 'fan-3'), claimed
+
+
+@pytest.mark.parametrize('again', ['retry', 'expiry'])
+def test_a_message_that_is_unread_again_is_read_first_in_an_open_chat(fixture, again):
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    _add_fan_messages(database, state, 'fan', [(f'{2000:064x}', 5)], lane='live')
+    if again == 'retry':
+        # The first claim reads it, and the others find nothing unread in the open chat.
+        assert [chat for chat, _ in _claims(store, 4, 'chat-fan')] == ['chat-fan', 'chat', 'chat', 'chat']
+        assert store.retry(ACCOUNT, f'{2000:064x}')
+    else:
+        claim = store.claim(ACCOUNT, open_conversations=('chat-fan',))
+        store.clock = lambda: claim.expires_at
+    assert ('chat-fan', 'fan-5') in _claims(store, 2, 'chat-fan')
+
+
+@pytest.mark.parametrize('changed', ['queue', 'report'])
+def test_an_open_chat_with_nothing_to_read_is_looked_through_again_after_a_change(fixture, monkeypatch, changed):
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    ref = state['account_ref']
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    _add_report_rows(database, state, 'fan', range(100, 130), coverage='complete')
+    with database.transaction() as db:
+        db.execute("INSERT INTO nlp_queue_positions VALUES(?,'pair','selection','store',1,1,'token-1',1,0,'null','[]')", (ref,))
+        db.execute("INSERT INTO nlp_report_state VALUES(?,'first',1,'store','pair',1,'selected',NULL,NULL,0,0,0,0,'contract',"
+                   "'available',NULL,1,NULL,0,NULL,0,1,NULL,NULL)", (ref,))
+    assert dict(_claims(store, 2, 'chat-fan')).keys() == {'chat'}
+    next_unread, looks = store._next_unread, []
+    monkeypatch.setattr(store, '_next_unread', lambda *args: looks.append(next_unread(*args)) or looks[-1])
+    _add_fan_messages(database, state, 'fan', [(f'{2000:064x}', 5)], lane='live')
+    assert dict(_claims(store, 2, 'chat-fan')).keys() == {'chat'} and looks == [None, None]
+    with database.transaction() as db:
+        if changed == 'queue':
+            db.execute("UPDATE nlp_queue_positions SET source_token='token-2'")
+        else:
+            db.execute("UPDATE nlp_report_state SET publication_id='second'")
+    assert _claims(store, 1, 'chat-fan') == [('chat-fan', 'fan-5')]
+
+
+@pytest.mark.parametrize('claimable', [True, False])
+def test_finding_the_next_message_of_an_open_fan_costs_the_same_with_very_many_unread_ones(fixture, monkeypatch, claimable):
+    monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 400)
+    store = selected(fixture)
+    database, state = fixture.stores.database, store.state(ACCOUNT)
+    transaction, steps, work, settled = database.transaction, [0], [], []
+    _append_queue_sources(database, state, 0, 1024, 'live')
+    store.release(store.claim(ACCOUNT))
+
+    def progress():
+        steps[0] += 100
+        return 0
+
+    @contextmanager
+    def measured_transaction(*, connections=None):
+        with transaction() as db:
+            db.set_progress_handler(progress, 100)
+            try:
+                yield db
+            finally:
+                db.set_progress_handler(None, 0)
+
+    for start, stop in ((0, 400), (400, 2_000)):
+        times = range(-stop, -start)
+        if claimable:
+            _add_fan_messages(database, state, 'fan', [(f'{5000 - time:064x}', time) for time in times], lane='live')
+        else:
+            # The report still lists these as unread, and the queue has no work for them.
+            _add_report_rows(database, state, 'fan', times, coverage='pending')
+        with monkeypatch.context() as patch:
+            patch.setattr(database, 'transaction', measured_transaction)
+            measured = []
+            for _ in range(2 + stop // nlp_findings_store.OPEN_CONVERSATION_PAGE):
+                steps[0] = 0
+                claim = store.claim(ACCOUNT, open_conversations=('chat-fan',))
+                measured.append(steps[0])
+                store.release(claim)
+        work.append(max(measured))
+        settled.append(measured[-1])
+        store = FindingsStore(database)
+    assert work[1] <= work[0] + 1_000, work
+    if not claimable:
+        # Once nothing is unread, a claim no longer looks.
+        assert settled[1] <= settled[0] + 1_000 < work[0] - 1_000, (settled, work)
+
+
 def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture, tmp_path, monkeypatch):
     import shutil
     from pathlib import Path

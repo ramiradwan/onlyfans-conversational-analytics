@@ -29,8 +29,11 @@ class RecurringMentionsRequest(ReportRequest):
 
 
 class ConversationSubjectsRequest(QuestionRecord):
+    """One page of subjects, or the earlier messages of one subject from the cursor that the subject names."""
+
     request_version: Literal["analytics-findings-request.v1"]
     conversation_id: SourceId
+    subject_id: SubjectId | None = None
     expected_normalization_sha256: Sha256Digest | None = None
     row_cursor: Cursor | None = None
     row_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 20
@@ -39,6 +42,8 @@ class ConversationSubjectsRequest(QuestionRecord):
     def pinned_selection(self):
         if self.row_cursor is not None and self.expected_normalization_sha256 is None:
             raise ValueError("A paged report needs its original normalization.")
+        if self.subject_id is not None and self.row_cursor is None:
+            raise ValueError("Earlier messages of a subject need its cursor.")
         return self
 
 
@@ -161,13 +166,35 @@ class ConversationSubject(QuestionRecord):
     label: Annotated[str, Field(min_length=1, max_length=256)]
     occurrences: Count
     messages: Count
+    first_seen: Instant
     last_seen: Instant
     mentions: Annotated[tuple[ConversationSubjectMention, ...], Field(min_length=1, max_length=3)]
+    # Where the messages before these mentions begin.
+    earlier: Cursor | None
 
     @model_validator(mode="after")
     def coherent_counts(self):
         if not (1 <= self.messages <= self.occurrences and len(self.mentions) <= self.occurrences):
             raise ValueError("Invalid subject counts.")
+        if any(not self.first_seen <= mention.sent_at <= self.last_seen for mention in self.mentions):
+            raise ValueError("Invalid subject times.")
+        return self
+
+
+class ConversationReading(QuestionRecord):
+    """How far the messages of this fan have been read."""
+
+    complete: bool
+    unread: Count
+    # Counted only while more than a few messages are unread.
+    messages: Count | None
+    # The unread messages wait until the creator resumes the work.
+    paused: bool
+
+    @model_validator(mode="after")
+    def coherent_counts(self):
+        if self.complete and self.unread or self.messages is not None and self.unread > self.messages:
+            raise ValueError("Invalid message counts.")
         return self
 
 
@@ -198,4 +225,8 @@ class ConversationSubjectsReport(QuestionRecord):
     ] | None
     # The conversations that the subjects and counts cover.
     conversations: Annotated[tuple[SourceId, ...], Field(min_length=1)]
+    # Only the first page of the subjects has it.
+    reading: ConversationReading | None
+    # The subject with the highest count, when only one has it.
+    most_raised: SubjectId | None
     row_page: ReportPageWithoutTotal[ConversationSubject]

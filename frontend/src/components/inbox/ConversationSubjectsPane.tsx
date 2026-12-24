@@ -1,153 +1,98 @@
-
-import { Box, Button, Paper, Stack, Typography } from '@mui/material';
+import { Box } from '@mui/material';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { FanCard, FanNote, MoreButton, OpenedSubject, ReadingFoot, SubjectList, SubjectMessages } from './FanCard';
+import { keepPlaces, subjectName, wantedWords, withoutMessages } from './fanSubjects';
+import { useSavedWords, type SavedWords } from './useSavedWords';
 import {
-  createConversationSubjectsClient, refusedReport, type ConversationSubjectMention, type ConversationSubjectsReport,
+  createConversationSubjectsClient, refusedReport, type ConversationSubjectsPage, type ConversationSubjectsReport, type FanSubject,
 } from '../../analytics/conversationSubjects';
 import { FindingsClientError } from '../../analytics/findingsClient';
-import { reportPin, type FindingsPublication } from '../../analytics/findingsPublication';
-import { formatDateLabel } from '../../analytics/formatAnalytics';
-import { literalKey, subjectKey } from '../../analytics/literalsContract';
-import { evidenceKey, type EvidenceContext, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
-import { savedPhraseGroupingUnavailable } from '../../analytics/recurringMentions';
-import { useRenewedSource, useReportReset, useResultLayout, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
-import { contextFailure, messageUnavailable, QuestionApiError, quoteFailure } from '../../services/questionApi';
+import type { FindingsPublication } from '../../analytics/findingsPublication';
+import { useReportReset, useResultLayout, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
+import { quitAndOpen } from '../../services/startupCopy';
 import { readiness as startupReadiness, resultVersion } from '../../services/startupReadiness';
 import { analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
 import { ResultRead } from '../../store/resultRead';
-import { messagePreview } from '../../utils/sanitizeMessageHtml';
-import { MentionEvidenceDialog } from '../analytics/MentionEvidenceDialog';
-import { BoundedSummary } from '../ui/ReservedRegion';
 import { ResultSlot } from '../ui/ResultSlot';
-import { SubjectShapes } from '../ui/Skeletons';
-import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
+import { MessageShapes, SubjectShapes } from '../ui/Skeletons';
+import { WaitingWords } from '../ui/StartupStatus';
 
-type Subject = ConversationSubjectsReport['row_page']['items'][number];
 type Props = { account: string; conversationId: string; baseline: FindingsPublication | null;
-  readiness: AnalyticsStoreState['publicationStatus']; checkingAccess?: boolean };
-type SourceSelection = {
-  source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void;
-  sourceContext?: EvidenceContext; contextLoading?: boolean; contextError?: string;
-};
-type QuoteOrigin = { key: string; scrollTop: number; offset: number };
+  readiness: AnalyticsStoreState['publicationStatus'];
+  opened: string | null; onOpen: (subject: string | null) => void; onShowInChat: (words: SavedWords) => void };
 
-function quoteKey({ reference, next }: ConversationSubjectMention, control: 'phrase' | 'next') {
-  const { account_ref, conversation_ref, message_ref, span } = reference;
-  return JSON.stringify([account_ref, conversation_ref, message_ref, span?.start, span?.end,
-    control, control === 'next' ? next.reference?.message_ref : null]);
-}
-
-function quoteOrigin(button: HTMLButtonElement, key: string): QuoteOrigin {
-  const pane = button.closest<HTMLElement>('[data-reading-viewport]')!;
-  return {
-    key, scrollTop: pane.scrollTop, offset: button.getBoundingClientRect().top - pane.getBoundingClientRect().top,
-  };
-}
-
-const number = new Intl.NumberFormat();
-const nextStatus = {
-  none_yet: 'Nothing from you after this in this report',
-  not_within: 'Nothing from you in the next 20 messages',
-  unreadable: 'The next message from you could not be opened.',
-} as const;
-
-const unavailableStatus = {
-  participant_unavailable: 'The fan for this conversation could not be identified.',
-  no_saved_sources: 'No saved messages are available for this conversation.',
-  assessment_incomplete: 'Too few messages have been read to show what this fan mentioned.',
-  task_not_declared: savedPhraseGroupingUnavailable,
-  not_prepared: savedPhraseGroupingUnavailable,
-  capacity: savedPhraseGroupingUnavailable,
+const unavailableReason = {
+  participant_unavailable: 'The fan in this conversation couldn’t be identified.',
+  no_saved_sources: 'No messages are saved for this conversation.',
+  assessment_incomplete: 'Some of this fan’s messages haven’t been checked.',
+  task_not_declared: 'It isn’t available for this account.',
+  not_prepared: 'It hasn’t been worked out for this account yet.',
+  capacity: 'There wasn’t enough space to save the subjects.',
 } as const;
 
 function expired(report: ConversationSubjectsReport) {
   return report.expires_at !== null && Date.parse(report.expires_at) <= Date.now();
 }
 
-/** The same saved message has the same text in every report. */
-function previewKey({ message_ref, source_version_digest }: ReportEvidence) {
-  return message_ref + source_version_digest;
-}
+const places = (list: HTMLElement) => [...list.querySelectorAll<HTMLElement>('[data-subject], [data-mention]')];
+const placeName = ({ dataset }: HTMLElement) => dataset.subject ?? dataset.mention!;
 
-function sourceRefused(error: unknown) {
-  return error instanceof QuestionApiError && error.invalidatesReport;
-}
-
-export function FanReportCard({ children }: { children: React.ReactNode }) {
-  return <Paper component="section" aria-label="What this fan raised" elevation={0}
-    sx={{ p: 2, flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 1, fontVariantNumeric: 'tabular-nums' }}>
-    <Typography component="h2" variant="h6">What this fan raised</Typography>
-    <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gridTemplateRows: 'minmax(0, 1fr)', minHeight: 0 }}>
-      {children}
-    </Box>
-  </Paper>;
-}
-
-export function ConversationSubjectsPane({ account, conversationId, baseline, readiness, checkingAccess }: Props) {
+export function ConversationSubjectsPane({ account, conversationId, baseline, readiness, opened, onOpen, onShowInChat }: Props) {
   const client = useMemo(() => createConversationSubjectsClient(), []);
   const [repeats] = useState(() => new ResultRead('fan'));
-  // Without a report of the account there is nothing to read. A removal only renews it.
+  // Before the first report of the account there is nothing to read, and a new one is announced. A removal only renews it.
   const absent = !baseline && readiness !== 'renewing';
+  const unprepared = absent && readiness === 'unavailable';
   const newest = useResultLayout(baseline?.publication_id ?? null, '');
   const [report, setReport] = useState<ConversationSubjectsReport | null>(null);
-  const [subjects, setSubjects] = useState<Subject[]>([]);
+  // The day that the list is drawn for. It changes with the report, so the first tile keeps the message whose words were read.
+  const [now, setNow] = useState(() => new Date());
+  const [subjects, setSubjects] = useState<readonly FanSubject[]>([]);
+  // The newest order. The shown one waits while the creator is in the list.
+  const latest = useRef<readonly FanSubject[]>([]);
+  const [total, setTotal] = useState<number | null>(null);
+  const [nothing, setNothing] = useState(false);
   const [loading, setLoading] = useState(!absent);
   const [adding, setAdding] = useState(false);
+  // The subject whose messages have been read since it was opened. The list already has the words of one of them.
+  const [ready, setReady] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<'repeating' | 'final' | null>(null);
-  const [selection, setSelection] = useState<SourceSelection | null>(null);
-  const [refused, setRefused] = useState(false);
-  const [returnTo, setReturnTo] = useState<QuoteOrigin | null>(null);
-  const returnButton = useRef<HTMLButtonElement>(null);
-  const [following, setFollowing] = useState<ReadonlyMap<string, string>>(new Map());
-  const resolvedFollowing = useRef(new Set<string>());
   const pages = useRef(1);
+  const earlier = useRef(false);
   // A removal in any of these conversations concerns this fan.
   const chats = useRef<readonly string[]>([conversationId]);
   const scroll = useRef<HTMLDivElement>(null);
-  const anchor = useRef<{ label: string; top: number } | null>(null);
+  const anchor = useRef<{ place: string; top: number } | null>(null);
   const pending = useRef<AbortController | null>(null);
-  const quote = useRef<{ controller: AbortController; origin: QuoteOrigin } | null>(null);
-  const expanding = useRef<AbortController | null>(null);
-  const previews = useRef<AbortController | null>(null);
+  const pointer = useRef(false);
+  const back = useRef<HTMLButtonElement>(null);
+  const listTop = useRef<number | null>(null);
+  const openedNow = useRef(opened);
 
   const findings = useStartupState('findings');
+  const closed = useStartupState('fan') === 'unavailable';
   // A removal can take minutes, and the read is refused until it is over.
   const failure = error === 'repeating' && (report || findings === 'starting') ? null : error;
   const waiting = !report && !absent && !failure;
   const known = useResultLayout(report && true, false);
-  const { startup, blocked, renewing: returning } = useSavedResults('report', Boolean(report), waiting, 'findings', chats.current);
+  const { blocked, renewing: returning } = useSavedResults('report', Boolean(report), waiting, 'findings', chats.current);
   const renewing = returning || known && waiting && !blocked;
-  const reopenContext = useRef(false);
-  const dialog = useRenewedSource(selection && { ...selection, sourceLoading: !selection.source && !selection.sourceError },
-    report?.publication.publication_id, (renewing || loading) && !refused, (matches, { expanded }) => {
-      const origin = quote.current?.origin;
-      if (!origin || !report) return;
-      for (const row of subjects) for (const mention of row.mentions) {
-        const phrase = matches(mention.reference);
-        const reference = phrase ? mention.reference : mention.next.reference;
-        if (!reference || !matches(reference)) continue;
-        reopenContext.current = Boolean(expanded);
-        void openSource(reference, { ...origin, key: quoteKey(mention, phrase ? 'phrase' : 'next') }, phrase ? mention : undefined);
-        return;
-      }
-    }, () => chats.current);
-  const { withdraw } = dialog;
+
+  const { load, clear, attempt: wordsAttempt, wordsOf } = useSavedWords(client.evidence, refused);
   const clearReport = useCallback(() => {
-    withdraw();
     pending.current?.abort();
     pending.current = null;
-    quote.current?.controller.abort();
-    previews.current?.abort();
-    resolvedFollowing.current.clear();
     anchor.current = null;
+    latest.current = [];
+    clear();
     setReport(null);
     setSubjects([]);
-    setFollowing(new Map());
-    setSelection(null);
+    setTotal(null);
+    setNothing(false);
     setAdding(false);
-  }, [withdraw]);
+  }, [clear]);
 
   const readAgain = useCallback(() => setAttempt(previous => previous + 1), []);
   const renew = useCallback(() => {
@@ -160,49 +105,103 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   useReportReset(renew, () => chats.current);
 
   const repeatLater = useCallback((reason: unknown) => repeats.failed(reason, readAgain, () => setError('repeating')), [readAgain, repeats]);
+  function refused() {
+    clearReport();
+    setLoading(true);
+    repeatLater(refusedReport());
+  }
 
-  // Reads all loaded pages, or continues a shown report from its own cursor.
-  function read(shown: ConversationSubjectsReport | null = null) {
+  const inside = () => pointer.current || Boolean(scroll.current?.querySelector(':focus-visible'));
+  const find = (rows: readonly FanSubject[]) => rows.findIndex(row => subjectName(row) === openedNow.current);
+
+  // Reads all loaded pages, or continues a shown report from its own cursor. The repeat after a missing message has fresh references,
+  // and what still misses its message then leaves the card.
+  function read(shown: ConversationSubjectsReport | null = null, repeat = false) {
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     const started = resultVersion('findings');
+    const oldest = latest.current[find(latest.current)]?.mentions.at(-1);
     setLoading(true);
-    setError(last => last === 'final' ? null : last);
     void repeats.run(controller, async () => {
-      let page = shown;
-      let count = shown ? pages.current - 1 : 0;
-      const rows = shown ? [...subjects] : [];
       // The service only looks for removals in the conversations of its own page.
       const covered = new Set(shown ? chats.current : []);
-      do {
-        page = await client.read({ account, conversationId, rowCursor: page?.row_page.next_cursor,
-          normalization: page?.normalization_sha256 }, controller.signal);
-        rows.push(...page.row_page.items);
-        page.conversations.forEach(id => covered.add(id));
-        count++;
-      } while (count < pages.current && page.row_page.next_cursor);
-      if (new Set(rows.map(row => row.subject_id)).size !== rows.length) throw new Error('The subject page changed.');
+      const next = async (position: { rowCursor?: string | null; subjectId?: number }) => {
+        const part = await client.read({ account, conversationId, ...position, normalization: last?.normalization_sha256 }, controller.signal);
+        part.conversations.forEach(id => covered.add(id));
+        return part;
+      };
+      // New subjects can move the shown ones to a later page.
+      const names = new Set([...latest.current.map(subjectName), openedNow.current]);
+      const absent = new Set(shown ? [] : names);
+      absent.delete(null);
+      const parts: ConversationSubjectsPage[] = [];
+      const before = shown ? pages.current - Number(!earlier.current) : 0;
+      let last: ConversationSubjectsPage | null = shown;
+      while (!last || last.row_page.next_cursor && (before + parts.length < pages.current || absent.size)) {
+        last = await next({ rowCursor: last?.row_page.next_cursor });
+        last.row_page.items.forEach(row => absent.delete(subjectName(row)));
+        parts.push(last);
+      }
+      // Of a page that is only read for them, the rows below the last one wait for "Show more".
+      const items = (some: typeof parts) => some.flatMap(part => part.row_page.items);
+      const found = items(parts);
+      const end = Math.max(items(parts.slice(0, pages.current - before)).length, 1 + found.findLastIndex(row => names.has(subjectName(row))));
+      const whole = parts.filter((_, at) => items(parts.slice(0, at + 1)).length <= end);
+      const page = { ...whole.at(-1) ?? shown!, reading: (shown ?? parts[0]).reading! };
+      const rows = shown ? [...latest.current] : [];
+      const known = new Set(rows.map(row => row.subject_id));
+      rows.push(...found.slice(0, end).filter(row => !known.has(row.subject_id)));
+      const index = find(rows);
+      const kept = (row: FanSubject) => !oldest || row.mentions.some(mention => mention.reference.message_ref === oldest.reference.message_ref)
+        || Date.parse(row.mentions.at(-1)!.sent_at) < Date.parse(oldest.sent_at);
+      for (let row = rows[index], more = earlier.current; row?.earlier && (more || !kept(row)); more = false) {
+        const { row_page: { items: [part] } } = await next({ subjectId: row.subject_id, rowCursor: row.earlier });
+        rows[index] = row = { ...row, mentions: [...row.mentions, ...part.mentions], earlier: part.earlier };
+      }
+      if (new Set(rows.map(row => row.subject_id)).size !== rows.length
+        || index >= 0 && new Set(rows[index].mentions.map(mention => mention.reference.message_ref)).size !== rows[index].mentions.length) {
+        throw new Error('The subject page changed.');
+      }
+      return { page, count: before + whole.length, covered, rows, now: new Date() };
+    }).then(async result => {
+      const { page, covered, now } = result;
+      // The list appears with its words, or without them when their read failed. The shown list can ask in between.
+      while (!controller.signal.aborted) {
+        const { rows } = result;
+        const first = [rows, ...(openedNow.current === null && inside() ? [keepPlaces(subjects, rows, subjectName)] : [])].flatMap(list => list.slice(0, 1));
+        const missing = await load(wantedWords(first, rows[find(rows)] ?? null, page.reading.complete, now));
+        if (missing?.size) {
+          if (!repeat) {
+            if (pending.current === controller) read(null, true);
+            break;
+          }
+          result.rows = withoutMessages(rows, missing);
+          void analyticsStoreActions.refreshFindings();
+        } else if (missing || openedNow.current !== null) break;
+      }
       if (expired(page) || resultVersion('findings', [...covered]) > started) throw refusedReport();
-      return { page, count, covered, rows: page.availability === 'available' ? rows : [] };
-    }).then(({ page, count, covered, rows }) => {
+      return result;
+    }).then(({ page, count, covered, rows, now }) => {
       if (pending.current !== controller) return;
       pending.current = null;
       repeats.reset();
       const node = scroll.current;
-      if (node && node.scrollTop > 0) {
-        const first = [...node.querySelectorAll<HTMLElement>('[data-subject]')].find(row =>
-          row.getBoundingClientRect().bottom > node.getBoundingClientRect().top);
-        if (first) anchor.current = { label: first.dataset.subject!, top: first.getBoundingClientRect().top };
+      if (node && (node.scrollTop > 0 || openedNow.current && inside())) {
+        const first = places(node).find(row => row.getBoundingClientRect().bottom > node.getBoundingClientRect().top);
+        if (first) anchor.current = { place: placeName(first), top: first.getBoundingClientRect().top };
       }
+      const { unread, messages } = page.reading;
+      const held = !openedNow.current && inside();
       pages.current = count;
+      earlier.current = false;
       chats.current = [...covered];
-      if (page.publication.publication_id !== report?.publication.publication_id) {
-        quote.current?.controller.abort();
-        setSelection(null);
-      }
+      latest.current = rows;
       setReport(page);
-      setSubjects(rows);
+      setNow(now);
+      setSubjects(last => held ? keepPlaces(last, rows, subjectName) : rows);
+      setTotal(last => messages ?? (unread ? last : null));
+      setNothing(last => page.availability === 'available' ? !rows.length && page.reading.complete : last && unread > 0 && !messages);
       setError(null);
       setAdding(false);
       setLoading(false);
@@ -213,10 +212,11 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
       if (!repeatLater(reason)) {
         clearReport();
         pages.current = 1;
+        earlier.current = false;
         setError('final');
         setLoading(false);
         void analyticsStoreActions.refreshFindings();
-      } else if (refusedRead) {
+      } else if (refusedRead || repeat) {
         clearReport();
         // The removal can be over before its refusal arrives.
         if (findings === 'starting' && startupReadiness()?.findings === 'ready') readAgain();
@@ -239,35 +239,21 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   }, [absent, account, attempt, clearReport, client, conversationId, newest, repeats]);
 
   useEffect(() => { if (findings === 'ready' && repeats.retrying) readAgain(); }, [findings, readAgain, repeats]);
-  useEffect(() => () => {
-    repeats.reset();
-    quote.current?.controller.abort();
-  }, [repeats]);
+  useEffect(() => () => repeats.reset(), [repeats]);
+  useEffect(() => {
+    if (failure !== 'final') return;
+    const timer = setTimeout(readAgain, 30_000);
+    return () => clearTimeout(timer);
+  }, [attempt, failure, readAgain]);
 
   useLayoutEffect(() => {
     const node = scroll.current;
     const saved = anchor.current;
     anchor.current = null;
     if (!node || !saved) return;
-    const row = [...node.querySelectorAll<HTMLElement>('[data-subject]')].find(item => item.dataset.subject === saved.label);
+    const row = places(node).find(item => placeName(item) === saved.place);
     if (row) node.scrollTop += row.getBoundingClientRect().top - saved.top;
   }, [subjects]);
-
-  useLayoutEffect(() => {
-    const pane = scroll.current;
-    if (!returnTo || !pane) return;
-    const active = document.activeElement;
-    const canFocus = active === document.body || active === pane;
-    if (loading) {
-      if (canFocus) pane.focus({ preventScroll: true });
-      return;
-    }
-    const target = returnButton.current;
-    pane.scrollTop = returnTo.scrollTop;
-    if (target) pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - returnTo.offset;
-    if (canFocus) (target ?? pane).focus({ preventScroll: true });
-    setReturnTo(null);
-  }, [returnTo, loading]);
 
   useLayoutEffect(() => {
     const expiry = report?.expires_at;
@@ -285,181 +271,92 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
     return () => { active = false; clearTimeout(timer); };
   }, [renew, report]);
 
+  const index = subjects.findIndex(row => subjectName(row) === opened);
+  const subject = index < 0 ? null : subjects[index];
   useEffect(() => {
-    const controller = new AbortController();
-    previews.current = controller;
-    const seen = new Set<string>();
-    void (async () => {
-      for (const row of subjects) {
-        for (const mention of row.mentions) {
-          if (controller.signal.aborted) return;
-          const ref = mention.next.reference;
-          if (!ref) continue;
-          const key = previewKey(ref);
-          if (seen.has(key) || resolvedFollowing.current.has(key)) continue;
-          seen.add(key);
-          try {
-            const source = await client.evidence(ref, controller.signal);
-            if (!controller.signal.aborted && source.direction === 'outbound') {
-              resolvedFollowing.current.add(key);
-              const preview = messagePreview(source.text).slice(0, 256) || 'This message has no text.';
-              setFollowing(previous => new Map(previous).set(key, preview));
-            }
-          } catch (failure) {
-            if (controller.signal.aborted) return;
-            if (failure instanceof QuestionApiError && failure.missingEvidence) {
-              // A missing reply alone does not establish that the report changed.
-              await analyticsStoreActions.refreshFindings();
-            } else if (sourceRefused(failure)) {
-              clearReport();
-              setLoading(true);
-              repeatLater(refusedReport());
-            }
-          }
-        }
-      }
-    })();
-    return () => controller.abort();
-  }, [clearReport, client, repeatLater, subjects]);
+    if (report) void load(wantedWords(subjects.slice(0, 1), subject, report.reading.complete, now)).then(missing => {
+      if (missing?.size) {
+        if (!pending.current) read(null, true);
+      } else if (missing) setReady(opened);
+    });
+  }, [findings, load, now, opened, report, subject, subjects, wordsAttempt]);
+  // Without its messages, an opened subject leaves the list.
+  useLayoutEffect(() => {
+    if (opened === null || !report || subject || loading) return;
+    // The focus only follows when it was in the card.
+    const focused = document.activeElement;
+    if (focused !== document.body && !scroll.current?.contains(focused)) listTop.current = null;
+    onOpen(null);
+  }, [loading, onOpen, opened, report, subject]);
 
-  function showMore() {
+  // The focus and the place in the list come back with it.
+  useLayoutEffect(() => {
+    const last = openedNow.current;
+    openedNow.current = opened;
+    const node = scroll.current;
+    if (!node || listTop.current === null) return;
+    if (opened !== null) {
+      node.scrollTop = 0;
+      back.current?.focus({ preventScroll: true });
+      return;
+    }
+    node.scrollTop = listTop.current;
+    listTop.current = null;
+    (places(node).find(item => placeName(item) === last)?.querySelector('button') ?? node).focus({ preventScroll: true });
+  }, [opened]);
+
+  const settle = () => setSubjects(latest.current);
+  function open(name: string) {
+    listTop.current = scroll.current?.scrollTop ?? 0;
+    onOpen(name);
+  }
+  function showList() {
+    listTop.current ??= 0;
+    settle();
+    onOpen(null);
+  }
+  function more(messages: boolean) {
     if (adding) return;
-    pages.current += 1;
+    if (messages) earlier.current = true;
+    else pages.current += 1;
     setAdding(true);
     read(report);
   }
 
-  function refuse() {
-    setRefused(true);
-    renew();
-  }
-
-  async function openSource(reference: ReportEvidence, origin: QuoteOrigin, mention?: ConversationSubjectMention, retried = false) {
-    if (!report || loading) {
-      if (loading) { quote.current = { controller: new AbortController(), origin }; dialog.defer(reference); }
-      return;
-    }
-    quote.current?.controller.abort();
-    const controller = new AbortController();
-    quote.current = { controller, origin };
-    setSelection({ source: null, sourceError: null });
-    try {
-      const source = await client.evidence(reference, controller.signal);
-      const span = source.browser_span;
-      if (mention ? source.direction !== 'inbound' || !span
-        || literalKey(source.text.slice(span.start, span.end)) !== mention.literal_key : source.direction !== 'outbound') {
-        throw new Error('The saved message changed.');
-      }
-      if (!controller.signal.aborted) setSelection({ source, sourceError: null });
-    } catch (failure) {
-      if (controller.signal.aborted) return;
-      if (sourceRefused(failure)) refuse();
-      else setSelection({ source: null, ...quoteFailure(failure, retried ? undefined : () => { if (!controller.signal.aborted) void openSource(reference, origin, mention, true); }) });
-    }
-  }
-
-  async function showContext() {
-    if (!quote.current) return;
-    const { controller } = quote.current;
-    const source = selection?.source;
-    if (controller.signal.aborted || expanding.current === controller
-      || !source || selection.sourceContext || !report || !('report_publication' in source.reference)) return;
-    expanding.current = controller;
-    setSelection({ source, sourceError: null, contextLoading: true });
-    try {
-      // An earlier page can have the publication before the last removal of another fan.
-      const request = { reference: source.reference, ...reportPin({ publication_id: source.reference.report_publication }), before: 5, after: 5 };
-      const sourceContext = await client.context(request, source, controller.signal);
-      if (!controller.signal.aborted) setSelection({ source, sourceError: null, sourceContext });
-    } catch (failure) {
-      if (controller.signal.aborted) return;
-      if (sourceRefused(failure)) refuse();
-      else {
-        setSelection({ source, sourceError: null, ...contextFailure(failure) });
-      }
-    } finally {
-      if (expanding.current === controller) expanding.current = null;
-    }
-  }
-
-  useEffect(() => {
-    if (selection?.source && reopenContext.current) {
-      reopenContext.current = false;
-      void showContext();
-    }
-  }, [selection]);
-
-  async function retry() {
-    await analyticsStoreActions.refreshFindings();
-    if (!absent) renew();
-  }
-
-  const start = report?.effective_window.start;
-  const status = failure ? 'We couldn’t open this fan’s mentions.' + (failure === 'repeating' ? ' The app keeps trying.' : '')
-    : report?.unavailable_reason ? unavailableStatus[report.unavailable_reason]
-      : checkingAccess ? 'Checking report access…'
-      : absent ? readiness === 'unavailable' ? savedPhraseGroupingUnavailable : 'This fills in once your report is ready.'
-        : waiting ? 'Finding mentions…' : '';
-  return <FanReportCard>
-    {startup && <StartupStatus message={startup} variant="body2" sx={{ gridArea: '1 / 1' }} />}
-    <Box ref={scroll} tabIndex={-1} data-reading-viewport aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
-      sx={{ gridArea: '1 / 1', minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', visibility: startup ? 'hidden' : 'visible' }}>
-      <WaitingWords renewing={renewing}>Finding mentions…</WaitingWords>
-      <Typography role="status" variant="body2">{renewing ? '' : status}</Typography>
-      {/* The first two lines stay free for the words. */}
-      <ResultSlot empty={renewing} placeholder={<Box sx={{ position: 'sticky', top: 0, pt: '3rem' }}><SubjectShapes /></Box>}>
-      {(failure === 'final' || absent && readiness === 'unavailable') &&
-        <Button size="small" onClick={() => void retry()}>Try again</Button>}
-      {waiting && <SubjectShapes />}
-      {subjects.map(row => <Stack data-subject={subjectKey(row.label)} key={row.subject_id} spacing={0.5} sx={{ mb: 1 }}>
-        <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.label}</Typography>
-        <Typography variant="body2" color="text.secondary">
-          {number.format(row.occurrences)} {row.occurrences === 1 ? 'time' : 'times'} · last {formatDateLabel(row.last_seen)}
-        </Typography>
-        <Box component="ul" sx={{ listStyle: 'none', p: 0, m: 0 }}>
-          {row.mentions.map((mention, index) => {
-            const { state, reference: ref } = mention.next;
-            const phraseKey = quoteKey(mention, 'phrase');
-            const nextKey = quoteKey(mention, 'next');
-            const preview = ref && following.get(previewKey(ref));
-            return <Box component="li" key={evidenceKey(mention.reference)} sx={{ minWidth: 0, mb: 1 }}>
-              <Button size="small" aria-label={`${mention.literal_key} · ${formatDateLabel(mention.sent_at)} · Quote ${index + 1}`} sx={{ textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxWidth: '100%' }}
-                data-result-key={phraseKey} ref={returnTo?.key === phraseKey ? returnButton : undefined}
-                onClick={event => void openSource(mention.reference, quoteOrigin(event.currentTarget, phraseKey), mention)}>
-                {mention.literal_key} · {formatDateLabel(mention.sent_at)}
-              </Button>
-              {ref ? <>
-                <Button size="small" aria-label={`Next from you after ${mention.literal_key} · Quote ${index + 1}`}
-                  data-result-key={nextKey} ref={returnTo?.key === nextKey ? returnButton : undefined}
-                  onClick={event => void openSource(ref, quoteOrigin(event.currentTarget, nextKey))}>Next from you</Button>
-                <Typography variant="body2" noWrap sx={{ height: '1.25rem', px: 0.5 }}>
-                  {preview && <BoundedSummary text={preview} maximum={80} />}
-                </Typography>
-              </> : <Typography variant="body2" sx={{ px: 0.5 }}>{nextStatus[state]}</Typography>}
-            </Box>;
-          })}
+  const reading = total !== null && report ? { read: total - report.reading.unread, total } : null;
+  const trouble = closed ? quitAndOpen : failure && 'The app keeps trying.';
+  const unfinished = report?.unavailable_reason === 'assessment_incomplete' && report.reading.unread > 0;
+  const paused = report !== null && report.reading.paused && report.reading.unread > 0;
+  const shapes = !trouble && !subjects.length && !nothing && !unprepared && !paused && (!report?.unavailable_reason || unfinished);
+  const messages = subject && { ...subject, mentions: subject.mentions.filter(({ reference }) => ready === opened && wordsOf(reference)) };
+  // An opened subject also takes the place of the title, so its area is a new one and not the moved list.
+  return <FanCard title={opened === null || Boolean(trouble)}>
+    <Box key={String(opened === null)} ref={scroll} tabIndex={-1} data-reading-viewport aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
+      onPointerEnter={() => { pointer.current = true; }} onPointerLeave={() => { pointer.current = false; if (!inside()) settle(); }}
+      onBlur={event => { if (!pointer.current && !event.currentTarget.contains(event.relatedTarget)) settle(); }}
+      sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pl: 1.25, pt: messages ? 0 : 1.25, '&:focus-visible': { outline: 'none' } }}>
+      <WaitingWords renewing={renewing || shapes && !reading} sx={{ transform: 'translate(18px, 14px)' }}>Finding what this fan raised…</WaitingWords>
+      <ResultSlot empty={renewing} placeholder={<Box sx={{ position: 'sticky', top: 0, pt: messages ? 1.25 : 0 }}><SubjectShapes /></Box>}>
+        <Box role="status">
+          {trouble ? <FanNote>{trouble}</FanNote>
+            : nothing ? <FanNote quiet title="Nothing raised yet">Subjects show up here as this fan raises them.</FanNote>
+              : unprepared ? <FanNote title="Nothing to show yet">What this fan raises shows up here once the app has checked their messages.</FanNote>
+                : paused && !subjects.length ? <FanNote title="Reading was paused">To continue, go to Settings.</FanNote>
+                  : report?.unavailable_reason && !shapes && <FanNote>{unavailableReason[report.unavailable_reason]}</FanNote>}
         </Box>
-      </Stack>)}
-      {report?.availability === 'available' && start && (
-        subjects.length === 0 ? <Typography variant="body2">Nothing found in messages read since {formatDateLabel(start)}</Typography>
-          : <Typography variant="body2" color="text.secondary">Covers messages since {formatDateLabel(start)}</Typography>
-      )}
-      {report?.row_page.has_more && <Button disabled={adding} onClick={showMore}>{adding ? 'Loading…' : 'Show more'}</Button>}
+        {shapes && <SubjectShapes />}
+        {messages ? <>
+          <OpenedSubject row={messages} index={index} back={back} onBack={showList} />
+          <Box sx={{ p: '12px 6px 16px', '& > ul + button': { mt: 1.25 } }}>
+            {messages.mentions.length ? <SubjectMessages mentions={messages.mentions} wordsOf={wordsOf} onShow={onShowInChat} /> : <MessageShapes />}
+            {messages.earlier && messages.mentions.length > 0 && <MoreButton loading={adding} onClick={() => more(true)}>Show earlier messages</MoreButton>}
+          </Box>
+        </> : report && subjects.length > 0 && <>
+          <SubjectList rows={subjects} report={report} now={now} wordsOf={wordsOf} onOpen={open} />
+          {report.row_page.has_more && <MoreButton loading={adding} onClick={() => more(false)}>Show more</MoreButton>}
+        </>}
       </ResultSlot>
     </Box>
-    <MentionEvidenceDialog conversations={chats.current} state={{ ...selection, ...dialog.display,
-      sourceError: refused ? messageUnavailable : selection?.sourceError ?? null }}
-    actions={{ showContext, closeSource: () => {
-      dialog.cancel();
-      reopenContext.current = false;
-      quote.current?.controller.abort();
-      setSelection(null);
-      if (refused) setRefused(false);
-    } }}
-    onExited={() => {
-      if (!quote.current || selection || refused) return;
-      setReturnTo(quote.current.origin);
-      quote.current = null;
-    }} />
-  </FanReportCard>;
+    {reading && <ReadingFoot {...reading} paused={paused} found={subjects.length > 0} />}
+  </FanCard>;
 }

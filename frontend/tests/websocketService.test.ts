@@ -769,6 +769,30 @@ it('repairs a missed window replacement at the requested place without replaying
   } finally { service.disconnect(); stop(); check.mockRestore(); }
 });
 
+it('says which conversation is on the screen, and when there is none', async () => {
+  const { sockets, service } = harness();
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
+    { headers: { 'X-Bridge-Binding': 'boot.scope' } }));
+  const stop = startReadiness(vi.fn(), 'boot.scope');
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    service.setInboxWindow({ selected: null, shown: 'first' });
+    service.connect();
+    const [socket] = sockets;
+    socket.open();
+    const position = () => JSON.parse(socket.sent.at(-1)!).payload.window;
+    expect(position()).toMatchObject({ shown: 'first' });
+    const accept = fixture('bridge.session');
+    accept.payload.binding = 'boot.scope';
+    socket.receive(accept);
+    const sent = socket.sent.length;
+    service.setInboxWindow({ shown: 'first' });
+    expect(socket.sent).toHaveLength(sent);
+    service.setInboxWindow({ shown: null });
+    expect(position()).toMatchObject({ selected: null, shown: null });
+  } finally { service.disconnect(); stop(); }
+});
+
 it('keeps selection changes between the opening request and session acceptance', async () => {
   const { sockets, service } = harness();
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },

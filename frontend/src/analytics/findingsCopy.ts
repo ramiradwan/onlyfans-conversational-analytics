@@ -85,6 +85,8 @@ export function countBasis(direction: FindingsDirection, task: FindingsTask) {
   };
 }
 
+export const pausedWithResults = 'Reading was paused. To read the rest, go to Settings.';
+
 export function countingLine({ direction, processing_mode }: FindingsResponse, task: FindingsTask) {
   const { availability, complete_messages: c, eligible_messages: e, pending_messages: w } = task;
   const paused = availability === 'pending' && processing_mode === 'paused';
@@ -99,7 +101,7 @@ export function countingLine({ direction, processing_mode }: FindingsResponse, t
     : w ? n(w) + ' ' + noun(direction, w) + (w === 1 ? ' is' : ' are') + ' waiting to be read.'
       : paused ? 'No messages have been read in full yet.' : 'Messages are still being found.';
   const status = paused
-    ? c ? 'Reading was paused. To read the rest, go to Settings.' : 'Reading was paused. To read them, go to Settings.'
+    ? c ? pausedWithResults : 'Reading was paused. To read them, go to Settings.'
     : 'To pause reading, go to Settings.';
   return { icon: paused ? 'pause' : 'clock', text, status };
 }

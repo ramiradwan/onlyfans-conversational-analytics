@@ -154,6 +154,7 @@ class BridgeBinding:
     view_revision: int | None = None
     data_revision: int | None = None
     window: dict = field(default_factory=dict)
+    shown: str | None = None
     parent_session_id: str | None = None
     ended: bool = False
     pairing_revision: int | None = None
@@ -938,6 +939,13 @@ class InMemoryTransportManager:
                     await binding.websocket.close(code=1008, reason="unauthorized")
         except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
             pass
+
+    def open_conversations(self, creator_account_id: str) -> tuple[str, ...]:
+        """Return the conversations that connected browsers show for this account."""
+        return tuple(sorted({
+            binding.shown for binding in tuple(self.bridges.values())
+            if binding.creator_account_id == creator_account_id and binding.shown
+        }))
 
     async def disconnect_bridge(self, connection_id: UUID) -> None:
         binding = self.bridges.pop(connection_id, None)

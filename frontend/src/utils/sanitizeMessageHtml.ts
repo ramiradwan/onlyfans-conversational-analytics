@@ -20,7 +20,7 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   }
 });
 
-export function sanitizeMessageHtml(rawText: string): string {
+function sanitize(rawText: string): string {
   return DOMPurify.sanitize(rawText, {
     ALLOWED_TAGS,
     ALLOWED_ATTR,
@@ -33,8 +33,29 @@ export function sanitizeMessageHtml(rawText: string): string {
   });
 }
 
-export function messagePreview(rawText: string): string {
+function parse(html: string): HTMLTemplateElement {
   const template = document.createElement('template');
-  template.innerHTML = sanitizeMessageHtml(rawText).replace(/<\/?(?:br|p|ul|ol|li)\b[^>]*>/giu, ' ');
-  return (template.content.textContent ?? '').replace(/\s+/gu, ' ').trim();
+  template.innerHTML = html;
+  return template;
+}
+
+// Private-use characters stand for the ends of a phrase until the text around it is sanitized.
+const PHRASE_ENDS = /[\u{E000}\u{E001}]/gu;
+// Whole tags match first, so a phrase inside one is passed over.
+const TAG_OR_PHRASE = /<(?:[^>"]|"[^"]*")*>|\u{E000}([^<]*)\u{E001}/gu;
+
+/** With a phrase, its place in the text gets a mark element, unless that changes the text or crosses a tag. */
+export function sanitizeMessageHtml(rawText: string, phrase?: { start: number; end: number } | null): string {
+  const text = sanitize(rawText);
+  if (!phrase) return text;
+  const { start, end } = phrase;
+  const marked = parse(sanitize(rawText.slice(0, start) + String.fromCodePoint(0xe000) + rawText.slice(start, end)
+    + String.fromCodePoint(0xe001) + rawText.slice(end))).innerHTML;
+  if (marked.replace(PHRASE_ENDS, '') !== parse(text).innerHTML) return text;
+  return marked.replace(TAG_OR_PHRASE, (part, words?: string) => words === undefined ? part : `<mark>${words}</mark>`).replace(PHRASE_ENDS, '');
+}
+
+export function messagePreview(rawText: string): string {
+  const { content } = parse(sanitizeMessageHtml(rawText).replace(/<\/?(?:br|p|ul|ol|li)\b[^>]*>/giu, ' '));
+  return (content.textContent ?? '').replace(/\s+/gu, ' ').trim();
 }

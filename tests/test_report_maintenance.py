@@ -3315,7 +3315,9 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
 
     assert EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT == 128
     messages = [
-        ('chat-a', 'target', 'fan-1', 'ping ping ping', 60, 'inbound', False),
+        ('chat-a', 'target', 'fan-1', 'ping ping', 60, 'inbound', False),
+        ('chat-a', 'target-2', 'fan-1', 'ping', 60.3, 'inbound', False),
+        ('chat-a', 'target-3', 'fan-1', 'ping', 60.6, 'inbound', False),
         ('chat-a', 'prior', 'fan-1', 'synthetic', 61, 'inbound', False),
     ]
     messages.extend(('chat-a', f'next-{i}', ACCOUNT if i == 21 else 'fan-1', 'synthetic', 60 - i,
@@ -3369,6 +3371,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
 
     steps = {}
     page_steps = {}
+    earlier_steps = {}
     continuation_steps = {}
     previous = len(messages)
     for size in sizes:
@@ -3405,16 +3408,26 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
                 patch.setattr(nlp_report_read, 'bounded_sql', measured_bounds)
                 response = client.get(CONVERSATION_SUBJECTS, params=params)
             assert response.status_code == 200
-            row, = response.json()['row_page']['items']
+            report = response.json()
+            row, = report['row_page']['items']
             mentions = row['mentions']
-            assert response.json()['row_page']['has_more']
-        assert len(vm_steps) == 6
-        page_steps[size] = sum(vm_steps)
+            assert report['row_page']['has_more'] and row['earlier'] is None
+            assert report['reading'] == {'complete': True, 'unread': 0, 'messages': None, 'paused': False}
+            assert len(vm_steps) == 6
+            page_steps[size] = sum(vm_steps)
+            assert len(full_reads) == 3 * 21
+            assert len(timestamp_work) == 3 and max(timestamp_work) <= 128
         assert len(mentions) == 3 and all(mention['next']['state'] == 'not_within' for mention in mentions)
-        assert len(full_reads) == 3 * 21
-        assert len(timestamp_work) == 3 and max(timestamp_work) <= 128
+        with projection.read() as db:
+            # The other subject is in every added message of this fan.
+            subject = report_account, fan, filler_subject
+            newest = next(recurring_mentions._mentions(db, *subject))
+            (earlier, first), earlier_steps[size] = _measured_sqlite(db, lambda: (
+                list(recurring_mentions._mentions(db, *subject, (newest['sent_at'], newest['message_id']))),
+                recurring_mentions._first_seen(db, *subject)))
+            assert len(earlier) == 3 and first == newest['sent_at']
         print(f'Complete page size={size}: {page_steps[size]} VM steps across six snapshots, '
-              f'{len(full_reads)} full reads, {max(timestamp_work)} timestamp work units per mention')
+              f'{earlier_steps[size]} for three earlier messages')
 
         database = ProjectionsDatabase(tmp_path / f'fan-subjects-{size}.sqlite3')
         with database.transaction() as db:
@@ -3478,6 +3491,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
             assert resumed[0][0]['subject_id'] == new_subject and resumed[0][0]['last_seen'] == float(size)
 
     assert max(page_steps.values()) <= 1.25 * min(page_steps.values())
+    assert max(earlier_steps.values()) <= 1.25 * min(earlier_steps.values())
     for label, measured in (('first', steps), ('continuation', continuation_steps)):
         for limit in (1, 20):
             small, large = (measured[size, limit] for size in sizes)

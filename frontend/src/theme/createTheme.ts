@@ -61,6 +61,7 @@ function buildPalette(scheme: SchemeTokens, contrastThreshold: number): PaletteO
       avatar: scheme.surface.avatar,
       trust: scheme.surface.trust,
       segment: scheme.surface.segment,
+      recency: scheme.surface.recency,
       error: scheme.surface.error, metric: scheme.surface.metric,
     },
     communication: scheme.communication,

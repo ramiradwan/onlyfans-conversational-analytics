@@ -17,6 +17,7 @@ from app.nlp.profiles import read_profile
 
 MAX_SOURCES = 4096
 MAX_PENDING = 256
+OPEN_CONVERSATION_PAGE = 1_000
 PAGE_SIZE = 64
 MAX_JOB_SECONDS = 120
 MAX_RECORD_STORAGE = 256 * 1024 * 1024
@@ -103,6 +104,8 @@ def require_erasure_idle(db, ref, *, scoped=False):
 class FindingsStore:
     def __init__(self, database, *, clock=time.time, source=None):
         self.database, self.clock, self.source = database, clock, source
+        # How far the open conversations have been looked through, and how often one of them was read first.
+        self._open, self._open_claims, self._open_first = {}, 0, False
 
     def selection_token(self, account_id):
         with self.database.read() as db:
@@ -284,6 +287,8 @@ class FindingsStore:
                 "WHERE account_ref=? AND source_ref=? AND state IN ('done','abandoned') "
                 "AND integrity_reason IS NULL",(ref,source_ref)).rowcount
             if changed:
+                # The message is unread again, also in an open conversation that has been looked through.
+                self._open.clear()
                 db.execute('UPDATE nlp_accounts SET queue_epoch=queue_epoch+1 WHERE account_ref=?',(ref,))
             return bool(changed)
 
@@ -415,15 +420,90 @@ class FindingsStore:
         missing = db.execute('SELECT s.* FROM nlp_sources s INDEXED BY nlp_sources_unqueued '
             'WHERE account_ref=? AND seen_epoch=? AND has_job=0 '
             'ORDER BY lane DESC,source_ref LIMIT ?',(ref,state['scan_epoch'],max(0,MAX_PENDING-pending))).fetchall()
-        db.executemany("INSERT INTO nlp_jobs(account_ref,source_ref,source_version,selection_epoch,admission_epoch,state,lane) VALUES(?,?,?,?,?,'pending',?)",
-            [(ref,r['source_ref'],r['source_version'],state['selection_epoch'],state['admission_epoch'],r['lane']) for r in missing])
+        self._queue(db, ref, state, missing)
 
     def has_pending_work(self, account_id, *, connections=None):
         with self.database.read(connections=connections) as db:
             return db.execute("SELECT 1 FROM nlp_jobs INDEXED BY nlp_jobs_active_lane WHERE account_ref=? "
                               "AND state IN ('pending','running') LIMIT 1", (account_ref(account_id),)).fetchone() is not None
 
-    def claim(self, account_id, *, deadline_seconds=MAX_JOB_SECONDS, connections=None):
+    def _open_source(self, db, ref, state, conversations):
+        """Queue the newest unread message of an open conversation. Several open conversations take turns."""
+        cut = tuple(db.execute(
+            'SELECT (SELECT publication_id FROM nlp_report_state WHERE account_ref=?),'
+            '(SELECT source_token||sweep||receipts FROM nlp_queue_positions WHERE account_ref=?)', (ref, ref)).fetchone())
+        keys = [(ref, state['selection_epoch'], state['scan_epoch'], conversation) for conversation in conversations]
+        self._open = {key: self._open[key] for key in keys if key in self._open}
+        for index in range(len(keys)):
+            row = self._next_unread(db, keys[(self._open_claims + index) % len(keys)], cut)
+            if row is not None:
+                if not row['has_job']:
+                    self._make_room(db, ref)
+                    self._queue(db, ref, state, [row])
+                return row['source_ref']
+        return None
+
+    def _next_unread(self, db, key, cut):
+        """Look through a bounded number of messages, from the newest or from where the last look ended."""
+        ref, _, scan_epoch, conversation = key
+
+        def message(place, offset=0):
+            found = db.execute(
+                'SELECT sent_at,message_id FROM nlp_report_sources INDEXED BY nlp_report_sources_conversation '
+                'WHERE account_ref=? AND conversation_id=? AND (sent_at,message_id)<=(?,?) '
+                'ORDER BY sent_at DESC,message_id DESC LIMIT 1 OFFSET ?', (ref, conversation, *place, offset)).fetchone()
+            return found and tuple(found)
+
+        def unread(top, end):
+            return db.execute(
+                'SELECT r.sent_at,r.message_id,s.source_ref,s.source_version,s.lane,s.has_job '
+                'FROM nlp_report_sources r INDEXED BY nlp_report_sources_conversation '
+                'CROSS JOIN nlp_sources s ON s.account_ref=r.account_ref AND s.source_ref=r.source_ref '
+                'LEFT JOIN nlp_jobs j ON j.account_ref=s.account_ref AND j.source_ref=s.source_ref '
+                'WHERE r.account_ref=? AND r.conversation_id=? AND (r.sent_at,r.message_id)<=(?,?) '
+                'AND (r.sent_at,r.message_id)>(?,?) AND r.participant=1 '
+                "AND r.coverage='pending' AND s.seen_epoch=? AND (s.has_job=0 OR j.state='pending') "
+                'ORDER BY r.sent_at DESC,r.message_id DESC LIMIT 1',
+                (ref, conversation, *top, *(end or (float('-inf'), '')), scan_epoch)).fetchone()
+
+        started, newest, place = self._open.get(key, (None, None, None))
+        if place is None and started == cut:
+            # Nothing was unread, and neither the queue nor the report has changed since.
+            return None
+        top = message((float('inf'), ''))
+        if top and place and top != newest and (message(top, OPEN_CONVERSATION_PAGE) or newest) <= newest:
+            # What arrived on top comes first, and then the look goes on from its place.
+            row = unread(top, newest)
+            if row is not None:
+                return row
+            newest = top
+        if place is None or top != newest:
+            started, newest, place = cut, top, top
+        row = None
+        if place is not None:
+            end = message(place, OPEN_CONVERSATION_PAGE)
+            row = unread(place, end)
+            place = end if row is None else tuple(row)[:2]
+        self._open[key] = started, newest, place
+        return row
+
+    @staticmethod
+    def _make_room(db, ref):
+        waiting = dict(db.execute("SELECT lane,count(*) FROM nlp_jobs INDEXED BY nlp_jobs_active_lane WHERE account_ref=? "
+                                  "AND state IN ('pending','running') GROUP BY lane", (ref,)).fetchall())
+        if sum(waiting.values()) >= MAX_PENDING:
+            # The last waiting message of a lane keeps its place.
+            lane = 'backfill' if waiting.get('backfill', 0) > 1 else 'live'
+            db.execute("DELETE FROM nlp_jobs WHERE account_ref=? AND source_ref=(SELECT source_ref FROM nlp_jobs "
+                       "INDEXED BY nlp_jobs_active_lane WHERE account_ref=? AND lane=? AND state IN ('pending','running') "
+                       "ORDER BY source_ref DESC LIMIT 1)", (ref, ref, lane))
+
+    @staticmethod
+    def _queue(db, ref, state, rows):
+        db.executemany("INSERT INTO nlp_jobs(account_ref,source_ref,source_version,selection_epoch,admission_epoch,state,lane) VALUES(?,?,?,?,?,'pending',?)",
+            [(ref,r['source_ref'],r['source_version'],state['selection_epoch'],state['admission_epoch'],r['lane']) for r in rows])
+
+    def claim(self, account_id, *, deadline_seconds=MAX_JOB_SECONDS, connections=None, open_conversations=()):
         if not 1 <= deadline_seconds <= MAX_JOB_SECONDS:
             raise ValueError('nlp_deadline_invalid')
         ref, now = account_ref(account_id), self.clock()
@@ -447,16 +527,21 @@ class FindingsStore:
                                (ref,)).fetchone()
             if state is None or state['mode'] != 'enabled':
                 return None
+            # An open conversation takes every other claim. The rest keep their own order between them.
+            first = None if self._open_first or not open_conversations else self._open_source(db, ref, state, open_conversations)
+            self._open_first = first is not None
+            self._open_claims += self._open_first
             lane = 'backfill' if state['live_claims'] >= 3 else 'live'
             row = db.execute("SELECT j.*,s.conversation_id,s.message_id FROM nlp_jobs j INDEXED BY nlp_jobs_pending_source CROSS JOIN nlp_sources s USING(account_ref,source_ref) "
-                "WHERE j.account_ref=? AND j.state='pending' ORDER BY (j.lane=? ) DESC,j.source_ref LIMIT 1",(ref,lane)).fetchone()
+                "WHERE j.account_ref=? AND j.state='pending' ORDER BY (j.source_ref IS ?) DESC,(j.lane=? ) DESC,j.source_ref LIMIT 1",(ref,first,lane)).fetchone()
             if row is None:
                 return None
             owner = uuid4().hex
             db.execute("UPDATE nlp_jobs SET state='running',owner=?,expires_at=?,admission_epoch=? WHERE account_ref=? AND source_ref=?",
                 (owner,now+deadline_seconds,state['admission_epoch'],ref,row['source_ref']))
-            db.execute('UPDATE nlp_accounts SET live_claims=? WHERE account_ref=?',
-                (state['live_claims']+1 if row['lane']=='live' else 0,ref))
+            if first is None:
+                db.execute('UPDATE nlp_accounts SET live_claims=? WHERE account_ref=?',
+                    (state['live_claims']+1 if row['lane']=='live' else 0,ref))
             return Claim(ref,row['source_ref'],row['source_version'],state['selection_epoch'],state['admission_epoch'],
                 owner,row['conversation_id'],row['message_id'],now+deadline_seconds)
 

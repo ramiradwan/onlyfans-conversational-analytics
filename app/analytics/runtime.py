@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Literal
+from typing import Callable, Literal
 
 from app.analytics.errors import (
     ProjectionCoordinatorClosed,
@@ -60,6 +60,7 @@ class _DefaultRuntimeConfiguration:
     canonical_database: CanonicalSQLite | None = None
     dependencies: DependencyConfiguration | None = None
     require_startup_validation: bool = False
+    open_conversations: Callable[[str], tuple[str, ...]] | None = None
 
 
 _RUNTIMES: dict[int, AnalyticsRuntime] = {}
@@ -102,6 +103,7 @@ def configure_default_analytics_runtime(
     findings_navigation: NavigationRegistry | None = None,
     dependencies: DependencyConfiguration | None = None,
     require_startup_validation: bool = False,
+    open_conversations: Callable[[str], tuple[str, ...]] | None = None,
 ) -> AnalyticsRuntime:
     """Configure the default runtime from bootstrap-owned dependencies."""
 
@@ -131,6 +133,7 @@ def configure_default_analytics_runtime(
         findings_navigation=findings_navigation,
         dependencies=dependencies,
         require_startup_validation=require_startup_validation,
+        open_conversations=open_conversations,
     )
     global _DEFAULT_CONFIGURATION, _STARTUP_TASK, _STARTUP_TASK_SOURCE_KEY
     with _RUNTIME_LOCK:
@@ -220,7 +223,8 @@ def _runtime_for_source_locked(
                 from app.analytics.licensed_pipeline import _auth_store
                 from app.security.analysis_authorization import require_cached_analysis_run
                 require_cached_analysis_run(_auth_store(str(settings.auth_database_path.resolve())), account)
-        findings = FindingsRuntime(source, pipeline, configuration.findings, authorize)
+        findings = FindingsRuntime(source, pipeline, configuration.findings, authorize,
+                                   open_conversations=configuration.open_conversations)
     runtime = AnalyticsRuntime(
         source=source,
         pipeline=pipeline,

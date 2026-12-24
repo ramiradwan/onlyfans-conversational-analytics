@@ -1355,6 +1355,35 @@ async def test_overlapping_reads_of_a_paged_window_end_with_the_newer_one(tmp_pa
     assert len(revisions) == 2 and revisions[0] < revisions[1]
 
 
+@pytest.mark.asyncio
+async def test_a_conversation_is_open_while_a_connected_browser_of_its_account_shows_it(tmp_path, monkeypatch):
+    import app.main as main
+    from app.transport.manager import InMemoryTransportManager
+    repo = _open(tmp_path)
+    commit_seed(repo, messages=[raw_message("initial")])
+    manager = InMemoryTransportManager(repo)
+
+    class Socket:
+        async def send_text(self, raw):
+            pass
+
+    monkeypatch.setattr(main.bridge_store, "value", None)
+    assert main._open_conversations(ACCOUNT) == ()
+    monkeypatch.setattr(main.bridge_store, "value", manager)
+    assert main._open_conversations(ACCOUNT) == ()
+    first, second = [await manager.bind_bridge(Socket(), principal_id="reader", creator_account_id=ACCOUNT,
+                                               bridge_session_id=uuid4(), capabilities=[]) for _ in range(2)]
+    first.shown = "chat-1"
+    assert main._open_conversations(ACCOUNT) == ("chat-1",)
+    assert main._open_conversations("another-account") == ()
+    second.shown = "chat-2"
+    assert main._open_conversations(ACCOUNT) == ("chat-1", "chat-2")
+    first.shown = None
+    assert main._open_conversations(ACCOUNT) == ("chat-2",)
+    await manager.disconnect_bridge(second.connection_id)
+    assert main._open_conversations(ACCOUNT) == ()
+
+
 def test_inbox_search_combines_changed_keys_and_unread(tmp_path, monkeypatch):
     from app.persistence.history import InboxSearch
     repo = _open(tmp_path)

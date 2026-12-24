@@ -39,6 +39,7 @@ export function ActiveConversation() {
         messageState={messageState}
         onLoadOlder={noOp}
         onReloadLatest={noOp}
+        onRetry={noOp}
       />
     </Box>
   );
@@ -54,6 +55,7 @@ export function NoSelection() {
         messageState={null}
         onLoadOlder={noOp}
         onReloadLatest={noOp}
+        onRetry={noOp}
       />
     </Box>
   );
@@ -69,6 +71,7 @@ export function Loading() {
         messageState={null}
         onLoadOlder={noOp}
         onReloadLatest={noOp}
+        onRetry={noOp}
       />
     </Box>
   );

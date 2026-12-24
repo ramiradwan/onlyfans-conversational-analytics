@@ -75,9 +75,10 @@ class _EnrollmentRunner:
 
 
 class FindingsRuntime:
-    def __init__(self, source, pipeline, configuration, authorize):
+    def __init__(self, source, pipeline, configuration, authorize, *, open_conversations=None):
         require_findings_execution()
         self.source, self.pipeline = source, pipeline
+        self._open_conversations = open_conversations or (lambda account: ())
         self.configuration, self.authorize_account = configuration, authorize
         self._stop = threading.Event()
         self._wake = asyncio.Event()
@@ -324,6 +325,7 @@ class FindingsRuntime:
             entry = _EnrollmentRunner(key, binding, runner)
             runner.authorize = lambda account, connections=None: self._authorize_enrollment(entry, account, connections=connections)
             runner.source_committed = self._source_committed
+            runner.open_conversations = self._open_conversations
             self._enrollments[account] = entry
         else:
             entry.binding = binding
