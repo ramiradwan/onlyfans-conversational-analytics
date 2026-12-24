@@ -138,7 +138,7 @@ return [
     },
   },
   ...Object.entries({ normal: 'Fans talk most about Custom requests', reading: 'So far, fans talk most about Custom requests',
-    partly: 'Fans talk most about Custom requests', empty: 'No topics found in these messages', failed: 'Insights aren’t available right now.' })
+    partly: 'Fans talk most about Custom requests', empty: 'No topics found in these messages', failed: 'Insights aren’t available right now. The app keeps trying.' })
     .map(([state, name]) => ({ workspace: 'findings', state, query: { stability: 'findings' },
       viewports: ['desktop', 'narrow', 'narrow-2x'], prepare: page => prepareFindings(page),
       ready: page => state === 'failed' ? page.getByText(name, { exact: true }) : page.getByRole('heading', { name, exact: true }),

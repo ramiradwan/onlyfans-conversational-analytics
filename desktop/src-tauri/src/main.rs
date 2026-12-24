@@ -391,6 +391,7 @@ fn main() {
         stopped: AtomicBool::new(false),
         quitting: AtomicBool::new(false),
         update_check_active: AtomicBool::new(false),
+        start_phase: std::sync::Mutex::new(("starting", false)),
         servicing_cancel: std::sync::Mutex::new(None),
         engine_acquisition: engine_acquisition::Owner::new(data.clone()),
         release,
@@ -475,6 +476,7 @@ fn main() {
                     .on_page_load(move |window, page| {
                         if page.event() == tauri::webview::PageLoadEvent::Finished {
                             unlock.present_unlock(&window, page.url());
+                            host::refresh_start_phase(tauri::Manager::app_handle(&window), &unlock);
                         }
                     })
                     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)

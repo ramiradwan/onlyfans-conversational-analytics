@@ -42,6 +42,8 @@ export function FindingsFixture({ kind = 'synthetic', pending = false }: { kind?
     read: async (request) => {
       if (pending) throw new FindingsClientError('building', labels.waiting);
       if (scenario.current === 'failed') throw new FindingsClientError('error', labels.unavailable);
+      // A failure that the app does not repeat by itself.
+      if (scenario.current === 'refused') throw new FindingsClientError('error', labels.unavailable, false);
       if (scenario.current === 'loading') return new Promise(() => {});
       if (kind === 'synthetic') return parseGroupedFindings(await topicStory(request, scenario.current), request);
       return parseFindings(wire, { ...request, direction: 'all', evidence_limit: wire.evidence_page.limit });

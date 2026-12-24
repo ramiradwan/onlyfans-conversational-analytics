@@ -36,11 +36,11 @@ test('retained data recovery and terminal support fit the title column with nati
   const source = await readFile(new URL('startup-help.js', desktop), 'utf8');
   const windowFrame = await readFile(new URL('window-frame.js', desktop), 'utf8');
   const shell = Object.fromEntries(await Promise.all([
-    'index.html', 'data-recovery.html', 'unavailable.html', 'shell.css',
+    'index.html', 'data-recovery.html', 'unavailable.html', 'shell.css', 'start-line.js',
     'onboarding-theme.css', 'inter-latin-opsz-normal.woff2',
   ].map(async name => ['/' + name, {
     body: await readFile(new URL('shell/' + name, desktop)),
-    contentType: { '.html': 'text/html', '.css': 'text/css', '.woff2': 'font/woff2' }[extname(name)],
+    contentType: { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.woff2': 'font/woff2' }[extname(name)],
   }])));
   const staticAssets = await onboardingStaticAssets();
   const fixtures = await onboardingStaticFixtures();
@@ -282,11 +282,11 @@ test('native startup documents expose settled copy and preserve native semantics
 test('native startup first paint uses local assets and fits narrow 2x viewports in both schemes', async () => {
   const root = resolve(fileURLToPath(new URL('../../desktop/shell/', import.meta.url)));
   const seen = [];
-  const types = { '.html': 'text/html', '.css': 'text/css', '.woff2': 'font/woff2' };
+  const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.woff2': 'font/woff2' };
   const server = createServer(async (request, response) => {
     seen.push(request.url);
     const name = request.url?.slice(1) ?? '';
-    if (!['index.html', 'unavailable.html', 'data-recovery.html', 'shell.css', 'onboarding-theme.css', 'inter-latin-opsz-normal.woff2'].includes(name)) {
+    if (!['index.html', 'unavailable.html', 'data-recovery.html', 'shell.css', 'start-line.js', 'onboarding-theme.css', 'inter-latin-opsz-normal.woff2'].includes(name)) {
       response.writeHead(404).end(); return;
     }
     response.setHeader('content-type', types[extname(name)]);
@@ -372,6 +372,135 @@ test('native startup first paint uses local assets and fits narrow 2x viewports 
     await browser.close();
     await new Promise(done => server.close(done));
   }
+});
+
+test('the waiting window names a longer step in place and says nothing extra for a short one', async () => {
+  const root = new URL('../../desktop/shell/', import.meta.url);
+  const config = JSON.parse(await readFile(new URL('../../desktop/src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
+  const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.woff2': 'font/woff2' };
+  const general = 'Getting things ready on this computer…';
+  const screenshots = process.env.OFCA_START_LINE_SCREENSHOTS;
+  if (screenshots) await mkdir(screenshots, { recursive: true });
+  const browser = await chromium.launch();
+  try {
+    for (const scheme of ['light', 'dark']) {
+      // The window is at least 640 px wide. 390 px shows that the lines have room to spare.
+      for (const viewport of [{ width: 390, height: 640 }, { width: 640, height: 480 }, { width: 1180, height: 800 }]) {
+        const context = await browser.newContext({ colorScheme: scheme, viewport });
+        const page = await context.newPage();
+        await page.clock.install({ time: 0 });
+        await page.addInitScript(() => customElements.define('desktop-window-controls', class extends HTMLElement {}));
+        await page.route('http://tauri.localhost/**', async route => {
+          const name = new URL(route.request().url()).pathname.slice(1);
+          await route.fulfill({ contentType: types[extname(name)], body: await readFile(new URL(name, root)),
+            headers: { 'content-security-policy': config.app.security.csp } });
+        });
+        const errors = [];
+        page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+        page.on('pageerror', error => errors.push(String(error)));
+        await page.goto('http://tauri.localhost/index.html', { waitUntil: 'networkidle' });
+        await page.evaluate(() => document.fonts.ready);
+        const line = page.locator('.status-line [role="status"]');
+        // From here the page's time moves only when the test moves it.
+        await page.clock.pauseAt(600_000);
+        const box = () => page.evaluate(() => {
+          const range = document.createRange();
+          range.selectNodeContents(document.querySelector('.status-line [role="status"]'));
+          return { rows: new Set([...range.getClientRects()].map(rect => rect.top)).size,
+            boxes: ['.startup-card', '.status-line', '.status-icon', 'h1']
+              .map(selector => JSON.stringify(document.querySelector(selector).getBoundingClientRect())) };
+        });
+        // The host's own script (`Host::start_phase_script`), which checks its document for itself.
+        const report = (phase, updated = false) => page.evaluate(
+          `if(['http://tauri.localhost/index.html','http://tauri.localhost/'].includes(location.href))`
+          + `window.dispatchEvent(new CustomEvent('desktop-start-phase',{detail:{phase:'${phase}',updated:${updated}}}))`);
+        const said = [];
+        const still = await box();
+        assert.equal(still.rows, 1);
+        const shot = async name => {
+          said.push(await line.textContent());
+          assert.deepEqual(await box(), still, `${name}: one row, and nothing moves when the line changes`);
+          if (screenshots) await page.screenshot({ path: join(screenshots, `window-${name}-${scheme}-${viewport.width}.png`) });
+        };
+        await shot('general');
+        // A start without an update: no phase lasts two seconds, and the line never changes.
+        for (const phase of ['starting', 'checking', 'validating']) {
+          await report(phase);
+          await page.clock.runFor(1900);
+          assert.equal(await line.textContent(), general, phase);
+        }
+        await page.clock.runFor(60_000);
+        assert.equal(await line.textContent(), general, 'a start without an update names no step after its check');
+        // A start with a long check and an update.
+        await report('starting');
+        await report('checking');
+        await page.clock.runFor(1999);
+        assert.equal(await line.textContent(), general);
+        await page.clock.runFor(1);
+        await shot('checking');
+        await report('checkpointing', true);
+        assert.equal(await line.textContent(), said.at(-1), 'a line stays for its second');
+        await page.clock.runFor(1000);
+        assert.equal(await line.textContent(), general);
+        await page.clock.runFor(1000);
+        await shot('checkpointing');
+        await report('migrating', true);
+        await page.clock.runFor(2000);
+        await shot('migrating');
+        await report('migrating', true);
+        await page.clock.runFor(300_000);
+        assert.equal(await line.textContent(), said.at(-1), 'a heartbeat keeps the line');
+        await report('validating', true);
+        await page.clock.runFor(2000);
+        await shot('finishing');
+        await report('ready-to-check-listener', true);
+        await page.clock.runFor(1000);
+        assert.equal(await line.textContent(), general);
+        // An unknown name changes nothing.
+        await report('authorized', true);
+        await page.clock.runFor(5000);
+        assert.equal(await line.textContent(), general);
+        assert.deepEqual(said, [general, 'Checking your saved data…', 'Saving a copy before the update…',
+          'Updating your saved data…', 'Finishing the update…']);
+        // The update and its end can arrive in one read, and a document can load after them.
+        await report('validating', true);
+        await page.clock.runFor(2000);
+        assert.equal(await line.textContent(), 'Finishing the update…');
+        // The same step ends and begins again within the line's second: the line stays, and stays on.
+        await report('starting');
+        await page.clock.runFor(1000);
+        await report('checking');
+        await page.clock.runFor(2000);
+        assert.equal(await line.textContent(), 'Checking your saved data…');
+        await page.clock.runFor(100);
+        await report('starting');
+        await page.clock.runFor(200);
+        await report('checking');
+        // At the end of the line's second, just before the step's second run is two seconds old, and after it.
+        for (const ms of [700, 1299, 5000]) {
+          await page.clock.runFor(ms);
+          assert.equal(await line.textContent(), 'Checking your saved data…', `repeated step after ${ms} ms more`);
+        }
+        // The system clock has no part in it.
+        await report('starting');
+        await page.clock.runFor(1000);
+        await report('checking');
+        await page.evaluate(() => { Date.now = () => 8.64e15; });
+        await report('checking');
+        await page.clock.runFor(1999);
+        assert.equal(await line.textContent(), general);
+        await page.clock.runFor(1);
+        assert.equal(await line.textContent(), 'Checking your saved data…');
+        await report('starting');
+        await page.clock.runFor(1000);
+        assert.deepEqual(await box(), still, 'nothing moves when the line changes');
+        assert.equal(await line.getAttribute('aria-live'), 'polite');
+        for (const text of said) assert.doesNotMatch(text, /database|migrat|integrity|validat|retention|engine|report|safe|worry|;|Try again/i);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    }
+  } finally { await browser.close(); }
 });
 
 test('native onboarding primitives render under the shell CSP', async () => {

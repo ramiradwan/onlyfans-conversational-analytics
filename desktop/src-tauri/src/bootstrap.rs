@@ -61,6 +61,7 @@ pub struct Supervisor {
     phase_started: Instant,
     last_seen: Instant,
     phase: Phase,
+    updated: bool,
     sequence: u32,
     total_bytes: usize,
     buffer: Vec<u8>,
@@ -72,6 +73,7 @@ impl Supervisor {
             phase_started: now,
             last_seen: now,
             phase: Phase::Starting,
+            updated: false,
             sequence: 0,
             total_bytes: 0,
             buffer: Vec::new(),
@@ -114,6 +116,7 @@ impl Supervisor {
                 self.phase_started = now;
             }
             self.phase = frame.phase;
+            self.updated |= matches!(self.phase, Phase::Checkpointing | Phase::Migrating);
             if self.phase == Phase::RecoveryRequired {
                 return Err("child_recovery_required");
             }
@@ -122,6 +125,20 @@ impl Supervisor {
     }
     pub fn ready(&self) -> bool {
         self.phase == Phase::ReadyToCheckListener
+    }
+    /// For the status line of the waiting window only: the phase by its wire name, and
+    /// whether this start has included an update. Frames read together keep that fact.
+    pub fn display(&self) -> (&'static str, bool) {
+        let name = match self.phase {
+            Phase::Starting => "starting",
+            Phase::Checking => "checking",
+            Phase::Checkpointing => "checkpointing",
+            Phase::Migrating => "migrating",
+            Phase::Validating => "validating",
+            Phase::ReadyToCheckListener => "ready-to-check-listener",
+            Phase::RecoveryRequired => "recovery-required",
+        };
+        (name, self.updated)
     }
     pub fn shutdown_receipt(&self) -> Result<ShutdownReceipt, &'static str> {
         if !self.ready() || !self.buffer.is_empty() {
@@ -291,6 +308,29 @@ mod tests {
         assert!(status.ready());
         // This object only reports readiness for the separate listener checks.
         assert_eq!(status.sequence, 6);
+    }
+    #[test]
+    fn display_follows_the_frames_and_keeps_that_a_start_included_an_update() {
+        let now = Instant::now();
+        let mut status = Supervisor::new(now);
+        assert_eq!(status.display(), ("starting", false));
+        let trace = include_str!("../../../shared/bootstrap-status/happy.ndjson");
+        for line in trace.lines() {
+            status.receive(format!("{line}\n").as_bytes(), now).unwrap();
+            let (name, updated) = status.display();
+            assert!(line.contains(&format!("\"phase\":\"{name}\"")));
+            assert_eq!(updated, status.phase >= Phase::Checkpointing);
+        }
+        assert_eq!(status.display(), ("ready-to-check-listener", true));
+        // Frames that arrive in one read keep the update, and a start without one never has it.
+        let mut together = Supervisor::new(now);
+        let frames = [frame(1, "starting"), frame(2, "migrating"), frame(3, "validating")].concat();
+        together.receive(&frames, now).unwrap();
+        assert_eq!(together.display(), ("validating", true));
+        let mut plain = Supervisor::new(now);
+        let frames = [frame(1, "starting"), frame(2, "checking"), frame(3, "validating")].concat();
+        plain.receive(&frames, now).unwrap();
+        assert_eq!(plain.display(), ("validating", false));
     }
     fn frame(seq: u32, phase: &str) -> Vec<u8> {
         format!("{{\"schema\":\"ofca-bootstrap-status/v1\",\"seq\":{seq},\"phase\":\"{phase}\",\"reason\":null}}\n").into_bytes()

@@ -4,6 +4,7 @@ import logging
 import asyncio
 import os
 import time
+from contextlib import nullcontext
 from functools import lru_cache, partial
 from importlib import import_module
 from threading import Event
@@ -44,7 +45,9 @@ from app.bootstrap import (
 from app.core.broadcast import broadcast
 from app.core.config import settings
 from app.core.customer_release import resolve_hosted_api_origin
-from app.core.readiness import listeners as readiness_listeners, readiness_changed
+from app.core.readiness import (
+    STORES, listeners as readiness_listeners, readiness_changed, startup_step, startup_steps,
+)
 from app.core.resource_paths import resource_path
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
 from app.persistence.history import ProjectionReplayPending
@@ -337,11 +340,21 @@ async def start_optional_dependencies():
             logger.warning('nlp_dependency_event reason_code=startup_unavailable')
 
 
+# The step a file's check is reported as, and the stores that wait for it.
+_CHECK_STEPS = {
+    "canonical.sqlite3": ("messages_check", STORES),
+    "projections.sqlite3": ("inbox_check", ("inbox",)),
+    "analytics-projections.sqlite3": ("analytics_check", ("findings", "analytics")),
+}
+
+
 async def _check_retained_store(name: str):
     checks = getattr(app.state, "retained_history_checks", {})
     check = checks.get(name)
     if check is not None:
-        await asyncio.to_thread(check)
+        step, stores = _CHECK_STEPS[name]
+        with startup_step(step, *stores):
+            await asyncio.to_thread(check)
 
 
 def _signing_parameter_owner():
@@ -474,10 +487,12 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
                 manager = new_transport(repositories)
                 manager.browser_task_advertised = transport_manager.browser_task_advertised
                 app.state.history_transport = manager
-                for account in await asyncio.to_thread(manager.projection.pending_accounts):
-                    if cancel.is_set():
-                        return
-                    await manager.project_committed_state(account)
+                behind = await asyncio.to_thread(manager.projection.pending_accounts)
+                with startup_step("inbox_update", "inbox") if behind else nullcontext():
+                    for account in behind:
+                        if cancel.is_set():
+                            return
+                        await manager.project_committed_state(account)
                 await manager.start()
                 if not cancel.is_set():
                     bridge_store.value = manager
@@ -634,7 +649,7 @@ async def startup_readiness(
     request: Request,
     response: Response,
     policy: RuntimePolicy = Depends(get_authenticated_account_session),
-) -> dict[Literal["inbox", "findings", "analytics", "removals"], StartupStoreState | int]:
+) -> dict[Literal["inbox", "findings", "analytics", "removals", "steps"], StartupStoreState | int | dict[str, str]]:
     from app.api.security import bridge_binding
     account = account_bound_to_session(policy, None)
     if request.method == "HEAD":
@@ -659,6 +674,13 @@ def _store_states(account):
 
 
 async def store_readiness(account, last=None):
+    """The states, and under `steps` the startup work that a starting store waits for."""
+    states = await _store_readiness(account, last)
+    steps = startup_steps(states)
+    return dict(states, steps=steps) if steps else states
+
+
+async def _store_readiness(account, last=None):
     """Pending or failed work leaves a saved analysis ready while it answers a summary read.
 
     A watcher passes one `last` dict for its connection. A deletion ends a ready state in it, so

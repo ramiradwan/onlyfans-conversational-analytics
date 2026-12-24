@@ -420,7 +420,7 @@ describe('TaskFindings', () => {
       await act(async () => release());
       await act(async () => vi.advanceTimersByTimeAsync(12500));
     } finally { vi.useRealTimers(); }
-    await screen.findByText('Insights aren’t available right now.');
+    await screen.findByText('Insights aren’t available right now. The app keeps trying.');
     expect(screen.queryByRole('list')).toBeNull();
     expect(screen.queryByText('Phrases in messages')).toBeNull();
   });
@@ -814,23 +814,60 @@ describe('TaskFindings', () => {
       && rule.cssText.includes('scaleX(1)'))).toBe(true);
   });
 
-  it('offers retry after twelve seconds of failed first reads', async () => {
-    const read = vi.fn(async () => { throw new FindingsClientError('error', 'Text analysis results could not be loaded.'); });
+  it('ends the retries of a read that succeeds, in the state as well', async () => {
+    let fail = true;
+    const read = vi.fn(async (request: FindingsRequest) => {
+      if (fail) throw new FindingsClientError('error', '');
+      return parseFindings(findingsResponse(request), request);
+    });
+    vi.useFakeTimers();
+    try {
+      setup({ read });
+      await act(async () => vi.advanceTimersByTimeAsync(12000));
+      expect(store.getState().retrying).toBe(true);
+      expect(screen.getByText('Insights aren’t available right now. The app keeps trying.')).toBeTruthy();
+      fail = false;
+      await act(async () => vi.advanceTimersByTimeAsync(30000));
+      expect(store.getState()).toMatchObject({ status: 'ready', retrying: false });
+      expect(screen.queryByText(/Insights aren’t available/)).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])('has no button while the lookup of the saved analysis repeats by itself: %s', repeating => {
+    render(<ThemeProvider theme={theme}><TaskFindings baseline={null} publicationFailed={repeating}
+      transport={{ subscribe: () => () => undefined, getState: () => ({ ...context(), connection: 'connected' as const }) }} /></ThemeProvider>);
+    expect(screen.getByText('Insights aren’t available right now.' + (repeating ? ' The app keeps trying.' : ''))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
+  it('says that the app keeps trying, without a button, while it repeats a failed first read', async () => {
+    let fail: Error = new FindingsClientError('error', 'Text analysis results could not be loaded.');
+    const read = vi.fn(async () => { throw fail; });
     vi.useFakeTimers();
     try {
       setup({ read });
       await act(async () => vi.waitFor(() => expect(read).toHaveBeenCalledOnce()));
       expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
       await act(async () => vi.advanceTimersByTimeAsync(12000));
+      expect(screen.getByText('Insights aren’t available right now. The app keeps trying.')).toBeTruthy();
+      const card = screen.getByRole('region', { name: 'Insights' });
+      expect(card.getAttribute('data-composition')).toBe('first-value');
+      const status = within(card).getByRole('status');
+      expect(status.getAttribute('data-tone')).toBe('attention');
+      expect(status.querySelector('svg')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      // The sentence and the button stand in the middle of the held space, under the card's heading.
+      const middle = status.parentElement!;
+      expect(getComputedStyle(middle)).toMatchObject({ display: 'grid', placeContent: 'center', justifyItems: 'center', flexGrow: '1' });
+      expect(getComputedStyle(middle.parentElement!)).toMatchObject({ display: 'flex', flexDirection: 'column' });
+      // A failure that the app does not repeat ends the retries, and the button comes.
+      const reads = read.mock.calls.length;
+      fail = new FindingsContractError('Read failed');
+      await act(async () => vi.advanceTimersByTimeAsync(30000));
+      expect(read.mock.calls.length).toBeGreaterThan(reads);
+      expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
     } finally { vi.useRealTimers(); }
-    expect(await screen.findByText('Insights aren’t available right now.')).toBeTruthy();
-    const card = screen.getByRole('region', { name: 'Insights' });
-    expect(card.getAttribute('data-composition')).toBe('first-value');
-    const status = within(card).getByRole('status');
-    expect(status.getAttribute('data-tone')).toBe('attention');
-    expect(status.querySelector('svg')).toBeTruthy();
-    expect(screen.queryByText('Insights couldn’t load. This page tries again by itself.')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
   });
 
   it.each(['building', 'failed', 'pending', 'failed twice', 'contract'])('times publication recovery independently when the initial outcome is %s', async initial => {

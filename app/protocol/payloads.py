@@ -411,6 +411,10 @@ class StartupPayload(StrictModel):
     # Without them, a new number can concern any conversation.
     removals: NonNegativeInt = 0
     removed: dict[NonEmptyString, int] | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The startup work that a starting store waits for, by the name `startup_step` was given. A page shows
+    # the names it has words for.
+    steps: dict[Literal["inbox", "findings", "analytics"], NonEmptyString] = Field(
+        default_factory=dict, exclude_if=lambda value: not value)
 
 
 class PublicationHeads(StrictModel):
