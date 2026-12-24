@@ -988,6 +988,10 @@ class InMemoryTransportManager:
         latest = None
         while True:
             self._projection_pending_accounts.discard(account_id)
+            # The next transaction of an unfinished sweep would outdate this replay and withhold the inbox again.
+            sweep = self.canonical_database.unfinished_sweeps.get(account_id)
+            if sweep is not None:
+                await asyncio.to_thread(sweep.wait)
             activation = await asyncio.to_thread(self.projection.catch_up, account_id)
             indexed = False
             while await asyncio.to_thread(self.projection.inbox_index_pending, account_id):

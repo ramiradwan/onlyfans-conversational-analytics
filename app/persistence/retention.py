@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Any, Callable, Literal
 
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.database import CanonicalSQLite, retention_utc_us
+from app.persistence.database import CanonicalSQLite, canonical_validation_cache, retention_utc_us
 
 WORKING_RAW_MAX_DAYS = 30
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
 MANAGED_RECOVERY_MAX_DAYS = 30
+EXPIRY_GROUP_SIZE = 50
 PolicyType = Literal["disabled", "finite", "export_and_delete", "indefinite_until_delete"]
 ScopeKind = Literal["account", "conversation", "message", "participant"]
 
@@ -187,16 +190,26 @@ class CreatorVaultRetention:
         return self._clock()
 
     def enforce(self, creator_account_id: str, *, now: datetime | None = None) -> list[str]:
+        return self.enforce_within(creator_account_id, math.inf, now=now)[0]
+
+    def enforce_within(self, creator_account_id: str, seconds: float, *,
+                       now: datetime | None = None) -> tuple[list[str], bool]:
+        """Remove what is due in one transaction that ends after the group that reaches the time limit.
+
+        Return the removed messages and whether the work is done. Only a transaction that removed something
+        leaves work for another one.
+        """
         current = now or self.now()
         if current.tzinfo is None or current.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
         with self.database.deletion_transaction(creator_account_id) as connection:
-            return self._enforce_in_transaction(connection, creator_account_id, current)
+            return self._enforce_in_transaction(connection, creator_account_id, current, seconds)
 
     def _enforce_in_transaction(
-        self, connection: sqlite3.Connection, creator_account_id: str, current: datetime
-    ) -> list[str]:
-        expired: list[str] = []
+        self, connection: sqlite3.Connection, creator_account_id: str, current: datetime,
+        seconds: float = math.inf,
+    ) -> tuple[list[str], bool]:
+        deadline = monotonic() + seconds
         from app.persistence.contributions import retire_expired
         retire_expired(connection, current, creator_account_id)
         self._ensure_policy(connection, creator_account_id, _iso(current))
@@ -209,6 +222,7 @@ class CreatorVaultRetention:
         if policy.policy_type == "indefinite_until_delete" and not self._indefinite_gate():
             raise RetentionPolicyError("indefinite archive policy production gate is closed")
         now_us = retention_utc_us(_iso(current))
+        due: list[str] = []
         for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
             horizon = WORKING_RAW_MAX_DAYS if working else 0
             if vault and policy.enabled:
@@ -219,26 +233,88 @@ class CreatorVaultRetention:
                     horizon = max(horizon, policy.finite_horizon_days)
             # With no valid purpose even a future-dated message must be removed.
             cutoff = now_us - horizon * 86_400_000_000 if horizon else 2**63 - 1
-            due = connection.execute(
+            due += (row[0] for row in connection.execute(
                 """SELECT message_id FROM archive_membership
                    WHERE creator_account_id=? AND working_purpose=? AND vault_purpose=?
                      AND retention_utc_us(source_event_at)<=?
                    ORDER BY retention_utc_us(source_event_at),message_id""",
                 (creator_account_id, working, vault, cutoff),
-            ).fetchall()
-            for (message_id,) in due:
-                self._record_barrier(connection, creator_account_id, "message",
-                                     message_id, "retention_expiry", current)
-                self._purge_scope(connection, creator_account_id, "message", message_id)
-                expired.append(message_id)
+            ))
         cutoff = _iso(current - timedelta(days=MANAGED_RECOVERY_MAX_DAYS))
-        connection.execute("DELETE FROM raw_ingest_events WHERE creator_account_id=? AND committed_at<?",
-                           (creator_account_id, cutoff))
+        with canonical_validation_cache(connection):
+            # An import that came after `current` was read is older than the barrier that removes it.
+            removed_at = _iso(max(current, self.now()))
+            expired, finished = (self._expire_messages(connection, creator_account_id, due, removed_at, deadline)
+                                 if due else ([], True))
+            if not finished:
+                return expired, False
+            while connection.execute(
+                """DELETE FROM raw_ingest_events WHERE rowid IN (
+                       SELECT rowid FROM raw_ingest_events WHERE creator_account_id=? AND committed_at<? LIMIT ?)""",
+                (creator_account_id, cutoff, EXPIRY_GROUP_SIZE),
+            ).rowcount == EXPIRY_GROUP_SIZE:
+                if monotonic() >= deadline:
+                    return expired, False
         connection.execute("DELETE FROM snapshot_uploads WHERE creator_account_id=? AND created_at<?",
                            (creator_account_id, cutoff))
         connection.execute("DELETE FROM committed_snapshots WHERE creator_account_id=? AND committed_at<?",
                            (creator_account_id, cutoff))
-        return expired
+        return expired, True
+
+    @staticmethod
+    def _expire_messages(connection: sqlite3.Connection, account: str, due: list[str], now: str,
+                         deadline: float) -> tuple[list[str], bool]:
+        """Remove messages in groups, each with its own barrier, and queue one replay per chat."""
+        head, revision = connection.execute(
+            """SELECT canonical_revision,(SELECT COALESCE(MAX(deletion_revision),0) FROM deletion_barriers
+                                          WHERE creator_account_id=?1)
+               FROM account_heads WHERE creator_account_id=?1""", (account,),
+        ).fetchone()
+        # Chat by chat, a sweep in several transactions replays few chats twice.
+        rows = connection.execute(
+            """SELECT chat_id,message_id FROM json_each(?) CROSS JOIN account_messages
+               ON creator_account_id=? AND message_id=value ORDER BY chat_id,key""", (json.dumps(due), account),
+        ).fetchall()
+        chats: dict[str, list[str]] = {}
+        expired: list[str] = []
+        removed = 0
+        while len(expired) < len(rows) and (not removed or monotonic() < deadline):
+            group = []
+            for chat_id, message_id in rows[len(expired):len(expired) + EXPIRY_GROUP_SIZE]:
+                chats.setdefault(chat_id, []).append(message_id)
+                group.append(message_id)
+            keys = json.dumps(group)
+            # The barrier triggers read the message, so its row goes afterwards.
+            connection.execute(
+                """INSERT INTO deletion_barriers(
+                       creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance)
+                   SELECT ?,'message',value,?+key,?,'retention_expiry' FROM json_each(?) WHERE 1
+                   ON CONFLICT(creator_account_id,scope_kind,scope_key) DO UPDATE SET
+                       deletion_revision=excluded.deletion_revision,deleted_at=excluded.deleted_at,
+                       provenance=excluded.provenance""",
+                (account, revision + len(expired) + 1, now, keys),
+            )
+            # The delete triggers retire the results that used the message.
+            removed += connection.execute(
+                """DELETE FROM account_messages WHERE creator_account_id=?
+                   AND message_id IN (SELECT value FROM json_each(?))""", (account, keys),
+            ).rowcount
+            expired += group
+        # Each barrier trigger queued a full replay at a revision of its own. Any other number of them stays,
+        # because a full replay takes longer but leaves nothing out.
+        queued = """projection_work WHERE creator_account_id=? AND canonical_revision>?
+                    AND work_kind='reseed' AND conversation_id IS NULL AND completed_at IS NULL"""
+        if connection.execute(f"SELECT count(*) FROM {queued}", (account, head)).fetchone()[0] == len(expired):
+            connection.execute(f"DELETE FROM {queued}", (account, head))
+        keyed = connection.execute("PRAGMA user_version").fetchone()[0] >= 33
+        connection.executemany(
+            f"""INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,
+                                            conversation_id,created_at{",message_ids,erase" if keyed else ""})
+                SELECT creator_account_id,canonical_revision,'entity',?,?{",?,1" if keyed else ""}
+                FROM account_heads WHERE creator_account_id=?""",
+            [(chat_id, now, *([json.dumps(ids)] if keyed else ()), account) for chat_id, ids in chats.items()],
+        )
+        return expired, len(expired) == len(rows)
 
     def import_message(self, creator_account_id: str, *, action_ref: str,
                        message: dict[str, Any], conversation: dict[str, Any]) -> None:

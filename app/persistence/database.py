@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
-from threading import RLock, current_thread, get_ident, local
+from threading import Event, RLock, current_thread, get_ident, local
 from typing import Callable, Iterator, TypeVar
 
 from app.core.readiness import publish_readiness
@@ -1160,6 +1160,11 @@ class CanonicalSQLite(LocalSQLite):
     _projection_removals: dict[str, tuple[tuple[int, frozenset[str] | None], ...]] | None = None
     # The account whose deletion has raised its fence and not its count. The lock admits one at a time.
     committing_deletion: str | None = None
+
+    def __init__(self, path: str | Path, **options) -> None:
+        super().__init__(path, **options)
+        # By account, for a sweep that needs more than one transaction. The event is set when the sweep ends.
+        self.unfinished_sweeps: dict[str, Event] = {}
 
     def track_deletion_fences(self, accounts: frozenset[str]) -> None:
         with self.read_snapshot() as connection:

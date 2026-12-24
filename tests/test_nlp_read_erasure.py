@@ -649,19 +649,20 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
         source = db.execute("SELECT source_ref FROM nlp_sources WHERE message_id='a1'").fetchone()[0]
         assert db.execute("SELECT 1 FROM nlp_jobs WHERE source_ref=?", (source,)).fetchone()
 
-    purge, acknowledge, write = retention._purge_scope, operations.acknowledge, erasure._write
+    expire, acknowledge, write = retention._expire_messages, operations.acknowledge, erasure._write
     observed = []
 
-    def during_purge(db, account, kind, key):
-        assert (kind, key) == ('message', 'a1')
-        assert db.execute("SELECT 1 FROM account_messages WHERE message_id=?", (key,)).fetchone()
-        assert db.execute("SELECT 1 FROM deletion_barriers WHERE scope_key=?", (key,)).fetchone()
+    def during_expiry(db, account, due, *args):
+        assert due == ['a1']
+        expired = expire(db, account, due, *args)
+        assert not db.execute("SELECT 1 FROM account_messages WHERE message_id='a1'").fetchone()
+        assert db.execute("SELECT 1 FROM deletion_barriers WHERE scope_key='a1'").fetchone()
         # A separate reader cannot see the target in the middle of the canonical pass.
         assert operations.target(account, pending_only=True) is None
         service.reconcile(account)
         assert not observed
-        observed.append('purging')
-        purge(db, account, kind, key)
+        observed.append('expiring')
+        return expired
 
     def at_ack(*args):
         with database.read() as db:
@@ -683,16 +684,16 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
             yield db
 
     monkeypatch.setattr(operations, 'acknowledge', at_ack)
-    monkeypatch.setattr(retention, '_purge_scope', during_purge)
+    monkeypatch.setattr(retention, '_expire_messages', during_expiry)
     assert retention.enforce(ACCOUNT) == ['a1']
     with monkeypatch.context() as fault:
         fault.setattr(erasure, '_write', retain_one_job)
         with pytest.raises(ValueError, match='nlp_erasure_retry'):
             service.reconcile(ACCOUNT)
-    assert observed == ['purging'] and state(x)['receipt'] is None
+    assert observed == ['expiring'] and state(x)['receipt'] is None
     assert operations.target(ACCOUNT, pending_only=True)
     assert service.reconcile(ACCOUNT)
-    assert observed == ['purging', 'acknowledged']
+    assert observed == ['expiring', 'acknowledged']
     assert operations.target(ACCOUNT, pending_only=True) is None
 
 

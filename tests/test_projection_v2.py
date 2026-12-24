@@ -7,6 +7,7 @@ import threading
 import time
 import tracemalloc
 from datetime import datetime
+from itertools import count
 from math import ceil
 from uuid import UUID, uuid4
 
@@ -439,7 +440,7 @@ def test_interrupted_deletion_then_import_and_redelete_clears_the_original_copy(
     commit_message_delta(repositories, key, sequence=1, origin="passive", message=raw_message("other", "chat-2"))
     projection.catch_up(ACCOUNT)
     start = datetime.fromisoformat("2026-07-19T10:02:00+00:00")
-    instants = iter(start + timedelta(seconds=i) for i in range(4))
+    instants = (start + timedelta(seconds=i) for i in count())
     retention = CreatorVaultRetention(repositories.database, clock=lambda: next(instants))
     retention.set_policy(ACCOUNT, "finite", creator_action_ref="import", finite_horizon_days=30)
     retention.delete_message(ACCOUNT, "erased")
