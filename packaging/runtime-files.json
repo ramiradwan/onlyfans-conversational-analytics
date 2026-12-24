@@ -115,7 +115,8 @@
         "0036_message_observations.sql": "3a9cbeb6970e0a4d17d4c9f0810f198f6398e836db550babb688f7ecfa0ced93",
         "0037_inbox_coverage_counts.sql": "8e77dbcf9562f25523dbfbef62dc42c3a759d8f98974be3077d40e708ced1272",
         "0038_storage_heads.sql": "5f1d89c34007dfe2f5560c3584ad07831c12c4907de68dfbbf8ce9719511c855",
-        "0039_stream_membership_removed.sql": "5f06ee9a0bc6c46ee835da3f446a484701f231d2c4e52616feb24eb361031e56"
+        "0039_stream_membership_removed.sql": "5f06ee9a0bc6c46ee835da3f446a484701f231d2c4e52616feb24eb361031e56",
+        "0040_canonical_revision_marks.sql": "9d46833d79915b62461ee7c7865f2e2de462fa13dc9ca85bfdbbb37b316570dc"
       }
     },
     {
@@ -249,7 +250,8 @@
         "0049_publication_results.sql": "d2369ff71c510a704b5a55a686977f338657e2542944e794918ce25200e3bc45",
         "0050_summary_minutes.sql": "1490776d7a6629504b623a476a712699b2b99eafbac3ef73e712675c9ca8cf5b",
         "0051_report_progress.sql": "1dafeeb81320101b3fd7ad25848eba2c0909557396dfbf0fe55f4a6242b5b35d",
-        "0052_conversation_totals.sql": "be6f3286fb84342d10535eea9d0062860618962f9f7b3dd9932354bd9aece57e"
+        "0052_conversation_totals.sql": "be6f3286fb84342d10535eea9d0062860618962f9f7b3dd9932354bd9aece57e",
+        "0053_message_analysis.sql": "f017143ec0d4d609719aaddeac926d06675c1e7f3f82f26068840b36428c9d26"
       }
     }
   ],

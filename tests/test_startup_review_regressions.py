@@ -266,7 +266,7 @@ async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monke
     findings = FindingsRuntime(object(), SimpleNamespace(projections=projections), configuration, lambda _: None)
     store = StartupStore("fixture")
     runtime_instance = SimpleNamespace(
-        findings=findings, dependencies=None, scheduler=object(),
+        findings=findings, dependencies=None, message_analysis=None, scheduler=object(),
         pipeline=SimpleNamespace(projections=SimpleNamespace(ensure_ready=lambda: None, startup_readiness=lambda: "ready")),
     )
     runtime_owner = SimpleNamespace(

@@ -365,6 +365,7 @@
     "tests/test_local_database_encryption.py": 1,
     "tests/test_lost_enrollment_evidence.py": 4,
     "tests/test_managed_recovery_publication.py": 3,
+    "tests/test_message_analysis.py": 1,
     "tests/test_message_expiry.py": 1,
     "tests/test_message_observations.py": 1,
     "tests/test_msix_packaging.py": 4,
@@ -1123,6 +1124,10 @@
       {
         "selector": "tests/test_analytics_rebuild_admission.py",
         "reason": "Creator rebuilds recheck durable account and analysis authority on Windows."
+      },
+      {
+        "selector": "tests/test_message_analysis.py",
+        "reason": "Analysis rows must follow the encrypted messages file across ended processes and exchanged files under native Windows file handling."
       },
       {
         "selector": "tests/test_process_lifetime.py",

@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     # projection store below are different schemas and must never share a
     # file; a shared file causes a migration checksum error on open.
     analytics_projection_database_path: Path = Path("analytics-projections.sqlite3")
+    # Keep analysis rows that follow the messages (ADR 0061). Off removes those of an earlier run.
+    message_analysis_enabled: bool = False
     security_signing_secret: SecretStr = SecretStr(
         "onlyfans-local-development-signing-secret"
     )

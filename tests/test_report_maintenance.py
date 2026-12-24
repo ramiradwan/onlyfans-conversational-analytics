@@ -1655,7 +1655,7 @@ IDENTITY = {'authoritative_pair', 'knowledge_store_identity', 'sqlite_master', '
             'analytics_change_heads', 'analytics_dirty_scopes', 'analytics_change_limits', 'analytics_change_selection_order'}
 READ_GUARDS = {'knowledge_meter', 'knowledge_retiring', 'canonical_change_epochs'}
 NO_INPUT = {
-    'canonical_change_record', 'canonical_change_unpublished',
+    'canonical_change_record', 'canonical_change_unpublished', 'canonical_consumed_locations', 'canonical_revision_marks',
     'account_coverage_heads', 'analytics_insert_notes', 'analytics_projection_activation_intents',
     'analytics_projection_publication_epochs', 'analytics_projection_witness_sequences',
     'analytics_source_tokens', 'archive_membership', 'archive_policies', 'canonical_capacity',

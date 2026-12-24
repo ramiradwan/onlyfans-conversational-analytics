@@ -28,7 +28,7 @@ from app.security.local_data_key import (
 )
 
 
-ANALYTICS_BACKUP_SCHEMA_VERSIONS = (38, 39, 40, 41, 42, 43, 44, 46, 47, 49, 50, 51)
+ANALYTICS_BACKUP_SCHEMA_VERSIONS = (38, 39, 40, 41, 42, 43, 44, 46, 47, 49, 50, 51, 52)
 BUILT_IN_GRAPH_RETIREMENT_VERSION = 43
 _LEGACY_ANALYTICS_CAPACITY_RULES = (
     "name GLOB 'analytics_capacity_*' OR name IN "
@@ -44,12 +44,12 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39), 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48, 49, 50, 51, 52), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
         _REPORT_CAPACITY_RULES,
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
@@ -69,6 +69,7 @@ _DURABLE_CATALOG_SHA256 = {
     37: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
     38: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
     39: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
+    40: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 

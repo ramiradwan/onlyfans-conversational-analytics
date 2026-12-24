@@ -315,6 +315,7 @@
     "tests/test_local_database_encryption.py": 8,
     "tests/test_lost_enrollment_evidence.py": 8,
     "tests/test_managed_recovery_publication.py": 2,
+    "tests/test_message_analysis.py": 7,
     "tests/test_message_expiry.py": 7,
     "tests/test_message_observations.py": 3,
     "tests/test_msix_nlp_preparation.py": 8,
@@ -671,6 +672,7 @@
     "tests/test_graph_logical_records.py": 1,
     "tests/test_integrity_upgrade_lifecycle.py": 2,
     "tests/test_live_socket_capture_policy.py": 1,
+    "tests/test_message_analysis.py": 2,
     "tests/test_process_lifetime.py": 1,
     "tests/test_qualification_prepared_inputs.py": 2,
     "tests/test_qualification_prepared_inputs_integration.py": 2,
@@ -683,21 +685,21 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "094d00c077b65c46667f5c975a2a8195f24310d9184b6e6399e40752b43649c6",
+    "inventory_sha256": "22af6a45121103891f4b5f376e45712835ede14a20131542ae4b3fd864c41dce",
     "changes": {
       "full": {
         "added": [
-          "tests/test_inbox_before_expiry.py"
+          "tests/test_message_analysis.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 1348,
+          "1": 1349,
           "2": 3042,
-          "3": 4534,
-          "4": 2214,
-          "5": 1300,
-          "6": 1346,
-          "7": 912,
+          "3": 4537,
+          "4": 2215,
+          "5": 1301,
+          "6": 1365,
+          "7": 918,
           "8": 1376
         }
       },
@@ -707,18 +709,20 @@
         "modeled_load": {
           "1": 417,
           "2": 484,
-          "3": 538,
+          "3": 539,
           "4": 640,
           "5": 622,
-          "6": 624
+          "6": 628
         }
       },
       "analytics": {
-        "added": [],
+        "added": [
+          "tests/test_message_analysis.py"
+        ],
         "removed": [],
         "modeled_load": {
           "1": 443,
-          "2": 431
+          "2": 483
         }
       }
     },

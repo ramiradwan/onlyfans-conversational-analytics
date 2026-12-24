@@ -11,6 +11,7 @@
 - Amended: 2026-12-19 (build analytics from a verified predecessor).
 - Amended: 2026-12-19 (order derived messages by stable source coordinates).
 - Amended: 2026-12-24 (remove an unusable inbox or analytics file once its replacement is open).
+- Amended: 2026-12-24 (analysis rows without activation, ADR 0061).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -220,6 +221,10 @@ Graph revision v2 retains the UTC instant, winning stream epoch, winning source 
 The ordered input and enrichment digests in v2 each hash the concatenation of fixed-width SHA-256 digests of the individual records. A full check derives every record. For a long conversation the active proof keeps these digests, the source locations, Summary minutes and contributions to the ordered sums and delay statistics. A point update reuses the verified runs on either side of a cut. It rebuilds affected minutes and preserves the order of floating-point addition. Short selections and analyzers that require context can use the complete conversation path. The verifier obtains its own cuts from SQL closures and private inserts and checks the new order, links, ranks, totals, Summary and digests against the proposed publication. No candidate can install its work as the parent proof.
 
 This removes suffix changes to graph records and prefix scans on point reads. Copying in-memory runs, folding ordered sums and hashes, rehashing affected graph segments and assembling the conversation headers can still cost more for a larger account. Receipt checks and the first write after a restart follow the same rules as before.
+
+### 2026-12-24 Analysis rows without activation
+
+ADR 0061 adds a row per analyzed message to the analytics store, with sums that change with each row. These rows follow the canonical revisions. They have no generation, publication epoch or witness, and a reader compares positions instead. The rules for generations stay in force until their last reader has moved to the rows. The step that removes the generations replaces the section on analytics projection activation.
 
 ## Consequences
 

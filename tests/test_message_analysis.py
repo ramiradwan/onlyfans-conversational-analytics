@@ -1,0 +1,889 @@
+"""The analysis rows equal a new analysis of the messages, whatever happened to the messages or to either file."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from contextlib import contextmanager
+from datetime import timedelta, timezone
+from math import inf
+from pathlib import Path
+import re
+from shutil import copyfile
+import subprocess
+import sys
+from threading import Event, current_thread
+from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import app.main as main
+from app.analytics import licensed_pipeline, runtime as analytics_runtime
+from app.analytics.canonical_source import HistoryAnalyticsSource
+from app.analytics.database import ProjectionsDatabase
+from app.analytics.message_analysis import check, follow, thread as thread_module
+from app.analytics.message_analysis.read import MessageAnalysisUnavailable, message_analysis_follows
+from app.analytics.message_analysis.thread import MessageAnalysisFollower
+from app.analytics.opaque_refs import account_ref
+from app.core.config import settings
+from app.persistence import database as database_module, retention
+from app.persistence.backup import backup_canonical_database, backup_projections_database
+from app.persistence.deletion_operations import ManagedDeletionOperations
+from app.persistence.migrations import load_migration_catalog
+from app.persistence.projection_activation import SQLiteProjectionActivationRepository
+from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+from app.security import analysis_authorization
+from app.services.derived_deletion import DerivedDeletionService
+from app.services.retention_maintenance import FirstSweep
+from tests.message_analysis_fixture import (
+    Analyzer, Changes, World, check_equal, check_nothing_removed_is_shown, digest, keep, stored_rows, stored_sums,
+)
+
+pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
+
+CRASH_WORKER = Path(__file__).with_name("message_analysis_crash_worker.py")
+# One of the endings that the fixture gives to its messages.
+UNLUCKY = " #weekend"
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory):
+    """Two accounts of 60 messages, a while after their filling."""
+    folder = tmp_path_factory.mktemp("template")
+    world = World(folder, ("first", "second"), archive=True)
+    for account in world.accounts:
+        world.fill(account, 60, 6)
+    world.follow()
+    return world
+
+
+@pytest.fixture
+def world(template, tmp_path):
+    return template.copy(tmp_path / "world")
+
+
+def place_of(world, account, message_id):
+    with world.messages.read() as db:
+        return db.execute("SELECT rowid FROM account_messages WHERE creator_account_id=? AND message_id=?",
+                          (account.name, message_id)).fetchone()[0]
+
+
+def reason(world, account) -> str | None:
+    """Why the reader refuses, if it does."""
+    try:
+        with world.read(account) as values:
+            values.require_filled(None)
+    except MessageAnalysisUnavailable as error:
+        return error.reason
+
+
+def change_rows(world, query, values=()):
+    with world.rows.transaction() as db:
+        return db.execute(query, values).rowcount
+
+
+def value(world, query, *values):
+    with world.rows.read() as db:
+        return db.execute(query, values).fetchone()[0]
+
+
+def put_back(database, path):
+    """Put another copy in the place of a file, as a restored backup does."""
+    with database.exclusive_lifecycle(database.path):
+        for ending in ("-wal", "-shm"):
+            Path(f"{database.path}{ending}").unlink(missing_ok=True)
+        copyfile(path, database.path)
+
+
+@pytest.fixture
+def small_groups(monkeypatch):
+    for name, count in dict(CHANGES=4, ANALYZED=9, COMPARED=16).items():
+        monkeypatch.setattr(follow, name, count)
+    monkeypatch.setattr(check, "MESSAGES", 13)
+    monkeypatch.setattr(retention, "EXPIRY_GROUP_SIZE", 2)
+
+
+@pytest.mark.parametrize(("archive", "seed"), [(False, 4), (True, 8)], ids=["thirty_days", "archive"])
+def test_random_changes_leave_the_rows_equal_to_a_new_analysis(template, tmp_path, monkeypatch, small_groups, archive, seed):
+    """Some messages can't be analyzed. They count as eligible until the analysis works again."""
+    if archive:
+        world = template.copy(tmp_path / "world")
+        world.random.seed(seed)
+        world.analyzer.unlucky = UNLUCKY
+        world.rows.path.unlink()
+        world.open(world.folder)
+    else:
+        world = World(tmp_path, ("first", "second"), seed=seed, unlucky=UNLUCKY)
+        for account in world.accounts:
+            world.fill(account, 40, 6)
+    world.follow()
+    changes, shown = Changes(world), 0
+    for seconds in (0.1, 0):
+        monkeypatch.setattr(follow, "WRITE_SECONDS", seconds)
+        with world.opened():
+            for _ in range(24):
+                changes.step()
+                if world.random.random() < 0.6:
+                    world.follow(world.random.randrange(1, 4))
+                shown += check_nothing_removed_is_shown(world)
+        world.follow()
+        check_equal(world)
+        assert value(world, "SELECT count(*) FROM message_analysis_missing WHERE failed") > 0
+    world.analyzer.unlucky = None
+    world.now += timedelta(days=1)
+    world.follow()
+    check_equal(world)
+    assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
+    assert shown > 5 and (archive or changes.made["unfinished_sweep"] > 2)
+    assert all(changes.made[name] for name in changes.WEIGHTS if archive or name != "bring_back"), changes.made
+    assert value(world, "SELECT max(repairs) FROM message_analysis_accounts") == 0
+
+
+def test_averages_are_rounded_once_from_exact_sums(tmp_path):
+    """0.333333 and 1 have a tie as their average, which a sum of floats rounds the other way."""
+    world = World(tmp_path)
+    account = world.accounts[0]
+    chat = world.add_chat(account)
+    for text in ("great, thanks, sorry", "great"):
+        world.add_message(account, chat, world.now, text=text)
+    world.follow()
+    check_equal(world)
+
+
+def test_changes_are_applied_after_a_publication_has_cleaned_their_addresses(world, tmp_path):
+    """A cleaned change is known by its chat alone, and the chat is listed at its last change, which may have an address."""
+    first = world.accounts[0]
+    with world.messages.read() as db:
+        early, late = zip(*db.execute("""SELECT min(message_id),max(message_id) FROM account_messages
+            WHERE creator_account_id='first' AND is_deleted=0 GROUP BY chat_id HAVING count(*)>1 LIMIT 3"""))
+    for message_id in early:
+        world.retention.delete_message("first", message_id)
+    changes = Changes(world)
+    changes.random.seed(2)
+    changes.edit_kind(first)
+    changes.rename(first)
+    world.publish(first)
+    world.add_message(first, world.pick(first)["chat_id"], world.now)
+    for message_id in late:
+        with world.messages.transaction() as db:
+            db.execute("""UPDATE account_chats SET platform_user_id='person-late' WHERE creator_account_id='first'
+                AND chat_id=(SELECT chat_id FROM account_messages WHERE creator_account_id='first' AND message_id=?)""", (message_id,))
+        world.retention.delete_message("first", message_id)
+    with world.messages.read() as db:
+        assert db.execute("""SELECT count(*) FROM canonical_change_record WHERE creator_account_id='first' AND locator<>''
+            AND revision>(SELECT revision FROM canonical_consumed_locations WHERE creator_account_id='first')""").fetchone()[0] == 4
+    for groups in range(4):
+        ended = world.copy(tmp_path / str(groups))
+        ended.follow(groups)
+        ended.worker = ended.new_worker()
+        ended.follow()
+        check_equal(ended)
+
+
+def test_a_row_number_used_again_belongs_to_the_new_message(world):
+    """The number of the newest message is free after its removal, also for another account."""
+    first, second = world.accounts
+    chats = [world.pick(account, "account_chats")["chat_id"] for account in world.accounts]
+    gone = world.add_message(second, chats[1], world.now, message_id="gone")
+    place = place_of(world, second, gone)
+    world.follow()
+    world.retention.delete_message("second", gone)
+    world.add_message(first, chats[0], world.now, message_id="next")
+    assert place_of(world, first, "next") == place
+    world.worker.step()
+    assert stored_rows(world)[place][1].message_id == "next"
+    world.follow()
+    check_equal(world)
+
+    world.retention.delete_message("first", "next")
+    world.add_message(first, chats[0], world.now, message_id="after")
+    assert place_of(world, first, "after") == place
+    world.follow()
+    assert stored_rows(world, first)[place].message_id == "after"
+    check_equal(world)
+
+
+@pytest.mark.parametrize("exchanged", ["messages", "messages_moved_on", "rows", "both", "empty_rows"])
+def test_an_older_copy_of_a_file_is_noticed(world, exchanged):
+    first = world.accounts[0]
+    world.analyzer.unlucky = "unlucky"
+    chat = world.pick(first, "account_chats")["chat_id"]
+    kept = {database: world.folder / f"kept-{database.path.name}" for database in (world.messages, world.rows)}
+    for database, path in kept.items():
+        keep(database, path)
+    sequences = [account.sequence for account in world.accounts]
+    world.retention.delete_message("first", world.pick(first)["message_id"])
+    for text in (None, "unlucky", None):
+        world.add_message(first, chat, world.now, text=text)
+    world.follow()
+    if exchanged.startswith("messages") or exchanged == "both":
+        put_back(world.messages, kept[world.messages])
+        for account, sequence in zip(world.accounts, sequences):
+            account.sequence = sequence
+    if exchanged in ("rows", "both"):
+        put_back(world.rows, kept[world.rows])
+    if exchanged == "empty_rows":
+        world.rows.path.unlink()
+        world.open(world.folder)
+    if exchanged == "messages_moved_on":
+        # The other history arrives at the same revision number.
+        for _ in range(4):
+            world.add_message(first, chat, world.now)
+    if exchanged == "both":
+        assert message_analysis_follows(world.rows, world.messages, "first")
+    else:
+        assert reason(world, first) == ("absent" if exchanged == "empty_rows" else "behind")
+        assert message_analysis_follows(world.rows, world.messages, "first") is (exchanged == "empty_rows")
+    with world.opened():
+        while world.follow(1):
+            check_nothing_removed_is_shown(world)
+    check_equal(world)
+    assert message_analysis_follows(world.rows, world.messages, "first")
+
+
+def test_an_import_in_another_copy_is_analyzed_again(world):
+    """Imports have no place in a stream that tells one from another with the same id."""
+    first, kept = world.accounts[0], world.folder / "kept"
+    chat = world.pick(first, "account_chats")
+    keep(world.messages, kept)
+    for text in ("the photo from yesterday looked great", "sorry, it did not open and that is bad"):
+        world.retention.import_message(
+            "first", action_ref="creator-import", conversation=dict(chat_id=chat["chat_id"], platform_user_id=chat["platform_user_id"]),
+            message=dict(message_id="imported", chat_id=chat["chat_id"], sender_platform_user_id="person", text=text,
+                         sent_at=world.now.isoformat(), direction="inbound"))
+        world.follow()
+        check_equal(world)
+        assert place_of(world, first, "imported") in stored_rows(world, first)
+        if kept.exists():
+            put_back(world.messages, kept)
+            kept.unlink()
+    assert value(world, "SELECT max(repairs) FROM message_analysis_accounts") == 0
+
+
+def test_an_import_with_another_offset_is_found_by_the_filler(world):
+    """The filler goes by the text of the time, which is stored in UTC."""
+    first = world.accounts[0]
+    chat = world.pick(first, "account_chats")
+    sent = (world.now - timedelta(days=90) + timedelta(hours=3)).astimezone(timezone(timedelta(hours=-11)))
+    world.retention.import_message(
+        "first", action_ref="creator-import", conversation=dict(chat_id=chat["chat_id"], platform_user_id=chat["platform_user_id"]),
+        message=dict(message_id="imported", chat_id=chat["chat_id"], sender_platform_user_id="person", text="a tip is on the way",
+                     sent_at=sent.isoformat(), direction="inbound"))
+    world.rows.path.unlink()
+    world.open(world.folder)
+    world.follow()
+    assert reason(world, first) is None
+    assert place_of(world, first, "imported") in stored_rows(world, first)
+    check_equal(world)
+
+
+def test_a_restored_backup_pair_shows_nothing_that_was_deleted_after_it(world, tmp_path):
+    backups = [tmp_path / f"{database.path.name}.backup" for database in (world.messages, world.rows)]
+    backup_canonical_database(world.messages, backups[0])
+    backup_projections_database(world.rows, backups[1])
+    removed = [world.pick(account) for account in world.accounts]
+    for row in removed:
+        world.retention.delete_message(row["creator_account_id"], row["message_id"])
+    restore_backup_pair_with_deletion_barriers(
+        backups[0], world.messages.path, projections_backup=backups[1], projections_destination=world.rows.path, now=world.now)
+    world.open(world.folder)
+    assert [reason(world, account) for account in world.accounts] == ["behind"] * 2
+    with world.opened():
+        while world.follow(1):
+            check_nothing_removed_is_shown(world)
+    check_equal(world)
+    shown = {row.message_id for _, row in stored_rows(world).values()}
+    assert shown and not shown & {row["message_id"] for row in removed}
+
+
+def test_a_process_can_end_at_any_commit(template, tmp_path):
+    """Each case ends a process at one commit of one file. The next one goes on from there."""
+    cases = [("rows", number, moment) for number, moment in (
+        (2, "after"), (3, "before"), (6, "before"), (9, "after"))]
+    cases += [("messages", 1, "before"), ("messages", 1, "after")]
+    worlds = []
+    for number, (file, commit, moment) in enumerate(cases):
+        copied = template.copy(tmp_path / str(number))
+        copied.random.seed(number)
+        changes = Changes(copied)
+        if file == "rows":
+            for _ in range(14):
+                changes.step()
+            if commit > 5:
+                copied.rows.path.unlink()
+        message = copied.pick(copied.accounts[0])["message_id"]
+        worlds.append((copied, message, subprocess.Popen(
+            [sys.executable, str(CRASH_WORKER), str(copied.folder), copied.now.isoformat(), file, str(commit), moment, message],
+            cwd=CRASH_WORKER.parents[1], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)))
+    for (copied, message, process), (file, _, moment) in zip(worlds, cases):
+        errors = process.communicate()[1]
+        assert process.returncode == 91, errors.decode(errors="replace")[-2000:]
+        if file == "messages":
+            with copied.messages.read() as db:
+                present = db.execute("SELECT 1 FROM account_messages WHERE message_id=?", (message,)).fetchone()
+            assert (present is None) is (moment == "after")
+        check_nothing_removed_is_shown(copied)
+        copied.worker = copied.new_worker()
+        copied.follow()
+        check_equal(copied)
+
+
+def test_a_group_is_dropped_when_the_rows_have_moved_on(world):
+    first, late, write = world.accounts[0], world.new_worker(), world.worker._write
+    late.step()
+    removed = world.pick(first)
+    world.add_message(first, removed["chat_id"], world.now)
+
+    def overtaken(group):
+        world.retention.delete_message("first", removed["message_id"])
+        while late.step():
+            pass
+        write(group)
+        world.worker._write = write
+
+    world.worker._write = overtaken
+    world.worker.step()
+    check_equal(world)
+
+
+def test_no_group_looks_at_every_message(world, monkeypatch):
+    """Statements find messages and rows by number, chat, time or change, so their work doesn't grow with the account."""
+    statements = {}
+
+    class Recorded(database_module._TrackedConnection):
+        def execute(self, sql, parameters=(), /):
+            statements[sql] = parameters
+            return super().execute(sql, parameters)
+
+    first = world.accounts[0]
+    changes = Changes(world)
+    for change in (changes.arrive, changes.delete_message, changes.rename, changes.publish, changes.arrive, changes.delete_conversation):
+        change(first)
+    world.now += timedelta(days=30)
+    change_rows(world, "UPDATE message_analysis_accounts SET mark=zeroblob(16) WHERE account_no=2")
+    change_rows(world, """INSERT INTO message_analysis_missing SELECT max(place),account_no,conversation_ref,at,1
+        FROM message_analysis JOIN message_analysis_chats USING (account_no,chat_no) GROUP BY account_no""")
+    with monkeypatch.context() as patched:
+        patched.setattr(database_module, "_TrackedConnection", Recorded)
+        world.follow()
+    check_equal(world)
+    allowed = ("SELECT place FROM message_analysis WHERE account_no=? LIMIT ?", "SELECT ifnull(used,0)")
+    found = []
+    for sql, parameters in statements.items():
+        if sql.startswith(("SELECT", "UPDATE", "DELETE")) and not sql.startswith(allowed):
+            with (world.rows if "message_analysis" in sql else world.messages).read() as db:
+                plan = [row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", parameters)]
+            found += [(sql, line) for line in plan if re.match(
+                r"SCAN (m|x|message_analysis|message_analysis_mentions|account_messages|canonical_change_record)\b"
+                r"|SEARCH (m|x|message_analysis|account_messages|canonical_change_record) .*\((account_no|creator_account_id)=\?\)", line)]
+    assert len(statements) > 20 and not found, found
+
+
+def test_a_failed_message_lowers_the_coverage_until_it_leaves_and_is_tried_again_the_next_day(world, monkeypatch):
+    monkeypatch.setattr(follow, "WRITE_SECONDS", inf)
+    first, analyzer = world.accounts[0], world.analyzer
+    analyzer.unlucky = "unlucky"
+    before = len(stored_rows(world, first))
+    chat = world.pick(first, "account_chats")["chat_id"]
+    old, new = (world.add_message(first, chat, sent, text="unlucky")
+                for sent in (world.now - timedelta(days=90) + timedelta(hours=3), world.now))
+    world.add_message(first, chat, world.now)
+    world.follow()
+    # Once when it came and once in the first round of this worker.
+    assert Counter(analyzer.tried) == {old: 2, new: 2}
+    with world.read(first) as values:
+        progress = values.progress()
+        assert (progress.waiting, progress.failed, progress.filling) == (0, 2, None)
+        sentiment = values.account_values(analyzer.stage).analyzers[0]
+        assert (sentiment.analyzed_sample_count, sentiment.eligible_sample_count) == (before + 1, before + 3)
+    assert not {place_of(world, first, message) for message in (old, new)} & stored_rows(world, first).keys()
+    check_equal(world)
+
+    # Past its time a failed message leaves with the others, on the same day.
+    world.now += timedelta(hours=4)
+    world.follow()
+    with world.read(first) as values:
+        assert values.progress().failed == 1
+    check_equal(world)
+    assert len(analyzer.tried) == 4
+    world.now += timedelta(days=1)
+    world.follow()
+    assert set(analyzer.tried[4:]) == {new}
+    analyzer.unlucky = None
+    world.now += timedelta(days=1)
+    world.follow()
+    assert place_of(world, first, new) in stored_rows(world, first)
+    check_equal(world)
+
+
+def test_a_failed_message_that_turns_out_to_be_a_system_entry_is_forgotten(world):
+    """Also when a publication has cleaned the change, and only the chat is known."""
+    first, world.analyzer.unlucky = world.accounts[0], "unlucky"
+    chat = world.pick(first, "account_chats")["chat_id"]
+    message = world.add_message(first, chat, world.now, text="unlucky")
+    world.follow()
+    assert value(world, "SELECT count(*) FROM message_analysis_missing WHERE failed") == 1
+    world.add_message(first, chat, world.now, text="unlucky", message_id=message, kind="non_message_event")
+    for _ in range(3):
+        world.add_message(first, chat, world.now)
+    world.publish(first)
+    world.follow()
+    assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
+    check_equal(world)
+
+
+def test_without_a_licence_rows_are_only_removed(world):
+    first = world.accounts[0]
+    world.admitted = False
+    removed = world.pick(first)
+    place = place_of(world, first, removed["message_id"])
+    new = world.add_message(first, removed["chat_id"], world.now)
+    world.retention.delete_message("first", removed["message_id"])
+    before = len(stored_rows(world, first))
+    world.follow()
+    assert message_analysis_follows(world.rows, world.messages, "first")
+    rows = stored_rows(world, first)
+    assert place not in rows and len(rows) == before - 1
+    assert reason(world, first) == "filling"
+    with world.read(first) as values:
+        assert values.progress().waiting == 1
+    world.admitted = True
+    world.follow()
+    assert place_of(world, first, new) in stored_rows(world, first)
+    check_equal(world)
+
+
+def test_a_new_analyzer_version_replaces_the_rows_from_the_newest_on(world, monkeypatch):
+    """A period is refused until all of its rows are of the new version."""
+    monkeypatch.setattr(follow, "ANALYZED", 20)
+    first = world.accounts[0]
+    total = len(stored_rows(world, first))
+    world.analyzer = Analyzer()
+    world.analyzer.config_digest = "sha256:" + "1" * 64
+    world.worker = world.new_worker()
+    seen = []
+    with world.opened():
+        while world.follow(1):
+            rows = rows_of(world, "first", "m.analyzer_no,at")
+            fresh = [row[0] for row in rows]
+            assert fresh == sorted(fresh, reverse=True)
+            with world.read(first) as values:
+                progress = values.progress()
+                if progress.filling is None:
+                    values.account_values(world.analyzer.stage)
+                else:
+                    with pytest.raises(MessageAnalysisUnavailable, match="filling"):
+                        values.account_values(world.analyzer.stage)
+                if 0 < progress.done < total:
+                    oldest = rows[fresh.count(2) - 1]["at"]
+                    values.require_filled(oldest + 1)
+                    with pytest.raises(MessageAnalysisUnavailable, match="filling"):
+                        values.require_filled(oldest)
+            seen.append((progress.done, progress.total))
+            if progress.done == 40:
+                # The next process goes on where this one stopped.
+                world.worker = world.new_worker()
+    assert (20, total) in seen and (40, total) in seen and seen[-1] == (total, total)
+    assert set(row[0] for row in rows_of(world, "first", "m.analyzer_no")) == {2}
+    check_equal(world)
+
+
+def rows_of(world, account, columns):
+    with world.rows.read() as db:
+        return db.execute(f"""SELECT {columns} FROM message_analysis m JOIN message_analysis_accounts USING (account_no)
+            WHERE account_ref=? ORDER BY at DESC,place DESC""", (digest(account_ref(account)),)).fetchall()
+
+
+def test_rows_leave_after_ninety_days_and_a_clock_set_back_brings_them_again(world):
+    first = world.accounts[0]
+    before = len(stored_rows(world, first))
+    world.now += timedelta(days=60)
+    with pytest.raises(MessageAnalysisUnavailable, match="expired"), world.read(first):
+        pass
+    world.follow()
+    assert 0 < len(stored_rows(world, first)) < before
+    check_equal(world)
+    world.now -= timedelta(days=60)
+    world.follow(1)
+    assert reason(world, first) == "filling"
+    world.follow()
+    assert len(stored_rows(world, first)) == before
+    check_equal(world)
+
+
+@pytest.mark.parametrize("how", ["everything_deleted", "file_without_it"])
+def test_one_account_is_removed_while_another_is_filled(world, small_groups, how):
+    world.rows.path.unlink()
+    world.open(world.folder)
+    world.follow(6)
+    assert 0 < len(stored_rows(world, world.accounts[0])) < 60
+    if how == "everything_deleted":
+        world.retention.delete_all("first")
+    else:
+        with world.messages.transaction() as db:
+            for table in ("account_messages", "account_chats", "account_heads"):
+                db.execute(f"DELETE FROM {table} WHERE creator_account_id='first'")
+    assert not message_analysis_follows(world.rows, world.messages, "first")
+    world.worker.step()
+    assert reason(world, world.accounts[0]) == "behind"
+    world.follow()
+    assert message_analysis_follows(world.rows, world.messages, "first")
+    assert not stored_rows(world, world.accounts[0])
+    world.accounts = world.accounts[1:]
+    check_equal(world)
+    assert value(world, "SELECT count(*) FROM message_analysis_mentions WHERE place NOT IN (SELECT place FROM message_analysis)") == 0
+    for table in ("chats", "subjects", "sums", "label_sums") + ("accounts",) * (how == "file_without_it"):
+        assert value(world, f"SELECT count(DISTINCT account_no) FROM message_analysis_{table}") == 1
+
+
+def test_a_change_is_followed_before_the_rows_of_an_absent_account_are_removed(world, small_groups):
+    with world.messages.transaction() as db:
+        for table in ("account_messages", "account_chats", "account_heads"):
+            db.execute(f"DELETE FROM {table} WHERE creator_account_id='first'")
+    world.retention.delete_message("second", world.pick(world.accounts[1])["message_id"])
+    world.worker.step()
+    assert message_analysis_follows(world.rows, world.messages, "second")
+    assert len(stored_rows(world, world.accounts[0])) > 16
+    world.follow()
+    assert not stored_rows(world, world.accounts[0])
+
+
+def test_an_account_without_rows_costs_one_look(world, monkeypatch):
+    world.rows.path.unlink()
+    world.open(world.folder)
+    looks = []
+
+    def watched(database):
+        snapshot = database.read_snapshot
+        return lambda **options: looks.append(database) or snapshot(**options)
+
+    for database in (world.messages, world.rows):
+        monkeypatch.setattr(database, "read_snapshot", watched(database))
+    assert message_analysis_follows(world.rows, world.messages, "first") and looks == [world.rows]
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE message_analysis SET score=score+1 WHERE place=:place",
+    "UPDATE message_analysis SET message_id='other' WHERE place=:place",
+    "DELETE FROM message_analysis WHERE place=:place",
+    "UPDATE message_analysis_mentions SET confidence=confidence-1 WHERE place=(SELECT min(place) FROM message_analysis_mentions)",
+    "DELETE FROM message_analysis_mentions WHERE place=(SELECT min(place) FROM message_analysis_mentions)",
+    "UPDATE message_analysis SET since_previous_us=since_previous_us+1 WHERE place=(SELECT max(place) FROM message_analysis WHERE previous_inbound)",
+    "UPDATE message_analysis_sums SET crossing_us=crossing_us+1 WHERE (scope,key)=(SELECT 1,min(key) FROM message_analysis_sums WHERE scope=1)",
+    "UPDATE message_analysis_sums SET messages=messages+1 WHERE (scope,key)=(SELECT 2,min(key) FROM message_analysis_sums WHERE scope=2)",
+    "UPDATE message_analysis_sums SET score=score-1 WHERE scope=0 AND account_no=1",
+    "UPDATE message_analysis_label_sums SET mentions=mentions+1 WHERE (scope,key)=(SELECT 2,min(key) FROM message_analysis_label_sums WHERE scope=2)",
+    "DELETE FROM message_analysis_label_sums",
+    "DELETE FROM message_analysis_sums",
+    "UPDATE message_analysis_subjects SET messages=messages+1 WHERE subject_no=1",
+    "INSERT INTO message_analysis_chats(account_no,conversation_ref,participant_ref) VALUES (1,zeroblob(32),zeroblob(32))",
+])
+def test_the_background_check_repairs_a_difference(checked, change):
+    world, before = checked
+    assert change_rows(world, change, dict(place=place_of(world, world.accounts[0], world.pick(world.accounts[0])["message_id"]))) > 0
+    change_rows(world, "UPDATE message_analysis_accounts SET check_day=NULL,repairs=0")
+    world.follow()
+    assert value(world, "SELECT sum(repairs) FROM message_analysis_accounts") > 0
+    assert (stored_rows(world), stored_sums(world)) == before
+
+
+@pytest.fixture(scope="module")
+def checked(template, tmp_path_factory):
+    world = template.copy(tmp_path_factory.mktemp("checked") / "world")
+    return world, (stored_rows(world), stored_sums(world))
+
+
+def follower(world, projections=None, *, enabled=True):
+    return MessageAnalysisFollower(world.messages, projections or SimpleNamespace(database=world.rows), lambda account: world.admitted,
+                                   lambda: world.now, enabled=enabled)
+
+
+def wait_until(condition) -> None:
+    """Wait for an event. The limit only ends a test that would hang."""
+    until = monotonic() + 120
+    while not condition():
+        assert monotonic() < until
+        sleep(0.02)
+
+
+def filled(world) -> bool:
+    return not any(reason(world, account) for account in world.accounts)
+
+
+def test_the_thread_follows_each_commit_fills_a_replaced_file_and_ends(world):
+    first = world.accounts[0]
+    projections = SimpleNamespace(database=world.rows)
+    thread = follower(world, projections)
+    thread.start()
+    try:
+        for _ in range(3):
+            message = world.pick(first)
+            world.retention.delete_message("first", message["message_id"])
+            world.add_message(first, message["chat_id"], world.now)
+            wait_until(lambda: message_analysis_follows(world.rows, world.messages, "first"))
+            check_nothing_removed_is_shown(world)
+        wait_until(lambda: filled(world))
+        check_equal(world)
+
+        projections.database = None
+        world.add_message(first, message["chat_id"], world.now)
+        world.rows = projections.database = ProjectionsDatabase(world.folder / "replaced.sqlite3")
+        wait_until(lambda: filled(world))
+        check_equal(world)
+    finally:
+        assert thread.close(20)
+
+
+def test_analysis_begins_at_once_when_it_is_allowed(world, monkeypatch):
+    first, pauses = world.accounts[0], []
+    new = world.add_message(first, world.pick(first)["chat_id"], world.now)
+    monkeypatch.setattr(thread_module, "UNADMITTED_SECONDS", 3600)
+    thread = follower(world)
+    pause = thread._pause
+    thread._pause = lambda seconds: pauses.append(seconds) or pause(seconds)
+    thread.start(analyze=False)
+    try:
+        wait_until(lambda: 3600 in pauses)
+        assert thread.follows("first", 0) and place_of(world, first, new) not in stored_rows(world)
+        thread.start()
+        wait_until(lambda: place_of(world, first, new) in stored_rows(world))
+    finally:
+        assert thread.close(20)
+
+
+@pytest.mark.parametrize("pending", ["one_large_revision", "a_cleaned_record", "a_new_file"])
+def test_the_thread_goes_on_where_it_was_when_another_writer_held_the_file(world, tmp_path, monkeypatch, small_groups, pending):
+    """The position is stored only at the end of a revision or of a pass over chats. Until then the thread knows it."""
+    monkeypatch.setattr(follow, "WRITE_SECONDS", inf)
+    monkeypatch.setattr(thread_module, "BUSY_MILLISECONDS", 10)
+    if pending == "one_large_revision":
+        with world.messages.transaction() as db:
+            db.execute("UPDATE account_messages SET text=text||' and the video' WHERE creator_account_id='first'")
+    elif pending == "a_cleaned_record":
+        for account in world.accounts:
+            with world.messages.read() as db:
+                messages = [row[0] for row in db.execute(
+                    "SELECT min(message_id) FROM account_messages WHERE creator_account_id=? AND is_deleted=0 GROUP BY chat_id", (account.name,))]
+            for message_id in messages:
+                world.retention.delete_message(account.name, message_id)
+            for _ in range(3):
+                world.publish(account)
+    else:
+        world.rows.path.unlink()
+        world.open(world.folder)
+    needed = world.copy(tmp_path / "undisturbed").follow()
+    begin, other = world.rows.transaction, ProjectionsDatabase(world.rows.path)
+    writes, refused, waits = 0, 0, set()
+
+    @contextmanager
+    def transaction(**options):
+        nonlocal writes, refused
+        writes += 1
+        # The first ones register the analyzers and the accounts.
+        if writes in (1, 3) or writes % 4 == 0:
+            refused += 1
+            with other.transaction(), begin(**options) as db:
+                yield db
+        else:
+            with begin(**options) as db:
+                waits.add(db.execute("PRAGMA busy_timeout").fetchone()[0])
+                yield db
+
+    monkeypatch.setattr(world.rows, "transaction", transaction)
+    thread = follower(world)
+    thread.start()
+    try:
+        wait_until(lambda: writes > 300 or filled(world))
+    finally:
+        assert thread.close(20)
+    assert filled(world), (needed, writes, refused)
+    # Each group was written once. A new connection waits as short as the first one.
+    assert writes - refused == needed + 1 + (pending == "a_new_file") and refused > 3
+    assert waits == {10}
+    check_equal(world)
+
+
+def test_closing_does_not_wait_for_another_writer(world, monkeypatch):
+    world.retention.delete_message("first", world.pick(world.accounts[0])["message_id"])
+    begin, tried = world.rows.transaction, Event()
+    monkeypatch.setattr(world.rows, "transaction", lambda **options: tried.set() or begin(**options))
+    with ProjectionsDatabase(world.rows.path).transaction():
+        thread = follower(world)
+        thread.start()
+        assert tried.wait(120)
+        assert thread.close(20)
+    assert not message_analysis_follows(world.rows, world.messages, "first")
+    world.follow()
+    check_equal(world)
+
+
+def test_a_damaged_analytics_file_stops_only_the_analysis(world, caplog):
+    first = world.accounts[0]
+    projections = SimpleNamespace(database=world.rows)
+    thread = follower(world, projections)
+    thread.start()
+    try:
+        wait_until(lambda: filled(world))
+        size = world.rows.path.stat().st_size
+        with world.rows.path.open("r+b") as file:
+            file.seek(4096)
+            file.write(b"\xa5" * (size - 4096))
+        for _ in range(3):
+            message = world.pick(first)
+            world.retention.delete_message("first", message["message_id"])
+            world.add_message(first, message["chat_id"], world.now)
+        wait_until(lambda: "message_analysis_interrupted" in caplog.text)
+        assert thread._thread.is_alive()
+        world.rows = projections.database = ProjectionsDatabase(world.folder / "replaced.sqlite3")
+        wait_until(lambda: filled(world))
+        check_equal(world)
+    finally:
+        assert thread.close(20)
+    logged = {record.getMessage() for record in caplog.records if "message_analysis" in record.getMessage()}
+    assert logged == {"message_analysis_interrupted error=DatabaseError"}
+
+
+@pytest.fixture
+def runtime(world, monkeypatch):
+    """The app's own composition over these two files."""
+    def configure(enabled):
+        monkeypatch.setattr(settings, "message_analysis_enabled", enabled)
+        configured = analytics_runtime.configure_default_analytics_runtime(
+            source, backend="sqlite", projections_path=world.rows.path, canonical_path=world.messages.path,
+            canonical_database=world.messages, activation=SQLiteProjectionActivationRepository(world.messages))
+        configured.message_analysis._clock = lambda: world.now
+        return configured
+
+    source = HistoryAnalyticsSource(world.history)
+    yield configure
+    analytics_runtime.reset_analytics_runtimes()
+    analytics_runtime._DEFAULT_CONFIGURATION = None
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
+def test_the_app_acknowledges_a_deletion_once_its_rows_are_gone(world, runtime, monkeypatch, enabled):
+    message = world.pick(world.accounts[0])
+    place = place_of(world, world.accounts[0], message["message_id"])
+    world.retention.delete_message("first", message["message_id"])
+    configured = runtime(enabled)
+    operations = ManagedDeletionOperations(world.messages)
+    deletions = DerivedDeletionService(operations, project_committed=None, budget_seconds=0.1,
+                                       reconcile_findings=analytics_runtime.reconcile_findings_erasure)
+    assert not deletions.reconcile("first")
+    assert "first" in operations.fenced_accounts() and place in stored_rows(world)
+
+    async def run():
+        await analytics_runtime.start_default_analytics_runtime(defer_rebuild=True)
+        try:
+            await asyncio.to_thread(wait_until, lambda: deletions.reconcile("first"))
+            for table in () if enabled else ("", "_accounts", "_chats", "_subjects", "_sums", "_label_sums", "_missing", "_mentions"):
+                await asyncio.to_thread(wait_until, lambda: value(world, f"SELECT count(*) FROM message_analysis{table}") == 0)
+        finally:
+            assert await analytics_runtime.shutdown_default_analytics_runtime()
+
+    asyncio.run(run())
+    assert "first" not in operations.fenced_accounts() and place not in stored_rows(world)
+    if not enabled:
+        # The next start doesn't look into the file itself, and its thread ends when it finds nothing to remove.
+        again = runtime(False)
+        assert again is not configured
+        again.pipeline.projections.ensure_ready()
+        database, looks = again.message_analysis._projections.database, []
+        connect = database.connect
+        monkeypatch.setattr(database, "connect", lambda **options: looks.append(current_thread()) or connect(**options))
+        again.message_analysis.start()
+        started = again.message_analysis._thread
+        wait_until(lambda: not started.is_alive())
+        assert set(looks) == {started}
+
+
+def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyzed(world, runtime, monkeypatch):
+    first = world.accounts[0]
+    message = world.pick(first)
+    place = place_of(world, first, message["message_id"])
+    world.retention.delete_message("first", message["message_id"])
+    new = world.add_message(first, message["chat_id"], world.now)
+    configured, first_sweep, cancel = runtime(True), FirstSweep(), Event()
+    operations = ManagedDeletionOperations(world.messages)
+    deletions = DerivedDeletionService(operations, project_committed=None, budget_seconds=0.1,
+                                       reconcile_findings=analytics_runtime.reconcile_findings_erasure)
+    monkeypatch.setattr(main.app, "state", SimpleNamespace())
+    for name, value_of_name in dict(value=None, failed=False, storage_state=None).items():
+        monkeypatch.setattr(main.analytics_source, name, value_of_name)
+    monkeypatch.setattr(main.canonical_store, "value", world.history)
+    monkeypatch.setattr(main, "configure_analytics_runtime", lambda: configured)
+    monkeypatch.setattr(main, "prepare_optional_analytics", lambda: None)
+    for name in ("_check_retained_store", "start_optional_dependencies"):
+        monkeypatch.setattr(main, name, AsyncMock())
+
+    async def run():
+        # One account that can't be swept keeps this state.
+        first_sweep.state = "unavailable"
+        starting = asyncio.create_task(main._start_durable_analytics(cancel, asyncio.Event(), first_sweep))
+        try:
+            await asyncio.to_thread(wait_until, lambda: deletions.reconcile("first"))
+            rows = stored_rows(world)
+            assert place not in rows and place_of(world, first, new) not in rows and not starting.done()
+            first_sweep.state = "ready"
+            await starting
+            await asyncio.to_thread(wait_until, lambda: place_of(world, first, new) in stored_rows(world))
+        finally:
+            cancel.set()
+            await starting
+            assert await analytics_runtime.shutdown_default_analytics_runtime()
+
+    asyncio.run(run())
+
+
+def test_a_reset_of_the_app_ends_the_thread(world, runtime):
+    configured = runtime(True)
+    configured.pipeline.projections.ensure_ready()
+    configured.message_analysis.start()
+    analytics_runtime.reset_analytics_runtimes()
+    # A runtime is kept while its thread is still closing the files. The next reset drops it.
+    wait_until(lambda: not configured.message_analysis._thread.is_alive())
+    analytics_runtime.reset_analytics_runtimes()
+    assert configured not in analytics_runtime._RUNTIMES.values()
+
+
+def test_the_app_analyzes_only_with_an_admitted_policy(world, runtime, monkeypatch):
+    """The check is the one before a generation is built. If it can't answer, rows are still removed."""
+    answers = [ValueError("no answer")]
+
+    def require(store, account):
+        if account == "first" and answers:
+            raise answers[0]
+
+    monkeypatch.setattr(analysis_authorization, "require_cached_analysis_run", require)
+    monkeypatch.setattr(licensed_pipeline, "_auth_store", lambda path: None)
+    monkeypatch.setattr(settings, "identity_binding_source", "verified_grants")
+    first, second = world.accounts
+    message = world.pick(first)
+    place = place_of(world, first, message["message_id"])
+    world.retention.delete_message("first", message["message_id"])
+    new = [world.add_message(account, world.pick(account)["chat_id"], world.now) for account in (first, second)]
+    configured = runtime(True)
+    configured.pipeline.projections.ensure_ready()
+    thread = configured.message_analysis
+    monkeypatch.setattr(thread_module, "UNADMITTED_SECONDS", 0.05)
+    thread.start()
+    try:
+        wait_until(lambda: thread.follows("first", 0) and thread.follows("second", 0))
+        rows = stored_rows(world)
+        assert place not in rows and place_of(world, first, new[0]) not in rows and place_of(world, second, new[1]) in rows
+        answers.clear()
+        wait_until(lambda: place_of(world, first, new[0]) in stored_rows(world))
+    finally:
+        assert thread.close(5)
+
+
+def test_no_update_gives_the_messages_new_row_numbers():
+    """VACUUM may do that. Only the two files that once held a graph are rebuilt with it."""
+    app = Path(follow.__file__).parents[2]
+    found = [path.name for path in app.rglob("*") if path.suffix in (".py", ".sql")
+             and re.search(r"\bvacuum\b", path.read_text(encoding="utf-8"), re.IGNORECASE)]
+    assert found == ["migrations.py"]
+    names = {migration.name for migration in load_migration_catalog(app / "persistence" / "sql")}
+    assert len(names) >= 40 and not names & {"retire_built_in_graph", "retire_inbox_graph"}

@@ -82,6 +82,7 @@ class WindowTotals:
     first: datetime | None = None
     last: datetime | None = None
     conversations: ConversationTotals | None = None
+    failed: int = 0
 
 
 def _values(messages):

@@ -17,6 +17,7 @@ from app.analytics.errors import (
 from app.analytics.factory import create_analytics_stores
 from app.analytics.identity import canonical_identity, source_identity
 from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline
+from app.analytics.message_analysis.thread import MessageAnalysisFollower
 from app.analytics.pipeline import AnalyticsPipeline, CanonicalReadModelSource
 from app.analytics.scheduling import InProcessProjectionScheduler
 from app.analytics.query_runtime import QuestionResources
@@ -43,6 +44,7 @@ class AnalyticsRuntime:
     questions: QuestionResources | None = None
     findings: FindingsRuntime | None = None
     dependencies: DependencyRuntime | None = None
+    message_analysis: MessageAnalysisFollower | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +78,8 @@ def _abort_runtime(runtime: AnalyticsRuntime) -> bool:
     if runtime.dependencies is not None and not runtime.dependencies.abort():
         return False
     if runtime.findings is not None and not runtime.findings.abort():
+        return False
+    if runtime.message_analysis is not None and not runtime.message_analysis.close(1.0):
         return False
     closed = True
     try:
@@ -215,16 +219,32 @@ def _runtime_for_source_locked(
         pipeline.projections.require_startup_validation(
             (pipeline.pipeline_revision, pipeline.pipeline_config_digest)
         )
+
+    def require_analysis_run(account):
+        if isinstance(pipeline, LicensedAnalyticsPipeline):
+            from app.analytics.licensed_pipeline import _auth_store
+            from app.security.analysis_authorization import require_cached_analysis_run
+            require_cached_analysis_run(_auth_store(str(settings.auth_database_path.resolve())), account)
+
     findings = None
     if configuration is not None and configuration.findings is not None:
         def authorize(account):
             configuration.findings.authorize(account)
-            if isinstance(pipeline, LicensedAnalyticsPipeline):
-                from app.analytics.licensed_pipeline import _auth_store
-                from app.security.analysis_authorization import require_cached_analysis_run
-                require_cached_analysis_run(_auth_store(str(settings.auth_database_path.resolve())), account)
+            require_analysis_run(account)
         findings = FindingsRuntime(source, pipeline, configuration.findings, authorize,
                                    open_conversations=configuration.open_conversations)
+    message_analysis = None
+    if configuration is not None and configuration.backend == "sqlite" and configuration.canonical_database is not None:
+        def admitted(account):
+            try:
+                require_analysis_run(account)
+            except Exception:
+                # Rows are still removed. New ones wait until the check succeeds.
+                return False
+            return True
+        message_analysis = MessageAnalysisFollower(
+            configuration.canonical_database, pipeline.projections, admitted, pipeline._retention_clock,
+            enabled=settings.message_analysis_enabled)
     runtime = AnalyticsRuntime(
         source=source,
         pipeline=pipeline,
@@ -234,6 +254,7 @@ def _runtime_for_source_locked(
         findings=findings,
         dependencies=(DependencyRuntime(source, pipeline.projections, configuration.dependencies.factory)
                       if configuration is not None and configuration.dependencies is not None else None),
+        message_analysis=message_analysis,
     )
     if configuration is not None and configuration.backend == "sqlite" and configuration.canonical_database is not None:
         from app.analytics.nlp_report_maintenance import ReportMaintenance
@@ -314,11 +335,16 @@ def reconcile_findings_erasure(
             if acknowledge_absence is not None:
                 acknowledge_absence(absent)
             return absent
-        return FindingsErasure(
+        receipt = FindingsErasure(
             runtime.source, store, clock=runtime.pipeline._retention_clock
         ).step(
             account_id, target_revision, account_wide=account_wide, deadline=deadline, startup=startup
         )
+    # The rows of removed messages are removed by a thread of their own.
+    if receipt is not None and runtime.message_analysis is not None and not runtime.message_analysis.follows(
+            account_id, 0 if deadline is None else deadline - time.monotonic()):
+        return None
+    return receipt
 
 
 def findings_erasure_places(accounts):
@@ -357,6 +383,8 @@ async def start_default_analytics_runtime(*, defer_rebuild: bool = False) -> InP
         runtime.dependencies.start()
     if runtime.findings is not None:
         runtime.findings.start(scheduler)
+    if runtime.message_analysis is not None:
+        runtime.message_analysis.start()
     return scheduler
 
 
@@ -453,6 +481,9 @@ async def shutdown_default_analytics_runtime(*, timeout: float = 5.0) -> bool:
     if runtime is None or runtime.source is not source:
         return True
     deadline = time.monotonic() + max(0.0, timeout)
+    if runtime.message_analysis is not None and not await asyncio.to_thread(
+            runtime.message_analysis.close, max(0, deadline-time.monotonic())):
+        return False
     if runtime.dependencies is not None and not await runtime.dependencies.shutdown(max(0, deadline-time.monotonic())):
         return False
     if runtime.findings is not None and not await runtime.findings.close(

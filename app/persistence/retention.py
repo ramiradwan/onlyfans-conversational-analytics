@@ -376,6 +376,7 @@ class CreatorVaultRetention:
             )
             clean = dict(message)
             clean.pop("record_kind", None)
+            clean["sent_at"] = _iso(datetime.fromisoformat(clean["sent_at"])).replace("+00:00", "Z")
             connection.execute(
                 """INSERT INTO account_messages(
                        creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,

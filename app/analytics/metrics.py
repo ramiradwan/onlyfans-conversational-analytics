@@ -430,18 +430,22 @@ def update_creator(parent, changed, replacements, by_ref):
                     min(starts, default=None), max(ends, default=None), *counts, *(+v for v in distributions))
 
 
-def _creator(account, ordered, participant_count, first, last, message_count, inbound, outbound,
-             opportunities, responded, sentiment_counts, topic_counts, entity_counts, engagement_counts):
+def _creator(account, ordered, *totals):
     # Replacing a rounded mean changes every later floating-point addition.
-    conversation_count = len(ordered)
-    weighted_response_total = sum(
-        (item.average_response_seconds or 0.0) * item.responded_count
-        for item in ordered
+    return creator_metrics(
+        account, len(ordered), *totals,
+        weighted_response_total=sum(
+            (item.average_response_seconds or 0.0) * item.responded_count for item in ordered
+        ),
+        weighted_sentiment_total=sum(
+            (item.average_sentiment_score or 0.0) * item.message_count for item in ordered
+        ),
     )
-    weighted_sentiment_total = sum(
-        (item.average_sentiment_score or 0.0) * item.message_count
-        for item in ordered
-    )
+
+
+def creator_metrics(account, conversation_count, participant_count, first, last, message_count, inbound, outbound,
+                    opportunities, responded, sentiment_counts, topic_counts, entity_counts, engagement_counts,
+                    *, weighted_response_total, weighted_sentiment_total, coverage=1.0):
     unavailable_reasons: dict[str, str] = {}
     if not conversation_count:
         unavailable_reasons["average_messages_per_conversation"] = "no_conversations"
@@ -469,10 +473,10 @@ def _creator(account, ordered, participant_count, first, last, message_count, in
             round(responded / opportunities, 6) if opportunities else None
         ),
         average_response_seconds=(
-            round(weighted_response_total / responded, 6) if responded else None
+            float(round(weighted_response_total / responded, 6)) if responded else None
         ),
         average_sentiment_score=(
-            round(weighted_sentiment_total / message_count, 6)
+            float(round(weighted_sentiment_total / message_count, 6))
             if message_count
             else None
         ),
@@ -483,7 +487,7 @@ def _creator(account, ordered, participant_count, first, last, message_count, in
         provenance=CREATOR_METRICS_PROVENANCE.model_copy(
             update={
                 "sample_count": message_count,
-                "sample_coverage": 1.0 if message_count else None,
+                "sample_coverage": coverage if message_count else None,
                 "unavailable_reason": None if message_count else "no_messages",
             }
         ),

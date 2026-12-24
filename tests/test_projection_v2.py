@@ -367,7 +367,7 @@ def test_scoped_totals_preserve_imports_under_tombstoned_chats():
     commit_message_delta(repositories, key, sequence=2, origin="passive", message=raw_message("new"))
     second = catch_up_window(projection)
     assert second["analytics"]["total_messages"]["value"] == 2
-    assert second["analytics"]["total_messages"]["observed_range"]["end"] == instant
+    assert second["analytics"]["total_messages"]["observed_range"]["end"] == instant.replace("+00:00", "Z")
 
     retention.delete_message(ACCOUNT, "imported")
     third = catch_up_window(projection)
