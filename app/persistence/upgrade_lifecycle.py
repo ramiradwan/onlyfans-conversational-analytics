@@ -22,10 +22,12 @@ from uuid import uuid4
 
 from app.persistence.database import (AuthSQLite, CanonicalSQLite, ProjectionsSQLite, canonical_validation_cache,
                                       open_encrypted_sqlite, sound_and_closed)
-from app.persistence.managed_recovery import prune_unfinished_migration_backups
+from app.persistence.managed_recovery import (migration_backups_dir, prune_unfinished_migration_backups,
+                                              remove_set_aside_stores)
 from app.persistence.migrations import (MigrationError, MigrationRunner, SchemaInspection, SchemaCompatibilityError,
                                        admit_history, cancellable_sql, copy_with_progress, retained_files,
-                                       MigrationCancelled, load_migration_catalog, resolve_migration_catalog)
+                                       MigrationCancelled, is_unreadable, load_migration_catalog,
+                                       naming_damaged_pages, resolve_migration_catalog)
 from app.persistence.private_files import (PrivateFileSecurityError, private_file_identity, reject_path_aliases,
     apply_private_file_security, apply_private_directory_security, file_sha256, sync_file, sync_directory)
 from app.security.local_data_key import (database_key, LocalDataKeyError, MASTER_KEY_FILENAME,
@@ -86,7 +88,8 @@ def _existing_snapshot(root: Path, store: UpgradeStore, should_cancel: Callable[
 
 def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
                             should_cancel: Callable[[], bool] = lambda: False,
-                            lineage_only: bool = False, retained_start: bool = False) -> dict[str, SchemaInspection]:
+                            lineage_only: bool = False, retained_start: bool = False,
+                            replaceable: frozenset[str] = frozenset()) -> dict[str, SchemaInspection]:
     """Open all retained stores with existing keys, no SQL or ACL repair.
 
     Immutable opening is limited to a closed database without a WAL, under the
@@ -99,6 +102,10 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
     inspection covers page authentication, structure, NOT NULL and foreign
     keys. The read-write validation after a migration evaluates CHECK
     constraints.
+
+    A replaceable store that is new or can't be read counts as missing, and its
+    opener makes it again. That needs both authoritative stores in the result,
+    because their inspection proves the installation key.
     """
     inspect = MigrationRunner.inspect_lineage if lineage_only else MigrationRunner.inspect
     result: dict[str, SchemaInspection] = {}
@@ -106,11 +113,19 @@ def inspect_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *,
         path = reject_path_aliases(root / store.filename)
         if not path.exists():
             continue
-        with _existing_snapshot(root, store, should_cancel) as (connection, _):
-            large = store.key_scope == "canonical" or (retained_start and store.key_scope == "analytics-projection")
-            cache = canonical_validation_cache(connection) if large and not lineage_only else nullcontext()
-            with cache:
-                result[store.filename] = inspect(connection, migrations_dir=store.catalog)
+        may_skip = store.filename in replaceable and _AUTHORITATIVE <= set(result)
+        try:
+            with (_existing_snapshot(root, store, should_cancel) as (connection, _),
+                  nullcontext() if store.filename in _AUTHORITATIVE else naming_damaged_pages(connection, should_cancel)):
+                if may_skip and MigrationRunner._is_new(connection):
+                    continue
+                large = store.key_scope == "canonical" or (retained_start and store.key_scope == "analytics-projection")
+                cache = canonical_validation_cache(connection) if large and not lineage_only else nullcontext()
+                with cache:
+                    result[store.filename] = inspect(connection, migrations_dir=store.catalog)
+        except Exception as error:
+            if not may_skip or not is_unreadable(error):
+                raise
     return result
 
 
@@ -128,13 +143,19 @@ class RetainedHistoryCheck:
     def __call__(self):
         # A transient failure must retry the inspection, not the failed future.
         pending, self.pending = self.pending, None
-        if pending is None:
-            files = self.inspect()
-        else:
-            files = pending.result()
-            # Application import separates physical validation from admission.
-            if self.inspect(lineage_only=True) != files:
-                raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
+        try:
+            if pending is None:
+                files = self.inspect()
+            else:
+                files = pending.result()
+                # Application import separates physical validation from admission.
+                if self.inspect(lineage_only=True) != files:
+                    raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
+        except Exception as error:
+            if self.path.name in _AUTHORITATIVE or not is_unreadable(error):
+                raise
+            # Without admission the opener reads the whole file, finds the damage and makes the store again.
+            return
         admit_history(self.path, files)
 
 
@@ -563,10 +584,6 @@ def _verify_checkpoint(root: Path, cohort: Path, metadata: dict, stores, *,
             raise UpgradeRecoveryRequired("upgrade_checkpoint_invalid")
 
 
-def _migration_backups_dir(root: Path, filename: str) -> Path:
-    return root / ("projection-backups" if filename == "projections.sqlite3" else "backups")
-
-
 def _run_pending(root: Path, stores, inspections, should_cancel, on_phase):
     for store in stores:
         if store.filename not in inspections or not inspections[store.filename].pending_versions:
@@ -579,7 +596,7 @@ def _run_pending(root: Path, stores, inspections, should_cancel, on_phase):
         lock = {"auth.sqlite3": ".auth-migration.lock", "projections.sqlite3": ".projection-migration.lock"}.get(
             store.filename, ".bridge-installation-migration.lock")
         runner = store.runner(database, migrations_dir=store.catalog, lock_path=root / lock,
-                              backups_dir=_migration_backups_dir(root, store.filename), should_cancel=should_cancel)
+                              backups_dir=migration_backups_dir(root, store.filename), should_cancel=should_cancel)
         try:
             runner.run()
         except MigrationError:
@@ -629,13 +646,18 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
     closed = _begin_session(root, release_id, writer_lock)
     defer = (deferred_checks is not None and not cohort.exists()
              and (prior is None or prior["phase"] == "complete"))
-    inspections = inspect_existing_stores(root, stores, should_cancel=should_cancel, lineage_only=defer)
+    # An unfinished upgrade needs the stores that its journal names.
+    unfinished = prior is not None and prior["phase"] != "complete"
+    replaceable = frozenset(_DATABASES - _AUTHORITATIVE - (set(prior["schemas"]) if unfinished else set()))
+    inspect_stores = partial(inspect_existing_stores, root, stores, should_cancel=should_cancel, replaceable=replaceable)
+    inspections = inspect_stores(lineage_only=defer)
     if defer and any(inspection.pending_versions for inspection in inspections.values()):
         defer = False
-        inspections = inspect_existing_stores(root, stores, should_cancel=should_cancel)
+        inspections = inspect_stores()
     _remove_journal_temporaries(root)
     for store in stores:
-        prune_unfinished_migration_backups(_migration_backups_dir(root, store.filename), store.filename)
+        prune_unfinished_migration_backups(migration_backups_dir(root, store.filename), store.filename)
+    remove_set_aside_stores(root)
     root_id = hashlib.sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()
     catalogs = {s.filename: [(m.version, m.name, m.checksum) for m in load_migration_catalog(s.catalog)] for s in stores}
     legacy_target = _target(release_id, catalogs)
@@ -649,10 +671,11 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
     target = _target(release, proofs) if release is not None else legacy_target
     retarget = None
     if prior is not None:
-        if prior["root"] != root_id or not set(prior["schemas"]) <= set(inspections):
+        if prior["root"] != root_id or not set(prior["schemas"]) - replaceable <= set(inspections):
             raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
         if prior["phase"] == "complete":
-            if any(inspections[name].current_version < versions["target"] for name, versions in _effective(prior)["schemas"].items()):
+            if any(name in inspections and inspections[name].current_version < versions["target"]
+                   for name, versions in _effective(prior)["schemas"].items()):
                 raise UpgradeRecoveryRequired("upgrade_schema_regressed")
             _purge_checkpoint(cohort, prior["files"], should_cancel=should_cancel)
             if not any(i.pending_versions for i in inspections.values()):
@@ -690,7 +713,7 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
             return False
         _run_pending(root, stores, inspections, should_cancel, on_phase)
         on_phase("validating")
-        if any(i.pending_versions for i in inspect_existing_stores(root, stores, should_cancel=should_cancel).values()):
+        if any(i.pending_versions for i in inspect_stores().values()):
             raise UpgradeRecoveryRequired("upgrade_incomplete")
         return True
     _check_cancel(should_cancel)
@@ -756,7 +779,7 @@ def maintain_existing_stores(root: Path, stores: tuple[UpgradeStore, ...], *, re
     _check_cancel(should_cancel)
     _run_pending(root, stores, inspections, should_cancel, on_phase)
     on_phase("validating")
-    final = inspect_existing_stores(root, stores, should_cancel=should_cancel)
+    final = inspect_stores()
     if (set(final) != set(inspections) or any(i.pending_versions for i in final.values())
             or _material_digests(_materials(root)) != prior["materials"]):
         raise UpgradeRecoveryRequired("upgrade_incomplete")

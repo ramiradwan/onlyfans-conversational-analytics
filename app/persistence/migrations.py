@@ -53,6 +53,12 @@ class MigrationIntegrityError(MigrationError):
     """A completed SQLite check reported invalid storage."""
 
 
+class DamagedPagesError(sqlite3.DatabaseError):
+    """The file holds pages that its key doesn't authenticate."""
+
+    sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+
+
 class MigrationFileChangedError(MigrationError):
     """A different file was observed during startup migration."""
 
@@ -135,6 +141,32 @@ def startup_migration_supervision(should_cancel: Callable[[], bool], *, retained
     finally:
         _STARTUP_CANCELLATION.reset(token)
         _RETAINED_HISTORY.reset(history)
+
+
+def is_unreadable(error: BaseException) -> bool:
+    """Whether SQLite can't read the file as a database. A lock, a disk error or an unknown schema is not that."""
+    return isinstance(error, sqlite3.DatabaseError) and (
+        (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB))
+
+
+@contextmanager
+def naming_damaged_pages(connection, should_cancel):
+    """Report damaged pages as such. SQLCipher gives most of them a general error or a failed check."""
+    try:
+        yield
+    except (sqlite3.DatabaseError, MigrationIntegrityError) as error:
+        if isinstance(error, sqlite3.DatabaseError) and getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+        try:
+            # This reads the whole file, and SQLite can't interrupt it.
+            damaged = not should_cancel() and connection.execute("PRAGMA cipher_integrity_check").fetchone() is not None
+        except sqlite3.DatabaseError:
+            damaged = False
+        if should_cancel():
+            raise MigrationCancelled("startup maintenance cancelled") from None
+        if not damaged:
+            raise
+        raise DamagedPagesError("database disk image is malformed") from error
 
 
 @contextmanager
@@ -384,13 +416,21 @@ class MigrationRunner:
         if self.should_cancel():
             raise MigrationCancelled("startup maintenance cancelled")
 
+    @contextmanager
+    def _supervised_read(self):
+        """Only a store that can be made again names its damaged pages."""
+        rebuildable = isinstance(self.database, ProjectionsSQLite)
+        with (self.database.read() as connection, cancellable_sql(connection, self.should_cancel),
+              naming_damaged_pages(connection, self.should_cancel) if rebuildable else nullcontext()):
+            yield connection
+
     def run(self, *, validate_current: Callable[[sqlite3.Connection], bool] | None = None) -> list[int]:
         self._check_cancellation()
         with process_migration_mutex(self.lock_path), InstallationMigrationLock(
             self.lock_path, timeout_seconds=self.lock_timeout_seconds
         ):
             admitted = _consume_history(self.database.path)
-            with self.database.read() as connection, cancellable_sql(connection, self.should_cancel):
+            with self._supervised_read() as connection:
                 completed, validated = self._process_migrations(connection, admitted=admitted)
                 self._check_cancellation()
                 if not validated:
@@ -450,7 +490,7 @@ class MigrationRunner:
             admitted = _consume_history(self.database.path)
             before_open = private_file_identity(self.database.path, missing_ok=not admitted,
                                                 repair_permissions=not admitted)
-            with self.database.read() as connection, cancellable_sql(connection, self.should_cancel):
+            with self._supervised_read() as connection:
                 identity = getattr(connection, "_secured_file_identity", None)
                 if identity is None:
                     raise MigrationError("startup validation file identity unavailable")
@@ -594,11 +634,11 @@ class MigrationRunner:
 
     @staticmethod
     def _is_new(connection: sqlite3.Connection) -> bool:
-        """Whether the file holds nothing but an empty ledger."""
-        return not connection.execute(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations) OR EXISTS(SELECT 1 FROM sqlite_schema WHERE (type,name)"
-            " NOT IN (VALUES('table','schema_migrations'),('index','sqlite_autoindex_schema_migrations_1')))"
-        ).fetchone()[0]
+        """Whether the file holds nothing, or nothing but an empty ledger."""
+        objects = {tuple(row) for row in connection.execute("SELECT type,name FROM sqlite_schema")}
+        return not objects or (
+            objects == {("table", "schema_migrations"), ("index", "sqlite_autoindex_schema_migrations_1")}
+            and connection.execute("SELECT 1 FROM schema_migrations").fetchone() is None)
 
     @staticmethod
     def _validate_applied(

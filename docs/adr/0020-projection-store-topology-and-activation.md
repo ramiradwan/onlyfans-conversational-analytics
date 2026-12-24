@@ -10,6 +10,7 @@
 - Amended: 2026-12-19 (verify the full selection in message order).
 - Amended: 2026-12-19 (build analytics from a verified predecessor).
 - Amended: 2026-12-19 (order derived messages by stable source coordinates).
+- Amended: 2026-12-24 (remove an unusable inbox or analytics file once its replacement is open).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -105,8 +106,8 @@ The analytics activation repository is constructed over the canonical database a
 
 - Deleting `auth.sqlite3` loses local authentication state; recovery requires re-enrollment on the same installation.
 - Deleting `canonical.sqlite3` loses every fact not still held in Agent storage; only a complete backup restores it.
-- Deleting `projections.sqlite3` rebuilds every Bridge read model from canonical records and forces a fresh `state.snapshot`. An unreadable or schema-drifted file is quarantined and recreated empty rather than failing startup (`app/persistence/history.py:1815-1824`).
-- Deleting `analytics-projections.sqlite3` loses every built generation and cached graph result. Startup cancels any canonical intent whose generation is no longer present (`app/analytics/sqlite_projection_store.py:845-849`), graph reads report no active generation until a rebuild publishes one, and the new generation receives a fresh witness sequence; canonical witness sequences never decrease. An unreadable file is quarantined the same way (`app/analytics/resilient_projection_store.py:340-358`).
+- Deleting `projections.sqlite3` rebuilds every Bridge read model from canonical records and forces a fresh `state.snapshot`. An account without pending work is rebuilt when it is opened or receives new messages. An unreadable or schema-drifted file is quarantined and recreated empty rather than failing startup (`app/persistence/history.py:2047-2070`). The quarantined file holds message content that nothing reads again, so it is removed with its `-wal` and `-shm` once the new file is open. Desktop maintenance leaves only a file with unreadable pages to this path and refuses a drifted schema first ([startup storage](../operations/desktop-startup-storage.md)).
+- Deleting `analytics-projections.sqlite3` loses every built generation and cached graph result. Startup cancels any canonical intent whose generation is no longer present (`app/analytics/sqlite_projection_store.py:845-849`), graph reads report no active generation until a rebuild publishes one, and the new generation receives a fresh witness sequence; canonical witness sequences never decrease. An unreadable file is quarantined, recreated and removed the same way (`app/analytics/resilient_projection_store.py:672-700`).
 
 ### Scope of this decision
 

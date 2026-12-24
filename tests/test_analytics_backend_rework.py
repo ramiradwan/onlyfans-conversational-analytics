@@ -1094,10 +1094,10 @@ asyncio.run(run())
         "ingest": "accepted",
     }
     assert not canonical_path.read_bytes().startswith(b"SQLite format 3\x00")
-    quarantined = list(tmp_path.glob(".projections.sqlite3.*.quarantine"))
-    assert len(quarantined) == 1
-    assert quarantined[0].read_bytes() == b"synthetic-corrupt-projection"
-    assert not projection_path.read_bytes().startswith(b"SQLite format 3\x00")
+    assert not list(tmp_path.glob("*.quarantine*"))
+    rebuilt = projection_path.read_bytes()
+    assert rebuilt != b"synthetic-corrupt-projection"
+    assert not rebuilt.startswith(b"SQLite format 3\x00")
 
 
 @pytest.mark.asyncio

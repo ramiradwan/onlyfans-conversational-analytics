@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import re
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
-from app.persistence.database import CanonicalSQLite
-from app.persistence.migrations import MigrationRunner
-from app.services.retention_maintenance import RetentionMaintenance
+from app.persistence.database import CanonicalSQLite, ProjectionsSQLite
+from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
+from app.persistence.retention import utc_now
+from app.services.retention_maintenance import RetentionMaintenance, apply_startup_retention
 
 import pytest
+
+from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -126,3 +133,57 @@ def test_runtime_maintenance_preserves_current_managed_recovery_cohort(tmp_path:
 
     assert result.removed_recovery_file_count == 0
     assert backup.exists()
+
+
+@pytest.fixture
+def inbox_backups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[CanonicalSQLite, Path, Path]:
+    """The backup that updating an inbox store made, and one from an update 31 days ago."""
+    from app.core.config import settings
+    from app.persistence.history import PROJECTION_KEY_SCOPE, ProjectionRepository
+
+    for name in ("canonical", "projection", "analytics_projection"):
+        monkeypatch.setattr(settings, f"{name}_database_path", str(tmp_path / f"{name}.sqlite3"))
+    path = Path(settings.projection_database_path)
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    first = min(CANONICAL_MIGRATIONS_DIR.with_name("projection_sql").glob("*.sql"))
+    shutil.copyfile(first, catalog / first.name)
+    MigrationRunner(ProjectionsSQLite(path, key_scope=PROJECTION_KEY_SCOPE), migrations_dir=catalog).run()
+    ProjectionRepository.open_database(path)
+    [current] = tmp_path.glob("**/projection.sqlite3.schema-v1-to-*.bak")
+    stamp = (utc_now() - timedelta(days=31)).strftime("%Y%m%dT%H%M%S%fZ")
+    expired = current.with_name(re.sub(r"\d{8}T\d{12}Z", stamp, current.name))
+    shutil.copyfile(current, expired)
+    return database(Path(settings.canonical_database_path)), current, expired
+
+
+def test_start_removes_an_expired_inbox_backup(inbox_backups) -> None:
+    db, current, expired = inbox_backups
+    assert apply_startup_retention(db).removed_recovery_file_count == 1
+    assert current.exists() and not expired.exists()
+
+
+@pytest.mark.asyncio
+async def test_regular_maintenance_removes_an_expired_inbox_backup(monkeypatch, inbox_backups) -> None:
+    from app import bootstrap
+    from app.services import retention_maintenance
+
+    db, current, expired = inbox_backups
+    swept, sweep = [], RetentionMaintenance.run_once
+    loop, done = asyncio.get_running_loop(), asyncio.Event()
+
+    def observe(maintenance):
+        swept.append(sweep(maintenance))
+        loop.call_soon_threadsafe(done.set)
+        return swept[-1]
+
+    monkeypatch.setattr(bootstrap, "transport_manager", SimpleNamespace(canonical_database=db))
+    monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
+    monkeypatch.setattr(RetentionMaintenance, "run_once", observe)
+    await retention_maintenance.start_default_retention_maintenance(initial_sweep_applied=True)
+    try:
+        await asyncio.wait_for(done.wait(), TEST_WAIT_SECONDS)
+    finally:
+        assert await retention_maintenance.shutdown_default_retention_maintenance(timeout=TEST_WAIT_SECONDS)
+    assert swept[0].removed_recovery_file_count == 1
+    assert current.exists() and not expired.exists()

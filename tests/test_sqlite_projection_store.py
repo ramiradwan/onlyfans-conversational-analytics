@@ -1774,7 +1774,7 @@ async def test_valid_empty_projection_file_replacement_is_quarantined_and_rebuil
         assert recovered.source_revision == account.view_revision
         assert build_count == 1
         assert stores.projections.recovery_count == 2
-        assert len(list(path.parent.glob(f".{path.name}.*.quarantine"))) == 1
+        assert not list(path.parent.glob("*.quarantine*"))
     finally:
         assert await scheduler.close(timeout=2)
 
@@ -1821,7 +1821,7 @@ async def test_graph_digest_tamper_quarantines_projection_and_self_heals(
     recovered = await _wait_for_lazy_projection(scheduler, repositories, timeout=15.0)
     assert recovered.source_revision == account.view_revision
     assert stores.projections.recovery_count == 2
-    assert list(path.parent.glob(f".{path.name}.*.quarantine"))
+    assert not list(path.parent.glob("*.quarantine*"))
     assert await scheduler.close(timeout=2)
 
 
@@ -1856,8 +1856,7 @@ async def test_non_sqlite_projection_file_cannot_block_canonical_readiness(
     rebuilt = path.read_bytes()
     assert rebuilt != b"synthetic-not-a-sqlite-projection"
     assert not rebuilt.startswith(b"SQLite format 3\x00")
-    quarantines = list(path.parent.glob(f".{path.name}.*.quarantine"))
-    assert quarantines and quarantines[0].read_bytes() == b"synthetic-not-a-sqlite-projection"
+    assert not list(path.parent.glob("*.quarantine*"))
     assert await scheduler.close(timeout=2)
 
 
