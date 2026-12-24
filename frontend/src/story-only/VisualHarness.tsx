@@ -187,6 +187,7 @@ export function VisualHarness() {
         <CssBaseline />
         <StoryWorkspace
           analyticsState={storyAnalyticsState(stateKey)}
+          subjects={params.get('stability') === 'subjects'}
           continuation={continuation}
           journey={journey}
           workspace={workspace}

@@ -6,9 +6,12 @@ import {
   formatPercentValue,
   type AnalyticsTopicMetric,
 } from '../../analytics';
+import { useResultLayout } from '../../hooks/useStartupMessage';
 import { componentTokens, layoutTokens } from '../../theme';
 import { barArrival } from '../../theme/presentationMotion';
 import { ReservedRegion } from '../ui/ReservedRegion';
+import { ResultSlot } from '../ui/ResultSlot';
+import { LabelShape, TopicShapes } from '../ui/Skeletons';
 
 // The table shows once its panel holds topicTableMinWidth, and the list shows below that.
 const tableFits = `@container topics (min-width: ${componentTokens.analytics.topicTableMinWidth})`;
@@ -50,10 +53,8 @@ const WideTopics = styled(Box)(({ theme }) => ({
   },
 }));
 
-const NarrowTopics = styled('ul')({
-  listStyle: 'none',
-  margin: 0,
-  padding: 0,
+const NarrowTopics = styled('div')({
+  '& ul': { listStyle: 'none', margin: 0, padding: 0 },
   [tableFits]: { display: 'none' },
 });
 
@@ -63,6 +64,11 @@ const NarrowTopic = styled('li')(({ theme }) => ({
   gap: theme.spacing(0.75),
   padding: theme.spacing(1.75, 0),
 }));
+
+// Quiet rows with the measures of a listed topic and of a table row. They stay in view when the list is scrolled.
+const inView = { position: 'sticky', top: 0 };
+const listShape = { gap: 2.25, pt: 2.5, pb: 5.5, '&& > p': { display: 'none' } };
+const rowShape = { gridTemplateColumns: componentTokens.analytics.topicColumns, py: 1, '&& > *': { mx: 1.25, textAlign: 'start' } };
 
 const MagnitudeCell = styled(Box, { shouldForwardProp: (p) => p !== '$labelled' })<{ $labelled?: boolean }>(({ theme, $labelled }) => ({
   alignItems: 'center',
@@ -98,10 +104,11 @@ const NarrowMetadata = styled(Stack)(({ theme }) => ({
 }));
 
 export interface TopicsTableProps {
-  topics: readonly AnalyticsTopicMetric[];
+  topics: readonly AnalyticsTopicMetric[] | null;
 }
 
-export function TopicsTable({ topics }: TopicsTableProps) {
+export function TopicsTable({ topics: values }: TopicsTableProps) {
+  const topics = values ?? [];
   const maximum = useMemo(
     () => Math.max(1, ...topics.map((topic) => topic.volume)),
     [topics],
@@ -110,16 +117,25 @@ export function TopicsTable({ topics }: TopicsTableProps) {
   const countWidth = `${Math.max(3, ...topics.map((topic) => formatCount(topic.volume).length))}ch`;
   const columnStyle = { '--topic-count-width': countWidth } as CSSProperties;
 
-  if (topics.length === 0) {
-    return <Typography sx={{ color: 'text.secondary' }}>No topics found for these dates.</Typography>;
+  if (useResultLayout(values ? topics.length === 0 : null, false)) {
+    return <ResultSlot empty={!values} placeholder={<LabelShape />}><Typography sx={{ color: 'text.secondary' }}>No topics found for these dates.</Typography></ResultSlot>;
   }
 
+  const header = <thead>
+    <tr role="row">
+      <th scope="col">Topic</th>
+      <th scope="col">Messages</th>
+      <th scope="col">Share</th>
+      <th scope="col">Change from previous period</th>
+    </tr>
+  </thead>;
   // A scrolling list shows part of its next row. The list keeps one size whatever the topic count, so new dates
   // move nothing below it.
   return (
     <Box sx={{ containerName: 'topics', containerType: 'inline-size' }}>
     <ReservedRegion id="topics-list" scrollLabel="Scroll through topics" regionRole="scroll" size={{ xs: topicRegionSize.list }} sx={{ [tableFits]: { blockSize: topicRegionSize.table } }}>
-      <NarrowTopics data-region-content aria-label="Topics and trend" style={columnStyle}>
+      <NarrowTopics data-region-content style={columnStyle}>
+        <ResultSlot empty={!values} placeholder={<Box sx={inView}><TopicShapes row={listShape} /></Box>}><ul aria-label="Topics and trend">
         {topics.map((topic) => (
           <NarrowTopic key={topic.id}>
             <Typography component="p" variant="subtitle2">{topic.label}</Typography>
@@ -139,18 +155,13 @@ export function TopicsTable({ topics }: TopicsTableProps) {
             </NarrowMetadata>
           </NarrowTopic>
         ))}
+        </ul></ResultSlot>
       </NarrowTopics>
 
       <WideTopics data-region-content style={columnStyle}>
+        <ResultSlot empty={!values} placeholder={<><table>{header}</table><Box sx={inView}><TopicShapes row={rowShape} /></Box></>}>
         <table aria-label="Topics and trend" role="table">
-          <thead>
-            <tr role="row">
-              <th scope="col">Topic</th>
-              <th scope="col">Messages</th>
-              <th scope="col">Share</th>
-              <th scope="col">Change from previous period</th>
-            </tr>
-          </thead>
+          {header}
           <tbody>
             {topics.map((topic) => (
               <tr role="row" key={topic.id}>
@@ -169,6 +180,7 @@ export function TopicsTable({ topics }: TopicsTableProps) {
             ))}
           </tbody>
         </table>
+        </ResultSlot>
       </WideTopics>
     </ReservedRegion>
     </Box>

@@ -3,6 +3,7 @@ import { webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { QuestionResult } from '../src/analytics/questionContract';
+import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
 import type { QuestionApi } from '../src/services/questionApi';
 import { createQuestionStore, type QuestionStore } from '../src/store/questionStore';
 import { answer, catalog, context, evidence, NOW, plan, thread } from './questionFixture';
@@ -419,7 +420,7 @@ describe('source rechecks', () => {
   });
 });
 
-it('closes a quote when the metrics change without rerunning the pinned question', async () => {
+it('keeps a quote when the metrics change without rerunning the pinned question', async () => {
   const { api } = await setup();
   const next = { ...context(), publications: { metrics: 'one', findings: 'one' } };
   controller.actions.setContext(next);
@@ -429,8 +430,75 @@ it('closes a quote when the metrics change without rerunning the pinned question
   controller.actions.setContext({ ...next, publications: { metrics: 'one', findings: 'two' } });
   expect(controller.getState().source).toBeTruthy();
   controller.actions.setContext({ ...next, publications: { metrics: 'two', findings: 'two' } });
-  expect(controller.getState().source).toBeNull();
+  expect(controller.getState().source).toEqual(evidence());
   expect(controller.getState().result).toBe(result);
   expect(api.answer).toHaveBeenCalledOnce();
   expect(api.evidence).toHaveBeenCalledOnce();
+});
+
+it('removes a question, quote, thread and late history before the next answer', async () => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const publish = (analytics: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings: analytics, analytics });
+  publish('ready');
+  try {
+    const { api, getPage } = await setup();
+    await controller.actions.run(plan);
+    await controller.actions.openSource(evidence().reference);
+    await controller.actions.openConversation();
+    expect(controller.getState().thread).toBeTruthy();
+    const pending = Promise.withResolvers<ReturnType<typeof thread>>();
+    getPage.mockReturnValueOnce(pending.promise);
+    const late = controller.actions.openConversation();
+    await Promise.resolve();
+    publish('starting');
+    const empty = { result: null, source: null, thread: null, retrySource: undefined };
+    expect(controller.getState()).toMatchObject(empty);
+    pending.resolve(thread());
+    await late;
+    expect(controller.getState()).toMatchObject(empty);
+    const returned = new Promise<void>(resolve => {
+      const stop = controller.subscribe(state => { if (state.source) { stop(); resolve(); } });
+    });
+    publish('ready');
+    await returned;
+    expect(api.answer).toHaveBeenCalledTimes(2);
+    expect(controller.getState().result).toEqual(answer());
+    expect(controller.getState().source).toEqual(evidence());
+  } finally { stop(); }
+});
+
+it('uses new cursors for a renewed question without widening the time range', async () => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const ready = (metrics: string) => acceptReadiness({ binding: 'scope', inbox: 'ready', findings: 'ready', analytics: 'ready' },
+    { metrics, findings: 'same' });
+  ready('first');
+  try {
+    let token = 'old';
+    const answerPage = vi.fn<QuestionApi['answer']>(async request => {
+      const value = answer(request, request.cursor ? 2 : 1);
+      value.next_cursor = request.cursor ? null : token;
+      value.page.has_more = !request.cursor;
+      value.page.total_matching_conversations = 2;
+      return value;
+    });
+    await setup({ answer: answerPage });
+    await controller.actions.run(plan);
+    await controller.actions.next();
+    token = 'new';
+    await vi.advanceTimersByTimeAsync(60_000);
+    const returned = new Promise<void>(resolve => {
+      const off = controller.subscribe(state => { if (state.result) { off(); resolve(); } });
+    });
+    acceptReadiness({ binding: 'scope', inbox: 'ready', findings: 'starting', analytics: 'starting' });
+    ready('second');
+    expect(controller.getState().result).toBeNull();
+    await returned;
+    expect(controller.getState().pageNumber).toBe(2);
+    expect(answerPage.mock.calls.map(([p]) => p.cursor)).toEqual([undefined, 'old', undefined, 'new']);
+    expect(answerPage.mock.calls.every(([p]) => p.cutoff === plan.cutoff)).toBe(true);
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    expect(controller.getState().status).toBe('stale');
+  } finally { controller.actions.dispose(); stop(); }
 });

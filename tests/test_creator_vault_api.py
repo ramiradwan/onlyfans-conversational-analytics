@@ -130,6 +130,11 @@ def post_command(client: TestClient, payload: dict, *, csrf: str | None = None):
     )
 
 
+def removals():
+    """Other tests of this process can have removed messages."""
+    return transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID)
+
+
 @pytest.mark.parametrize(
     ("inbox", "analytics"),
     [("starting", "unavailable"), ("ready", "starting"), ("unavailable", "ready")],
@@ -141,7 +146,7 @@ def test_startup_readiness_reports_each_surface(monkeypatch, inbox, analytics):
             gates.setattr(gate, "failed", state == "unavailable")
         reply = client.get(READINESS)
         assert reply.status_code == 200
-        assert reply.json() == {"inbox": inbox, "analytics": analytics}
+        assert reply.json() == {"inbox": inbox, "findings": analytics, "analytics": analytics, "removals": removals()}
         assert reply.headers["Cache-Control"] == "no-store"
 
 
@@ -181,7 +186,7 @@ def test_startup_readiness_polls_without_store_io(monkeypatch):
         for _ in range(32):
             reply = client.get(READINESS)
             assert reply.status_code == 200
-            assert reply.json() == {"inbox": "ready", "analytics": "ready"}
+            assert reply.json() == {"inbox": "ready", "findings": "ready", "analytics": "ready", "removals": removals()}
     assert auth_reads, "readiness did not use real session storage"
 
 
@@ -418,11 +423,12 @@ bridge_url = '/api/v1/conversations/missing/messages'
 readiness_url = '/api/v1/startup/readiness'
 analytics_url = '/api/v1/insights/full'
 
-def readiness(client, inbox, analytics):
+def readiness(client, inbox, analytics, findings=None):
     reply = client.get(readiness_url)
     assert reply.status_code == 200, 'readiness did not answer during startup'
     assert reply.headers['Cache-Control'] == 'no-store'
-    assert reply.json() == {'inbox': inbox, 'analytics': analytics}, reply.json()
+    assert reply.json() == {
+        'inbox': inbox, 'findings': findings or analytics, 'analytics': analytics, 'removals': 0}, reply.json()
 
 def wait_status(client, path, status, detail=None):
     deadline = monotonic() + 10
@@ -443,7 +449,8 @@ def bridge_denied(client):
 def wait_readiness(client, inbox, analytics):
     deadline = monotonic() + 8
     while monotonic() < deadline:
-        if client.get(readiness_url).json() == {'inbox': inbox, 'analytics': analytics}:
+        if client.get(readiness_url).json() == {
+                'inbox': inbox, 'findings': analytics, 'analytics': analytics, 'removals': 0}:
             break
         sleep(.05)
     readiness(client, inbox, analytics)
@@ -527,15 +534,16 @@ with TestClient(app) as client:
                 if failure == 'retirement_rebuild':
                     assert scan_entered.wait(5)
                     wait_status(client, analytics_url, 200)
-                    readiness(client, 'ready', 'starting')
+                    # The saved report needs only the open store. The Summary waits for its rebuild.
+                    readiness(client, 'ready', 'starting', findings='ready')
                     scan_release.set()
                     assert build_entered.wait(5)
-                    readiness(client, 'ready', 'starting')
+                    readiness(client, 'ready', 'starting', findings='ready')
                     saved_cookie = client.cookies.get(settings.bridge_session_cookie_name)
                     client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
                         DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
                     )))
-                    readiness(client, 'ready', 'starting')
+                    readiness(client, 'ready', 'starting', findings='ready')
                     client.cookies.set(settings.bridge_session_cookie_name, saved_cookie)
                     build_release.set()
                 failed_retirement = failure in {'retirement_failure', 'retirement_compaction_failure'}
@@ -554,7 +562,7 @@ with TestClient(app) as client:
                     revision = client.portal.call(scheduler.canonical_revision, DEV_ACCOUNT_ID)
                     client.portal.call(scheduler.request_recovery, DEV_ACCOUNT_ID, revision)
                     assert scan_entered.wait(5)
-                    readiness(client, 'ready', 'starting')
+                    readiness(client, 'ready', 'ready')
                     scan_release.set()
                     wait_readiness(client, 'ready', 'ready')
                 if failure == 'analytics':
@@ -791,7 +799,7 @@ with TestClient(main.app) as client:
         assert 'deleted-message' not in response.text
         reply = client.get('/api/v1/startup/readiness')
         assert reply.status_code == 200
-        assert reply.json() == {'inbox': 'ready', 'analytics': 'starting'}
+        assert reply.json() == {'inbox': 'ready', 'findings': 'starting', 'analytics': 'starting', 'removals': 0}
         release.set()
         assert acknowledging.wait(5), 'startup erasure stopped at the routine step limit'
         assert erased.is_set()
@@ -808,7 +816,7 @@ with TestClient(main.app) as client:
         sleep(.05)
     assert response.status_code == 200, 'startup erasure stopped at the routine step limit'
     assert response.json() == {'derived_messages': []}
-    expected = {'inbox': 'ready', 'analytics': 'ready'}
+    expected = {'inbox': 'ready', 'findings': 'ready', 'analytics': 'ready', 'removals': 0}
     deadline = monotonic() + 5
     while monotonic() < deadline:
         ready = client.get('/api/v1/startup/readiness').json()

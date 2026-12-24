@@ -87,11 +87,13 @@ class Claim:
     expires_at: float
 
 
-def require_erasure_idle(db, ref):
+def require_erasure_idle(db, ref, *, scoped=False):
+    """A scoped reader checks its own removals, so only an erasure of the whole account stops it."""
     if (
         db.execute("PRAGMA user_version").fetchone()[0] >= 28
         and db.execute(
-            "SELECT 1 FROM nlp_erasure_state WHERE account_ref=? AND phase!='complete'",
+            "SELECT 1 FROM nlp_erasure_state WHERE account_ref=? AND phase!='complete'"
+            + (" AND account_wide!=0" if scoped else ""),
             (ref,),
         ).fetchone()
     ):

@@ -820,11 +820,14 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         async def discard(*args):
             pass
 
+        async def ready(account, last):
+            return dict(inbox="pending", findings="ready", analytics="ready")
+
         binding.model = None
         binding.websocket = socket
         binding.report = ProgressStream(socket.state.progress_reader, deliver, clock=lambda: 0)
         manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda account: {})
-        await InMemoryTransportManager.watch_startup(manager, binding, lambda _: dict(analytics="ready", inbox="pending"))
+        await InMemoryTransportManager.watch_startup(manager, binding, ready)
         prior = socket.state.report_current
         assert sent == ["current"]
         revision = CreatorVaultRetention(canonical, clock=lambda: x.f.clock.now).delete_message(ACCOUNT, "a-customer")

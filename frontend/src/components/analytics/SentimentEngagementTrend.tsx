@@ -8,8 +8,11 @@ import {
   sentimentLabel,
   type AnalyticsTrendPoint,
 } from '../../analytics';
+import { useResultLayout } from '../../hooks/useStartupMessage';
 import { componentTokens } from '../../theme';
 import { lineArrival, pointArrival } from '../../theme/presentationMotion';
+import { ResultSlot } from '../ui/ResultSlot';
+import { ChartShape, LabelShape, ValueShape } from '../ui/Skeletons';
 
 const WIDTH = 640;
 const HEIGHT = 260;
@@ -242,12 +245,12 @@ function markerSymbol(polarity: Polarity): string {
 }
 
 export interface SentimentEngagementTrendProps {
-  sentiment: readonly AnalyticsTrendPoint[];
+  sentiment: readonly AnalyticsTrendPoint[] | null;
   engagement?: readonly AnalyticsTrendPoint[];
 }
 
 export function SentimentEngagementTrend({
-  sentiment,
+  sentiment: values,
   engagement,
 }: SentimentEngagementTrendProps) {
   const theme = useTheme();
@@ -259,8 +262,10 @@ export function SentimentEngagementTrend({
     [engagement],
   );
 
-  if (sentiment.length === 0) {
-    return <Typography sx={{ color: 'text.secondary' }}>Nothing to show for these dates.</Typography>;
+  const sentiment = values ?? [];
+  if (!values && active) setActive(null);
+  if (useResultLayout(values ? sentiment.length === 0 : null, false)) {
+    return <ResultSlot empty={!values} placeholder={<LabelShape />}><Typography sx={{ color: 'text.secondary' }}>Nothing to show for these dates.</Typography></ResultSlot>;
   }
 
   const latestSentiment = sentiment[sentiment.length - 1];
@@ -274,7 +279,8 @@ export function SentimentEngagementTrend({
         useFlexGap
         sx={{ alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}
       >
-        <Legend aria-label={engagement?.length ? 'Chart legend' : 'Series label'}>
+        <ResultSlot empty={!values} inline placeholder={<ValueShape variant="insight" />}>
+        {values && <Legend aria-label={engagement?.length ? 'Chart legend' : 'Series label'}>
           <LegendItem>
             {latestEngagement && <LegendLine $color={theme.vars.palette.chart.sentiment} aria-hidden="true" />}
             <Box data-visual="latest-tone" sx={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 1.5 }}>
@@ -294,7 +300,8 @@ export function SentimentEngagementTrend({
               </Typography>
             </LegendItem>
           )}
-        </Legend>
+        </Legend>}
+        </ResultSlot>
         <ToggleButtonGroup
           aria-label="View"
           exclusive
@@ -313,7 +320,8 @@ export function SentimentEngagementTrend({
       </Stack>
 
       <Box data-reserved-region="tone-view" data-region-role="scroll" sx={{ height: componentTokens.analytics.chartHeight + 32, overflowY: 'auto', scrollbarGutter: 'stable' }}>
-      {view === 'chart' ? (
+      <ResultSlot empty={!values} placeholder={<ChartShape />}>
+      {values && (view === 'chart' ? (
         <>
           <Plot>
             <ChartSvg
@@ -499,7 +507,8 @@ export function SentimentEngagementTrend({
             </tbody>
           </table>
         </TableScroller>
-      )}
+      ))}
+      </ResultSlot>
       </Box>
     </Stack>
   );

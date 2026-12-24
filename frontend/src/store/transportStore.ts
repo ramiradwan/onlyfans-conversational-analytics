@@ -68,7 +68,7 @@ export interface ConversationMessageState {
 
 export interface BridgeTransportState {
   connection: BridgeConnectionState;
-  reconnectGrace?: Pick<BridgeTransportState, 'catchupFreshness' | 'agent'>;
+  reconnectGrace?: Pick<BridgeTransportState, 'catchupFreshness' | 'agent'> & { session?: Pick<BridgeSessionPayload, 'binding' | 'bridge_session_id'> | null };
   creatorAccountId: string | null;
   session: BridgeSessionPayload | null;
   bindingRevision?: number;
@@ -641,6 +641,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       publish({
         reconnectGrace: holdStatus && grace.getSnapshot() !== 'interrupted' ? state.reconnectGrace ?? {
           agent: state.agent, catchupFreshness: state.catchupFreshness,
+          session: state.session && { binding: state.session.binding, bridge_session_id: state.session.bridge_session_id },
         } : undefined,
         connection: 'disconnected',
         session: null,

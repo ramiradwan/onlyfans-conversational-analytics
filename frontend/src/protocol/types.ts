@@ -488,7 +488,7 @@ type StoreAvailability = 'ready' | 'starting' | 'unavailable';
 export interface SystemStatePayload {
   storage?: { history: string; vault: string | null };
   publications?: { metrics: string; findings: string };
-  startup?: { binding: string; inbox: StoreAvailability; analytics: StoreAvailability };
+  startup?: { binding: string; inbox: StoreAvailability; findings: StoreAvailability; analytics: StoreAvailability; removals?: number; removed?: Record<string, number> };
   creator_account_id: string;
   processing_mode: 'processing_snapshot' | 'realtime' | 'resyncing';
   readiness: 'ready' | 'degraded' | 'unavailable';

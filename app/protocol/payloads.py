@@ -405,7 +405,12 @@ class CompanionStatePayload(StrictModel):
 class StartupPayload(StrictModel):
     binding: NonEmptyString
     inbox: Literal["ready", "starting", "unavailable"]
+    findings: Literal["ready", "starting", "unavailable"]
     analytics: Literal["ready", "starting", "unavailable"]
+    # Every removal raises this number. The names stand for all removals since the report was last ready.
+    # Without them, a new number can concern any conversation.
+    removals: NonNegativeInt = 0
+    removed: dict[NonEmptyString, int] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PublicationHeads(StrictModel):

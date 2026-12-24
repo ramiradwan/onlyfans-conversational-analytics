@@ -45,9 +45,9 @@ def test_selection_commit_during_read_rejects_the_answer(ready, monkeypatch, eve
     check = read._report_state
     fired = False
 
-    def interrupt(*args):
+    def interrupt(*args, **scope):
         nonlocal fired
-        state = check(*args)
+        state = check(*args, **scope)
         if not fired:
             fired = True
             retract(ready, event)

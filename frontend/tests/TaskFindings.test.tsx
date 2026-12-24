@@ -6,6 +6,7 @@ import { useCallback, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
 
+import * as questionContract from '../src/analytics/questionContract';
 import { AnalyticsClientError } from '../src/analytics';
 import { countingLine, countLines } from '../src/analytics/findingsCopy';
 import { findingsScope, type FindingsScope } from '../src/analytics/findingsPublication';
@@ -17,7 +18,7 @@ import { parseLiterals } from '../src/analytics/literalsContract';
 import { AnalyticsPresentation } from '../src/components/analytics/AnalyticsPresentation';
 import { TaskFindings } from '../src/components/analytics/TaskFindings';
 import { FINDINGS } from '../src/config/endpoints';
-import { recheck, startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, recheck, startReadiness } from '../src/services/startupReadiness';
 import { analyticsStore, createAnalyticsStore } from '../src/store/analyticsStore';
 import { createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
@@ -29,6 +30,7 @@ import { theme } from '../src/theme';
 import AnalyticsView from '../src/views/AnalyticsView';
 import { analyticsUpdateFixture } from './analyticsFixture';
 import { context } from './questionFixture';
+import { announcements, pass } from './renewal';
 
 let store: FindingsStore;
 let literalStore: LiteralsStore;
@@ -170,8 +172,16 @@ describe('TaskFindings', () => {
       if (request.direction === 'inbound') throw new FindingsClientError(status, '');
       return parseFindings(findingsResponse(request), request);
     });
-    setup({ read });
-    await waitFor(() => expect(store.getState().status).toBe(status));
+    vi.useFakeTimers();
+    try {
+      setup({ read });
+      await act(async () => vi.waitFor(() => expect(read).toHaveBeenCalledOnce()));
+      if (status === 'error') {
+        expect(store.getState().status).toBe('loading');
+        await act(async () => vi.advanceTimersByTimeAsync(12000));
+      }
+      expect(store.getState().status).toBe(status);
+    } finally { vi.useRealTimers(); }
     expect(screen.queryByText('Phrases in messages')).toBeNull();
     fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
     expect(await screen.findByRole('button', { name: 'Show phrases' })).toBeTruthy();
@@ -198,7 +208,7 @@ describe('TaskFindings', () => {
       expect(read.mock.calls.map(([r]) => r.direction)).toEqual(['inbound', 'all', 'all', 'all']);
     });
 
-  it('restores the displayed direction after a failed choice and retries only on request', async () => {
+  it('restores the displayed direction and waits for a manual retry', async () => {
     let fail = true;
     const read = vi.fn<FindingsClient['read']>(async request => {
       if (request.direction === 'all' && fail) throw new FindingsClientError('error', '');
@@ -404,8 +414,12 @@ describe('TaskFindings', () => {
     } });
     await screen.findByRole('list', { name: 'Most common topics' });
     fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
-    h.rerender(replacement);
-    release();
+    vi.useFakeTimers();
+    try {
+      h.rerender(replacement);
+      await act(async () => release());
+      await act(async () => vi.advanceTimersByTimeAsync(12500));
+    } finally { vi.useRealTimers(); }
     await screen.findByText('Insights aren’t available right now.');
     expect(screen.queryByRole('list')).toBeNull();
     expect(screen.queryByText('Phrases in messages')).toBeNull();
@@ -596,18 +610,24 @@ describe('TaskFindings', () => {
     let attempt = 0;
     const { api } = setup({ read: vi.fn(async request => {
       if (!request.category_filter) return findingsResponse(request);
-      if (++attempt === 1) throw new Error('test');
+      if (++attempt <= 3) throw new Error('test');
       return findingsFilteredResponse(request);
     }) });
     const row = await screen.findByRole('button', { name: /^Example topic/ });
     const card = row.closest('section');
-    fireEvent.click(row);
-    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Messages about Example topic' }));
-    expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+    const account = vi.spyOn(questionContract, 'expectedAccountRef').mockResolvedValue(baseline.account_ref);
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(row);
+      expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Messages about Example topic' }));
+      expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+      await act(async () => vi.advanceTimersByTimeAsync(12000));
+      expect(attempt).toBe(3);
+    } finally { vi.useRealTimers(); account.mockRestore(); }
     await screen.findByText('We couldn’t open these messages.');
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await screen.findByRole('button', { name: /Open the message from/ });
-    expect(api.read).toHaveBeenCalledTimes(3);
+    expect(api.read).toHaveBeenCalledTimes(5);
     expect(card?.isConnected).toBe(true);
     const close = screen.getByRole('button', { name: 'Close messages about Example topic' });
     expect(parseFloat(getComputedStyle(close).minHeight)).toBeGreaterThanOrEqual(40);
@@ -794,8 +814,15 @@ describe('TaskFindings', () => {
       && rule.cssText.includes('scaleX(1)'))).toBe(true);
   });
 
-  it('shows unavailable copy without implying active work or a retry for a failed first read', async () => {
-    setup({ read: async () => { throw new FindingsClientError('error', 'Text analysis results could not be loaded.'); } });
+  it('offers retry after twelve seconds of failed first reads', async () => {
+    const read = vi.fn(async () => { throw new FindingsClientError('error', 'Text analysis results could not be loaded.'); });
+    vi.useFakeTimers();
+    try {
+      setup({ read });
+      await act(async () => vi.waitFor(() => expect(read).toHaveBeenCalledOnce()));
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(12000));
+    } finally { vi.useRealTimers(); }
     expect(await screen.findByText('Insights aren’t available right now.')).toBeTruthy();
     const card = screen.getByRole('region', { name: 'Insights' });
     expect(card.getAttribute('data-composition')).toBe('first-value');
@@ -803,59 +830,41 @@ describe('TaskFindings', () => {
     expect(status.getAttribute('data-tone')).toBe('attention');
     expect(status.querySelector('svg')).toBeTruthy();
     expect(screen.queryByText('Insights couldn’t load. This page tries again by itself.')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
   });
 
-  it.each(['building', 'failed', 'pending', 'failed twice'] as const)('retries a rejected publication lookup once when the initial outcome is %s', async (initial) => {
-    const transport = { getState: context, subscribe: () => () => undefined };
-    let rejectInitial!: (error: Error) => void;
-    const pending = new Promise<never>((_, reject) => { rejectInitial = reject; });
-    const building = new FindingsContractError();
+  it.each(['building', 'failed', 'pending', 'failed twice', 'contract'])('times publication recovery independently when the initial outcome is %s', async initial => {
+    vi.useFakeTimers();
+    const pending = Promise.withResolvers<never>();
+    const error = initial === 'building' ? new FindingsClientError('building', 'Pending')
+      : initial === 'contract' ? new FindingsContractError() : new Error('offline');
     const readPublication = vi.fn().mockResolvedValue(identity);
-    if (initial === 'pending') readPublication.mockReturnValueOnce(pending);
-    else readPublication.mockRejectedValueOnce(initial === 'building' ? building : new Error('not ready'));
-    if (initial === 'failed twice') readPublication.mockRejectedValueOnce(building);
+    if (initial === 'pending') readPublication.mockReturnValueOnce(pending.promise);
+    else readPublication.mockRejectedValueOnce(error);
+    if (initial === 'failed twice') readPublication.mockRejectedValueOnce(error);
     const fetchUpdate = vi.fn().mockRejectedValueOnce(new AnalyticsClientError({
       status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building', retryable: true,
     })).mockResolvedValue(analyticsUpdateFixture());
-    const analytics = createAnalyticsStore({ source: transport, fetchUpdate, readPublication });
-    const read = vi.fn(async (request: FindingsRequest) => parseFindings(findingsResponse(request), request));
-    store = createFindingsStore({ read, evidence: vi.fn(async (reference) => findingsSource(reference)) });
-    const dateRange = { startDate: '2026-09-18', endDate: '2026-09-19' };
-    function FindingsFromStore() {
-      const current = useStore(analytics, ({ publication }) => publication);
-      return <ThemeProvider theme={theme}><TaskFindings baseline={current && findingsScope(current, dateRange)}
-        controller={store} transport={transport} /></ThemeProvider>;
-    }
-    vi.useFakeTimers();
+    const analytics = createAnalyticsStore({ source: { getState: context, subscribe: () => () => undefined }, fetchUpdate, readPublication });
     try {
-      render(<FindingsFromStore />);
-      await act(async () => { await analytics.getState().actions.activate(); });
-      expect(analytics.getState().state.status).toBe('building');
-      expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
-      expect(read).not.toHaveBeenCalled();
-      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      await analytics.getState().actions.activate();
+      expect(analytics.getState().state.status).toBe('loading');
+      await vi.advanceTimersByTimeAsync(2000);
       if (initial === 'pending') {
         expect(readPublication).toHaveBeenCalledOnce();
-        await act(async () => { rejectInitial(building); });
+        pending.reject(error);
+        await vi.advanceTimersByTimeAsync(2000);
       }
       expect(fetchUpdate).toHaveBeenCalledTimes(2);
-      expect(readPublication).toHaveBeenCalledTimes(2);
       if (initial === 'failed twice') {
-        expect(analytics.getState().publication).toBeNull();
-        expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
-      } else {
-        expect(analytics.getState().publication).toEqual(identity);
-        // The retry timer doesn't drive the account digest or the findings read.
-        vi.useRealTimers();
-        expect(await screen.findByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
+        expect(analytics.getState().publicationStatus).toBe('pending');
+        await vi.advanceTimersByTimeAsync(4000);
       }
-      await act(async () => { await analytics.getState().actions.refresh(); });
-      expect(readPublication).toHaveBeenCalledTimes(2);
-    } finally {
-      analytics.getState().actions.deactivate();
-      vi.useRealTimers();
-    }
+      expect(analytics.getState().publication).toEqual(initial === 'contract' ? null : identity);
+      await analytics.getState().actions.refresh();
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(readPublication).toHaveBeenCalledTimes(initial === 'contract' ? 1 : initial === 'failed twice' ? 3 : 2);
+    } finally { analytics.getState().actions.deactivate(); vi.useRealTimers(); }
   });
 
   it('shows first saved insights through the analytics entry and keeps them seen when revisiting', async () => {
@@ -887,6 +896,17 @@ describe('TaskFindings', () => {
       analyticsStore.setState(previous);
       transport.mockRestore();
     }
+  });
+
+  it('keeps the topics and phrases during an ordinary findings update', async () => {
+    const h = setup();
+    const topics = await screen.findByRole('list', { name: 'Most common topics' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Show phrases' }));
+    const phrases = await screen.findByRole('table', { name: 'Phrases in messages' });
+    h.rerender(replacement);
+    expect(topics.isConnected).toBe(true);
+    expect(phrases.isConnected).toBe(true);
+    await waitFor(() => expect(literalStore.getState().result?.publication.publication_id).toBe(replacement.publication_id));
   });
 
   it('displays a newly published saved finding without another message or refresh click', async () => {
@@ -1320,7 +1340,11 @@ it('keeps AnalyticsView pending until the automatic publication retry succeeds',
   const off = analyticsStore.subscribe(state => phases.push(state.publicationStatus));
   try {
     analyticsStore.setState({ dateRange });
-    await act(async () => { await prior.actions.activate(); });
+    vi.useFakeTimers();
+    try {
+      await act(async () => { await prior.actions.activate(); });
+      await act(async () => vi.advanceTimersByTimeAsync(2000));
+    } finally { vi.useRealTimers(); }
     render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
     fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
     await waitFor(() => expect(reads).toBe(2));
@@ -1357,7 +1381,7 @@ it('ends the findings wait on a terminal connection failure', () => {
 });
 
 it.each([true, false])('keeps the findings frame on restart with pending=%s', async pending => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   try {
     await act(async () => {});
@@ -1365,12 +1389,97 @@ it.each([true, false])('keeps the findings frame on restart with pending=%s', as
     const frame = pending ? await screen.findByRole('region', { name: 'Insights', busy: true })
       : await screen.findByRole('button', { name: 'Show phrases' });
     if (!pending) frame.focus();
-    act(() => recheck('analytics', 'starting'));
+    act(() => recheck('findings', 'starting'));
     expect(frame.isConnected).toBe(true);
-    if (!pending) expect(document.activeElement).toBe(screen.getByText('Getting your analytics ready…'));
+    if (!pending) {
+      expect(document.activeElement).toBe(frame);
+      expect(screen.queryByText('Getting your analytics ready…')).toBeNull();
+      expect(store.getState()).toMatchObject({ result: null, retained: null, source: null });
+    }
   } finally { cleanup(); stop(); }
+});
+
+it.each(['See all topics', 'How this is counted'])('keeps %s focused and inactive while the topics are renewed', async name => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const publish = (findings: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting' });
+  publish('ready');
+  const heard = announcements();
+  try {
+    setup();
+    const button = await screen.findByRole('button', { name });
+    expect(button.getAttribute('aria-disabled')).not.toBe('true');
+    button.focus();
+    heard.said.length = 0;
+    vi.useFakeTimers();
+    act(() => { publish('starting'); });
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(button);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(button);
+    await pass(1900);
+    expect(screen.queryByText('Checking insights…')).toBeNull();
+    expect(heard.said).toEqual([]);
+    await pass(100);
+    expect(screen.getByText('Checking insights…')).toBeTruthy();
+    await pass(28_000);
+    act(() => { publish('ready'); });
+    await pass(1000);
+    expect(button.getAttribute('aria-disabled')).not.toBe('true');
+    expect(screen.queryByText('Checking insights…')).toBeNull();
+    expect(document.activeElement).toBe(button);
+    expect(heard.said).toHaveLength(1);
+  } finally { vi.useRealTimers(); heard.stop(); cleanup(); stop(); }
+});
+
+it('keeps the loading shapes under an error, so the card holds its size', async () => {
+  setup({ read: vi.fn().mockRejectedValue(new FindingsContractError('Read failed')) });
+  const shapes = screen.getByRole('region', { name: 'Insights', busy: true }).querySelectorAll('.MuiSkeleton-root').length;
+  expect(shapes).toBeGreaterThan(5);
+  const title = await screen.findByText('Insights aren’t available right now.');
+  const reserve = title.closest('[data-journey-state="findings.unavailable"]')!.querySelector('[aria-hidden="true"]:has(.MuiSkeleton-root)')!;
+  expect(getComputedStyle(reserve).visibility).toBe('hidden');
+  expect(reserve.contains(title)).toBe(false);
+  expect(reserve.querySelectorAll('.MuiSkeleton-root')).toHaveLength(shapes);
 });
 
 it('uses only the shared clock to end a reconnect grace period', () => {
   expect(createBridgeTransportStore()).not.toHaveProperty('endReconnectGrace');
+});
+
+it('keeps the count dialog open while clearing the old counts', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
+  const stop = startReadiness(vi.fn());
+  try {
+    await act(async () => {});
+    setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'How this is counted' }));
+    const dialog = await screen.findByRole('dialog', { name: 'How this is counted' });
+    const close = within(dialog).getByRole('button', { name: 'Close' });
+    close.focus();
+    expect(dialog.querySelector('dd')).toBeTruthy();
+    act(() => recheck('findings', 'starting'));
+    expect(close.isConnected).toBe(true);
+    expect(document.activeElement).toBe(close);
+    expect(dialog.querySelector('dd')).toBeNull();
+    expect(document.querySelector('[data-visual="finding-bar"]')).toBeNull();
+  } finally { cleanup(); stop(); }
+});
+
+it.each(['topics', 'phrases'])('keeps an open %s quote through a publication', async kind => {
+  const x = setup();
+  const phrases = kind === 'phrases';
+  fireEvent.click(await screen.findByRole('button', { name: phrases ? 'Show phrases' : /^Example topic/ }));
+  fireEvent.click((await screen.findAllByRole('button', { name: phrases ? /^Quote 1:/ : /^Open the message from/ }))[0]);
+  const quote = await screen.findByRole('blockquote');
+  const current = phrases ? literalStore : store;
+  const next = { ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+  vi.useFakeTimers();
+  try {
+    x.rerender(next);
+    expect(screen.getByRole('blockquote')).toBe(quote);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+  } finally { vi.useRealTimers(); }
+  await waitFor(() => expect(current.getState().source?.reference).toMatchObject({ report_publication: next.publication_id }));
+  expect(screen.getByRole('blockquote').textContent).toBe(quote.textContent);
 });

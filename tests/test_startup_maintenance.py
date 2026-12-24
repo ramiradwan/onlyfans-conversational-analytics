@@ -902,13 +902,15 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
             assert [event for event in events if event[0] == path] == sequence
             if fault:
                 inbox = "unavailable" if restored is canonical else "ready"
-                assert await main.startup_readiness(request, Response(), policy) == {"inbox": inbox, "analytics": "unavailable"}
+                assert await main.startup_readiness(request, Response(), policy) == {
+                    "inbox": inbox, "findings": "unavailable", "analytics": "unavailable", "removals": 0}
                 with pytest.raises(StoreUnavailable):
                     main.analytics_source.require("fixture")
                 assert not list(tmp_path.glob(".*.quarantine*"))
                 return
         expected = "unavailable" if case == "broken_edit" else "ready"
-        assert await main.startup_readiness(request, Response(), policy) == {"inbox": "ready", "analytics": expected}
+        assert await main.startup_readiness(request, Response(), policy) == {
+            "inbox": "ready", "findings": expected, "analytics": expected, "removals": 0}
         assert analytics.path.stat().st_ino == original
         assert not list(tmp_path.glob(".*.quarantine*"))
         if case.endswith("_edit"):

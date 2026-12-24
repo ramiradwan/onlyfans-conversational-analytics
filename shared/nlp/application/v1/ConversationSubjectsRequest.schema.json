@@ -6,11 +6,6 @@
       "title": "Request Version",
       "type": "string"
     },
-    "expected_publication_id": {
-      "pattern": "^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$",
-      "title": "Expected Publication Id",
-      "type": "string"
-    },
     "conversation_id": {
       "maxLength": 512,
       "minLength": 1,
@@ -55,7 +50,6 @@
   },
   "required": [
     "request_version",
-    "expected_publication_id",
     "conversation_id"
   ],
   "title": "ConversationSubjectsRequest",

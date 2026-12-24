@@ -274,7 +274,7 @@ describe('CreatorVaultControls', () => {
 
 it.each(['history', 'stored messages', 'export'])('recovers the %s read after a starting response', async kind => {
   vi.useFakeTimers();
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   try {
     await act(() => vi.advanceTimersByTimeAsync(0));
@@ -307,7 +307,7 @@ it.each(['history', 'stored messages', 'export'])('recovers the %s read after a 
 });
 
 it('replaces a pending processing check with unavailable analytics in settings', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   const transport = createBridgeTransportStore();
   transport.bindAccount('sample');
@@ -332,7 +332,7 @@ it.each(['history', 'stored messages', 'export', 'publication'])('bounds a stall
   vi.useFakeTimers();
   const cancel = vi.fn();
   const request = vi.fn<typeof fetch>(async url => {
-    if (String(url).endsWith('/startup/readiness')) return Response.json({ inbox: 'ready', analytics: 'ready' });
+    if (String(url).endsWith('/startup/readiness')) return Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' });
     return new Response(new ReadableStream({
       start(controller) { controller.enqueue(new TextEncoder().encode('{"detail":"starting"}')); },
       cancel,
@@ -358,7 +358,7 @@ it.each(['history', 'stored messages', 'export', 'publication'])('bounds a stall
 });
 
 it('shows unavailable in the open archive dialog instead of a generic save failure', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   try {
     const api = createCreatorVaultApi({ getCsrfToken: () => 'sample', fetch: async (_path, init) =>

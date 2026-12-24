@@ -15,7 +15,7 @@ from app.analytics.nlp_findings_store import require_erasure_idle
 from app.analytics.nlp_report_maintenance import (
     CONTRACT, COVERAGE, ReportMaintenance, ReportMaintenanceRefused, effective_selection, selected_profile, verify_tracking,
 )
-from app.analytics.opaque_refs import account_ref
+from app.analytics.opaque_refs import account_ref, conversation_ref
 from app.analytics.query_sql import bounded_sql
 from app.models.analytics import AnalyticsWindow, WindowScope
 from app.models.question_evidence import FindingsPublication, ReportEvidenceReference, SourceSpan
@@ -127,9 +127,24 @@ def _report_snapshot(resources, account, budget):
         raise ReportReadUnavailable('report_store_changed', maintain=True)
 
 
-def _report_state(db, ref, canonical, now):
+def report_cut(state):
+    """Identify the saved rows. A new report changes it. A retraction keeps it and only takes rows away."""
+    return state['source_revision'], state['applied_change_revision'], state['cut_at']
+
+
+def _earliest_expiry(db, state):
+    """Return the earliest expiry in the conversations of a scoped read."""
+    # A result of an enrollment belongs to one message, so the oldest message expires first. Others can expire sooner.
+    order = 'sent_at' if state['enrollment_id'] else 'valid_until'
+    rows = [db.execute('SELECT valid_until FROM nlp_report_sources INDEXED BY nlp_report_sources_conversation '
+                       f'WHERE account_ref=? AND conversation_id=? ORDER BY {order} LIMIT 1',
+                       (state['account_ref'], chat)).fetchone() for chat in state['chats']]
+    return min((row[0] for row in rows if row), default=None)
+
+
+def _report_state(db, ref, canonical, now, *, chats=None):
     try:
-        require_erasure_idle(db, ref)
+        require_erasure_idle(db, ref, scoped=chats is not None)
     except ValueError:
         raise ReportReadUnavailable('report_erasure_pending') from None
     capacity_values(db, 'analytics_capacity')
@@ -147,6 +162,9 @@ def _report_state(db, ref, canonical, now):
                 and (not state.get('source_cut') or state['source_revision'] == canonical.revision))
             or not state['complete']):
         raise ReportReadUnavailable('report_waiting_for_capture', maintain=True)
+    if chats is not None:
+        state['chats'] = chats(state)
+        state['earliest_expiry'] = _earliest_expiry(db, state)
     if state['earliest_expiry'] is not None and state['earliest_expiry'] <= now.timestamp():
         raise ReportReadUnavailable('report_expired', maintain=True)
     if state['cut_at'] > now.timestamp() or state['applied_change_revision'] > canonical.change:
@@ -240,10 +258,14 @@ def _check_removals(db, canonical, account, state, conversation, budget, *, open
 
 
 def read_report(resources, policy, budget, query, *, prepare=None, verify=None, evidence_reference=None,
-                conversation=None):
+                conversation=None, chats=None):
     """Bracket one report cut with fresh account and authority observations.
 
     Appends can coexist with the selected publication until it retires.
+
+    `chats` selects the conversations that a scoped read covers. Only their removals and their expiry
+    refuse it, so it also works while the messages of other conversations are being erased. A removal is
+    committed before its messages are erased, so the last check for removals comes after the last look at the report.
     """
     from app.analytics.licensed_pipeline import _auth_store
     from app.core.config import settings
@@ -267,11 +289,18 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
                 _check_scope(authority, before)
                 if prepare is not None:
                     prepare(c, account)
-                state = _report_state(db, ref, before, resources.report_clock())
+                state = _report_state(db, ref, before, resources.report_clock(),
+                                      chats=chats and (lambda state: chats(c, db, account, state, before.safety)))
+                if chats is not None:
+                    conversation = {conversation_ref(account, chat) for chat in state['chats']}
                 _check_removals(db, c, account, state, conversation, budget, opening=True,
                                 exact_evidence=evidence_reference is not None)
             result = query(db, state, before)
-            with canonical.read_snapshot() as c, bounded_sql(c, budget):
+            with (_report_snapshot(resources, account, budget) as closing,
+                  canonical.read_snapshot() as c, bounded_sql(c, budget)):
+                current = closing.execute("""SELECT r.* FROM nlp_report_state r, projection_store_identity
+                        WHERE account_ref=? AND complete=1 AND singleton=1 AND store_id=?""",
+                                          (ref, before.report_store)).fetchone()
                 after = _canonical(c, account, profiles)
                 if before.fence() != after.fence() or state['applied_change_revision'] > after.change:
                     raise ReportReadUnavailable('report_canonical_changed', maintain=True)
@@ -279,15 +308,13 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
                                 exact_evidence=evidence_reference is not None)
                 if verify is not None:
                     result = verify(c, account, state, result)
-        with _report_snapshot(resources, account, budget) as closing:
-            require_erasure_idle(closing, ref)
-            if closing.execute("""SELECT 1 FROM nlp_report_state, projection_store_identity
-                    WHERE account_ref=? AND publication_id=? AND complete=1
-                    AND singleton=1 AND store_id=?""", (ref, state['publication_id'], after.report_store)).fetchone() is None:
-                _accept(resources, state['earliest_expiry'], evidence=evidence_reference is not None)
-                if evidence_reference is not None:
-                    raise EvidenceUnavailable()
-                raise ReportReadUnavailable('report_publication_changed')
+                require_erasure_idle(closing, ref, scoped=chats is not None)
+                if current is None or (current['publication_id'] != state['publication_id'] if chats is None else
+                                       report_cut(current) != report_cut(state)):
+                    _accept(resources, state['earliest_expiry'], evidence=evidence_reference is not None)
+                    if evidence_reference is not None:
+                        raise EvidenceUnavailable()
+                    raise ReportReadUnavailable('report_publication_changed')
         with authentication.database.read_snapshot() as auth, bounded_sql(auth, budget):
             current = _authority(authentication, auth, policy, resources.report_clock())
             _check_scope(current, after)
@@ -360,23 +387,24 @@ def read_page(resources, policy, request, budget, query, present):
             reference = ReportEvidenceReference(**original.model_dump(exclude={'source_revision'}),
                 source_revision=state['source_revision'], report_publication=state['publication_id'])
             bindings.append((reference, loc, _instant(hit['valid_until'])))
-        return page, hits, bindings
+        return page, hits, bindings, report_cut(state)
 
-    page, hits, bindings = read_report(resources, policy, budget, pinned, verify=verify,
+    page, hits, bindings, cut = read_report(resources, policy, budget, pinned, verify=verify,
         conversation=getattr(request, "conversation_ref", None))
     try:
         response = present(page, hits, [ref for ref, _, _ in bindings])
     except (ValueError, KeyError, TypeError):
         raise ReportReadUnavailable('report_invalid') from None
-    resources.evidence.bind_report(policy, bindings, resources.report_clock(), budget, epoch)
+    resources.evidence.bind_report(policy, bindings, resources.report_clock(), budget, epoch, source_cut=cut)
     return response
 
 
 def resolve_report(resources, policy, reference, *, cancellation_check):
-    def exact(ref, location, budget):
+    def exact(ref, entry, budget):
+        location = entry.location
+
         def pinned(db, state, selected):
-            if (ref.report_publication != state['publication_id'] or ref.source_revision != state['source_revision']
-                    or state['availability'] != 'available'):
+            if entry.source_cut != report_cut(state) or state['availability'] != 'available':
                 raise EvidenceUnavailable()
 
         def verify(c, account, state, _):
@@ -390,7 +418,8 @@ def resolve_report(resources, policy, reference, *, cancellation_check):
                 raise EvidenceUnavailable()
             return message
 
-        return read_report(resources, policy, budget, pinned, verify=verify, evidence_reference=ref, conversation=ref.conversation_ref)
+        return read_report(resources, policy, budget, pinned, verify=verify, evidence_reference=ref,
+                           chats=lambda *_: {location.conversation_id})
 
     return resources.evidence.resolve(policy, reference, report_read=exact, cancellation_check=cancellation_check)
 

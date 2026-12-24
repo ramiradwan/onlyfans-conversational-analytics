@@ -333,7 +333,8 @@ describe('analytics session store', () => {
 
 
 
-it('distinguishes pending findings readiness from unavailable and ready', async () => {
+it('distinguishes an empty publication from a failed update and keeps the last publication', async () => {
+  vi.useFakeTimers();
   const { FindingsClientError } = await import('../src/analytics/findingsClient');
   const source = createBridgeTransportStore();
   source.bindAccount('creator-1');
@@ -347,14 +348,14 @@ it('distinguishes pending findings readiness from unavailable and ready', async 
   try {
     expect(store.getState().publicationStatus).toBe('pending');
     pending.resolve(null);
-    await pending.promise;
+    await vi.advanceTimersByTimeAsync(0);
     expect(store.getState().publicationStatus).toBe('unavailable');
     await store.getState().actions.refreshFindings();
     expect(store.getState().publicationStatus).toBe('available');
     expect(store.getState().publication).toEqual(identity);
     await store.getState().actions.refreshFindings();
-    expect(store.getState().publicationStatus).toBe('pending');
-    expect(store.getState().publication).toBeNull();
+    expect(store.getState().publicationStatus).toBe('available');
+    expect(store.getState().publication).toEqual(identity);
   } finally { store.getState().actions.deactivate(); }
 });
 
@@ -364,6 +365,20 @@ it('keeps internal verification details out of the analytics failure card', asyn
   try {
     await store.getState().actions.activate();
     expect(store.getState().state).toMatchObject({ status: 'error', message: 'We couldn’t open these results. Try again.' });
+  } finally { store.getState().actions.deactivate(); }
+});
+
+it('says that it keeps trying when a failed read is repeated', async () => {
+  vi.useFakeTimers();
+  const fetchUpdate = vi.fn().mockRejectedValue(new DOMException('Timed out', 'TimeoutError'));
+  const store = createAnalyticsStore({ fetchUpdate });
+  try {
+    await store.getState().actions.activate();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The app keeps trying.' });
+    const calls = fetchUpdate.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetchUpdate.mock.calls.length).toBeGreaterThan(calls);
   } finally { store.getState().actions.deactivate(); }
 });
 
@@ -425,7 +440,7 @@ it('reads each changed Bridge head once and keeps two independent publication re
     const held = deferred<typeof identity>();
     readPublication.mockReturnValueOnce(held.promise);
     hints('b', 'g');
-    expect(store.getState().publication).toBeNull();
+    expect(store.getState().publication).toEqual(identity);
     for (let n = 0; n < 100; n++) hints('b', 'g' + n);
     expect(readPublication).toHaveBeenCalledTimes(2);
     held.resolve(identity);
@@ -439,6 +454,8 @@ it('reads each changed Bridge head once and keeps two independent publication re
     hints('b', 'g100');
     await vi.advanceTimersByTimeAsync(1);
     hints('b', 'g100');
+    await vi.advanceTimersByTimeAsync(1998);
+    expect(readPublication).toHaveBeenCalledTimes(4);
     await vi.advanceTimersByTimeAsync(1);
     expect(readPublication).toHaveBeenCalledTimes(5);
     expect(store.getState().publication).toEqual(identity);

@@ -1509,7 +1509,7 @@ class InMemoryTransportManager:
         negotiated = binding is not None and "state.catchup_freshness" in binding.capabilities
         payload = dict(payload)
         if message_type == "system.state" and binding and binding.startup and "startup" not in payload:
-            payload["startup"] = binding.startup()
+            payload["startup"] = binding.startup
         if message_type == "state.snapshot":
             payload.pop("catchup_freshness", None)
             if negotiated:
@@ -1864,24 +1864,32 @@ class InMemoryTransportManager:
 
     async def watch_startup(self, binding, read):
         account, socket = binding.creator_account_id, binding.websocket
-        binding.startup = lambda: dict(binding=binding.marker, **read(account))
         entry = asyncio.get_running_loop(), asyncio.Event()
 
         reader = getattr(getattr(socket, "state", None), "publication_reader", None)
         storage = getattr(getattr(socket, "state", None), "storage_reader", None)
         previous, last_heads, trailing, model_cut = {}, (None, None), None, None
+        answer = {}
         lock = asyncio.Lock()
 
         async def publish(force=False):
             nonlocal previous, last_heads, trailing, model_cut
             async with lock:
-                current = binding.startup()
+                stood = answer.get("ready")
+                current = dict(binding=binding.marker, **await read(account, answer))
+                if "removed" in answer:
+                    current["removed"] = answer["removed"]
                 known = (None, None) if force else last_heads
-                heads = await asyncio.to_thread(reader, known[0]) if reader and current["analytics"] == "ready" else None
+                heads = None
+                if reader and current["findings"] == "ready":
+                    # The known heads stand while the same yes is repeated.
+                    repeated = known[0] and stood and "wait" in answer and answer.get("ready") == stood
+                    heads = known[0] if repeated else await asyncio.to_thread(reader, known[0])
                 if trailing:
                     trailing.cancel()
                     trailing = None
-                delays = []
+                # A yes is asked again when its time ends.
+                delays = [answer["wait"]] if "wait" in answer else []
                 if binding.model:
                     model = binding.model
                     stage, revision = socket.state.model_stage()
@@ -1892,7 +1900,7 @@ class InMemoryTransportManager:
                         else:
                             model_cut = model, stage, revision
                 if binding.report:
-                    stage = (current["analytics"], getattr(socket.state, "progress_stage", None))
+                    stage = (current["findings"], getattr(socket.state, "progress_stage", None))
                     delay = await binding.report.publish(stage, repair=force)
                     if delay:
                         delays.append(delay)
@@ -1906,6 +1914,8 @@ class InMemoryTransportManager:
                     payload["storage"] = settings_cut
                 if heads:
                     payload["publications"] = heads
+                # Other senders repeat this state. Only the watcher changes it, so none can overtake it.
+                binding.startup = current
                 await self.send_bridge(socket, "system.state", payload)
                 if current["inbox"] == "ready" and previous.get("inbox") != "ready":
                     await self.send_snapshot(binding)
@@ -1934,7 +1944,8 @@ class InMemoryTransportManager:
                             async with asyncio.timeout(delay):
                                 await entry[1].wait()
                         except TimeoutError:
-                            socket.state.publication_delay = None
+                            # The deadline needs new heads, also while a yes is repeated.
+                            socket.state.publication_delay, repair = None, True
                         entry[1].clear()
                         if repair:
                             repair = False

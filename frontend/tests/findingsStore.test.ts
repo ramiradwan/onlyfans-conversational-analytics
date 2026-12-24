@@ -319,7 +319,7 @@ it('removes a quote whose report is no longer available during expansion', async
     contextError: null, contextLoading: false });
 });
 
-it('retires the selected quote before the next findings publication read finishes', async () => {
+it('keeps the selected quote until the next findings publication arrives', async () => {
   const api = setup();
   await ready();
   const next = { ...context(), publications: { metrics: 'one', findings: 'one' } };
@@ -330,8 +330,8 @@ it('retires the selected quote before the next findings publication read finishe
   store.actions.setContext(baseline, { ...next, publications: { metrics: 'two', findings: 'one' } }, 'all');
   expect(store.getState().source).toBeTruthy();
   const reads = vi.mocked(api.read).mock.calls.length;
+  const previous = store.getState();
   store.actions.setContext(baseline, { ...next, publications: { metrics: 'two', findings: 'two' } }, 'all');
-  expect(store.getState().source).toBeNull();
-  expect(store.getState().sourceContext).toBeNull();
+  expect(store.getState()).toBe(previous);
   expect(api.read).toHaveBeenCalledTimes(reads);
 });

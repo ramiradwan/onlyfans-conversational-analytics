@@ -1,26 +1,46 @@
 import asyncio
 import builtins
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
 import sys
-from threading import Event
+from threading import Barrier, Event
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 from starlette.datastructures import State
 from starlette.requests import Request
 
-from app import main
-from app.analytics.errors import ProjectionBackpressure
+from app import bootstrap, main
+from app.analytics import runtime
+from app.analytics.canonical_source import HistoryAnalyticsSource
+from app.analytics.database import ProjectionsDatabase
+from app.analytics.errors import ProjectionBackpressure, ProjectionCoordinatorClosed
 from app.analytics.scheduling import InProcessProjectionScheduler
-from app.api.endpoints import companion_session, text_analysis_native_acquisition, text_analysis_preview, transport_ws
+from app.api import activation, dependencies
+from app.api.endpoints import (
+    companion_session, creator_vault, insights, text_analysis_native_acquisition, text_analysis_preview, transport_ws,
+)
 from app.bootstrap import StartupStore
-from app.core.readiness import listeners
+from app.core.readiness import listeners, readiness_changed
+from app.persistence.database import SQLiteConfigurationError
+from app.persistence.deletion_operations import ManagedDeletionOperations
+from app.persistence.factory import create_canonical_repositories
+from app.persistence.history import StreamKey
+from app.persistence.retention import CreatorVaultRetention
 from app import services
+from app.services import retention_maintenance
+from app.transport import manager as transport
+from app.transport.manager import InMemoryTransportManager
+from tests import test_creator_vault_retention as vault, test_history_v2 as deltas
+from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.ci_tier("integration")]
 
@@ -73,7 +93,7 @@ async def scheduler(monkeypatch):
         assert await scheduler.close()
 
 
-async def readiness():
+async def readiness(accounts=("first", "other", "empty")):
     from app.security.runtime_policy import AuthContext
     from types import SimpleNamespace
     request = SimpleNamespace(method="GET")
@@ -81,7 +101,7 @@ async def readiness():
         (await main.startup_readiness(request, Response(), SimpleNamespace(
             identity=AuthContext("reader", account, "creator")
         )))["analytics"]
-        for account in ("first", "other", "empty")
+        for account in accounts
     ]
 
 
@@ -545,3 +565,775 @@ async def test_signing_trust_file_is_read_in_worker(monkeypatch):
     with pytest.raises(OSError):
         await signing_parameters.start_signing_parameters(None)
     assert observed == ["worker"]
+
+
+@pytest.mark.parametrize(("change", "state"), [
+    (None, "ready"), ("error", "starting"), ("fence", "starting"), ("close", "unavailable"),
+])
+async def test_newer_states_win_over_the_saved_analysis_answer(monkeypatch, change, state):
+    async with scheduler(monkeypatch) as owner:
+        entered, release = Event(), Event()
+
+        def answers(asked, account):
+            assert (asked, account, thread_location()) == (owner, "first", "worker")
+            entered.set()
+            assert release.wait(2 * TEST_WAIT_SECONDS)
+            if change == "error":
+                raise OSError("fixture")
+            return True
+
+        monkeypatch.setattr(main, "summary_answers", answers)
+        assert await readiness(["first"]) == ["ready"]
+        assert not entered.is_set()
+        monkeypatch.setattr(owner, "_discovery_pending", True)
+        question = asyncio.create_task(readiness(["first"]))
+        try:
+            assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
+            if change == "fence":
+                main.analytics_source.account_fenced = lambda account: account == "first"
+                readiness_changed()
+            elif change == "close":
+                assert not await owner.close(timeout=.1), "the question still runs"
+            if change in ("fence", "close"):
+                assert await asyncio.wait_for(question, TEST_WAIT_SECONDS) == [state], "the state waited for the answer"
+        finally:
+            release.set()
+        assert await question == [state]
+
+
+class Clock:
+    """The running loop as the app sees it, with a time that only the test moves."""
+
+    def __init__(self, monkeypatch):
+        self.now, self.timers, self.loop = 1000, {}, asyncio.get_running_loop()
+        self.call_soon_threadsafe = self.loop.call_soon_threadsafe
+        view = SimpleNamespace(**dict(vars(asyncio), get_running_loop=lambda: self))
+        for module in (main, transport):
+            monkeypatch.setattr(module, "asyncio", view)
+
+    def time(self):
+        return self.now
+
+    def call_later(self, delay, callback):
+        if not delay:
+            return self.loop.call_soon(callback)
+        key = object()
+        self.timers[key] = self.now + delay, callback
+        return SimpleNamespace(cancel=lambda: self.timers.pop(key, None))
+
+    def advance(self, seconds):
+        self.now += seconds
+        for key, (due, callback) in tuple(self.timers.items()):
+            if due <= self.now:
+                del self.timers[key]
+                callback()
+
+
+async def test_a_yes_is_repeated_until_its_time_ends_or_memory_rules_it_out(monkeypatch):
+    answers, took, deletions, questions, last = True, 1 / 32, 0, [], {}
+
+    def ask(*_):
+        questions.append(None)
+        clock.now += took
+        return answers
+
+    async def read():
+        return (await main.store_readiness("first", last))["analytics"], len(questions), last.get("wait")
+
+    async with scheduler(monkeypatch) as owner:
+        clock = Clock(monkeypatch)
+        monkeypatch.setattr(owner, "_discovery_pending", True)
+        monkeypatch.setattr(main, "summary_answers", ask)
+        monkeypatch.setattr(main.canonical_store, "value", SimpleNamespace(
+            database=SimpleNamespace(deletion_count=lambda account: deletions, removed_since=lambda *_: None,
+                                     committing_deletion=None)))
+        # A yes stands for fifty times as long as its question took.
+        assert await read() == ("ready", 1, 50 / 32)
+        answers = False
+        clock.now += 1
+        assert await read() == ("ready", 1, 50 / 32 - 1)
+        clock.now += 50 / 32 - 1
+        # Only a yes is repeated.
+        assert await read() == ("starting", 2, None)
+        assert await read() == ("starting", 3, None)
+        answers, took = True, 1
+        assert await read() == ("ready", 4, 2)
+        # A deletion ends the repetition, even one that began and ended between two reads.
+        deletions = 1
+        assert await read() == ("starting", 4, 0)
+        assert last["findings"] == "starting"
+        # The saved report is back before the question about the Summary.
+        assert await read() == ("starting", 4, 0)
+        assert last["findings"] == "ready"
+        assert await read() == ("ready", 5, 2)
+        main.analytics_source.account_fenced = lambda account: True
+        assert await read() == ("starting", 5, None)
+        main.analytics_source.account_fenced = lambda account: False
+        assert await read() == ("starting", 5, 0)
+        assert await read() == ("ready", 6, 2)
+        # The clock can show no time at all for a question. The next one still has to wait.
+        took = 0
+        clock.now += 2
+        assert await read() == ("ready", 7, .1)
+        clock.now += 1 / 16
+        assert (await read())[:2] == ("ready", 7)
+
+
+@asynccontextmanager
+async def connected(database, account):
+    """The watcher of one bridge connection, with the states it sends and the conversations it names."""
+    frames, heads, removed, payloads = asyncio.Queue(), dict(metrics="1", findings="1"), [], []
+    connection = SimpleNamespace(heads=heads, frames=frames, removed=removed, payloads=payloads,
+        sampled=lambda: None, sent=lambda: asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))
+
+    async def send(socket, kind, payload):
+        startup = payload["startup"]
+        payloads.append(payload)
+        removed.append(startup.get("removed"))
+        frames.put_nowait((startup["inbox"], startup["findings"], startup["analytics"],
+                           payload.get("publications", {}).get("metrics")))
+
+    connection.state = SimpleNamespace(
+        publication_path=Path("analytics.sqlite3"),
+        publication_reader=lambda known: connection.sampled() or dict(heads),
+        storage_reader=lambda known: None)
+    binding = SimpleNamespace(creator_account_id=account, marker="", model=None, report=None, watching=None,
+        websocket=SimpleNamespace(state=connection.state))
+    manager = SimpleNamespace(send_bridge=send, send_snapshot=AsyncMock(), schedule_projection=Mock(),
+                              system_state_payload=lambda account: {}, canonical_database=database)
+    await InMemoryTransportManager.watch_startup(manager, binding, main.store_readiness)
+    try:
+        yield connection
+    finally:
+        binding.watching.cancel()
+        await asyncio.gather(binding.watching, return_exceptions=True)
+
+
+@asynccontextmanager
+async def watched(monkeypatch):
+    """A connection on memory stores whose messages can be removed."""
+    repositories = create_canonical_repositories("memory")
+    database = repositories.database
+    database.track_deletion_fences(frozenset())
+    monkeypatch.setattr(vault, "ACCOUNT", "first")
+    vault.seed_message(database)
+    retention = CreatorVaultRetention(database, clock=lambda: vault.NOW)
+    monkeypatch.setattr(main.canonical_store, "value", repositories.history)
+    monkeypatch.setattr(main.bridge_store, "account_fenced", database.projection_deletion_fenced)
+    projection = InMemoryTransportManager(repositories).projection
+    async with connected(database, "first") as connection:
+        connection.delete = lambda: retention.delete_message("first", "message-1")
+        connection.expire = lambda: retention.enforce("first", now=vault.NOW + timedelta(days=30))
+        connection.finish = lambda: projection.catch_up("first")
+        yield connection
+
+
+async def test_a_yes_ends_without_another_change(monkeypatch):
+    answers, asked = True, 0
+
+    def ask(*_):
+        nonlocal asked
+        asked, clock.now = asked + 1, clock.now + 1
+        return answers
+
+    async with scheduler(monkeypatch) as owner:
+        clock = Clock(monkeypatch)
+        monkeypatch.setattr(owner, "_discovery_pending", True)
+        monkeypatch.setattr(main, "summary_answers", ask)
+        async with watched(monkeypatch) as connection:
+            assert await connection.sent() == ("ready", "ready", "ready", "1")
+            for count in range(1, 4):
+                await wait_for_test_state(lambda: asked == count and clock.timers)
+                answers = count < 3
+                # Only the end of the yes wakes the watcher here.
+                clock.advance(2)
+            assert await connection.sent() == ("ready", "ready", "starting", "1")
+            assert asked == 4
+
+
+async def test_a_publication_deadline_does_not_wait_for_the_end_of_a_yes(monkeypatch):
+    def ask(*_):
+        clock.now += 1
+        return True
+
+    async with scheduler(monkeypatch) as owner:
+        clock = Clock(monkeypatch)
+        monkeypatch.setattr(owner, "_discovery_pending", True)
+        monkeypatch.setattr(main, "summary_answers", ask)
+        async with watched(monkeypatch) as connection:
+            assert await connection.sent() == ("ready", "ready", "ready", "1")
+            connection.heads["metrics"], connection.state.publication_delay = "2", .01
+            readiness_changed()
+            # The clock stands still, so the yes from the first frame is repeated.
+            assert await connection.sent() == ("ready", "ready", "ready", "2")
+
+
+@pytest.mark.parametrize("pending,removal", [(False, "delete"), (True, "expire")])
+async def test_a_connection_sees_a_removal_that_ended_between_two_frames(monkeypatch, pending, removal):
+    async with scheduler(monkeypatch) as owner:
+        monkeypatch.setattr(owner, "_discovery_pending", pending)
+        monkeypatch.setattr(main, "summary_answers", lambda *_: True)
+        async with watched(monkeypatch) as connection:
+            assert await connection.sent() == ("ready", "ready", "ready", "1")
+            connection.heads["metrics"] = "2"
+            readiness_changed()
+            assert await connection.sent() == ("ready", "ready", "ready", "2")
+            # The watcher cannot run between these two calls.
+            assert getattr(connection, removal)()
+            connection.finish()
+            assert await connection.sent() == ("ready", "starting", "starting", None)
+            if pending:
+                # The saved report does not wait for the question about the Summary.
+                assert await connection.sent() == ("ready", "ready", "starting", "2")
+            assert await connection.sent() == ("ready", "ready", "ready", "2")
+            assert connection.frames.empty()
+
+
+async def test_a_reconnect_tells_of_a_removal_after_the_state_of_the_last_frame(monkeypatch):
+    async with scheduler(monkeypatch), watched(monkeypatch) as connection:
+        assert await connection.sent() == ("ready", "ready", "ready", "1")
+
+        def remove():
+            connection.sampled = lambda: None
+            assert connection.delete()
+            connection.finish()
+
+        # The frame has the state from before the removal and the markers from after it.
+        connection.sampled, connection.heads["metrics"] = remove, "2"
+        readiness_changed()
+        assert await connection.sent() == ("ready", "ready", "ready", "2")
+        last = connection.payloads[1]["startup"]
+        # The connection ends here, and the markers stay the same until the maintenance.
+        async with connected(main.canonical_store.value.database, "first") as reconnected:
+            now = reconnected.payloads[0]["startup"]
+            assert now != last and (last["removals"], now["removals"]) == (0, 1)
+
+
+@pytest.mark.parametrize("earlier", [62, 63, 64])
+async def test_names_of_removals_count_only_without_a_gap(monkeypatch, earlier):
+    async with scheduler(monkeypatch):
+        repositories = create_canonical_repositories("memory")
+        database = repositories.database
+        database.track_deletion_fences(frozenset())
+        monkeypatch.setattr(main.canonical_store, "value", repositories.history)
+        last = {}
+        await main.store_readiness("first", last)
+
+        def remove():
+            number = database._projection_deletions["first"] + 1
+            database._count_deletion("first", frozenset({f"chat-{number}"}))
+
+        for _ in range(earlier):
+            remove()
+        count = database.deletion_count
+
+        def counted(account):
+            result = count(account)
+            # Another removal follows each look at the count. Only the last 64 have their names.
+            remove()
+            return result
+
+        monkeypatch.setattr(database, "deletion_count", counted)
+        assert (await main.store_readiness("first", last))["findings"] == "starting"
+        assert ("removed" in last) == (earlier < 64)
+        assert "removed" not in last or "chat-1" in last["removed"]
+
+
+def test_only_removals_are_counted_and_only_a_limited_number_of_names_is_kept():
+    repositories = create_canonical_repositories("memory")
+    database, history = repositories.database, repositories.history
+    database.track_deletion_fences(frozenset())
+    key, _ = deltas.commit_base_snapshot(history)
+    account = key.creator_account_id
+    assert history.commit_delta(key, deltas.delta(
+        1, {"type": "message.delete", "message_id": "message-1", "chat_id": "chat-1"})).status == "accepted"
+    assert database.removed_since(account, 0) == {"chat-1": 1}
+    # This snapshot removes nothing, and the removal before it still waits for its replay.
+    deltas.commit_base_snapshot(history, stream_id=uuid4(), chats=[deltas.chat("chat-2")],
+                                messages=[deltas.raw_message("message-2", "chat-2")])
+    assert database.projection_deletion_fenced(account)
+    assert (database.deletion_count(account), database.removed_since(account, 1)) == (1, {})
+    database._count_deletion(account, frozenset(map(str, range(101))))
+    assert database._projection_removals[account][-1] == (2, None)
+    assert database.removed_since(account, 1) is None
+
+
+async def test_a_connection_hears_of_a_deletion_during_its_only_question(monkeypatch):
+    running, most, asked = 0, 0, 0
+
+    def answers(*_):
+        nonlocal running, most, asked
+        running, asked, clock.now = running + 1, asked + 1, clock.now + 1
+        most = max(most, running)
+        try:
+            return gate()
+        finally:
+            running -= 1
+
+    gate = Gate(lambda: True)
+    async with scheduler(monkeypatch) as owner:
+        clock = Clock(monkeypatch)
+        monkeypatch.setattr(owner, "_discovery_pending", True)
+        monkeypatch.setattr(main, "summary_answers", answers)
+        async with watched(monkeypatch) as connection:
+            assert await connection.sent() == ("ready", "ready", "ready", "1")
+            gate.hold()
+            try:
+                connection.delete()
+                connection.finish()
+                assert await connection.sent() == ("ready", "starting", "starting", None)
+                assert await connection.sent() == ("ready", "ready", "starting", "1")
+                await gate.reached()
+                connection.delete()
+                assert await connection.sent() == ("starting", "starting", "starting", None)
+                assert await connection.sent() == ("starting", "ready", "starting", "1")
+                connection.finish()
+                assert await connection.sent() == ("ready", "ready", "starting", "1")
+                assert asked == 2
+            finally:
+                gate.open.set()
+            assert await connection.sent() == ("ready", "ready", "ready", "1")
+            assert (most, asked) == (1, 3)
+
+
+# The steps below compare the reported state with the Summary endpoint on the real stores.
+ACCOUNT = "synthetic-readiness-owner"
+# Ingest dates its records from the system clock, so the history is dated from it too.
+NOW = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+
+
+class Gate:
+    """Hold the next call of a step on its worker thread, before the step runs or after it."""
+
+    def __init__(self, step, *, after=False):
+        self.step, self.after, self.fail, self.holding = step, after, None, False
+        self.open, self.entered = Event(), Event()
+
+    def __call__(self, *args, **kwargs):
+        result = self.step(*args, **kwargs) if self.after else None
+        if self.holding:
+            self.holding = False
+            self.entered.set()
+            # Longer than any check that something does not wait for this step.
+            assert self.open.wait(2 * TEST_WAIT_SECONDS)
+        if self.fail is not None:
+            raise self.fail
+        return result if self.after else self.step(*args, **kwargs)
+
+    def hold(self):
+        self.entered.clear()
+        self.open.clear()
+        self.holding = True
+
+    async def reached(self):
+        assert await asyncio.to_thread(self.entered.wait, TEST_WAIT_SECONDS)
+
+
+@asynccontextmanager
+async def served(tmp_path, monkeypatch):
+    """The default runtime on SQLite stores, with the Summary endpoint and the startup state."""
+    s = SimpleNamespace(clock=SimpleNamespace(now=NOW), sequence=0)
+    canonical_path = tmp_path / "canonical.sqlite3"
+    repositories = create_canonical_repositories("sqlite", canonical_path=canonical_path)
+    s.repositories, s.database, s.history = repositories, repositories.database, repositories.history
+    s.database.track_deletion_fences(frozenset())
+    s.retention = CreatorVaultRetention(s.database, clock=lambda: s.clock.now)
+    stream = StreamKey(ACCOUNT, deltas.INSTALLATION_ID, deltas.STREAM_ID)
+    with s.database.transaction() as db:
+        s.history._ensure_stream(db, stream, NOW.isoformat())
+        s.history._advance_checkpoint(db, stream, 0, NOW.isoformat())
+    monkeypatch.setattr(deltas, "ACCOUNT_ID", ACCOUNT)
+    s.path = tmp_path / "analytics.sqlite3"
+    with runtime._RUNTIME_LOCK:
+        previous = runtime._DEFAULT_CONFIGURATION
+        owned = runtime.configure_default_analytics_runtime(
+            HistoryAnalyticsSource(s.history), backend="sqlite", projections_path=s.path,
+            canonical_path=canonical_path, activation=repositories.projection_activation,
+            require_startup_validation=True)
+    pipeline, s.scheduler, s.projections = owned.pipeline, owned.scheduler, owned.pipeline.projections
+    pipeline._retention_clock = s.projections._retention_clock = lambda: s.clock.now
+    # No periodic pass repairs what a step leaves behind.
+    monkeypatch.setattr(s.scheduler, "reconciliation_interval", 0)
+    s.build, s.check = Gate(pipeline.build_candidate), Gate(pipeline.prepare_questions, after=True)
+    s.erasure = Gate(runtime.reconcile_findings_erasure)
+    monkeypatch.setattr(pipeline, "build_candidate", s.build)
+    monkeypatch.setattr(pipeline, "prepare_questions", s.check)
+    monkeypatch.setattr(runtime, "reconcile_findings_erasure", s.erasure)
+
+    inbox = SimpleNamespace(canonical_database=s.database, project_committed_state=AsyncMock())
+    monkeypatch.setattr(bootstrap, "transport_manager", inbox)
+    monkeypatch.setattr(creator_vault, "transport_manager", inbox)
+    monkeypatch.setattr(bootstrap.bridge_store, "value", None)
+    monkeypatch.setattr(main.app, "state", State())
+    main.app.state.analytics_scheduler = s.scheduler
+    for store, values in ((bootstrap.analytics_source, dict(
+            value=object(), failed=False, storage_state=s.projections.startup_readiness,
+            account_fenced=s.database.deletion_fenced)),
+            (bootstrap.canonical_store, dict(value=s.history, failed=False))):
+        for name, value in values.items():
+            monkeypatch.setattr(store, name, value)
+    for module in (main, dependencies, insights):
+        monkeypatch.setattr(module, "account_bound_to_session", lambda policy, requested: ACCOUNT)
+    api = FastAPI()
+    api.include_router(insights.router)
+    api.dependency_overrides[activation.require_activated_runtime] = lambda: None
+    api.dependency_overrides[dependencies.get_authenticated_account_session] = lambda: SimpleNamespace()
+
+    async def rebuild():
+        await runtime.request_projection_rebuild(ACCOUNT)
+
+    async def commit(*changes, rebuilds=True):
+        for change in changes:
+            s.sequence += 1
+            result = await asyncio.to_thread(s.history.commit_delta, stream, deltas.delta(s.sequence, change))
+            assert result.status == "accepted"
+        if rebuilds:
+            # The ingest handler requests this after each committed batch.
+            await rebuild()
+
+    async def observe(step, expected):
+        [state] = await readiness([ACCOUNT])
+        reply = await client.get("/api/v1/insights/full")
+        assert (state, reply.status_code == 200) == (expected, expected == "ready"), step
+
+    async def settled():
+        while busy := [task for task in (s.scheduler._recovery_task, *s.scheduler._workers)
+                       if task is not None and not task.done()]:
+            await asyncio.gather(*busy)
+
+    async def rebuilt(step):
+        await settled()
+        await observe(f"{step}, rebuilt", "ready")
+
+    @asynccontextmanager
+    async def held(gate, start):
+        gate.hold()
+        started = asyncio.create_task(start())
+        try:
+            await gate.reached()
+            yield
+        finally:
+            gate.open.set()
+        await started
+
+    s.rebuild, s.commit, s.observe, s.settled, s.rebuilt, s.held = rebuild, commit, observe, settled, rebuilt, held
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://served") as client:
+            await commit(*({"type": "chat.upsert", "chat": deltas.chat(chat)} for chat in ("chat-a", "chat-b")),
+                         *(message(*fields) for fields in (("a1", "chat-a", 20), ("a2", "chat-a", 2),
+                             ("a3", "chat-a", 2), ("b0", "chat-b", 15), ("b1", "chat-b", 2))), rebuilds=False)
+            await runtime.start_default_analytics_runtime()
+            await settled()
+            yield s
+    finally:
+        for gate in (s.build, s.check, s.erasure):
+            gate.open.set()
+        assert await runtime.shutdown_default_analytics_runtime(timeout=TEST_WAIT_SECONDS)
+        with runtime._RUNTIME_LOCK:
+            runtime._DEFAULT_CONFIGURATION = previous
+
+
+def message(message_id, chat, days, **fields):
+    sent = NOW - timedelta(days=days, minutes=int(message_id[1:]))
+    return {"type": "message.upsert", "message": {
+        **deltas.raw_message(message_id, chat, sent_at=sent.strftime("%Y-%m-%dT%H:%M:%SZ")), **fields}}
+
+
+def replace_store(s, tmp_path):
+    current = s.projections.database
+    current.release_wal_anchor()
+    replacement_path = tmp_path / "replacement.sqlite3"
+    replacement = ProjectionsDatabase(replacement_path)
+    for database in (current, replacement):
+        with database.read() as connection:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        assert database.open_connection_count(database.path) == 0
+    for path in (s.path, replacement_path):
+        for suffix in ("-wal", "-shm"):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
+    os.replace(replacement_path, s.path)
+
+
+async def test_ready_means_the_summary_answers_through_every_change(tmp_path, monkeypatch):
+    async with served(tmp_path, monkeypatch) as s:
+        await s.observe("saved", "ready")
+        async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
+            await s.observe("append, rebuild held", "ready")
+            # An edit makes the read check every changed chat, and the saved analysis has no messages of a new one.
+            await s.commit({"type": "chat.upsert", "chat": deltas.chat("chat-d")}, message("d1", "chat-d", 1),
+                           message("a2", "chat-a", 2, event_kind={
+                               "context": {"conversation_id": "chat-a", "account_id": ACCOUNT}}))
+            await s.observe("new chat and edit, rebuild held", "starting")
+        await s.rebuilt("new chat and edit")
+        async with s.held(s.check, s.scheduler.reconcile_once):
+            await s.observe("periodic check held", "ready")
+        await s.observe("periodic check ended", "ready")
+
+        async with s.held(s.build, lambda: s.commit(
+                {"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})):
+            await s.observe("message deleted on the platform, rebuild held", "starting")
+        await s.rebuilt("message deleted on the platform")
+
+        async def removed(step, start):
+            s.build.hold()
+            async with s.held(s.erasure, start):
+                await s.observe(f"{step}, erasure held", "starting")
+            # The removal requests the rebuild itself.
+            await s.build.reached()
+            await s.observe(f"{step}, rebuild held", "starting")
+            s.build.open.set()
+            await s.rebuilt(step)
+
+        async def delete():
+            await asyncio.to_thread(s.retention.delete_message, ACCOUNT, "b1")
+            with monkeypatch.context() as busy:
+                # The response waits for no scheduler worker.
+                busy.setattr(s.scheduler, "canonical_revision", AsyncMock(side_effect=ProjectionBackpressure()))
+                await creator_vault._finish_deletion(ACCOUNT, None, ManagedDeletionOperations(s.database))
+
+        await removed("own deletion", delete)
+        monkeypatch.setattr(retention_maintenance, "utc_now", lambda: s.clock.now)
+        monkeypatch.setattr(retention_maintenance, "_default_recovery_roots", lambda: ())
+        monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
+        stopped = asyncio.Event()
+        # The message a1 passes the working limit of 30 days.
+        s.clock.now = NOW + timedelta(days=11)
+        try:
+            await removed("expiry", lambda: retention_maintenance.start_default_retention_maintenance(
+                initial_sweep_applied=True, startup_cancel=stopped.is_set))
+        finally:
+            stopped.set()
+            assert await retention_maintenance.shutdown_default_retention_maintenance()
+
+        transaction = s.database.transaction
+        with monkeypatch.context() as fault:
+            @contextmanager
+            def rolled_back():
+                with transaction() as connection:
+                    yield connection
+                    fault.setattr(s.database, "read_snapshot", Mock(side_effect=SQLiteConfigurationError("synthetic")))
+                    raise RuntimeError("synthetic rollback")
+
+            fault.setattr(s.database, "transaction", rolled_back)
+            with pytest.raises(RuntimeError, match="synthetic rollback"):
+                s.retention.delete_message(ACCOUNT, "a4")
+        await s.observe("deletion rolled back, outcome unread", "starting")
+        s.retention.enforce(ACCOUNT)
+        async with s.held(s.build, lambda: s.commit(message("a5", "chat-a", 1))):
+            await s.observe("fence cleared, append held", "ready")
+        await s.rebuilt("append after the rollback")
+
+        async with s.held(s.check, s.scheduler.reconcile_once):
+            s.projections._mark_failed(s.projections._store, None, quarantine=False)
+            await s.rebuild()
+            await s.settled()
+            await s.observe("storage reopened during an older check", "ready")
+        await s.observe("older check ended", "ready")
+        s.projections._mark_failed(s.projections._store, None, quarantine=False)
+        with s.projections.lifecycle_store():
+            pass
+        await s.rebuild()
+        await s.settled()
+        replace_store(s, tmp_path)
+        async with s.held(s.build, lambda: s.scheduler.request_recovery("other", 1)):
+            await s.observe("store replaced, other account's rebuild held", "starting")
+        await s.settled()
+        # The first rebuild can fail on the replaced file, and the periodic check requests another.
+        await s.rebuild()
+        await s.settled()
+        await s.rebuild()
+        await s.rebuilt("replaced store")
+
+        s.build.fail = RuntimeError("synthetic build failure")
+        await s.commit(message("a6", "chat-a", 1))
+        await s.settled()
+        await s.observe("append, build failed", "ready")
+        await s.commit({"type": "message.delete", "message_id": "a2", "chat_id": "chat-a"})
+        await s.settled()
+        await s.observe("message deleted, build failed", "unavailable")
+        s.build.fail = None
+        async with s.held(s.build, s.rebuild):
+            await s.observe("rebuild after the failure held", "starting")
+        await s.rebuilt("failure")
+
+        # The message b0 passes the analysis limit of 90 days.
+        s.clock.now = NOW + timedelta(days=76)
+        async with s.held(s.build, s.scheduler.reconcile_once):
+            await s.observe("analysis limit passed, rebuild held", "starting")
+        await s.rebuilt("analysis limit passed")
+
+
+async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(tmp_path, monkeypatch):
+    async with served(tmp_path, monkeypatch) as s, connected(s.database, ACCOUNT) as connection:
+        away, back = ("starting", "starting", "starting", None), ("starting", "ready", "starting", "1")
+        ready = ("starting", "ready", "ready", "1")
+        count, transaction = s.database._count_deletion, s.database.transaction
+
+        def counted(account, removed):
+            # The page reads again when it hears the names, so a new snapshot has none of the messages.
+            with s.database.read_snapshot() as db:
+                gone.append(not db.execute("SELECT 1 FROM account_messages WHERE message_id=? AND is_deleted=0",
+                                           (target,)).fetchall())
+            # The commit has woken the watcher, which looks until the names are there and reports nothing before.
+            for _ in range(2):
+                looked.clear()
+                assert looked.wait(TEST_WAIT_SECONDS)
+            count(account, removed)
+
+        def remove(message_id):
+            nonlocal target
+            target = message_id
+            return asyncio.to_thread(s.retention.delete_message, ACCOUNT, message_id)
+
+        async def finish():
+            await creator_vault._finish_deletion(ACCOUNT, None, ManagedDeletionOperations(s.database))
+
+        async def delete():
+            await remove("b1")
+            await finish()
+
+        gone, target, looked, states = [], None, Event(), main._store_states
+        monkeypatch.setattr(main, "_store_states", lambda account: looked.set() or states(account))
+        monkeypatch.setattr(s.database, "_count_deletion", counted)
+        assert await connection.sent() == ready
+        s.build.hold()
+        async with s.held(s.erasure, delete):
+            assert await connection.sent() == away
+            # Another removal in the same conversation is told too.
+            for message_id in ("b0", "a1"):
+                await remove(message_id)
+                assert await connection.sent() == away
+        await finish()
+        assert await connection.sent() == back
+        assert connection.removed == [None, {"chat-b": 1}, {"chat-b": 2}, {"chat-b": 2, "chat-a": 3}, None]
+        await s.build.reached()
+        s.build.open.set()
+        assert await connection.sent() == ready
+
+        # A removal on the platform needs no fence, and its conversation is known as well.
+        async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
+            target = "a3"
+            await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
+            assert [await connection.sent(), await connection.sent()] == [away, back]
+        assert await connection.sent() == ready
+        assert connection.removed[-3:] == [{"chat-a": 4}, None, None]
+
+        with monkeypatch.context() as fault:
+            @contextmanager
+            def unanswered():
+                with transaction() as db:
+                    yield db
+                raise RuntimeError("synthetic failure after the commit")
+
+            fault.setattr(s.database, "transaction", unanswered)
+            with pytest.raises(RuntimeError, match="synthetic failure"):
+                await remove("a2")
+        # The outcome is not known here, so the frame names nothing and every panel clears itself.
+        assert await connection.sent() == away
+        assert connection.removed[-1] is None and gone == [True] * 5
+
+
+async def test_an_edit_with_a_new_chat_ends_a_yes_that_stands(tmp_path, monkeypatch):
+    async with served(tmp_path, monkeypatch) as s:
+        clock, asked, answers = Clock(monkeypatch), 0, main.summary_answers
+
+        def ask(*args):
+            nonlocal asked
+            answer = answers(*args)
+            asked, clock.now = asked + 1, clock.now + 1
+            return answer
+
+        monkeypatch.setattr(main, "summary_answers", ask)
+        async with connected(s.database, ACCOUNT) as connection:
+            assert await connection.sent() == ("starting", "ready", "ready", "1")
+            async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
+                await wait_for_test_state(lambda: asked == 1 and clock.timers)
+                await s.commit({"type": "chat.upsert", "chat": deltas.chat("chat-d")}, message("d1", "chat-d", 1),
+                               message("a2", "chat-a", 2, event_kind={
+                                   "context": {"conversation_id": "chat-a", "account_id": ACCOUNT}}))
+                assert connection.frames.empty() and asked == 1
+                clock.advance(2)
+                assert await connection.sent() == ("starting", "ready", "starting", "1")
+            assert await connection.sent() == ("starting", "ready", "ready", "1")
+
+
+async def test_a_failed_inbox_replay_does_not_hold_the_analysis_state(tmp_path, monkeypatch):
+    async with served(tmp_path, monkeypatch) as s, connected(s.database, ACCOUNT) as connection:
+        inbox = InMemoryTransportManager(s.repositories)
+        assert await connection.sent() == ("starting", "ready", "ready", "1")
+        async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
+            await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
+            assert await connection.sent() == ("starting", "starting", "starting", None)
+            assert await connection.sent() == ("starting", "ready", "starting", "1")
+            with monkeypatch.context() as fault:
+                fault.setattr(inbox.projection, "catch_up", Mock(side_effect=OSError("synthetic")))
+                with pytest.raises(OSError, match="synthetic"):
+                    await inbox.project_committed_state(ACCOUNT)
+        assert await connection.sent() == ("starting", "ready", "ready", "1")
+        await s.rebuilt("message deleted, inbox replay failed")
+        # A retention pass that removes nothing is no deletion.
+        s.retention.enforce(ACCOUNT)
+        assert s.database.projection_deletion_fenced(ACCOUNT)
+        connection.heads["metrics"] = "2"
+        readiness_changed()
+        assert await connection.sent() == ("starting", "ready", "ready", "2")
+        # Another deletion is one, although the first still waits for its replay.
+        await s.commit({"type": "message.delete", "message_id": "a4", "chat_id": "chat-a"})
+        assert await connection.sent() == ("starting", "starting", "starting", None)
+
+
+async def test_closing_waits_for_a_question_that_was_given_up(tmp_path, monkeypatch):
+    async with served(tmp_path, monkeypatch) as s:
+        events, gate = [], Gate(main.summary_answers)
+        close_storage = s.scheduler.pipeline.close_projection_storage
+
+        def ask(*args):
+            try:
+                return gate(*args)
+            finally:
+                events.append("question ended")
+
+        def closed():
+            events.append("storage closed")
+            close_storage()
+
+        monkeypatch.setattr(main, "summary_answers", ask)
+        monkeypatch.setattr(s.scheduler.pipeline, "close_projection_storage", closed)
+        monkeypatch.setattr(s.scheduler, "_discovery_pending", True)
+        gate.hold()
+        question = asyncio.create_task(readiness([ACCOUNT]))
+        try:
+            await gate.reached()
+            # The question leaves every request slot free.
+            together = Barrier(s.scheduler.worker_count)
+            await asyncio.gather(*(s.scheduler.run_read(lambda: together.wait(TEST_WAIT_SECONDS))
+                                   for _ in range(s.scheduler.worker_count)))
+            closing = asyncio.create_task(s.scheduler.close(timeout=.2))
+            assert await asyncio.wait_for(question, TEST_WAIT_SECONDS) == ["unavailable"], (
+                "the state waited for the answer")
+            assert not await closing
+            assert events == []
+            with pytest.raises(ProjectionCoordinatorClosed):
+                s.scheduler.check_state(bool)
+        finally:
+            gate.open.set()
+        assert await s.scheduler.close()
+        assert events == ["question ended", "storage closed"]
+
+
+async def test_a_deletion_is_acknowledged_while_its_rebuild_request_stalls(tmp_path, monkeypatch):
+    async with served(tmp_path, monkeypatch) as s:
+        stalled = asyncio.Event()
+
+        async def stall(*args, **kwargs):
+            await stalled.wait()
+
+        monkeypatch.setattr(runtime, "request_projection_rebuild", stall)
+        await asyncio.to_thread(s.retention.delete_message, ACCOUNT, "b1")
+        assert s.database.deletion_fenced(ACCOUNT)
+        try:
+            await asyncio.wait_for(creator_vault._finish_deletion(
+                ACCOUNT, None, ManagedDeletionOperations(s.database)), TEST_WAIT_SECONDS)
+            assert not s.database.deletion_fenced(ACCOUNT)
+        finally:
+            stalled.set()

@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
+import { useReportReset, useSavedResults } from './useStartupMessage';
 import { findingsScope } from '../analytics';
 import { createCommittedRead, type Checkpoints } from './useCommittedRead';
 import { expectedAccountRef } from '../analytics/questionContract';
 import { createRecurringMentionsClient, type PaidInsightsCapability, type RecurringMentionsClient, type RecurringReport } from '../analytics/recurringMentions';
 import { parseRecurringProgress, type ProgressRead } from '../analytics/recurringProgress';
 import { ReadingRate } from '../analytics/recurringReadingRate';
-import { analyticsDeadline } from '../services/startupReadiness';
+import { analyticsDeadline, onResultsRemoved, resultVersion } from '../services/startupReadiness';
 import { websocketService } from '../services/websocketService';
-import { analyticsStoreActions, useAnalyticsStore } from '../store/analyticsStore';
+import { analyticsStoreActions, awaitsPublication, useAnalyticsStore } from '../store/analyticsStore';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
 import { bridgeTransportStore } from '../store/transportStore';
 import { useUserRole } from '../store/userStore';
@@ -69,6 +70,8 @@ export function useRecurringAccess(store: Checkpoints = bridgeTransportStore, en
   const current = () => {
     const state = store.getState();
     const account = enabled ? state.creatorAccountId ?? null : null;
+    const session = state.session ?? state.reconnectGrace?.session;
+    if (session?.binding) return JSON.stringify([account, role, session.binding, session.bridge_session_id]);
     return JSON.stringify([textAnalysisScopeKey({ ...state, creatorAccountId: account }, role, account), state.bindingRevision]);
   };
   const scope = useSyncExternalStore(store.subscribe, current, current);
@@ -80,7 +83,8 @@ export function useRecurringAccess(store: Checkpoints = bridgeTransportStore, en
     if (enabled) entries.set(store, entry);
   }
   const ready = textAnalysisScopeReady({ ...state, creatorAccountId: account }, role, account);
-  const result = useSyncExternalStore(ready ? entry.subscribe : inactive, entry.read, entry.read);
+  const returning = Boolean(state.reconnectGrace?.session?.binding && account && role === 'creator-ceo');
+  const result = useSyncExternalStore(ready || returning ? entry.subscribe : inactive, entry.read, entry.read);
   return { account, scope, client: entry.client, checkAccess: entry.checkAccess, notifyAccess: entry.notify, ...result };
 }
 
@@ -93,13 +97,28 @@ export function useFindingsScope() {
 type Observation = { key: string; read: ProgressRead; minutes: number | null; lostEstimate: boolean };
 // Preserve the measured rate when moving between Overview and the report in this session.
 let activeRate: { scope: string; rate: ReadingRate } | null = null;
+onResultsRemoved('findings', () => { activeRate = null; });
 export function useRecurringReport(account: string, scope: string, profile: string,
   client: RecurringMentionsClient, onDenied: () => void, includeEarlyRows = true) {
   const baseline = useFindingsScope();
   const key = JSON.stringify([scope, profile]);
   const [observed, setObserved] = useState<Observation | null>(null);
   const latest = useRef<Observation | null>(null);
+  const [first, setFirst] = useState<{ key: string; owner: string; baseline: NonNullable<typeof baseline>; page: RecurringReport } | null>(null);
+  const retryPage = useRef<(() => void) | null>(null);
+  const [restoreRows, setRestoreRows] = useState(false);
+  const pending = useAnalyticsStore(awaitsPublication);
+  const { version, blocked, renewing: waiting, startup } = useSavedResults('report',
+    observed?.key === key && observed.read.kind === 'current', !observed);
+  useReportReset(() => {
+    if (first) setRestoreRows(true);
+    latest.current = null;
+    setObserved(null);
+    setFirst(null);
+    retryPage.current = null;
+  });
   useEffect(() => {
+    if (blocked) return;
     const controller = new AbortController();
     const ref = expectedAccountRef(account);
     if (activeRate?.scope !== key) activeRate = { scope: key, rate: new ReadingRate() };
@@ -114,7 +133,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
           ? { kind: 'current', value: parseRecurringProgress(sample.value, await ref, profile) }
           : { kind: sample.status };
       } catch { read = { kind: 'error' }; }
-      if (controller.signal.aborted || newest !== arrival) return;
+      if (controller.signal.aborted || newest !== arrival || version !== resultVersion('findings')) return;
       if (read.kind === 'error' && latest.current?.key === key && latest.current.read.kind === 'current') return;
       const current = read.kind === 'current' ? read.value : null;
       latest.current = { key, read, ...rate.observe(current, Date.now()) };
@@ -122,7 +141,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
       if (read.kind === 'denied') onDenied();
     });
     return () => { controller.abort(); stop(); };
-  }, [account, key, profile, onDenied]);
+  }, [account, key, profile, onDenied, version, blocked]);
   const publicationId = baseline?.publication_id;
   const previousPublication = useRef(publicationId);
   useEffect(() => {
@@ -142,8 +161,6 @@ export function useRecurringReport(account: string, scope: string, profile: stri
   const source = matches && (includeEarlyRows || settled) ? baseline : null;
   const owner = current && matches ? JSON.stringify([key, current.enrollment_id, current.account_ref]) : null;
   const pageKey = source && owner ? JSON.stringify([owner, source.publication_id]) : null;
-  const [first, setFirst] = useState<{ key: string; owner: string; baseline: NonNullable<typeof baseline>; page: RecurringReport } | null>(null);
-  const retryPage = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!owner) { setFirst(null); return; }
     if (!source || !pageKey) return;
@@ -163,9 +180,10 @@ export function useRecurringReport(account: string, scope: string, profile: stri
         if (attempt.signal.aborted) return;
         cancel();
         setFirst(null);
+        setRestoreRows(false);
         if (!controller.signal.aborted) retryPage.current = load;
       };
-      const cancelDeadline = analyticsDeadline(failed);
+      const cancelDeadline = analyticsDeadline(failed, 'findings');
       controller.signal.addEventListener('abort', cancel, { once: true });
       void (async () => {
         if (await expectedAccountRef(account) !== source.account_ref || controller.signal.aborted) return;
@@ -173,23 +191,28 @@ export function useRecurringReport(account: string, scope: string, profile: stri
         const page = await client.report({ baseline: source, subjectId: null, normalization: null,
           rowCursor: null, evidenceCursor: null, limit: 20 }, attempt.signal);
         attempt.signal.throwIfAborted();
+        if (version !== resultVersion('findings')) return;
         if (page.availability === 'available') setFirst({ key: pageKey, owner, baseline: source, page });
         else failed();
       })().catch(failed).finally(finish);
     };
     load();
     return () => { retryPage.current = null; controller.abort(); };
-  }, [account, client, owner, pageKey, source]);
+  }, [account, client, owner, pageKey, source, version]);
   useEffect(() => {
     if (value?.read.kind === 'current') retryPage.current?.();
   }, [value]);
   const visible = source && first && first.owner === owner && (includeEarlyRows || first.key === pageKey) ? first : null;
   const page = visible?.page ?? null;
+  // A progress sample can arrive a frame before its rows. Keep the same
+  // reservation until both reads have settled.
+  const renewing = waiting || Boolean(restoreRows && current && !page && (source || pending && !baseline));
+  if (restoreRows && !renewing) setRestoreRows(false);
   const coverage = page?.coverage;
   const complete = Boolean(current && settled && visible?.key === pageKey && coverage?.scan_complete
     && coverage.eligible_messages === current.discovered && coverage.complete_messages === current.assessed
     && coverage.partial_messages === current.partly_read && coverage.pending_messages === 0);
-  return { baseline: value?.read.kind === 'invalidated' ? null : visible?.baseline ?? baseline, current, page, visibleKey: visible?.key ?? null, complete,
+  return { renewing, replacing: Boolean(visible && visible.key !== pageKey), startup, baseline: value?.read.kind === 'invalidated' ? null : visible?.baseline ?? baseline, current, page, visibleKey: visible?.key ?? null, complete,
     kind: value?.read.kind, minutes: value?.minutes ?? null,
     lostEstimate: value?.lostEstimate ?? false, retry: () => websocketService.refreshReport() };
 }

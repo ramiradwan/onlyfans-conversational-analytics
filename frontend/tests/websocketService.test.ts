@@ -188,7 +188,7 @@ describe('Bridge WebSocket lifecycle', () => {
 
   it('drops a held analytics reply on same-account replacement and rejects an earlier boot', async () => {
     let binding = 'old.scope';
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': binding } })));
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': binding } })));
     const ended = vi.fn();
     const first = startReadiness(ended, binding);
     await vi.advanceTimersByTimeAsync(0);
@@ -215,7 +215,7 @@ describe('Bridge WebSocket lifecycle', () => {
 
   it('follows a refused analytics session', async () => {
     const ended = vi.fn();
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': 'boot.scope' } })));
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': 'boot.scope' } })));
     const stop = startReadiness(ended, 'boot.scope');
     try {
       await vi.advanceTimersByTimeAsync(0);
@@ -382,7 +382,7 @@ describe('Bridge WebSocket lifecycle', () => {
 
 function readySocket() {
   let inbox = 'ready';
-  const checks = vi.fn(async () => Response.json({ inbox, analytics: 'ready' }));
+  const checks = vi.fn(async () => Response.json({ inbox, findings: 'ready', analytics: 'ready' }));
   vi.stubGlobal('fetch', checks);
   const stop = startReadiness(vi.fn());
   const { service, sockets, store } = harness();
@@ -394,7 +394,7 @@ function readySocket() {
 
 it.each(['inbox', 'analytics'])('replaces discovery on bind, including %s regression and recovery', async store => {
   const binding = 'boot.scope';
-  const checks = vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'starting' }, { headers: { 'X-Bridge-Binding': binding } }));
+  const checks = vi.fn(async () => Response.json({ inbox: 'ready', findings: 'starting', analytics: 'starting' }, { headers: { 'X-Bridge-Binding': binding } }));
   vi.stubGlobal('fetch', checks);
   const stop = startReadiness(vi.fn(), binding);
   const { service, sockets } = harness();
@@ -407,7 +407,7 @@ it.each(['inbox', 'analytics'])('replaces discovery on bind, including %s regres
     sockets[0].receive(session);
     function push(value: string, marker = binding) {
       const state = fixture('system.state');
-      state.payload.startup = { binding: marker, analytics: 'ready', inbox: 'ready', [store]: value };
+      state.payload.startup = { binding: marker, findings: 'ready', analytics: 'ready', inbox: 'ready', [store]: value };
       sockets[0].receive(state);
     }
     push('ready');
@@ -457,7 +457,7 @@ it('reconnects at the successful check after a restart with repeated missed chec
     x.checks.mockImplementation(async () => {
       checks.push(Date.now());
       if (!reachable) throw new TypeError();
-      return Response.json({ inbox: 'ready', analytics: 'ready' });
+      return Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' });
     });
     x.sockets[0].drop();
     for (let second = 0; second < 16; second++) {
@@ -644,7 +644,7 @@ it('clears the invalidated baseline before reconnecting', () => {
 
 it('live starting frame before first snapshot keeps readiness push active',async()=>{
   const binding='boot.scope';
-  const checks=vi.fn(async()=>Response.json({inbox:'ready',analytics:'ready'},{headers:{'X-Bridge-Binding':binding}}));
+  const checks=vi.fn(async()=>Response.json({inbox:'ready',findings:'ready',analytics:'ready'},{headers:{'X-Bridge-Binding':binding}}));
   vi.stubGlobal('fetch',checks);
   const stop=startReadiness(vi.fn(),binding);
   const {service,sockets}=harness();
@@ -656,7 +656,7 @@ it('live starting frame before first snapshot keeps readiness push active',async
     session.payload.binding=binding;
     sockets[0].receive(session);
     const state=fixture('system.state');
-    state.payload.startup={binding,inbox:'starting',analytics:'ready'};
+    state.payload.startup={binding,inbox:'starting',findings:'ready',analytics:'ready'};
     sockets[0].receive(state);
     sockets[0].receive({...fixture('agent.state'),type:'companion.state',payload:{
       creator_account_id:'dev-creator-account',revision:1,changed_at:new Date().toISOString(),
@@ -669,7 +669,7 @@ it('live starting frame before first snapshot keeps readiness push active',async
 
 it('repairs a missed window replacement at the requested place without replaying search', async () => {
   const { sockets, service, store } = harness();
-  const check = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', analytics: 'ready' },
+  const check = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
     { headers: { 'X-Bridge-Binding': 'boot.scope' } }));
   const stop = startReadiness(vi.fn(), 'boot.scope');
   try {
@@ -711,7 +711,7 @@ it('repairs a missed window replacement at the requested place without replaying
 
 it('keeps selection changes between the opening request and session acceptance', async () => {
   const { sockets, service } = harness();
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', analytics: 'ready' },
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
     { headers: { 'X-Bridge-Binding': 'boot.scope' } }));
   const stop = startReadiness(vi.fn(), 'boot.scope');
   try {

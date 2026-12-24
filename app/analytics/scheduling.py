@@ -437,6 +437,11 @@ class InProcessProjectionScheduler:
             max_tasks=worker_count + queue_capacity,
             thread_name_prefix=self._thread_name_prefix,
         )
+        self._state_checks = _OwnedBoundedExecutor(
+            max_workers=worker_count,
+            max_tasks=worker_count + queue_capacity,
+            thread_name_prefix=f"analytics-state-{id(self):x}",
+        )
         self.pipeline.set_projection_failure_callback(
             self._projection_storage_failed
         )
@@ -495,9 +500,15 @@ class InProcessProjectionScheduler:
                 self._cleanup is not None and not self._cleanup.done()
             )
 
-    def _submit_owned(self, callable_: Callable[[], _Result]) -> concurrent.futures.Future[_Result]:
+    def check_state(self, operation: Callable[[], _Result]) -> asyncio.Future[_Result]:
+        """Start a state check without a request slot. Closing waits for its worker."""
+        return asyncio.wrap_future(self._submit_owned(operation, self._state_checks))
+
+    def _submit_owned(
+        self, callable_: Callable[[], _Result], executor: _OwnedBoundedExecutor | None = None,
+    ) -> concurrent.futures.Future[_Result]:
         with self._state_lock:
-            executor = self._executor
+            executor = executor or self._executor
             if self._publication_closed.is_set():
                 raise ProjectionCoordinatorClosed()
             try:
@@ -1336,7 +1347,8 @@ class InProcessProjectionScheduler:
             self._recovery_requests.clear()
             self._reports.clear()
             self._closing_calls = (
-                self._reports.executor.begin_shutdown() + self._executor.begin_shutdown() + tuple(self._reads)
+                self._reports.executor.begin_shutdown() + self._executor.begin_shutdown()
+                + self._state_checks.begin_shutdown() + tuple(self._reads)
             )
             self._closing_tasks = tuple(t for t in (
                 *self._workers, self._recovery_task, self._reconciliation_task,
@@ -1365,6 +1377,7 @@ class InProcessProjectionScheduler:
             if all(f.done() for f in self._closing_calls):
                 self._reports.executor.join()
                 self._executor.join()
+                self._state_checks.join()
                 self._release_replaced_epochs()
                 with self._state_lock:
                     can_close = self._closing_epoch is None

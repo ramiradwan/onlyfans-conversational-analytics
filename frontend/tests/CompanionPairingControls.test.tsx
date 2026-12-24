@@ -522,7 +522,7 @@ describe('companion pairing controls', () => {
 });
 
 it('shows inbox unavailability when disconnect cannot be admitted', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   const pin = { ...awaiting, state: 'admitted' as const, version: 4, comparison_code: null };
   const request = vi.fn(async () => Response.json({ detail: 'storage_unavailable' }, { status: 503 }));

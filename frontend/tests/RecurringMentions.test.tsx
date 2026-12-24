@@ -11,8 +11,10 @@ import { createRecurringMentionsClient, exportRecurringReport, parseRecurringRep
 import { parseSavedPreview } from '../src/analytics/textAnalysisContract';
 import { RecurringMentionsReport } from '../src/components/analytics/RecurringMentionsReport';
 import { findingsAccount, findingsBaselineFixture, findingsSource } from '../src/story-only/findingsFixtures';
+import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
 import { analyticsStore } from '../src/store/analyticsStore';
 import { theme } from '../src/theme';
+import { announcements, longGap } from './renewal';
 
 const signal = () => new AbortController().signal;
 function fixture() {
@@ -198,10 +200,12 @@ describe('Recurring mentions', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('button', { name: 'Check for report updates' })).toBeNull();
     const updated = { ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+    const prior = screen.getByText('2 fans · 2 messages');
     view.rerender(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={updated}
       client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
+    expect(prior.isConnected).toBe(true);
+    await waitFor(() => expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ baseline: updated, subjectId, normalization }));
     await screen.findByRole('button', { name: /^Open quote 1/ });
-    expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ subjectId, normalization });
     client.evidence.mockImplementation(async (ref) => ({ ...findingsSource(ref), direction: 'outbound' }));
     fireEvent.click(screen.getByRole('button', { name: /^Open quote 2/ }));
     await screen.findByText(/couldn’t open this quote/);
@@ -281,4 +285,129 @@ it('offers a local retry only after the saved report lookup is unavailable', asy
   } finally {
     act(() => analyticsStore.setState({ publicationStatus: previous }));
   }
+});
+
+it('keeps the saved report dialog and selection while replacing its values', async () => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const publish = (findings: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting' });
+  publish('ready');
+  try {
+    const client = fixture();
+    render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+      client={client} onRefreshBaseline={vi.fn()} /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Open quote 1/ }));
+    await screen.findByRole('blockquote');
+    const close = screen.getByRole('button', { name: 'Close' });
+    close.focus();
+    act(() => { publish('starting'); });
+    expect(screen.queryByRole('blockquote')).toBeNull();
+    expect(document.body.textContent).not.toContain('2 fans');
+    expect(screen.queryByText(/Getting your report/)).toBeNull();
+    expect(document.activeElement).toBe(close);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    act(() => { publish('ready'); });
+    await screen.findByRole('blockquote');
+    expect(document.activeElement).toBe(close);
+    expect(client.evidence).toHaveBeenCalledTimes(2);
+    expect(client.report.mock.calls.at(-1)?.[0].subjectId).toBe(subjectId);
+  } finally { cleanup(); stop(); }
+});
+
+it.each([['report', 'Finding phrases…'], ['quote', 'Opening message…']])('says once in the saved %s what is coming while it is renewed', async (place, words) => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const publish = (findings: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting' });
+  publish('ready');
+  const heard = announcements();
+  try {
+    render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+      client={fixture()} onRefreshBaseline={vi.fn()} /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item' }));
+    const quote = await screen.findByRole('button', { name: /^Open quote 1/ });
+    if (place === 'quote') {
+      fireEvent.click(quote);
+      await screen.findByRole('blockquote');
+    }
+    heard.said.length = 0;
+    vi.useFakeTimers();
+    act(() => { publish('starting'); });
+    await longGap(words, heard.said);
+  } finally { vi.useRealTimers(); heard.stop(); cleanup(); stop(); }
+});
+
+it.each(['renewal', 'publication'])('uses new cursors to return to the same phrases and quotes after a %s', async mode => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const stop = startReadiness(vi.fn(), 'scope');
+  const publish = (findings: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting' });
+  publish('ready');
+  try {
+    let token = 'first';
+    const client = fixture();
+    client.report.mockImplementation(async request => {
+      const result = reportFixture({ ...request, rowCursor: null, evidenceCursor: null });
+      result.row_page.total = 21;
+      result.row_page.has_more = !request.rowCursor;
+      result.row_page.next_cursor = request.rowCursor ? null : token + '-rows';
+      if (!request.rowCursor) result.row_page.items = [];
+      result.evidence_page.total = 21;
+      result.evidence_page.has_more = !request.evidenceCursor;
+      result.evidence_page.next_cursor = request.evidenceCursor ? null : token + '-quotes';
+      return result;
+    });
+    const renderReport = (baseline = findingsBaselineFixture) => <ThemeProvider theme={theme}>
+      <RecurringMentionsReport account={findingsAccount} baseline={baseline} client={client} onRefreshBaseline={vi.fn()} />
+    </ThemeProvider>;
+    const view = render(renderReport());
+    const click = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }));
+    await click('Open saved report');
+    await click('Next phrases');
+    await click('Show quotes for item');
+    await click('Next quotes');
+    const quote = await screen.findByRole('button', { name: /^Open quote 21/ });
+    client.report.mockClear();
+    token = 'second';
+    if (mode === 'renewal') act(() => { publish('starting'); publish('ready'); });
+    else {
+      view.rerender(renderReport({ ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 }));
+      expect(quote.isConnected).toBe(true);
+    }
+    await waitFor(() => expect(client.report).toHaveBeenCalledTimes(4));
+    await screen.findByRole('button', { name: /^Open quote 21/ });
+    expect(client.report.mock.calls.map(([r]) => [r.rowCursor, r.evidenceCursor])).toEqual([
+      [null, null], ['second-rows', null], ['second-rows', null], ['second-rows', 'second-quotes'],
+    ]);
+  } finally { cleanup(); stop(); }
+});
+
+it.each(['before', 'during'])('keeps a saved quote requested %s a publication', async when => {
+  const client = fixture();
+  const renderPage = (baseline = findingsBaselineFixture) => <ThemeProvider theme={theme}>
+    <RecurringMentionsReport account={findingsAccount} baseline={baseline} client={client} onRefreshBaseline={vi.fn()} />
+  </ThemeProvider>;
+  const page = render(renderPage());
+  fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item' }));
+  const button = await screen.findByRole('button', { name: /^Open quote 1/ });
+  if (when === 'before') {
+    fireEvent.click(button);
+    await screen.findByRole('blockquote');
+  }
+  const next = { ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+  const gate = Promise.withResolvers<void>();
+  client.report.mockImplementationOnce(async request => { await gate.promise; return parseRecurringReport(reportFixture(request), request); });
+  vi.useFakeTimers();
+  try {
+    page.rerender(renderPage(next));
+    if (when === 'during') fireEvent.click(button);
+    else expect(screen.getByRole('blockquote')).toBeTruthy();
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(client.evidence).toHaveBeenCalledTimes(when === 'during' ? 0 : 1);
+    gate.resolve();
+  } finally { vi.useRealTimers(); }
+  await waitFor(() => expect(client.evidence.mock.calls.at(-1)?.[0]).toMatchObject({ report_publication: next.publication_id }));
+  expect(await screen.findByRole('blockquote')).toBeTruthy();
 });

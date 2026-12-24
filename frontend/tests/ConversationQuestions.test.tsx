@@ -1,4 +1,4 @@
-import { startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
 import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -17,6 +17,7 @@ import type { StateDeltaPayload, StateSnapshotPayload } from '../src/protocol';
 import { createBridgeTransportStore, type BridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import { answer, catalog, context, evidence, NOW, thread, limitedQuestions } from './questionFixture';
+import { announcements, longGap, pass } from './renewal';
 
 let controller: QuestionStore;
 beforeEach(() => { vi.stubGlobal('crypto', webcrypto); vi.setSystemTime(NOW); });
@@ -94,7 +95,7 @@ describe('Conversation questions', () => {
     expect(screen.getByText('No later reply')).toBeTruthy();
   });
   it('shows startup first and then explains that the app is connecting', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', analytics: 'starting' })));
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', findings: 'starting', analytics: 'starting' })));
     let stop!: () => void;
     await act(async () => { stop = startReadiness(vi.fn()); });
     try {
@@ -117,6 +118,25 @@ describe('Conversation questions', () => {
     expect(document.querySelector('[data-question-status]')).toBe(status);
     expect(getComputedStyle(status).height).toBe(height);
     expect(getComputedStyle(status).overflow).toBe('clip');
+  });
+  it('says once that it checks again while the results are renewed, and doesn’t repeat them', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+    const stop = startReadiness(vi.fn(), 'scope');
+    const publish = (analytics: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings: analytics, analytics });
+    publish('ready');
+    const heard = announcements();
+    try {
+      setup();
+      await run();
+      heard.said.length = 0;
+      vi.useFakeTimers({ now: Date.parse(NOW) });
+      act(() => { publish('starting'); });
+      await longGap('Checking saved conversations…', heard.said);
+      act(() => { publish('ready'); });
+      await pass(1000);
+      expect(screen.getByText(/^Messages up to /)).toBeTruthy();
+      expect(heard.said).toEqual(['Checking saved conversations…']);
+    } finally { vi.useRealTimers(); heard.stop(); cleanup(); stop(); }
   });
   it('announces checking a question only once', async () => {
     setup({ answer: () => new Promise(() => {}) });
@@ -279,7 +299,7 @@ it('announces the store for the current conversation read phase', async () => {
   await run();
   fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
   fireEvent.click(await screen.findByRole('button', { name: 'Open conversation' }));
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', analytics: 'unavailable' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', findings: 'unavailable', analytics: 'unavailable' })));
   let stop!: () => void;
   await act(async () => { stop = startReadiness(vi.fn()); });
   try {

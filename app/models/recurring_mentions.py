@@ -28,7 +28,8 @@ class RecurringMentionsRequest(ReportRequest):
         return self
 
 
-class ConversationSubjectsRequest(ReportRequest):
+class ConversationSubjectsRequest(QuestionRecord):
+    request_version: Literal["analytics-findings-request.v1"]
     conversation_id: SourceId
     expected_normalization_sha256: Sha256Digest | None = None
     row_cursor: Cursor | None = None
@@ -195,4 +196,6 @@ class ConversationSubjectsReport(QuestionRecord):
         "task_not_declared", "not_prepared", "capacity",
         "participant_unavailable", "no_saved_sources", "assessment_incomplete",
     ] | None
+    # The conversations that the subjects and counts cover.
+    conversations: Annotated[tuple[SourceId, ...], Field(min_length=1)]
     row_page: ReportPageWithoutTotal[ConversationSubject]

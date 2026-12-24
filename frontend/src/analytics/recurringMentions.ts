@@ -127,8 +127,8 @@ export const savedReportReadError = 'We couldn’t open the saved report.';
 const changedPublication = z.object({ detail: z.object({ code: z.literal('report_publication_changed') }) });
 
 export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(globalThis)) {
-  const sources = createQuestionApi({ fetcher });
-  const get = (url: string, signal: AbortSignal, access = false) => readStoreData('analytics', fetcher, url, {
+  const sources = createQuestionApi({ fetcher, store: 'findings' });
+  const get = (url: string, signal: AbortSignal, access = false) => readStoreData('findings', fetcher, url, {
     method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
     headers: { Accept: 'application/json' }, signal,
   }, access);

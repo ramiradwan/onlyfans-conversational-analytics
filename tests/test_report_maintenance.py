@@ -797,8 +797,8 @@ def test_report_reads_one_cut_during_publication(env, tmp_path, monkeypatch):
     next_id = uuid4().hex
     report_state = read._report_state
 
-    def publish(db, ref, canonical, now):
-        result = report_state(db, ref, canonical, now)
+    def publish(db, ref, canonical, now, **scope):
+        result = report_state(db, ref, canonical, now, **scope)
         with database.transaction() as writer:
             writer.execute('UPDATE nlp_report_state SET publication_id=? WHERE account_ref=?', (next_id, ref))
         return result
@@ -3283,7 +3283,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
     from app.analytics.canonical_source import EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
     from app.analytics.database import ProjectionsDatabase
     from app.analytics.opaque_refs import participant_ref
-    from tests.test_recurring_report_route import CONVERSATION_SUBJECTS, _pin, report_client
+    from tests.test_recurring_report_route import CONVERSATION_SUBJECTS, SUBJECTS_REQUEST, report_client
 
     assert EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT == 128
     messages = [
@@ -3371,7 +3371,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
         full_reads.clear()
         timestamp_work.clear()
         with report_client(x, tmp_path / f'session-{size}', monkeypatch) as (client, _, __):
-            params = dict(_pin(client), conversation_id='chat-a', row_limit=1)
+            params = dict(SUBJECTS_REQUEST, conversation_id='chat-a', row_limit=1)
             with monkeypatch.context() as patch:
                 vm_steps.clear()
                 patch.setattr(nlp_report_read, 'bounded_sql', measured_bounds)

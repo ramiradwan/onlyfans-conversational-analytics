@@ -730,7 +730,7 @@ it('shows inbox unavailability on a refused history change without uncertain rec
   const get = vi.fn(async () => running);
   const api = createHistorySettingsApi({ getCsrfToken: () => 'sample', fetch: async () =>
     Response.json({ detail: 'storage_unavailable' }, { status: 503 }) });
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', analytics: 'ready' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
   const stop = startReadiness(vi.fn());
   try {
     render(<ThemeProvider theme={theme}><SettingsView api={{ ...api, get }} /></ThemeProvider>);

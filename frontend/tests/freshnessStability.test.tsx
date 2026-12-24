@@ -151,7 +151,7 @@ it('keeps the popover action pending and shows unavailable when the inbox cannot
   meta.content = 'synthetic';
   document.head.append(meta);
   const request = vi.fn(async (path: string) => path.endsWith('/readiness')
-    ? Response.json({ inbox, analytics: 'ready' }) : Response.json({ detail: 'starting' }, { status: 503 }));
+    ? Response.json({ inbox, findings: 'ready', analytics: 'ready' }) : Response.json({ detail: 'starting' }, { status: 503 }));
   vi.stubGlobal('fetch', request);
   const stop = startReadiness(vi.fn());
   try {

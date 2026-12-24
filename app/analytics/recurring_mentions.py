@@ -13,7 +13,7 @@ from app.analytics.nlp_literal_read import literal_unavailable
 from app.analytics.nlp_literals import POLICY
 from app.analytics.nlp_report_read import (
     ReportReadUnavailable, _coverage, _cursor, _cursor_page, _fan_time, _instant, _invalid_cursor, _latest_admitted,
-    _position, _publication, _read_pages, _seek, read_page, read_report,
+    _position, _publication, _read_pages, _seek, read_page, read_report, report_cut,
 )
 from app.analytics.opaque_refs import participant_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
@@ -104,13 +104,13 @@ def _read_subjects(db, account, fan, cursor, limit):
     return items, boundary
 
 
-def _subject_position(token, conversation_key, publication_id):
-    conversation, publication, stamp, subject = _position(token, (str, str, str, int))
+def _subject_position(token, key):
+    selected, stamp, subject = _position(token, (str, str, int))
     try:
         last_seen = float.fromhex(stamp)
     except (ValueError, OverflowError):
         raise _invalid_cursor() from None
-    if (conversation != conversation_key or publication != publication_id or not isfinite(last_seen)
+    if (selected != key or not isfinite(last_seen)
             or last_seen.hex() != stamp or not 1 <= subject <= 9_007_199_254_740_991):
         raise _invalid_cursor()
     return last_seen, subject
@@ -185,7 +185,6 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
     fan = None
     publication = None
     epoch = resources.evidence.binding_epoch()
-    conversation_key = sha256(request.conversation_id.encode()).hexdigest()
 
     def selected_participant(db, account):
         row = db.execute('SELECT platform_user_id FROM account_chats '
@@ -199,18 +198,42 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
         nonlocal fan
         fan = selected_participant(db, account)
 
+    def saved_fan(db, account, chat):
+        return db.execute('SELECT speaker_ref FROM nlp_report_sources INDEXED BY nlp_report_sources_conversation '
+                          'WHERE account_ref=? AND conversation_id=? AND participant=1 LIMIT 1', (account, chat)).fetchone()
+
+    def chats(canonical, db, account, state, safety):
+        """The subjects and counts of a fan cover all conversations with this fan, also a removed one until its rows go."""
+        if fan is None:
+            return {request.conversation_id}
+        current = canonical.execute(
+            'SELECT b.chat_id FROM account_chats a JOIN account_chats b USING(creator_account_id,platform_user_id) '
+            'WHERE a.creator_account_id=? AND a.chat_id=? AND b.is_deleted=0', (account, request.conversation_id))
+        # A conversation that left the fan after the report raised the safety revision and has a change record since then.
+        changed = () if safety == state['applied_safety_revision'] else canonical.execute(
+            "SELECT DISTINCT scope_key FROM canonical_change_record WHERE creator_account_id=? "
+            "AND pending_from IS NULL AND revision>? AND scope='conversation'", (account, state['source_revision']))
+        return {request.conversation_id, *(chat for chat, in current),
+                *(chat for chat, in changed if (saved_fan(db, state['account_ref'], chat) or [None])[0] == fan)}
+
+    def seen(db, state, order):
+        rows = [db.execute('SELECT sent_at FROM nlp_report_sources INDEXED BY nlp_report_sources_conversation '
+                           'WHERE account_ref=? AND conversation_id=? AND speaker_ref=? AND participant=1 '
+                           f'ORDER BY sent_at {order} LIMIT 1', (state['account_ref'], chat, fan)).fetchone()
+                for chat in state['chats']]
+        return [row[0] for row in rows if row]
+
     def query(db, state, selected):
         nonlocal publication
         publication = db
-        if request.expected_publication_id != state['publication_id']:
-            raise ReportReadUnavailable('report_publication_changed')
         account = state['account_ref']
         unavailable, normalization = _literal_status(db, account, selected)
         if request.expected_normalization_sha256 not in (None, normalization):
             raise _invalid_cursor()
 
-        cursor = None if request.row_cursor is None else _subject_position(
-            request.row_cursor, conversation_key, state['publication_id'])
+        # A page belongs to its conversation and to the saved rows, also after a removal took other rows away.
+        key = sha256(repr((request.conversation_id, report_cut(state))).encode()).hexdigest()
+        cursor = None if request.row_cursor is None else _subject_position(request.row_cursor, key)
         if unavailable is None:
             if fan is None:
                 unavailable = 'participant_unavailable'
@@ -219,10 +242,7 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
                             (account, request.conversation_id)).fetchone() is None:
                 unavailable = 'no_saved_sources'
             else:
-                saved = db.execute(
-                    'SELECT speaker_ref FROM nlp_report_sources INDEXED BY nlp_report_sources_conversation '
-                    'WHERE account_ref=? AND conversation_id=? AND participant=1 LIMIT 1',
-                    (account, request.conversation_id)).fetchone()
+                saved = saved_fan(db, account, request.conversation_id)
                 if saved is None:
                     unavailable = 'assessment_incomplete'
                 elif saved[0] != fan:
@@ -238,16 +258,17 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
         effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE)
         expires, through, next_cursor = None, None, None
         if unavailable is None:
-            effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=_fan_time(db, account, newest=False),
-                                        end=_fan_time(db, account))
+            effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=_instant(min(seen(db, state, 'ASC'))),
+                                        end=_instant(max(seen(db, state, 'DESC'))))
             through = _latest_admitted(db, account, budget)
             if state['earliest_expiry'] is not None:
                 expires = _instant(state['earliest_expiry'])
             if boundary is not None:
-                next_cursor = _cursor([conversation_key, state['publication_id'], boundary[0].hex(), boundary[1]])
+                next_cursor = _cursor([key, boundary[0].hex(), boundary[1]])
         return (dict(publication=_publication(state), normalization_sha256=None if unavailable else normalization,
                      effective_window=effective, expires_at=expires,
-                     availability='unavailable' if unavailable else 'available', unavailable_reason=unavailable),
+                     availability='unavailable' if unavailable else 'available', unavailable_reason=unavailable,
+                     conversations=sorted(state['chats'])),
                 rows, next_cursor, through)
 
     def verify(db, account, state, result):
@@ -267,8 +288,10 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
             items.append(dict(subject_id=row['subject_id'], label=mentions[0]['literal_key'],
                               occurrences=row['occurrences'], messages=row['messages'], last_seen=mentions[0]['sent_at'],
                               mentions=mentions))
-        return ConversationSubjectsReport(**page, row_page=dict(items=items, next_cursor=cursor, has_more=cursor is not None)), bindings
+        report = ConversationSubjectsReport(
+            **page, row_page=dict(items=items, next_cursor=cursor, has_more=cursor is not None))
+        return report, bindings, report_cut(state)
 
-    report, bindings = read_report(resources, policy, budget, query, prepare=prepare, verify=verify)
-    resources.evidence.bind_report(policy, bindings, resources.report_clock(), budget, epoch)
+    report, bindings, cut = read_report(resources, policy, budget, query, prepare=prepare, verify=verify, chats=chats)
+    resources.evidence.bind_report(policy, bindings, resources.report_clock(), budget, epoch, source_cut=cut)
     return report
