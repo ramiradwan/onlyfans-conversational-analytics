@@ -1921,7 +1921,8 @@ class InMemoryTransportManager:
                 # Other senders repeat this state. Only the watcher changes it, so none can overtake it.
                 binding.startup = current
                 await self.send_bridge(socket, "system.state", payload)
-                if current["inbox"] == "ready" and previous.get("inbox") != "ready":
+                opened = previous.get("inbox", "ready") != "ready"
+                if current["inbox"] == "ready" and (opened or binding.data_revision is None):
                     await self.send_snapshot(binding)
                     if previous:
                         self.schedule_projection(account)
@@ -1962,7 +1963,6 @@ class InMemoryTransportManager:
                 if trailing:
                     trailing.cancel()
 
-        await publish()
         if reader:
             binding.refresh_system = publish
             binding.queue_system_repair = queue_repair
@@ -1985,7 +1985,7 @@ class InMemoryTransportManager:
             self._companion_tasks.add(task)
             task.add_done_callback(self._companion_tasks.discard)
         revision, _ = await asyncio.to_thread(owner.head, binding.creator_account_id)
-        system = not binding.startup or binding.pairing_revision is not None
+        system = not binding.watching or binding.pairing_revision is not None
         frames = self._side_frames(binding.creator_account_id, system=system) if baseline else ()
         await self._send_pairing_head(binding, revision, binding.view_revision, frames)
         self._pairing_wake.set()
@@ -2013,11 +2013,8 @@ class InMemoryTransportManager:
             await send_revision()
         for name, payload in frames:
             if name == "system.state":
-                if checkpoint and binding.queue_system_repair:
+                if binding.queue_system_repair:
                     binding.queue_system_repair()
-                    continue
-                if binding.refresh_system:
-                    await binding.refresh_system(True)
                     continue
                 payload = self.system_state_payload(binding.creator_account_id)
             await self.send_bridge(binding.websocket, name, payload)

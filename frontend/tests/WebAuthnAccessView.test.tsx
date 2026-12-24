@@ -935,7 +935,7 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
   await advance(30000);
   expect(writes).toHaveLength(mode === 'recover' || mode === 'second' ? 2 : 1);
   expect(new Set(writes).size).toBe(1);
-  expect(request.mock.calls.every(([path]) => !path.endsWith('/startup/readiness'))).toBe(true);
+  expect(request.mock.calls.every(([path]) => !path.includes('/startup/readiness'))).toBe(true);
 }
 
 it('rechecks the same access category when returning to a newly unlocked session', async () => {

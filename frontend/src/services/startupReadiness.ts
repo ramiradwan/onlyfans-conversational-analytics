@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { startupCopy } from './startupCopy';
 
 const state = z.enum(['starting', 'ready', 'unavailable']);
-const responseSchema = z.object({ inbox: state, findings: state, analytics: state, removals: z.number().optional(),
+const responseSchema = z.object({ inbox: state, findings: state, analytics: state.optional(), removals: z.number().optional(),
   steps: z.object({ inbox: z.string(), findings: z.string(), analytics: z.string() }).partial().optional() });
 export type Store = 'inbox' | 'findings' | 'analytics' | 'fan';
 type Reported = Record<Exclude<Store, 'fan'>, z.infer<typeof state> | 'checking'> & {
@@ -162,7 +162,8 @@ async function check() {
   // What the connection brought stays known when a check beside it fails.
   timer = setTimeout(() => { cancelPoll(); if (!bound) forgetSteps(); schedule(); }, 2000);
   try {
-    const response = await fetch('/api/v1/startup/readiness', {
+    // The inbox opens the connection, which brings the state of the analysis when that takes longer to tell.
+    const response = await fetch('/api/v1/startup/readiness' + (owner.binding && !bound ? '?opening=true' : ''), {
       cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: controller.signal,
     });
     if (!ownsPoll()) return;
@@ -176,12 +177,15 @@ async function check() {
     if (delay) retryAt = (isNaN(+delay) ? Date.parse(delay) : Date.now() + +delay * 1000) || 0;
     if (response.ok) {
       const result = responseSchema.safeParse(await response.json());
-      if (ownsPoll() && result.success) {
+      if (ownsPoll() && result.success && current) {
         retry = result.data.inbox !== 'ready' || (!owner.binding && result.data.analytics !== 'ready')
           || (bound && result.data.analytics === 'starting');
         // Only the socket names removals, so its count and names stay together.
         answered = true;
-        publish(withFan({ ...result.data, ...bound && { removals: current?.removals, removed: current?.removed } }), undefined, asked);
+        // A state that is left out stays as it was, unless messages were removed since.
+        const same = (current.removals ?? result.data.removals) === result.data.removals;
+        publish(withFan({ ...result.data, analytics: result.data.analytics ?? (same ? current.analytics : 'starting'),
+          ...bound && { removals: current.removals, removed: current.removed } }), undefined, asked);
       }
     }
   } catch {

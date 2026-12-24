@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getStatusPresentation } from '../src/layouts/AppAppBar';
-import { readiness, readStoreData, recheck, startReadiness, verifyBinding } from '../src/services/startupReadiness';
+import { readiness, readStoreData, recheck, resultVersion, startReadiness, verifyBinding } from '../src/services/startupReadiness';
 import { parseBridgeToBrainMessage } from '../src/protocol';
 import {
   BridgeWebSocketService,
@@ -421,6 +421,66 @@ it.each(['inbox', 'analytics'])('replaces discovery on bind, including %s regres
     expect(readiness()?.[store]).toBe('ready');
     expect(sockets).toHaveLength(1);
     expect(checks).toHaveBeenCalledTimes(2); // Initial GET and session HEAD.
+  } finally { service.disconnect(); stop(); vi.unstubAllGlobals(); }
+});
+
+it('keeps a connection whose list arrives between its first frames and its first checkpoint', async () => {
+  const { service, sockets, store } = harness();
+  try {
+    service.connect();
+    const [socket] = sockets;
+    socket.open();
+    const session = fixture('bridge.session');
+    session.payload.binding = 'boot.scope';
+    socket.receive(session);
+    // The list is withheld, so the first companion state names no revision of it.
+    const companion = { ...fixture('agent.state'), type: 'companion.state', payload: {
+      creator_account_id: 'dev-creator-account', revision: 1, changed_at: new Date().toISOString() } };
+    socket.receive(companion);
+    await vi.advanceTimersByTimeAsync(2000);
+    const list = fixture('state.snapshot');
+    socket.receive(list);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(socket.closeCode).toBeUndefined();
+    socket.receive({ ...companion, payload: { ...companion.payload, view_revision: list.payload.view_revision } });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(socket.closeCode).toBeUndefined();
+    expect(sockets).toHaveLength(1);
+    expect(store.getState().readModelState).toBe('realtime');
+  } finally { service.disconnect(); }
+});
+
+it.each([0, 1])('opens the connection, and again after %i removals, while the analysis takes longer to tell', async removed => {
+  const binding = 'boot.scope';
+  let removals = 0;
+  // The service answers for the inbox at once, and for the analysis only when the page asks for all of it.
+  const checks = vi.fn((url: string) => url.endsWith('?opening=true')
+    ? Promise.resolve(Response.json({ inbox: 'ready', findings: 'ready', removals }, { headers: { 'X-Bridge-Binding': binding } }))
+    : new Promise<Response>(() => {}));
+  vi.stubGlobal('fetch', checks);
+  const stop = startReadiness(vi.fn(), binding);
+  const { service, sockets } = harness();
+  try {
+    service.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(1);
+    expect(readiness()?.analytics).toBe('checking');
+    sockets[0].open();
+    const session = fixture('bridge.session');
+    session.payload.binding = binding;
+    sockets[0].receive(session);
+    const state = fixture('system.state');
+    state.payload.startup = { binding, inbox: 'ready', findings: 'ready', analytics: 'ready', removals: 0 };
+    sockets[0].receive(state);
+    expect(readiness()?.analytics).toBe('ready');
+    const metrics = resultVersion('metrics');
+    removals = removed;
+    sockets[0].drop();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sockets).toHaveLength(2);
+    // Without a removal, the Summary stays on the page until the connection brings its state.
+    expect(readiness()?.analytics).toBe(removed ? 'starting' : 'ready');
+    expect(resultVersion('metrics')).toBe(metrics + removed);
   } finally { service.disconnect(); stop(); vi.unstubAllGlobals(); }
 });
 

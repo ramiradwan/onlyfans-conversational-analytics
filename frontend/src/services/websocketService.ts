@@ -393,6 +393,8 @@ export class BridgeWebSocketService {
     switch (message.type) {
       case 'state.snapshot':
         if (!this.store.applySnapshot(message.payload)) this.requestResync('invalid_delta');
+        // The first list can come later than the other first frames, and well before a checkpoint.
+        else if (this.store.getState().session?.binding) this.arm(this.socket, 10000);
         return;
       case 'state.delta':
         this.handleDelta(message);

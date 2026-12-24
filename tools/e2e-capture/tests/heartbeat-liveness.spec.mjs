@@ -221,7 +221,7 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     });
     expect(readiness.json.inbox).toBe('ready');
     let discoveries = 0, readyFrame;
-    await view.route('**/api/v1/startup/readiness', async route => {
+    await view.route('**/api/v1/startup/readiness*', async route => {
       if (route.request().method() !== 'GET' || ++discoveries > 2) return route.continue();
       if (discoveries === 1) return route.fulfill({ status: 503 });
       await sleep(1200);
