@@ -27,6 +27,9 @@ pub struct Host {
     pub stopped: AtomicBool,
     pub quitting: AtomicBool,
     pub update_check_active: AtomicBool,
+    /// For the waiting document's status line: the startup phase that the service last reported,
+    /// and whether this start has included an update.
+    pub start_phase: Mutex<(&'static str, bool)>,
     pub servicing_cancel: Mutex<Option<crate::servicing_handoff::Cancellation>>,
     pub engine_acquisition: Arc<crate::engine_acquisition::Owner>,
     pub release: Option<crate::deployment::DesktopRelease>,
@@ -55,6 +58,23 @@ impl Host {
                 self.unlock_pending.store(true, Ordering::SeqCst);
             }
         }
+    }
+
+    /// The script that tells the waiting document the phase last recorded. The script checks for
+    /// itself that it runs in that document. The phase is one of the supervisor's fixed names.
+    /// It is shown and grants nothing.
+    pub fn start_phase_script(&self) -> Option<String> {
+        if self.admitted.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (phase, updated) = *self
+            .start_phase
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Some(format!(
+            "if(['http://tauri.localhost/index.html','http://tauri.localhost/'].includes(location.href))\
+             window.dispatchEvent(new CustomEvent('desktop-start-phase',{{detail:{{phase:'{phase}',updated:{updated}}}}}))"
+        ))
     }
 
     fn startup_failure_document(&self, reason: &'static str) -> &'static str {
@@ -109,6 +129,20 @@ impl Host {
         }
         true
     }
+}
+
+/// Queue one refresh of the status line on the UI thread. The refresh reads the recorded phase
+/// there, so refreshes run one after another with the latest phase, and the caller never waits
+/// for the window.
+pub fn refresh_start_phase(app: &AppHandle, state: &Arc<Host>) {
+    let (handle, state) = (app.clone(), state.clone());
+    let _ = app.run_on_main_thread(move || {
+        if let (Some(window), Some(script)) =
+            (handle.get_webview_window("main"), state.start_phase_script())
+        {
+            let _ = window.eval(script.as_str());
+        }
+    });
 }
 
 /// Windows allows five seconds for the answer to a session end.
@@ -195,6 +229,7 @@ fn run(
         );
         let brain = &mut admission.backend;
         let mut startup = bootstrap::Supervisor::new(Instant::now());
+        let mut shown = ("", false);
         loop {
             if state.quitting.load(Ordering::SeqCst) {
                 brain.stop();
@@ -202,6 +237,14 @@ fn run(
             }
             let (bytes, closed) = brain.bootstrap_bytes()?;
             startup.receive(&bytes, Instant::now())?;
+            if startup.display() != shown {
+                shown = startup.display();
+                *state
+                    .start_phase
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = shown;
+                refresh_start_phase(app, state);
+            }
             if let Some(code) = brain.exit_code()? {
                 return Err(bootstrap::startup_exit_error(code));
             }
@@ -484,6 +527,21 @@ mod tests {
         assert!(state.unlock_destination(&dashboard).is_none());
     }
 
+    #[test]
+    fn the_phase_script_reads_the_latest_phase_and_checks_its_own_document() {
+        let (state, _) = startup_owner();
+        *state.start_phase.lock().unwrap() = ("migrating", true);
+        *state.start_phase.lock().unwrap() = ("validating", true);
+        // A refresh queued for an earlier phase tells the latest one, also to a document that loads later.
+        assert_eq!(
+            state.start_phase_script().unwrap(),
+            "if(['http://tauri.localhost/index.html','http://tauri.localhost/'].includes(location.href))\
+             window.dispatchEvent(new CustomEvent('desktop-start-phase',{detail:{phase:'validating',updated:true}}))"
+        );
+        state.admitted.store(true, Ordering::SeqCst);
+        assert!(state.start_phase_script().is_none());
+    }
+
     fn startup_owner() -> (Host, Receiver<Action>) {
         let (actions, receiver) = sync_channel(8);
         let state = Host {
@@ -493,6 +551,7 @@ mod tests {
             stopped: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
             update_check_active: AtomicBool::new(false),
+            start_phase: Mutex::new(("starting", false)),
             servicing_cancel: Mutex::new(None),
             engine_acquisition: crate::engine_acquisition::Owner::new(PathBuf::new()),
             release: None,

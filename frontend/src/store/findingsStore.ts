@@ -20,6 +20,8 @@ export interface FindingsState {
   failedDirection: FindingsDirection | null;
   replacing: boolean;
   message: string | null;
+  /** A failed read that the app repeats by itself. */
+  retrying: boolean;
   established: boolean;
   firstInsight: boolean;
   sourceContext: EvidenceContext | null; contextLoading: boolean; contextError: string | null;
@@ -29,7 +31,7 @@ export interface FindingsState {
 }
 const initial: FindingsState = { status: 'unavailable', binding: '', result: null, retained: null, failedDirection: null, replacing: false,
   message: 'Text analysis is unavailable until a matching saved analysis is ready.',
-  established: false, firstInsight: false,
+  retrying: false, established: false, firstInsight: false,
   sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
 export const findingsBinding = (baseline: FindingsScope | null, direction: FindingsDirection,
   category: FindingsCategoryFilter | null = null) => JSON.stringify([baseline, direction, category?.task ?? null, category?.category_id ?? null]);
@@ -82,10 +84,14 @@ export function createFindingsStore(api?: FindingsClient, options: {
   const abort = () => { sequence += 1; queued = null; controller?.abort(); controller = null; };
   const begin = () => { abort(); controller = new AbortController(); return { id: sequence, signal: controller.signal }; };
   const current = (id: number) => Boolean(selected && id === sequence);
-  function invalidate() { retry.reset(); abort(); store.setState({ result: null, retained: null, replacing: false, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
+  function invalidate() { endRetries(); abort(); store.setState({ result: null, retained: null, replacing: false, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   let stopRenewal: (() => void) | undefined;
   let resumeOffset: number | null = null;
   const retry = new ResultRead('findings');
+  function endRetries() {
+    retry.reset();
+    if (store.getState().retrying) store.setState({ retrying: false });
+  }
   function renew() {
     const state = store.getState();
     resumeOffset = pageOffset;
@@ -168,7 +174,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
         summary = updated;
         const row = updated.tasks.find(t => t.task === filter.task)?.rows.find(r => r.category_id === filter.category_id);
         if (!row?.supporting_messages) {
-          retry.reset();
+          endRetries();
           store.setState({ ...accepted, result: updated, retained: null, status: 'ready', replacing: false,
             firstInsight: presentation.admit(updated), established: true });
           return;
@@ -186,7 +192,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
       const identity = findingsSnapshot(result);
       if (offset > 0 && snapshot !== null && snapshot !== identity) throw new FindingsContractError();
       snapshot = identity;
-      retry.reset();
+      endRetries();
       store.setState({ ...accepted, result, retained: null, replacing: false, status: 'ready', message: null, established: true,
         firstInsight: firstInsight ?? presentation.admit(result) });
     } catch (error) {
@@ -198,13 +204,13 @@ export function createFindingsStore(api?: FindingsClient, options: {
         selected = { ...active, direction: retained.direction, category_filter: restoredFilter };
         snapshot = findingsSnapshot(retained);
         pageOffset = restoredFilter ? retained.evidence_page.offset : 0;
-        retry.reset();
+        endRetries();
         store.setState({ status: 'ready', result: retained, retained: null, replacing: false, message: null,
           binding: findingsBinding(active.baseline, retained.direction, restoredFilter), failedDirection: active.direction });
         return;
       }
       const keep = recoverable && !changing && filter && summary?.publication.publication_id === active.baseline.publication_id;
-      const failed = () => store.setState({ result: null, retained: keep ? summary : null, replacing: false,
+      const failed = () => store.setState({ result: null, retained: keep ? summary : null, replacing: false, retrying: retry.retrying,
         status: error instanceof FindingsClientError ? error.state : 'error',
         message: error instanceof FindingsClientError ? error.message : 'We couldn’t open these results.' });
       const invalid = error instanceof FindingsClientError && error.state === 'building';
@@ -249,7 +255,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
       && JSON.stringify(baseline.requested_window) === JSON.stringify(selected.baseline.requested_window);
     const accept = Boolean(sameScope && !prior && direction === selected?.direction
       && category?.category_id === selected.category_filter?.category_id && category?.task === selected.category_filter?.task);
-    if (!accept) retry.reset();
+    if (!accept) endRetries();
     const retain = sameScope && prior && (direction === prior.direction || nextBaseline === baselineKey);
     const replacement = Boolean(retain && (old.replacing || direction !== prior.direction || nextBaseline !== baselineKey));
     const offset = resumeOffset !== null && category && sameOwner ? resumeOffset : replacement && direction === prior?.direction && category && selected?.category_filter?.category_id === category.category_id

@@ -1337,3 +1337,116 @@ async def test_a_deletion_is_acknowledged_while_its_rebuild_request_stalls(tmp_p
             assert not s.database.deletion_fenced(ACCOUNT)
         finally:
             stalled.set()
+
+
+async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
+    from functools import partial
+    from app.persistence import factory, history
+
+    gates = {name: (Event(), Event()) for name in ("canonical.sqlite3", "projections.sqlite3")}
+
+    def check(name):
+        entered, release = gates[name]
+        entered.set()
+        assert release.wait(2 * TEST_WAIT_SECONDS)
+
+    state = State()
+    state.retained_history_checks = {name: partial(check, name) for name in gates}
+    monkeypatch.setattr(main.app, "state", state)
+    for name in ("canonical_store", "bridge_store", "analytics_source"):
+        monkeypatch.setattr(main, name, StartupStore("fixture"))
+    saved = Mock()
+    saved.database.deletion_count.return_value = 0
+    saved.database.removed_since.return_value = None
+    saved.database.committing_deletion = None
+    monkeypatch.setattr(factory, "open_canonical_history", Mock(return_value=saved))
+    monkeypatch.setattr(history.ProjectionRepository, "open_database", Mock())
+    monkeypatch.setattr(factory, "open_bridge_repositories", Mock())
+    deletions = Mock()
+    deletions.pending_accounts.return_value = []
+    monkeypatch.setattr("app.persistence.deletion_operations.ManagedDeletionOperations", lambda database: deletions)
+    monkeypatch.setattr(retention_maintenance, "apply_startup_retention", Mock())
+    monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
+    projecting, projected = asyncio.Event(), asyncio.Event()
+
+    async def project(account):
+        projecting.set()
+        await projected.wait()
+
+    inbox = SimpleNamespace(projection=SimpleNamespace(pending_accounts=lambda: ["first"]),
+                            project_committed_state=project, start=AsyncMock())
+    monkeypatch.setattr(main, "new_transport", lambda repositories: inbox)
+    monkeypatch.setattr(main, "_start_durable_analytics", AsyncMock())
+
+    async def steps():
+        return (await main.store_readiness("first")).get("steps")
+
+    async def reach(expected):
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            while await steps() != expected:
+                await asyncio.sleep(.01)
+
+    entry = asyncio.get_running_loop(), asyncio.Event()
+    listeners.add(entry)
+    start = asyncio.create_task(main._start_durable_history(Event()))
+    try:
+        for entered, _ in gates.values():
+            assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
+        assert entry[1].is_set(), "a watching connection is told of a step"
+        # The inbox waits for both checks and names the one that began last.
+        assert await steps() == {"inbox": "inbox_check", "findings": "messages_check", "analytics": "messages_check"}
+        gates["projections.sqlite3"][1].set()
+        await reach(dict.fromkeys(("inbox", "findings", "analytics"), "messages_check"))
+        gates["canonical.sqlite3"][1].set()
+        await asyncio.wait_for(projecting.wait(), TEST_WAIT_SECONDS)
+        assert await steps() == {"inbox": "inbox_update"}
+        entry[1].clear()
+        projected.set()
+        await asyncio.wait_for(start, TEST_WAIT_SECONDS)
+        assert entry[1].is_set(), "and of its end"
+        assert main.bridge_store.value is inbox
+        assert await steps() is None
+    finally:
+        listeners.discard(entry)
+        projected.set()
+        for _, release in gates.values():
+            release.set()
+        await asyncio.gather(start, return_exceptions=True)
+
+
+async def test_an_inbox_that_is_current_names_no_update(monkeypatch):
+    seen = []
+    monkeypatch.setattr(main, "startup_step", lambda *step: seen.append(step) or main.nullcontext())
+    state = State()
+    state.retained_history_checks = {}
+    monkeypatch.setattr(main.app, "state", state)
+    for name in ("canonical_store", "bridge_store", "analytics_source"):
+        monkeypatch.setattr(main, name, StartupStore("fixture"))
+    monkeypatch.setattr("app.persistence.factory.open_canonical_history", Mock(return_value=Mock()))
+    monkeypatch.setattr("app.persistence.history.ProjectionRepository.open_database", Mock())
+    monkeypatch.setattr("app.persistence.factory.open_bridge_repositories", Mock())
+    deletions = Mock()
+    deletions.pending_accounts.return_value = []
+    monkeypatch.setattr("app.persistence.deletion_operations.ManagedDeletionOperations", lambda database: deletions)
+    monkeypatch.setattr(retention_maintenance, "apply_startup_retention", Mock())
+    monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
+    inbox = SimpleNamespace(projection=SimpleNamespace(pending_accounts=lambda: []), start=AsyncMock())
+    monkeypatch.setattr(main, "new_transport", lambda repositories: inbox)
+    monkeypatch.setattr(main, "_start_durable_analytics", AsyncMock())
+    await main._start_durable_history(Event())
+    assert main.bridge_store.value is inbox
+    assert seen == []
+
+
+def test_a_connection_frame_carries_steps_for_its_three_stores_only():
+    from pydantic import ValidationError
+    from app.protocol.payloads import StartupPayload
+
+    states = dict(binding="fixture", inbox="starting", findings="starting", analytics="ready")
+    assert "steps" not in StartupPayload(**states).model_dump()
+    assert StartupPayload(**states, steps={"inbox": "inbox_update"}).model_dump()["steps"] == {"inbox": "inbox_update"}
+    assert "steps" not in StartupPayload(**states, steps={}).model_dump()
+    # The page's validator takes and refuses the same values (frontend/tests/StartupReadiness.test.tsx).
+    for steps in ({"inbox": ""}, {"vault": "inbox_check"}, {"inbox": True}, None):
+        with pytest.raises(ValidationError):
+            StartupPayload(**states, steps=steps)

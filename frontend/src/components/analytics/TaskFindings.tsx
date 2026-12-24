@@ -265,7 +265,7 @@ function FindingsCard({ title, first = false, busy = false, updating, 'data-jour
     <Box sx={grid}>
       {(busy || journeyState) && <CardShapes message={busy ? labels.checking : undefined} />}
       {!busy && <Box sx={{ ...grid, ...cell, gap: '20px', ...(rows && twoColumns) }}>
-        <Box sx={{ minWidth: 0 }}>
+        <Box sx={{ minWidth: 0, ...(journeyState && { display: 'flex', flexDirection: 'column' }) }}>
           <Box className="onboarding-surface-head" sx={{ containerType: 'inline-size' }}>
             <OnboardingSpot icon="insights" />
             <Box sx={{ ...grid, minWidth: 0 }}>
@@ -278,7 +278,9 @@ function FindingsCard({ title, first = false, busy = false, updating, 'data-jour
               </Box>
             </Box>
           </Box>
-          {children}
+          {/* The sentence and its button sit in the middle of the space that the results would take. */}
+          {journeyState ? <Box sx={{ flex: 1, display: 'grid', placeContent: 'center', justifyItems: 'center' }}>{children}</Box>
+            : children}
         </Box>
         {rows}
       </Box>}
@@ -467,6 +469,8 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
   });
   const checking = useStartupState('findings') === 'checking';
   const failed = connection === 'failed';
+  // The store sets publicationFailed only while it repeats the lookup of the saved analysis by itself.
+  const repeating = !failed && (state.retrying || Boolean(publicationFailed));
   const startup = failed ? null : analytics ?? inbox;
   const results = useRef<HTMLDivElement>(null);
   const directions = useRef<HTMLDivElement>(null);
@@ -604,8 +608,8 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
             : pending || startup ? <FindingsCard title={insightTitle} busy />
               : <FindingsCard title={insightTitle} data-journey-state="findings.unavailable">
                 {!failed && state.status === 'building' ? <OnboardingStatus tone="neutral">{labels.waiting}</OnboardingStatus> : <>
-                  <OnboardingStatus tone="attention">{labels.unavailable}</OnboardingStatus>
-                  {(publicationFailed || (state.established || state.status === 'error') && (baseline || refreshing)) && <Button variant="outlined" disabled={refreshing}
+                  <OnboardingStatus tone="attention">{repeating ? labels.unavailable + ' ' + labels.keepsTrying : labels.unavailable}</OnboardingStatus>
+                  {!repeating && (state.established || state.status === 'error') && (baseline || refreshing) && <Button variant="outlined" disabled={refreshing}
                     sx={{ mt: 2, minHeight: 44 }} onClick={() => void refresh()}>{labels.retry}</Button>}
                 </>}
               </FindingsCard>}

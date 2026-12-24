@@ -10,7 +10,8 @@ import { App } from '../src/App';
 import { createRecurringMentionsClient } from '../src/analytics/recurringMentions';
 import { PaidRecurringReport } from '../src/components/analytics/PaidRecurringReport';
 import { RecurringMentionsReport } from '../src/components/analytics/RecurringMentionsReport';
-import { acceptReadiness, onResultsRemoved, readiness as snapshot, recheck, startReadiness } from '../src/services/startupReadiness';
+import { isBrainToBridgeMessage } from '../src/protocol/parse';
+import { acceptReadiness, checkConnectionReadiness, namedStep, onResultsRemoved, readiness as snapshot, recheck, startReadiness } from '../src/services/startupReadiness';
 import { presentFreshness } from '../src/utils/freshnessPresentation';
 import { createMessageApi } from '../src/services/messageApi';
 import { createQuestionStore } from '../src/store/questionStore';
@@ -47,7 +48,7 @@ const starting = () => Response.json({ detail: 'starting' }, { status: 503 });
 const sockets: WebSocketLike[] = [];
 const opened: number[] = [];
 const checks: number[] = [];
-let stores: { inbox: string; findings: string; analytics: string; removals?: number };
+let stores: { inbox: string; findings: string; analytics: string; removals?: number; steps?: Record<string, string> };
 let readiness: () => Promise<Response>;
 let metrics: () => Response;
 let history: () => Response;
@@ -118,6 +119,189 @@ it('shows starting in polite reserved regions without alerts or moving focus', a
   expect(document.activeElement).toBe(focus);
   expect(request.mock.calls[0]).toMatchObject(['/api/v1/startup/readiness', { cache: 'no-store', credentials: 'same-origin' }]);
   expect(request.mock.calls.filter(([url]) => String(url).includes('/insights/'))).toHaveLength(0);
+});
+
+const everyStore = (step: string) => ({ inbox: step, findings: step, analytics: step });
+
+// The checks answer at 0, 100, 350, 850, 1350, 1850, 2350 ms and then every 500 ms.
+it('names a check in the place of the general line on the first answer after two seconds of it', async () => {
+  stores.steps = everyStore('messages_check');
+  await open();
+  const line = screen.getByText(inbox);
+  await advance(2349);
+  expect(line.textContent).toBe(inbox);
+  expect(screen.queryByText('Checking your messages…')).toBeNull();
+  await advance(1);
+  expect(line.isConnected).toBe(true);
+  expect(line.textContent).toBe('Checking your messages…');
+  status('Checking your messages…', 4);
+  for (const general of [inbox, analytics, report]) expect(screen.queryByText(general)).toBeNull();
+  // The next checks are seen at 2850 ms. The first line stays for its second, and the next one comes with
+  // the first answer after its own two.
+  stores.steps = { inbox: 'inbox_check', findings: 'analytics_check', analytics: 'analytics_check' };
+  await advance(999);
+  expect(line.textContent).toBe('Checking your messages…');
+  await advance(1);
+  expect(line.textContent).toBe(inbox);
+  await advance(1499);
+  expect(line.textContent).toBe(inbox);
+  await advance(1);
+  expect(line.textContent).toBe('Checking your inbox…');
+  status('Checking your analytics…', 3);
+  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
+  await advance(8000);
+  expect(screen.queryByText(/^Checking your/)).toBeNull();
+  expect(screen.queryByText(inbox)).toBeNull();
+});
+
+it.each([1500, 1900])('says nothing extra for a step that ends after %i ms', async end => {
+  stores.steps = everyStore('messages_check');
+  await open();
+  const line = screen.getByText(inbox);
+  const said = new Set<string | null>();
+  const observer = new MutationObserver(() => said.add(line.textContent));
+  observer.observe(line, { characterData: true, childList: true, subtree: true });
+  // At 1900 ms the last answer with the step is 50 ms old, and the next one comes at 2350 ms.
+  await advance(end);
+  delete stores.steps;
+  await advance(6000);
+  observer.disconnect();
+  expect(line.textContent).toBe(inbox);
+  expect([...said]).toEqual([]);
+});
+
+it('takes a line back when a check fails, and names the step again only after two more seconds of answers', async () => {
+  stores.steps = everyStore('messages_check');
+  await open();
+  const line = screen.getByText(inbox);
+  await advance(2350);
+  expect(line.textContent).toBe('Checking your messages…');
+  const answer = readiness;
+  readiness = async () => new Response(null, { status: 503 });
+  await advance(500);
+  expect(line.textContent).toBe(inbox);
+  readiness = answer;
+  await advance(2499);
+  expect(line.textContent).toBe(inbox);
+  await advance(1);
+  expect(line.textContent).toBe('Checking your messages…');
+});
+
+it('names the update of the inbox for the inbox alone and keeps the general line for a step without words', async () => {
+  stores.steps = { inbox: 'inbox_update', analytics: 'granted', findings: 'toString' };
+  await open();
+  await advance(2350);
+  status('Updating your inbox…');
+  status(analytics);
+  status(report, 2);
+});
+
+it('takes a step from the connection, by the time that has passed and whatever the clock says', async () => {
+  readiness = async () => new Response(null, { status: 503 });
+  const frame = { binding: 'fixture', inbox: 'ready', findings: 'starting', analytics: 'starting' } as const;
+  const valid = (steps: unknown) => isBrainToBridgeMessage({ type: 'system.state', message_id: crypto.randomUUID(), protocol_version: '2', payload: {
+    creator_account_id: findingsAccount, processing_mode: 'realtime', readiness: 'ready', updated_at: new Date().toISOString(),
+    detail: null, startup: { ...frame, steps } } });
+  // The service's model takes and refuses the same values (tests/test_startup_review_regressions.py).
+  expect([everyStore('analytics_check'), { inbox: 'inbox_update' }, {}, { inbox: '' }, { vault: 'inbox_check' }, { inbox: true }, null].map(valid))
+    .toEqual([true, true, true, false, false, false, false]);
+  const stop = startReadiness(vi.fn(), 'fixture');
+  const step = everyStore('analytics_check');
+  try {
+    acceptReadiness({ ...frame, steps: step });
+    vi.setSystemTime(Date.now() + 3_600_000);
+    acceptReadiness({ ...frame, steps: step });
+    await advance(1999);
+    expect(namedStep('analytics')).toBeUndefined();
+    await advance(1);
+    expect([namedStep('analytics'), namedStep('findings'), namedStep('fan')]).toEqual(Array(3).fill('analytics_check'));
+    expect(namedStep('inbox')).toBeUndefined();
+    // The same step ends and begins again within the line's second: the line stays, and stays on.
+    await advance(100);
+    acceptReadiness(frame);
+    expect(namedStep('analytics')).toBe('analytics_check');
+    await advance(200);
+    acceptReadiness({ ...frame, steps: step });
+    // At the end of the line's second, just before the step's second run is two seconds old, and after it.
+    for (const ms of [700, 1299, 5000]) {
+      await advance(ms);
+      expect(namedStep('analytics')).toBe('analytics_check');
+    }
+    // A step that ends for good keeps its line to the end of that second and no longer.
+    acceptReadiness(frame);
+    expect(namedStep('analytics')).toBeUndefined();
+    // On a lost connection nothing is known, and a ready store has no line.
+    acceptReadiness({ ...frame, steps: step });
+    await advance(2000);
+    expect(namedStep('analytics')).toBe('analytics_check');
+    checkConnectionReadiness();
+    expect(namedStep('analytics')).toBeUndefined();
+    acceptReadiness({ ...frame, steps: step });
+    await advance(2000);
+    expect(namedStep('analytics')).toBe('analytics_check');
+    acceptReadiness({ ...frame, findings: 'ready', analytics: 'ready' });
+    expect(namedStep('analytics')).toBeUndefined();
+  } finally { stop(); }
+});
+
+it('does not name a step by an answer that was asked for before its two seconds', async () => {
+  stores.steps = everyStore('messages_check');
+  // The check at 1850 ms reads the step and answers 200 ms later. The step ends at 1900 ms.
+  readiness = async () => {
+    const sampled = JSON.stringify(stores);
+    if (Date.now() === 1850) await new Promise(resolve => setTimeout(resolve, 200));
+    return new Response(sampled, { headers: { 'Content-Type': 'application/json' } });
+  };
+  await open();
+  const line = screen.getByText(inbox);
+  const said = new Set<string | null>();
+  const observer = new MutationObserver(() => said.add(line.textContent));
+  observer.observe(line, { characterData: true, childList: true, subtree: true });
+  await advance(1900);
+  delete stores.steps;
+  await advance(6000);
+  observer.disconnect();
+  expect(checks).toContain(1850);
+  expect([...said]).toEqual([]);
+});
+
+it.each(['one second into a step', 'after its line appeared'])('takes the lines back on a close that ends the connection, %s', async when => {
+  const workspace = await openPublicationWorkspace('starting');
+  stores.steps = everyStore('analytics_check');
+  workspace.connect();
+  const socket = sockets.at(-1)!;
+  const receive = (type: string, payload: object) => act(() => socket.onmessage?.({
+    data: JSON.stringify({ type, message_id: crypto.randomUUID(), protocol_version: '2', payload }) }));
+  receive('system.state', { creator_account_id: findingsAccount, processing_mode: 'realtime', readiness: 'ready',
+    updated_at: new Date().toISOString(), detail: null,
+    startup: { binding, inbox: 'ready', findings: 'starting', analytics: 'starting', steps: stores.steps } });
+  await advance(when.startsWith('one') ? 1000 : 2000);
+  expect(namedStep('analytics')).toBe(when.startsWith('one') ? undefined : 'analytics_check');
+  receive('protocol.error', { code: 'identity_conflict', fatal: true, retryable: false, detail: 'Identity conflict', related_message_id: null });
+  act(() => socket.onclose?.({ code: 1002 }));
+  expect(namedStep('analytics')).toBeUndefined();
+  await advance(10_000);
+  expect(namedStep('analytics')).toBeUndefined();
+  // The close ended the connection: no other one was opened.
+  expect(sockets).toHaveLength(1);
+});
+
+it('refuses a page from an earlier start of the service before it reads any state', async () => {
+  // Every start of the service gives its pages another binding, so a page that the previous version
+  // served is turned away at its first check and opens no connection.
+  binding = 'earlier-start';
+  stores = { inbox: 'ready', findings: 'starting', analytics: 'starting', steps: everyStore('analytics_check') };
+  readiness = async () => Response.json(stores, { headers: { 'X-Bridge-Binding': 'this-start' } });
+  await open();
+  await advance(30_000);
+  expect(bridgeTransportStore.getState().protocolError).toMatchObject({ code: 'unauthorized', fatal: true });
+  expect(snapshot()?.inbox).not.toBe('ready');
+  expect(sockets).toHaveLength(0);
+  expect(checks.filter(at => at > 0)).toEqual([]);
+  // A frame for another binding is dropped whole, with or without steps.
+  expect(acceptReadiness({ binding: 'this-start', inbox: 'ready', findings: 'starting', analytics: 'starting',
+    steps: everyStore('analytics_check') })).toBe(false);
+  expect(snapshot()?.steps).toBeUndefined();
 });
 
 it('recovers automatically for each store and stops checking once both are ready', async () => {

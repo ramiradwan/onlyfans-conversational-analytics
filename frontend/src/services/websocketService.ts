@@ -1,4 +1,4 @@
-import { onResultsRemoved, acceptReadiness, checkConnectionReadiness, currentBinding, readiness, subscribeReadiness, verifyBinding } from './startupReadiness';
+import { onResultsRemoved, acceptReadiness, checkConnectionReadiness, currentBinding, forgetSteps, readiness, subscribeReadiness, verifyBinding } from './startupReadiness';
 import {
   parseBrainToBridgeMessage,
   parseBridgeToBrainMessage,
@@ -480,6 +480,8 @@ export class BridgeWebSocketService {
     if (code === 1012) { this.store.reset(); this.store.bindAccount(this.creatorAccountId); }
     this.socket = null;
     this.pending = undefined;
+    // A close that ends the connection for good also leaves nothing known about the startup work.
+    forgetSteps();
     if (this.manuallyStopped || !this.reconnectAllowed) {
       this.store.markDisconnected();
       return;

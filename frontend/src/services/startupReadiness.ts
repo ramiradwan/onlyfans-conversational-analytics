@@ -3,9 +3,12 @@ import { z } from 'zod';
 import { startupCopy } from './startupCopy';
 
 const state = z.enum(['starting', 'ready', 'unavailable']);
-const responseSchema = z.object({ inbox: state, findings: state, analytics: state, removals: z.number().optional() });
+const responseSchema = z.object({ inbox: state, findings: state, analytics: state, removals: z.number().optional(),
+  steps: z.object({ inbox: z.string(), findings: z.string(), analytics: z.string() }).partial().optional() });
 export type Store = 'inbox' | 'findings' | 'analytics' | 'fan';
-type Reported = Record<Exclude<Store, 'fan'>, z.infer<typeof state> | 'checking'> & { removals?: number; removed?: Record<string, number> };
+type Reported = Record<Exclude<Store, 'fan'>, z.infer<typeof state> | 'checking'> & {
+  removals?: number; removed?: Record<string, number>; steps?: Partial<Record<Exclude<Store, 'fan'>, string>>;
+};
 type Readiness = Reported & { fan: Reported['findings'] };
 const listeners = new Set<() => void>();
 let current: Readiness | null = null;
@@ -51,7 +54,7 @@ function withFan({ removed, ...reported }: Reported): Readiness {
   return reported.findings === 'starting' && removed ? { ...reported, removed, fan: 'ready' } : { ...reported, fan: reported.findings };
 }
 
-function publish(next: Readiness | null, markers?: Heads) {
+function publish(next: Readiness | null, markers?: Heads, asked?: number) {
   const left = (store: Store) => current?.[store] === 'ready' && next?.[store] !== 'ready';
   const gap = (kind: keyof Heads) => beforeDisconnect && markers && beforeDisconnect[kind] !== markers[kind];
   const named = Object.entries(next?.removed ?? {}).filter(([id, count]) => current?.removed?.[id] !== count);
@@ -65,7 +68,69 @@ function publish(next: Readiness | null, markers?: Heads) {
   if (markers || !next) beforeDisconnect = undefined;
   // A repeated ready response still gives a waiting socket permission to retry.
   if (JSON.stringify(next) !== JSON.stringify(current)) current = next;
+  nameSteps(asked);
   for (const listener of listeners) listener();
+}
+
+// The service names the startup work a store waits for. The page says a name only while the work is known
+// to run: on an answer that still has it after 2 seconds of it, or at 2 seconds on the connection, which
+// brings every change. A line stays for 1 second from when it was first said, so it can be read. It goes at
+// once when its store is ready, and forgetSteps takes every line back when nothing is known any more.
+const STEP_AFTER_MS = 2000;
+const STEP_HOLD_MS = 1000;
+type Step = { step: string; since: number };
+const waiting = ['inbox', 'findings', 'analytics'] as const;
+const running: Partial<Record<typeof waiting[number], Step>> = {};
+const said: Partial<Record<typeof waiting[number], Step>> = {};
+const stepListeners = new Set<() => void>();
+let stepTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function subscribeSteps(listener: () => void) {
+  stepListeners.add(listener);
+  return () => { stepListeners.delete(listener); };
+}
+export function namedStep(store: Store) { return said[store === 'fan' ? 'findings' : store]?.step; }
+
+/**
+ * `asked` is the time at which the service was asked what runs, when it has just answered. A frame on the
+ * connection is asked now. An answer can be late, so a step is first named by the time of the question.
+ * Between the answers of a poll nothing new is known.
+ */
+function nameSteps(asked?: number) {
+  clearTimeout(stepTimer);
+  const now = performance.now();
+  let due = Infinity;
+  let changed = false;
+  for (const store of waiting) {
+    const starting = current?.[store] === 'starting';
+    if (asked !== undefined || !starting) {
+      const step = starting ? current?.steps?.[store] : undefined;
+      if (step !== running[store]?.step) running[store] = step ? { step, since: now } : undefined;
+    }
+    const run = running[store];
+    const shown = said[store];
+    let next: Step | undefined;
+    if (run && shown?.step === run.step) next = shown;
+    else if (run && asked !== undefined && asked - run.since >= STEP_AFTER_MS) next = { step: run.step, since: now };
+    else if (starting && shown && now - shown.since < STEP_HOLD_MS) next = shown;
+    if (next && next.step !== run?.step) due = Math.min(due, next.since + STEP_HOLD_MS);
+    else if (!next && run && bound) due = Math.min(due, run.since + STEP_AFTER_MS);
+    if (next !== shown) {
+      said[store] = next;
+      changed = true;
+    }
+  }
+  stepTimer = due < Infinity ? setTimeout(() => nameSteps(bound ? performance.now() : undefined), Math.max(0, due - now)) : undefined;
+  if (changed) for (const listener of stepListeners) listener();
+}
+
+// A lost connection or a failed check leaves nothing known about the work.
+export function forgetSteps() {
+  clearTimeout(stepTimer);
+  stepTimer = undefined;
+  const changed = waiting.some(store => said[store]);
+  for (const store of waiting) running[store] = said[store] = undefined;
+  if (changed) for (const listener of stepListeners) listener();
 }
 
 function cancelPoll() {
@@ -92,7 +157,10 @@ async function check() {
   const ownsPoll = () => session === owner && poll === controller && !controller.signal.aborted;
   poll = controller;
   let retry = true;
-  timer = setTimeout(() => { cancelPoll(); schedule(); }, 2000);
+  let answered = false;
+  const asked = performance.now();
+  // What the connection brought stays known when a check beside it fails.
+  timer = setTimeout(() => { cancelPoll(); if (!bound) forgetSteps(); schedule(); }, 2000);
   try {
     const response = await fetch('/api/v1/startup/readiness', {
       cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: controller.signal,
@@ -100,6 +168,7 @@ async function check() {
     if (!ownsPoll()) return;
     if (response.status === 401 || (response.ok && owner.binding && response.headers.get('X-Bridge-Binding') !== owner.binding)) {
       cancelPoll();
+      forgetSteps();
       owner.onUnauthorized();
       return;
     }
@@ -111,13 +180,15 @@ async function check() {
         retry = result.data.inbox !== 'ready' || (!owner.binding && result.data.analytics !== 'ready')
           || (bound && result.data.analytics === 'starting');
         // Only the socket names removals, so its count and names stay together.
-        publish(withFan({ ...result.data, ...bound && { removals: current?.removals, removed: current?.removed } }));
+        answered = true;
+        publish(withFan({ ...result.data, ...bound && { removals: current?.removals, removed: current?.removed } }), undefined, asked);
       }
     }
   } catch {
     // A missed check says nothing about either store.
   } finally {
     if (ownsPoll()) {
+      if (!answered && !bound) forgetSteps();
       if (timer !== null) clearTimeout(timer);
       timer = poll = null;
       if (retry) schedule();
@@ -184,7 +255,7 @@ export function acceptReadiness({ binding, ...reported }: Reported & { binding: 
   // A removal can hide in the gap until the markers are compared, so no name counts before that.
   if (beforeDisconnect) delete reported.removed;
   if (beforeDisconnect && reported.findings === 'ready') markers ??= { metrics: '', findings: '' };
-  publish(withFan(reported), markers);
+  publish(withFan(reported), markers, performance.now());
   return true;
 }
 
@@ -192,6 +263,7 @@ export function checkConnectionReadiness(publications?: Heads) {
   // A connected page sees every removal. Only a gap needs a marker comparison.
   beforeDisconnect = publications ?? beforeDisconnect;
   bound = false;
+  forgetSteps();
   if (poll || timer !== null) return;
   const since = Date.now() - lastClose;
   lastClose = Date.now();

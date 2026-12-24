@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { EvidenceContext, QuestionEvidence, SourceEvidence } from '../analytics/questionContract';
-import { startupCopy } from '../services/startupCopy';
-import { onResultsRemoved, readiness, resultVersion, subscribeReadiness, type Store } from '../services/startupReadiness';
+import { startupCopy, stepCopy } from '../services/startupCopy';
+import { namedStep, onResultsRemoved, readiness, resultVersion, subscribeReadiness, subscribeSteps, type Store } from '../services/startupReadiness';
 import type { FindingsState, FindingsStore } from '../store/findingsStore';
 import type { LiteralsState, LiteralsStore } from '../store/literalsStore';
 import { fingerprint } from '../utils/fingerprint';
@@ -11,21 +11,31 @@ export function useStartupState(store: Store) {
   return useSyncExternalStore(subscribeReadiness, readiness)?.[store];
 }
 
+// The line for a longer step of the start, in place of the general one.
+function useStepLine(store: Store) {
+  return stepCopy(useSyncExternalStore(subscribeSteps, () => namedStep(store)));
+}
+
 export function useStartupMessage(surface: keyof typeof startupCopy, renewing = false) {
-  const state = useStartupState(surface === 'report' ? 'findings' : surface);
-  return (state === 'starting' && !renewing) || state === 'unavailable' ? startupCopy[surface][state] : null;
+  const store = surface === 'report' ? 'findings' : surface;
+  const state = useStartupState(store);
+  const step = useStepLine(store);
+  if (state === 'starting' && !renewing) return step ?? startupCopy[surface].starting;
+  return state === 'unavailable' ? startupCopy[surface].unavailable : null;
 }
 
 // Only a surface that already displayed results reserves their space. The results of one fan pass the fan's conversations.
 export function useSavedResults(surface: 'analytics' | 'report', shown: boolean, pending: boolean,
   kind: 'metrics' | 'findings' = surface === 'analytics' ? 'metrics' : 'findings', conversations?: readonly string[]) {
-  const state = useStartupState(conversations ? 'fan' : kind === 'metrics' ? 'analytics' : 'findings');
+  const store = conversations ? 'fan' : kind === 'metrics' ? 'analytics' : 'findings';
+  const state = useStartupState(store);
+  const step = useStepLine(store);
   const version = useSyncExternalStore(subscribeReadiness, () => resultVersion(kind, conversations));
   const [last, setLast] = useState<number | null>(null);
   const blocked = state === 'starting' || state === 'unavailable';
   if (!blocked && shown && last !== version) setLast(version);
   const renewing = state !== 'unavailable' && last !== null && (blocked || (pending && last !== version));
-  const startup = blocked && !renewing ? startupCopy[surface][state] : null;
+  const startup = blocked && !renewing ? state === 'starting' && step || startupCopy[surface][state] : null;
   return { version, blocked, renewing, startup };
 }
 
