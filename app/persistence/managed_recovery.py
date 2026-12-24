@@ -11,6 +11,9 @@ from app.persistence.private_files import PrivateFileSecurityError, reject_path_
 from app.persistence.retention import MANAGED_RECOVERY_MAX_DAYS
 
 _MIGRATION_BACKUP_TIME = re.compile(r"\.(?P<stamp>\d{8}T\d{12}Z)-[0-9a-f]{8}\.bak$")
+_SET_ASIDE_STORE = re.compile(
+    r"\.(?:projections|analytics-projections)\.sqlite3\.[0-9a-f]{32}\.quarantine(?:-wal|-shm)?"
+)
 
 
 def _aware(value: datetime) -> datetime:
@@ -53,12 +56,34 @@ def managed_recovery_is_current(
     return created_at >= _aware(now) - timedelta(days=max_age_days)
 
 
+def migration_backups_dir(root: Path, filename: str) -> Path:
+    return root / ("projection-backups" if filename == "projections.sqlite3" else "backups")
+
+
 def prune_unfinished_migration_backups(directory: Path, store_name: str) -> None:
     """Remove a store's unpublished backups during exclusively owned startup."""
     pattern = re.compile(
         rf"{re.escape(store_name)}\.schema-v(?:0|[1-9][0-9]*)-to-v[1-9][0-9]*\."
         r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{8}\.bak\.tmp(?:-wal|-shm|-journal)?"
     )
+    _remove_plain_files(directory, pattern)
+
+
+def is_set_aside_store(name: str) -> bool:
+    return _SET_ASIDE_STORE.fullmatch(name) is not None
+
+
+def has_set_aside_store(directory: Path) -> bool:
+    return any(is_set_aside_store(entry.name) for entry in directory.iterdir())
+
+
+def remove_set_aside_stores(directory: Path) -> None:
+    """Remove unusable inbox and analysis files. They hold message content that nothing reads again."""
+    _remove_plain_files(directory, _SET_ASIDE_STORE)
+
+
+def _remove_plain_files(directory: Path, pattern: re.Pattern[str]) -> None:
+    """Remove the matching files. One that is in use stays for the next sweep."""
     try:
         entries = list(reject_path_aliases(directory).iterdir())
     except (OSError, PrivateFileSecurityError):

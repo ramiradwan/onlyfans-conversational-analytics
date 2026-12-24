@@ -1,9 +1,11 @@
 """Synthetic findings across canonical deletion, durable cleanup and retries."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from uuid import uuid4
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import os
 import shutil
@@ -13,6 +15,9 @@ import pytest
 from app.analytics import nlp_erasure, sqlite_projection_store as storage
 from app.analytics.nlp_erasure import FindingsErasure
 from app.analytics.database import ProjectionsDatabase
+from app.analytics.factory import create_analytics_stores
+from app.analytics.nlp_findings_store import FindingsStore
+from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
 from app.analytics.opaque_refs import account_ref, message_ref
 from app.analytics.validation_receipt import content_stamp
@@ -20,8 +25,10 @@ from app.core import lifecycle_receipts
 from app.persistence import sqlite_api
 from app.persistence.database import _TrackedConnection
 from app.persistence.deletion_operations import ManagedDeletionOperations
+from app.persistence.factory import open_bridge_repositories
 from app.persistence.retention import CreatorVaultRetention
 from app.services.derived_deletion import DerivedDeletionService
+from app.services.retention_maintenance import RetentionMaintenance
 from tests.analytics_coverage_fixture import seed_coverage
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cleanup, cold_equal, insert_message, make_fixture
 from tests.test_append_materialization_work import _assert_bindings
@@ -137,6 +144,70 @@ async def test_account_erasure_requires_both_receipts_and_preserves_baseline(fix
     r.findings.select(ACCOUNT, profile)
     assert r.findings.state(ACCOUNT)["selection_epoch"] > 1
     assert (await service.finish(ACCOUNT, operation)).status == "complete"
+
+
+@pytest.mark.asyncio
+async def test_deletion_stays_open_while_an_unusable_file_remains(tmp_path, monkeypatch):
+    f = make_fixture(tmp_path, conversations=1, messages=2)
+    paths = [tmp_path / name for name in ("projections.sqlite3", "analytics-projections.sqlite3")]
+
+    def open_analysis():
+        stores = create_analytics_stores(
+            "sqlite", projections_path=paths[1], activation=f.repositories.projection_activation,
+            canonical_identity_reader=f.source.read_identity, retention_clock=lambda: f.clock.now, lazy=True)
+        stores.projections.ensure_ready()
+        f.stores = replace(stores, database=stores.projections.database)
+        f.pipeline = AnalyticsPipeline(f.source, projections=stores.projections, clock=lambda: f.clock.now)
+
+    open_analysis()
+    with f.repositories.database.transaction() as db:
+        db.execute("""INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,conversation_id,created_at)
+                      VALUES(?,1,'reseed',NULL,?)""", (ACCOUNT, NOW.isoformat()))
+
+    def pages():
+        f.repositories.projection.catch_up(ACCOUNT)
+        inbox = f.repositories.projection.window_snapshot(ACCOUNT)["conversations"]
+        summary = f.pipeline.project_account(ACCOUNT).artifact.projection
+        return len(inbox), summary.creator_metrics, summary.conversation_metrics
+
+    x, before = run_report(f), pages()
+    assert before[0] == 1
+    f.stores.projections.close()
+    for path in paths:
+        damaged = bytearray(path.read_bytes())
+        damaged[100:164] = b"x" * 64
+        path.write_bytes(damaged)
+    unlink = Path.unlink
+
+    def in_use(path, *args, **options):
+        if ".quarantine" in path.name:
+            raise PermissionError(13, "synthetic open handle")
+        unlink(path, *args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", in_use)
+        f.repositories = open_bridge_repositories(f.repositories.history, paths[0])
+        open_analysis()
+        assert pages() == before
+        with f.stores.projections.lifecycle_store() as store:
+            _, operations, service = resources(SimpleNamespace(**vars(f) | {"stores": SimpleNamespace(projections=store)}))
+        maintenance = RetentionMaintenance(f.repositories.database, managed_recovery_roots=(tmp_path,))
+        operation = delete_all(f)
+        await service.finish(ACCOUNT, operation)
+        maintenance.run_once()
+        await service.run_pending()
+        assert len(list(tmp_path.glob(".*.quarantine"))) == 2
+        assert operations.get(ACCOUNT, operation).status != "complete"
+        # Only the report of the deletion waits. No reader does.
+        assert not operations.fenced_accounts()
+        assert not f.repositories.database.projection_deletion_fenced(ACCOUNT)
+        assert pages()[0] == 0
+        FindingsStore(f.stores.projections.database, source=f.source).select(ACCOUNT, x.profile)
+    maintenance.run_once()
+    assert not list(tmp_path.glob(".*.quarantine*"))
+    await service.run_pending()
+    assert operations.get(ACCOUNT, operation).status == "complete"
+    cleanup(f)
 
 
 @pytest.mark.asyncio

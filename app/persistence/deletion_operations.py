@@ -8,6 +8,7 @@ import hashlib
 import json
 
 from app.persistence.database import CanonicalSQLite, PROJECTION_DELETION_PENDING_SQL
+from app.persistence.managed_recovery import has_set_aside_store
 
 DeletionStatus = Literal["pending", "incomplete", "complete"]
 
@@ -120,12 +121,13 @@ class ManagedDeletionOperations:
                 and work["completed_at"] is not None
                 and ack is not None
             )
-            if ready:
+            # Readers use the new store meanwhile, but an unusable store's old file can still hold the content.
+            if ready and (row["status"] == "complete" or not has_set_aside_store(self.database.path.parent)):
                 connection.execute(
                     "UPDATE managed_deletion_operations SET status='complete',last_error_code=NULL,updated_at=? WHERE operation_id=?",
                     (str(work["completed_at"]), operation_id),
                 )
-            elif row["status"] == "complete":
+            elif not ready and row["status"] == "complete":
                 connection.execute(
                     "UPDATE managed_deletion_operations SET status='incomplete',last_error_code='derived_receipt_missing' WHERE operation_id=?",
                     (operation_id,),

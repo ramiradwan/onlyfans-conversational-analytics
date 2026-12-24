@@ -519,8 +519,7 @@ def test_restart_requires_verification(fixture, monkeypatch, tmp_path, fault):
         reopened.close()
 
 
-def test_fact_page_damage_refuses_startup(fixture, monkeypatch):
-    from app.analytics.errors import ProjectionStorageUnavailable
+def test_fact_page_damage_makes_the_store_again(fixture, monkeypatch):
     from app.persistence.migrations import MigrationRunner
 
     fixture.pipeline.project_account(ACCOUNT)
@@ -536,12 +535,19 @@ def test_fact_page_damage_refuses_startup(fixture, monkeypatch):
         original = data.read(2)
         data.seek(-2, 1)
         data.write(bytes(x ^ 0x55 for x in original))
+    damaged = path.read_bytes()[(page - 1) * size:page * size]
     check = Mock(wraps=MigrationRunner._validate_database)
     monkeypatch.setattr(MigrationRunner, '_validate_database', staticmethod(check))
-    with pytest.raises(ProjectionStorageUnavailable):
-        _restart(fixture, monkeypatch)
-    check.assert_called_once()
-    assert not list(path.parent.glob('*.quarantine*'))
+    reopened, _ = _restart(fixture, monkeypatch)
+    try:
+        # One check finds the damage, the other one admits the new file.
+        assert check.call_count == 2
+        assert reopened.get(ACCOUNT) is None
+        with reopened.database.read() as db:
+            assert not db.execute("SELECT 1 FROM analysis_messages").fetchone()
+        assert damaged not in path.read_bytes()
+    finally:
+        reopened.close()
 
 
 @pytest.mark.parametrize("reason", ["copy", "restore", "missing", "damaged"])

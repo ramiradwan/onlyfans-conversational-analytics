@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Literal
 from dotenv import dotenv_values
 
 from app.core.runtime_paths import runtime_data_directory
+from app.persistence.managed_recovery import is_set_aside_store
 from app.persistence.migrations import InstallationMigrationLock, MigrationLockError
 from app.persistence.private_files import PrivateFileSecurityError, private_file_identity, reject_path_aliases
 from app.security.local_data_key import MASTER_KEY_FILENAME, LocalDataKeyError, database_key
@@ -100,7 +101,8 @@ def inspect_retained_state(root: Path) -> RetainedState:
             if base in DATABASES:
                 if not entry.is_file() or base not in present:
                     raise StartupRefused("retained_database_layout_invalid")
-            elif entry.name.endswith((".sqlite3", ".sqlite", ".db", "-wal", "-shm")):
+            elif (entry.name.endswith((".sqlite3", ".sqlite", ".db", "-wal", "-shm"))
+                    and not is_set_aside_store(entry.name)):
                 raise StartupRefused("retained_database_layout_invalid")
         configured = "runtime.env" in names
         key_present = MASTER_KEY_FILENAME in names

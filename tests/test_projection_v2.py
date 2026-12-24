@@ -12,10 +12,11 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
+from app.persistence.factory import CanonicalRepositories, create_canonical_repositories, open_bridge_repositories
 from app.persistence.history import (
     CONVERSATION_BATCH_SIZE,
     PROJECTION_BATCH_SIZE,
+    ProjectionReplayPending,
     ProjectionRepository,
     StreamKey,
 )
@@ -30,6 +31,7 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 
 
 ACCOUNT = "projection-account"
+OTHER_ACCOUNT = "projection-account-2"
 INSTALLATION = UUID("20000000-0000-4000-8000-000000000002")
 STREAM = UUID("30000000-0000-4000-8000-000000000002")
 CONNECTION = "10000000-0000-4000-8000-000000000002"
@@ -1156,9 +1158,87 @@ def test_schema_drifted_projection_db_is_quarantined_and_rebuilt(tmp_path) -> No
     assert not projection_path.read_bytes().startswith(b"SQLite format 3\x00")
     with rebuilt.database.read() as connection:
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    quarantined = list(tmp_path.glob(".projections.sqlite3.*.quarantine"))
-    assert len(quarantined) == 1
+    assert not list(tmp_path.glob("*.quarantine*"))
     assert rebuilt.state(ACCOUNT)["status"] in {"unavailable", "current", "pending"}
+
+
+@pytest.fixture
+def lost_inbox(tmp_path, monkeypatch):
+    """Two accounts without pending work, and an inbox file made again. Lists each full rebuild by its account."""
+    before = create_canonical_repositories("memory")
+    shown, rebuilt, finish = {}, [], ProjectionRepository._materialize_standby
+    for account in (ACCOUNT, OTHER_ACCOUNT):
+        commit_seed(before, messages=[raw_message("message-1")], account_id=account)
+        assert before.projection.catch_up(account) is not None
+        shown[account] = before.projection.window_snapshot(account)["conversations"]
+    assert before.projection.pending_accounts() == []
+
+    def observe(projection, connection, account, slot):
+        rebuilt.append(account)
+        finish(projection, connection, account, slot)
+
+    monkeypatch.setattr(ProjectionRepository, "_materialize_standby", observe)
+    yield open_bridge_repositories(before.history, tmp_path / "projections.sqlite3"), shown, rebuilt
+
+
+@pytest.mark.parametrize("moment", ["whole", "process-end", "stale-snapshot"])
+def test_lost_inbox_is_rebuilt_once_from_completed_work(lost_inbox, monkeypatch, moment) -> None:
+    repositories, shown, rebuilt = lost_inbox
+    projection = repositories.projection
+    with pytest.raises(ProjectionReplayPending):
+        projection.window_snapshot(ACCOUNT)
+    if moment == "process-end":
+        def end(*args, **options):
+            raise SystemExit
+
+        with monkeypatch.context() as patch, pytest.raises(SystemExit):
+            patch.setattr(projection, "_activate_committed_projection", end)
+            projection.catch_up(ACCOUNT)
+    elif moment == "stale-snapshot":
+        # Another run activates its result between this run's snapshot and its read of the slots.
+        read = projection.database.read
+
+        def overtaken():
+            monkeypatch.setattr(projection.database, "read", read)
+            assert projection.catch_up(ACCOUNT) is not None
+            return read()
+
+        monkeypatch.setattr(projection.database, "read", overtaken)
+    window = catch_up_window(projection)
+    assert window is not None and window["conversations"] == shown[ACCOUNT] != []
+    assert projection.catch_up(ACCOUNT) is None and rebuilt == [ACCOUNT]
+    with repositories.database.read() as connection:
+        activated = connection.execute(
+            """SELECT generation_id FROM projection_activation_intents JOIN account_heads USING(creator_account_id)
+               WHERE creator_account_id=? AND state='activated' AND activated_view_revision=view_revision""",
+            (ACCOUNT,),
+        ).fetchall()
+    generation = projection.active_generation(ACCOUNT)
+    assert generation is not None and [row[0] for row in activated] == [generation["generation_id"]]
+
+
+def test_open_page_receives_the_rebuilt_inbox_of_its_account(lost_inbox) -> None:
+    repositories, shown, rebuilt = lost_inbox
+    manager = InMemoryTransportManager(repositories)
+
+    async def exercise() -> None:
+        for count, account in enumerate((ACCOUNT, OTHER_ACCOUNT), start=1):
+            sent: list[dict] = []
+            await manager.bind_bridge(
+                _RecordingBridge(sent),
+                principal_id="principal",
+                creator_account_id=account,
+                bridge_session_id=uuid4(),
+            )
+            assert "state.snapshot" not in [message["type"] for message in sent]
+            work = manager.schedule_projection(account)
+            assert manager.schedule_projection(account) is work
+            await work
+            [snapshot] = [message["payload"] for message in sent if message["type"] == "state.snapshot"]
+            assert snapshot["conversations"] == shown[account]
+            assert rebuilt == [ACCOUNT, OTHER_ACCOUNT][:count]
+
+    asyncio.run(exercise())
 
 
 def run_scale_qualification(message_count: int) -> tuple[int, int, float]:

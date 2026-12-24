@@ -24,6 +24,7 @@ from app.persistence.database import (
     SQLiteFileChangedError,
     observing_damage,
 )
+from app.persistence.managed_recovery import migration_backups_dir, remove_set_aside_stores
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.persistence.message_observations import observe_message, observe_snapshot
 from app.persistence.catchup import CatchupLedger, CatchupEvidenceError
@@ -1876,7 +1877,8 @@ def _quarantine_projection_files(path: Path) -> None:
     """
     nonce = uuid4().hex
     with LocalSQLite.exclusive_lifecycle(path) as target:
-        for suffix in ("", "-wal", "-shm"):
+        # A start can judge the file without its sidecars, but not the sidecars without their file.
+        for suffix in ("-wal", "-shm", ""):
             source = Path(f"{target}{suffix}")
             if source.exists():
                 os.replace(
@@ -2051,7 +2053,7 @@ class ProjectionRepository:
                 database,
                 migrations_dir=migrations_dir,
                 lock_path=database.path.parent / ".projection-migration.lock",
-                backups_dir=database.path.parent / "projection-backups",
+                backups_dir=migration_backups_dir(database.path.parent, "projections.sqlite3"),
             ).run()
             return database
 
@@ -2059,11 +2061,12 @@ class ProjectionRepository:
             database = _open()
         except (sqlite3.DatabaseError, MigrationChecksumError):
             # The read model is rebuildable derived state. Quarantine an
-            # unreadable or schema-drifted file and recreate it empty; canonical
-            # catch-up repopulates it. Canonical corruption is never recovered
-            # this way.
+            # unreadable or schema-drifted file, recreate it empty and remove the
+            # old one; canonical catch-up repopulates it. Canonical corruption is
+            # never recovered this way.
             _quarantine_projection_files(Path(path))
             database = _open()
+            remove_set_aside_stores(database.path.parent)
         return database
 
     def reset(self) -> None:
@@ -2801,6 +2804,9 @@ class ProjectionRepository:
                 None,
             )
 
+            if target_revision is None and activated is not None and active_projection is None:
+                # Completed work was lost with the inbox file that held its result.
+                target_revision = int(head[0])
             recovery_target = target_revision if target_revision is not None else pending_target
             keyed = canonical_connection.execute("PRAGMA user_version").fetchone()[0] >= 33
             erasure = self.canonical.database.projection_deletion_pending_in(canonical_connection, account_id)

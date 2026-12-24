@@ -27,7 +27,8 @@ from app.analytics.sqlite_projection_store import (
     VerifiedProjectionOpenError,
 )
 from app.persistence.database import LocalSQLite, SQLiteConfigurationError, SQLiteFileChangedError, mark_damaged
-from app.persistence.migrations import MigrationFileChangedError, MigrationIntegrityError
+from app.persistence.managed_recovery import remove_set_aside_stores
+from app.persistence.migrations import MigrationFileChangedError, MigrationIntegrityError, is_unreadable
 from app.persistence.private_files import (
     PrivateFileSecurityError,
     apply_private_file_security,
@@ -47,12 +48,9 @@ _UNOBSERVED_FILE_IDENTITY = object()
 def _integrity_failure(error: Exception) -> bool:
     if isinstance(error, (VerifiedProjectionOpenError, GraphRetirementUpgradeError)) and isinstance(error.__cause__, Exception):
         return _integrity_failure(error.__cause__)
-    if isinstance(error, (MigrationIntegrityError, ProjectionValidationError, GraphReferentialIntegrityError)):
-        return True
-    if isinstance(error, sqlite3.DatabaseError):
-        code = getattr(error, "sqlite_errorcode", None)
-        return code is not None and (code & 0xFF) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
-    return False
+    return is_unreadable(error) or isinstance(
+        error, (MigrationIntegrityError, ProjectionValidationError, GraphReferentialIntegrityError),
+    )
 
 
 def _requires_quarantine(error: Exception) -> bool:
@@ -245,7 +243,7 @@ class LazySQLiteAnalyticsProjectionStore:
                 except Exception as error:
                     self._open_failed = True
                     if self._startup_validation_required:
-                        if _integrity_failure(error):
+                        if _integrity_failure(error) and not is_unreadable(error):
                             self._initial_validation_failed = True
                             raise ProjectionStorageUnavailable() from None
                         if isinstance(error, GraphRetirementUpgradeError):
@@ -272,6 +270,7 @@ class LazySQLiteAnalyticsProjectionStore:
             self._failure_count = 0
             self._next_retry_at = 0.0
             self._recovery_count += 1
+            remove_set_aside_stores(self.path.parent)
 
     @contextmanager
     def _startup_open_lock(self):
@@ -677,7 +676,8 @@ class LazySQLiteAnalyticsProjectionStore:
                 raise SQLiteConfigurationError("projection_storage_in_use")
             nonce = uuid4().hex
             moved = False
-            for suffix in ("", "-wal", "-shm"):
+            # A start can judge the file without its sidecars, but not the sidecars without their file.
+            for suffix in ("-wal", "-shm", ""):
                 source = Path(f"{self.path}{suffix}")
                 if not source.exists():
                     continue

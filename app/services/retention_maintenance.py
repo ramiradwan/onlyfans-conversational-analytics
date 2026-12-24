@@ -11,7 +11,11 @@ from typing import Callable, Iterable
 
 from app.core.config import settings
 from app.persistence.database import CanonicalSQLite
-from app.persistence.managed_recovery import prune_managed_recovery_files
+from app.persistence.managed_recovery import (
+    migration_backups_dir,
+    prune_managed_recovery_files,
+    remove_set_aside_stores,
+)
 from app.persistence.retention import CreatorVaultRetention, utc_now
 
 
@@ -80,6 +84,7 @@ class RetentionMaintenance:
             if root in seen_roots:
                 continue
             seen_roots.add(root)
+            remove_set_aside_stores(root)
             removed_recovery_file_count += len(
                 prune_managed_recovery_files(root, now=observed_at)
             )
@@ -101,6 +106,8 @@ def _default_recovery_roots() -> tuple[Path, ...]:
     for database_path in database_paths:
         parent = Path(database_path).parent
         roots.extend((parent, parent / "backups"))
+    # The inbox keeps its migration backups in a folder of its own.
+    roots.append(migration_backups_dir(Path(settings.projection_database_path).parent, "projections.sqlite3"))
     return tuple(roots)
 
 

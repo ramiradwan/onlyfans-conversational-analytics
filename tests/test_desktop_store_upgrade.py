@@ -122,6 +122,10 @@ def test_oldest_stores_reach_the_newest_schema_of_their_owners(tmp_path, monkeyp
     admit(desktop)
     for store in STORES.values():
         _owner(store)(owned / store.filename)
+        if oldest == 0 and store.key_scope in ("projection", "analytics-projection"):
+            # A new one of these is left to its opener.
+            assert version(desktop, store) == 0
+            _owner(store)(desktop / store.filename)
         # An empty store cannot show a step that only existing rows need, so compare the runners too.
         assert used[desktop / store.filename] == used[owned / store.filename]
         assert version(desktop, store) == len(list(store.catalog.glob("*.sql")))
