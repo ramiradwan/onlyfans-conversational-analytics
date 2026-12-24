@@ -38,7 +38,7 @@ from tests import report_oracle
 from tests.continuous_analytics_fixture import ACCOUNT, content_identity, advance, cleanup, make_fixture
 from tests.test_history_kind_adoption import synthetic_kind
 from tests.test_knowledge_contributions import data as contribution_data
-from tests.test_knowledge_contributions import historical_insert, write_legacy_fixture
+from tests.test_knowledge_contributions import historical_insert, insert_compact_row, write_legacy_fixture
 from tests.test_nlp_processing_publication import ConformanceAdapter, FixtureDependencies, failed_response
 from tests.test_text_analysis_execution_authority import basis as authority_basis, make_authority_basis
 
@@ -2834,14 +2834,27 @@ def test_report_admission_rejects_an_extra_committed_child_or_record_byte(tmp_pa
 
 
 def _scale_seal(repository, template, profile, policy, source, sources, *, mentions_per_result=1):
+    """Write sealed rows directly. The report rebuild under test validates every one of them."""
+    import zlib
+
     from app.analytics.nlp_findings_store import source_binding
-    from app.models.knowledge_contributions import MemberIdentity, SourceMemberSpec, inventory_digest
+    from app.models.knowledge_contributions import SourceMemberSpec, inventory_digest, members_digest
+    from app.persistence.seal_integrity import SealDigestInput, SealMember, seal_digest
 
     refs, frames = [], {}
     component = profile.components[0]
     profile_bytes = canonical_bytes(profile)
     profile_digest, component_digest = profile.identity_digest(), component.identity_digest()
     identity = content_identity(source)
+    columns = ('job_id', *SealMember.model_fields, 'payload')
+    insert_results = f'INSERT INTO knowledge_results ({",".join(columns)}) VALUES ({",".join("?" for _ in columns)})'
+    with repository.database.transaction() as db:
+        # These guards compare each row with staged job rows. The fixture has none.
+        guards = [db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,)).fetchone()[0]
+                  for name in ('knowledge_seal_proof', 'knowledge_result_proof')]
+        db.execute('DROP TRIGGER knowledge_seal_proof')
+        db.execute('DROP TRIGGER knowledge_result_proof')
+        insert_compact_row(db, 'knowledge_result_profiles', dict(digest=profile_digest, document=profile_bytes))
     for chunk in range(0, len(sources), 2_000):
         with repository.database.transaction() as db:
             messages = []
@@ -2852,14 +2865,13 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
             members = [SourceMemberSpec(ordinal=i, location=message.location.model_dump(), source=source_binding(message),
                         source_revision=message.source_revision, text_sha256=_sha(message.text.encode()))
                        for i, message in enumerate(messages)]
-            job = str(uuid4())
+            job, created_at = str(uuid4()), repository.clock()
             spec = template.model_copy(update={'request_id': job, 'job_id': job, 'contribution_id': str(uuid4()),
                 'input': template.input.model_copy(update={'canonical_revision': identity.revision,
                     'canonical_content_sha256': identity.content_digest.removeprefix('sha256:'),
                     'inventory_sha256': inventory_digest(members), 'source_count': len(members)})})
-            repository.create_job_in(db, spec, members, profile_bytes=profile_bytes, policy=policy)
-            token = repository.claim_attempt_in(db, job, expected_fence=0, lease_seconds=120, policy=policy)
-            staged = []
+            fence, attempt = 1, str(uuid4())
+            results, sealed = [], []
             for member, message in zip(members, messages, strict=True):
                 spans = [(0, len(message.text))] if mentions_per_result == 1 else [
                     match.span() for match in re.finditer(r'\S+', message.text)
@@ -2867,31 +2879,47 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
                 assert len(spans) == mentions_per_result
                 mentions = tuple(dict(concept_id='concept.synthetic', span=dict(start=low, end=high))
                                  for low, high in spans)
-                tasks = [v2.StoredTask.model_validate(dict(source=member.source, profile_sha256=profile_digest,
+                tasks = tuple(dict(source=member.source, profile_sha256=profile_digest,
                     result=dict(component_id=component.component_id, component_sha256=component_digest,
                         text_sha256=member.text_sha256, payload=dict(task=binding.task,
                             outcome='assessed_no_match' if binding.task == 'message_topics' else 'assessed_findings',
                             coverage=dict(source_codepoints=len(message.text), examined=(dict(start=0,end=len(message.text)),), excluded=(), limits_reached=()),
-                            reason='none', findings=() if binding.task == 'message_topics' else mentions))))
-                         for binding in profile.bindings]
-                frame = canonical_bytes(v2.SubsetEnrichmentRecord.model_validate(dict(source=member.source, profile=profile,
-                    analyzed_at=message.sent_at.strftime('%Y-%m-%dT%H:%M:%SZ'), tasks=tuple(tasks))))
-                identity_row = MemberIdentity(ordinal=member.ordinal, source_member_sha256=record_digest(member),
-                    record_sha256=_sha(frame), producing_attempt_fence=token.attempt_fence,
-                    producing_job_attempt_id=token.job_attempt_id)
-                staged.append((job, member.ordinal, frame, canonical_bytes(identity_row),
-                               token.attempt_fence, token.job_attempt_id))
-            # Seed staging only. Commit validates every member and reads back the sealed frames.
-            db.executemany('INSERT INTO knowledge_members VALUES(?,?,?,?,?,?)', staged)
-            result = repository.commit_in(db, token, policy=policy, return_capture=True)
-            manifest = result.manifest
-            for saved in result.capture.seal.members:
-                member = saved.source
-                frames[member.location.message_id] = (member.source, manifest.contribution_id,
-                                                       _sha(saved.frame), len(saved.frame))
+                            reason='none', findings=() if binding.task == 'message_topics' else mentions)))
+                         for binding in profile.bindings)
+                frame = canonical_bytes(v2.ReferencedEnrichmentRecord(schema_version='nlp-result.v4', source=member.source,
+                    profile_sha256=profile_digest, analyzed_at=message.sent_at.strftime('%Y-%m-%dT%H:%M:%SZ'), tasks=tasks))
+                saved = SealMember(ordinal=member.ordinal, source_member_sha256=record_digest(member),
+                    record_sha256=_sha(frame), producing_attempt_fence=fence, producing_job_attempt_id=attempt,
+                    creator_account_id=spec.creator_account_id,
+                    conversation_id=member.location.conversation_id, message_id=member.location.message_id,
+                    participant_id=message.sender_id, source_ref=member.source.source_ref,
+                    source_version=member.source.source_version, source_revision=member.source_revision,
+                    text_sha256=member.text_sha256)
+                results.append((job, *(getattr(saved, name) for name in SealMember.model_fields), frame))
+                sealed.append(saved)
+                frames[saved.message_id] = (member.source, spec.contribution_id, saved.record_sha256, len(frame))
+            manifest = ContributionManifest(contribution_id=spec.contribution_id, job_id=job,
+                attempt_fence=fence, job_attempt_id=attempt, scope_sha256=record_digest(spec),
+                member_count=len(sealed), ordered_members_sha256=members_digest(sealed), profile_sha256=profile_digest,
+                authorization_epoch=policy.authorization_epoch.value,
+                source_valid_until=min(message.sent_at.timestamp() for message in messages) + RETENTION_SECONDS)
+            seal = SealDigestInput(job_id=job, contribution_id=spec.contribution_id, installation_id=spec.installation_id,
+                organization_id=spec.organization_id, creator_account_id=spec.creator_account_id,
+                account_ref=account_ref(spec.creator_account_id), spec_sha256=manifest.scope_sha256,
+                profile_sha256=profile_digest, authorization_epoch=manifest.authorization_epoch,
+                sealing_attempt_fence=fence, sealing_job_attempt_id=attempt,
+                member_count=len(sealed), manifest_sha256=record_digest(manifest),
+                source_valid_until=manifest.source_valid_until, created_at=created_at,
+                sealed_at=repository.clock(), members=tuple(sealed))
+            insert_compact_row(db, 'knowledge_seals', dict(seal.model_dump(exclude={'members'}),
+                spec_z=zlib.compress(canonical_bytes(spec)), seal_sha256=seal_digest(seal)))
+            db.executemany(insert_results, results)
         refs.append((manifest.contribution_id, record_digest(manifest)))
         if (chunk + len(members)) % 10_000 == 0:
             print(f'sealed_members={chunk + len(members)}', flush=True)
+    with repository.database.transaction() as db:
+        for guard in guards:
+            db.execute(guard)
     return tuple(refs), frames
 
 
