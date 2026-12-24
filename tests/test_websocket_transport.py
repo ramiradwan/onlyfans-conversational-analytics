@@ -722,9 +722,63 @@ def test_startup_sends_only_one_system_baseline():
         hello = fixture("bridge.hello")
         hello["payload"]["capabilities"].extend(["bridge.lifetime", "companion.checkpoint", "startup.ready"])
         socket.send_json(hello)
-        assert [socket.receive_json()["type"] for _ in range(6)] == [
-            "bridge.session", "system.state", "state.snapshot", "presence.state", "agent.state", "companion.state",
-        ]
+        frames = [socket.receive_json()["type"] for _ in range(6)]
+        assert frames[:2] == ["bridge.session", "state.snapshot"]
+        # The startup states come beside the other frames, whenever they are known.
+        assert sorted(frames[2:]) == ["agent.state", "companion.state", "presence.state", "system.state"]
+
+
+@pytest.fixture
+def summary_question(monkeypatch):
+    """Pending analysis work and an open question about the saved Summary, answered by the test."""
+    from concurrent.futures import Future
+    from threading import Timer
+    from types import SimpleNamespace
+
+    answer = Future()
+    # A step that waits for the answer goes on after this and fails.
+    watchdog = Timer(TEST_WAIT_SECONDS, answer.set_result, (False,))
+    monkeypatch.setattr(app.state, "analytics_scheduler", SimpleNamespace(
+        closed=False, startup_readiness=lambda account: "starting",
+        check_state=lambda ask: asyncio.wrap_future(answer)), raising=False)
+    watchdog.start()
+    yield answer
+    watchdog.cancel()
+    watchdog.join()
+
+
+def test_an_opening_page_hears_of_the_inbox_before_the_summary_is_answered(summary_question):
+    with TestClient(app) as client:
+        states = client.get("/api/v1/startup/readiness", params={"opening": "true"}).json()
+        states.pop("removals")
+        assert not summary_question.done(), "the inbox waited for the analysis"
+        # Only the answer tells the state of the analysis, so the connection brings it.
+        assert states == dict(inbox="ready", findings="ready")
+
+
+def test_a_new_connection_gets_its_list_before_the_summary_is_answered(summary_question):
+    with TestClient(app) as client, client.websocket_connect("/ws/bridge") as socket:
+        hello = fixture("bridge.hello")
+        hello["payload"]["capabilities"].extend(
+            ["bridge.lifetime", "companion.checkpoint", "startup.ready", "inbox.window"])
+        socket.send_json(hello)
+        session, *frames = [socket.receive_json() for _ in range(5)]
+        assert not summary_question.done(), "the list waited for the analysis"
+        assert [frame["type"] for frame in frames] == [
+            "state.snapshot", "presence.state", "agent.state", "companion.state"]
+        resync = fixture("state.resync")
+        resync["payload"].update(
+            connection_id=session["payload"]["connection_id"], creator_account_id=DEV_ACCOUNT_ID,
+            bridge_session_id=hello["payload"]["bridge_session_id"], reason="window",
+            window=dict(selected=None, start="00"))
+        socket.send_json(resync)
+        # Turning a page of the list does not wait either.
+        window = socket.receive_json()
+        assert (window["type"], window["correlation_id"]) == ("state.snapshot", resync["message_id"])
+        assert not summary_question.done(), "the next page of the list waited for the analysis"
+        summary_question.set_result(True)
+        startup = socket.receive_json()["payload"]["startup"]
+        assert (startup["inbox"], startup["analytics"]) == ("ready", "ready")
 
 
 def test_inbox_query_is_negotiated_and_scoped_to_the_current_bridge(monkeypatch):
@@ -956,7 +1010,6 @@ async def test_a_repeated_answer_is_asked_again_without_another_change(tmp_path)
 
     async def read(account, last):
         waits.append(last.pop("wait", None))
-        # The first two reads come from the baseline and from the start of the watcher.
         if len(waits) < 5:
             # The even reads repeat the yes of the read before.
             last.update(ready=(len(waits) + 1) // 2, wait=.01)
@@ -1336,28 +1389,23 @@ async def test_publication_wake_and_repair_are_independent_and_scoped(tmp_path):
     binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
         bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready", "analytics.heads"])
     binding.marker = "boot.scope"
-    baseline = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    samples, delivered = [], []
+    delivered = []
 
     def sample(known):
         delivered.append(known)
-        samples.append(dict(heads))
-        if len(samples) == 2:
-            loop.call_soon_threadsafe(baseline.set)
-        return samples[-1]
+        return dict(heads)
 
     socket.state.publication_reader = sample
     socket.state.publication_path = db.path
     try:
         await manager.watch_startup(binding, AsyncMock(return_value=dict(inbox="starting", findings="ready", analytics="ready")))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
-        await asyncio.wait_for(baseline.wait(), TEST_WAIT_SECONDS)
-        assert delivered[:2] == [None, heads]
+        first = dict(heads)
         heads["findings"] = "f2"
         with db.transaction() as conn:
             conn.execute("UPDATE projection_store_identity SET schema_identity=schema_identity")
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
+        assert delivered[:2] == [None, first]
         heads["metrics"] = "m2"
         await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
@@ -1512,16 +1560,11 @@ async def test_storage_wake_and_repair_follow_canonical_commits(tmp_path):
     binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
         bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready", "analytics.heads", "storage.heads"])
     binding.marker = "boot.scope"
-    baseline = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    samples, delivered = [], []
+    delivered = []
 
     def sample(known):
         delivered.append(known)
-        samples.append(dict(heads))
-        if len(samples) == 2:
-            loop.call_soon_threadsafe(baseline.set)
-        return samples[-1]
+        return dict(heads)
 
     socket.state.publication_reader = lambda known: None
     socket.state.storage_reader = sample
@@ -1529,12 +1572,14 @@ async def test_storage_wake_and_repair_follow_canonical_commits(tmp_path):
     try:
         await manager.watch_startup(binding, AsyncMock(return_value=dict(inbox="ready", findings="ready", analytics="ready")))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
-        await asyncio.wait_for(baseline.wait(), TEST_WAIT_SECONDS)
-        assert delivered[:2] == [None, heads]
+        # An inbox that is open by the first reading also brings the list.
+        await wait_for_test_state(lambda: binding.data_revision is not None)
+        first = dict(heads)
         heads["vault"] = "f2"
         with manager.canonical_database.transaction() as conn:
             conn.execute("INSERT OR IGNORE INTO account_heads(creator_account_id,updated_at) VALUES(?,?)", ("scope", "now"))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
+        assert delivered[:2] == [None, first]
         # A repair repeats the latest state even if the previous update arrived.
         heads["history"] = "m2"
         with manager.canonical_database.transaction() as conn:
@@ -1542,7 +1587,7 @@ async def test_storage_wake_and_repair_follow_canonical_commits(tmp_path):
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
         await asyncio.wait_for(repaired.wait(), TEST_WAIT_SECONDS)
-        assert frames.get_nowait() == heads
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         assert delivered[-1] is None
         assert frames.empty()
     finally:
@@ -1637,11 +1682,11 @@ async def test_pairing_checkpoint_precedes_slow_system_repair(previous):
     binding.pairing_revision = previous
     repaired = []
 
-    async def refresh(force):
-        repaired.append(force)
+    def repair():
+        repaired.append(True)
         assert [frame["type"] for _, _, frame in events].count("companion.state") == 1
 
-    binding.refresh_system = refresh
+    binding.queue_system_repair = repair
     try:
         await manager._send_pairing_head(binding, 4, 1, manager._side_frames(DEV_ACCOUNT_ID), checkpoint=True)
         updates = [frame["payload"] for _, _, frame in events if frame["type"] == "companion.state"]

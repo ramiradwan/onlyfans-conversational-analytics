@@ -649,14 +649,16 @@ async def startup_readiness(
     request: Request,
     response: Response,
     policy: RuntimePolicy = Depends(get_authenticated_account_session),
+    opening: bool = False,
 ) -> dict[Literal["inbox", "findings", "analytics", "removals", "steps"], StartupStoreState | int | dict[str, str]]:
+    """A page that opens its connection needs only the inbox. The connection brings the state that is left out."""
     from app.api.security import bridge_binding
     account = account_bound_to_session(policy, None)
     if request.method == "HEAD":
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     response.headers["X-Bridge-Binding"] = bridge_binding(policy.identity)
     response.headers["Cache-Control"] = "no-store"
-    return await store_readiness(account)
+    return await store_readiness(account, opening=opening)
 
 
 def _store_states(account):
@@ -673,14 +675,14 @@ def _store_states(account):
     return {"inbox": bridge_store.readiness(account), "findings": findings, "analytics": analytics}, open_scheduler
 
 
-async def store_readiness(account, last=None):
+async def store_readiness(account, last=None, *, opening=False):
     """The states, and under `steps` the startup work that a starting store waits for."""
-    states = await _store_readiness(account, last)
+    states = await _store_readiness(account, last, opening)
     steps = startup_steps(states)
     return dict(states, steps=steps) if steps else states
 
 
-async def _store_readiness(account, last=None):
+async def _store_readiness(account, last=None, opening=False):
     """Pending or failed work leaves a saved analysis ready while it answers a summary read.
 
     A watcher passes one `last` dict for its connection. A deletion ends a ready state in it, so
@@ -744,6 +746,10 @@ async def _store_readiness(account, last=None):
         return states
     if scheduler is None:
         last.pop("ready", None)
+        return states
+    if opening:
+        # Only the question tells this state, and the inbox does not wait for it.
+        del states["analytics"]
         return states
     began = loop.time()
     if until > began:

@@ -1910,7 +1910,7 @@ async function removalFixture() {
   f.saved.conversations = ['alice', 'alice-second'];
   f.store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null), conversation('carol', 'Carol', AS_OF, null)]));
   const read = vi.fn((): Response | Promise<Response> => Response.json(f.saved));
-  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url.endsWith('/startup/readiness')
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url.includes('/startup/readiness')
     ? new Promise<Response>(() => {}) : init?.method === 'POST' ? f.evidence(init) : read());
   const stop = startReadiness(vi.fn(), 'scope');
   let analytics: 'ready' | 'starting' = 'ready';

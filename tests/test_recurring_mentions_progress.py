@@ -22,7 +22,7 @@ from tests.text_analysis_execution_fixture import (
     close_execution_fixture, command, execution_http_client, make_execution_fixture,
 )
 
-from tests.wait_support import TEST_WAIT_SECONDS
+from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 PATH = "/sample"
@@ -828,6 +828,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         binding.report = ProgressStream(socket.state.progress_reader, deliver, clock=lambda: 0)
         manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda account: {})
         await InMemoryTransportManager.watch_startup(manager, binding, ready)
+        await wait_for_test_state(lambda: sent)
         prior = socket.state.report_current
         assert sent == ["current"]
         revision = CreatorVaultRetention(canonical, clock=lambda: x.f.clock.now).delete_message(ACCOUNT, "a-customer")

@@ -698,6 +698,7 @@ async def connected(database, account):
         publication_reader=lambda known: connection.sampled() or dict(heads),
         storage_reader=lambda known: None)
     binding = SimpleNamespace(creator_account_id=account, marker="", model=None, report=None, watching=None,
+        data_revision=None,
         websocket=SimpleNamespace(state=connection.state))
     manager = SimpleNamespace(send_bridge=send, send_snapshot=AsyncMock(), schedule_projection=Mock(),
                               system_state_payload=lambda account: {}, canonical_database=database)
@@ -805,6 +806,7 @@ async def test_a_reconnect_tells_of_a_removal_after_the_state_of_the_last_frame(
         last = connection.payloads[1]["startup"]
         # The connection ends here, and the markers stay the same until the maintenance.
         async with connected(main.canonical_store.value.database, "first") as reconnected:
+            await reconnected.sent()
             now = reconnected.payloads[0]["startup"]
             assert now != last and (last["removals"], now["removals"]) == (0, 1)
 

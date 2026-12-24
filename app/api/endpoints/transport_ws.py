@@ -835,10 +835,11 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             },
             correlation_id=hello.message_id,
         )
+        # The list needs only the inbox. The startup states can wait for an answer about the analysis.
+        if bridge_store.readiness(account_id) == "ready":
+            await transport_manager.send_snapshot(binding)
         if marker and "startup.ready" in binding.capabilities:
             await transport_manager.watch_startup(binding, websocket.app.state.store_readiness)
-        elif bridge_store.readiness(account_id) == "ready":
-            await transport_manager.send_snapshot(binding)
         await transport_manager.watch_companion(binding, baseline=True)
         # A fresh bind (reload / deep-link) that lands while durable projection work
         # is still pending would otherwise be stranded on the stale bind-time
@@ -899,7 +900,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 reader = websocket.state.model_reader if stream == "model" else websocket.state.progress_reader
                 setattr(binding, stream, ProgressStream(reader, deliver) if message.payload.active else None)
                 if message.payload.active:
-                    await binding.refresh_system()
+                    binding.queue_system_repair()
                 continue
             if message.type == "inbox.search":
                 if not binding.marker or "inbox.search" not in binding.capabilities:
