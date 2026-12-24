@@ -389,7 +389,7 @@ class Opened:
         return {"entry": "served"}
 
 
-async def sign_in_entry(tmp_path, monkeypatch, *, seconds=0.1):
+async def sign_in_entry(tmp_path, monkeypatch, *, seconds=60):
     monkeypatch.setattr(helper_events, "BACKSTOP_SECONDS", seconds)
     setup = browser_setup.__wrapped__(tmp_path)
     coordinator, tasks, native, _ = setup
@@ -402,10 +402,21 @@ async def sign_in_entry(tmp_path, monkeypatch, *, seconds=0.1):
     return coordinator, tasks, native, task, browser, app
 
 
+def armed_backstop(tasks, task):
+    return tasks.helpers._backstops[task["task_id"]][1]
+
+
+async def fire(tasks, backstop):
+    """Run the backstop now, as if its time had passed, and wait for the read it starts."""
+    if not backstop.cancelled():
+        backstop._run()
+    await asyncio.wait_for(asyncio.gather(*tasks.helpers._expiring), TEST_WAIT_SECONDS)
+
+
 @pytest.mark.asyncio
 async def test_serving_an_open_sign_in_entry_starts_its_accepted_handoff_wait(tmp_path, monkeypatch):
     import httpx
-    coordinator, _, _, task, browser, app = await sign_in_entry(tmp_path, monkeypatch, seconds=60)
+    coordinator, _, _, task, browser, app = await sign_in_entry(tmp_path, monkeypatch)
     served = []
     coordinator.owner.entry_served = served.append
     try:
@@ -419,14 +430,14 @@ async def test_serving_an_open_sign_in_entry_starts_its_accepted_handoff_wait(tm
 @pytest.mark.asyncio
 async def test_a_served_sign_in_that_never_opens_shows_unavailable_and_ends_its_helper(tmp_path, monkeypatch):
     import httpx
-    coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path, monkeypatch)
+    coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path, monkeypatch, seconds=0.1)
     served = Served(BrowserTaskEventResponse(coordinator, browser, task_row(coordinator, browser), tasks.helpers)).start()
     try:
         await served.frame()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
             assert (await client.get("/api/v1/browser-tasks/payload", headers=headers(browser))).status_code == 200
         before = task_row(coordinator, browser)["state"]
-        event, value = await served.frame(timeout=0.3)
+        event, value = await served.frame(timeout=TEST_WAIT_SECONDS)
         assert (event, value) == ("browser-task-end", {"task_id": task["task_id"], "admission_generation": browser.generation})
         assert tasks.current_notices(native) == [{"task_id": task["task_id"], "reason": "unavailable"}]
         assert task_row(coordinator, browser)["state"] == before
@@ -441,10 +452,11 @@ async def test_a_refusal_reported_as_task_changed_gives_way_to_the_backstop_noti
     coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path, monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         assert (await client.get("/api/v1/browser-tasks/payload", headers=headers(browser))).status_code == 200
+        backstop = armed_backstop(tasks, task)
         # The helper of a refused attach reports task_changed and closes. The app shows nothing for it.
         assert (await client.post("/api/v1/browser-tasks/ended", json={"reason": "task_changed"},
                                   headers=headers(browser))).status_code == 200
-        await asyncio.sleep(0.3)
+        await fire(tasks, backstop)
     assert tasks.current_notices(native) == [{"task_id": task["task_id"], "reason": "unavailable"}]
 
 
@@ -454,9 +466,10 @@ async def test_a_shown_helper_notice_is_kept_when_the_backstop_fires(tmp_path, m
     coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path, monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         assert (await client.get("/api/v1/browser-tasks/payload", headers=headers(browser))).status_code == 200
+        backstop = armed_backstop(tasks, task)
         assert (await client.post("/api/v1/browser-tasks/ended", json={"reason": "needs_account"},
                                   headers=headers(browser))).status_code == 200
-        await asyncio.sleep(0.3)
+        await fire(tasks, backstop)
     assert tasks.current_notices(native) == [{"task_id": task["task_id"], "reason": "needs_account"}]
 
 
@@ -466,13 +479,14 @@ async def test_an_opened_popup_stops_the_backstop_and_a_late_one_changes_nothing
     coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path, monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         assert (await client.get("/api/v1/browser-tasks/payload", headers=headers(browser))).status_code == 200
+        backstop = armed_backstop(tasks, task)
         assert (await client.post("/api/v1/browser-tasks/opened", json={}, headers=headers(browser))).json() == {"state": "opened"}
-        await asyncio.sleep(0.3)
+        await fire(tasks, backstop)
         assert tasks.current_notices(native) == []
     coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path / "late", monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         assert (await client.get("/api/v1/browser-tasks/payload", headers=headers(browser))).status_code == 200
-        await asyncio.sleep(0.3)
+        await fire(tasks, armed_backstop(tasks, task))
         assert (await client.post("/api/v1/browser-tasks/opened", json={}, headers=headers(browser))).status_code == 200
         assert tasks.current_notices(native) == [{"task_id": task["task_id"], "reason": "unavailable"}]
 
@@ -483,15 +497,17 @@ async def test_the_backstop_of_a_settled_or_replaced_attempt_does_nothing(tmp_pa
     coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path, monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         assert (await client.get("/api/v1/browser-tasks/payload", headers=headers(browser))).status_code == 200
+        backstop = armed_backstop(tasks, task)
         tasks.complete(task["operation_id"])
-        await asyncio.sleep(0.3)
+        await fire(tasks, backstop)
     assert tasks.current_notices(native) == []
     coordinator, tasks, native, task, browser, app = await sign_in_entry(tmp_path / "replaced", monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         assert (await client.get("/api/v1/browser-tasks/payload", headers=headers(browser))).status_code == 200
+        backstop = armed_backstop(tasks, task)
         # Try again reissues the entry. The earlier generation's timer no longer speaks for the task.
         coordinator.admissions.reissue_task_entry(native.identifier, generation=native.generation, task_id=task["task_id"])
-        await asyncio.sleep(0.3)
+        await fire(tasks, backstop)
     assert tasks.current_notices(native) == []
 
 
