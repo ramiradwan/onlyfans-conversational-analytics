@@ -22,10 +22,11 @@ from app.persistence.history import (
     StreamKey,
 )
 from app.persistence.database import _TrackedConnection
-from app.persistence.retention import CreatorVaultRetention
+from app.persistence.retention import CreatorVaultRetention, due_until
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.transport.manager import InMemoryTransportManager
 
+from tests.analytics_fixture_clock import fixture_clock
 from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier('integration')]
@@ -67,6 +68,11 @@ def identity(
     if snapshot_id is not None:
         result["snapshot_id"] = str(snapshot_id)
     return result
+
+
+@pytest.fixture(autouse=True)
+def fixture_messages_are_not_due(monkeypatch):
+    monkeypatch.setattr("app.persistence.history.due_until", lambda days, now: due_until(days, fixture_clock()))
 
 
 def chat(chat_id: str) -> dict:

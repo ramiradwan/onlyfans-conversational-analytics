@@ -83,8 +83,8 @@ def test_export_excludes_records_expiring_between_sweeps(tmp_path: Path) -> None
     seed_message(db, sent_at=NOW)
     seed_message(db, message_id="surviving", chat_id="chat-2", sent_at=NOW + timedelta(hours=12))
     retention = CreatorVaultRetention(db, clock=lambda: NOW)
-    retention.set_policy(ACCOUNT, "finite", finite_horizon_days=1, creator_action_ref="test")
-    export = CreatorVaultExporter(db, clock=lambda: NOW + timedelta(days=1)).build(ACCOUNT)
+    retention.set_policy(ACCOUNT, "finite", finite_horizon_days=40, creator_action_ref="test")
+    export = CreatorVaultExporter(db, clock=lambda: NOW + timedelta(days=40)).build(ACCOUNT)
     assert [row["message_id"] for row in export.messages] == ["surviving"], "export included an expired record"
     assert [row["conversation_id"] for row in export.conversations] == ["chat-2"]
 

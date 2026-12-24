@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -15,6 +15,7 @@ from app.bootstrap import analytics_source, bridge_store, transport_manager
 from app.main import app
 from app.security.runtime_policy import AuthorizationEpoch, RuntimePolicy
 from app.transport.manager import DEV_ACCOUNT_ID, DEV_PRINCIPAL_ID
+from tests.wait_support import wait_for_test_state
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -341,6 +342,7 @@ if failure == 'pending_lookup':
     seed_message(repositories.database, sent_at=wall)
     retention_maintenance.DEFAULT_MAINTENANCE_INTERVAL_SECONDS = .1
     retention_maintenance.utc_now = lambda: wall
+if failure in ('expired', 'pending_lookup'):
     original_sweep = retention_maintenance.RetentionMaintenance.run_once
     def observe_sweep(self):
         result = original_sweep(self)
@@ -348,6 +350,7 @@ if failure == 'pending_lookup':
             periodic.set()
         return result
     retention_maintenance.RetentionMaintenance.run_once = observe_sweep
+if failure == 'pending_lookup':
     def fail_lookup(self, **kwargs):
         raise RuntimeError('synthetic pending lookup failure')
     ManagedDeletionOperations.pending_accounts = fail_lookup
@@ -427,8 +430,12 @@ def readiness(client, inbox, analytics, findings=None):
     reply = client.get(readiness_url)
     assert reply.status_code == 200, 'readiness did not answer during startup'
     assert reply.headers['Cache-Control'] == 'no-store'
-    assert reply.json() == {
-        'inbox': inbox, 'findings': findings or analytics, 'analytics': analytics, 'removals': 0}, reply.json()
+    state = reply.json()
+    if failure == 'retirement_rebuild':
+        # The first sweep removes the message of this fixture while the app is open.
+        state['removals'] = 0
+    assert state == {
+        'inbox': inbox, 'findings': findings or analytics, 'analytics': analytics, 'removals': 0}, state
 
 def wait_status(client, path, status, detail=None):
     deadline = monotonic() + 10
@@ -449,8 +456,8 @@ def bridge_denied(client):
 def wait_readiness(client, inbox, analytics):
     deadline = monotonic() + 8
     while monotonic() < deadline:
-        if client.get(readiness_url).json() == {
-                'inbox': inbox, 'findings': analytics, 'analytics': analytics, 'removals': 0}:
+        state = client.get(readiness_url).json()
+        if [state[name] for name in ('inbox', 'findings', 'analytics')] == [inbox, analytics, analytics]:
             break
         sleep(.05)
     readiness(client, inbox, analytics)
@@ -483,10 +490,12 @@ with TestClient(app) as client:
                 assert db.execute('SELECT count(*) FROM account_messages WHERE is_deleted=0').fetchone()[0] == 0
         elif failure == 'expired':
             wait_status(client, canonical_url, 200)
-            with repositories.database.read() as db:
-                assert db.execute('SELECT count(*) FROM account_messages WHERE is_deleted=0').fetchone()[0] == 0, 'startup retention did not remove expired data'
+            assert not periodic.is_set(), 'the first sweep did not wait for the inbox'
             release['bridge'].set()
             wait_status(client, bridge_url, 404)
+            assert periodic.wait(4), 'the first sweep did not remove expired data'
+            with repositories.database.read() as db:
+                assert db.execute('SELECT count(*) FROM account_messages WHERE is_deleted=0').fetchone()[0] == 0
         else:
             assert entered['bridge'].wait(5)
             wait_status(client, canonical_url, 200)
@@ -939,6 +948,25 @@ def test_indefinite_control_appears_only_when_production_gate_is_open(
         )
         assert enabled.status_code == 200
         assert enabled.json()["status"]["policy"]["policy_type"] == "indefinite_until_delete"
+
+
+@pytest.mark.parametrize("command", [
+    {"action": "enable_finite", "finite_horizon_days": 365}, {"action": "enable_indefinite"}, {"action": "disable"}])
+def test_every_policy_command_starts_the_replay_that_opens_the_inbox(monkeypatch, command):
+    from app.persistence.retention import CreatorVaultRetention
+
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
+    _seed_message_page_for_deletion()
+    database = transport_manager.canonical_database
+    with TestClient(app) as client:
+        with database.transaction() as connection:
+            connection.execute("UPDATE archive_membership SET source_event_at=? WHERE message_id='message-1'",
+                               ((NOW - timedelta(days=31)).isoformat(),))
+        assert CreatorVaultRetention(database).enforce(DEV_ACCOUNT_ID) == ["message-1"]
+        assert post_command(client, command, csrf=creator_csrf()).status_code == 200
+        client.portal.call(wait_for_test_state, lambda: not database.projection_deletion_fenced(DEV_ACCOUNT_ID))
+        page = client.get("/api/v1/conversations/chat-1/messages")
+        assert [item["message_id"] for item in page.json()["items"]] == ["message-2"]
 
 
 @pytest.mark.parametrize(

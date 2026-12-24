@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
 from app.persistence.history import StreamKey
-from app.persistence.retention import CreatorVaultRetention
+from app.persistence.retention import CreatorVaultRetention, due_until
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.transport.manager import (
     DEV_ACCOUNT_ID,
@@ -16,6 +16,8 @@ from app.transport.manager import (
 )
 
 import pytest
+
+from tests.analytics_fixture_clock import fixture_clock
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -26,6 +28,11 @@ REINSTALLATION = UUID("20000000-0000-4000-8000-000000000072")
 STREAM = UUID("30000000-0000-4000-8000-000000000071")
 REPAIR_STREAM = UUID("30000000-0000-4000-8000-000000000072")
 REINSTALL_STREAM = UUID("30000000-0000-4000-8000-000000000073")
+
+
+@pytest.fixture(autouse=True)
+def fixture_messages_are_not_due(monkeypatch):
+    monkeypatch.setattr("app.persistence.history.due_until", lambda days, now: due_until(days, fixture_clock()))
 
 
 def envelope(message_type: str, payload: dict):

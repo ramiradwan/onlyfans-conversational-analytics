@@ -23,7 +23,7 @@ from app.onboarding.admission_routes import GENERATION, authorize_desktop_passke
 from app.persistence.account_passkey import AccountPasskeyBindings
 from app.persistence.archive_export import CreatorVaultExporter
 from app.persistence.auth import AuthenticationStateError, SavedDataOwner, SQLiteAuthenticationStore
-from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
+from app.persistence.retention import RetentionPolicyError, account_kept_days, due_until
 from app.security.account_passkey_windows import WindowsHelloRefused
 from app.security.activation_gate import REQUIRED_GRANTS, current_activation
 from app.security.signed_objects import SignedObjectRejected
@@ -212,13 +212,18 @@ def _opened(request: Request, store: SQLiteAuthenticationStore):
         yield owner, connection
 
 
-def _enforce_retention(account: str) -> CreatorVaultRetention:
-    retention = creator_vault._retention()
+@contextmanager
+def _stored_policy():
     try:
-        retention.enforce(account)
+        yield creator_vault._retention()
     except RetentionPolicyError:
         raise HTTPException(409, "The stored retention policy is unavailable") from None
-    return retention
+
+
+def _enforce_retention(account: str) -> None:
+    # After an unfinished removal the readiness check that follows refuses.
+    with _stored_policy() as retention:
+        retention.enforce_within(account, 1)
 
 
 @router.post("/view")
@@ -226,15 +231,17 @@ def view(request: Request, after: str = Query("", max_length=2048),
          store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
     with _opened(request, store) as (owner, _):
         account = owner.creator_account_id
-        _enforce_retention(account)
-        with transport_manager.canonical_database.transaction(immediate=False) as db:
+        with _stored_policy() as retention, retention.database.transaction(immediate=False) as db:
+            # A sweep can take a while, so leave out what it has yet to remove.
+            due = due_until(account_kept_days(db, account), retention.now())
             rows = db.execute("""
                 SELECT m.message_id AS id, m.text, m.sent_at FROM account_messages m
                 JOIN archive_membership a USING(creator_account_id, message_id)
                 JOIN archive_policies p USING(creator_account_id)
                 WHERE m.creator_account_id=? AND m.is_deleted=0 AND a.vault_purpose=1
-                  AND p.vault_enabled=1 AND m.message_id>? ORDER BY m.message_id LIMIT 51
-            """, (account, after)).fetchall()
+                  AND p.vault_enabled=1 AND m.message_id>? AND retention_utc_us(m.sent_at)>?
+                ORDER BY m.message_id LIMIT 51
+            """, (account, after, due)).fetchall()
             head = _archive_head(db, account)
         from hashlib import sha256
         return {"revision": sha256(repr(head).encode()).hexdigest(), "messages": [dict(row) for row in rows[:50]],
@@ -244,8 +251,8 @@ def view(request: Request, after: str = Query("", max_length=2048),
 @router.post("/export")
 def export(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store)) -> JSONResponse:
     with _opened(request, store) as (owner, _):
-        retention = _enforce_retention(owner.creator_account_id)
-        archive = CreatorVaultExporter(retention.database, clock=retention.now).build(owner.creator_account_id)
+        with _stored_policy() as retention:
+            archive = CreatorVaultExporter(retention.database, clock=retention.now).build(owner.creator_account_id)
         return JSONResponse(archive.document(), headers={"Cache-Control": "no-store",
             "Content-Disposition": 'attachment; filename="creator-vault-export.json"'})
 

@@ -186,9 +186,7 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
 
     monkeypatch.setattr(DerivedDeletionService, "run_pending", observe_periodic_pass)
     stopped = asyncio.Event()
-    await retention_maintenance.start_default_retention_maintenance(
-        initial_sweep_applied=True, startup_cancel=stopped.is_set,
-    )
+    await retention_maintenance.start_default_retention_maintenance(startup_cancel=stopped.is_set)
     try:
         await asyncio.wait_for(periodic_pass.wait(), 10)
         assert not operations.fenced_accounts(), "periodic erasure did not finish startup work"

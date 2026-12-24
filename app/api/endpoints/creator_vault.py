@@ -299,6 +299,9 @@ async def apply_creator_vault_command(
 
     if command.action in {"delete_message", "delete_conversation", "delete_participant"}:
         await _finish_deletion(account_id, None, operations)
+    elif command.action in {"enable_finite", "enable_indefinite", "disable"}:
+        # A policy can remove messages, and it closes the inbox while an earlier removal waits for its replay.
+        transport_manager.schedule_projection(account_id)
 
     response.headers["Cache-Control"] = "no-store"
     return VaultCommandResponse(
@@ -345,9 +348,12 @@ def export_creator_vault(
 ) -> JSONResponse:
     require_creator(policy)
     assert policy.identity is not None
-    export = CreatorVaultExporter(transport_manager.canonical_database).build(
-        policy.identity.creator_account_id
-    )
+    try:
+        export = CreatorVaultExporter(transport_manager.canonical_database).build(
+            policy.identity.creator_account_id
+        )
+    except RetentionPolicyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     return JSONResponse(
         content=export.document(),
         headers={

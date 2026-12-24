@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Literal
 
 from app.core.config import settings
+from app.core.readiness import readiness_changed
 from app.persistence.database import CanonicalSQLite
 from app.persistence.managed_recovery import (
     migration_backups_dir,
@@ -23,6 +24,7 @@ from app.persistence.retention import CreatorVaultRetention, utc_now
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_MAINTENANCE_INTERVAL_SECONDS = 60.0
+FIRST_SWEEP_RETRY_SECONDS = 5.0
 MINIMUM_ERASURE_REST_SECONDS = 0.25
 SWEEP_TRANSACTION_SECONDS = 1.0
 SWEEP_REST_SECONDS = 0.15
@@ -34,6 +36,13 @@ class RetentionMaintenanceResult:
     accounts_checked: int
     expired_message_count: int
     removed_recovery_file_count: int
+    failed_account_count: int
+
+
+class FirstSweep:
+    """The state of the first sweep that is complete for every account."""
+
+    state: Literal["starting", "ready", "unavailable"] = "starting"
 
 
 class RetentionMaintenance:
@@ -76,11 +85,9 @@ class RetentionMaintenance:
             self.database,
             clock=self._clock,
         )
-        expired_message_count = 0
+        expired_message_count = failed_account_count = 0
         for account_id in account_ids:
             expired, finished = [], False
-            # A replay that starts between two transactions would be outdated by the next one.
-            sweep = self.database.unfinished_sweeps[account_id] = Event()
             try:
                 while not finished:
                     removed, finished = retention.enforce_within(
@@ -89,14 +96,15 @@ class RetentionMaintenance:
                     # A capture that waits to write tries again every tenth of a second.
                     if not finished and self._stopping.wait(SWEEP_REST_SECONDS):
                         break
-            finally:
-                del self.database.unfinished_sweeps[account_id]
-                sweep.set()
-                if expired and self._on_source_change is not None:
-                    try:
-                        self._on_source_change(account_id)
-                    except Exception:
-                        LOGGER.warning("retention_maintenance_event reason_code=source_notification_failed")
+            except Exception as error:
+                failed_account_count += 1
+                LOGGER.warning("retention_maintenance_event reason_code=account_enforcement_failed error_type=%s",
+                               type(error).__name__)
+            if expired and self._on_source_change is not None:
+                try:
+                    self._on_source_change(account_id)
+                except Exception:
+                    LOGGER.warning("retention_maintenance_event reason_code=source_notification_failed")
             expired_message_count += len(expired)
 
         removed_recovery_file_count = 0
@@ -106,14 +114,20 @@ class RetentionMaintenance:
                 continue
             seen_roots.add(root)
             remove_set_aside_stores(root)
-            removed_recovery_file_count += len(
-                prune_managed_recovery_files(root, now=observed_at)
-            )
+            try:
+                removed_recovery_file_count += len(
+                    prune_managed_recovery_files(root, now=observed_at)
+                )
+            except OSError as error:
+                # A backup that is in use stays for the next sweep.
+                LOGGER.warning("retention_maintenance_event reason_code=recovery_file_removal_failed error_type=%s",
+                               type(error).__name__)
 
         return RetentionMaintenanceResult(
             accounts_checked=len(account_ids),
             expired_message_count=expired_message_count,
             removed_recovery_file_count=removed_recovery_file_count,
+            failed_account_count=failed_account_count,
         )
 
 
@@ -149,15 +163,10 @@ async def _owned(awaitable):
     return await asyncio.shield(task)
 
 
-def apply_startup_retention(database: CanonicalSQLite) -> RetentionMaintenanceResult:
-    return RetentionMaintenance(database, managed_recovery_roots=_default_recovery_roots(),
-                                clock=utc_now).run_once()
-
-
-async def start_default_retention_maintenance(*, initial_sweep_applied: bool = False,
-                                              startup_cancel: Callable[[], bool] | None = None,
-                                              deletion_ready: Callable[[], bool] | None = None) -> asyncio.Task[None]:
-    """Run one fail-closed sweep, then keep bounded lifecycles enforced."""
+async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bool] | None = None,
+                                              deletion_ready: Callable[[], bool] | None = None,
+                                              first_sweep: FirstSweep | None = None) -> asyncio.Task[None]:
+    """Keep bounded lifecycles enforced and report the state of the first complete sweep."""
 
     global _DEFAULT_TASK
     if _DEFAULT_TASK is not None and not _DEFAULT_TASK.done():
@@ -225,15 +234,12 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
         request_rebuild=request_rebuild,
     )
 
-    # Startup does not become ready until current expiry obligations have been
-    # applied successfully. A persistence/schema failure must not be read as
-    # an empty retention authority.
-    if not initial_sweep_applied:
-        await _owned(asyncio.to_thread(maintenance.run_once))
     if startup_cancel is None:
+        if (await _owned(asyncio.to_thread(maintenance.run_once))).failed_account_count:
+            raise RuntimeError("retention_maintenance_sweep_incomplete")
         await _owned(deletions.run_pending())
 
-    expired = asyncio.Event()
+    expired, first_sweep = asyncio.Event(), first_sweep or FirstSweep()
 
     async def run_deletions() -> None:
         if deletion_ready is not None:
@@ -267,15 +273,26 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
     async def run() -> None:
         deletion_worker = asyncio.create_task(run_deletions(), name="retention-erasure")
         try:
+            # The inbox opens first. It leaves out what the sweep removes.
+            while startup_cancel is not None and bridge_store.value is None and not bridge_store.failed:
+                await asyncio.sleep(.05)
+            rest = DEFAULT_MAINTENANCE_INTERVAL_SECONDS if startup_cancel is None else 0
             while True:
-                await asyncio.sleep(DEFAULT_MAINTENANCE_INTERVAL_SECONDS)
+                await asyncio.sleep(rest)
+                complete = False
                 try:
-                    if (await _owned(asyncio.to_thread(maintenance.run_once))).expired_message_count:
+                    result = await _owned(asyncio.to_thread(maintenance.run_once))
+                    if result.expired_message_count:
                         expired.set()
+                    complete = not result.failed_account_count
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     LOGGER.exception("retention_maintenance_event reason_code=periodic_enforcement_failed")
+                if first_sweep.state != "ready":
+                    first_sweep.state = "ready" if complete else "unavailable"
+                    readiness_changed()
+                rest = DEFAULT_MAINTENANCE_INTERVAL_SECONDS if first_sweep.state == "ready" else FIRST_SWEEP_RETRY_SECONDS
         finally:
             stopping.set()
             deletion_worker.cancel()

@@ -96,7 +96,6 @@ async def check():
     canonical_store.value = SimpleNamespace(database=object())
     try:
         await start_default_retention_maintenance(
-            initial_sweep_applied=True,
             startup_cancel=lambda: False,
             deletion_ready=lambda: False,
         )
@@ -138,7 +137,6 @@ async def test_retained_inbox_opens_before_analytics_import(monkeypatch):
     deletions = Mock()
     deletions.pending_accounts.return_value = []
     monkeypatch.setattr(deletion_operations, "ManagedDeletionOperations", lambda db: deletions)
-    monkeypatch.setattr(retention_maintenance, "apply_startup_retention", Mock())
     monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
     manager = SimpleNamespace(projection=SimpleNamespace(pending_accounts=lambda: []),
                               start=AsyncMock(side_effect=lambda: order.append("inbox")))

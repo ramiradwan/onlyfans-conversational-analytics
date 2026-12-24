@@ -855,7 +855,7 @@ def test_pending_deletion_withholds_the_search_answer_until_it_ends(monkeypatch,
     with TestClient(app) as client:
         database = transport_manager.canonical_database
         monkeypatch.setattr(database, "_projection_deletion_fences", set())
-        monkeypatch.setattr(database, "_projection_deletions", Counter())
+        monkeypatch.setattr(database, "_projection_closures", Counter())
         commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID, chats=[chat("row-1")])
         transport_manager.projection.catch_up(DEV_ACCOUNT_ID)
 
@@ -880,7 +880,7 @@ def test_pending_deletion_withholds_the_search_answer_until_it_ends(monkeypatch,
             settle(1)
             # Only a periodic checkpoint may check the session during the wait.
             assert len(reads) == 1 and sum(checks) <= 1
-            database._projection_deletions[DEV_ACCOUNT_ID] += completed
+            database._projection_closures[DEV_ACCOUNT_ID] += completed
             database._projection_deletion_fences.discard(DEV_ACCOUNT_ID)
             settle(2)
             resync = fixture("state.resync")
