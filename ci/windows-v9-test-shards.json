@@ -314,6 +314,7 @@
     "tests/test_local_database_encryption.py": 8,
     "tests/test_lost_enrollment_evidence.py": 8,
     "tests/test_managed_recovery_publication.py": 2,
+    "tests/test_message_expiry.py": 7,
     "tests/test_message_observations.py": 3,
     "tests/test_msix_nlp_preparation.py": 8,
     "tests/test_msix_packaging.py": 8,
@@ -681,36 +682,34 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "eb6147e747760b62f654369860273959bb3d02c19489ff2400ee6d9454aa893a",
+    "inventory_sha256": "5eb89dff37131816f13c83fc1229596fbce8c1b70f693504e461d31cbedcef38",
     "changes": {
       "full": {
         "added": [
-          "tests/test_new_store_creation.py"
+          "tests/test_message_expiry.py"
         ],
         "removed": [],
         "modeled_load": {
           "1": 1348,
           "2": 3042,
           "3": 4534,
-          "4": 2210,
-          "5": 1275,
-          "6": 1343,
-          "7": 883,
+          "4": 2214,
+          "5": 1296,
+          "6": 1347,
+          "7": 899,
           "8": 1376
         }
       },
       "platform": {
-        "added": [
-          "tests/test_new_store_creation.py"
-        ],
+        "added": [],
         "removed": [],
         "modeled_load": {
           "1": 417,
-          "2": 429,
+          "2": 484,
           "3": 538,
           "4": 640,
           "5": 622,
-          "6": 605
+          "6": 624
         }
       },
       "analytics": {

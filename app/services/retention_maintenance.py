@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from typing import Callable, Iterable
 
 from app.core.config import settings
@@ -22,6 +24,8 @@ from app.persistence.retention import CreatorVaultRetention, utc_now
 LOGGER = logging.getLogger(__name__)
 DEFAULT_MAINTENANCE_INTERVAL_SECONDS = 60.0
 MINIMUM_ERASURE_REST_SECONDS = 0.25
+SWEEP_TRANSACTION_SECONDS = 1.0
+SWEEP_REST_SECONDS = 0.15
 STARTUP_DELETION_PASSES = 2
 
 
@@ -42,6 +46,8 @@ class RetentionMaintenance:
         managed_recovery_roots: Iterable[str | Path] = (),
         clock: Callable[[], datetime] = utc_now,
         on_source_change: Callable[[str], None] | None = None,
+        transaction_seconds: float = math.inf,
+        stopping: Event | None = None,
     ) -> None:
         self.database = database
         self._managed_recovery_roots = tuple(
@@ -49,6 +55,8 @@ class RetentionMaintenance:
         )
         self._clock = clock
         self._on_source_change = on_source_change
+        self._transaction_seconds = transaction_seconds
+        self._stopping = stopping or Event()
 
     def run_once(self) -> RetentionMaintenanceResult:
         observed_at = self._clock()
@@ -66,17 +74,30 @@ class RetentionMaintenance:
 
         retention = CreatorVaultRetention(
             self.database,
-            clock=lambda: observed_at,
+            clock=self._clock,
         )
         expired_message_count = 0
         for account_id in account_ids:
-            expired = retention.enforce(account_id, now=observed_at)
+            expired, finished = [], False
+            # A replay that starts between two transactions would be outdated by the next one.
+            sweep = self.database.unfinished_sweeps[account_id] = Event()
+            try:
+                while not finished:
+                    removed, finished = retention.enforce_within(
+                        account_id, self._transaction_seconds, now=observed_at)
+                    expired += removed
+                    # A capture that waits to write tries again every tenth of a second.
+                    if not finished and self._stopping.wait(SWEEP_REST_SECONDS):
+                        break
+            finally:
+                del self.database.unfinished_sweeps[account_id]
+                sweep.set()
+                if expired and self._on_source_change is not None:
+                    try:
+                        self._on_source_change(account_id)
+                    except Exception:
+                        LOGGER.warning("retention_maintenance_event reason_code=source_notification_failed")
             expired_message_count += len(expired)
-            if expired and self._on_source_change is not None:
-                try:
-                    self._on_source_change(account_id)
-                except Exception:
-                    LOGGER.warning("retention_maintenance_event reason_code=source_notification_failed")
 
         removed_recovery_file_count = 0
         seen_roots: set[Path] = set()
@@ -184,11 +205,14 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
 
         request_rebuild_from_worker(account_id, loop)
 
+    stopping = Event()
     maintenance = RetentionMaintenance(
         transport_manager.canonical_database,
         managed_recovery_roots=_default_recovery_roots(),
         clock=utc_now,
         on_source_change=source_changed,
+        transaction_seconds=SWEEP_TRANSACTION_SECONDS,
+        stopping=stopping,
     )
     async def project_committed(account_id):
         return await transport_manager.project_committed_state(account_id)
@@ -253,6 +277,7 @@ async def start_default_retention_maintenance(*, initial_sweep_applied: bool = F
                 except Exception:
                     LOGGER.exception("retention_maintenance_event reason_code=periodic_enforcement_failed")
         finally:
+            stopping.set()
             deletion_worker.cancel()
             await asyncio.gather(deletion_worker, return_exceptions=True)
 

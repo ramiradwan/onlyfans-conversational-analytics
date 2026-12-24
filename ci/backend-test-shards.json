@@ -364,6 +364,7 @@
     "tests/test_local_database_encryption.py": 1,
     "tests/test_lost_enrollment_evidence.py": 4,
     "tests/test_managed_recovery_publication.py": 3,
+    "tests/test_message_expiry.py": 1,
     "tests/test_message_observations.py": 1,
     "tests/test_msix_packaging.py": 4,
     "tests/test_new_store_creation.py": 1,
