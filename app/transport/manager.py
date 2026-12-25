@@ -8,10 +8,10 @@ import hashlib
 import hmac
 import json
 import secrets
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 from uuid import UUID, uuid4
@@ -20,7 +20,6 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from app.core.config import settings
-from app.core.readiness import listeners as readiness_listeners
 from app.persistence import sqlite_api as sqlite3
 from app.protocol import BRAIN_TO_AGENT_ADAPTER, BRAIN_TO_BRIDGE_ADAPTER
 from app.services.agent_configuration import (
@@ -38,6 +37,7 @@ from app.persistence.companion_pairing import CompanionPairingPersistence, PAIRI
 from app.persistence.history import IngestResult, InvariantViolation, ProjectionCursorStale, ProjectionReplayPending, StreamKey
 from app.persistence.catchup import CatchupPolicy
 from app.persistence.catchup_events import subscribe_authority_changes
+from app.persistence.nlp_dependencies import model_changes
 from app.provisioning.events import events
 from app.provisioning.progress_reporting import (
     OnboardingProgressCoordinator,
@@ -180,7 +180,6 @@ class BridgeBinding:
     startup: Any = None
     # The number of removals before the last list that was sent. None asks for a list.
     listed: int | None = None
-    refresh_system: Any = None
     queue_system_repair: Any = None
     report: ProgressStream | None = None
     model: ProgressStream | None = None
@@ -926,8 +925,8 @@ class InMemoryTransportManager:
                                 binding.creator_account_id)):
                             return await self.end_desktop_session(binding, 1012)
                         await socket.send_text(frame)
-        except Exception:
-            await self.end_desktop_session(binding, 1013)
+        except Exception as error:
+            await self.end_desktop_session(binding, 1013, "frames", error)
 
     async def disconnect_agent(self, connection_id: UUID) -> None:
         should_broadcast = False
@@ -944,10 +943,12 @@ class InMemoryTransportManager:
             await self.broadcast_agent_state(lease.creator_account_id)
             await self.broadcast_catchup(lease.creator_account_id)
 
-    async def end_desktop_session(self, binding: BridgeBinding, code: int = 1008) -> None:
+    async def end_desktop_session(self, binding: BridgeBinding, code: int = 1008, place="", error=None) -> None:
         if binding.ended:
             return
         binding.ended = True
+        if error:
+            logger.warning("bridge_closed_for_another_attempt place=%s error=%s", place, type(error).__name__)
         await self.disconnect_bridge(binding.connection_id)
         try:
             async with asyncio.timeout(2):
@@ -1035,8 +1036,8 @@ class InMemoryTransportManager:
                     await self.send_snapshot(binding, again=indexed)
                 except AuthorizationError:
                     await self.end_desktop_session(binding)
-                except Exception:
-                    await self.end_desktop_session(binding, 1013)
+                except Exception as error:
+                    await self.end_desktop_session(binding, 1013, "list", error)
             if changed:
                 await self.broadcast_system_state(account_id)
             if activation is None and account_id not in self._projection_pending_accounts:
@@ -1599,9 +1600,9 @@ class InMemoryTransportManager:
                 if message_type in ("report.progress", "model.progress"):
                     cut = getattr(websocket.state, message_type.split(".")[0] + "_current")
                 binding.queue.put_nowait((serialized, cut))
-            except asyncio.QueueFull:
+            except asyncio.QueueFull as error:
                 await self.disconnect_bridge(binding.connection_id)
-                binding.sender = asyncio.create_task(self.end_desktop_session(binding, 1013))
+                binding.sender = asyncio.create_task(self.end_desktop_session(binding, 1013, "queue", error))
         else:
             await websocket.send_text(serialized)
         return json.loads(serialized)
@@ -1897,116 +1898,78 @@ class InMemoryTransportManager:
         if not entry["ack"].done():
             entry["ack"].set_result("unconfirmed" if notification is not None and notification["notification"] != "changed" else "dispatched")
 
-    async def watch_startup(self, binding, read):
-        """Tell the page every change of the states at once, and see to it that its list follows."""
+    async def watch_startup(self, binding, states):
+        """Tell the page every change of its startup state at once, and see to it that its list follows."""
         if self.bridges.get(binding.connection_id) is not binding:
             # The connection ended while it got its first list.
             return
-        account, socket = binding.creator_account_id, binding.websocket
-        entry = asyncio.get_running_loop(), asyncio.Event()
+        account, socket, page = binding.creator_account_id, binding.websocket, getattr(binding.websocket, "state", None)
+        loop, changed = asyncio.get_running_loop(), asyncio.Event()
+        reader, storage = getattr(page, "publication_reader", None), getattr(page, "storage_reader", None)
+        last_heads, removals, model_cut, repair = (None, None), None, None, False
 
-        reader = getattr(getattr(socket, "state", None), "publication_reader", None)
-        storage = getattr(getattr(socket, "state", None), "storage_reader", None)
-        previous, last_heads, trailing, model_cut = {}, (None, None), None, None
-        answer = {}
-        lock = asyncio.Lock()
-
-        async def publish(force=False):
-            nonlocal previous, last_heads, trailing, model_cut
-            async with lock:
-                stood = answer.get("ready")
-                # A page without a list gets it before anything is asked about the analysis.
-                current = dict(binding=binding.marker,
-                               **await read(account, answer, opening=not previous and binding.listed is None))
-                known = (None, None) if force else last_heads
-                heads = None
-                # A yes is asked again when its time ends.
-                delays = [answer["wait"]] if "wait" in answer else []
-                if reader and current["findings"] == "ready":
-                    # The known heads stand while the same yes is repeated.
-                    repeated = known[0] and stood and "wait" in answer and answer.get("ready") == stood
-                    heads = known[0] if repeated else await asyncio.to_thread(reader, known[0])
-                    if not repeated and (wait := getattr(socket.state, "publication_wait", None)):
-                        delays.append(wait)
-                if trailing:
-                    trailing.cancel()
-                    trailing = None
-                if binding.model:
-                    model = binding.model
-                    stage, revision = socket.state.model_stage()
-                    if force or model.repair or model_cut != (model, stage, revision):
-                        delay = await model.publish(stage, repair=force)
-                        if delay:
-                            delays.append(delay)
-                        else:
-                            model_cut = model, stage, revision
-                if binding.report:
-                    stage = (current["findings"], getattr(socket.state, "progress_stage", None))
-                    delay = await binding.report.publish(stage, repair=force)
-                    if delay:
-                        delays.append(delay)
-                if delays:
-                    trailing = entry[0].call_later(min(delays), entry[1].set)
-                settings_cut = await asyncio.to_thread(storage, known[1]) if storage and current["inbox"] == "ready" else None
-                if not force and (current, (heads, settings_cut)) == (previous, last_heads):
-                    return
-                payload = dict(self.system_state_payload(account), startup=current)
-                if settings_cut:
-                    payload["storage"] = settings_cut
-                if heads:
-                    payload["publications"] = heads
+        async def publish(state, new):
+            """Send the page what is new. Return the seconds after which there can be more without a signal."""
+            nonlocal last_heads, removals, model_cut, repair
+            # A removal ends what was told before it.
+            known = (None, None) if repair or removals != state.removals else last_heads
+            force, repair, removals = repair, False, state.removals
+            heads, delays = None, []
+            if reader and state.findings == "ready":
+                heads = await asyncio.to_thread(reader, known[0])
+                delays += [page.publication_delay, page.publication_wait]
+            if binding.model:
+                cut = binding.model, *page.model_stage()
+                if force or binding.model.repair or model_cut != cut:
+                    delays.append(await cut[0].publish(cut[1], repair=force))
+                    model_cut = None if delays[-1] else cut
+            if binding.report:
+                stage = state.findings, removals, getattr(page, "progress_stage", None)
+                delays.append(await binding.report.publish(stage, repair=force))
+            settings_cut = await asyncio.to_thread(storage, known[1]) if storage and state.inbox == "ready" else None
+            if new or force or (heads, settings_cut) != last_heads:
                 # Other senders repeat this state. Only the watcher changes it, so none can overtake it.
-                binding.startup = current
+                binding.startup = dict(state.fields, binding=binding.marker)
+                extra = {name: value for name, value in (("storage", settings_cut), ("publications", heads)) if value}
+                payload = dict(self.system_state_payload(account), startup=binding.startup, **extra)
                 await self.send_bridge(socket, "system.state", payload)
-                if current["inbox"] != "ready":
+                if state.inbox != "ready":
                     # An inbox that opens again brings a new list.
                     binding.listed = None
-                if current["inbox"] != "unavailable" and binding.listed != current["removals"]:
+                if state.inbox != "unavailable" and binding.listed != state.removals:
                     # Not every removal asks for the list itself.
                     self.schedule_projection(account)
-                previous, last_heads = current, (heads, settings_cut)
-
-        repair = False
+                last_heads = heads, settings_cut
+            return min(filter(None, delays), default=None)
 
         def queue_repair():
             nonlocal repair
             repair = True
-            entry[1].set()
+            changed.set()
 
         async def watch():
-            nonlocal repair
-            observer = LocalSQLite.observe_path(socket.state.publication_path,
-                lambda: entry[0].call_soon_threadsafe(entry[1].set)) if reader else nullcontext()
+            committed, state, wait = partial(loop.call_soon_threadsafe, changed.set), None, None
             try:
-                with observer, self.canonical_database.observe_commits(
-                        lambda: entry[0].call_soon_threadsafe(entry[1].set)) if storage else nullcontext():
-                    entry[1].set()
+                with (states.listen(account, changed.set, summary=True) as next_state,
+                      model_changes.listen(lambda: binding.model and changed.set()),
+                      LocalSQLite.observe_path(page.publication_path, committed) if reader else nullcontext(),
+                      self.canonical_database.observe_commits(committed) if storage else nullcontext()):
+                    changed.set()
                     while True:
-                        delay = getattr(getattr(socket, "state", None), "publication_delay", None)
-                        try:
-                            async with asyncio.timeout(delay):
-                                await entry[1].wait()
-                        except TimeoutError:
-                            # The deadline needs new heads, also while a yes is repeated.
-                            socket.state.publication_delay, repair = None, True
-                        entry[1].clear()
-                        if repair:
-                            repair = False
-                            await binding.refresh_system(True)
-                        else:
-                            await publish()
-            except Exception:
-                await self.end_desktop_session(binding, 1013)
-            finally:
-                if trailing:
-                    trailing.cancel()
+                        with suppress(TimeoutError):
+                            async with asyncio.timeout(wait):
+                                await changed.wait()
+                        changed.clear()
+                        new, wait = next_state(), None
+                        state = new or state
+                        if state and (state.analytics or state.inbox != "ready" or binding.listed is None):
+                            # Only a page without a list hears of an open inbox before the analysis is known.
+                            wait = await publish(state, new)
+            except Exception as error:
+                await self.end_desktop_session(binding, 1013, "startup state", error)
 
-        if reader:
-            binding.refresh_system = publish
-            binding.queue_system_repair = queue_repair
-        readiness_listeners.add(entry)
+        binding.queue_system_repair = queue_repair if reader else None
         binding.watching = asyncio.create_task(watch())
-        binding.watching.add_done_callback(lambda _: readiness_listeners.discard(entry))
 
     def _side_frames(self, account, *, system=True):
         # Sample after the asynchronous admission check, including a newly granted permission.

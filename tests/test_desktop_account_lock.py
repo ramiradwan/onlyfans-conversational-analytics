@@ -1,6 +1,6 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -21,6 +21,7 @@ from app.security.account_passkey_authority import AccountPasskeyAuthority, Init
 from app.security.runtime_policy import AuthContext
 from app.security.saved_data import SavedDataSessions
 from app.security.webauthn import WebAuthnAuthorityPort
+from app.startup_state import StartupState
 from test_account_passkey_authority import Hello, VerifiedRecords
 from test_continuation_selection import add_candidate, enroll
 from test_transport_auth_v2 import manager
@@ -66,7 +67,8 @@ def test_lock_ends_open_sessions_and_tickets_and_preserves_the_installed_credent
     app.state.account_passkey_authority = authority
     app.include_router(webauthn.router)
     app.include_router(transport_ws.router)
-    app.state.store_readiness = AsyncMock(return_value={"inbox": "ready"})
+    opened = StartupState(inbox="ready", findings="ready", analytics="ready", retrying=None, steps=None)
+    app.state.startup_states = Mock(listen=lambda account, wake: nullcontext(lambda again: opened))
     app.dependency_overrides[webauthn.require_activated_runtime] = lambda: None
     monkeypatch.setattr(security, "SQLiteAuthenticationStore", Mock(
         return_value=store, read_current_bridge_session=lambda _, value: store.read_bridge_session(value)))

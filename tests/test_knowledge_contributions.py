@@ -2251,6 +2251,7 @@ def test_saved_marker_follows_sealed_result_and_metrics(data, monkeypatch):
     from types import SimpleNamespace
     from contextlib import nullcontext
     from app.api.endpoints import saved_data
+    from app.startup_state import StartupStates
 
     _, repo, spec, *_ = data
     owner = SimpleNamespace(creator_account_id=spec.creator_account_id, installation_id=spec.installation_id,
@@ -2259,7 +2260,8 @@ def test_saved_marker_follows_sealed_result_and_metrics(data, monkeypatch):
     monkeypatch.setattr(saved_data, "_access_owner", lambda *_: owner)
     monkeypatch.setattr(saved_data, "_sessions", SimpleNamespace(is_open=lambda *_: True))
     store = SimpleNamespace(database=SimpleNamespace(transaction=lambda **_: nullcontext(None)))
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()), cookies={})
+    state = SimpleNamespace(startup_states=StartupStates(lambda: None))
+    request = SimpleNamespace(app=SimpleNamespace(state=state), cookies={})
     watch = saved_data.saved_session_events(request, store)
     before = watch.read()
     seal(data)

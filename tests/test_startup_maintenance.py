@@ -868,6 +868,7 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
         checks[analytics.path.name] = edit_after_gate
     state = State()
     state.retained_history_checks = checks
+    state.startup_states = main.app.state.startup_states
     monkeypatch.setattr(main.app, "state", state)
     for name in ("canonical_store", "bridge_store", "analytics_source"):
         monkeypatch.setattr(main, name, type(getattr(main, name))("fixture"))

@@ -1161,11 +1161,9 @@ def test_model_inventory_notices_external_change_without_opening_data(env, monke
 @pytest.mark.asyncio
 async def test_model_operation_wakes_after_commit_and_bytes_do_not_change_stage(env):
     import asyncio
-    from app.core.readiness import listeners
+    from app.persistence.nlp_dependencies import model_changes
     event = asyncio.Event()
-    entry = asyncio.get_running_loop(), event
-    listeners.add(entry)
-    try:
+    with model_changes.listen(event.set):
         op = dict(kind='acquire', id='1'*32, state='running', in_flight=True)
         for state in ('running', 'running', 'paused', 'running', 'complete'):
             event.clear()
@@ -1179,5 +1177,3 @@ async def test_model_operation_wakes_after_commit_and_bytes_do_not_change_stage(
             env.persistence.operation({**op, 'state': 'refused', 'payload': 'x' * 1100000})
         await asyncio.sleep(0)
         assert not event.is_set()
-    finally:
-        listeners.discard(entry)

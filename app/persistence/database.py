@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import RLock, current_thread, get_ident, local
 from typing import Callable, Iterator, TypeVar
 
-from app.core.readiness import publish_readiness
+from app.core.readiness import then_look_again
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -665,7 +665,7 @@ class LocalSQLite:
             with cls._observer_lock:
                 cls._observers.discard(entry)
 
-    def _wake_observers(self):
+    def wake_observers(self):
         with self._observer_lock:
             listeners = tuple(self._observers)
         for path, wake in listeners:
@@ -943,7 +943,7 @@ class LocalSQLite:
             changed = (self.store_name in ("auth", "canonical") or self.key_scope == "analytics-projection") and connection.total_changes
             connection.commit()
             if changed:
-                self._wake_observers()
+                self.wake_observers()
             from app.core.lifecycle_receipts import committed
             committed(connection)
             self._restrict_permissions()
@@ -1283,7 +1283,7 @@ class CanonicalSQLite(LocalSQLite):
                 yield connection
             return
 
-        with publish_readiness(), self._deletion_fence_lock:
+        with then_look_again(), self._deletion_fence_lock:
             checks = (
                 (fences, self.deletion_pending_in),
                 (projection_fences, self.projection_deletion_pending_in),

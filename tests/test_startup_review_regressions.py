@@ -18,7 +18,7 @@ import pytest
 from starlette.datastructures import State
 from starlette.requests import Request
 
-from app import bootstrap, main
+from app import bootstrap, main, startup_state
 from app.analytics import runtime
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
@@ -29,15 +29,14 @@ from app.api.endpoints import (
     companion_session, creator_vault, insights, text_analysis_native_acquisition, text_analysis_preview, transport_ws,
 )
 from app.bootstrap import StartupStore
-from app.core.readiness import listeners, readiness_changed
-from app.persistence.database import SQLiteConfigurationError
+from app.core.readiness import look_again, startup_owner
+from app.persistence.database import LocalSQLite, SQLiteConfigurationError
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import StreamKey
 from app.persistence.retention import CreatorVaultRetention
 from app import services
 from app.services import retention_maintenance
-from app.transport import manager as transport
 from app.transport.manager import InMemoryTransportManager
 from tests import test_creator_vault_retention as vault, test_history_v2 as deltas
 from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
@@ -84,8 +83,8 @@ async def scheduler(monkeypatch):
     scheduler = InProcessProjectionScheduler(pipeline, reconciliation_interval=0)
     store = StartupStore("fixture")
     store.value = object()
-    monkeypatch.setattr(main.app, "state", State())
-    main.app.state.analytics_scheduler = scheduler
+    monkeypatch.setattr(main.app, "state", State(dict(
+        analytics_scheduler=scheduler, startup_states=main.app.state.startup_states)))
     monkeypatch.setattr(main, "analytics_source", store)
     monkeypatch.setattr(main, "account_bound_to_session", lambda policy, _: policy.identity.creator_account_id)
     try:
@@ -207,16 +206,11 @@ async def test_storage_error_completes_recovery_with_failure_and_rescan_recovers
 
     async with scheduler(monkeypatch) as owner:
         heard = []
-        page = Mock(set=lambda: heard.append(owner.startup_readiness("other")))
-        listener = asyncio.get_running_loop(), page
-        listeners.add(listener)
-        try:
-            with monkeypatch.context() as fault:
-                fault.setattr(owner, "_ensure_projection_storage", storage_failed)
-                await owner.request_recovery("other", 1)
-                await owner._recovery_task
-        finally:
-            listeners.discard(listener)
+        with (startup_owner.listen(lambda: heard.append(owner.startup_readiness("other"))),
+              monkeypatch.context() as fault):
+            fault.setattr(owner, "_ensure_projection_storage", storage_failed)
+            await owner.request_recovery("other", 1)
+            await owner._recovery_task
         assert heard == ["starting", "unavailable"]
         assert not owner._recovery_requests
         assert await readiness() == ["ready", "unavailable", "ready"]
@@ -291,8 +285,7 @@ async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monke
 
     monkeypatch.setattr(main, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=stop_polling))
     heard = asyncio.Event()
-    listener = asyncio.get_running_loop(), heard
-    listeners.add(listener)
+    monkeypatch.setattr(startup_owner, "entries", [(asyncio.get_running_loop(), heard.set)])
     try:
         with monkeypatch.context() as fault:
             fault.setitem(sys.modules, "app.services.text_analysis_preview", None)
@@ -311,7 +304,6 @@ async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monke
         await asyncio.wait_for(heard.wait(), 5)
         assert store.readiness() == "ready"
     finally:
-        listeners.discard(listener)
         assert await findings.close(2)
 
 
@@ -583,7 +575,7 @@ async def test_newer_states_win_over_the_saved_analysis_answer(monkeypatch, chan
                 raise OSError("fixture")
             return True
 
-        monkeypatch.setattr(main, "summary_answers", answers)
+        monkeypatch.setattr(startup_state, "summary_answers", answers)
         assert await readiness(["first"]) == ["ready"]
         assert not entered.is_set()
         monkeypatch.setattr(owner, "_discovery_pending", True)
@@ -592,7 +584,6 @@ async def test_newer_states_win_over_the_saved_analysis_answer(monkeypatch, chan
             assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
             if change == "fence":
                 main.analytics_source.account_fenced = lambda account: account == "first"
-                readiness_changed()
             elif change == "close":
                 assert not await owner.close(timeout=.1), "the question still runs"
             if change in ("fence", "close"):
@@ -609,15 +600,12 @@ class Clock:
         self.now, self.timers, self.loop = 1000, {}, asyncio.get_running_loop()
         self.call_soon_threadsafe = self.loop.call_soon_threadsafe
         view = SimpleNamespace(**dict(vars(asyncio), get_running_loop=lambda: self))
-        for module in (main, transport):
-            monkeypatch.setattr(module, "asyncio", view)
+        monkeypatch.setattr(startup_state, "asyncio", view)
 
     def time(self):
         return self.now
 
     def call_later(self, delay, callback):
-        if not delay:
-            return self.loop.call_soon(callback)
         key = object()
         self.timers[key] = self.now + delay, callback
         return SimpleNamespace(cancel=lambda: self.timers.pop(key, None))
@@ -630,60 +618,87 @@ class Clock:
                 callback()
 
 
-async def test_a_yes_is_repeated_until_its_time_ends_or_memory_rules_it_out(monkeypatch):
-    answers, took, deletions, questions, last = True, 1 / 32, 0, [], {}
+@contextmanager
+def followed(account="first", *, summary=True):
+    """One listener of the startup state."""
+    changed = asyncio.Event()
+
+    async def heard():
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            while not (state := next_state()):
+                await changed.wait()
+                changed.clear()
+            return state
+
+    with main.app.state.startup_states.listen(account, changed.set, summary=summary) as next_state:
+        yield SimpleNamespace(heard=heard, now=lambda: next_state(True))
+
+
+async def test_a_yes_stands_until_its_time_ends_or_memory_rules_it_out(monkeypatch):
+    answers, took, deletions, questions = True, 1 / 32, 0, []
 
     def ask(*_):
         questions.append(None)
         clock.now += took
         return answers
 
-    async def read():
-        return (await main.store_readiness("first", last))["analytics"], len(questions), last.get("wait")
+    async def heard():
+        state = await page.heard()
+        return state.findings, state.analytics, len(questions), [due - clock.now for due, _ in clock.timers.values()]
+
+    async def asked(count):
+        await wait_for_test_state(lambda: len(questions) == count and not states._accounts[clock, "first"].summary.question)
+        return page.now().analytics, [due - clock.now for due, _ in clock.timers.values()]
 
     async with scheduler(monkeypatch) as owner:
         clock = Clock(monkeypatch)
         monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(main, "summary_answers", ask)
+        monkeypatch.setattr(startup_state, "summary_answers", ask)
         monkeypatch.setattr(main.canonical_store, "value", SimpleNamespace(
             database=SimpleNamespace(named_removals=lambda account: {"removals": deletions}, committing_deletion=None)))
-        # A yes stands for fifty times as long as its question took.
-        assert await read() == ("ready", 1, 50 / 32)
-        answers = False
-        clock.now += 1
-        assert await read() == ("ready", 1, 50 / 32 - 1)
-        clock.now += 50 / 32 - 1
-        # Only a yes is repeated.
-        assert await read() == ("starting", 2, None)
-        assert await read() == ("starting", 3, None)
-        answers, took = True, 1
-        assert await read() == ("ready", 4, 2)
-        # A deletion ends the repetition, even one that began and ended between two reads.
-        deletions = 1
-        assert await read() == ("starting", 4, 0)
-        assert last["findings"] == "starting"
-        # The saved report is back before the question about the Summary.
-        assert await read() == ("starting", 4, 0)
-        assert last["findings"] == "ready"
-        assert await read() == ("ready", 5, 2)
-        main.analytics_source.account_fenced = lambda account: True
-        assert await read() == ("starting", 5, None)
-        main.analytics_source.account_fenced = lambda account: False
-        assert await read() == ("starting", 5, 0)
-        assert await read() == ("ready", 6, 2)
-        # The clock can show no time at all for a question. The next one still has to wait.
-        took = 0
-        clock.now += 2
-        assert await read() == ("ready", 7, .1)
-        clock.now += 1 / 16
-        assert (await read())[:2] == ("ready", 7)
+        states = main.app.state.startup_states
+        with followed() as page:
+            assert page.now().analytics is None
+            # A yes stands for fifty times as long as its question took.
+            assert await heard() == ("ready", "ready", 1, [50 / 32])
+            answers = False
+            clock.advance(1)
+            look_again()
+            await asyncio.sleep(0)
+            assert await asked(1) == ("ready", [50 / 32 - 1])
+            clock.advance(50 / 32 - 1)
+            # A no has no end of its own. Any change brings the next question.
+            assert await heard() == ("ready", "starting", 2, [])
+            look_again()
+            assert await asked(3) == ("starting", [])
+            answers, took = True, 1
+            look_again()
+            assert await heard() == ("ready", "ready", 4, [2])
+            # A deletion ends the yes, even one that began and ended between two looks.
+            deletions = 1
+            look_again()
+            # The saved report does not wait for the question about the Summary.
+            state = await page.heard()
+            assert (state.findings, state.analytics, state.removals) == ("ready", "starting", 1)
+            assert await heard() == ("ready", "ready", 5, [2])
+            main.analytics_source.account_fenced = lambda account: True
+            assert await heard() == ("starting", "starting", 5, [])
+            main.analytics_source.account_fenced = lambda account: False
+            state = await page.heard()
+            assert (state.findings, state.analytics) == ("ready", "starting")
+            assert await heard() == ("ready", "ready", 6, [2])
+            # The clock can show no time at all for a question. The next one still has to wait.
+            took = 0
+            clock.advance(2)
+            assert await asked(7) == ("ready", [pytest.approx(.1)])
+        assert not clock.timers and not states._accounts
 
 
 @asynccontextmanager
 async def connected(database, account):
     """The watcher of one bridge connection, with the states it sends.
 
-    `removed` holds what a page makes of each: the conversations that lost messages since the report was last ready.
+    `removed` holds what a page makes of each: the conversations that lost messages since it last heard of a ready report.
     """
     frames, heads, removed, payloads, settled = asyncio.Queue(), dict(metrics="1", findings="1"), [], [], None
     connection = SimpleNamespace(heads=heads, frames=frames, removed=removed, payloads=payloads, known=[],
@@ -693,15 +708,24 @@ async def connected(database, account):
         nonlocal settled
         startup = payload["startup"]
         payloads.append(payload)
-        if startup["findings"] == "ready":
-            settled = startup["removals"]
+        settled = startup["removals"] if settled is None else settled
         removed.append({name: count for name, count in startup["removed"].items() if count > settled}
                        if startup["removed_since"] <= settled else None)
+        if startup["findings"] == "ready":
+            settled = startup["removals"]
         frames.put_nowait((startup["inbox"], startup["findings"], startup["analytics"],
                            payload.get("publications", {}).get("metrics")))
 
+    def publish(metrics):
+        """Commit a new marker to the analytics file."""
+        heads["metrics"] = metrics
+        for path, wake in tuple(LocalSQLite._observers):
+            if path == connection.state.publication_path:
+                wake()
+
+    connection.publish = publish
     connection.state = SimpleNamespace(
-        publication_path=Path("analytics.sqlite3"),
+        publication_delay=None, publication_wait=None, publication_path=Path("analytics.sqlite3").absolute(),
         publication_reader=lambda known: connection.known.append(known and known["metrics"]) or connection.sampled() or dict(heads),
         storage_reader=lambda known: None)
     # The page of this connection has its first list.
@@ -710,7 +734,7 @@ async def connected(database, account):
         websocket=SimpleNamespace(state=connection.state))
     manager = SimpleNamespace(send_bridge=send, schedule_projection=Mock(),
                               bridges={"page": binding}, system_state_payload=lambda account: {}, canonical_database=database)
-    await InMemoryTransportManager.watch_startup(manager, binding, main.store_readiness)
+    await InMemoryTransportManager.watch_startup(manager, binding, main.app.state.startup_states)
     try:
         yield connection
     finally:
@@ -748,7 +772,7 @@ async def test_a_yes_ends_without_another_change(monkeypatch):
     async with scheduler(monkeypatch) as owner:
         clock = Clock(monkeypatch)
         monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(main, "summary_answers", ask)
+        monkeypatch.setattr(startup_state, "summary_answers", ask)
         async with watched(monkeypatch) as connection:
             assert await connection.sent() == ("ready", "ready", "ready", "1")
             for count in range(1, 4):
@@ -768,12 +792,12 @@ async def test_a_publication_deadline_does_not_wait_for_the_end_of_a_yes(monkeyp
     async with scheduler(monkeypatch) as owner:
         clock = Clock(monkeypatch)
         monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(main, "summary_answers", ask)
+        monkeypatch.setattr(startup_state, "summary_answers", ask)
         async with watched(monkeypatch) as connection:
+            connection.state.publication_delay = .01
             assert await connection.sent() == ("ready", "ready", "ready", "1")
-            connection.heads["metrics"], connection.state.publication_delay = "2", .01
-            readiness_changed()
-            # The clock stands still, so the yes from the first frame is repeated.
+            # The clock stands still, so the yes from the first frame stands.
+            connection.heads["metrics"] = "2"
             assert await connection.sent() == ("ready", "ready", "ready", "2")
 
 
@@ -781,21 +805,22 @@ async def test_a_publication_deadline_does_not_wait_for_the_end_of_a_yes(monkeyp
 async def test_a_connection_sees_a_removal_that_ended_between_two_frames(monkeypatch, pending, removal):
     async with scheduler(monkeypatch) as owner:
         monkeypatch.setattr(owner, "_discovery_pending", pending)
-        monkeypatch.setattr(main, "summary_answers", lambda *_: True)
+        monkeypatch.setattr(startup_state, "summary_answers", lambda *_: True)
         async with watched(monkeypatch) as connection:
             assert await connection.sent() == ("ready", "ready", "ready", "1")
-            connection.heads["metrics"] = "2"
-            readiness_changed()
+            connection.publish("2")
             assert await connection.sent() == ("ready", "ready", "ready", "2")
             # The watcher cannot run between these two calls.
             assert getattr(connection, removal)()
             connection.finish()
-            assert await connection.sent() == ("ready", "starting", "starting", None)
             if pending:
                 # The saved report does not wait for the question about the Summary.
                 assert await connection.sent() == ("ready", "ready", "starting", "2")
             assert await connection.sent() == ("ready", "ready", "ready", "2")
             assert connection.frames.empty()
+            # The count is what tells the page of it.
+            counts = [payload["startup"]["removals"] for payload in connection.payloads]
+            assert counts == [0, 0, *[1] * (1 + pending)]
             # What was told before the removal is not known afterwards, so it can't be repeated.
             assert connection.known[:3] == [None, "1", None]
 
@@ -810,8 +835,8 @@ async def test_a_reconnect_tells_of_a_removal_after_the_state_of_the_last_frame(
             connection.finish()
 
         # The frame has the state from before the removal and the markers from after it.
-        connection.sampled, connection.heads["metrics"] = remove, "2"
-        readiness_changed()
+        connection.sampled = remove
+        connection.publish("2")
         assert await connection.sent() == ("ready", "ready", "ready", "2")
         last = connection.payloads[1]["startup"]
         # The connection ends here, and the markers stay the same until the maintenance.
@@ -828,16 +853,16 @@ async def test_a_state_tells_how_far_back_its_names_are_complete(monkeypatch, re
         database = repositories.database
         database.track_deletion_fences(frozenset())
         monkeypatch.setattr(main.canonical_store, "value", repositories.history)
-        last = {}
-        first = await main.store_readiness("first", last)
-        assert (first["removals"], first["removed_since"], first["removed"]) == (0, 0, {})
+        states = main.app.state.startup_states
+        first = await states.read("first")
+        assert (first.removals, first.removed_since, first.removed) == (0, 0, {})
         for number in range(1, removals + 1):
             database._count_deletion("first", frozenset({f"chat-{number}"}))
-        state = await main.store_readiness("first", last)
+        state = await states.read("first")
         # Only the last 64 have their names.
         since = max(0, removals - 64)
-        assert (state["findings"], state["removals"], state["removed_since"]) == ("starting", removals, since)
-        assert state["removed"] == {f"chat-{number}": number for number in range(since + 1, removals + 1)}
+        assert (state.removals, state.removed_since) == (removals, since)
+        assert state.removed == {f"chat-{number}": number for number in range(since + 1, removals + 1)}
 
 
 def test_only_removals_are_counted_and_only_a_limited_number_of_names_is_kept():
@@ -887,18 +912,16 @@ async def test_a_connection_hears_of_a_deletion_during_its_only_question(monkeyp
     async with scheduler(monkeypatch) as owner:
         clock = Clock(monkeypatch)
         monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(main, "summary_answers", answers)
+        monkeypatch.setattr(startup_state, "summary_answers", answers)
         async with watched(monkeypatch) as connection:
             assert await connection.sent() == ("ready", "ready", "ready", "1")
             gate.hold()
             try:
                 connection.delete()
                 connection.finish()
-                assert await connection.sent() == ("ready", "starting", "starting", None)
                 assert await connection.sent() == ("ready", "ready", "starting", "1")
                 await gate.reached()
                 connection.delete()
-                assert await connection.sent() == ("starting", "starting", "starting", None)
                 assert await connection.sent() == ("starting", "ready", "starting", "1")
                 connection.finish()
                 assert await connection.sent() == ("ready", "ready", "starting", "1")
@@ -977,8 +1000,8 @@ async def served(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap, "transport_manager", inbox)
     monkeypatch.setattr(creator_vault, "transport_manager", inbox)
     monkeypatch.setattr(bootstrap.bridge_store, "value", None)
-    monkeypatch.setattr(main.app, "state", State())
-    main.app.state.analytics_scheduler = s.scheduler
+    monkeypatch.setattr(main.app, "state", State(dict(
+        analytics_scheduler=s.scheduler, startup_states=main.app.state.startup_states)))
     for store, values in ((bootstrap.analytics_source, dict(
             value=object(), failed=False, storage_state=s.projections.startup_readiness,
             account_fenced=s.database.deletion_fenced)),
@@ -1188,9 +1211,10 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
             with s.database.read_snapshot() as db:
                 gone.append(not db.execute("SELECT 1 FROM account_messages WHERE message_id=? AND is_deleted=0",
                                            (target,)).fetchall())
-            # The commit has woken the watcher, which looks until the names are there and reports nothing before.
+            # A look before the names are there reports nothing.
             for _ in range(2):
                 looked.clear()
+                look_again()
                 assert looked.wait(TEST_WAIT_SECONDS)
             count(account, removed, **options)
 
@@ -1206,8 +1230,8 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
             await remove("b1")
             await finish()
 
-        gone, target, looked, states = [], None, Event(), main._store_states
-        monkeypatch.setattr(main, "_store_states", lambda account: looked.set() or states(account))
+        gone, target, looked, inbox = [], None, Event(), bootstrap.bridge_store.readiness
+        monkeypatch.setattr(bootstrap.bridge_store, "readiness", lambda account: looked.set() or inbox(account))
         monkeypatch.setattr(s.database, "_count_deletion", counted)
         assert await connection.sent() == ready
         s.build.hold()
@@ -1219,7 +1243,7 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
                 assert await connection.sent() == away
         await finish()
         assert await connection.sent() == back
-        assert connection.removed == [{}, {"chat-b": 1}, {"chat-b": 2}, {"chat-b": 2, "chat-a": 3}, {}]
+        assert connection.removed == [{}, {"chat-b": 1}, {"chat-b": 2}, {"chat-b": 2, "chat-a": 3}, {"chat-b": 2, "chat-a": 3}]
         await s.build.reached()
         s.build.open.set()
         assert await connection.sent() == ready
@@ -1228,9 +1252,9 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
         async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
             target = "a3"
             await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
-            assert [await connection.sent(), await connection.sent()] == [away, back]
+            assert await connection.sent() == back
         assert await connection.sent() == ready
-        assert connection.removed[-3:] == [{"chat-a": 4}, {}, {}]
+        assert connection.removed[-2:] == [{"chat-a": 4}, {}]
 
         with monkeypatch.context() as fault:
             @contextmanager
@@ -1249,7 +1273,7 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
 
 async def test_an_edit_with_a_new_chat_ends_a_yes_that_stands(tmp_path, monkeypatch):
     async with served(tmp_path, monkeypatch) as s:
-        clock, asked, answers = Clock(monkeypatch), 0, main.summary_answers
+        clock, asked, answers = Clock(monkeypatch), 0, startup_state.summary_answers
 
         def ask(*args):
             nonlocal asked
@@ -1257,7 +1281,7 @@ async def test_an_edit_with_a_new_chat_ends_a_yes_that_stands(tmp_path, monkeypa
             asked, clock.now = asked + 1, clock.now + 1
             return answer
 
-        monkeypatch.setattr(main, "summary_answers", ask)
+        monkeypatch.setattr(startup_state, "summary_answers", ask)
         async with connected(s.database, ACCOUNT) as connection:
             assert await connection.sent() == ("starting", "ready", "ready", "1")
             async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
@@ -1268,7 +1292,35 @@ async def test_an_edit_with_a_new_chat_ends_a_yes_that_stands(tmp_path, monkeypa
                 assert connection.frames.empty() and asked == 1
                 clock.advance(2)
                 assert await connection.sent() == ("starting", "ready", "starting", "1")
+                # The Summary said no. A question that failed would be asked again.
+                assert not clock.timers
             assert await connection.sent() == ("starting", "ready", "ready", "1")
+
+
+@pytest.mark.parametrize("change", ["publication", "removal", "edit"])
+async def test_what_can_make_the_summary_answer_again_brings_the_next_question(tmp_path, monkeypatch, change):
+    """A no stands until something changes. The clock stands still here, and memory never says ready."""
+    async with served(tmp_path, monkeypatch) as s:
+        clock, asked, answer = Clock(monkeypatch), [], False
+        monkeypatch.setattr(startup_state, "summary_answers", lambda *_: asked.append(answer) or answer)
+        monkeypatch.setattr(s.scheduler, "startup_readiness", lambda account: "starting")
+        with followed(ACCOUNT) as page:
+            assert [(await page.heard()).analytics for _ in range(2)] == [None, "starting"]
+            async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
+                summary = main.app.state.startup_states._accounts[clock, ACCOUNT].summary
+                await wait_for_test_state(lambda: not (s.scheduler._recovery_task or summary.question or summary.due))
+                assert not (clock.timers or any(asked)) and page.now().analytics == "starting"
+                answer = True
+                if change == "publication":
+                    s.build.open.set()
+                elif change == "removal":
+                    await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"}, rebuilds=False)
+                else:
+                    await s.commit(message("a2", "chat-a", 2, event_kind={
+                        "context": {"conversation_id": "chat-a", "account_id": ACCOUNT}}))
+                async with asyncio.timeout(TEST_WAIT_SECONDS):
+                    while (await page.heard()).analytics != "ready":
+                        pass
 
 
 async def test_a_failed_inbox_replay_does_not_hold_the_analysis_state(tmp_path, monkeypatch):
@@ -1277,7 +1329,6 @@ async def test_a_failed_inbox_replay_does_not_hold_the_analysis_state(tmp_path, 
         assert await connection.sent() == ("starting", "ready", "ready", "1")
         async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
             await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
-            assert await connection.sent() == ("starting", "starting", "starting", None)
             assert await connection.sent() == ("starting", "ready", "starting", "1")
             with monkeypatch.context() as fault:
                 fault.setattr(inbox.projection, "catch_up", Mock(side_effect=OSError("synthetic")))
@@ -1288,17 +1339,17 @@ async def test_a_failed_inbox_replay_does_not_hold_the_analysis_state(tmp_path, 
         # A retention pass that removes nothing is no deletion.
         s.retention.enforce(ACCOUNT)
         assert s.database.projection_deletion_fenced(ACCOUNT)
-        connection.heads["metrics"] = "2"
-        readiness_changed()
+        connection.publish("2")
         assert await connection.sent() == ("starting", "ready", "ready", "2")
         # Another deletion is one, although the first still waits for its replay.
         await s.commit({"type": "message.delete", "message_id": "a4", "chat_id": "chat-a"})
-        assert await connection.sent() == ("starting", "starting", "starting", None)
+        await connection.sent()
+        assert [payload["startup"]["removals"] for payload in connection.payloads[-2:]] == [1, 2]
 
 
 async def test_closing_waits_for_a_question_that_was_given_up(tmp_path, monkeypatch):
     async with served(tmp_path, monkeypatch) as s:
-        events, gate = [], Gate(main.summary_answers)
+        events, gate = [], Gate(startup_state.summary_answers)
         close_storage = s.scheduler.pipeline.close_projection_storage
 
         def ask(*args):
@@ -1311,7 +1362,7 @@ async def test_closing_waits_for_a_question_that_was_given_up(tmp_path, monkeypa
             events.append("storage closed")
             close_storage()
 
-        monkeypatch.setattr(main, "summary_answers", ask)
+        monkeypatch.setattr(startup_state, "summary_answers", ask)
         monkeypatch.setattr(s.scheduler.pipeline, "close_projection_storage", closed)
         monkeypatch.setattr(s.scheduler, "_discovery_pending", True)
         gate.hold()
@@ -1364,7 +1415,7 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
         entered.set()
         assert release.wait(2 * TEST_WAIT_SECONDS)
 
-    state = State()
+    state = State(dict(startup_states=main.app.state.startup_states))
     state.retained_history_checks = {name: partial(check, name) for name in gates}
     monkeypatch.setattr(main.app, "state", state)
     for name in ("canonical_store", "bridge_store", "analytics_source"):
@@ -1391,20 +1442,20 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
     monkeypatch.setattr(main, "_start_durable_analytics", AsyncMock())
 
     async def steps():
-        return (await main.store_readiness("first")).get("steps")
+        return (await state.startup_states.read("first")).steps
 
     async def reach(expected):
         async with asyncio.timeout(TEST_WAIT_SECONDS):
             while await steps() != expected:
                 await asyncio.sleep(.01)
 
-    entry = asyncio.get_running_loop(), asyncio.Event()
-    listeners.add(entry)
+    told = asyncio.Event()
+    monkeypatch.setattr(startup_owner, "entries", [(asyncio.get_running_loop(), told.set)])
     start = asyncio.create_task(main._start_durable_history(Event()))
     try:
         for entered, _ in gates.values():
             assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
-        assert entry[1].is_set(), "a watching connection is told of a step"
+        assert told.is_set(), "the owner is told of a step"
         # The inbox waits for both checks and names the one that began last.
         assert await steps() == {"inbox": "inbox_check", "findings": "messages_check", "analytics": "messages_check"}
         gates["projections.sqlite3"][1].set()
@@ -1412,14 +1463,13 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
         gates["canonical.sqlite3"][1].set()
         await asyncio.wait_for(projecting.wait(), TEST_WAIT_SECONDS)
         assert await steps() == {"inbox": "inbox_update"}
-        entry[1].clear()
+        told.clear()
         projected.set()
         await asyncio.wait_for(start, TEST_WAIT_SECONDS)
-        assert entry[1].is_set(), "and of its end"
+        assert told.is_set(), "and of its end"
         assert main.bridge_store.value is inbox
         assert await steps() is None
     finally:
-        listeners.discard(entry)
         projected.set()
         for _, release in gates.values():
             release.set()

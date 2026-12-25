@@ -428,11 +428,11 @@ def summary_answers(runtime, account) -> bool:
     """Make the first checks of a summary read on its supported path, not all of them.
 
     Assembly, the closing checks and the fallback are left out, so the read can still refuse after a yes.
-    The analysis rows answer as soon as their file is open, and tell what they haven't counted yet.
     """
-    if (rows := runtime.pipeline.message_analysis) is not None:
-        return rows.opened
-    row = _read_published(runtime, account, None, summary=True)
+    try:
+        row = _read_published(runtime, account, None, summary=True)
+    except ProjectionUnavailable:
+        return False
     return row is not None and _same_analysis(runtime, row["pipeline_revision"], row["pipeline_config_digest"])
 
 

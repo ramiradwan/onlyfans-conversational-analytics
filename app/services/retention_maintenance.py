@@ -12,7 +12,7 @@ from threading import Event
 from typing import Callable, Iterable, Literal
 
 from app.core.config import settings
-from app.core.readiness import readiness_changed
+from app.core.readiness import look_again
 from app.persistence.database import CanonicalSQLite
 from app.persistence.managed_recovery import (
     migration_backups_dir,
@@ -291,7 +291,7 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
                     LOGGER.exception("retention_maintenance_event reason_code=periodic_enforcement_failed")
                 if first_sweep.state != "ready":
                     first_sweep.state = "ready" if complete else "unavailable"
-                    readiness_changed()
+                    look_again()
                 rest = DEFAULT_MAINTENANCE_INTERVAL_SECONDS if first_sweep.state == "ready" else FIRST_SWEEP_RETRY_SECONDS
         finally:
             stopping.set()

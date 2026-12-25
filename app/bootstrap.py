@@ -6,7 +6,7 @@ from functools import lru_cache
 from typing import Callable, Literal
 
 from app.core.config import settings
-from app.core.readiness import readiness_changed
+from app.core.readiness import look_again
 
 
 StartupStoreState = Literal["starting", "ready", "unavailable"]
@@ -29,7 +29,7 @@ class StartupStore:
 
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
-        readiness_changed()
+        look_again()
 
     def readiness(self, account: str | None = None) -> StartupStoreState:
         if self.failed:

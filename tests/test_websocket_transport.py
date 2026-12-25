@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -54,6 +54,19 @@ INSTALLATION_ID = "transport-installation"
 ORGANIZATION_ID = "transport-organization"
 INSTALLATION_KEY_ID = "transport-installation-key"
 INSTALLATION_KEY_JKT = "transport-installation-key-thumbprint"
+
+
+def unchanging(**stores):
+    """The owner of a startup state that stays as it is. The state counts no removals."""
+    from types import SimpleNamespace
+    from app.startup_state import StartupState
+
+    @contextmanager
+    def listen(account, wake, *, summary):
+        states = iter([StartupState(**stores, retrying=None, steps=None)])
+        yield lambda: next(states, None)
+
+    return SimpleNamespace(listen=listen)
 
 
 def fixture(name: str) -> dict:
@@ -739,7 +752,7 @@ def summary_question(monkeypatch):
     # A step that waits for the answer goes on after this and fails.
     watchdog = Timer(TEST_WAIT_SECONDS, answer.set_result, (False,))
     monkeypatch.setattr(app.state, "analytics_scheduler", SimpleNamespace(
-        closed=False, startup_readiness=lambda account: "starting",
+        pipeline=SimpleNamespace(message_analysis=None), closed=False, startup_readiness=lambda account: "starting",
         check_state=lambda ask: asyncio.wrap_future(answer)), raising=False)
     watchdog.start()
     yield answer
@@ -822,6 +835,28 @@ def test_inbox_query_is_negotiated_and_scoped_to_the_current_bridge(monkeypatch)
             payload["connection_id"] = str(uuid4())
             socket.send_json(message)
             assert socket.receive_json()["payload"]["code"] == "identity_conflict"
+
+
+def test_a_search_that_fails_ends_the_connection_and_logs_the_reason(monkeypatch, caplog):
+    from app.persistence.history import InboxSearch
+
+    def fail(*_):
+        raise LookupError("value")
+
+    monkeypatch.setattr(InboxSearch, "page", fail)
+    with TestClient(app) as client, client.websocket_connect("/ws/bridge") as socket:
+        hello = fixture("bridge.hello")
+        hello["payload"]["capabilities"].extend(["bridge.lifetime", "inbox.search"])
+        socket.send_json(hello)
+        session = socket.receive_json()["payload"]
+        payload = dict(connection_id=session["connection_id"], bridge_session_id=hello["payload"]["bridge_session_id"],
+                       creator_account_id=DEV_ACCOUNT_ID, query="row", unread=False, after=None)
+        socket.send_json(dict(protocol_version="2", type="inbox.search", message_id=str(uuid4()), payload=payload))
+        with pytest.raises(WebSocketDisconnect) as ended:
+            while True:
+                socket.receive_json()
+    assert ended.value.code == 1013
+    assert "bridge_closed_for_another_attempt place=search error=LookupError\n" in caplog.text
 
 
 @pytest.mark.parametrize("completed", [True, False])
@@ -937,7 +972,7 @@ def test_binding_equality_changes_with_boot_role_and_same_account_session(monkey
 
 @pytest.mark.asyncio
 async def test_startup_transitions_push_before_checkpoint_and_recover_missing_snapshot(monkeypatch):
-    from app.core.readiness import readiness_changed
+    from app.core.readiness import look_again
     from app import main
 
     repositories = create_canonical_repositories("memory")
@@ -961,7 +996,7 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
             assert frame["type"] == kind
             return frame["payload"]
     try:
-        await manager.watch_startup(binding, main.store_readiness)
+        await manager.watch_startup(binding, main.app.state.startup_states)
         async def expect(inbox, analytics):
             state = await next_frame("system.state")
             # Without a rebuild, the report and the Summary share one state.
@@ -969,64 +1004,25 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
                                             analytics=analytics, removals=0, removed_since=0, removed={})
         await expect("starting", "ready")
         fenced = False
-        readiness_changed()
+        look_again()
         await expect("ready", "ready")
         await next_frame("state.snapshot")
         main.analytics_source.failed = True
-        readiness_changed()
         await expect("ready", "unavailable")
         main.analytics_source.failed = False
-        readiness_changed()
         await expect("ready", "ready")
         fenced = True
-        readiness_changed()
+        look_again()
         await expect("starting", "ready")
         fenced = False
-        readiness_changed()
+        look_again()
         await expect("ready", "ready")
         await next_frame("state.snapshot")
         # Another sender repeats the watcher's state. Only the watcher reports a change.
         main.analytics_source.failed = True
         await manager.send_bridge(socket, "system.state", manager.system_state_payload(DEV_ACCOUNT_ID))
         await expect("ready", "ready")
-        readiness_changed()
         await expect("ready", "unavailable")
-    finally:
-        await manager.disconnect_bridge(binding.connection_id)
-
-
-@pytest.mark.asyncio
-async def test_a_repeated_answer_is_asked_again_without_another_change(tmp_path):
-    from types import SimpleNamespace
-
-    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
-    socket = RecordingWebSocket("ready", [])
-    binding = await manager.bind_bridge(
-        socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
-        bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready"])
-    binding.marker = "boot.scope"
-    loop, again, waits, samples = asyncio.get_running_loop(), asyncio.Event(), [], []
-    heads = dict(metrics="1", findings="1")
-
-    async def read(account, last, opening=False):
-        waits.append(last.pop("wait", None))
-        if len(waits) < 5:
-            # The even reads repeat the yes of the read before.
-            last.update(ready=(len(waits) + 1) // 2, wait=.01)
-        return dict(inbox="starting", findings="ready", analytics="ready", removals=0)
-
-    def sample(known):
-        samples.append((len(waits), known))
-        if len(samples) == 3:
-            loop.call_soon_threadsafe(again.set)
-        return heads
-
-    socket.state = SimpleNamespace(publication_path=tmp_path / "analytics.sqlite3", publication_reader=sample)
-    try:
-        await manager.watch_startup(binding, read)
-        await asyncio.wait_for(again.wait(), TEST_WAIT_SECONDS)
-        assert waits == [None, .01, .01, .01, .01]
-        assert samples == [(1, None), (3, heads), (5, heads)]
     finally:
         await manager.disconnect_bridge(binding.connection_id)
 
@@ -1262,7 +1258,7 @@ def test_companion_checkpoint_samples_committed_state_after_lost_wake(tmp_path, 
     path = tmp_path / "checkpoint.sqlite3"
     monkeypatch.setattr(settings, "auth_database_path", path)
     owner = CompanionPairingPersistence(SQLiteAuthenticationStore(path))
-    monkeypatch.setattr(AuthSQLite, "_wake_observers", lambda _db: None)
+    monkeypatch.setattr(AuthSQLite, "wake_observers", lambda _db: None)
 
     class Socket:
         def __init__(self):
@@ -1326,6 +1322,37 @@ async def test_overflow_detaches_before_slow_close():
         release.set()
         for binding in bindings:
             await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("place", ["frames", "list", "queue", "startup state"])
+async def test_a_connection_that_ends_for_another_attempt_logs_the_reason(tmp_path, monkeypatch, caplog, place):
+    from types import SimpleNamespace
+    manager, events = InMemoryTransportManager(create_canonical_repositories("memory")), []
+    socket = RecordingWebSocket("bridge", events)
+
+    def fail(*_, **__):
+        raise LookupError("value")
+
+    socket.state = SimpleNamespace(pairing_reader=fail if place == "frames" else None,
+                                   publication_reader=fail, publication_path=tmp_path / "analytics.sqlite3")
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+                                        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+    if place == "startup state":
+        await manager.watch_startup(binding, unchanging(inbox="ready", findings="ready", analytics="ready"))
+    elif place == "list":
+        binding.startup = {"inbox": "ready"}
+        monkeypatch.setattr(manager.projection, "window_snapshot", fail)
+        await manager.schedule_projection(DEV_ACCOUNT_ID)
+    else:
+        if place == "queue":
+            for _ in range(binding.queue.maxsize):
+                binding.queue.put_nowait(("{}", None))
+        await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
+    await wait_for_test_state(lambda: ("bridge", "close", 1013, "Rebind") in events)
+    error = "QueueFull" if place == "queue" else "LookupError"
+    assert [record.getMessage() for record in caplog.records] == [
+        f"bridge_closed_for_another_attempt place={place} error={error}"]
 
 
 def test_one_queue_per_bridge():
@@ -1403,10 +1430,11 @@ async def test_publication_wake_and_repair_are_independent_and_scoped(tmp_path):
         delivered.append(known)
         return dict(heads)
 
+    socket.state.publication_delay = socket.state.publication_wait = None
     socket.state.publication_reader = sample
     socket.state.publication_path = db.path
     try:
-        await manager.watch_startup(binding, AsyncMock(return_value=dict(inbox="starting", findings="ready", analytics="ready", removals=0)))
+        await manager.watch_startup(binding, unchanging(inbox="starting", findings="ready", analytics="ready"))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         first = dict(heads)
         heads["findings"] = "f2"
@@ -1414,6 +1442,10 @@ async def test_publication_wake_and_repair_are_independent_and_scoped(tmp_path):
             conn.execute("UPDATE projection_store_identity SET schema_identity=schema_identity")
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         assert delivered[:2] == [None, first]
+        # A full disk commits nothing, so the thread that writes there wakes the file's followers itself.
+        heads["disk_full"] = True
+        db.wake_observers()
+        assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         heads["metrics"] = "m2"
         await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
@@ -1509,11 +1541,12 @@ async def test_model_progress_follows_stage_and_repairs_without_a_second_command
     from types import SimpleNamespace
     from app.analytics.database import ProjectionsDatabase
     from app.transport.manager import ProgressStream
-    from app.core.readiness import readiness_changed
+    from app.persistence.nlp_dependencies import model_changes
     manager = InMemoryTransportManager(create_canonical_repositories("memory"))
     frames = asyncio.Queue()
     class Socket:
-        state = SimpleNamespace(publication_path=ProjectionsDatabase(tmp_path / "store.db").path)
+        state = SimpleNamespace(publication_path=ProjectionsDatabase(tmp_path / "store.db").path,
+                                publication_delay=None, publication_wait=None)
         async def send_text(self, raw):
             pass
     socket = Socket()
@@ -1529,16 +1562,16 @@ async def test_model_progress_follows_stage_and_repairs_without_a_second_command
         return dict(status="current", value=dict(state=stage))
     try:
         binding.model = ProgressStream(read, frames.put, clock=lambda: tick)
-        await manager.watch_startup(binding, AsyncMock(return_value=dict(inbox="starting", findings="ready", analytics="ready", removals=0)))
+        await manager.watch_startup(binding, unchanging(inbox="starting", findings="ready", analytics="ready"))
         assert (await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))["value"]["state"] == "running"
         for _ in range(1000):
-            readiness_changed()
+            model_changes.tell()
         await asyncio.sleep(0)
         stage = "paused"
-        readiness_changed()
+        model_changes.tell()
         assert (await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))["value"]["state"] == "paused"
         tick = 2
-        await binding.refresh_system(True)
+        binding.queue_system_repair()
         assert (await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))["sequence"] == 3
         assert reads == ["running", "paused", "paused"]
     finally:
@@ -1574,12 +1607,12 @@ async def test_storage_wake_and_repair_follow_canonical_commits(tmp_path):
         delivered.append(known)
         return dict(heads)
 
+    socket.state.publication_delay = socket.state.publication_wait = None
     socket.state.publication_reader = lambda known: None
     socket.state.storage_reader = sample
     socket.state.publication_path = db.path
     try:
-        await manager.watch_startup(binding, AsyncMock(return_value=dict(
-            inbox="ready", findings="ready", analytics="ready", removals=0)))
+        await manager.watch_startup(binding, unchanging(inbox="ready", findings="ready", analytics="ready"))
         assert await asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS) == heads
         # An inbox that is open by the first reading also brings the list.
         await wait_for_test_state(lambda: binding.data_revision is not None)
@@ -1630,19 +1663,19 @@ async def test_checkpoint_samples_permission_after_admission(monkeypatch):
 @pytest.mark.asyncio
 async def test_disconnect_during_report_expiry_wake(tmp_path):
     from types import SimpleNamespace
-    from app.transport.manager import readiness_listeners
+    from app.transport.manager import LocalSQLite, model_changes
 
     async def discard(*args):
         pass
 
     state = SimpleNamespace(publication_path=tmp_path / "reports.sqlite3",
-                            publication_delay=60, publication_reader=lambda known: None)
+                            publication_delay=60, publication_wait=None, publication_reader=lambda known: None)
     binding = SimpleNamespace(websocket=SimpleNamespace(state=state), creator_account_id=DEV_ACCOUNT_ID,
                               marker="boot.scope", model=None, report=None, connection_id="page", listed=0)
     manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda _: {}, bridges={"page": binding})
-    before = set(readiness_listeners)
+    before = set(LocalSQLite._observers), list(model_changes.entries)
     await InMemoryTransportManager.watch_startup(
-        manager, binding, AsyncMock(return_value=dict(inbox="ready", findings="ready", analytics="ready", removals=0)))
+        manager, binding, unchanging(inbox="ready", findings="ready", analytics="ready"))
     # Cancel as the initial wake completes, before the next expiry.
     await asyncio.sleep(0)
     await asyncio.sleep(0)
@@ -1651,7 +1684,7 @@ async def test_disconnect_during_report_expiry_wake(tmp_path):
     try:
         done, _ = await asyncio.wait({watcher}, timeout=TEST_WAIT_SECONDS)
         assert watcher in done and watcher.cancelled()
-        assert readiness_listeners == before
+        assert (LocalSQLite._observers, model_changes.entries) == before
     finally:
         if not watcher.done():
             watcher.cancel()
@@ -1706,41 +1739,38 @@ async def test_pairing_checkpoint_precedes_slow_system_repair(previous):
 
 @pytest.mark.asyncio
 async def test_pairing_commit_does_not_queue_behind_another_settings_repair(tmp_path):
+    from threading import Event
     from types import SimpleNamespace
     from app.analytics.database import ProjectionsDatabase
 
     manager = InMemoryTransportManager(create_canonical_repositories("memory"))
     db = ProjectionsDatabase(tmp_path / "analytics.sqlite3")
-    events = []
+    events, held, release = [], Event(), Event()
+
+    def repair(known):
+        if release.is_set():
+            return None
+        held.set()
+        assert release.wait(TEST_WAIT_SECONDS)
+
+    release.set()
     socket = RecordingWebSocket("settings", events)
-    socket.state = SimpleNamespace(publication_path=db.path, publication_reader=lambda known: None)
+    socket.state = SimpleNamespace(publication_path=db.path, publication_delay=None, publication_wait=None,
+                                   publication_reader=repair)
     binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
         bridge_session_id=uuid4(), capabilities=["companion.checkpoint"])
     binding.marker = "boot.scope"
-    held = asyncio.Event()
-    release = asyncio.Event()
     try:
-        await manager.watch_startup(
-            binding, AsyncMock(return_value=dict(inbox="starting", findings="starting", analytics="starting", removals=0)))
-        publish = binding.refresh_system
-
-        async def slow(force):
-            held.set()
-            await release.wait()
-            await publish(force)
-
-        binding.refresh_system = slow
-
-        async def deliver():
-            await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID), checkpoint=True)
-            await manager._send_pairing_head(binding, 2)
-
-        task = asyncio.create_task(deliver())
-        await asyncio.wait_for(held.wait(), TEST_WAIT_SECONDS)
+        await manager.watch_startup(binding, unchanging(inbox="starting", findings="ready", analytics="ready"))
+        await wait_for_test_state(lambda: binding.startup)
+        release.clear()
+        await manager._send_pairing_head(binding, 1, 0, manager._side_frames(DEV_ACCOUNT_ID), checkpoint=True)
+        assert await asyncio.to_thread(held.wait, TEST_WAIT_SECONDS)
+        await manager._send_pairing_head(binding, 2)
         assert [f["payload"]["revision"] for _, _, f in events if f["type"] == "companion.state"] == [1, 2]
+        assert not release.is_set()
     finally:
         release.set()
-        await task
         await manager.disconnect_bridge(binding.connection_id)
 
 def test_storage_samples_one_policy_before_reading_and_rechecks_after(monkeypatch):
@@ -1929,13 +1959,14 @@ async def test_heads_that_had_to_wait_follow_without_another_change(tmp_path):
         socket.state.publication_wait = waits.pop() if waits else None
         return dict(metrics="1" if waits else "2", findings="1")
 
-    socket.state = SimpleNamespace(publication_path=ProjectionsDatabase(tmp_path / "analytics.sqlite3").path, publication_reader=reader)
+    socket.state = SimpleNamespace(publication_path=ProjectionsDatabase(tmp_path / "analytics.sqlite3").path,
+                                   publication_delay=None, publication_reader=reader)
     binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
         bridge_session_id=uuid4(), capabilities=["companion.checkpoint"])
     binding.marker = "boot.scope"
     try:
         await manager.watch_startup(
-            binding, AsyncMock(return_value=dict(inbox="starting", findings="ready", analytics="ready", removals=0)))
+            binding, unchanging(inbox="starting", findings="ready", analytics="ready"))
         async with asyncio.timeout(TEST_WAIT_SECONDS):
             while waits or [f["payload"]["publications"]["metrics"] for _, _, f in events if f["type"] == "system.state"] != ["1", "2"]:
                 await asyncio.sleep(0.01)

@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Annotated, Literal, NoReturn, TypeVar
 from urllib.parse import urlsplit
 
@@ -250,22 +251,17 @@ class AccessEventResponse(StreamingResponse):
     """
 
     def __init__(self, streams: AccessStreams, read: Callable[[], tuple], database,
-                 next_boundary: Callable[[], float | None], *, archive=False) -> None:
-        self.archive = archive
-        self.retired = self.stores_changed = False
+                 next_boundary: Callable[[], float | None], *, stores=None) -> None:
+        # An archive is read from stores that can close. `stores` listens to their state.
+        self.archive, self.stores = stores is not None, stores or (lambda _: nullcontext(lambda: None))
+        self.retired, self.next_state = False, lambda: None
         self.database = database
         self.streams, self.read, self.next_boundary = streams, read, next_boundary
         super().__init__(self.frames(), media_type="text/event-stream",
                          headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
         self.listener = None
 
-    def set(self) -> None:
-        """Wake for a store that opened, failed or closed for a removal."""
-        self.stores_changed = True
-        self.listener[1].set()
-
     async def __call__(self, scope, receive, send) -> None:
-        from app.core.readiness import listeners as readiness_listeners
         from app.provisioning.events import events
 
         if (self.streams.closed or len(self.streams.active) >= _ACCESS_STREAM_LIMIT
@@ -278,13 +274,12 @@ class AccessEventResponse(StreamingResponse):
         self.listener = events.subscribe()
         try:
             loop, signal, *_ = self.listener
-            if self.archive:
-                readiness_listeners.add((loop, self))
-            with self.database.observe_commits(lambda: loop.call_soon_threadsafe(signal.set)):
+            with (self.stores(signal.set) as self.next_state,
+                  self.database.observe_commits(lambda: loop.call_soon_threadsafe(signal.set))):
+                self.next_state()  # The first answer already comes from the stores as they are now.
                 await super().__call__(scope, receive, send)
         finally:
             events.unsubscribe(self.listener)
-            readiness_listeners.discard((loop, self))
             self.streams.active.discard(self)
             events.unwatch(self)
 
@@ -297,7 +292,7 @@ class AccessEventResponse(StreamingResponse):
             # Clear before the read. A commit during the read or the send stays
             # set for the next iteration.
             signal.clear()
-            changed, self.stores_changed = self.stores_changed, False
+            changed = self.next_state()
             try:
                 value = await asyncio.to_thread(self.read)
                 boundary = await asyncio.to_thread(self.next_boundary)

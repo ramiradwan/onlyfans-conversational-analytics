@@ -26,7 +26,7 @@ from app.analytics.nlp_processing import MENTION_RESIDENCE_SOURCES, FindingsRunn
 from app.analytics.nlp_execution import require_findings_execution
 from app.analytics.query_execution import QuestionCancelled
 from app.analytics.scheduling import _OwnedBoundedExecutor
-from app.core.readiness import readiness_changed
+from app.core.readiness import look_again
 from app.models.text_analysis_enrollment import EnrollmentBindingSuperseded
 from app.nlp.profiles import read_profile
 
@@ -205,7 +205,7 @@ class FindingsRuntime:
             raise
         self._failed = False
         self.failure = None
-        readiness_changed()
+        look_again()
         return True
 
     def _bind_consumers(self, binding):
@@ -409,7 +409,7 @@ class FindingsRuntime:
         first, self.failure = self.failure is None, 'findings_unavailable'
         if first:
             LOGGER.warning('analytics_findings_event reason_code=processing_unavailable')
-            readiness_changed()
+            look_again()
 
     def abort(self):
         self.begin_stop()

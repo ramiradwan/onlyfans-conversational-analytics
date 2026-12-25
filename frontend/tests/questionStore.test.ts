@@ -436,10 +436,11 @@ it('keeps a quote when the metrics change without rerunning the pinned question'
   expect(api.evidence).toHaveBeenCalledOnce();
 });
 
-it('removes a question, quote, thread and late history before the next answer', async () => {
+it.each([false, true])('removes a question, quote, thread and late history before the next answer, after a removal that is over: %s', async over => {
   vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
   const stop = startReadiness(vi.fn(), 'scope');
-  const publish = (analytics: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings: analytics, analytics });
+  const publish = (analytics: 'ready' | 'starting', removals = 0) =>
+    acceptReadiness({ binding: 'scope', inbox: 'ready', findings: analytics, analytics, removals });
   publish('ready');
   try {
     const { api, getPage } = await setup();
@@ -451,20 +452,16 @@ it('removes a question, quote, thread and late history before the next answer', 
     getPage.mockReturnValueOnce(pending.promise);
     const late = controller.actions.openConversation();
     await Promise.resolve();
-    publish('starting');
+    publish(over ? 'ready' : 'starting', Number(over));
     const empty = { result: null, source: null, thread: null, retrySource: undefined };
     expect(controller.getState()).toMatchObject(empty);
     pending.resolve(thread());
     await late;
-    expect(controller.getState()).toMatchObject(empty);
-    const returned = new Promise<void>(resolve => {
-      const stop = controller.subscribe(state => { if (state.source) { stop(); resolve(); } });
-    });
-    publish('ready');
-    await returned;
+    expect(controller.getState()).toMatchObject(over ? { thread: null } : empty);
+    publish('ready', Number(over));
+    await vi.waitFor(() => expect(controller.getState().source).toEqual(evidence()));
     expect(api.answer).toHaveBeenCalledTimes(2);
     expect(controller.getState().result).toEqual(answer());
-    expect(controller.getState().source).toEqual(evidence());
   } finally { stop(); }
 });
 

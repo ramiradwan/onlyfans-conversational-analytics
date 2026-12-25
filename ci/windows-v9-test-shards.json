@@ -486,6 +486,7 @@
     "tests/test_stale_reference_revision.py": 8,
     "tests/test_startup_maintenance.py": 8,
     "tests/test_startup_review_regressions.py": 5,
+    "tests/test_startup_state.py": 7,
     "tests/test_streamed_conversation_pending.py": 1,
     "tests/test_targeted_visibility_benchmark.py": 5,
     "tests/test_text_analysis_acquisition.py": 3,
@@ -688,21 +689,21 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "0838a42e1c4e09be143ed6f6cc20b45168202deca614d8fa26b01ff83f3a9a5b",
+    "inventory_sha256": "08d3fe2c23b173155afd4ee3e9a1e994156c9ff20116d420cc3f99a55c99d16b",
     "changes": {
       "full": {
         "added": [
-          "tests/test_bridge_during_startup.py"
+          "tests/test_startup_state.py"
         ],
         "removed": [],
         "modeled_load": {
           "1": 1349,
-          "2": 3042,
+          "2": 3046,
           "3": 4537,
           "4": 2215,
-          "5": 1301,
-          "6": 1365,
-          "7": 942,
+          "5": 1304,
+          "6": 1372,
+          "7": 966,
           "8": 1376
         }
       },
@@ -714,7 +715,7 @@
           "2": 484,
           "3": 539,
           "4": 640,
-          "5": 622,
+          "5": 629,
           "6": 628
         }
       },
@@ -722,8 +723,8 @@
         "added": [],
         "removed": [],
         "modeled_load": {
-          "1": 443,
-          "2": 483
+          "1": 442,
+          "2": 493
         }
       }
     },

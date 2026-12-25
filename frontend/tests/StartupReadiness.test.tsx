@@ -766,8 +766,12 @@ it('finishes an ordinary update interrupted before its read by a reconnect', asy
   expect(analyticsStore.getState().publication?.publication_revision).toBe(3);
 });
 
-it.each(['starting', 'between renders', 'reconnect'])('renews saved results in place after %s', async mode => {
+it.each(['starting', 'between renders', 'reconnect', 'a removal that is over'])('renews saved results in place after %s', async mode => {
   const workspace = await readyWorkspace(identity.publication_revision);
+  const over = mode === 'a removal that is over';
+  const publish = (metrics: string, findings: number, state: 'starting' | 'ready', removals: number) =>
+    workspace.publish(metrics, findings, state, over ? removals : undefined);
+  act(() => publish('a', identity.publication_revision, 'ready', 0));
   const old = analyticsStore.getState();
   expect(old.state.data).toBeTruthy();
   expect(old.publication).toBeTruthy();
@@ -778,8 +782,9 @@ it.each(['starting', 'between renders', 'reconnect'])('renews saved results in p
   request.mockImplementation((path, init) => String(path).endsWith('/full') ? held.promise : fetch(path, init));
   act(() => { void analyticsStoreActions.refresh(); });
   act(() => {
-    workspace.publish('a', identity.publication_revision, 'starting');
-    if (mode === 'between renders') workspace.publish('b', identity.publication_revision + 1, 'ready');
+    // Only the number of removals tells of a removal that is already over.
+    publish('a', identity.publication_revision, over ? 'ready' : 'starting', 1);
+    if (mode === 'between renders') publish('b', identity.publication_revision + 1, 'ready', 1);
   });
   expect(analyticsStore.getState().state.data).toBeNull();
   expect(analyticsStore.getState().publication).toBeNull();
@@ -808,7 +813,7 @@ it.each(['starting', 'between renders', 'reconnect'])('renews saved results in p
   fresh.graph!.node_count = 7;
   fresh.graph!.node_counts_by_kind.message = 4;
   metrics = () => Response.json(fresh);
-  if (mode !== 'between renders') workspace.publish('b', identity.publication_revision + 1, 'ready');
+  if (mode !== 'between renders') publish('b', identity.publication_revision + 1, 'ready', 1);
   waiting();
   held.resolve(Response.json(analyticsUpdateFixture()));
   await advance(1200);

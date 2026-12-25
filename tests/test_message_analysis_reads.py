@@ -411,8 +411,7 @@ def test_the_generations_leave_when_the_rows_take_over(world, runtime, client): 
 
 def test_a_full_disk_is_told_until_there_is_space_again(world, monkeypatch):
     monkeypatch.setattr(thread_module, "FULL_SECONDS", 0.05)
-    first, changed, pages, connect = world.accounts[0], [], [0], world.rows.connect
-    monkeypatch.setattr(thread_module, "readiness_changed", lambda: changed.append(1))
+    first, told, connect = world.accounts[0], [], world.rows.connect
     world.follow()
     with world.rows.read() as db:
         db.execute("VACUUM")
@@ -427,19 +426,21 @@ def test_a_full_disk_is_told_until_there_is_space_again(world, monkeypatch):
     monkeypatch.setattr(world.rows, "connect", limited)
     change_rows(world, "UPDATE message_analysis_analyzers SET config_digest='sha256:" + "1" * 64 + "'")
     thread = follower(world)
+    monkeypatch.setattr(world.rows, "wake_observers", lambda: told.append(thread._disk_full))
     chat = world.pick(first)["chat_id"]
     with world.opened():
         for _ in range(150):
             world.add_message(first, chat, world.now)
     thread.start()
     try:
-        wait_until(lambda: changed)
+        # Nothing is committed on a full disk, and whoever follows the file hears of it all the same.
+        wait_until(lambda: True in told)
         known = thread.heads("first", None)
         assert known["disk_full"] and PublicationHeads(findings="", metrics="", disk_full=True).model_dump() == dict(
             findings="", metrics="", disk_full=True)
         assert thread.heads("first", dict(known, metrics="shown"))["metrics"] == known.get("metrics", "shown")
         full_disk = False
-        wait_until(lambda: len(changed) == 2)
+        wait_until(lambda: not told[-1])
         wait_until(lambda: not any(reason(world, account) for account in world.accounts))
         assert thread.heads("first", known) == dict(thread.heads("first", None), disk_full=False, counting=None)
     finally:

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import json
 import threading
 
@@ -19,6 +20,11 @@ from test_desktop_browser_tasks import browser_access, setup as browser_setup
 from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
+
+
+def unchanging(wake):
+    """The stores of an archive that stay as they are."""
+    return nullcontext(lambda: None)
 
 
 class Served:
@@ -705,7 +711,7 @@ async def test_mixed_watches_yield_only_access_and_promote_after_close(tmp_path)
 
     def access(archive=False):
         return start(AccessEventResponse(AccessStreams(), lambda: ("available", 1),
-                                         coordinator.store.database, lambda: None, archive=archive))
+                                         coordinator.store.database, lambda: None, stores=unchanging if archive else None))
 
     def helper():
         return start(BrowserTaskEventResponse(coordinator, browser, task_row(coordinator, browser), tasks.helpers))
@@ -754,7 +760,7 @@ async def test_archive_repair_survives_unchanged_wakes(monkeypatch):
 
     wake = Wake()
     owner = webauthn.AccessEventResponse(SimpleNamespace(closed=False), lambda: ("available", (1,)),
-        None, lambda: None, archive=True)
+        None, lambda: None, stores=unchanging)
     owner.listener = None, wake
     stream = owner.frames()
     first = await anext(stream)
