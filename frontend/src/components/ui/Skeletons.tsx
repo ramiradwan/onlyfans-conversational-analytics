@@ -1,6 +1,5 @@
 import { keyframes } from '@emotion/react';
-import { Box, Divider, Paper, Skeleton, Stack, styled, Typography, type Theme } from '@mui/material';
-import type { SystemStyleObject } from '@mui/system';
+import { Box, Divider, Paper, Skeleton, Stack, styled, Typography } from '@mui/material';
 import type { ReactNode } from 'react';
 
 import { Panel } from './Panel';
@@ -49,6 +48,12 @@ export function LoadingCaption({
       </Typography>
     </Stack>
   );
+}
+
+/** Stands in the line of a value that is still coming. A dash says that there is no value. */
+export function ComingValue({ width = '2em', radius = 6 }: { width?: string; radius?: number }) {
+  return <Box component="span" aria-hidden="true" data-visual="coming-value"
+    sx={{ bgcolor: 'placeholder', borderRadius: `${radius}px`, display: 'inline-block', height: '0.7em', width }} />;
 }
 
 function QuietBar({
@@ -233,12 +238,7 @@ const TOPIC_ROWS = [
   { label: 138, bar: '28%', opacity: 0.16 },
 ] as const;
 
-// The first load and the empty result slots share the shapes below.
-export function LabelShape() {
-  return <Box sx={{ alignItems: 'center', display: 'flex', height: '100%' }}><QuietBar width="min(100%, 11rem)" height={9} /></Box>;
-}
-
-export function ChartShape() {
+function ChartShape() {
   return (
     <Box
       aria-hidden="true"
@@ -259,15 +259,15 @@ export function ChartShape() {
   );
 }
 
-export function ValueShape({ variant = 'inherit' }: { variant?: 'h4' | 'insight' | 'inherit' }) {
+function ValueShape() {
   return (
-    <Typography aria-hidden="true" variant={variant} sx={{ color: 'text.disabled', fontVariantNumeric: 'tabular-nums' }}>
+    <Typography aria-hidden="true" variant="h4" sx={{ color: 'text.disabled', fontVariantNumeric: 'tabular-nums' }}>
       —
     </Typography>
   );
 }
 
-export function TrackShape({ height, bar }: { height: number; bar?: string }) {
+function TrackShape({ height, bar }: { height: number; bar?: string }) {
   return (
     <Box
       aria-hidden="true"
@@ -283,11 +283,11 @@ const topicGrid = {
   gridTemplateColumns: { xs: '1fr auto', sm: 'minmax(120px, 1.3fr) minmax(140px, 2fr) 72px 96px' },
 };
 
-export function TopicShapes({ row = topicGrid }: { row?: SystemStyleObject<Theme> }) {
+function TopicShapes() {
   return (
     <Stack aria-hidden="true" divider={<Divider />}>
       {TOPIC_ROWS.map((topic, index) => (
-        <Box key={index} sx={[{ display: 'grid', alignItems: 'center', opacity: topic.opacity, py: 1.5 }, row]}>
+        <Box key={index} sx={{ ...topicGrid, display: 'grid', alignItems: 'center', opacity: topic.opacity, py: 1.5 }}>
           <QuietBar width={topic.label} height={11} />
           <TrackShape height={componentTokens.analytics.barThickness} bar={topic.bar} />
           {[0, 1].map((column) => (
@@ -398,20 +398,20 @@ export function AnalyticsSummarySkeleton({ message }: { message?: string }) {
               <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                 Average reply time
               </Typography>
-              <ValueShape variant="h4" />
+              <ValueShape />
             </Stack>
             <Stack spacing={1}>
               <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                 Messages you replied to
               </Typography>
-              <ValueShape variant="h4" />
+              <ValueShape />
               <TrackShape height={6} />
             </Stack>
             <Stack spacing={0.5}>
               <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                 Turns per conversation
               </Typography>
-              <ValueShape variant="h4" />
+              <ValueShape />
             </Stack>
           </Stack>
         </Panel>
@@ -436,7 +436,7 @@ export function AnalyticsSummarySkeleton({ message }: { message?: string }) {
                 Share
               </Typography>
               <Typography variant="caption" sx={{ display: { xs: 'none', sm: 'block' }, textAlign: 'end' }}>
-                Change from previous period
+                {'Change from first\u00a0half'}
               </Typography>
             </Box>
             <TopicShapes />

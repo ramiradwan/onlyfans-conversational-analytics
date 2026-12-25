@@ -492,9 +492,17 @@ export interface BrowserSurfacePayload {
 }
 
 type StoreAvailability = 'ready' | 'starting' | 'unavailable';
+/** While messages are counted: the day from which on all are, and the days since then that have messages. */
+export interface Counting {
+  /** The `removals` of the startup state that the days reflect. */
+  removals: number;
+  counted_from: IsoDateTime | null;
+  days: { date: IsoDateTime; sentiment_score: number; message_count: number }[];
+}
 export interface SystemStatePayload {
   storage?: { history: string; vault: string | null };
-  publications?: { metrics: string; findings: string };
+  /** Without `metrics`, it isn't known yet what the Summary can answer. */
+  publications?: { metrics?: string; findings: string; counting?: Counting; disk_full?: true };
   startup?: Removals & { binding: string; inbox: StoreAvailability; findings: StoreAvailability; analytics?: StoreAvailability; retrying?: boolean; steps?: Partial<Record<'inbox' | 'findings' | 'analytics', string>> };
   creator_account_id: string;
   processing_mode: 'processing_snapshot' | 'realtime' | 'resyncing';

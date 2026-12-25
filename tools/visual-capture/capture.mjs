@@ -29,7 +29,7 @@ const frontend = resolve(here, '../../frontend');
 
 const MAX_HEIGHT = 6000;
 export { FIXED_NOW } from './screen-matrix.mjs';
-export const SCREENS = createScreens({ assertMaxWidth, assertCentered, assertLoadingGeometry, assertMetricHierarchy });
+export const SCREENS = createScreens({ assertMaxWidth, assertCentered, assertSummaryGeometry, assertCountedDays, assertMetricHierarchy });
 
 function freePort() {
   return new Promise((resolvePort, reject) => {
@@ -114,16 +114,29 @@ async function assertBrandMarkIfPresent(page) {
   }
 }
 
-async function assertLoadingGeometry(page, viewport) {
-  const primary = await page.locator('[data-visual="analytics-loading-primary"]').boundingBox();
-  const replies = await page.locator('[data-visual="analytics-loading-replies"]').boundingBox();
-  const topics = await page.locator('[data-visual="analytics-loading-topics"]').boundingBox();
-  if (!primary || !replies || !topics) throw new Error('analytics loading geometry was not measurable');
+/** The Summary's cards keep one geometry, with their values and without them. */
+async function assertSummaryGeometry(page, viewport) {
+  const [tone, replies, topics] = await Promise.all(['Message tone over time', 'Your replies', 'Topics']
+    .map((name) => page.getByRole('region', { name, exact: true }).boundingBox()));
+  if (!tone || !replies || !topics) throw new Error('analytics summary geometry was not measurable');
   if (viewport.name === 'desktop') {
-    if (Math.abs(primary.y - replies.y) > 2) throw new Error('analytics loading panels no longer share a row');
-    if (topics.width <= primary.width) throw new Error('analytics topics loading panel must remain full width');
-  } else if (viewport.name === 'narrow' && replies.y <= primary.y) {
-    throw new Error('analytics loading panels must stack on narrow screens');
+    if (Math.abs(tone.y - replies.y) > 2) throw new Error('analytics panels no longer share a row');
+    if (topics.width <= tone.width) throw new Error('analytics topics panel must remain full width');
+  } else if (viewport.name === 'narrow' && replies.y <= tone.y) {
+    throw new Error('analytics panels must stack on narrow screens');
+  }
+}
+
+/** While messages are counted, the counted days are drawn and the shade covers exactly the others. */
+async function assertCountedDays(page) {
+  const plot = page.getByRole('img', { name: /^Message tone over time/ });
+  const [frame, shade, baseline, first] = await Promise.all([plot, plot.locator('[data-visual="uncounted-days"]'),
+    plot.locator('[data-visual="tone-baseline"]'), page.getByRole('button', { name: /^Jun 14, 2026:/ })]
+    .map((part) => part.evaluate((node) => { const { x, width } = node.getBoundingClientRect(); return { x, width }; })));
+  if (shade.width < frame.width * 0.3 || shade.width > frame.width * 0.6) throw new Error(`the shade covers ${shade.width}px of ${frame.width}px`);
+  const edge = shade.x + shade.width;
+  if (Math.abs(edge - baseline.x) > 1 || Math.abs(edge - (first.x + first.width / 2)) > 1) {
+    throw new Error('the shade does not end at the first counted day');
   }
 }
 

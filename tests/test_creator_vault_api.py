@@ -578,7 +578,7 @@ with TestClient(app) as client:
                 want = 'unavailable' if failure == 'analytics' or failed_retirement else 'ready'
                 wait_readiness(client, 'ready', want)
                 if failure == 'retirement_rebuild':
-                    wait_status(client, '/api/v1/insights/projection', 200)
+                    wait_status(client, '/api/v1/insights/full', 200)
                     client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
                         DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
                     )))

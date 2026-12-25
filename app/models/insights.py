@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Iterator, Literal
+from datetime import date
+from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
@@ -17,7 +18,6 @@ from app.models.analytics import (
     MetricProvenance,
     Sha256Digest,
 )
-from app.models.graph import ExtendedConversationNode
 from app.models.question_evidence import FindingsPublication, ReportEvidenceReference, ReportRequest
 from app.analytics.query_contracts import Count, Instant, QuestionRecord
 from app.nlp.contracts import Identifier
@@ -30,6 +30,8 @@ class AnalyticsErrorDetail(BaseModel):
     message: str = Field(min_length=1)
     availability: str | None = None
     retryable: bool | None = None
+    # The first and the last day of the requested period that has messages, or an empty list.
+    days: list[date] | None = None
 
 
 class AnalyticsErrorResponse(BaseModel):
@@ -47,7 +49,7 @@ class TopicMetricsResponse(BaseModel):
 
 
 class SliceProvenance(BaseModel):
-    """Range, coverage, and generation identity for one returned slice."""
+    """Range, coverage and source revision of one returned slice."""
 
     account_ref: AccountRef
     requested_window: AnalyticsWindow
@@ -57,38 +59,6 @@ class SliceProvenance(BaseModel):
     sample_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
     unavailable_reason: str | None = None
     source_revision: int = Field(ge=0)
-    projection_generation: int = Field(ge=1)
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str = Field(min_length=1)
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
-
-
-class TopicMetricsCollection(BaseModel):
-    """Topic metrics plus source, window, and adapter provenance."""
-
-    account_ref: AccountRef
-    availability: Literal[AvailabilityStatus.AVAILABLE] = AvailabilityStatus.AVAILABLE
-    topics: list[TopicMetricsResponse] = Field(default_factory=list)
-    window: AnalyticsWindow
-    provenance: AnalyzerProvenance
-    source_revision: int = Field(ge=0)
-    projection_generation: int = Field(ge=1)
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str = Field(min_length=1)
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
-    range_provenance: SliceProvenance
-
-    def __iter__(self) -> Iterator[TopicMetricsResponse]:
-        return iter(self.topics)
-
-    def __len__(self) -> int:
-        return len(self.topics)
 
 
 class SentimentTrendPoint(BaseModel):
@@ -106,13 +76,6 @@ class SentimentTrendResponse(BaseModel):
     window: AnalyticsWindow
     provenance: AnalyzerProvenance
     source_revision: int = Field(ge=0)
-    projection_generation: int = Field(ge=1)
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str = Field(min_length=1)
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
     range_provenance: SliceProvenance
 
 
@@ -130,19 +93,15 @@ class ResponseTimeMetricsResponse(BaseModel):
     window: AnalyticsWindow
     provenance: MetricProvenance
     source_revision: int = Field(ge=0)
-    projection_generation: int = Field(ge=1)
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str = Field(min_length=1)
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
     range_provenance: SliceProvenance
     unavailable_reasons: dict[str, str] = Field(default_factory=dict)
 
 
 class AnalyticsUpdate(BaseModel):
-    """Account-bound analytics snapshot with explicit slice provenance."""
+    """Account-bound analytics snapshot with explicit slice provenance.
+
+    What is about all messages is left out while older ones than those of the requested period aren't counted yet.
+    """
 
     availability: Literal[AvailabilityStatus.AVAILABLE] = AvailabilityStatus.AVAILABLE
     topics: list[TopicMetricsResponse] = Field(default_factory=list)
@@ -151,31 +110,13 @@ class AnalyticsUpdate(BaseModel):
     all_conversations_model: bool
     account_ref: AccountRef
     source_revision: int = Field(ge=0)
-    projection_generation: int = Field(ge=1)
-    projection_digest: Sha256Digest
-    canonical_content_digest: Sha256Digest
-    graph_digest: Sha256Digest
-    pipeline_revision: str = Field(min_length=1)
-    pipeline_config_digest: Sha256Digest
-    pipeline_identity_digest: Sha256Digest
     requested_window: AnalyticsWindow
     slice_windows: dict[str, AnalyticsWindow]
     slice_provenance: dict[str, SliceProvenance]
     analyzer_provenance: list[AnalyzerProvenance]
     metric_provenance: dict[str, MetricProvenance]
-    creator_metrics: CreatorMetrics
-    graph: GraphProjectionSummary
-
-
-class FullSyncResponse(BaseModel):
-    """Session-bound bootstrap envelope backed by an active projection."""
-
-    account_ref: AccountRef
-    conversations: list[ExtendedConversationNode] = Field(default_factory=list)
-    analytics: AnalyticsUpdate
-    conversation_window: AnalyticsWindow
-    conversation_metric_provenance: MetricProvenance
-    conversation_range_provenance: SliceProvenance
+    creator_metrics: CreatorMetrics | None
+    graph: GraphProjectionSummary | None
 
 
 class FindingsCategoryFilter(QuestionRecord):

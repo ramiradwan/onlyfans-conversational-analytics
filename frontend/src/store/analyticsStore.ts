@@ -1,12 +1,15 @@
 import { createStore, type StoreApi, useStore } from 'zustand';
 
-import { bridgeTransportStore, type BridgeTransportStore } from './transportStore';
+import { bridgeTransportStore, type BridgeTransportState, type BridgeTransportStore } from './transportStore';
 import {
   AnalyticsClientError,
   AnalyticsContractError,
   adaptAnalyticsReadModel,
+  allTime,
   classifyAnalyticsModel,
   fetchAnalyticsUpdate,
+  lastMonth,
+  rangeDates,
   readFindingsPublication, samePublication, type FindingsPublication,
   type AnalyticsDateRange,
   type AnalyticsFrameStatus,
@@ -15,6 +18,7 @@ import {
 } from '../analytics';
 import { ResultRead } from './resultRead';
 import { FindingsClientError } from '../analytics/findingsClient';
+import { keepsTrying } from '../services/startupCopy';
 import { resultVersion, onResultsRemoved, readiness, recheck, subscribeReadiness } from '../services/startupReadiness';
 
 
@@ -32,7 +36,10 @@ export interface AnalyticsStoreState {
   publicationFailed?: boolean;
   /** A report that was open before a removal is renewed. Its fans can still be read. */
   publicationStatus: 'pending' | 'renewing' | 'unavailable' | 'available';
-  dateRange: AnalyticsDateRange;
+  /** Null until the first answer says whether there are messages in the last 30 days. */
+  dateRange: AnalyticsDateRange | null;
+  /** New messages can't be counted until there is space on the disk. */
+  diskFull: boolean;
   actions: AnalyticsStoreActions;
 }
 
@@ -60,7 +67,15 @@ function frameData(state: AnalyticsReadState): AnalyticsReadModel | null {
 }
 
 function isValidRange(range: AnalyticsDateRange): boolean {
-  return !range.startDate || !range.endDate || range.startDate <= range.endDate;
+  const { startDate, endDate } = rangeDates(range);
+  return !startDate || !endDate || startDate <= endDate;
+}
+
+/** Whether a range can be answered as far as the connection has told. A page that is told nothing has to ask. */
+function covers(heads: BridgeTransportState['publications'], range: AnalyticsDateRange): boolean {
+  if (!heads?.counting) return !heads || Boolean(heads.metrics);
+  const { startDate } = rangeDates(range);
+  return Boolean(startDate && heads.counting.counted_from && heads.counting.counted_from.slice(0, 10) <= startDate);
 }
 
 /**
@@ -104,6 +119,12 @@ export function createAnalyticsStore(
   return createStore<AnalyticsStoreState>((set, get) => {
     let reportRead: AbortController | null = null;
     let reportPending = false;
+    // What the connection said last. A count from before a removal doesn't say what can be answered now.
+    const told = () => {
+      const { publications } = source.getState();
+      const old = publications?.counting && publications.counting.removals < (readiness()?.removals ?? 0);
+      return old ? { findings: publications.findings } : publications;
+    };
 
     const invalidate = () => {
       requestSequence += 1;
@@ -123,9 +144,16 @@ export function createAnalyticsStore(
       }, pendingDelay);
     };
 
+    // Without messages in the last 30 days, Analytics opens on all of them. Nothing has been shown before that.
+    const openAllTime = () => {
+      set({ dateRange: allTime });
+      return refresh();
+    };
+
     const refresh = async (): Promise<void> => {
       if (!active) return;
       const { state, dateRange } = get();
+      const range = dateRange ?? lastMonth;
       const priorData = frameData(state);
       const priorStatus = frameStatus(state);
       const allowPriorFrame = priorData !== null && priorStatus !== null;
@@ -139,16 +167,18 @@ export function createAnalyticsStore(
       if (!metrics.retrying) {
         if (allowPriorFrame) set({ state: { status: priorStatus, data: priorData, isRefreshing: true,
           message: priorStatus === 'baseline' ? 'These results are early estimates.' : null } });
-        else if (state.status !== 'renewing') set({ state: loadingState() });
+        else if (state.status !== 'renewing' && state.status !== 'building') set({ state: loadingState() });
       }
       try {
-        const update = await metrics.run(controller, () => fetchUpdate({ range: dateRange, signal: controller.signal }));
-        if (!current() || (priorData && pendingInvalidation && (pendingDelay === 0 || source.getState().session?.binding))) return;
-        const model = adaptAnalyticsReadModel(update);
+        const update = await metrics.run(controller, () => fetchUpdate({ range, signal: controller.signal }));
+        if (!current()) return;
+        const model = adaptAnalyticsReadModel(update, range);
+        if (!dateRange && !model.sentimentTrend.length) return openAllTime();
         const status = classifyAnalyticsModel(model);
         metrics.reset();
         metricsReady = true;
         set({
+          dateRange: range,
           state: {
             status,
             data: model,
@@ -160,18 +190,31 @@ export function createAnalyticsStore(
         if (!current()) return;
         const client = error instanceof AnalyticsClientError ? error : null;
         const message = error instanceof AnalyticsContractError ? 'We couldn’t open these results. Try again.'
-          : client?.message ?? 'The app keeps trying.';
+          : client?.message ?? keepsTrying;
+        // Results of other dates don't stay under the chosen ones.
+        const kept = priorData?.range === range ? priorData : null;
+        if (client?.availability === 'building') {
+          if (!dateRange && client.days?.length === 0) return openAllTime();
+          const last = get().state;
+          const heads = told();
+          const counted = covers(heads, range);
+          // The connection says when the range can be answered, so nothing asks again until then.
+          if (counted) metrics.failed(error, refresh);
+          else metrics.reset();
+          set({ dateRange: client.days ? range : dateRange, state: { status: 'building', isRefreshing: false, message,
+            ...(kept && priorStatus && (counted || !heads?.counting) ? { data: kept, previousStatus: priorStatus } : { data: null, previousStatus: null,
+              days: client.days, counting: heads?.counting ?? (last.status === 'building' && !last.data ? last.counting : null) }) } });
+          return;
+        }
         const denied = client?.status === 401 || client?.status === 403;
-        const show = () => set({ state: { status: 'error', data: denied ? null : priorData,
-          previousStatus: denied ? null : priorStatus, isRefreshing: false, message } });
+        const show = (text = message) => set({ state: { status: 'error', data: denied ? null : kept,
+          previousStatus: denied || !kept ? null : priorStatus, isRefreshing: false, message: text } });
         if (client?.status === 404) {
           metrics.reset();
           set({ state: { status: 'unavailable', data: null, isRefreshing: false, message } });
-        } else if (!metrics.failed(error, refresh, priorData ? undefined : show)) show();
-        else if (priorData && client?.availability === 'building') set({ state: { status: 'building', data: priorData,
-          previousStatus: priorStatus, isRefreshing: false, message } });
-        else if (priorData && priorStatus) set({ state: { status: priorStatus, data: priorData,
-          isRefreshing: false, message: state.message } });
+        } else if (!metrics.failed(error, refresh, () => show(kept ? keepsTrying : message))) show();
+        else if (get().state.isRefreshing) set({ state: kept && priorStatus
+          ? { status: priorStatus, data: kept, isRefreshing: false, message: state.message } : loadingState() });
       } finally {
         if (sequence === requestSequence) {
           activeRequest = null;
@@ -217,7 +260,7 @@ export function createAnalyticsStore(
       reportRead?.abort();
       reportRead = null;
       metricsReady &&= keepPublication;
-      if (!keepPublication) set({ publication: null, publicationStatus: 'pending', publicationFailed: false });
+      if (!keepPublication) set({ publication: null, publicationStatus: 'pending', publicationFailed: false, diskFull: false });
       publicationSequence += 1;
       closePublications?.();
       closePublications = null;
@@ -229,6 +272,7 @@ export function createAnalyticsStore(
     let awaitingSnapshot = false;
     let resumeMetrics = false;
     let frameAccount = source.getState().creatorAccountId;
+    let rangeAccount = frameAccount;
     const stopMetrics = () => {
       metrics.reset();
       if (refreshTimer !== null) clearTimeout(refreshTimer);
@@ -248,6 +292,10 @@ export function createAnalyticsStore(
         stopMetrics();
         set({ state: loadingState() });
         awaitingSnapshot = false;
+      }
+      if (frameAccount) {
+        if (rangeAccount && rangeAccount !== frameAccount) set({ dateRange: null });
+        rangeAccount = frameAccount;
       }
       const grace = value.reconnectGrace && !changedAccount && !value.protocolError?.fatal;
       if (grace && publicationScope) {
@@ -292,13 +340,25 @@ export function createAnalyticsStore(
         if (reportRead || waiting('findings')) reportPending = true;
         else void refreshFindings();
       };
+      const takeCounting = () => {
+        const { state } = get();
+        const days = told()?.counting;
+        // At the end the counted days stay until the answer that completes them.
+        set({ diskFull: Boolean(source.getState().publications?.disk_full),
+          ...(days && state.status === 'building' && !state.data ? { state: { ...state, counting: days } } : {}) });
+      };
       let last = value.publications;
+      takeCounting();
       closePublications = source.subscribe(() => {
         const heads = source.getState().publications;
         if (!heads || last === heads) return;
         const previous = last;
         last = heads;
-        if (previous?.metrics !== heads.metrics) readPublication();
+        takeCounting();
+        const { state, dateRange } = get();
+        // The days of a range move on with the clock, so it can be complete without a difference between two frames.
+        const complete = state.status === 'building' && !state.data && covers(told(), dateRange ?? lastMonth);
+        if (complete || heads.metrics && previous?.metrics !== heads.metrics) readPublication();
         if (previous?.findings !== heads.findings) readReport();
       });
       if (!returning || reportPending || !get().publication) readReport();
@@ -311,7 +371,7 @@ export function createAnalyticsStore(
         sourceKey = currentSourceKey();
         const stopRemoval = onResultsRemoved('metrics', () => {
           metrics.reset();
-          if (get().state.data) {
+          if (get().state.data || get().state.status === 'building') {
             // Let the first read settle before draining its queued notification.
             if (metricsReady) invalidate();
             set({ state: { status: 'renewing', data: null, isRefreshing: false, message: null } });
@@ -385,7 +445,8 @@ export function createAnalyticsStore(
       state: loadingState(),
       publication: null,
       publicationStatus: 'pending',
-      dateRange: { startDate: '', endDate: '' },
+      dateRange: null,
+      diskFull: false,
       actions,
     };
   });

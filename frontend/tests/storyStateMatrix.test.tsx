@@ -25,6 +25,8 @@ describe('complete story state matrix', () => {
       'loading',
       'renewing',
       'unavailable',
+      'counting',
+      'disk-full',
       'building',
       'baseline',
       'model',

@@ -1,67 +1,67 @@
-"""The one way to the analysis rows, and the values of the Summary that are added up from them."""
+"""The one way to the analysis rows, and the values that are added up from them."""
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from fractions import Fraction
-from typing import Any, Iterator, NamedTuple
+from functools import cached_property
+from hashlib import sha256
+from statistics import median
+from typing import Any, Iterator
 
-from app.analytics.enrichment import EnrichmentStage
 from app.analytics.message_analysis.position import at_head, continues, read_heads, read_position
-from app.analytics.message_analysis.rows import DAY_US, ENTITY, MILLION, SENTIMENTS, STATE, TOPIC, microseconds, moment
-from app.analytics.metrics import creator_metrics
+from app.analytics.message_analysis.rows import (
+    DAY_US, ENTITY, MILLION, SENTIMENTS, STATE, TOPIC, MessageAnalyzer, microseconds, moment, reference,
+)
+from app.analytics.metrics import conversation_totals, creator_metrics, sample_coverage
 from app.analytics.opaque_refs import account_ref
 from app.analytics.summary_buckets import ConversationTotals, Responses, WindowTotals, rounded
-from app.models.analytics import AnalyticsWindow, AnalyzerProvenance, CreatorMetrics, GraphProjectionSummary, WindowScope
+from app.models.analytics import (
+    AnalyticsWindow, AnalyzerProvenance, ConversationMetrics, CreatorMetrics, GraphProjectionSummary, WindowScope,
+)
 from app.persistence.database import LocalSQLite
+
+# Later than any message.
+NEVER = 1 << 62
 
 
 class MessageAnalysisUnavailable(RuntimeError):
-    """The rows can't answer now. The reason is ``absent``, ``behind``, ``comparing``, ``filling`` or ``expired``."""
+    """The rows can't answer now.
+
+    ``absent``     the messages file doesn't have the account
+    ``opening``    the analysis file isn't open yet
+    ``behind``     a change of the messages hasn't reached the rows
+    ``comparing``  the messages file was exchanged, and the rows are compared with it
+    ``filling``    a message of the period isn't counted yet
+    ``refused``    messages aren't counted, and the account may not analyze any
+    ``expired``    a message that may no longer be shown hasn't been removed
+    """
 
     def __init__(self, reason: str) -> None:
         super().__init__(f"message_analysis_{reason}")
         self.reason = reason
 
 
-class Progress(NamedTuple):
-    """How much of the filler's pass is done, and how many messages have no row although they should."""
-
-    filling: str | None
-    done: int
-    total: int
-    waiting: int
-    failed: int
-    repairs: int
-
-
-class AccountValues(NamedTuple):
-    creator: CreatorMetrics
-    graph: GraphProjectionSummary
-    analyzers: list[AnalyzerProvenance]
-    window: AnalyticsWindow
-
-
 @contextmanager
-def read_message_analysis(rows: LocalSQLite, messages: LocalSQLite, account: str, *, expired_at: datetime,
-                          ) -> Iterator[MessageAnalysis]:
+def read_message_analysis(rows: LocalSQLite, messages: LocalSQLite, account: str, analyzer: MessageAnalyzer, *,
+                          expired_at: datetime, admitted: Callable[[str], bool]) -> Iterator[MessageAnalysis]:
     """Hand out the rows of an account at the committed state of its messages, or refuse.
 
     Both files stay at that state until the block ends. Messages sent up to ``expired_at`` are never shown.
     """
     with rows.read_snapshot() as db, messages.read_snapshot() as source:
-        position = read_position(db, account)
-        if position is None:
+        head, position = read_heads(source, account).get(account), read_position(db, account)
+        if head is None:
             raise MessageAnalysisUnavailable("absent")
-        if position["compared"] is not None:
+        if position is not None and position["compared"] is not None:
             raise MessageAnalysisUnavailable("comparing")
-        head = read_heads(source, account).get(account)
-        if head is None or not at_head(position, head):
+        if position is None or not at_head(position, head):
             raise MessageAnalysisUnavailable("behind")
-        state = MessageAnalysis(db, account, position)
-        if state.first is not None and state.first <= microseconds(expired_at):
+        state = MessageAnalysis(db, source, account, position, analyzer, admitted)
+        if state.oldest <= microseconds(expired_at):
             raise MessageAnalysisUnavailable("expired")
         yield state
 
@@ -79,61 +79,171 @@ def message_analysis_follows(rows: LocalSQLite, messages: LocalSQLite, account: 
 
 
 class MessageAnalysis:
-    """The rows of one account at one state of the messages."""
+    """The rows of one account at one state of the messages.
 
-    def __init__(self, db, account: str, position) -> None:
-        self._db, self._account, self._position = db, account, position
+    The values over all messages are named like those of a projection. Without a licence, messages that wait for their
+    analysis lower the coverage like those whose analysis failed.
+    """
+
+    def __init__(self, db, messages, account: str, position, analyzer: MessageAnalyzer, admitted: Callable[[str], bool]) -> None:
+        self._db, self._position, self._analyzer = db, position, analyzer
         self._account_no = position["account_no"]
-        self.first, self.last = self._edge(0, "ASC"), self._edge(1 << 62, "DESC")
+        self.messages = messages
+        self.account_ref, self.source_revision = account_ref(account), position["revision"]
+        self.first, self.last = self._edge(0, "ASC"), self._edge(NEVER, "DESC")
+        missing = db.execute("SELECT min(at) FROM message_analysis_missing WHERE account_no=?", (self._account_no,)).fetchone()[0]
+        # The oldest message, with or without a row.
+        self.oldest = min(NEVER if at is None else at for at in (self.first, missing))
+        self.window = AnalyticsWindow(scope=WindowScope.ALL_TIME, start=moment(self.first), end=moment(self.last))
+        self.counted_from = self._counted_from(lambda: admitted(account))
 
-    def progress(self) -> Progress:
-        found = dict(self._db.execute("SELECT failed,count(*) FROM message_analysis_missing WHERE account_no=? GROUP BY failed",
-                                      (self._account_no,)).fetchall())
-        position = self._position
-        return Progress(position["filling"], position["fill_done"], position["fill_total"],
-                        found.get(0, 0), found.get(1, 0), position["repairs"])
+    def _counted_from(self, admitted: Callable[[], bool]) -> int:
+        """The moment from which on every message has been counted by this version of the analyzers."""
+        position, since = self._position, None
+        waiting = self._db.execute("SELECT max(at) FROM message_analysis_missing WHERE account_no=? AND failed=0",
+                                   (self._account_no,)).fetchone()[0]
+        version = self._db.execute("SELECT config_digest FROM message_analysis_analyzers WHERE analyzer_no=?",
+                                   (position["analyzer_no"],)).fetchone()
+        renewed = version is None or version[0] != self._analyzer.config_digest
+        filling = renewed or position["filling"] is not None
+        if (filling or waiting is not None) and not admitted():
+            if filling:
+                raise MessageAnalysisUnavailable("refused")
+            waiting = None
+        if filling:
+            if renewed or position["fill_sent_at"] is None:
+                return NEVER
+            # The filler goes by the text of the time, and that doesn't order the fractions of a second.
+            since = (microseconds(datetime.fromisoformat(position["fill_sent_at"])) // MILLION + 1) * MILLION
+        return max(since or 0, 0 if waiting is None else waiting + 1)
 
     def require_filled(self, start: int | None) -> None:
-        """Refuse a period in which a message hasn't been looked at yet, or not with this version of the analyzers."""
-        position = self._position
-        if position["filling"] is not None and (position["fill_sent_at"] is None or start is None
-                or start <= microseconds(datetime.fromisoformat(position["fill_sent_at"]))) or self.progress().waiting:
+        """Refuse a period in which a message isn't counted yet."""
+        if (start or 0) < self.counted_from:
             raise MessageAnalysisUnavailable("filling")
 
-    def account_values(self, stage: EnrichmentStage) -> AccountValues:
-        """The values over all messages, from the account's own sums."""
-        self.require_filled(None)
-        db, account_no = self._db, self._account_no
-        reference = account_ref(self._account)
-        sums = db.execute("SELECT * FROM message_analysis_sums WHERE account_no=? AND scope=0", (account_no,)).fetchone()
-        labels: dict[int, Counter] = {TOPIC: Counter(), ENTITY: Counter(), STATE: Counter()}
-        for kind, name, count in db.execute("SELECT kind,name,mentions FROM message_analysis_label_sums WHERE account_no=? AND scope=0",
-                                            (account_no,)):
-            labels[kind][name] = count
-        chats, people = db.execute("SELECT count(*),count(DISTINCT participant_ref) FROM message_analysis_chats WHERE account_no=?",
-                                   (account_no,)).fetchone()
-        subjects = {kind: (count, messages) for kind, count, messages in db.execute(
-            "SELECT kind,count(*),sum(messages) FROM message_analysis_subjects WHERE account_no=? GROUP BY kind", (account_no,))}
-        count, inbound, crossings, crossing_us, score = (
-            sums[name] if sums else 0 for name in ("messages", "inbound", "crossings", "crossing_us", "score"))
-        first, last = moment(self.first), moment(self.last)
-        eligible = count + self._failed(None, None)
-        coverage = round(count / eligible, 6) if eligible else None
-        creator = creator_metrics(
-            reference, chats, people, first, last, count, inbound, count - inbound,
-            sums["inbound_runs"] if sums else 0, crossings,
-            Counter({name: sums[name] for name in SENTIMENTS if sums and sums[name]}), labels[TOPIC], labels[ENTITY], labels[STATE],
-            weighted_response_total=Fraction(crossing_us, MILLION), weighted_sentiment_total=Fraction(score, MILLION),
-            coverage=coverage)
-        samples = count, sum(labels[TOPIC].values()), count
-        confidences = (sums[name] if sums else 0 for name in ("confidence", "topic_confidence", "state_confidence"))
-        analyzers = [descriptor.model_copy(update=dict(
-            analyzed_sample_count=count, eligible_sample_count=eligible, sample_coverage=coverage,
+    @property
+    def heads(self) -> dict[str, Any]:
+        """A marker that moves with everything a complete answer depends on, and the days until every message is counted."""
+        counted = () if self.counted_from else (self._sums["messages"], self._missing)
+        position = [self._position[name] for name in ("epoch", "revision", "analyzer_no", "repairs")]
+        return dict(metrics=sha256(repr((self.account_ref, *position, *counted)).encode()).hexdigest(), counting=self._counting)
+
+    @property
+    def _counting(self) -> dict[str, Any] | None:
+        """The first UTC day from which on every message is counted, and the tone of each day since then."""
+        if not self.counted_from or self.counted_from == NEVER:
+            return dict(counted_from=None, days=[]) if self.counted_from else None
+        first = -(-self.counted_from // DAY_US)
+        return dict(counted_from=moment(first * DAY_US).isoformat(), days=[
+            dict(date=moment(day * DAY_US).isoformat(), sentiment_score=rounded(score, MILLION * count), message_count=count)
+            for day, score, count in self._db.execute("""SELECT key,score,messages FROM message_analysis_sums
+                WHERE account_no=? AND scope=2 AND key>=? ORDER BY key""", (self._account_no, first))])
+
+    @cached_property
+    def _sums(self) -> Any:
+        row = self._db.execute("SELECT * FROM message_analysis_sums WHERE account_no=? AND scope=0", (self._account_no,)).fetchone()
+        return Counter() if row is None else dict(row)
+
+    @cached_property
+    def _missing(self) -> int:
+        return self._failed(None, None)
+
+    @cached_property
+    def _people(self) -> tuple[int, int]:
+        return tuple(self._db.execute("SELECT count(*),count(DISTINCT participant_ref) FROM message_analysis_chats WHERE account_no=?",
+                                      (self._account_no,)).fetchone())
+
+    def _labels(self, scope: int) -> dict[int, dict[int, Counter]]:
+        labels: dict[int, dict[int, Counter]] = defaultdict(lambda: {TOPIC: Counter(), ENTITY: Counter(), STATE: Counter()})
+        for key, kind, name, count in self._db.execute(
+                "SELECT key,kind,name,mentions FROM message_analysis_label_sums WHERE account_no=? AND scope=?", (self._account_no, scope)):
+            labels[key][kind][name] = count
+        return labels
+
+    @cached_property
+    def analyzers(self) -> list[AnalyzerProvenance]:
+        """The analyzers, with what they have analyzed once every message is counted."""
+        if self.counted_from:
+            return list(self._analyzer.stage._descriptors)
+        sums, count = self._sums, self._sums["messages"]
+        eligible = count + self._missing
+        topics = self._db.execute("SELECT ifnull(sum(mentions),0) FROM message_analysis_label_sums WHERE account_no=? AND scope=0 AND kind=1",
+                                  (self._account_no,)).fetchone()[0]
+        samples = (count, sums["confidence"]), (topics, sums["topic_confidence"]), (count, sums["state_confidence"])
+        return [descriptor.model_copy(update=dict(
+            analyzed_sample_count=count, eligible_sample_count=eligible, sample_coverage=sample_coverage(count, self._missing),
             mean_confidence=rounded(confidence, MILLION * n) if n else None,
             unavailable_reason=None if eligible else "no_eligible_samples"))
-            for descriptor, n, confidence in zip(stage._descriptors, samples, confidences, strict=True)]
-        return AccountValues(creator, _graph(reference, self._position["revision"], count, chats, people, subjects), analyzers,
-                             AnalyticsWindow(scope=WindowScope.ALL_TIME, start=first, end=last))
+            for descriptor, (n, confidence) in zip(self._analyzer.stage._descriptors, samples, strict=True)]
+
+    @cached_property
+    def creator_metrics(self) -> CreatorMetrics | None:
+        """The values over all messages, once every message is counted."""
+        if self.counted_from:
+            return None
+        sums, labels, (chats, people) = self._sums, self._labels(0)[0], self._people
+        count, inbound = sums["messages"], sums["inbound"]
+        return creator_metrics(
+            self.account_ref, chats, people, self.window.start, self.window.end, count, inbound, count - inbound,
+            sums["inbound_runs"], sums["crossings"], _sentiments(sums), labels[TOPIC], labels[ENTITY], labels[STATE],
+            weighted_response_total=Fraction(sums["crossing_us"], MILLION), weighted_sentiment_total=Fraction(sums["score"], MILLION),
+            missing=self._missing)
+
+    @cached_property
+    def conversation_metrics(self) -> list[ConversationMetrics]:
+        """The values of each chat over all its counted messages."""
+        db, own, labels = self._db, (self._account_no,), self._labels(1)
+        missing = dict(db.execute("SELECT conversation_ref,count(*) FROM message_analysis_missing WHERE account_no=? GROUP BY 1", own).fetchall())
+        times = {chat: values for chat, *values in db.execute("""SELECT chat_no,min(at),max(at),max(since_previous_us)
+            FROM message_analysis WHERE +account_no=? GROUP BY chat_no""", own)}
+        delays: dict[int, list[int]] = defaultdict(list)
+        for chat, delay in db.execute("""SELECT chat_no,since_previous_us FROM message_analysis
+                WHERE +account_no=? AND previous_inbound IS 1 AND NOT inbound""", own):
+            delays[chat].append(delay)
+        found = []
+        for sums in db.execute("""SELECT s.*,c.conversation_ref,c.participant_ref FROM message_analysis_sums s
+                JOIN message_analysis_chats c ON c.chat_no=s.key WHERE s.account_no=? AND s.scope=1 ORDER BY c.conversation_ref""", own):
+            chat, count, inbound, replies = sums["key"], sums["messages"], sums["inbound"], delays[sums["key"]]
+            first, last, silence = times[chat]
+            found.append(conversation_totals(
+                self.account_ref, reference("conversation", sums["conversation_ref"]), reference("participant", sums["participant_ref"]), 0,
+                moment(first), moment(last), count, inbound, count - inbound, sums["runs"], sums["inbound_runs"], sums["crossings"],
+                Fraction(sums["crossing_us"], MILLION), Fraction(median(replies)) / MILLION if replies else None,
+                None if silence is None else Fraction(silence, MILLION), Fraction(sums["score"], MILLION * count), _sentiments(sums),
+                *labels[chat].values(), missing=missing.get(sums["conversation_ref"], 0)))
+        return found
+
+    @cached_property
+    def graph(self) -> GraphProjectionSummary | None:
+        """The size of the relationship graph over all messages, once every message is counted."""
+        if self.counted_from:
+            return None
+        messages, (chats, people) = self._sums["messages"], self._people
+        subjects = {kind: (count, uses) for kind, count, uses in self._db.execute(
+            "SELECT kind,count(*),sum(messages) FROM message_analysis_subjects WHERE account_no=? GROUP BY kind", (self._account_no,))}
+        (topics, topic_uses), (entities, entity_uses) = subjects.get(TOPIC, (0, 0)), subjects.get(ENTITY, (0, 0))
+        nodes = dict(affect_state=messages, conversation=chats, engagement_state=messages, entity=entities,
+                     message=messages, participant=people + 1 if messages else 0, topic=topics)
+        edges = dict(contains=messages, expresses_affect=messages, has_engagement_state=messages, mentions_entity=entity_uses,
+                     mentions_topic=topic_uses, participates_in=2 * chats, precedes=messages - people, received_by=messages, sent=messages)
+        nodes, edges = ({key: count for key, count in values.items() if count} for values in (nodes, edges))
+        return GraphProjectionSummary(
+            account_ref=self.account_ref, source_revision=self.source_revision, node_count=sum(nodes.values()),
+            edge_count=sum(edges.values()), node_counts_by_kind=nodes, edge_counts_by_relation=edges)
+
+    @cached_property
+    def _conversations(self) -> ConversationTotals:
+        """The coverage of the chats, each weighted by its counted messages."""
+        count, covered = self._sums["messages"], self._sums["messages"]
+        if self._missing:
+            for messages, missing in self._db.execute("""SELECT s.messages,m.missing
+                    FROM (SELECT conversation_ref,count(*) AS missing FROM message_analysis_missing WHERE account_no=?1 GROUP BY 1) m
+                    JOIN message_analysis_chats c ON c.account_no=?1 AND c.conversation_ref=m.conversation_ref
+                    JOIN message_analysis_sums s ON s.account_no=?1 AND s.scope=1 AND s.key=c.chat_no""", (self._account_no,)):
+                covered -= messages * (1 - sample_coverage(messages, missing))
+        return ConversationTotals(samples=count, coverage=round(covered / count, 6) if count else 0.0 if self._missing else None,
+                                  all_model=not count and not self.counted_from)
 
     def window_totals(self, window: AnalyticsWindow) -> WindowTotals:
         """The values of a period, from the sums of its days and the rows at its ends."""
@@ -141,11 +251,7 @@ class MessageAnalysis:
         ends = (None, None) if window.scope is WindowScope.ALL_TIME else (window.start, window.end)
         low, high = (None if end is None else microseconds(end) for end in ends)
         self.require_filled(low)
-        totals = WindowTotals(failed=self._failed(low, high))
-        count = self._db.execute("SELECT ifnull(sum(messages),0) FROM message_analysis_sums WHERE account_no=? AND scope=0",
-                                 (self._account_no,)).fetchone()[0]
-        totals.conversations = ConversationTotals(
-            samples=count, coverage=round(count / (count + self._failed(None, None)), 6) if count else None, all_model=not count)
+        totals = WindowTotals(failed=self._failed(low, high), conversations=self._conversations)
         first = None if self.first is None else self.first if low is None else self._edge(low, "ASC")
         last = None if self.last is None else self.last if high is None else self._edge(high, "DESC")
         if first is None or last is None or first > last:
@@ -241,9 +347,9 @@ class MessageAnalysis:
                                         (account_no,)).fetchall())
 
     def _failed(self, low: int | None, high: int | None) -> int:
-        """How many messages of a period have no values because their analysis failed."""
-        return self._db.execute("SELECT count(*) FROM message_analysis_missing WHERE account_no=? AND failed AND at BETWEEN ? AND ?",
-                                (self._account_no, low or 0, 1 << 62 if high is None else high)).fetchone()[0]
+        """How many messages of a counted period have no values."""
+        return self._db.execute("SELECT count(*) FROM message_analysis_missing WHERE account_no=? AND at BETWEEN ? AND ?",
+                                (self._account_no, low or 0, NEVER if high is None else high)).fetchone()[0]
 
     def _edge(self, at: int, order: str) -> int | None:
         row = self._db.execute(f"""SELECT at FROM message_analysis WHERE account_no=? AND at{'>=' if order == 'ASC' else '<='}?
@@ -251,14 +357,5 @@ class MessageAnalysis:
         return row and row[0]
 
 
-def _graph(reference: str, revision: int, messages: int, chats: int, people: int, subjects: Any) -> GraphProjectionSummary:
-    """The size of the relationship graph over the same messages."""
-    topics, topic_uses = subjects.get(TOPIC, (0, 0))
-    entities, entity_uses = subjects.get(ENTITY, (0, 0))
-    nodes = dict(affect_state=messages, conversation=chats, engagement_state=messages, entity=entities,
-                 message=messages, participant=people + 1 if messages else 0, topic=topics)
-    edges = dict(contains=messages, expresses_affect=messages, has_engagement_state=messages, mentions_entity=entity_uses,
-                 mentions_topic=topic_uses, participates_in=2 * chats, precedes=messages - people, received_by=messages, sent=messages)
-    nodes, edges = ({key: count for key, count in values.items() if count} for values in (nodes, edges))
-    return GraphProjectionSummary(account_ref=reference, source_revision=revision, node_count=sum(nodes.values()),
-                                  edge_count=sum(edges.values()), node_counts_by_kind=nodes, edge_counts_by_relation=edges)
+def _sentiments(sums: Any) -> Counter:
+    return Counter({name: sums[name] for name in SENTIMENTS if sums[name]})

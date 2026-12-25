@@ -89,6 +89,7 @@ export default function AnalyticsView() {
   useReportReset(() => { selection.current = null; });
   const state = useAnalyticsStore(store => store.state);
   const dateRange = useAnalyticsStore(store => store.dateRange);
+  const diskFull = useAnalyticsStore(store => store.diskFull);
   const baseline = useFindingsScope();
   const publicationFailed = useAnalyticsStore(store => store.publicationFailed);
   const publicationPending = useAnalyticsStore(awaitsPublication);
@@ -105,6 +106,7 @@ export default function AnalyticsView() {
       wideRecurringReport={access?.can_process === true}
       state={state}
       dateRange={dateRange}
+      diskFull={diskFull}
       onDateRangeChange={(range) => void analyticsStoreActions.setDateRange(range)}
       onRetry={() => void analyticsStoreActions.refresh()}
     />

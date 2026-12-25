@@ -42,17 +42,20 @@ function aroundWords(words: string) {
   return page.innerHTML;
 }
 
-/** Follows one long gap: silent at first, one sentence after 2 seconds, and nothing more however long it takes. */
-export async function longGap(words: string, said: string[]) {
+/**
+ * Follows one long gap: silent at first, one sentence after 2 seconds, and nothing more however long it takes.
+ * A page with a line of its own for the words passes what stands around that line.
+ */
+export async function longGap(words: string, said: string[], around = () => aroundWords(words)) {
   const shown = () => document.body.textContent!.includes(words);
   expect(shown()).toBe(false);
   await pass(1900);
   expect(shown()).toBe(false);
   expect(said).toEqual([]);
-  const before = aroundWords(words);
+  const before = around();
   await pass(100);
   expect(shown()).toBe(true);
-  expect(aroundWords(words)).toBe(before);
+  expect(around()).toBe(before);
   const page = document.body.innerHTML;
   await pass(28_000);
   expect(document.body.innerHTML).toBe(page);

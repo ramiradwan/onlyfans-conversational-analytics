@@ -28,7 +28,7 @@ def admitted(tmp_path, monkeypatch):
     creator = store.build_runtime_policy(AuthContext(PRINCIPAL, ACCOUNT, "creator"))
     runtime = SimpleNamespace(
         scheduler=SimpleNamespace(canonical_revision=AsyncMock(return_value=7), schedule=AsyncMock()),
-        questions=SimpleNamespace(discard=Mock()),
+        questions=SimpleNamespace(discard=Mock()), pipeline=SimpleNamespace(message_analysis=None),
     )
     monkeypatch.setattr(settings, "auth_database_path", path)
     monkeypatch.setattr(insights_service, "analytics_runtime", lambda: runtime)

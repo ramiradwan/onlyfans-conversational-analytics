@@ -4,6 +4,7 @@ import { useSyncExternalStore } from 'react';
 
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { FreshnessStatus } from '@/components/ui/FreshnessStatus';
+import { useShownPageStatus } from '@/hooks/usePageStatus';
 import { readiness, subscribeReadiness } from '@/services/startupReadiness';
 import { componentTokens } from '@/theme';
 import { coverageProgressLabel, messagesCurrent } from '@/utils/dataReadiness';
@@ -64,8 +65,12 @@ export function AppAppBar({ headerHeight = componentTokens.shell.headerHeight, o
   const statusBreakpoint = hasDesktopWindowControls() ? 'md' : 'sm';
   const state = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
   useSyncExternalStore(subscribeReadiness, readiness);
+  const message = appBarFreshness(state);
+  const shown = useShownPageStatus();
+  // An error of the whole app and a lost connection come before the status of the open page.
+  const page = state.protocolError?.fatal || (state.connection !== 'connected' && message.label) ? null : shown;
   const slot = <FreshnessStatus freshness={state.catchupFreshness} bridge={state.connection} snapshotUsable={state.viewRevision !== null && state.readModelState === 'realtime'}
-    override={appBarFreshness(state)} />;
+    override={page ? { ...page, action: message.action } : message} messages={page ? message.label : undefined} />;
   return <AppBar component="header" position="fixed" color="inherit" elevation={0} sx={(theme) => ({ ...theme.effects.headerBorder(theme), bgcolor: 'background.default', color: 'text.primary',
       height: { xs: headerHeight + componentTokens.FreshnessStatus.narrowRowHeight, [statusBreakpoint]: headerHeight } })}>
       <Toolbar data-desktop-drag-region disableGutters sx={{ gap: 1.5, minHeight: `${headerHeight}px !important`, pl: { xs: 2, sm: `${BRAND_INSET}px` }, pr: { xs: 2, sm: 3, lg: 4 } }}>

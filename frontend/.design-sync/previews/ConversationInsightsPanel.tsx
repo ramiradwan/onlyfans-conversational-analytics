@@ -17,13 +17,6 @@ const conversationRef = ('c1:' + '2'.repeat(64)) as ConversationRef;
 const mockSlice = {
   account_ref: ('a1:' + '1'.repeat(64)) as AccountRef,
   source_revision: 42,
-  projection_generation: 3,
-  projection_digest: ('sha256:' + '3'.repeat(64)) as `sha256:${string}`,
-  canonical_content_digest: ('sha256:' + '4'.repeat(64)) as `sha256:${string}`,
-  graph_digest: ('sha256:' + '5'.repeat(64)) as `sha256:${string}`,
-  pipeline_revision: 'preview.pipeline.v1',
-  pipeline_config_digest: ('sha256:' + '6'.repeat(64)) as `sha256:${string}`,
-  pipeline_identity_digest: ('sha256:' + '7'.repeat(64)) as `sha256:${string}`,
   requested_window: {
     scope: 'all_time' as const,
     start: '2026-06-01T00:00:00.000Z',

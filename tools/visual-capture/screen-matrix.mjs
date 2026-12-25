@@ -13,6 +13,7 @@ export const VIEWPORTS = [
 
 const heading = (name) => (page) => page.getByRole('heading', { level: 1, name });
 const text = (value) => (page) => page.getByText(value, { exact: true }).first();
+const status = (label) => (page) => page.getByRole('button', { name: `Status: ${label}` });
 const openPairingComparison = async page => {
   await page.getByRole('button', { name: 'Connection options', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Compare connection codes', exact: true }).click();
@@ -123,7 +124,7 @@ export async function checkAllTopics(page) {
 }
 
 /** Each screen names the locator that proves its state rendered before capture. */
-export function createScreens({ assertMaxWidth, assertCentered, assertLoadingGeometry, assertMetricHierarchy } = {}) {
+export function createScreens({ assertMaxWidth, assertCentered, assertSummaryGeometry, assertCountedDays, assertMetricHierarchy } = {}) {
 return [
   {
     workspace: 'findings', state: 'first-insights', viewports: ['desktop', 'narrow', 'narrow-2x'],
@@ -264,17 +265,35 @@ return [
   {
     workspace: 'analytics',
     state: 'loading',
-    ready: (page) => page.getByRole('main').getByRole('status').first(),
-    assert: assertLoadingGeometry,
+    ready: status('Getting your analytics ready…'),
+    assert: assertSummaryGeometry,
   },
-  { workspace: 'analytics', state: 'building', ready: text('Updating your analytics') },
+  {
+    workspace: 'analytics',
+    state: 'counting',
+    ready: status('Getting your analytics ready…'),
+    assert: async (page, viewport) => {
+      await assertSummaryGeometry(page, viewport);
+      await assertCountedDays(page);
+    },
+  },
+  {
+    workspace: 'analytics',
+    state: 'disk-full',
+    ready: status('Disk full · free some space'),
+    assert: async (page, viewport) => {
+      await assertSummaryGeometry(page, viewport);
+      await assertCountedDays(page);
+    },
+  },
+  { workspace: 'analytics', state: 'building', ready: status('Updating your analytics…') },
   { workspace: 'analytics', state: 'unavailable', ready: text('Analytics are unavailable') },
-  { workspace: 'analytics', state: 'baseline', ready: text('Early estimates') },
   {
     workspace: 'analytics',
     state: 'model',
     ready: (page) => page.getByRole('region', { name: 'Your replies' }),
     assert: async (page, viewport) => {
+      await assertSummaryGeometry(page, viewport);
       await assertMetricHierarchy(page);
       if (viewport.name === 'desktop') {
         const replies = page.getByRole('region', { name: 'Your replies' });

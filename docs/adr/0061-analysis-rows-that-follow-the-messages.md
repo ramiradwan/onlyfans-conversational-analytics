@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-24
+- Amended: 2026-12-25 (the Summary reads the rows).
 - Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), section "Analytics projection activation", once the last step below is done
 
 ## Decision
@@ -38,8 +39,18 @@ The code opens each file on its own connection instead of attaching one to the o
 - Replaced files need no separate procedure. A new analytics file is filled again from the newest message on. After an older messages file, rows stay only if their message is still the same.
 - A message whose analysis fails has no row. It counts as eligible, so the coverage of the values is below 1 until the analysis works or the message leaves. It is tried again after a start and then once a day. A generation isn't built at all when one message fails.
 - Once a day, and for the first time the day after an account was added, the follower analyzes every message again and compares rows and sums. It repairs and counts a difference and logs nothing but the number. Without this a wrong sum would stay unnoticed.
-- The rows are filled only while `MESSAGE_ANALYSIS_ENABLED` is on. Otherwise the thread removes the rows of an earlier run and ends. Nothing reads the rows yet.
+- The rows are filled only while `MESSAGE_ANALYSIS_ENABLED` is on. Otherwise the thread removes the rows of an earlier run and ends.
 - Generations stay in force until their last reader has moved to the rows. The step that removes them also replaces the "Analytics projection activation" section of ADR 0020: nothing is activated then, and the comparison of positions decides what a reader sees. ADRs 0027 to 0042 stay until their code is removed.
+
+### 2026-12-25 The Summary reads the rows
+
+While `MESSAGE_ANALYSIS_ENABLED` is on, the rows answer the Summary and the saved data. When they refuse, nothing else answers in their place. No generation is built. Those of an earlier run are retired when the analytics file opens, and their records leave in small transactions. Questions are refused until they read the rows as well. The findings report and the subjects of a fan never used a generation and stay as they are. While the setting is off, generations answer as before.
+
+An answer is put together from one state of the messages. After that the removal barrier of the account is read again, and an answer that a removal has overtaken is made again. A reader waits at most one second for rows that are behind.
+
+The follower counts from the newest message on, so a period can be answered as soon as every message in it is counted. Until all messages are counted, `system.state` names the first UTC day from which on every message is counted, and the tone and the number of messages of each day since then. With them it names the number of removals that they reflect, and a page leaves out days that are older than a removal it knows of. It shows the others at once. It shows averages, topics and changes only when every message of its period is counted, so no value it has shown is corrected afterwards. A message whose analysis failed counts as counted and lowers the coverage.
+
+`system.state` also carries a marker that moves with the rows. It is left out until the rows have answered once, because a marker without days means that every message is counted. A page is told of at most one change in 0.75 seconds. It reads again when the marker has moved or its period has become complete, one read at a time. Only a read that failed is repeated, after growing pauses.
 
 ## Related
 

@@ -886,7 +886,7 @@ describe('TaskFindings', () => {
     const analytics = createAnalyticsStore({ source: { getState: context, subscribe: () => () => undefined }, fetchUpdate, readPublication });
     try {
       await analytics.getState().actions.activate();
-      expect(analytics.getState().state.status).toBe('loading');
+      expect(analytics.getState().state).toMatchObject({ status: 'building', data: null });
       await vi.advanceTimersByTimeAsync(2000);
       if (initial === 'pending') {
         expect(readPublication).toHaveBeenCalledOnce();

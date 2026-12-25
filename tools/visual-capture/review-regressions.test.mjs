@@ -618,9 +618,12 @@ for (const width of [320, 600, 900, 1440]) for (const fontScale of [1, 2]) test(
     const region = page.locator('[data-reserved-region="analytics-content"]');
     await region.locator('[data-reserved-region="topics-list"]').waitFor();
     await page.evaluate(() => document.fonts.ready);
-    await settle(page);
-    const { content, client } = await region.evaluate((node) => ({ content: node.scrollHeight, client: node.clientHeight }));
-    assert(content <= client, `Analytics results scroll by ${content - client}px`);
+    for (const state of ['model', 'counting']) {
+      await page.evaluate((key) => window.__workspaceFixture.analytics(key), state);
+      await settle(page);
+      const { content, client } = await region.evaluate((node) => ({ content: node.scrollHeight, client: node.clientHeight }));
+      assert(content <= client, `Analytics results scroll by ${content - client}px in ${state}`);
+    }
   } finally { await page.close(); }
 });
 

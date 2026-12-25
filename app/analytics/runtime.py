@@ -214,7 +214,9 @@ def _runtime_for_source_locked(
         return existing
     if existing is not None and not _abort_runtime(existing):
         raise ProjectionCoordinatorClosed()
-    pipeline = _build_pipeline(source, configuration=configuration)
+    follows = (configuration is not None and configuration.backend == "sqlite" and configuration.canonical_database is not None)
+    enabled = follows and settings.message_analysis_enabled
+    pipeline = _build_pipeline(source, configuration=configuration, builds=not enabled)
     if configuration is not None and configuration.backend == "sqlite" and configuration.require_startup_validation:
         pipeline.projections.require_startup_validation(
             (pipeline.pipeline_revision, pipeline.pipeline_config_digest)
@@ -234,7 +236,7 @@ def _runtime_for_source_locked(
         findings = FindingsRuntime(source, pipeline, configuration.findings, authorize,
                                    open_conversations=configuration.open_conversations)
     message_analysis = None
-    if configuration is not None and configuration.backend == "sqlite" and configuration.canonical_database is not None:
+    if follows:
         def admitted(account):
             try:
                 require_analysis_run(account)
@@ -243,8 +245,9 @@ def _runtime_for_source_locked(
                 return False
             return True
         message_analysis = MessageAnalysisFollower(
-            configuration.canonical_database, pipeline.projections, admitted, pipeline._retention_clock,
-            enabled=settings.message_analysis_enabled)
+            configuration.canonical_database, pipeline.projections, admitted, pipeline._retention_clock, enabled=enabled)
+        if enabled:
+            pipeline.message_analysis = message_analysis
     runtime = AnalyticsRuntime(
         source=source,
         pipeline=pipeline,
@@ -256,7 +259,7 @@ def _runtime_for_source_locked(
                       if configuration is not None and configuration.dependencies is not None else None),
         message_analysis=message_analysis,
     )
-    if configuration is not None and configuration.backend == "sqlite" and configuration.canonical_database is not None:
+    if follows:
         from app.analytics.nlp_report_maintenance import ReportMaintenance
 
         runtime.scheduler.attach_report_maintenance(ReportMaintenance(
@@ -280,6 +283,7 @@ def _build_pipeline(
     source: CanonicalReadModelSource,
     *,
     configuration: _DefaultRuntimeConfiguration | None,
+    builds: bool = True,
 ) -> AnalyticsPipeline:
     pipeline_type = _pipeline_type(configuration)
     if configuration is None or configuration.backend == "memory":
@@ -292,6 +296,7 @@ def _build_pipeline(
         activation=configuration.activation,
         canonical_identity_reader=lambda account_id: source_identity(source, account_id),
         lazy=True,
+        builds=builds,
         **({'retention_clock': configuration.findings.clock} if configuration.findings is not None else {}),
     )
     return pipeline_type(

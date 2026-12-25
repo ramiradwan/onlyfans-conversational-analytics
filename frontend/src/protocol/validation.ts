@@ -72,6 +72,12 @@ export function integer(minimum = Number.MIN_SAFE_INTEGER, maximum = Number.MAX_
   };
 }
 
+export const score: Validator = (value, path) => {
+  if (typeof value !== 'number' || !(value >= -1 && value <= 1)) {
+    throw new ProtocolValidationError(path, 'expected number from -1 through 1');
+  }
+};
+
 export function literal(...allowed: readonly unknown[]): Validator {
   return (value, path) => {
     if (!allowed.includes(value)) {

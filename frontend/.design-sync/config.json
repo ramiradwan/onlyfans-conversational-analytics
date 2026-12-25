@@ -105,7 +105,7 @@
     "SetupPrompt": "  extensionConnected?: boolean;\n  fullAnalyticsReady?: boolean;\n  title: string;",
     "StatusChip": "  label: React.ReactNode;\n  tone?: 'default' | 'error' | 'info' | 'success' | 'warning';\n  size?: 'small' | 'medium';\n  settled?: boolean;\n  onClick?: (event: unknown) => void;",
     "ThemeToggle": "  // No props.",
-    "TopicsTable": "  topics: ReadonlyArray<unknown>;",
+    "TopicsTable": "  topics: ReadonlyArray<unknown> | null;",
     "UserQueryBubble": "  text: string;",
     "WebAuthnAccessView": "  api?: unknown;\n  onAuthenticated?: () => void;"
   },

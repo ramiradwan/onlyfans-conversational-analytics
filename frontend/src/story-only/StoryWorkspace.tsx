@@ -2,11 +2,11 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
-import { storyAnalyticsState, storyDateRange, type StoryAnalyticsStateKey } from './analyticsFixtures';
+import { storyAnalyticsState, storyDiskFullState, type StoryAnalyticsStateKey } from './analyticsFixtures';
 import type { DesktopSnapshot, DesktopState } from '../../onboarding/client.js';
 import { validateDocument } from '../../onboarding/generated-contract';
 import type { WebAuthnApi } from '../../shared-setup/webauthn';
-import type { AnalyticsReadState } from '../analytics';
+import { lastMonth, type AnalyticsReadState } from '../analytics';
 import { AnalyticsPresentation } from '../components/analytics';
 import { AppShell } from '../layouts/AppShell';
 import type {
@@ -855,9 +855,10 @@ export function StoryWorkspace({
             element={(
               <AnalyticsPresentation
                 state={analysis}
-                dateRange={storyDateRange}
+                dateRange={lastMonth}
                 onDateRangeChange={() => undefined}
                 onRetry={() => undefined}
+                diskFull={analysis === storyDiskFullState}
               />
             )}
           />

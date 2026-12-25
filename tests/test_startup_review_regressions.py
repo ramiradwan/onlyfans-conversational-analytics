@@ -48,6 +48,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.ci_tier("integration")]
 class FixturePipeline:
     def __init__(self):
         self.source = SimpleNamespace(account_revisions=lambda: [("first", 1), ("other", 1)])
+        self.message_analysis = None
 
     def set_projection_failure_callback(self, callback):
         pass
@@ -685,7 +686,7 @@ async def connected(database, account):
     `removed` holds what a page makes of each: the conversations that lost messages since the report was last ready.
     """
     frames, heads, removed, payloads, settled = asyncio.Queue(), dict(metrics="1", findings="1"), [], [], None
-    connection = SimpleNamespace(heads=heads, frames=frames, removed=removed, payloads=payloads,
+    connection = SimpleNamespace(heads=heads, frames=frames, removed=removed, payloads=payloads, known=[],
         sampled=lambda: None, sent=lambda: asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))
 
     async def send(socket, kind, payload):
@@ -701,7 +702,7 @@ async def connected(database, account):
 
     connection.state = SimpleNamespace(
         publication_path=Path("analytics.sqlite3"),
-        publication_reader=lambda known: connection.sampled() or dict(heads),
+        publication_reader=lambda known: connection.known.append(known and known["metrics"]) or connection.sampled() or dict(heads),
         storage_reader=lambda known: None)
     # The page of this connection has its first list.
     binding = SimpleNamespace(creator_account_id=account, marker="", model=None, report=None, watching=None,
@@ -795,6 +796,8 @@ async def test_a_connection_sees_a_removal_that_ended_between_two_frames(monkeyp
                 assert await connection.sent() == ("ready", "ready", "starting", "2")
             assert await connection.sent() == ("ready", "ready", "ready", "2")
             assert connection.frames.empty()
+            # What was told before the removal is not known afterwards, so it can't be repeated.
+            assert connection.known[:3] == [None, "1", None]
 
 
 async def test_a_reconnect_tells_of_a_removal_after_the_state_of_the_last_frame(monkeypatch):

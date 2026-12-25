@@ -1,5 +1,6 @@
 export * from './analyticsClient';
 export * from './analyticsContract';
+export * from './analyticsRange';
 export * from './analyticsReadModel';
 export * from './analyticsWindow';
 export * from './formatAnalytics';

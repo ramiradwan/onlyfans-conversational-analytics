@@ -2,7 +2,7 @@ import CalendarMonthOutlinedIcon from '@mui/icons-material/CalendarMonthOutlined
 import { Box, Button, Chip, Popover, Stack, TextField, Typography, styled } from '@mui/material';
 import { type FormEvent, useEffect, useId, useState } from 'react';
 
-import { type AnalyticsDateRange, formatCalendarDate, formatCalendarRange } from '../../analytics';
+import { allTime, type AnalyticsDateRange, formatCalendarDate, formatCalendarRange, lastMonth, rangeDates } from '../../analytics';
 import { effectTokens } from '../../theme';
 
 // The analytics scroll root clips at the button's end edge, so focus draws inside.
@@ -21,53 +21,48 @@ const DateField = styled(TextField)({
 });
 
 export interface AnalyticsFilterRowProps {
-  value: AnalyticsDateRange;
+  /** Null until Analytics knows which dates it opens on. */
+  value: AnalyticsDateRange | null;
   onApply(range: AnalyticsDateRange): void;
 }
 
+const presets: { label: string; range: AnalyticsDateRange }[] = [
+  { label: 'Last 30 days', range: lastMonth },
+  { label: 'Last 90 days', range: { days: 90 } },
+  { label: 'All time', range: allTime },
+];
+
+function presetOf(range: AnalyticsDateRange) {
+  return presets.find((preset) => 'days' in range
+    ? 'days' in preset.range && preset.range.days === range.days
+    : preset.range === allTime && !range.startDate && !range.endDate);
+}
+
 function rangeLabel(range: AnalyticsDateRange): string {
-  if (!range.startDate && !range.endDate) return 'All time';
-  if (range.startDate && range.endDate) return formatCalendarRange(range.startDate, range.endDate);
-  return range.startDate
-    ? `From ${formatCalendarDate(range.startDate)}`
-    : `Through ${formatCalendarDate(range.endDate)}`;
-}
-
-function inputDate(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-function trailingDays(days: number): AnalyticsDateRange {
-  const end = new Date();
-  const start = new Date(end);
-  start.setDate(end.getDate() - (days - 1));
-  return { startDate: inputDate(start), endDate: inputDate(end) };
-}
-
-function sameRange(left: AnalyticsDateRange, right: AnalyticsDateRange): boolean {
-  return left.startDate === right.startDate && left.endDate === right.endDate;
+  const preset = presetOf(range);
+  if (preset) return preset.label;
+  const { startDate, endDate } = rangeDates(range);
+  if (startDate && endDate) return formatCalendarRange(startDate, endDate);
+  return startDate ? `From ${formatCalendarDate(startDate)}` : `Through ${formatCalendarDate(endDate)}`;
 }
 
 /** Current date range with a popover for quick ranges and custom dates. */
 export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) {
-  const [draft, setDraft] = useState(value);
+  const [draft, setDraft] = useState(() => rangeDates(value));
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const open = anchor !== null;
   const popoverId = useId();
   const titleId = useId();
 
-  useEffect(() => setDraft(value), [value]);
+  useEffect(() => setDraft(rangeDates(value)), [value]);
 
   const close = () => {
-    setDraft(value);
+    setDraft(rangeDates(value));
     setAnchor(null);
   };
 
   const apply = (range: AnalyticsDateRange) => {
-    setDraft(range);
+    setDraft(rangeDates(range));
     onApply(range);
     setAnchor(null);
   };
@@ -77,17 +72,11 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
     apply(draft);
   };
 
-  const presets = [
-    { label: 'Last 30 days', range: trailingDays(30) },
-    { label: 'Last 90 days', range: trailingDays(90) },
-    { label: 'All time', range: { startDate: '', endDate: '' } },
-  ];
-
   return (
     <Stack direction="row" spacing={1.5} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', minWidth: 0 }}>
       <Stack spacing={0.25} sx={{ flex: { xs: 1, md: '0 1 auto' }, minWidth: 0, textAlign: { xs: 'left', md: 'right' } }}>
-        <Typography variant="caption" sx={{ color: 'text.secondary', lineHeight: 1.2 }}>Date range</Typography>
-        <Typography variant="body2" sx={{ fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>{rangeLabel(value)}</Typography>
+        <Typography variant="caption" sx={{ color: 'text.secondary', lineHeight: 1.2 }}>{value ? 'Date range' : '\u00a0'}</Typography>
+        <Typography variant="body2" sx={{ fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>{value ? rangeLabel(value) : '\u00a0'}</Typography>
       </Stack>
       <Button
         aria-controls={open ? popoverId : undefined}
@@ -122,7 +111,7 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
           <Typography component="h2" id={titleId} variant="subtitle2">Show messages from</Typography>
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
             {presets.map((preset) => {
-              const selected = sameRange(value, preset.range);
+              const selected = value !== null && presetOf(value) === preset;
               return (
                 <Chip
                   aria-pressed={selected}

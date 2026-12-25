@@ -303,7 +303,6 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
 
     insights_symbols = [
         "SliceProvenance",
-        "TopicMetricsCollection",
         "SentimentTrendResponse",
         "ResponseTimeMetricsResponse",
     ]

@@ -122,23 +122,15 @@ async def test_metric_responses_match_base(reference, persisted, monkeypatch):
             source=fixture.source, pipeline=fixture.pipeline,
         ))
         responses.append([
-            (await read(start, end, ACCOUNT)).model_dump(mode="json")
+            (await insights.build_analytics_update(ACCOUNT, start, end)).model_dump(mode="json")
             for start, end in ((None, None), (FIRST, NOW), (FIRST, FIRST))
-            for read in (insights.fetch_topic_metrics, insights.fetch_sentiment_trend,
-                         insights.fetch_response_time_metrics)
         ])
-        responses[-1].append((await insights.build_analytics_update(ACCOUNT, FIRST, NOW)).model_dump(mode="json"))
         responses[-1].append(insights.saved_metrics(ACCOUNT))
-        raw = fixture.source.account_read_model(ACCOUNT)
-        responses[-1].append(insights._conversations_from_snapshot(
-            ACCOUNT, raw, fixture.artifacts[ACCOUNT].projection,
-        ))
     assert responses[0] == responses[1]
 
 
-@pytest.mark.parametrize("surface", ("full_sync", "conversation_list"))
 @pytest.mark.asyncio
-async def test_public_snapshot_responses_match_base(reference, persisted, monkeypatch, surface):
+async def test_public_responses_of_every_account_match_base(reference, persisted, monkeypatch):
     from app.analytics.identity import canonical_identity
     from app.services import insights_service as insights
 
@@ -153,14 +145,8 @@ async def test_public_snapshot_responses_match_base(reference, persisted, monkey
         scheduler = SimpleNamespace(canonical_account=canonical_account, active_projection=active_projection)
         runtime = SimpleNamespace(source=fixture.source, pipeline=fixture.pipeline, scheduler=scheduler)
         monkeypatch.setattr(insights, "analytics_runtime", lambda source=None: runtime)
-        account_responses = {}
-        for account in fixture.artifacts:
-            if surface == "full_sync":
-                response = await insights.get_full_snapshot(account)
-                account_responses[account] = response.model_dump(mode="json")
-            else:
-                account_responses[account] = records(await insights.fetch_conversations_for_account(account))
-        responses.append(account_responses)
+        responses.append({account: (await insights.build_analytics_update(account, None, None)).model_dump(mode="json")
+                          for account in fixture.artifacts})
     assert responses[0] == responses[1]
 
 
@@ -446,8 +432,8 @@ async def test_scheduler_upgrades_layout_with_saved_state(pre_2b_legacy, monkeyp
     async def responses(pipeline, scheduler):
         runtime = SimpleNamespace(source=pre_2b_legacy.source, pipeline=pipeline, scheduler=scheduler)
         monkeypatch.setattr(insights, 'analytics_runtime', lambda source=None: runtime)
-        return ((await insights.get_full_snapshot(ACCOUNT)).model_dump(mode="json"),
-                records(await insights.fetch_conversations_for_account(ACCOUNT)))
+        return ((await insights.build_analytics_update(ACCOUNT, None, None)).model_dump(mode="json"),
+                insights.saved_metrics(ACCOUNT))
 
     baseline = InProcessProjectionScheduler(pre_2b_legacy.pipeline)
     try:
@@ -750,8 +736,7 @@ async def test_startup_recomputes_once(tmp_path, monkeypatch, layout):
         try:
             monkeypatch.setattr(insights, 'analytics_runtime', lambda source=None: SimpleNamespace(
                 source=fixture.source, pipeline=fixture.pipeline, scheduler=scheduler))
-            data = await insights.get_full_snapshot(ACCOUNT)
-            assert data is not None
+            assert await insights.build_analytics_update(ACCOUNT, None, None) is not None
             assert fixture.pipeline.prepare_questions(ACCOUNT, fixture.artifacts[ACCOUNT].projection.source_revision)
             assert stores.projections.get(ACCOUNT) == fixture.artifacts[ACCOUNT].projection
             assert len(calls) == 1

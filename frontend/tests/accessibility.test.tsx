@@ -9,7 +9,7 @@ import axe from 'axe-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
-import { adaptAnalyticsReadModel, classifyAnalyticsModel } from '../src/analytics';
+import { adaptAnalyticsReadModel, classifyAnalyticsModel, lastMonth } from '../src/analytics';
 import { AppShell } from '../src/layouts/AppShell';
 import type { CapabilityLicenseApi } from '../src/services/capabilityLicenseApi';
 import type { CompanionPairingApi } from '../src/services/companionPairingApi';
@@ -398,7 +398,7 @@ describe('critical accessibility gates', () => {
   });
 
   it('keeps AnalyticsView free of serious axe findings when rendered with active analytics read state', async () => {
-    const activeState = classifyAnalyticsModel(adaptAnalyticsReadModel(analyticsUpdateFixture()));
+    const activeState = classifyAnalyticsModel(adaptAnalyticsReadModel(analyticsUpdateFixture(), lastMonth));
     analyticsStore.setState({ state: activeState });
 
     render(

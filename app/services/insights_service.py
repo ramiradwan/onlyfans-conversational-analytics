@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import suppress
 from datetime import date, datetime, time, timedelta, timezone
-from statistics import mean
 
 from app.analytics.summary_buckets import ConversationTotals, exact, rounded
 from typing import TYPE_CHECKING
@@ -19,12 +19,11 @@ from app.analytics.errors import (
     ProjectionUnavailable,
 )
 from app.analytics.historical_derivation import historical_retention_cutoff, same_pipeline
+from app.analytics.message_analysis.read import MessageAnalysisUnavailable
 from app.analytics.metrics import (
     CONVERSATION_METRICS_PROVENANCE,
     PRIORITY_SCORE_PROVENANCE,
-    priority_score,
 )
-from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.provenance import stable_config_digest
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import (
@@ -37,16 +36,12 @@ from app.models.analytics import (
     MetricProvenance,
     WindowScope,
 )
-from app.models.core import Message, UserRef
-from app.models.graph import EngagementAction, ExtendedConversationNode, Topic
 from app.models.insights import (
     AnalyticsUpdate,
-    FullSyncResponse,
     ResponseTimeMetricsResponse,
     SliceProvenance,
     SentimentTrendPoint,
     SentimentTrendResponse,
-    TopicMetricsCollection,
     TopicMetricsResponse,
 )
 
@@ -115,34 +110,6 @@ def _messages_in_window(
     ]
 
 
-def _range_analyzer_provenance(
-    projection: AnalyticsProjection,
-    index: int,
-    messages: list[MessageEnrichment],
-):
-    base = projection.analyzers[index]
-    if index == 0:
-        confidences = [item.sentiment.confidence for item in messages]
-    elif index == 1:
-        confidences = [
-            topic.confidence
-            for item in messages
-            for topic in item.topic_entities.topics
-        ]
-    else:
-        confidences = [item.engagement.confidence for item in messages]
-    count = len(messages)
-    return base.model_copy(
-        update={
-            "analyzed_sample_count": count,
-            "eligible_sample_count": count,
-            "sample_coverage": 1.0 if count else None,
-            "mean_confidence": round(mean(confidences), 6) if confidences else None,
-            "unavailable_reason": None if count else "no_eligible_samples",
-        }
-    )
-
-
 def _effective_window(messages: list[MessageEnrichment]) -> AnalyticsWindow:
     ordered = sorted(
         messages,
@@ -187,13 +154,6 @@ def _slice_provenance(
             None if eligible_sample_count else "no_eligible_samples"
         ),
         source_revision=projection.source_revision,
-        projection_generation=projection.projection_generation,
-        projection_digest=projection.content_digest,
-        canonical_content_digest=projection.canonical_content_digest,
-        graph_digest=projection.graph_digest,
-        pipeline_revision=projection.pipeline_revision,
-        pipeline_config_digest=projection.pipeline_config_digest,
-        pipeline_identity_digest=projection.pipeline_identity_digest,
     )
 
 
@@ -312,13 +272,6 @@ def _display_sentiment(projection, window, days, provenance, selected):
         window=window,
         provenance=provenance,
         source_revision=projection.source_revision,
-        projection_generation=projection.projection_generation,
-        projection_digest=projection.content_digest,
-        canonical_content_digest=projection.canonical_content_digest,
-        graph_digest=projection.graph_digest,
-        pipeline_revision=projection.pipeline_revision,
-        pipeline_config_digest=projection.pipeline_config_digest,
-        pipeline_identity_digest=projection.pipeline_identity_digest,
         range_provenance=selected,
     )
 
@@ -395,13 +348,6 @@ def _display_response(projection, window, selected, opportunities, responded, ti
             }
         ),
         source_revision=projection.source_revision,
-        projection_generation=projection.projection_generation,
-        projection_digest=projection.content_digest,
-        canonical_content_digest=projection.canonical_content_digest,
-        graph_digest=projection.graph_digest,
-        pipeline_revision=projection.pipeline_revision,
-        pipeline_config_digest=projection.pipeline_config_digest,
-        pipeline_identity_digest=projection.pipeline_identity_digest,
         range_provenance=selected,
         unavailable_reasons=unavailable_reasons,
     )
@@ -434,7 +380,24 @@ async def _canonical_account(
         raise ProjectionUnavailable(availability="unavailable") from error
 
 
+def _read_rows(rows, account, consume, summary):
+    """Answer from the analysis rows or refuse. Nothing else answers in their place."""
+    try:
+        return rows.read(account, lambda state: consume(state, state.window_totals) if summary else consume(state))
+    except MessageAnalysisUnavailable as error:
+        if error.reason == "absent":
+            raise CanonicalAccountNotFound() from error
+        if error.reason == "refused":
+            raise ProjectionUnavailable(availability="error", reason_code="analytics_projection_not_admitted") from error
+        if error.reason == "expired":
+            raise ProjectionUnavailable(reason_code="analytics_projection_expired") from error
+        raise ProjectionUnavailable(availability="building") from error
+
+
 def _read_published(runtime, account, consume, *, summary=False):
+    """The one place that decides who answers. None leaves the answer to the stored projection."""
+    if (rows := runtime.pipeline.message_analysis) is not None:
+        return _read_rows(rows, account, consume, summary)
     read = getattr(runtime.pipeline.projections, "published_read", None)
     if read is None or not getattr(runtime.pipeline, "_uses_analysis_facts", False):
         return None
@@ -465,7 +428,10 @@ def summary_answers(runtime, account) -> bool:
     """Make the first checks of a summary read on its supported path, not all of them.
 
     Assembly, the closing checks and the fallback are left out, so the read can still refuse after a yes.
+    The analysis rows answer as soon as their file is open, and tell what they haven't counted yet.
     """
+    if (rows := runtime.pipeline.message_analysis) is not None:
+        return rows.opened
     row = _read_published(runtime, account, None, summary=True)
     return row is not None and _same_analysis(runtime, row["pipeline_revision"], row["pipeline_config_digest"])
 
@@ -515,16 +481,19 @@ def saved_metrics(account_id: str) -> dict | None:
     from app.analytics.identity import source_identity
 
     def metrics(projection):
-        return projection.model_dump(mode="json", include={
-            "source_revision", "projection_generation", "projection_digest",
-            "creator_metrics", "conversation_metrics",
-        })
+        if projection.creator_metrics is None:
+            raise ProjectionUnavailable(availability="building")
+        return {
+            "source_revision": projection.source_revision,
+            "creator_metrics": projection.creator_metrics.model_dump(mode="json"),
+            "conversation_metrics": [item.model_dump(mode="json") for item in projection.conversation_metrics],
+        }
 
     runtime = analytics_runtime()
     try:
         if (published := _read_published(runtime, account_id, metrics)) is not None:
             return published
-    except ProjectionUnavailable:
+    except (ProjectionUnavailable, CanonicalAccountNotFound):
         return None
     identity = source_identity(runtime.source, account_id)
     if identity is None:
@@ -539,78 +508,6 @@ def saved_metrics(account_id: str) -> dict | None:
             or runtime.pipeline._expired(projection)):
         return None
     return result
-
-
-async def _aggregate(account, source, consume):
-    result = await _published(analytics_runtime(source), account, consume)
-    if result is not None:
-        return result
-    return consume(await active_projection(account, source=source))
-
-
-async def fetch_topic_metrics(
-    start_date: datetime | None,
-    end_date: datetime | None,
-    creator_account_id: str,
-    *,
-    source: CanonicalReadModelSource | None = None,
-) -> TopicMetricsCollection:
-    def aggregate(projection):
-        window = _window(projection, start_date, end_date)
-        messages = _messages_in_window(projection, window)
-        return TopicMetricsCollection(
-            account_ref=projection.account_ref,
-            topics=_topic_metrics(messages, window),
-            window=window,
-            provenance=_range_analyzer_provenance(projection, 1, messages),
-            source_revision=projection.source_revision,
-            projection_generation=projection.projection_generation,
-            projection_digest=projection.content_digest,
-            canonical_content_digest=projection.canonical_content_digest,
-            graph_digest=projection.graph_digest,
-            pipeline_revision=projection.pipeline_revision,
-            pipeline_config_digest=projection.pipeline_config_digest,
-            pipeline_identity_digest=projection.pipeline_identity_digest,
-            range_provenance=_message_slice_provenance(projection, window, messages),
-        )
-
-    return await _aggregate(creator_account_id, source, aggregate)
-
-
-async def fetch_sentiment_trend(
-    start_date: datetime | None,
-    end_date: datetime | None,
-    creator_account_id: str,
-    *,
-    source: CanonicalReadModelSource | None = None,
-) -> SentimentTrendResponse:
-    def aggregate(projection):
-        window = _window(projection, start_date, end_date)
-        return _sentiment_trend(
-            projection,
-            _messages_in_window(projection, window),
-            window,
-        )
-
-    return await _aggregate(creator_account_id, source, aggregate)
-
-
-async def fetch_response_time_metrics(
-    start_date: datetime | None,
-    end_date: datetime | None,
-    creator_account_id: str,
-    *,
-    source: CanonicalReadModelSource | None = None,
-) -> ResponseTimeMetricsResponse:
-    def aggregate(projection):
-        window = _window(projection, start_date, end_date)
-        return _response_metrics(
-            projection,
-            _messages_in_window(projection, window),
-            window,
-        )
-
-    return await _aggregate(creator_account_id, source, aggregate)
 
 
 def _analytics_update_from_projection(
@@ -646,56 +543,38 @@ def _analytics_update_from_projection(
     effective_all_time = _effective_projection_window(projection)
     if conversations is None:
         conversations = ConversationTotals.from_metrics(projection.conversation_metrics)
-    conversation_count = projection.creator_metrics.conversation_count
-    message_count = projection.creator_metrics.message_count
-    eligible_messages = projection.analyzers[0].eligible_sample_count
-    slice_provenance = {
-        "topics": selected_provenance,
-        "sentiment_trend": selected_provenance,
-        "response_time_metrics": selected_provenance,
-        "priority_scores": _slice_provenance(
-            projection,
-            all_time,
-            sample_count=conversation_count,
-            eligible_sample_count=conversation_count,
-            effective_window=effective_all_time,
-        ),
-        "unread_counts": _slice_provenance(
-            projection,
-            all_time,
-            sample_count=conversation_count,
-            eligible_sample_count=conversation_count,
-            effective_window=effective_all_time,
-        ),
-        "conversation_metrics": _slice_provenance(
-            projection,
-            all_time,
-            sample_count=message_count,
-            eligible_sample_count=eligible_messages,
-            effective_window=effective_all_time,
-        ),
-        "creator_metrics": _slice_provenance(
-            projection,
-            all_time,
-            sample_count=projection.creator_metrics.message_count,
-            eligible_sample_count=eligible_messages,
-            effective_window=effective_all_time,
-        ),
-        "message_enrichments": _slice_provenance(
-            projection,
-            all_time,
-            sample_count=message_count,
-            eligible_sample_count=eligible_messages,
-            effective_window=effective_all_time,
-        ),
-        "graph": _slice_provenance(
-            projection,
-            all_time,
-            sample_count=projection.graph.node_count,
-            eligible_sample_count=projection.graph.node_count,
-            effective_window=effective_all_time,
-        ),
-    }
+    selected_slices = "topics", "sentiment_trend", "response_time_metrics"
+    slice_windows = dict.fromkeys(selected_slices, window)
+    slice_provenance = dict.fromkeys(selected_slices, selected_provenance)
+    metric_provenance = {"response_time_metrics": response.provenance}
+    creator = projection.creator_metrics
+    if creator is not None:
+        chats, messages = creator.conversation_count, creator.message_count
+        nodes, eligible_messages = projection.graph.node_count, projection.analyzers[0].eligible_sample_count
+        for name, sample_count, eligible_count in (
+            ("priority_scores", chats, chats),
+            ("unread_counts", chats, chats),
+            ("conversation_metrics", messages, eligible_messages),
+            ("creator_metrics", messages, eligible_messages),
+            ("message_enrichments", messages, eligible_messages),
+            ("graph", nodes, nodes),
+        ):
+            slice_windows[name] = all_time
+            slice_provenance[name] = _slice_provenance(
+                projection, all_time, sample_count=sample_count, eligible_sample_count=eligible_count,
+                effective_window=effective_all_time,
+            )
+        metric_provenance |= {
+            "priority_scores": PRIORITY_SCORE_PROVENANCE.model_copy(
+                update={
+                    "sample_count": chats,
+                    "sample_coverage": 1.0 if chats else None,
+                    "unavailable_reason": None if chats else "no_conversations",
+                }
+            ),
+            "conversation_metrics": _aggregate_conversation_provenance(conversations),
+            "creator_metrics": creator.provenance,
+        }
     return AnalyticsUpdate(
         topics=topics,
         sentiment_trend=sentiment,
@@ -703,40 +582,12 @@ def _analytics_update_from_projection(
         all_conversations_model=conversations.all_model,
         account_ref=projection.account_ref,
         source_revision=projection.source_revision,
-        projection_generation=projection.projection_generation,
-        projection_digest=projection.content_digest,
-        canonical_content_digest=projection.canonical_content_digest,
-        graph_digest=projection.graph_digest,
-        pipeline_revision=projection.pipeline_revision,
-        pipeline_config_digest=projection.pipeline_config_digest,
-        pipeline_identity_digest=projection.pipeline_identity_digest,
         requested_window=window,
-        slice_windows={
-            "topics": window,
-            "sentiment_trend": window,
-            "response_time_metrics": window,
-            "priority_scores": all_time,
-            "unread_counts": all_time,
-            "conversation_metrics": all_time,
-            "creator_metrics": all_time,
-            "message_enrichments": all_time,
-            "graph": all_time,
-        },
+        slice_windows=slice_windows,
         slice_provenance=slice_provenance,
-        analyzer_provenance=projection.analyzers,
-        metric_provenance={
-            "priority_scores": PRIORITY_SCORE_PROVENANCE.model_copy(
-                update={
-                    "sample_count": conversation_count,
-                    "sample_coverage": 1.0 if conversation_count else None,
-                    "unavailable_reason": None if conversation_count else "no_conversations",
-                }
-            ),
-            "response_time_metrics": response.provenance,
-            "conversation_metrics": _aggregate_conversation_provenance(conversations),
-            "creator_metrics": projection.creator_metrics.provenance,
-        },
-        creator_metrics=projection.creator_metrics,
+        analyzer_provenance=[] if creator is None else projection.analyzers,
+        metric_provenance=metric_provenance,
+        creator_metrics=creator,
         graph=projection.graph,
     )
 
@@ -749,6 +600,18 @@ async def build_analytics_update(
     source: CanonicalReadModelSource | None = None,
 ) -> AnalyticsUpdate:
     runtime = analytics_runtime() if source is None else analytics_runtime(source)
+    try:
+        return await _analytics_update(runtime, creator_account_id, start_date, end_date, source)
+    except ProjectionUnavailable as error:
+        if runtime.message_analysis is not None:
+            # Also when a projection answers, because the page opens on the days that have messages.
+            with suppress(ProjectionBackpressure, ProjectionCoordinatorClosed):
+                error.days = await runtime.scheduler.run_read(
+                    lambda: runtime.message_analysis.days(creator_account_id, start_date, end_date))
+        raise
+
+
+async def _analytics_update(runtime, creator_account_id, start_date, end_date, source) -> AnalyticsUpdate:
     result = await _published(runtime, creator_account_id,
         lambda projection, totals=None: _analytics_update_from_projection(projection, start_date, end_date, totals),
         summary=True)
@@ -760,210 +623,6 @@ async def build_analytics_update(
     if first is not None and first <= historical_retention_cutoff(runtime.pipeline._retention_clock()):
         raise ProjectionUnavailable(reason_code="analytics_projection_expired")
     return result
-
-
-def _conversations_from_snapshot(
-    creator_account_id: str,
-    account: AccountReadModel,
-    projection: AnalyticsProjection,
-) -> list[ExtendedConversationNode]:
-    """Build compatibility conversations from one account/projection generation."""
-
-    if account.view_revision != projection.source_revision:
-        raise ProjectionUnavailable(availability="unavailable")
-    metrics_by_id = {
-        item.conversation_ref: item for item in projection.conversation_metrics
-    }
-    enrichments_by_message = {
-        item.message_ref: item for item in projection.message_enrichments
-    }
-    results: list[ExtendedConversationNode] = []
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    for conversation_id, conversation in sorted(account.conversations.items()):
-        analytics_conversation_ref = conversation_ref(
-            creator_account_id, conversation_id
-        )
-        # Canonical history can outlive the analytics retention window. Only
-        # conversations represented in this projection belong in its snapshot.
-        metrics = metrics_by_id.get(analytics_conversation_ref)
-        if metrics is None:
-            continue
-        legacy_messages: list[Message] = []
-        for raw in conversation.get("messages", []):
-            enrichment = enrichments_by_message.get(
-                message_ref(
-                    creator_account_id,
-                    conversation_id,
-                    raw["message_id"],
-                )
-            )
-            if enrichment is None:
-                continue
-            legacy_messages.append(
-                Message(
-                    id=raw["message_id"],
-                    chat_id=conversation_id,
-                    text=raw["text"],
-                    created_at=raw["sent_at"],
-                    is_inbound=raw["direction"] == "inbound",
-                    sentimentScore=round(
-                        (enrichment.sentiment.score + 1.0) / 2.0, 6
-                    ),
-                    topics=[
-                        topic.label for topic in enrichment.topic_entities.topics
-                    ],
-                )
-            )
-        topic_labels: dict[str, str] = {}
-        engagement_states: set[str] = set()
-        for raw in conversation.get("messages", []):
-            enrichment = enrichments_by_message.get(
-                message_ref(
-                    creator_account_id,
-                    conversation_id,
-                    raw["message_id"],
-                )
-            )
-            if enrichment is None:
-                continue
-            topic_labels.update(
-                {
-                    topic.taxonomy_id: topic.label
-                    for topic in enrichment.topic_entities.topics
-                }
-            )
-            engagement_states.add(enrichment.engagement.state.value)
-        results.append(
-            ExtendedConversationNode(
-                conversationId=conversation_id,
-                analyticsRef=analytics_conversation_ref,
-                startDate=metrics.started_at or epoch,
-                endDate=metrics.ended_at,
-                messageCount=metrics.message_count,
-                averageResponseTime=(
-                    metrics.average_response_seconds / 60.0
-                    if metrics.average_response_seconds is not None
-                    else None
-                ),
-                turns=metrics.turn_count,
-                silencePercentage=(
-                    round((1.0 - metrics.response_coverage) * 100.0, 6)
-                    if metrics.response_coverage is not None
-                    else None
-                ),
-                messages=legacy_messages,
-                topics=[
-                    Topic(topicId=topic_id, description=label, embedding=[])
-                    for topic_id, label in sorted(topic_labels.items())
-                ],
-                actions=[
-                    EngagementAction(
-                        actionId=state,
-                        name=state.replace("_", " ").title(),
-                        embedding=[],
-                        type="message_function",
-                    )
-                    for state in sorted(engagement_states)
-                ],
-                sentiment=metrics.average_sentiment_score,
-                outcomes=[],
-                priorityScore=priority_score(metrics),
-                withUser=UserRef(
-                    id=conversation["platform_user_id"],
-                    displayName=conversation.get("display_name"),
-                ),
-            )
-        )
-    return results
-
-
-def _same_projection_generation(
-    expected: AnalyticsProjection,
-    observed: AnalyticsProjection | None,
-) -> bool:
-    return bool(
-        observed is not None
-        and observed.source_revision == expected.source_revision
-        and observed.projection_generation == expected.projection_generation
-        and observed.content_digest == expected.content_digest
-        and observed.canonical_content_digest == expected.canonical_content_digest
-        and observed.graph_digest == expected.graph_digest
-        and observed.pipeline_revision == expected.pipeline_revision
-        and observed.pipeline_config_digest == expected.pipeline_config_digest
-        and observed.pipeline_identity_digest == expected.pipeline_identity_digest
-    )
-
-
-async def fetch_conversations_for_account(
-    creator_account_id: str,
-    *,
-    source: CanonicalReadModelSource | None = None,
-) -> list[ExtendedConversationNode]:
-    projection = await active_projection(creator_account_id, source=source)
-    runtime = analytics_runtime(source)
-    account = await _canonical_account(runtime, creator_account_id)
-    if account.view_revision != projection.source_revision:
-        state = runtime.scheduler.state(
-            creator_account_id,
-            canonical_revision=account.view_revision,
-        )
-        raise ProjectionUnavailable(
-            availability=state.availability.value,
-            reason_code=state.reason_code,
-        )
-    results = _conversations_from_snapshot(
-        creator_account_id, account, projection
-    )
-    observed_account = await _canonical_account(runtime, creator_account_id)
-    observed_projection = await runtime.scheduler.active_projection(
-        creator_account_id, observed_account
-    )
-    if (
-        observed_account.view_revision != account.view_revision
-        or not _same_projection_generation(projection, observed_projection)
-    ):
-        raise ProjectionUnavailable(availability="unavailable")
-    return results
-
-
-async def get_full_snapshot(
-    creator_account_id: str,
-    *,
-    source: CanonicalReadModelSource | None = None,
-) -> FullSyncResponse:
-    runtime = analytics_runtime(source)
-    for _ in range(2):
-        projection = await active_projection(creator_account_id, source=source)
-        account = await _canonical_account(runtime, creator_account_id)
-        if account.view_revision != projection.source_revision:
-            continue
-        conversations = _conversations_from_snapshot(
-            creator_account_id, account, projection
-        )
-        analytics = _analytics_update_from_projection(projection, None, None)
-        observed_account = await _canonical_account(runtime, creator_account_id)
-        observed_projection = await runtime.scheduler.active_projection(
-            creator_account_id, observed_account
-        )
-        if (
-            observed_account.view_revision == account.view_revision
-            and _same_projection_generation(projection, observed_projection)
-        ):
-            return FullSyncResponse(
-                account_ref=projection.account_ref,
-                conversations=conversations,
-                analytics=analytics,
-                conversation_window=projection.window,
-                conversation_metric_provenance=analytics.metric_provenance["conversation_metrics"],
-                conversation_range_provenance=_slice_provenance(
-                    projection,
-                    projection.window,
-                    sample_count=analytics.slice_provenance["conversation_metrics"].sample_count,
-                    eligible_sample_count=len(projection.message_enrichments),
-                    effective_window=_effective_projection_window(projection),
-                ),
-            )
-    raise ProjectionUnavailable(availability="unavailable")
 
 
 async def _run_question_read(policy, value, *, evidence=False, findings=False, context=False):
@@ -978,15 +637,16 @@ async def _run_question_read(policy, value, *, evidence=False, findings=False, c
 
     account = authorized_account(policy, None)
     runtime = analytics_runtime()
-    resources = runtime.questions
-    if resources is None or resources.closed:
+    resources, question = runtime.questions, not (evidence or findings or context)
+    # The analysis rows don't answer questions yet, and nothing else is kept while they are.
+    if resources is None or resources.closed or (question and runtime.pipeline.message_analysis is not None):
         raise ProjectionUnavailable()
     cancelled = Event()
     operation = (resources.evidence_context if context else
                  resources.findings if findings
                  else resources.resolve if evidence else partial(resources.execute, retry_advanced=True))
     try:
-        with nullcontext() if evidence or findings or context else runtime.scheduler.question_read():
+        with runtime.scheduler.question_read() if question else nullcontext():
             return await anyio.to_thread.run_sync(
                 partial(operation, policy, value, cancellation_check=cancelled.is_set),
                 abandon_on_cancel=True)
@@ -1052,6 +712,9 @@ async def rebuild_projection(policy):
 
     options = await anyio.to_thread.run_sync(authorize)
     runtime = analytics_runtime()
+    if runtime.pipeline.message_analysis is not None:
+        # The analysis rows follow the messages by themselves.
+        raise ProjectionUnavailable()
     revision = await runtime.scheduler.canonical_revision(account)
     await runtime.scheduler.schedule(account, revision, retry_failed=True, force=True, **options)
 

@@ -4,6 +4,7 @@ import { useEffect, useMemo } from 'react';
 
 import {
   storyDateRange,
+  storyDiskFullState,
   storyWindowSources,
 } from './analyticsFixtures';
 import type { AnalyticsReadState } from '../analytics';
@@ -109,7 +110,7 @@ export function StoryAnalyticsView({ state }: { state: AnalyticsReadState }) {
       dateRange={storyDateRange}
       onDateRangeChange={() => undefined}
       onRetry={() => undefined}
-      windowSources={storyWindowSources}
+      diskFull={state === storyDiskFullState}
     />
   );
 }

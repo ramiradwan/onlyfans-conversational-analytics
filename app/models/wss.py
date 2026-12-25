@@ -90,12 +90,6 @@ class SystemErrorMsg(BaseModel):
     payload: core.WssError  
   
   
-class FullSyncResponseMsg(BaseModel):  
-    """Snapshot: complete graph + analytics."""  
-    type: Literal["full_sync_response"] = "full_sync_response"  
-    payload: insights.FullSyncResponse  
-  
-  
 class AppendMessageMsg(BaseModel):  
     """  
     Delta: single new/updated conversation node.  
@@ -151,7 +145,6 @@ OutgoingWssMessage = Annotated[
         ConnectionAckMsg,  
         SystemStatusMsg,  
         SystemErrorMsg,  
-        FullSyncResponseMsg,  
         AppendMessageMsg,  
         AnalyticsUpdateMsg,  
         CommandToExecuteMsg,  

@@ -12,6 +12,7 @@ import json
 from math import inf
 from random import Random
 from shutil import copyfile
+from statistics import median
 from uuid import UUID, uuid4, uuid5
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
@@ -20,7 +21,7 @@ from app.analytics.message_analysis.follow import MessageAnalysisWorker
 from app.analytics.message_analysis.position import EXPIRY_MARGIN_US, RESULT_RETENTION
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, read_message_analysis
 from app.analytics.message_analysis.rows import DAY_US, MILLION, MessageAnalyzer, digest, microseconds, moment, read_rows
-from app.analytics.opaque_refs import REF_PREFIXES, account_ref
+from app.analytics.opaque_refs import REF_PREFIXES, account_ref, conversation_ref
 from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.query_facts import imported_history_kind
 from app.models.analytics import AnalyticsProjection
@@ -38,9 +39,6 @@ MIDDLES = ("the photo from yesterday looked great", "can you send the video tomo
            "i will check my calendar today", "there was an error with the link", "i am happy with the last upload",
            "it is not good that the file did not open", "a tip is on the way", "i cannot open it on this phone")
 ENDINGS = "", "", " #weekend", " #music and more #music", " it was $25", " as @sample{n} said", " see https://example.test/{n}"
-# These name one stored state, not what was found in it.
-IDENTITY = {"source_revision", "projection_generation", "projection_digest", "canonical_content_digest", "graph_digest",
-            "pipeline_revision", "pipeline_config_digest", "pipeline_identity_digest"}
 
 
 def stamp(when: datetime) -> str:
@@ -90,7 +88,7 @@ class Analyzer(MessageAnalyzer):
 
     def __call__(self, account, message):
         row = super().__call__(account, message)
-        if row is not None and self.fails(message["text"]):
+        if self.fails(message["text"]):
             self.tried.append(message["message_id"])
             raise ValueError("no answer")
         return row
@@ -220,7 +218,7 @@ class World:
                 reserved_at=stamp(self.now), pipeline_revision="r", writer_owner_id="test", writer_owner_pid=1,
                 writer_process_started_at=stamp(self.now), writer_instance_nonce="test",
                 **dict.fromkeys(("canonical_content_digest", "projection_digest", "graph_digest", "pipeline_config_digest",
-                                 "pipeline_identity_digest", "writer_capability_digest", "publication_capability_digest"), ZERO))
+                                 "pipeline_identity_digest", "writer_capability_digest", "publication_capability_digest"), "sha256:" + "0" * 64))
             db.execute(f"INSERT INTO analytics_projection_activation_intents({','.join(values)}) VALUES ({','.join('?' * len(values))})",
                        tuple(values.values()))
             db.execute("UPDATE analytics_projection_activation_intents SET state='completed',completed_at=? WHERE intent_id=?",
@@ -231,7 +229,8 @@ class World:
 
     @contextmanager
     def read(self, account: Account):
-        with read_message_analysis(self.rows, self.messages, account.name, expired_at=self.now - RESULT_RETENTION) as values:
+        with read_message_analysis(self.rows, self.messages, account.name, self.analyzer, expired_at=self.now - RESULT_RETENTION,
+                                   admitted=lambda name: self.admitted) as values:
             yield values
 
 
@@ -353,65 +352,74 @@ def event_kind(chat: str, kind: str, number: int) -> dict:
                         "endpoint": "/api2/v2/chats/{id}/messages", "surface": "native-rest-message-page"}}
 
 
-def published(world: World, account: Account) -> tuple[AnalyticsProjection, list[int]]:
-    """Today's full analysis of the messages that are to be shown, and the times of those whose analysis fails."""
+def published(world: World, account: Account) -> tuple[AnalyticsProjection, list[tuple[str, int]]]:
+    """The full analysis of the messages that are to be shown, and the chat and time of each one whose analysis fails."""
     pipeline = AnalyticsPipeline(HistoryAnalyticsSource(world.history), clock=lambda: world.now)
     pipeline._build_cutoff = lambda: moment(world.cut())
     model, failed = pipeline.source.account_read_model(account.name), []
     for chat, conversation in model.conversations.items():
         answered = [message for message in conversation["messages"] if not world.analyzer.fails(message["text"])]
-        failed += [microseconds(datetime.fromisoformat(message["sent_at"])) for message in conversation["messages"]
+        failed += [(conversation_ref(account.name, chat), microseconds(datetime.fromisoformat(message["sent_at"])))
+                   for message in conversation["messages"]
                    if message not in answered and imported_history_kind(message.get("event_kind"), chat) != "system"]
         conversation["messages"] = [message | dict(source_ordinal=number) for number, message in enumerate(answered)]
     projection = pipeline._build(account.name, model, projection_generation=1).projection
-    return projection, [at for at in failed if at > world.cut()]
+    failed = [(chat, at) for chat, at in failed if at > world.cut()]
+    return _with_failed(projection, failed), failed
 
 
-def expected_summary(projection: AnalyticsProjection, failed: list[int], start, end) -> dict:
-    """Today's Summary, with failed messages as eligible ones and with averages that are rounded once.
+def _with_failed(projection: AnalyticsProjection, failed: list[tuple[str, int]]) -> AnalyticsProjection:
+    """Failed messages count as eligible ones in their chat and in the account, and averages are rounded once.
 
-    Today's averages over an account are added up from the rounded averages of its chats.
+    A generation adds up the averages of an account from the rounded averages of its chats.
     """
-    found = plain(_analytics_update_from_projection(projection, start, end).model_dump())
-    creator, slices, metrics = found["creator_metrics"], found["slice_provenance"], found["metric_provenance"]
-    messages = projection.message_enrichments
-    creator["average_sentiment_score"] = _average([_millionths(message.sentiment.score) for message in messages])
-    creator["average_response_seconds"] = _average([
-        microseconds(after.sent_at) - microseconds(before.sent_at) for before, after in pairwise(messages)
-        if before.conversation_ref == after.conversation_ref and (before.direction, after.direction) == ("inbound", "outbound")])
-    for analyzer, confidences in zip(found["analyzer_provenance"], (
-            [message.sentiment.confidence for message in messages],
-            [topic.confidence for message in messages for topic in message.topic_entities.topics],
-            [message.engagement.confidence for message in messages]), strict=True):
-        analyzer["mean_confidence"] = _average(list(map(_millionths, confidences)))
-    whole = [*found["analyzer_provenance"], creator["provenance"], metrics["creator_metrics"], metrics["conversation_metrics"],
-             *(slices[name] for name in ("creator_metrics", "conversation_metrics", "message_enrichments"))]
-    period = [found["sentiment_trend"]["provenance"], found["sentiment_trend"]["range_provenance"],
-              found["response_time_metrics"]["range_provenance"],
-              *(slices[name] for name in ("topics", "sentiment_trend", "response_time_metrics"))]
-    within = [at for at in failed if (start is None or at >= microseconds(start)) and (end is None or at <= microseconds(end))]
-    for provenances, lost in (whole, len(failed)), (period, len(within)):
-        for provenance in provenances if lost else ():
-            analyzed = provenance["analyzed_sample_count"] if "analyzed_sample_count" in provenance else provenance["sample_count"]
-            if "eligible_sample_count" in provenance:
-                provenance["eligible_sample_count"] += lost
-                provenance["unavailable_reason"] = None
-            elif not analyzed:
-                continue
-            provenance["sample_coverage"] = round(analyzed / (analyzed + lost), 6)
+    messages, chats, lost = projection.message_enrichments, defaultdict(list), Counter(chat for chat, _ in failed)
+    for message in messages:
+        chats[message.conversation_ref].append(message)
+    confidences = ([message.sentiment.confidence for message in messages],
+                   [topic.confidence for message in messages for topic in message.topic_entities.topics],
+                   [message.engagement.confidence for message in messages])
+    return projection.model_copy(update=dict(
+        creator_metrics=_metrics_with_failed(projection.creator_metrics, messages, len(failed)),
+        conversation_metrics=[_metrics_with_failed(metrics, chats[metrics.conversation_ref], lost[metrics.conversation_ref])
+                              for metrics in projection.conversation_metrics],
+        analyzers=[analyzer.model_copy(update=dict(
+            eligible_sample_count=len(messages) + len(failed), sample_coverage=_coverage(len(messages), len(failed)),
+            mean_confidence=_average(list(map(_millionths, values))), unavailable_reason=None if messages or failed else "no_eligible_samples"))
+            for analyzer, values in zip(projection.analyzers, confidences, strict=True)]))
+
+
+def _metrics_with_failed(metrics, messages, lost: int):
+    replies = [microseconds(after.sent_at) - microseconds(before.sent_at) for before, after in pairwise(messages)
+               if before.conversation_ref == after.conversation_ref and (before.direction, after.direction) == ("inbound", "outbound")]
+    values = dict(average_sentiment_score=_average([_millionths(message.sentiment.score) for message in messages]),
+                  average_response_seconds=_average(replies),
+                  provenance=metrics.provenance.model_copy(update=dict(sample_coverage=_coverage(len(messages), lost))))
+    if hasattr(metrics, "median_response_seconds"):
+        values["median_response_seconds"] = _average([Fraction(median(replies))]) if replies else None
+    return metrics.model_copy(update=values)
+
+
+def expected_summary(projection: AnalyticsProjection, failed: list[tuple[str, int]], start, end) -> dict:
+    """The Summary of the full analysis, with the failed messages of the period as eligible ones."""
+    found = _analytics_update_from_projection(projection, start, end).model_dump()
+    slices, analyzed = found["slice_provenance"], found["slice_provenance"]["topics"]["sample_count"]
+    lost = sum((start is None or at >= microseconds(start)) and (end is None or at <= microseconds(end)) for _, at in failed)
+    for provenance in (found["sentiment_trend"]["provenance"], found["sentiment_trend"]["range_provenance"],
+                       found["response_time_metrics"]["range_provenance"],
+                       *(slices[name] for name in ("topics", "sentiment_trend", "response_time_metrics"))) if lost else ():
+        provenance.update(eligible_sample_count=analyzed + lost, unavailable_reason=None, sample_coverage=_coverage(analyzed, lost))
+    if failed and not projection.message_enrichments:
+        found["metric_provenance"]["conversation_metrics"]["sample_coverage"] = 0.0
     return found
 
 
-def _average(millionths: list[int]) -> float | None:
-    return float(round(Fraction(sum(millionths), MILLION * len(millionths)), 6)) if millionths else None
+def _coverage(analyzed: int, lost: int) -> float | None:
+    return round(analyzed / (analyzed + lost), 6) if analyzed or lost else None
 
 
-def plain(value):
-    if isinstance(value, dict):
-        return {key: plain(item) for key, item in value.items() if key not in IDENTITY}
-    if isinstance(value, (list, tuple)):
-        return [plain(item) for item in value]
-    return value
+def _average(millionths: list) -> float | None:
+    return float(round(Fraction(sum(millionths)) / (MILLION * len(millionths)), 6)) if millionths else None
 
 
 def differences(left, right, path=""):
@@ -450,17 +458,9 @@ def windows(random: Random, now: datetime, days: float, moments):
         yield moment(at), moment(at) + timedelta(days=2)
 
 
-ZERO = "sha256:" + "0" * 64
-
-
-def summary(values, analyzer: MessageAnalyzer, start, end):
-    """The Summary's values as the app hands them out, from the rows."""
-    account = values.account_values(analyzer.stage)
-    projection = AnalyticsProjection.model_construct(
-        pipeline_revision="rows", pipeline_config_digest=ZERO, pipeline_identity_digest=ZERO, source_revision=0,
-        account_ref=account.creator.account_ref, projection_generation=1, canonical_content_digest=ZERO, graph_digest=ZERO,
-        content_digest=ZERO, analyzers=account.analyzers, window=account.window, creator_metrics=account.creator, graph=account.graph)
-    return _analytics_update_from_projection(projection, start, end, values.window_totals)
+def summary(values, start, end) -> dict:
+    """The Summary as the app hands it out, from the rows."""
+    return _analytics_update_from_projection(values, start, end, values.window_totals).model_dump()
 
 
 def stored_rows(world: World, account: Account | None = None) -> dict:
@@ -551,7 +551,7 @@ def stored_sums(world: World) -> dict[bytes, tuple[dict, dict]]:
 
 
 def check_equal(world: World) -> None:
-    """Rows, sums and Summary values equal a new analysis of every message."""
+    """Rows, sums, the Summary and the values of each chat equal a new analysis of every message."""
     with world.opened():
         _check_equal(world)
 
@@ -566,26 +566,34 @@ def _check_equal(world: World) -> None:
         assert stored[digest(account_ref(account.name))] == sums_of(rows)
         with world.read(account) as values:
             for start, end in windows(world.random, world.now, 95 if world.archive else 30, [row.at for row in rows.values()]):
-                wrong = list(differences(plain(summary(values, world.worker._analyzer, start, end).model_dump()),
-                                         expected_summary(projection, failed, start, end)))
+                wrong = list(differences(summary(values, start, end), expected_summary(projection, failed, start, end)))
                 assert not wrong, (start, end, wrong[:3])
+            wrong = list(differences(*({metrics.conversation_ref: metrics.model_dump() for metrics in found}
+                                       for found in (values.conversation_metrics, projection.conversation_metrics))))
+            assert not wrong, wrong[:3]
 
 
 def check_nothing_removed_is_shown(world: World) -> int:
-    """Whatever the reader hands out belongs to a message that is there now."""
-    shown = 0
+    """Whatever the reader hands out belongs to a message that is there now, and a complete answer counts each of them."""
+    shown, oldest = 0, microseconds(world.now - RESULT_RETENTION)
     with world.opened():
         for account in world.accounts:
             try:
-                with world.read(account):
-                    pass
+                with world.read(account) as values:
+                    counted = None if values.counted_from else values.analyzers[0].eligible_sample_count
             except MessageAnalysisUnavailable:
                 continue
             rows = stored_rows(world, account)
             with world.messages.read() as db:
                 present = {row[0]: row[1] for row in db.execute(
                     "SELECT rowid,message_id FROM account_messages WHERE creator_account_id=? AND is_deleted=0", (account.name,))}
+                times = [at for at, chat, kind in db.execute("""SELECT retention_utc_us(m.sent_at),m.chat_id,m.event_kind_json
+                    FROM account_messages m JOIN account_chats c USING (creator_account_id,chat_id)
+                    WHERE m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0""", (account.name,))
+                    if kind is None or imported_history_kind(kind, chat) != "system"]
             assert all(present.get(place) == row.message_id for place, row in rows.items())
-            assert all(row.at > microseconds(world.now - RESULT_RETENTION) for row in rows.values())
+            assert all(row.at > oldest for row in rows.values())
+            # In their last minute messages leave one after the other.
+            assert counted is None or sum(at > world.cut() for at in times) <= counted <= sum(at > oldest for at in times)
             shown += 1
     return shown

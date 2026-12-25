@@ -5,14 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   analyticsWindowLabel,
   formatCount,
+  formatDay,
   formatDecimal,
   formatPercentValue,
   formatRatioPercent,
   formatSentimentScore,
   sentimentLabel,
+  toneDays,
   type AnalyticsReadState,
   type AnalyticsWindowSource,
-  type AnalyticsWindowSources,
 } from '../src/analytics';
 import {
   AnalyticsFilterRow,
@@ -22,6 +23,7 @@ import {
 import {
   storyAnalyticsModel,
   storyAnalyticsState,
+  storyCountingState,
   storyAvailableState,
   storyBaselineState,
   storyDateRange,
@@ -29,10 +31,13 @@ import {
 } from '../src/story-only/analyticsFixtures';
 import { theme } from '../src/theme';
 import { RecurringMentionsAcquisition } from '../src/components/analytics/RecurringMentionsAcquisition';
+import { PageHeader, pageStatus } from './pageHeader';
 import { announcements, longGap, pass } from './renewal';
 import { expectedCalendarDate, expectedCalendarRange, renderedText } from './renderedText';
 
 const PANELS = ['Message tone over time', 'Your replies', 'Topics'] as const;
+const line = () => pageStatus().label;
+const cards = () => PANELS.map((name) => screen.getByRole('region', { name }).outerHTML).join('');
 
 function withTheme(content: React.ReactNode) {
   return render(
@@ -42,17 +47,16 @@ function withTheme(content: React.ReactNode) {
   );
 }
 
-function analytics(
-  state: AnalyticsReadState,
-  windowSources: AnalyticsWindowSources = storyWindowSources,
-) {
+function analytics(state: AnalyticsReadState) {
   return withTheme(
-    <AnalyticsPresentation
-      state={state}
-      dateRange={storyDateRange}
-      onDateRangeChange={() => undefined}
-      windowSources={windowSources}
-    />,
+    <>
+      <PageHeader />
+      <AnalyticsPresentation
+        state={state}
+        dateRange={storyDateRange}
+        onDateRangeChange={() => undefined}
+      />
+    </>,
   );
 }
 
@@ -73,24 +77,26 @@ function withEffectiveWindow(
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('the summary while its results are renewed', () => {
-  const view = (state: AnalyticsReadState) => <ThemeProvider theme={theme} defaultMode="light">
-    <AnalyticsPresentation state={state} dateRange={storyDateRange} onDateRangeChange={() => {}} windowSources={storyWindowSources} />
+  const view = (state: AnalyticsReadState, dateRange = storyDateRange) => <ThemeProvider theme={theme} defaultMode="light">
+    <PageHeader />
+    <AnalyticsPresentation state={state} dateRange={dateRange} onDateRangeChange={() => {}} />
   </ThemeProvider>;
   const slots = () => [...document.querySelectorAll('[data-result-slot]')];
 
-  it('fills every empty slot at once with quiet shapes that hold nothing of the old results', () => {
+  it('puts a block in place of every value at once and holds nothing of the old results', () => {
     const page = render(view(storyAvailableState));
     const old = slots().flatMap(slot => slot.textContent!.split(/\s+/)).filter(word => /\d/.test(word) || storyAnalyticsModel.topics.some(topic => topic.label === word));
     expect(old.length).toBeGreaterThan(5);
     page.rerender(view(storyAnalyticsState('renewing')));
     expect(slots().length).toBeGreaterThan(5);
     for (const slot of slots()) {
-      expect(slot.children).toHaveLength(1);
-      expect(slot.firstElementChild!.getAttribute('aria-hidden')).toBe('true');
-      expect(slot.firstElementChild!.childElementCount).toBeGreaterThan(0);
-      for (const word of old) expect(slot.textContent).not.toContain(word);
-      for (const shape of slot.querySelectorAll('*')) expect(getComputedStyle(shape).animationName || 'none').toBe('none');
+      expect(slot.getAttribute('aria-busy')).toBe('true');
+      for (const word of old.filter(value => value !== '+1' && value !== '-1')) expect(slot.textContent).not.toContain(word);
     }
+    for (const name of PANELS) expect(screen.getByRole('region', { name }).textContent).not.toContain('—');
+    expect(screen.queryAllByRole('button', { name: /tone, / })).toEqual([]);
+    expect(document.querySelector('[data-visual="tone-baseline"]')!.getAttribute('x2'))
+      .toBe(document.querySelector('[data-visual="tone-baseline"]')!.getAttribute('x1'));
   });
 
   it('says what is coming after 2 seconds, without moving anything, and once', async () => {
@@ -98,27 +104,45 @@ describe('the summary while its results are renewed', () => {
     vi.useFakeTimers();
     const { said, stop } = announcements();
     page.rerender(view(storyAnalyticsState('renewing')));
-    await longGap('Updating your analytics…', said);
-    expect(getComputedStyle(screen.getByRole('progressbar', { name: 'Refreshing analytics' }).parentElement!).visibility).toBe('visible');
+    await longGap('Getting your analytics ready…', said, cards);
     page.rerender(view(storyAvailableState));
     await pass(1000);
-    expect(screen.queryByText('Updating your analytics…')).toBeNull();
+    expect(line()).toBe('');
     page.rerender(view(storyAnalyticsState('renewing')));
     await pass(1900);
     page.rerender(view(storyAvailableState));
     await pass(20_000);
+    expect(said).toEqual(['Getting your analytics ready…', 'Your analytics are ready']);
+    stop();
+  });
+
+  it('names a read of newly chosen dates at once, and never a read that only brings the shown ones up to date', async () => {
+    const page = render(view(storyAvailableState));
+    vi.useFakeTimers();
+    const { said, stop } = announcements();
+    const shown = storyAvailableState.data!.range!;
+    page.rerender(view({ ...storyAvailableState, isRefreshing: true }, shown));
+    await pass(20_000);
+    expect([line(), said]).toEqual(['', []]);
+    const chosen = { ...storyDateRange };
+    const before = cards();
+    page.rerender(view({ ...storyAvailableState, isRefreshing: true }, chosen));
+    expect(pageStatus()).toEqual({ label: 'Updating your analytics…', sentence: 'Your last results are shown below.', icon: 'ring' });
+    expect(cards()).toBe(before);
+    await pass(20_000);
+    page.rerender(view({ ...storyAvailableState, data: { ...storyAnalyticsModel, range: chosen } }, chosen));
+    await pass(20_000);
+    expect(line()).toBe('');
     expect(said).toEqual(['Updating your analytics…']);
     stop();
   });
 
-  it('shows the first loading state when it opens during a renewal', () => {
+  it('shows the same cards when it opens during a renewal', () => {
     const page = render(view(storyAnalyticsState('renewing')));
-    expect(screen.getByText('Getting your analytics ready…').closest('[role="status"]')).toBeTruthy();
-    expect(slots()).toEqual([]);
-    page.rerender(view(storyAvailableState));
-    page.rerender(view(storyAnalyticsState('renewing')));
-    expect(screen.queryByText('Getting your analytics ready…')).toBeNull();
-    expect(slots().length).toBeGreaterThan(5);
+    const opened = cards();
+    page.rerender(view(storyAnalyticsState('loading')));
+    expect(cards()).toBe(opened);
+    expect(line()).toBe('');
   });
 });
 
@@ -162,14 +186,18 @@ describe('analytics presentation states', () => {
     expect(screen.getByRole('tab', { name: 'Summary', selected: true })).toBeTruthy();
     expect(screen.queryByRole('tab', { name: 'Recurring mentions' })).toBeNull();
   });
-  it('renders loading', () => {
-    analytics({
-      status: 'loading',
-      data: null,
-      isRefreshing: false,
-      message: 'Loading your analytics…',
-    });
-    expect(screen.getByRole('status').textContent).toContain('Loading your analytics');
+  it('opens with every card in its place, a block for each value and no words', () => {
+    analytics(storyAnalyticsState('loading'));
+    for (const name of PANELS) {
+      const card = screen.getByRole('region', { name });
+      expect(card.getAttribute('aria-busy')).toBe('true');
+      expect(within(card).queryByText('—')).toBeNull();
+      const blocks = card.querySelectorAll('[data-visual="coming-value"]');
+      expect(blocks.length).toBeGreaterThan(0);
+      for (const block of blocks) expect(block.closest('[aria-hidden="true"]')).toBeTruthy();
+    }
+    expect(line()).toBe('');
+    expect(screen.queryByRole('progressbar')).toBeNull();
   });
 
   it('renders unavailable', () => {
@@ -180,24 +208,21 @@ describe('analytics presentation states', () => {
       message: 'Analytics aren’t available for this account yet.',
     });
     expect(screen.getByText('Analytics are unavailable')).toBeTruthy();
+    expect(pageStatus()).toEqual({ label: 'Analytics unavailable', sentence: 'Analytics aren’t available for this account yet.', icon: 'dot' });
   });
 
-  it('labels baseline output explicitly', () => {
+  it('says in the descriptions that tone and topics are estimates', () => {
     analytics(storyBaselineState);
-    expect(screen.getByText('Early estimates')).toBeTruthy();
-    expect(screen.getByText(/early estimates\./)).toBeTruthy();
-  });
-
-  it('renders available output without a baseline label', () => {
-    analytics(storyAvailableState);
-    expect(screen.queryByText('Early estimates')).toBeNull();
+    expect(screen.getByText('Estimated average tone each day, from −1 (negative) to +1 (positive).')).toBeTruthy();
+    expect(screen.getByText('An estimate of what conversations are about.')).toBeTruthy();
+    expect(line()).toBe('');
     expect(screen.getAllByText(formatCount(12)).length).toBeGreaterThan(0);
   });
 
   it('keeps the prior frame visible while a filtered refetch is in progress', () => {
     const { container } = analytics({ status: 'model', data: storyAnalyticsModel, message: null, isRefreshing: true });
-    expect(container.querySelector('[aria-busy="true"]')).toBeTruthy();
-    expect(screen.getByRole('progressbar', { name: 'Refreshing analytics' })).toBeTruthy();
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(screen.queryByRole('progressbar')).toBeNull();
     expect(screen.getAllByText(formatCount(12)).length).toBeGreaterThan(0);
   });
 
@@ -209,22 +234,9 @@ describe('analytics presentation states', () => {
       message: 'The app keeps trying.',
       previousStatus: 'model',
     });
-    expect(screen.getByRole('alert').textContent).toContain('Couldn’t refresh');
+    expect(pageStatus()).toEqual({ label: 'Couldn’t refresh analytics', sentence: 'The app keeps trying. Your last results are shown below.', icon: 'dot' });
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getAllByText(formatCount(12)).length).toBeGreaterThan(0);
-  });
-
-  it('keeps the baseline disclosure when a failed refresh retains baseline data', () => {
-    analytics({
-      status: 'error',
-      data: storyAnalyticsModel,
-      isRefreshing: false,
-      message: 'The app keeps trying.',
-      previousStatus: 'baseline',
-    });
-    const alert = screen.getByRole('alert');
-    expect(alert.textContent).toContain('Couldn’t refresh');
-    expect(alert.textContent).toContain('The early estimates below are still available.');
-    expect(screen.queryByText('Early estimates')).toBeNull();
   });
 });
 
@@ -269,37 +281,12 @@ describe('analytics dates, units and accessible trend detail', () => {
     ).toBe('No results yet');
   });
 
-  it('shows a shared date label once when every panel covers the same messages', () => {
+  it('names the first and last day with messages under the chart', () => {
     analytics(storyAvailableState);
-
-    const label = renderedText(analyticsWindowLabel(storyWindowSources.topics));
-    expect(screen.getAllByText(label)).toHaveLength(1);
-    for (const name of PANELS) {
-      expect(within(screen.getByRole('region', { name })).queryByText(label)).toBeNull();
-    }
-    expect(screen.queryByText(/Data window/)).toBeNull();
-  });
-
-  it('labels each panel when the panels cover different messages', () => {
-    const topics = withEffectiveWindow(
-      storyWindowSources.topics,
-      '2026-06-10T00:00:00.000Z',
-      '2026-06-20T00:00:00.000Z',
-    );
-    analytics(storyAvailableState, { ...storyWindowSources, topics });
-
-    const sharedLabel = renderedText(analyticsWindowLabel(storyWindowSources.sentimentTrend));
-    const topicsLabel = renderedText(analyticsWindowLabel(topics));
-    expect(topicsLabel).not.toBe(sharedLabel);
-    const regions = {
-      'Message tone over time': sharedLabel,
-      'Your replies': sharedLabel,
-      Topics: topicsLabel,
-    };
-    for (const [name, label] of Object.entries(regions)) {
-      expect(within(screen.getByRole('region', { name })).getByText(label)).toBeTruthy();
-    }
-    expect(screen.getAllByText(sharedLabel)).toHaveLength(2);
+    const tone = within(screen.getByRole('region', { name: 'Message tone over time' }));
+    expect(tone.getByText(renderedText(expectedCalendarDate('2026-06-02')))).toBeTruthy();
+    expect(tone.getByText(renderedText(expectedCalendarDate('2026-06-28')))).toBeTruthy();
+    expect(screen.queryByText(/^Covers/)).toBeNull();
   });
 
   it('keeps zero values visible and uses plain empty states', () => {
@@ -324,8 +311,12 @@ describe('analytics dates, units and accessible trend detail', () => {
     expect(replies.getByText('Messages you replied to').parentElement?.querySelector('dd')?.textContent).toBe(formatRatioPercent(0));
     expect(replies.getByText(`${formatCount(0)} of ${formatCount(0)} messages`, { exact: true })).toBeTruthy();
     expect(replies.getByText('Turns per conversation').parentElement?.querySelector('dd')?.textContent).toBe(formatDecimal(0, 0));
-    expect(screen.getByText('Nothing to show for these dates.')).toBeTruthy();
+    const none = within(screen.getByRole('region', { name: 'Message tone over time' })).getByText('No results for these dates.');
+    // It stands in the place of the big number, without its narrow letter spacing.
+    expect(getComputedStyle(none).letterSpacing).toBe('normal');
+    expect(line()).toBe('');
     expect(screen.getByText('No topics found for these dates.')).toBeTruthy();
+    expect(document.querySelector('[data-visual="uncounted-days"]')!.getAttribute('width')).toBe('0');
   });
 
   it('shows a dash for reply numbers that have no data', () => {
@@ -350,7 +341,7 @@ describe('analytics dates, units and accessible trend detail', () => {
   it('preserves percent units and displays sentiment on its signed range', () => {
     analytics(storyAvailableState);
 
-    const topicView = screen.getByRole('list', { name: 'Topics and trend' });
+    const topicView = screen.getByRole('list', { name: 'Topics' });
     const responsePanel = screen.getByRole('region', { name: 'Your replies' });
     const sentimentPanel = screen.getByRole('region', {
       name: 'Message tone over time',
@@ -368,21 +359,11 @@ describe('analytics dates, units and accessible trend detail', () => {
   });
 
   it('shows chart values on hover and keyboard focus and exposes a table view', () => {
-    const engagement = storyAnalyticsModel.sentimentTrend.map((point, index) => ({
-      ...point,
-      value: 0.5 + index * 0.08,
-    }));
-    withTheme(
-      <SentimentEngagementTrend
-        sentiment={storyAnalyticsModel.sentimentTrend}
-        engagement={engagement}
-      />,
-    );
+    withTheme(<SentimentEngagementTrend days={toneDays(storyAvailableState)} none={null} />);
 
-    const latest = storyAnalyticsModel.sentimentTrend.at(-1)?.value ?? 0;
-    expect(screen.getByLabelText('Chart legend').textContent).toContain(
-      `Tone: ${sentimentLabel(latest)} ${formatSentimentScore(latest)}`,
-    );
+    const latest = storyAnalyticsModel.sentimentTrend.at(-1)!.value;
+    expect(document.querySelector('[data-visual="latest-tone"]')!.textContent)
+      .toBe(`${formatDay('2026-06-28T00:00:00Z')}: ${sentimentLabel(latest)} ${formatSentimentScore(latest)}`);
     const negativeMark = screen.getByRole('button', { name: /Negative tone/ });
     expect(negativeMark.getAttribute('data-hit-target')).toBe('24');
     fireEvent.focus(negativeMark);
@@ -399,9 +380,9 @@ describe('analytics dates, units and accessible trend detail', () => {
     expect(tableToggle.getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(tableToggle);
     expect(tableToggle.getAttribute('aria-pressed')).toBe('true');
-    expect(
-      screen.getByRole('table', { name: 'Message tone over time data' }),
-    ).toBeTruthy();
+    const rows = within(screen.getByRole('table', { name: 'Message tone over time data' })).getAllByRole('row');
+    expect(rows[1].textContent).toContain(expectedCalendarDate('2026-06-28'));
+    expect(rows.at(-1)!.textContent).toContain(expectedCalendarDate('2026-06-02'));
     expect(screen.queryByRole('img', { name: /Message tone over time/ })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Chart' }));
@@ -412,20 +393,38 @@ describe('analytics dates, units and accessible trend detail', () => {
 
 it('keeps results legible while updating and leaves the date row in place', () => {
   analytics({ ...storyAvailableState, isRefreshing: true });
-  expect(screen.getByRole('progressbar', { name: 'Refreshing analytics' })).toBeTruthy();
-  expect(screen.queryByText('Updating…')).toBeNull();
-  expect(screen.getByText('Your last results are shown below.').closest('[aria-busy="true"]')).toBeNull();
-  expect(screen.getByText('Your replies').closest('[aria-busy="true"]')).toBeTruthy();
-  expect(screen.getByText('Your last results are shown below.').closest('[role="status"]')?.getAttribute('role')).toBe('status');
-  expect(screen.getByText('Your last results are shown below.').closest('[data-reserved-region]')?.getAttribute('data-reserved-region')).toBe('analytics-notice');
+  expect(screen.getByText('Your replies').closest('[aria-busy="true"]')).toBeNull();
   for (let node: HTMLElement | null = screen.getByText('Your replies'); node; node = node.parentElement) {
     expect(Number(getComputedStyle(node).opacity || 1)).toBe(1);
   }
   expect(screen.getByRole('region', { name: 'Scroll through topics' }).getAttribute('tabindex')).toBe('0');
 });
 
-it('describes a first build without implying there were previous results', () => {
-  analytics({ status: 'building', data: null, isRefreshing: false, previousStatus: null, message: 'Preparing' });
-  expect(screen.queryByText('Updating your analytics')).toBeNull();
-  expect(screen.getByText('Getting your analytics ready…')).toBeTruthy();
+it('takes its status out of the header with the Summary, and says it at once on the way back', () => {
+  const { unmount } = withTheme(<><PageHeader /><AnalyticsPresentation state={storyCountingState} dateRange={storyDateRange}
+    onDateRangeChange={() => {}} findings={<div>Saved findings</div>} /></>);
+  expect(line()).toBe('Getting your analytics ready…');
+  fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
+  expect(line()).toBe('');
+  fireEvent.click(screen.getByRole('tab', { name: 'Summary' }));
+  expect(line()).toBe('Getting your analytics ready…');
+  unmount();
+  withTheme(<PageHeader />);
+  expect(line()).toBe('');
+});
+
+it('shows five topics on their way in rows as high as the finished ones', () => {
+  analytics(storyAnalyticsState('loading'));
+  const card = screen.getByRole('region', { name: 'Topics' });
+  expect(card.querySelectorAll('li')).toHaveLength(5);
+  expect([...card.querySelectorAll('thead th')].map((cell) => cell.textContent)).toEqual(expect.arrayContaining(['Topic', 'Messages', 'Share']));
+  expect(card.querySelectorAll('tbody tr')).toHaveLength(5);
+  expect([...card.querySelectorAll('li, tbody tr')].map((row) => row.textContent!.trim())).toEqual(Array(10).fill(''));
+  // Nothing of them is a topic for a screen reader or the keyboard.
+  expect(screen.queryByRole('list', { name: 'Topics' })).toBeNull();
+});
+
+it('describes a first count without implying there were previous results', () => {
+  analytics(storyCountingState);
+  expect(line()).toBe('Getting your analytics ready…');
 });

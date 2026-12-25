@@ -2,25 +2,24 @@ import { Box, Stack, Tab, Tabs, Typography, styled } from '@mui/material';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import { AnalyticsFilterRow } from './AnalyticsFilterRow';
-import { AnalyticsStateFrame } from './AnalyticsStateFrame';
-import { AnalyticsWindowLabel } from './AnalyticsWindowLabel';
+import { SummaryFrame } from './AnalyticsStateFrame';
 import { ChartPanel } from './ChartPanel';
 import { ResponseOverview } from './ResponseOverview';
 import { SentimentEngagementTrend } from './SentimentEngagementTrend';
 import { TopicsTable, topicRegionSize } from './TopicsTable';
 import {
-  analyticsWindowLabel,
+  lastMonth,
+  noResults,
+  rangeDates,
+  toneDays,
   type AnalyticsDateRange,
   type AnalyticsReadState,
-  type AnalyticsWindowSource,
-  type AnalyticsWindowSources,
 } from '../../analytics';
 import { labels } from '../../analytics/findingsCopy';
-import { useResultLayout, useStartupState } from '../../hooks/useStartupMessage';
+import { useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
 import { componentTokens, layoutTokens } from '../../theme';
+import { appear } from '../../theme/presentationMotion';
 import { ReservedRegion } from '../ui/ReservedRegion';
-import { ResultSlot } from '../ui/ResultSlot';
-import { LabelShape } from '../ui/Skeletons';
 
 const Root = styled(Box)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.default,
@@ -50,6 +49,7 @@ const AnalyticsGrid = styled(Box)(({ theme }) => ({
   [theme.breakpoints.up('md')]: {
     gridTemplateColumns: 'minmax(0, 2fr) minmax(17rem, 1fr)',
   },
+  '& [data-result-slot] > *': appear,
 }));
 
 const FullWidth = styled(Box)(({ theme }) => ({
@@ -64,21 +64,16 @@ const Results = styled(Box)({ containerName: 'analytics-results', containerType:
 // The topics table fits once the results, less their 10px scrollbar and the panel's padding, hold topicTableMinWidth.
 const topicTableFits = `@container analytics-results (min-width: calc(${componentTokens.analytics.topicTableMinWidth} + ${layoutTokens.spacingUnit * 5 + 10}px))`;
 // The results hold the topics region and a rem allowance for each layout's other content.
-const resultsSize = (topics: string) => ({ xs: `calc(86.5rem + ${topics})`, sm: `calc(77rem + ${topics})`, md: `calc(51rem + ${topics})` });
+const resultsSize = (topics: string) => ({ xs: `calc(81rem + ${topics})`, sm: `calc(71.5rem + ${topics})`, md: `calc(45.5rem + ${topics})` });
 const resultsWithTopicTable = { [topicTableFits]: { blockSize: resultsSize(topicRegionSize.table) } };
-
-/** Returns the source shared by every panel, or null when panel windows differ. */
-function sharedWindowSource(sources: AnalyticsWindowSource[]): AnalyticsWindowSource | null {
-  const labels = new Set(sources.map(analyticsWindowLabel));
-  return labels.size === 1 ? sources[0] : null;
-}
 
 export interface AnalyticsPresentationProps {
   state: AnalyticsReadState;
-  dateRange: AnalyticsDateRange;
+  /** Null until Analytics knows which dates it opens on. */
+  dateRange: AnalyticsDateRange | null;
   onDateRangeChange(range: AnalyticsDateRange): void;
   onRetry?: () => void;
-  windowSources?: AnalyticsWindowSources;
+  diskFull?: boolean;
   questions?: ReactNode;
   findings?: ReactNode;
   recurringMentions?: ReactNode;
@@ -90,7 +85,7 @@ export function AnalyticsPresentation({
   dateRange,
   onDateRangeChange,
   onRetry,
-  windowSources,
+  diskFull,
   questions,
   findings,
   recurringMentions,
@@ -121,18 +116,18 @@ export function AnalyticsPresentation({
     window.addEventListener('hashchange', openUnlockCard);
     return () => window.removeEventListener('hashchange', openUnlockCard);
   }, [canOpenReport]);
-  const renewing = state.status === 'renewing';
-  const model = state.data;
-  const resolvedWindowSources = windowSources ?? model?.windowSources;
-  const panelSources = resolvedWindowSources && {
-    sentimentTrend: resolvedWindowSources.sentimentTrend,
-    responseMetrics: resolvedWindowSources.responseMetrics,
-    topics: resolvedWindowSources.topics,
-  };
-  const sharedSource = panelSources ? sharedWindowSource(Object.values(panelSources)) : null;
-  const perPanel = sharedSource ? undefined : panelSources;
-  const shared = useResultLayout(model ? Boolean(sharedSource) : null, false);
+  const startup = useStartupMessage('analytics', state.status === 'renewing');
+  // While the app opens, nothing from before is shown.
+  const shown: AnalyticsReadState = startup ? { status: 'loading', data: null, isRefreshing: false, message: '' } : state;
+  const days = toneDays(shown);
   const hasTabs = Boolean(questions || findings || recurringMentions);
+  // The other dates and a page that can't say its own need the range that stands in.
+  const failed = unavailable || !state.data && (state.status === 'error' || state.status === 'unavailable');
+  const range = dateRange ?? (failed || activeTab === 'findings' ? lastMonth : null);
+  const { startDate, endDate } = rangeDates(range);
+  const none = days.points.length || days.countedFrom !== -Infinity ? null
+    : startDate || endDate ? 'No results for these dates.' : 'No results yet.';
+  const values = shown.data ?? (none ? noResults : null);
   const showDateFilter = activeTab === 'summary' || activeTab === 'findings';
   const widenReport = activeTab === 'recurring' && wideRecurringReport;
 
@@ -190,7 +185,7 @@ export function AnalyticsPresentation({
           {showDateFilter && (
             <Box sx={{ pb: { xs: 1.5, md: 1 }, flexShrink: 0 }}>
               <AnalyticsFilterRow
-                value={dateRange}
+                value={range}
                 onApply={onDateRangeChange}
               />
             </Box>
@@ -207,43 +202,37 @@ export function AnalyticsPresentation({
         ) : activeTab === 'recurring' ? (
           recurringMentions || <Typography role="status">Reports aren’t enabled for this account on this computer.</Typography>
         ) : (
-          // Holds the results at one size, so loading, refreshing and new results swap inside it. The panels stack in one
-          // column below md.
+          // Holds the results at one size, so values come and go inside it. The panels stack in one column below md.
           <Results><ReservedRegion id="analytics-content" regionRole="scroll" size={resultsSize(topicRegionSize.list)} sx={resultsWithTopicTable}>
-          <Box key={model || renewing ? 'results' : state.status} data-region-content>
-            <AnalyticsStateFrame state={state} onRetry={onRetry}>
-              {(model || renewing) && (
-                <Stack spacing={1.5}>
-                  {shared && <ResultSlot empty={renewing} placeholder={<LabelShape />}>{sharedSource && <AnalyticsWindowLabel source={sharedSource} />}</ResultSlot>}
-                  <AnalyticsGrid>
-                    <ChartPanel
-                      emphasis="dominant"
-                      title="Message tone over time"
-                      description="Average tone of messages each day, from −1 (negative) to +1 (positive)."
-                      reserveWindow={!shared && renewing} windowSource={perPanel?.sentimentTrend}
-                    >
-                      <SentimentEngagementTrend sentiment={model?.sentimentTrend ?? null} />
-                    </ChartPanel>
-                    <ChartPanel
-                      title="Your replies"
-                      description="How often and how quickly you reply."
-                      reserveWindow={!shared && renewing} windowSource={perPanel?.responseMetrics}
-                    >
-                      <ResponseOverview metrics={model?.response ?? null} />
-                    </ChartPanel>
-                    <FullWidth>
-                      <ChartPanel
-                        title="Topics"
-                        description="What conversations are about."
-                        reserveWindow={!shared && renewing} windowSource={perPanel?.topics}
-                      >
-                        <TopicsTable topics={model?.topics ?? null} />
-                      </ChartPanel>
-                    </FullWidth>
-                  </AnalyticsGrid>
-                </Stack>
-              )}
-            </AnalyticsStateFrame>
+          <Box data-region-content>
+            <SummaryFrame state={shown} startup={startup} dateRange={dateRange} empty={Boolean(none)} diskFull={diskFull} onRetry={onRetry}>
+              <AnalyticsGrid>
+                <ChartPanel
+                  emphasis="dominant"
+                  title="Message tone over time"
+                  description="Estimated average tone each day, from −1 (negative) to +1 (positive)."
+                  busy={!values}
+                >
+                  <SentimentEngagementTrend days={days} none={none} />
+                </ChartPanel>
+                <ChartPanel
+                  title="Your replies"
+                  description="How often and how quickly you reply."
+                  busy={!values}
+                >
+                  <ResponseOverview metrics={values?.response ?? null} />
+                </ChartPanel>
+                <FullWidth>
+                  <ChartPanel
+                    title="Topics"
+                    description="An estimate of what conversations are about."
+                    busy={!values}
+                  >
+                    <TopicsTable topics={values?.topics ?? null} />
+                  </ChartPanel>
+                </FullWidth>
+              </AnalyticsGrid>
+            </SummaryFrame>
           </Box>
           </ReservedRegion></Results>
         )}

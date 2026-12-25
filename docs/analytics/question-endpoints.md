@@ -2,7 +2,7 @@
 
 # Query conversations and open their sources
 
-The insights API accepts the [closed question plans](questions.md) and returns source-linked, versioned pages. Reads use the active SQLite analytics publication and live canonical records. They do not run classifiers, construct a graph, or rebuild projections inline.
+The insights API accepts the [closed question plans](questions.md) and returns source-linked, versioned pages. Reads use the active SQLite analytics publication and live canonical records. They do not run classifiers, construct a graph, or rebuild projections inline. While `MESSAGE_ANALYSIS_ENABLED` is on, nothing is published or rebuilt, so questions and rebuild requests are refused with `503`.
 
 ## Routes
 

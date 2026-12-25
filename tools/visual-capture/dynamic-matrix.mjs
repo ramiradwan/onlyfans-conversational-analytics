@@ -37,7 +37,8 @@ export function dynamicSequence(view, width) {
     return steps;
   }
   if (view === 'analytics') {
-    for (const prior of ['loading', 'model']) for (const state of ['loading', 'building', 'unavailable', 'baseline', 'model', 'error']) add(`${prior}:${state}`);
+    for (const prior of ['loading', 'model']) for (const state of ['loading', 'counting', 'disk-full', 'building', 'unavailable', 'model', 'error']) add(`${prior}:${state}`);
+    add('counting:model');
     add('tone:Table', 'tone:Chart', 'dates:open', 'dates:invalid', 'dates:close');
     return steps;
   }

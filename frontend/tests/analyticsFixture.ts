@@ -8,13 +8,6 @@ export const DIGEST = `sha256:${hex('a')}` as const;
 const identity = {
   account_ref: ACCOUNT_REF,
   source_revision: 42,
-  projection_generation: 3,
-  projection_digest: DIGEST,
-  canonical_content_digest: DIGEST,
-  graph_digest: DIGEST,
-  pipeline_revision: 'pipeline.v1',
-  pipeline_config_digest: DIGEST,
-  pipeline_identity_digest: DIGEST,
 } as const;
 
 const requestedWindow = {

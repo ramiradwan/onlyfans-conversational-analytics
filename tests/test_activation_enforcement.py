@@ -270,9 +270,9 @@ def test_an_unactivated_runtime_refuses_an_insights_route() -> None:
     client = TestClient(main_module.app)
 
     record_activation(_refused())
-    refused = client.get("/api/v1/insights/topics")
+    refused = client.get("/api/v1/insights/full")
     record_activation(_activated())
-    admitted = client.get("/api/v1/insights/topics")
+    admitted = client.get("/api/v1/insights/full")
 
     assert refused.status_code == 503
     assert refused.json()["detail"] == REFUSAL
