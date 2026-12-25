@@ -178,6 +178,8 @@ class BridgeBinding:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=16))
     sender: asyncio.Task | None = None
     startup: Any = None
+    # The number of removals before the last list that was sent. None asks for a list.
+    listed: int | None = None
     refresh_system: Any = None
     queue_system_repair: Any = None
     report: ProgressStream | None = None
@@ -1024,38 +1026,52 @@ class InMemoryTransportManager:
                 indexed = True
                 if account_id in self._projection_pending_accounts:
                     break
-            if activation or indexed:
-                latest = activation or latest
-                for binding in tuple(self.bridges.values()):
-                    if binding.creator_account_id != account_id:
-                        continue
-                    try:
-                        await self.send_snapshot(binding, again=indexed)
-                    except AuthorizationError:
-                        await self.end_desktop_session(binding)
-                    except Exception:
-                        await self.end_desktop_session(binding, 1013)
+            changed = bool(activation or indexed)
+            latest = activation or latest
+            for binding in tuple(self.bridges.values()):
+                if binding.creator_account_id != account_id or not (changed or self._behind(binding)):
+                    continue
+                try:
+                    await self.send_snapshot(binding, again=indexed)
+                except AuthorizationError:
+                    await self.end_desktop_session(binding)
+                except Exception:
+                    await self.end_desktop_session(binding, 1013)
+            if changed:
                 await self.broadcast_system_state(account_id)
             if activation is None and account_id not in self._projection_pending_accounts:
                 return latest
 
+    def _behind(self, binding):
+        """Say whether a page with an open inbox has no list from after the last removal."""
+        return ((binding.startup or {}).get("inbox") == "ready"
+                and binding.listed != self.canonical_database.deletion_count(binding.creator_account_id))
+
     async def send_snapshot(self, binding, correlation_id=None, *, again=True):
-        """Send the list. Without `again`, a page that already has this revision does not get it twice."""
+        """Send the list with the removals before its read. Without `again`, a page does not get the same list twice.
+
+        A removal can overtake the read, and a read can be refused. Then the page is behind, and
+        its watcher asks for another list at the next change or repeat of the state.
+        """
         account = binding.creator_account_id
         position = binding.window
+        removals = self.canonical_database.named_removals(account)
         mark = self.canonical_database.projection_deletion_mark(account)
         try:
             payload = await asyncio.to_thread(self.projection.window_snapshot, account, **position)
         except (ProjectionCursorStale, ProjectionReplayPending):
             payload = None
         if mark is None or payload is None:
-            self.schedule_projection(account)
+            binding.listed = None
             return
         if binding.window is not position or self.bridges.get(binding.connection_id) is not binding:
             return
-        if binding.data_revision is not None and payload["view_revision"] < binding.data_revision + (not again):
+        known = not again and binding.listed == removals["removals"]
+        if binding.data_revision is not None and payload["view_revision"] < binding.data_revision + known:
             return
-        await self.send_bridge(binding.websocket, "state.snapshot", payload, correlation_id=correlation_id, mark=mark)
+        if await self.send_bridge(binding.websocket, "state.snapshot", dict(payload, **removals),
+                                  correlation_id=correlation_id, mark=mark):
+            binding.listed = removals["removals"]
 
     def schedule_projection(
         self, account_id: str
@@ -1882,6 +1898,7 @@ class InMemoryTransportManager:
             entry["ack"].set_result("unconfirmed" if notification is not None and notification["notification"] != "changed" else "dispatched")
 
     async def watch_startup(self, binding, read):
+        """Tell the page every change of the states at once, and see to it that its list follows."""
         if self.bridges.get(binding.connection_id) is not binding:
             # The connection ended while it got its first list.
             return
@@ -1891,17 +1908,16 @@ class InMemoryTransportManager:
         reader = getattr(getattr(socket, "state", None), "publication_reader", None)
         storage = getattr(getattr(socket, "state", None), "storage_reader", None)
         previous, last_heads, trailing, model_cut = {}, (None, None), None, None
-        listed, answer = binding.data_revision is not None, {}
+        answer = {}
         lock = asyncio.Lock()
 
         async def publish(force=False):
-            nonlocal previous, last_heads, trailing, model_cut, listed
+            nonlocal previous, last_heads, trailing, model_cut
             async with lock:
                 stood = answer.get("ready")
                 # A page without a list gets it before anything is asked about the analysis.
-                current = dict(binding=binding.marker, **await read(account, answer, opening=not (previous or listed)))
-                if "removed" in answer:
-                    current["removed"] = answer["removed"]
+                current = dict(binding=binding.marker,
+                               **await read(account, answer, opening=not previous and binding.listed is None))
                 known = (None, None) if force else last_heads
                 heads = None
                 if reader and current["findings"] == "ready":
@@ -1940,13 +1956,13 @@ class InMemoryTransportManager:
                 # Other senders repeat this state. Only the watcher changes it, so none can overtake it.
                 binding.startup = current
                 await self.send_bridge(socket, "system.state", payload)
-                opened = previous.get("inbox", "ready") != "ready"
-                if current["inbox"] == "ready" and (opened or binding.data_revision is None):
-                    await self.send_snapshot(binding, again=listed)
-                    if previous:
-                        self.schedule_projection(account)
+                if current["inbox"] != "ready":
+                    # An inbox that opens again brings a new list.
+                    binding.listed = None
+                if current["inbox"] != "unavailable" and binding.listed != current["removals"]:
+                    # Not every removal asks for the list itself.
+                    self.schedule_projection(account)
                 previous, last_heads = current, (heads, settings_cut)
-                listed = binding.data_revision is not None
 
         repair = False
 

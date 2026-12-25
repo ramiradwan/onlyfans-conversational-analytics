@@ -1197,19 +1197,19 @@ class CanonicalSQLite(LocalSQLite):
         """Return a value that each deletion changes."""
         return self._projection_deletions[account] if self._projection_deletions is not None else 0
 
-    def removed_since(self, account: str, count: int | None) -> dict[str, int] | None:
-        """Return the conversations that lost messages after that count, each with the count of its last deletion.
+    def named_removals(self, account: str) -> dict[str, Any]:
+        """Return the count of the deletions and their conversations, as each frame tells them to a page.
 
-        None stands for conversations that are not all known.
+        After the count `removed_since`, every conversation that lost messages is named with the count of its last one.
         """
-        if count is None:
-            return None
-        named = [entry for entry in (self._projection_removals or {}).get(account, ()) if entry[0] > count]
-        # Older entries are dropped, also between a read of the count and this one.
-        if named and named[0][0] != count + 1 or any(names is None for _, names in named):
-            return None
-        last = {name: number for number, names in named for name in sorted(names)}
-        return last if len(last) <= REMOVED_CONVERSATIONS_LIMIT else None
+        entries = (self._projection_removals or {}).get(account, ())
+        count = since = entries[-1][0] if entries else 0
+        last: dict[str, int] = {}
+        for number, names in reversed(entries):
+            if names is None or len(last.keys() | names) > REMOVED_CONVERSATIONS_LIMIT:
+                break
+            since, last = number - 1, {**dict.fromkeys(sorted(names), number), **last}
+        return {"removals": count, "removed_since": since, "removed": last}
 
     def _count_deletion(self, account: str, removed: frozenset[str] | None, *, closing: bool = True) -> None:
         count = self._projection_deletions[account] + 1

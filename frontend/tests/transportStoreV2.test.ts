@@ -222,4 +222,14 @@ describe('protocol-v2 transport store', () => {
     ).toBe('stale');
     expect(store.getState().messagePages['conversation-1']).toBeUndefined();
   });
+
+  it('rejects a page that a removal overtook', () => {
+    const store = createBridgeTransportStore();
+    store.bindAccount('creator-1');
+    store.setActiveConversation('conversation-1');
+    store.applySnapshot({ ...snapshot(), removals: 0 });
+    const requestEpoch = store.beginMessagePage('conversation-1');
+    store.applySnapshot({ ...snapshot(), removals: 1, removed_since: 0, removed: { 'conversation-1': 1 } });
+    expect(store.applyMessagePage(page({ items: messages(0, 1) }), 'replace', requestEpoch)).toBe('stale');
+  });
 });

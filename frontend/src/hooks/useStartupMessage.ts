@@ -2,13 +2,21 @@ import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore
 
 import type { EvidenceContext, QuestionEvidence, SourceEvidence } from '../analytics/questionContract';
 import { startupCopy, stepCopy } from '../services/startupCopy';
-import { namedStep, onResultsRemoved, readiness, resultVersion, subscribeReadiness, subscribeSteps, type Store } from '../services/startupReadiness';
+import { namedStep, onResultsRemoved, readiness, removedAfter, resultVersion, subscribeReadiness, subscribeSteps, type Store } from '../services/startupReadiness';
 import type { FindingsState, FindingsStore } from '../store/findingsStore';
 import type { LiteralsState, LiteralsStore } from '../store/literalsStore';
 import { fingerprint } from '../utils/fingerprint';
 
 export function useStartupState(store: Store) {
   return useSyncExternalStore(subscribeReadiness, readiness)?.[store];
+}
+
+/** Tells for each conversation whether its text, read after `known` removals, can be from before a newer one. */
+export function useOutdated(known: number | undefined) {
+  const newest = useSyncExternalStore(subscribeReadiness, readiness);
+  const removed = newest?.removals === undefined ? {} : removedAfter(known, newest);
+  // Without names, a removal can concern every conversation.
+  return (conversation: string) => !removed || conversation in removed;
 }
 
 export function useRetrying() {

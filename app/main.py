@@ -680,8 +680,7 @@ async def startup_readiness(
     response.headers["X-Bridge-Binding"] = bridge_binding(policy.identity)
     response.headers["Cache-Control"] = "no-store"
     states = await store_readiness(account, opening=opening)
-    states.pop("retrying", None)
-    return states
+    return {name: states[name] for name in ("inbox", "findings", "analytics", "removals", "steps") if name in states}
 
 
 def _store_states(account):
@@ -713,9 +712,8 @@ async def _store_readiness(account, last=None, opening=False):
 
     A watcher passes one `last` dict for its connection. A deletion ends a ready state in it, so
     the connection also gets a starting state for a deletion that is already over. `wait` is set
-    to the seconds until the state is due again. `removed` names the conversations of the removals
-    since the report was last ready, while it is not and when they are all known. `removals` in the
-    result counts all of them, so a page that missed some can tell.
+    to the seconds until the state is due again. The result counts and names the removals, so a
+    page can tell which of its conversations lost messages since it last asked.
 
     A yes stands for fifty times as long as the question took, between a tenth of a second and two
     seconds, and then the question is due by itself. An edited message with a new chat makes the
@@ -730,25 +728,19 @@ async def _store_readiness(account, last=None, opening=False):
     async def read():
         while True:
             # A deletion raises its fence before the count, so read them in the opposite order.
-            deletions = history.database.deletion_count(account) if history else 0
+            named = history.database.named_removals(account) if history else {"removals": 0}
             states, scheduler = _store_states(account)
             if not history or history.database.committing_deletion != account:
                 break
             # The commit wakes the watcher before the deletion has its count and its names.
             await asyncio.sleep(.01)
-        # Names count from the last frame. This call can read more than once before it returns the next.
-        base, told = known[1] or (None, deletions)
-        last.pop("removed", None)
-        if states["findings"] == "ready" and told == deletions:
-            base = deletions
-        else:
-            if states["findings"] == "ready":
-                # This removal is already over. The connection still gets one starting state for it.
-                states["findings"], last["wait"] = "starting", 0
-            if history and (removed := history.database.removed_since(account, base)):
-                last["removed"] = removed
-        last.update(findings=states["findings"], removals=(base, deletions))
-        return dict(states, removals=deletions), scheduler, deletions
+        deletions = named["removals"]
+        # Compare with the last frame. This call can read more than once before it returns the next.
+        if states["findings"] == "ready" and known[1] not in (None, deletions):
+            # This removal is already over. The connection still gets one starting state for it.
+            states["findings"], last["wait"] = "starting", 0
+        last.update(findings=states["findings"], removals=deletions)
+        return dict(states, **named), scheduler, deletions
 
     def refused(states, scheduler):
         last.pop("ready", None)

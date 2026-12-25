@@ -1254,7 +1254,7 @@ def test_restore_applies_latest_upstream_deletion(tmp_path, monkeypatch, kind, s
     _check_removal(repo, kind)
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["delete", "replayed", "overtaken", "search", "append"])
+@pytest.mark.parametrize("change", ["delete", "replayed", "search", "append"])
 async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkeypatch, change):
     import asyncio
     from app.transport.manager import InMemoryTransportManager
@@ -1279,19 +1279,12 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
             assert code == 1012
             finished.set()
 
-    read = manager.projection.window_snapshot
-
     def remove():
         _delete_upstream(repo, key, "chat", 1)
         assert repo.database.projection_deletion_fenced(ACCOUNT)
-        if change in ("replayed", "overtaken"):
+        if change == "replayed":
             manager.projection.catch_up(ACCOUNT)
             assert not repo.database.projection_deletion_fenced(ACCOUNT)
-
-    def overtaken(*args, **options):
-        payload = read(*args, **options)
-        remove()
-        return payload
 
     socket = Socket()
     binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=ACCOUNT,
@@ -1309,13 +1302,11 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
             finally:
                 search.close()
         else:
-            if change == "overtaken":
-                monkeypatch.setattr(manager.projection, "window_snapshot", overtaken)
             await manager.send_snapshot(binding)
         if change == "append":
             _append(repo, key, 1, raw_message("new"))
             manager.projection.catch_up(ACCOUNT)
-        elif change != "overtaken":
+        else:
             remove()
         release.set()
         await asyncio.wait_for(finished.wait(), TEST_WAIT_SECONDS)
@@ -1364,6 +1355,38 @@ async def test_overlapping_reads_of_a_paged_window_end_with_the_newer_one(tmp_pa
         deliver.set()
         await task
     assert len(revisions) == 2 and revisions[0] < revisions[1]
+
+
+@pytest.mark.asyncio
+async def test_a_list_goes_out_while_each_read_is_overtaken(tmp_path, monkeypatch):
+    from app.transport.manager import InMemoryTransportManager
+    repo = _open(tmp_path)
+    commit_seed(repo, messages=[raw_message("initial")])
+    manager = InMemoryTransportManager(repo)
+    manager.projection.catch_up(ACCOUNT)
+    database, snapshot, reads, sent = manager.canonical_database, manager.projection.window_snapshot, [], []
+    database.track_deletion_fences(frozenset())
+
+    class Socket:
+        async def send_text(self, raw):
+            sent.append(json.loads(raw)["payload"])
+
+    def read(*args, **options):
+        reads.append(database.deletion_count(ACCOUNT))
+        payload = snapshot(*args, **options)
+        database._count_deletion(ACCOUNT, frozenset({f"chat-{len(reads)}"}), closing=False)
+        return payload
+
+    monkeypatch.setattr(manager.projection, "window_snapshot", read)
+    binding = await manager.bind_bridge(Socket(), principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"])
+    for _ in range(3):
+        await manager.send_snapshot(binding)
+    assert reads == [0, 1, 2]
+    # Each list tells the removals before its read, and the binding knows that the page is behind.
+    assert [(frame["removals"], frame["removed"]) for frame in sent] == [
+        (0, {}), (1, {"chat-1": 1}), (2, {"chat-1": 1, "chat-2": 2})]
+    assert binding.listed == 2 < database.deletion_count(ACCOUNT)
 
 
 @pytest.mark.asyncio

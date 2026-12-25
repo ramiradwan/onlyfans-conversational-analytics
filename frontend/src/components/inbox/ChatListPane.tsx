@@ -21,6 +21,7 @@ import {
 } from '@mui/material';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
+import { heldText } from './heldText';
 import {
   filterConversations,
   formatTimestamp,
@@ -28,11 +29,11 @@ import {
   type ConversationFilter,
 } from './inboxModel';
 import { PaneHeader } from './PaneHeader';
-import { useStartupMessage } from '../../hooks/useStartupMessage';
+import { useOutdated, useStartupMessage } from '../../hooks/useStartupMessage';
 import type { ConversationRecord, InboxResult, StateSnapshotPayload } from '../../protocol';
 import { currentBinding } from '../../services/startupReadiness';
 import { websocketService } from '../../services/websocketService';
-import { bridgeTransportStore, conversationLatestMessage, KEPT_MESSAGES_LIMIT_MS } from '../../store/transportStore';
+import { bridgeTransportStore, conversationLatestMessage } from '../../store/transportStore';
 import { componentTokens, effectTokens } from '../../theme';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
 import { BoundedSummary, ReservedValue } from '../ui/ReservedRegion';
@@ -136,6 +137,8 @@ interface ChatListPaneProps {
   window?: StateSnapshotPayload['window'];
   verified?: boolean;
   conversations: readonly ConversationRecord[];
+  /** The number of removals before the conversations were read. */
+  removals?: number;
   isLoading: boolean;
   onSelectConversation(conversationId: string): void;
   selectedConversationId: string | null;
@@ -145,6 +148,7 @@ export function ChatListPane({
   window: inbox,
   verified,
   conversations,
+  removals,
   isLoading,
   onSelectConversation,
   selectedConversationId,
@@ -158,31 +162,29 @@ export function ChatListPane({
     () => inbox?.unread ?? conversations.filter((conversation) => conversation.unread_count > 0).length,
     [conversations, inbox],
   );
-  const hideCounts = Boolean(useStartupMessage('inbox'));
+  const startup = useStartupMessage('inbox');
+  const hideCounts = Boolean(startup);
   const hasActiveFilters = query.trim().length > 0 || filter !== 'all';
   const remote = Boolean(currentBinding() && hasActiveFilters);
   const { session, dataRevision } = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
   const [pages, setPages] = useState<string[]>([]);
   const after = pages.at(-1) ?? null;
-  const [answer, setAnswer] = useState<{ key: string; value: InboxResult }>();
+  const [answer, setAnswer] = useState<{ key: string; removals?: number; value: InboxResult }>();
   const key = JSON.stringify([query, filter, after]);
   const result = remote && answer?.key === key ? answer.value : null;
-  const limit = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const isOutdated = useOutdated(result ? answer?.removals : removals);
   useEffect(() => {
-    // An answer stays through a drop and a refresh. It goes with an emptied view, or at the limit after new data.
+    // An answer stays through a drop and a refresh. It goes with an emptied view.
     if (!remote || dataRevision === undefined) { setAnswer(undefined); return; }
     if (!session) return;
     let active = true;
-    limit.current ??= setTimeout(() => setAnswer(undefined), KEPT_MESSAGES_LIMIT_MS);
     websocketService.search(query, filter === 'unread', after, value => {
       if (!active) return;
-      clearTimeout(limit.current);
-      limit.current = undefined;
       if (after && !value.items.length && value.total) setPages(current => current.slice(0, -1));
-      else setAnswer({ key, value });
+      else setAnswer({ key, removals, value });
     });
     return () => { active = false; };
-  }, [after, dataRevision, filter, key, query, remote, session]);
+  }, [after, dataRevision, filter, key, query, remote, removals, session]);
   useEffect(() => {
     if (remote) return () => websocketService.search(null, false, null);
   }, [remote]);
@@ -215,7 +217,7 @@ export function ChatListPane({
     if (vacant && moving.current === null) move(inbox?.previous ?? '00');
     follow();
   });
-  useEffect(() => () => { clearTimeout(limit.current); if (pinned.current) place('00'); }, []);
+  useEffect(() => () => { if (pinned.current) place('00'); }, []);
   function move(start: string) {
     moving.current = start;
     place(start);
@@ -358,6 +360,7 @@ export function ChatListPane({
               const lastMessage = conversationLatestMessage(conversation);
               const title = getConversationTitle(conversation);
               const selected = selectedConversationId === conversation.conversation_id;
+              const outdated = isOutdated(conversation.conversation_id);
               const lastActivity = conversation.last_message_at ?? lastMessage?.sent_at ?? null;
               const unreadLabel =
                 conversation.unread_count === 1
@@ -365,17 +368,16 @@ export function ChatListPane({
                   : conversation.unread_count + ' unread messages';
 
               return (
-                <ListItem key={conversation.conversation_id} disablePadding>
+                <ListItem key={conversation.conversation_id} disablePadding sx={outdated ? heldText : undefined}>
                   <ConversationItem
                     selected={selected}
                     aria-current={selected ? 'true' : undefined}
-                    aria-label={'Conversation with ' + title + (hideCounts ? '' : ', ' + unreadLabel)}
+                    aria-label={startup ?? (outdated ? result ? 'Searching…' : 'Loading messages…' : 'Conversation with ' + title + ', ' + unreadLabel)}
                     onClick={() => onSelectConversation(conversation.conversation_id)}
                   >
                     <ListItemAvatar>
                       <Badge
                         badgeContent={conversation.unread_count}
-                        slotProps={{ badge: { style: { visibility: hideCounts ? 'hidden' : undefined } } }}
                         color="primary"
                         max={99}
                         overlap="circular"

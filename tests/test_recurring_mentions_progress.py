@@ -822,12 +822,12 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
             pass
 
         async def ready(account, last, opening=False):
-            return dict(inbox="pending", findings="ready", analytics="ready")
+            return dict(inbox="ready", findings="ready", analytics="ready", removals=0)
 
         binding.model = None
         binding.websocket = socket
         binding.report = ProgressStream(socket.state.progress_reader, deliver, clock=lambda: 0)
-        binding.data_revision = 0
+        binding.listed = 0
         manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda account: {},
                                   bridges={binding.connection_id: binding})
         await InMemoryTransportManager.watch_startup(manager, binding, ready)

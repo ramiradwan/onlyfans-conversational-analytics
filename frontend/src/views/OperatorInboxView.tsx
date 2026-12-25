@@ -30,6 +30,7 @@ import { ChatListPane } from '../components/inbox/ChatListPane';
 import { ConversationInsightsPanel } from '../components/inbox/ConversationInsightsPanel';
 import { ConversationSubjectsPane } from '../components/inbox/ConversationSubjectsPane';
 import { FanCard, FanNote } from '../components/inbox/FanCard';
+import { heldText } from '../components/inbox/heldText';
 import { getConversationTitle, sortConversations } from '../components/inbox/inboxModel';
 import type { MarkedMessage } from '../components/inbox/MessageBubble';
 import { MessageStreamPane } from '../components/inbox/MessageStreamPane';
@@ -219,6 +220,7 @@ type OperatorInboxState = Omit<
     | 'protocolError'
     | 'readModelState'
     | 'reconnectGrace'
+    | 'removals'
     | 'session'
     | 'system'
     | 'viewRevision'
@@ -598,12 +600,13 @@ function Inbox({
           sx={startup ? {
             // Keep a focused control in place while hiding the previous reading areas.
             '&:not(:focus-within), &:not(:focus-within) *': { visibility: 'hidden' },
-            '& [data-reading-viewport]:not(:focus-within)': { visibility: 'hidden' },
+            '& [data-reading-viewport]': heldText,
           } : undefined}>
           {(!isNarrow || !narrow.detailOpen) && (
             <ChatListPane
               verified={messagesCurrent(state) && state.coverage.status === 'complete'}
               conversations={conversations}
+              removals={state.removals}
               window={state.window}
               isLoading={pane === 'loading'}
               onSelectConversation={selectConversation}

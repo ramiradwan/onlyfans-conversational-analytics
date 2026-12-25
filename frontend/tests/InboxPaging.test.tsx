@@ -840,28 +840,18 @@ it('still goes to the opened message when its page is read again after a failure
 });
 
 it('moves to a loaded message without a read, and to the newest one when the message is gone', () => {
-  vi.useFakeTimers();
-  try {
-    const store = createBridgeTransportStore();
-    store.bindAccount('creator-1');
-    store.applySnapshot({ ...snapshot(), window: open });
-    store.setActiveConversation('conversation-1');
-    store.applyMessagePage(page([message('new-1'), message('new-2')], null));
-    const current = () => store.getState().messagePages['conversation-1'];
-    store.openMessage('conversation-1', 'new-1', 96);
-    expect(current()).toMatchObject({ projection, status: 'ready', reading: { messageId: 'new-1', pixelOffset: 96 } });
-    store.openMessage('conversation-1', 'gone', 96);
-    expect(current()).toMatchObject({ projection: null, status: 'idle', items: [{}, {}], reading: { messageId: 'gone' } });
-    expect(store.applyMessagePage(page([message('new-1'), message('new-2')], null), 'replace', store.beginMessagePage('conversation-1'))).toBe('applied');
-    expect(current().reading).toBeUndefined();
-    store.rememberMessage('conversation-1', 'new-2', 5);
-    // The old messages do not wait longer for the new place than for a new version.
-    store.openMessage('conversation-1', 'far', 96);
-    vi.advanceTimersByTime(2999);
-    expect(current().items).toHaveLength(2);
-    vi.advanceTimersByTime(1);
-    expect(current().items).toHaveLength(0);
-  } finally { vi.useRealTimers(); }
+  const store = createBridgeTransportStore();
+  store.bindAccount('creator-1');
+  store.applySnapshot({ ...snapshot(), window: open });
+  store.setActiveConversation('conversation-1');
+  store.applyMessagePage(page([message('new-1'), message('new-2')], null));
+  const current = () => store.getState().messagePages['conversation-1'];
+  store.openMessage('conversation-1', 'new-1', 96);
+  expect(current()).toMatchObject({ projection, status: 'ready', reading: { messageId: 'new-1', pixelOffset: 96 } });
+  store.openMessage('conversation-1', 'gone', 96);
+  expect(current()).toMatchObject({ projection: null, status: 'idle', items: [{}, {}], reading: { messageId: 'gone' } });
+  expect(store.applyMessagePage(page([message('new-1'), message('new-2')], null), 'replace', store.beginMessagePage('conversation-1'))).toBe('applied');
+  expect(current().reading).toBeUndefined();
 });
 
 it.each(['loaded', 'unloaded'])('marks the opened message, takes the lost focus and leads back to the %s newest message', newest => {
@@ -891,7 +881,7 @@ it.each(['loaded', 'unloaded'])('marks the opened message, takes the lost focus 
   } finally { vi.useRealTimers(); height.mockRestore(); }
 });
 
-it.each(['limit', 'failure'])('removes kept messages after the %s', async end => {
+it('keeps replaced messages through a long read and removes them when it fails', () => {
   vi.useFakeTimers();
   try {
     const store = createBridgeTransportStore();
@@ -902,31 +892,21 @@ it.each(['limit', 'failure'])('removes kept messages after the %s', async end =>
     store.applySnapshot({ ...snapshot(), view_revision: 4, window: { ...open, generation: 'generation-2' } });
     store.beginMessagePage('conversation-1');
     expect(store.getState().messagePages['conversation-1']).toMatchObject({ status: 'loading', projection: null, items: [{ message_id: 'new-1' }] });
-    if (end === 'failure') store.failMessagePage('conversation-1', 'failed');
-    else {
-      vi.advanceTimersByTime(2999);
-      expect(store.getState().messagePages['conversation-1'].items).toHaveLength(1);
-      vi.advanceTimersByTime(1);
-    }
-    expect(store.getState().messagePages['conversation-1']).toMatchObject({ status: end === 'failure' ? 'error' : 'loading', items: [] });
+    vi.advanceTimersByTime(60_000);
+    expect(store.getState().messagePages['conversation-1'].items).toHaveLength(1);
+    store.failMessagePage('conversation-1', 'failed');
+    expect(store.getState().messagePages['conversation-1']).toMatchObject({ status: 'error', items: [] });
   } finally { vi.useRealTimers(); }
 });
 
-it('keeps a replaced page past the limit and clears a chat that no longer exists at once', () => {
-  vi.useFakeTimers();
-  try {
-    const store = createBridgeTransportStore();
-    store.bindAccount('creator-1');
-    store.applySnapshot({ ...snapshot(), window: open });
-    store.setActiveConversation('conversation-1');
-    store.applyMessagePage(page([message('new-1')], null));
-    store.applySnapshot({ ...snapshot(), view_revision: 4, window: { ...open, generation: 'generation-2' } });
-    expect(store.applyMessagePage(later([message('new-1'), message('new-2')]), 'replace', store.beginMessagePage('conversation-1'))).toBe('applied');
-    vi.advanceTimersByTime(3000);
-    expect(store.getState().messagePages['conversation-1'].items).toHaveLength(2);
-    store.applySnapshot({ ...snapshot(), conversations: [], view_revision: 5, window: { ...open, total: 0, selected: null, generation: 'generation-3' } });
-    expect(store.getState().messagePages).toEqual({});
-  } finally { vi.useRealTimers(); }
+it('clears a chat that no longer exists at once', () => {
+  const store = createBridgeTransportStore();
+  store.bindAccount('creator-1');
+  store.applySnapshot({ ...snapshot(), window: open });
+  store.setActiveConversation('conversation-1');
+  store.applyMessagePage(page([message('new-1')], null));
+  store.applySnapshot({ ...snapshot(), conversations: [], view_revision: 5, window: { ...open, total: 0, selected: null, generation: 'generation-3' } });
+  expect(store.getState().messagePages).toEqual({});
 });
 
 it('shows the loading rows, not an empty conversation, while a page without messages waits to load', () => {
@@ -1005,7 +985,7 @@ it.each([true, false])('drops the reading place of a conversation that is no lon
   else expect(left).toBeUndefined();
 });
 
-it('keeps search results through a drop and an update, until the view empties or the limit passes', async () => {
+it('keeps search results through a drop and an update, until the view empties', async () => {
   const binding = 'boot.scope';
   const store = bridgeTransportStore;
   const search = vi.spyOn(websocketService, 'search').mockImplementation(() => {});
@@ -1041,17 +1021,10 @@ it('keeps search results through a drop and an update, until the view empties or
     reply('Renamed');
     expect(screen.getByText('Renamed')).toBeTruthy();
     expect(screen.queryByRole('list', { name: 'Conversation list' }) === list).toBe(true);
-    act(() => { vi.advanceTimersByTime(3000); });
-    expect(screen.getByText('Renamed')).toBeTruthy();
 
     act(() => { store.applySnapshot({ ...snapshot(), view_revision: 5 }); });
-    act(() => { vi.advanceTimersByTime(1500); });
-    act(() => { store.applySnapshot({ ...snapshot(), view_revision: 6 }); });
-    act(() => { vi.advanceTimersByTime(1499); });
+    act(() => { vi.advanceTimersByTime(60_000); });
     expect(screen.getByText('Renamed')).toBeTruthy();
-    act(() => { vi.advanceTimersByTime(1); });
-    expect(screen.queryByText('Renamed')).toBeNull();
-    expect(screen.getByText('Searching…')).toBeTruthy();
 
     reply('Outside');
     expect(screen.getByText('Outside')).toBeTruthy();

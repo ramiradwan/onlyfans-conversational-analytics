@@ -13,11 +13,13 @@ import {
 import { useId } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 
+import { useOutdated } from '../../hooks/useStartupMessage';
 import type { ConversationSummary } from '../../protocol';
 import { conversationLatestMessage } from '../../store/transportStore';
 import { componentTokens } from '../../theme';
 import { surfaceArrival } from '../../theme/presentationMotion';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
+import { heldText } from '../inbox/heldText';
 import {
   formatTimestamp,
   getConversationTitle,
@@ -32,6 +34,8 @@ const stacked = `@container (max-width: ${row.stackedRowMaxWidth})`;
 
 export interface RecentConversationsProps {
   conversations: readonly ConversationSummary[];
+  /** The number of removals before the conversations were read. */
+  removals?: number;
   limit?: number;
   /** Shows the link to the inbox when the viewer may open it. */
   showInboxLink?: boolean;
@@ -39,10 +43,12 @@ export interface RecentConversationsProps {
 
 export function RecentConversations({
   conversations,
+  removals,
   limit = 4,
   showInboxLink = true,
 }: RecentConversationsProps) {
   const headingId = useId();
+  const isOutdated = useOutdated(removals);
   const recent = sortConversations(conversations).slice(0, limit);
   if (recent.length === 0) return <Box sx={{ p: 3 }}><Typography variant="subtitle1">No conversations yet</Typography><Typography variant="body2" sx={{ color: 'text.secondary', mt: 0.5 }}>Conversations appear here when new messages arrive in your creator tab.</Typography></Box>;
 
@@ -77,6 +83,7 @@ export function RecentConversations({
       <List disablePadding>
         {recent.map((conversation, index) => {
           const title = getConversationTitle(conversation);
+          const held = isOutdated(conversation.conversation_id) ? heldText : undefined;
           const latest = conversationLatestMessage(conversation);
           const lastActivity = conversation.last_message_at ?? latest?.sent_at ?? null;
           const stamp = lastActivity === null ? '' : formatTimestamp(lastActivity);
@@ -179,12 +186,13 @@ export function RecentConversations({
                   sx={{
                     columnGap: 2, px: 0, py: 1.5, borderRadius: 0, position: 'static',
                     '&::before': { content: '""', position: 'absolute', inset: 0 },
+                    ...held,
                   }}
                 >
                   {rowContent}
                 </ListItemButton>
               ) : (
-                <Box sx={{ display: 'flex', alignItems: 'center', width: '100%', columnGap: 2, py: 1.5 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', width: '100%', columnGap: 2, py: 1.5, ...held }}>
                   {rowContent}
                 </Box>
               )}

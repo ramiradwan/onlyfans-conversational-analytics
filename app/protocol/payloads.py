@@ -249,7 +249,19 @@ class InboxWindow(StrictModel):
     next: InboxPlace | None
 
 
-class StateSnapshotPayload(StrictModel):
+class RemovalsPayload(StrictModel):
+    """The removals before the list or the states of a frame were read.
+
+    After the count `removed_since`, every conversation that lost messages is named with the count of its last removal.
+    """
+
+    removals: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
+    removed_since: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
+    removed: dict[NonEmptyString, Annotated[int, Field(gt=0)]] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+
+
+class StateSnapshotPayload(RemovalsPayload):
     window: InboxWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     creator_account_id: NonEmptyString
     view_revision: NonNegativeInt
@@ -404,7 +416,7 @@ class CompanionStatePayload(StrictModel):
     changed_at: Timestamp
 
 
-class StartupPayload(StrictModel):
+class StartupPayload(RemovalsPayload):
     binding: NonEmptyString
     inbox: Literal["ready", "starting", "unavailable"]
     findings: Literal["ready", "starting", "unavailable"]
@@ -412,10 +424,6 @@ class StartupPayload(StrictModel):
     analytics: Literal["ready", "starting", "unavailable"] | None = Field(default=None, exclude_if=lambda value: value is None)
     # Analytics or the report is unavailable, and the program tries again by itself.
     retrying: bool = Field(default=False, exclude_if=lambda value: not value)
-    # Every removal raises this number. The names stand for all removals since the report was last ready.
-    # Without them, a new number can concern any conversation.
-    removals: NonNegativeInt = 0
-    removed: dict[NonEmptyString, int] | None = Field(default=None, exclude_if=lambda value: value is None)
     # The startup work that a starting store waits for, by the name `startup_step` was given. A page shows
     # the names it has words for.
     steps: dict[Literal["inbox", "findings", "analytics"], NonEmptyString] = Field(
