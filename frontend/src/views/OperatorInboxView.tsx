@@ -28,10 +28,13 @@ import type {
 } from '../analytics';
 import { ChatListPane } from '../components/inbox/ChatListPane';
 import { ConversationInsightsPanel } from '../components/inbox/ConversationInsightsPanel';
-import { ConversationSubjectsPane, FanReportCard } from '../components/inbox/ConversationSubjectsPane';
+import { ConversationSubjectsPane } from '../components/inbox/ConversationSubjectsPane';
+import { FanCard, FanNote } from '../components/inbox/FanCard';
 import { getConversationTitle, sortConversations } from '../components/inbox/inboxModel';
+import type { MarkedMessage } from '../components/inbox/MessageBubble';
 import { MessageStreamPane } from '../components/inbox/MessageStreamPane';
 import { useNarrowMasterDetail } from '../components/inbox/useNarrowMasterDetail';
+import type { SavedWords } from '../components/inbox/useSavedWords';
 import { SetupPrompt } from '../components/SetupPrompt';
 import { useInterruption } from '../components/ui/ConnectionLine';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
@@ -107,6 +110,9 @@ const NarrowDetail = styled(Box)(({ theme }) => ({
     animation: 'none',
   },
 }));
+
+// An opened message leaves room for the date above it.
+const OPENED_MESSAGE_OFFSET = 96;
 
 // The inbox grid clips at the button's edge, so the icon meets the content edge and focus draws inside.
 const BACK_BUTTON_SX = {
@@ -246,6 +252,7 @@ interface OperatorInboxStore {
   failMessagePage: BridgeTransportStore['failMessagePage'];
   clearMessagePage: BridgeTransportStore['clearMessagePage'];
   rememberMessage?: BridgeTransportStore['rememberMessage'];
+  openMessage?: BridgeTransportStore['openMessage'];
   setActiveConversation?: BridgeTransportStore['setActiveConversation'];
 }
 
@@ -328,16 +335,17 @@ function Inbox({
     [state.conversations, state.window],
   );
   const selected = requestedConversationId ?? selectedConversationId;
-  useEffect(() => {
-    if (store === bridgeTransportStore) websocketService.setInboxWindow({ selected });
-  }, [selected, store]);
-  useEffect(() => () => {
-    if (store === bridgeTransportStore) websocketService.setInboxWindow({ selected: null, start: '00' });
-  }, [store]);
   const explicitSelection = state.window?.selected?.conversation_id === selected
     ? state.window.selected : conversations.find(conversation => conversation.conversation_id === selected);
   const selectedConversation = explicitSelection ?? (requestedConversationId === null ? conversations[0] : null) ?? null;
   const activeConversationId = selectedConversation?.conversation_id ?? null;
+  const shown = isNarrow && !narrow.detailOpen ? null : activeConversationId;
+  useEffect(() => {
+    if (store === bridgeTransportStore) websocketService.setInboxWindow({ selected, shown });
+  }, [selected, shown, store]);
+  useEffect(() => () => {
+    if (store === bridgeTransportStore) websocketService.setInboxWindow({ selected: null, shown: null, start: '00' });
+  }, [store]);
   const messageState =
     activeConversationId === null ? null : state.messagePages[activeConversationId] ?? null;
   const hasSnapshot = state.viewRevision !== null;
@@ -474,8 +482,10 @@ function Inbox({
     if (isNarrow && requestedConversationId && activeConversationId === requestedConversationId) narrow.openDetail();
   }, [isNarrow, narrow.openDetail, requestedConversationId, activeConversationId]);
 
+  const [marked, setMarked] = useState<MarkedMessage & { conversationId: string } | null>(null);
   const selectConversation = (conversationId: string) => {
     restoreListFocus.current = false;
+    setMarked(null);
     if (onSelectConversation) onSelectConversation(conversationId);
     else setSelectedConversationId(conversationId);
     narrow.openDetail();
@@ -487,8 +497,15 @@ function Inbox({
   };
 
   const readingKey = JSON.stringify([account, (state.session ?? state.reconnectGrace?.session)?.bridge_session_id, activeConversationId, isNarrow, narrow.detailOpen]);
-  const [layout, setLayout] = useState({ key: readingKey, column: reserve, fan: false });
-  if (layout.key !== readingKey) setLayout({ key: readingKey, column: reserve, fan: false });
+  const [layout, setLayout] = useState({ key: readingKey, column: reserve, fan: false, subject: null as string | null });
+  if (layout.key !== readingKey) setLayout({ key: readingKey, column: reserve, fan: false, subject: null });
+  const openSubject = useCallback((subject: string | null) => setLayout(previous => ({ ...previous, subject })), []);
+  const showInChat = ({ location: { conversation_id: conversationId, message_id: messageId }, text, browser_span: span }: SavedWords) => {
+    store.openMessage?.(conversationId, messageId, OPENED_MESSAGE_OFFSET);
+    if (conversationId !== activeConversationId) selectConversation(conversationId);
+    setMarked({ conversationId, messageId, span, words: span ? text.slice(span.start, span.end) : '' });
+    setLayout(previous => ({ ...previous, fan: false }));
+  };
   const hasSubjects = Boolean(layout.column && account && activeConversationId);
   const showSegments = reserve && !uncertain;
   const segments = useRef<HTMLDivElement>(null);
@@ -521,11 +538,11 @@ function Inbox({
     />
   );
 
-  const subjects = (recurringWorkspace || (checkWorkspace && pending)) && account && activeConversationId
+  const subjects = (recurringWorkspace || (checkWorkspace && (pending || uncertain))) && selectedConversation && account && activeConversationId
     ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId}
-        checkingAccess={checkWorkspace && pending} baseline={recurringWorkspace ? publication : null} readiness={recurringWorkspace ? publicationStatus : 'pending'} />
-    : <FanReportCard><Typography role="status" variant="body2">{uncertain
-      ? 'Waiting for report access…' : 'Reports aren’t enabled for this account on this computer.'}</Typography></FanReportCard>;
+        baseline={recurringWorkspace ? publication : null} readiness={recurringWorkspace ? publicationStatus : 'pending'}
+        opened={layout.subject} onOpen={openSubject} onShowInChat={showInChat} />
+    : <FanCard><Box role="status" sx={{ p: 1.25 }}><FanNote>It isn’t available for this account on this computer.</FanNote></Box></FanCard>;
 
   const sidePane = hasSubjects && !isNarrow ? (
     <Box data-reserved-region="inbox-insights" sx={{ minWidth: 0, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable',
@@ -542,9 +559,12 @@ function Inbox({
       isLoading={pane === 'loading'}
       isOnline={isOnline}
       messageState={messageState}
+      marked={marked?.conversationId === activeConversationId ? marked : null}
       onVisible={store.rememberMessage}
+      onLatest={() => setMarked(null)}
       onLoadOlder={() => void loadPage('prepend')}
       onReloadLatest={() => { if (activeConversationId) store.clearMessagePage(activeConversationId); void loadPage('replace'); }}
+      onRetry={() => void loadPage('replace')}
       fanControl={fanControl}
       fanView={isNarrow && layout.fan ? subjects : null}
     />

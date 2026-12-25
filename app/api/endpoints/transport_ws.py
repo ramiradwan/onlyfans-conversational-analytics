@@ -820,7 +820,8 @@ async def _bridge_socket(websocket: WebSocket) -> None:
         )
         binding.marker = marker
         if hello.payload.window:
-            binding.window = hello.payload.window.model_dump()
+            binding.window = hello.payload.window.model_dump(exclude={"shown"})
+            binding.shown = hello.payload.window.shown
         _guard_pairing_reader(websocket, binding)
         await transport_manager.send_bridge(
             websocket,
@@ -919,7 +920,11 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 if "inbox.window" not in binding.capabilities or not message.payload.window:
                     await websocket.close(code=1008)
                     return
-                binding.window = message.payload.window.model_dump()
+                binding.shown = message.payload.window.shown
+                window = message.payload.window.model_dump(exclude={"shown"})
+                if message.payload.reason == "window" and window == binding.window:
+                    continue
+                binding.window = window
             if bridge_store.readiness(binding.creator_account_id) == "ready":
                 await transport_manager.send_snapshot(binding, message.message_id)
             else:

@@ -74,6 +74,8 @@ InboxPlace = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{2})+$")]
 class InboxPosition(StrictModel):
     start: InboxPlace
     selected: NonEmptyString | None
+    # The conversation on the screen, which can differ from the selected one.
+    shown: NonEmptyString | None = None
 
 
 class BridgeHelloPayload(StrictModel):

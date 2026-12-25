@@ -243,7 +243,7 @@ export interface AgentSessionPayload {
   };
 }
 
-export type InboxPosition = { start: string; selected: string | null };
+export type InboxPosition = { start: string; selected: string | null; shown?: string | null };
 
 export interface BridgeHelloPayload {
   window?: InboxPosition;

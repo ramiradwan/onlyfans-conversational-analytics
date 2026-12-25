@@ -1368,6 +1368,14 @@ def test_window_bind_resync_and_deep_link_never_send_a_full_snapshot():
             assert second["window"]["start"] == second["window"]["rank"] == first["window"]["next"]
             assert first["window"]["start"] == second["window"]["previous"] == "00"
             assert second["window"]["generation"] == first["window"]["generation"]
+            place = request["payload"]["window"]
+            request["payload"]["reason"] = "window"
+            for shown, start in (("row-003", place["start"]), ("row-007", "00")):
+                request["payload"]["window"] = place | {"start": start, "shown": shown}
+                socket.send_json(request)
+            # Showing another conversation changes nothing in the list, so only the second position is answered.
+            assert read()["window"]["start"] == "00"
+            assert transport_manager.open_conversations(DEV_ACCOUNT_ID) == ("row-007",)
 
 @pytest.mark.asyncio
 async def test_publication_wake_and_repair_are_independent_and_scoped(tmp_path):

@@ -325,6 +325,29 @@ def test_main_rejected_configuration_preserves_retained_configuration(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_each_claim_gets_the_conversations_that_are_open_at_that_time(tmp_path, monkeypatch):
+    from app.analytics.nlp_findings_store import FindingsStore
+    configure, claim, claims = runtime.configure_default_analytics_runtime, FindingsStore.claim, []
+    asked = []
+
+    def open_conversations(account):
+        asked.append(account)
+        return f'chat-{len(asked)}',
+
+    def observed(self, *args, **kwargs):
+        claims.append(kwargs['open_conversations'])
+        return claim(self, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, 'configure_default_analytics_runtime',
+                        lambda *args, **kwargs: configure(*args, **kwargs, open_conversations=open_conversations))
+    monkeypatch.setattr(FindingsStore, 'claim', observed)
+    async with configured(tmp_path, monkeypatch) as x:
+        await eventually(lambda: published(x.owned, x.current))
+    assert claims and claims == [(f'chat-{index + 1}',) for index in range(len(claims))]
+    assert set(asked) == {ACCOUNT}
+
+
+@pytest.mark.asyncio
 async def test_inventory_and_preparation_final_check_use_consistent_lock_order(tmp_path, monkeypatch):
     from tests.test_text_analysis_enrollment_runtime import held_turns
     async with configured(tmp_path, monkeypatch) as x:

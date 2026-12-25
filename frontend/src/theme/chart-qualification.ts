@@ -97,6 +97,9 @@ export function qualifyThemeColors(root: JsonObject) {
     }
     requirePair('surface.avatar.text', 'surface.avatar.fill', 4.5);
     requirePair('surface.trust.ink', 'surface.trust.fill', 3);
+    for (const step of ['newest', 'recent', 'earlier', 'older']) {
+      for (const text of ['ink', 'note']) requirePair(`surface.recency.${step}.${text}`, `surface.recency.${step}.fill`, 4.5);
+    }
     requirePair('action.state.selectedForeground', 'action.state.selected', 4.5);
     for (const backdrop of ['surface.paper', 'surface.canvas']) {
       const ratio = contrastRatioOnComposite(color(intents, 'surface.tooltip.text'), color(intents, 'surface.tooltip.fill'), color(intents, backdrop));

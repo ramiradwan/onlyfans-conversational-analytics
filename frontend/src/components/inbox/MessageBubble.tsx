@@ -49,19 +49,30 @@ const BubbleMetadata = styled(Stack)(({ theme }) => ({
   marginTop: theme.spacing(0.75),
 }));
 
-interface MessageBubbleProps {
-  message: MessageView;
+/** The message that was opened from somewhere else, with the words that led to it. */
+export interface MarkedMessage {
+  messageId: string;
+  words: string;
+  span: { start: number; end: number } | null;
 }
 
-export function MessageBubble({ message }: MessageBubbleProps) {
+interface MessageBubbleProps {
+  message: MessageView;
+  marked?: MarkedMessage | null;
+}
+
+export function MessageBubble({ message, marked }: MessageBubbleProps) {
   const directionLabel = message.direction === 'outbound' ? 'Outbound message' : 'Inbound message';
+  const span = marked?.span && message.text.slice(marked.span.start, marked.span.end) === marked.words ? marked.span : null;
 
   return (
-    <BubbleRow data-message-id={message.message_id} messageDirection={message.direction}>
+    <BubbleRow data-message-id={message.message_id} messageDirection={message.direction} tabIndex={marked ? -1 : undefined}
+      sx={{ '&:focus': { outline: 'none' } }}>
       <BubbleSurface
         role="article"
         messageDirection={message.direction}
         aria-label={directionLabel}
+        sx={marked ? (theme) => ({ boxShadow: `0 0 0 2px ${theme.vars.palette.measurement.main}` }) : undefined}
       >
         <Typography
           component="p"
@@ -77,10 +88,11 @@ export function MessageBubble({ message }: MessageBubbleProps) {
               textDecoration: 'underline',
               wordBreak: 'break-word',
             },
+            '& mark': { background: 'none', color: 'inherit', fontWeight: 600 },
           }}
           // Message text is untrusted platform content; sanitizeMessageHtml() runs
           // it through a strict allowlist before it ever reaches the DOM.
-          dangerouslySetInnerHTML={{ __html: sanitizeMessageHtml(message.text) }}
+          dangerouslySetInnerHTML={{ __html: sanitizeMessageHtml(message.text, span) }}
         />
         <BubbleMetadata>
           <MessageTone sentiment={message.sentiment} />

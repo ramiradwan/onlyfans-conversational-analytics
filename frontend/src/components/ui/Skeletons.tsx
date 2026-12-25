@@ -1,11 +1,11 @@
 import { keyframes } from '@emotion/react';
-import { Box, Divider, Paper, Skeleton, Stack, Typography, type Theme } from '@mui/material';
+import { Box, Divider, Paper, Skeleton, Stack, styled, Typography, type Theme } from '@mui/material';
 import type { SystemStyleObject } from '@mui/system';
 import type { ReactNode } from 'react';
 
 import { Panel } from './Panel';
 import { SettingRow } from './SettingsSection';
-import { componentTokens, layoutTokens } from '../../theme';
+import { componentTokens, effectTokens, layoutTokens } from '../../theme';
 
 const calmBreathe = keyframes({
   '0%, 100%': { opacity: 0.28 },
@@ -305,17 +305,54 @@ export function TopicShapes({ row = topicGrid }: { row?: SystemStyleObject<Theme
   );
 }
 
+const appear = keyframes({ from: { opacity: 0 }, to: { opacity: 1 } });
+
+// What opens within the delay never shows a shape.
+const LateShapes = styled(Stack)({
+  animation: `${appear} ${effectTokens.motion.duration.standard} ${effectTokens.motion.easing.enter} 300ms both`,
+  gap: 8,
+  '@media (prefers-reduced-motion: reduce)': { animationDuration: '1ms' },
+});
+
+const { fanCard } = componentTokens.inbox;
+
 export function SubjectShapes() {
   return (
-    <Stack spacing={2} aria-hidden="true">
-      {[0, 1, 2].map((row) => (
-        <Stack key={row} spacing={0.5}>
-          <Skeleton variant="text" width="70%" height={24} />
-          <Skeleton variant="text" width="55%" height={20} />
-          <Skeleton variant="rounded" height={56} />
-        </Stack>
+    <LateShapes aria-hidden="true">
+      {[1, 0.85, 0.65, 0.45].map((opacity, index) => (
+        <Skeleton
+          key={opacity}
+          variant="rounded"
+          height={index ? 75 : 149}
+          sx={(theme) => ({
+            bgcolor: theme.vars.palette.surface.recency.older.fill,
+            borderRadius: `${fanCard.tileRadius}px`,
+            mx: index ? 0.5 : 0,
+            opacity,
+          })}
+        />
       ))}
-    </Stack>
+    </LateShapes>
+  );
+}
+
+export function MessageShapes() {
+  return (
+    <LateShapes aria-hidden="true">
+      {['70%', '55%', '80%', '45%'].map((width, index) => (
+        <Skeleton
+          key={width}
+          variant="rounded"
+          height={44}
+          width={width}
+          sx={(theme) => ({
+            bgcolor: theme.vars.palette.surface.recency.older.fill,
+            borderRadius: `${componentTokens.inbox.bubbleRadius}px`,
+            ml: index % 2 ? 'auto' : 0,
+          })}
+        />
+      ))}
+    </LateShapes>
   );
 }
 

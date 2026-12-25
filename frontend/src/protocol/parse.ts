@@ -161,7 +161,7 @@ const ingestSnapshot = discriminatedBy('frame_kind', {
   }),
 });
 
-const inboxPosition = object({ start: nonEmptyString, selected: nullable(nonEmptyString) });
+const inboxPosition = object({ start: nonEmptyString, selected: nullable(nonEmptyString) }, { shown: nullable(nonEmptyString) });
 
 const messagePayloadValidators: Record<string, Validator> = {
   'agent.hello': object({

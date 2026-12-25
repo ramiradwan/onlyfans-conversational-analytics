@@ -25,7 +25,9 @@ const mention = z.object({
 }).strict();
 const subject = z.object({
   subject_id: count, label: spelling, occurrences: count, messages: count,
-  last_seen: instant, mentions: z.array(mention).min(1).max(3),
+  first_seen: instant, last_seen: instant, mentions: z.array(mention).min(1).max(3),
+  /** Continues with the messages before the ones above. */
+  earlier: cursor.nullable(),
 }).strict();
 const report = z.object({
   schema_version: z.literal('analytics-conversation-subjects.v1'),
@@ -38,12 +40,18 @@ const report = z.object({
   expires_at: instant.nullable(),
   unavailable_reason: z.enum(['task_not_declared', 'not_prepared', 'capacity',
     'participant_unavailable', 'no_saved_sources', 'assessment_incomplete']).nullable(),
+  /** This fan's messages, on the first page of the subjects. The total only comes while more than a few of them are unread. */
+  reading: z.object({ complete: z.boolean(), unread: z.number().int().nonnegative(), messages: count.nullable(), paused: z.boolean() }).strict().nullable(),
+  most_raised: count.nullable(),
   row_page: z.object({ items: z.array(subject).max(20), next_cursor: cursor.nullable(), has_more: z.boolean() }).strict(),
 }).strict();
 
-export type ConversationSubjectsReport = z.infer<typeof report>;
-export type ConversationSubjectMention = z.infer<typeof mention>;
-type PageRequest = { account: string; conversationId: string; rowCursor?: string | null; normalization?: string | null };
+export type ConversationSubjectsPage = z.infer<typeof report>;
+/** The shown pages together. */
+export type ConversationSubjectsReport = ConversationSubjectsPage & { reading: NonNullable<ConversationSubjectsPage['reading']> };
+export type FanSubject = z.infer<typeof subject>;
+/** With a subject, the cursor continues with its earlier messages. Without one, it continues the list. */
+type PageRequest = { account: string; conversationId: string; subjectId?: number; rowCursor?: string | null; normalization?: string | null };
 
 function check(condition: unknown): asserts condition {
   if (!condition) throw new FindingsContractError();
@@ -63,30 +71,35 @@ async function readFailure(response: Response, request: PageRequest) {
   return new FindingsClientError('error', 'The report could not be read.', status >= 500 || Boolean(request.rowCursor));
 }
 
-async function verifyReport(value: unknown, request: PageRequest): Promise<ConversationSubjectsReport> {
+async function verifyReport(value: unknown, request: PageRequest): Promise<ConversationSubjectsPage> {
   const page = report.parse(value);
   check(page.publication.account_ref === await expectedAccountRef(request.account)
     && page.conversations.includes(request.conversationId));
   check(!request.normalization || page.normalization_sha256 === request.normalization);
   const { start, end } = page.effective_window;
   const { items, next_cursor, has_more } = page.row_page;
+  const { reading } = page;
+  check((reading === null) === Boolean(request.rowCursor));
+  check(!reading || (!reading.complete || reading.unread === 0)
+    && (reading.messages === null || reading.unread > 0 && reading.unread <= reading.messages));
   const available = page.availability === 'available';
   check(available === (page.normalization_sha256 !== null) && available === (page.unavailable_reason === null));
   check(has_more === (next_cursor !== null) && (!has_more || (items.length > 0 && next_cursor !== request.rowCursor)));
   if (!available) {
-    check(items.length === 0 && !has_more && start === null && end === null && page.expires_at === null);
+    check(items.length === 0 && !has_more && start === null && end === null && page.expires_at === null && page.most_raised === null);
     return page;
   }
+  check(!request.subjectId || items.length === 1 && !has_more && items[0].subject_id === request.subjectId);
   check(start !== null && end !== null && instantMicros(start) <= instantMicros(end));
   const lower = instantMicros(start), upper = instantMicros(end);
   const seen = new Set<number>();
   let previous = upper;
   for (const row of items) {
     const newest = row.mentions[0];
-    const last = instantMicros(row.last_seen);
+    const last = instantMicros(row.last_seen), first = instantMicros(row.first_seen);
     check(last <= previous && !seen.has(row.subject_id) && row.messages <= row.occurrences
-      && row.mentions.length <= row.occurrences && row.label === newest.literal_key
-      && last === instantMicros(newest.sent_at));
+      && row.mentions.length <= row.messages && row.label === newest.literal_key && row.earlier !== request.rowCursor
+      && first >= lower && (request.subjectId ? instantMicros(newest.sent_at) <= last : instantMicros(newest.sent_at) === last));
     seen.add(row.subject_id);
     previous = last;
     let previousMention = last;
@@ -95,7 +108,7 @@ async function verifyReport(value: unknown, request: PageRequest): Promise<Conve
       const ref = item.reference;
       const at = instantMicros(item.sent_at);
       const key = evidenceKey(ref);
-      check(at >= lower && at <= previousMention && at === instantMicros(ref.sent_at)
+      check(at >= first && at <= previousMention && at === instantMicros(ref.sent_at)
         && subjectKey(item.literal_key) === subjectKey(row.label) && !refs.has(key));
       check(ref.account_ref === page.publication.account_ref && ref.report_publication === page.publication.publication_id
         && ref.source_revision === page.publication.source_revision);
@@ -116,9 +129,9 @@ export function createConversationSubjectsClient(fetcher = globalThis.fetch.bind
   const sources = createQuestionApi({ fetcher, store: 'fan' });
   return {
     evidence: sources.evidence,
-    context: sources.context,
     async read(request: PageRequest, signal: AbortSignal) {
       const params = new URLSearchParams({ request_version: 'analytics-findings-request.v1', conversation_id: request.conversationId });
+      if (request.subjectId) params.set('subject_id', String(request.subjectId));
       if (request.rowCursor) params.set('row_cursor', request.rowCursor);
       if (request.normalization) params.set('expected_normalization_sha256', request.normalization);
       const response = await readStoreData('fan', fetcher, FINDINGS + '/conversation-subjects?' + params, {

@@ -279,6 +279,7 @@ export const semanticIntents = {
     "communication": {
       "incomingBorder": "oklch(47.9449% 0.02524 157.88)",
       "incomingSurface": "oklch(24.1875% 0.00825 169.61)",
+      "mark": "oklch(75.5245% 0.06228 181.42 / 0.34)",
       "outgoingBorder": "oklch(49.6372% 0.04569 177.76)",
       "outgoingSurface": "oklch(30.4536% 0.03004 181.98)"
     },
@@ -389,6 +390,28 @@ export const semanticIntents = {
       "overlay": "0 2px 6px oklch(0.0000% 0.00000 0.00 / 0.50), 0 24px 56px -20px oklch(0.0000% 0.00000 0.00 / 0.90)",
       "paper": "oklch(24.1875% 0.00825 169.61)",
       "placeholder": "oklch(34.9609% 0.01582 156.31)",
+      "recency": {
+        "earlier": {
+          "fill": "oklch(30.4536% 0.03004 181.98)",
+          "ink": "oklch(96.7794% 0.00449 134.85)",
+          "note": "oklch(84.5666% 0.04732 182.84)"
+        },
+        "newest": {
+          "fill": "oklch(52.3257% 0.08827 186.65)",
+          "ink": "oklch(100% 0 0)",
+          "note": "oklch(97.5078% 0.00546 183.03)"
+        },
+        "older": {
+          "fill": "oklch(30.0132% 0.00774 153.43)",
+          "ink": "oklch(96.7794% 0.00449 134.85)",
+          "note": "oklch(81.7817% 0.01289 156.94)"
+        },
+        "recent": {
+          "fill": "oklch(39.9976% 0.04665 183.09)",
+          "ink": "oklch(100% 0 0)",
+          "note": "oklch(90.2158% 0.02295 183.13)"
+        }
+      },
       "rim": "linear-gradient(180deg, oklch(100.0000% 0.00000 0.00 / 0.09), oklch(100.0000% 0.00000 0.00 / 0.02) 48%, oklch(100.0000% 0.00000 0.00 / 0.00))",
       "scrollbarThumb": "oklch(71.2460% 0.01862 158.93)",
       "segment": {
@@ -465,6 +488,7 @@ export const semanticIntents = {
     "communication": {
       "incomingBorder": "oklch(86.8321% 0.01343 82.40)",
       "incomingSurface": "oklch(100.0000% 0.00000 0.00)",
+      "mark": "oklch(52.3257% 0.08827 186.65 / 0.22)",
       "outgoingBorder": "oklch(85.6521% 0.02698 178.94)",
       "outgoingSurface": "oklch(95.0072% 0.01094 182.87)"
     },
@@ -575,6 +599,28 @@ export const semanticIntents = {
       "overlay": "0 2px 6px oklch(21.9569% 0.00360 164.71 / 0.06), 0 18px 40px -16px oklch(21.9569% 0.00360 164.71 / 0.22)",
       "paper": "oklch(100.0000% 0.00000 0.00)",
       "placeholder": "oklch(91.4244% 0.00918 78.28)",
+      "recency": {
+        "earlier": {
+          "fill": "oklch(95.0072% 0.01094 182.87)",
+          "ink": "oklch(22.2990% 0.02431 186.42)",
+          "note": "oklch(42.9123% 0.07160 186.90)"
+        },
+        "newest": {
+          "fill": "oklch(52.3257% 0.08827 186.65)",
+          "ink": "oklch(100% 0 0)",
+          "note": "oklch(97.5078% 0.00546 183.03)"
+        },
+        "older": {
+          "fill": "oklch(94.4020% 0.00743 80.72)",
+          "ink": "oklch(31.6089% 0.00764 153.46)",
+          "note": "oklch(49.1619% 0.00685 153.64)"
+        },
+        "recent": {
+          "fill": "oklch(90.2158% 0.02295 183.13)",
+          "ink": "oklch(22.2990% 0.02431 186.42)",
+          "note": "oklch(42.9123% 0.07160 186.90)"
+        }
+      },
       "rim": "linear-gradient(180deg, oklch(21.9569% 0.00360 164.71 / 0.07), oklch(21.9569% 0.00360 164.71 / 0.03))",
       "scrollbarThumb": "oklch(52.9987% 0.00786 145.46)",
       "segment": {
@@ -656,6 +702,7 @@ export const semanticColorSchemes = {
     "communication": {
       "incomingBorder": "oklch(47.9449% 0.02524 157.88)",
       "incomingSurface": "oklch(24.1875% 0.00825 169.61)",
+      "mark": "oklch(75.5245% 0.06228 181.42 / 0.34)",
       "outgoingBorder": "oklch(49.6372% 0.04569 177.76)",
       "outgoingSurface": "oklch(30.4536% 0.03004 181.98)"
     },
@@ -725,6 +772,28 @@ export const semanticColorSchemes = {
         }
       },
       "overlay": "0 2px 6px oklch(0.0000% 0.00000 0.00 / 0.50), 0 24px 56px -20px oklch(0.0000% 0.00000 0.00 / 0.90)",
+      "recency": {
+        "earlier": {
+          "fill": "oklch(30.4536% 0.03004 181.98)",
+          "ink": "oklch(96.7794% 0.00449 134.85)",
+          "note": "oklch(84.5666% 0.04732 182.84)"
+        },
+        "newest": {
+          "fill": "oklch(52.3257% 0.08827 186.65)",
+          "ink": "oklch(100% 0 0)",
+          "note": "oklch(97.5078% 0.00546 183.03)"
+        },
+        "older": {
+          "fill": "oklch(30.0132% 0.00774 153.43)",
+          "ink": "oklch(96.7794% 0.00449 134.85)",
+          "note": "oklch(81.7817% 0.01289 156.94)"
+        },
+        "recent": {
+          "fill": "oklch(39.9976% 0.04665 183.09)",
+          "ink": "oklch(100% 0 0)",
+          "note": "oklch(90.2158% 0.02295 183.13)"
+        }
+      },
       "rim": "linear-gradient(180deg, oklch(100.0000% 0.00000 0.00 / 0.09), oklch(100.0000% 0.00000 0.00 / 0.02) 48%, oklch(100.0000% 0.00000 0.00 / 0.00))",
       "segment": {
         "elevation": "0 1px 2px oklch(0.0000% 0.00000 0.00 / 0.40)",
@@ -808,6 +877,7 @@ export const semanticColorSchemes = {
     "communication": {
       "incomingBorder": "oklch(86.8321% 0.01343 82.40)",
       "incomingSurface": "oklch(100.0000% 0.00000 0.00)",
+      "mark": "oklch(52.3257% 0.08827 186.65 / 0.22)",
       "outgoingBorder": "oklch(85.6521% 0.02698 178.94)",
       "outgoingSurface": "oklch(95.0072% 0.01094 182.87)"
     },
@@ -877,6 +947,28 @@ export const semanticColorSchemes = {
         }
       },
       "overlay": "0 2px 6px oklch(21.9569% 0.00360 164.71 / 0.06), 0 18px 40px -16px oklch(21.9569% 0.00360 164.71 / 0.22)",
+      "recency": {
+        "earlier": {
+          "fill": "oklch(95.0072% 0.01094 182.87)",
+          "ink": "oklch(22.2990% 0.02431 186.42)",
+          "note": "oklch(42.9123% 0.07160 186.90)"
+        },
+        "newest": {
+          "fill": "oklch(52.3257% 0.08827 186.65)",
+          "ink": "oklch(100% 0 0)",
+          "note": "oklch(97.5078% 0.00546 183.03)"
+        },
+        "older": {
+          "fill": "oklch(94.4020% 0.00743 80.72)",
+          "ink": "oklch(31.6089% 0.00764 153.46)",
+          "note": "oklch(49.1619% 0.00685 153.64)"
+        },
+        "recent": {
+          "fill": "oklch(90.2158% 0.02295 183.13)",
+          "ink": "oklch(22.2990% 0.02431 186.42)",
+          "note": "oklch(42.9123% 0.07160 186.90)"
+        }
+      },
       "rim": "linear-gradient(180deg, oklch(21.9569% 0.00360 164.71 / 0.07), oklch(21.9569% 0.00360 164.71 / 0.03))",
       "segment": {
         "elevation": "0 1px 2px oklch(21.9569% 0.00360 164.71 / 0.04), 0 4px 16px -8px oklch(21.9569% 0.00360 164.71 / 0.08)",
@@ -1148,6 +1240,10 @@ export const componentTokens = {
     "bubbleRadius": 16,
     "bubbleWidth": "70%",
     "conversationPaneMinWidth": "18rem",
+    "fanCard": {
+      "rowRadius": 12,
+      "tileRadius": 16
+    },
     "insightsPaneMinWidth": "17rem",
     "paneTitleHeight": "2.5rem"
   },

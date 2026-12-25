@@ -19,7 +19,7 @@ class ContextUnavailableError extends QuestionApiError {
   constructor() { super('unavailable', contextUnavailable); }
 }
 
-export const messageUnavailable = 'This message is no longer available.';
+const messageUnavailable = 'This message is no longer available.';
 export const contextRetry = 'We couldn’t open the surrounding messages. Try again.';
 
 export function contextFailure(error: unknown) {

@@ -1,5 +1,6 @@
 {
   "additionalProperties": false,
+  "description": "One page of subjects, or the earlier messages of one subject from the cursor that the subject names.",
   "properties": {
     "request_version": {
       "const": "analytics-findings-request.v1",
@@ -11,6 +12,20 @@
       "minLength": 1,
       "title": "Conversation Id",
       "type": "string"
+    },
+    "subject_id": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Subject Id"
     },
     "expected_normalization_sha256": {
       "anyOf": [

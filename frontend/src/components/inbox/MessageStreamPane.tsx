@@ -1,3 +1,4 @@
+import KeyboardArrowDownRounded from '@mui/icons-material/KeyboardArrowDownRounded';
 import {
   Alert,
   Box,
@@ -15,7 +16,7 @@ import {
   messageCalendarKey,
   sortMessages,
 } from './inboxModel';
-import { MessageBubble } from './MessageBubble';
+import { MessageBubble, type MarkedMessage } from './MessageBubble';
 import { PaneHeader, paneHeaderPaddingY } from './PaneHeader';
 import type { ConversationRecord } from '../../protocol';
 import type { ConversationMessageState } from '../../store/transportStore';
@@ -25,6 +26,8 @@ import { LoadingCaption } from '../ui/Skeletons';
 
 export const MAX_RENDERED_MESSAGES = 160;
 const WINDOW_SHIFT = 80;
+const NEAR_END = 48;
+const distanceFromEnd = (stream: HTMLElement) => stream.scrollHeight - stream.scrollTop - stream.clientHeight;
 
 const Pane = styled(Paper)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.default,
@@ -98,9 +101,12 @@ interface MessageStreamPaneProps {
   isLoading: boolean;
   isOnline: boolean;
   messageState: ConversationMessageState | null;
+  marked?: MarkedMessage | null;
   onVisible?(conversationId: string, messageId?: string, pixelOffset?: number): void;
   onLoadOlder(): void;
   onReloadLatest(): void;
+  onRetry(): void;
+  onLatest?(): void;
 }
 
 interface PendingAnchor {
@@ -115,16 +121,20 @@ export function MessageStreamPane({
   isLoading,
   isOnline,
   messageState,
+  marked,
   onVisible,
   onLoadOlder,
   onReloadLatest,
+  onRetry,
+  onLatest,
 }: MessageStreamPaneProps) {
   const streamRef = useRef<HTMLDivElement>(null);
   const endOfStream = useRef<HTMLLIElement>(null);
   const pendingAnchor = useRef<PendingAnchor | null>(null);
   const restored = useRef<ConversationMessageState['reading']>(undefined);
   const nearBottom = useRef(true);
-  const shown = useRef<{ conversationId: string | null; last: string | null }>({ conversationId: null, last: null });
+  const [away, setAway] = useState(false);
+  const shown = useRef<{ conversationId: string | null; last: string | null; moving?: boolean }>({ conversationId: null, last: null });
   const loadOlderButton = useRef<HTMLButtonElement>(null);
   const historyBoundary = useRef<HTMLElement>(null);
   const restoreBoundaryFocus = useRef(false);
@@ -165,20 +175,26 @@ export function MessageStreamPane({
       nearBottom.current = false;
       const nextOffset = anchorElement.getBoundingClientRect().top - stream.getBoundingClientRect().top;
       stream.scrollTop += nextOffset - anchor.pixelOffset;
+      setAway(distanceFromEnd(stream) >= NEAR_END);
+      // On a narrow screen the button that led here is gone.
+      if (reading && anchor === reading && marked?.messageId === reading.messageId && document.activeElement === document.body) {
+        anchorElement.focus({ preventScroll: true });
+      }
     }
     pendingAnchor.current = null;
   }, [messages, windowStart, messageState?.reading]);
 
   useLayoutEffect(() => {
     const last = isLoading ? null : messages.at(-1)?.message_id ?? null;
-    // A chat opens at its newest message unless it has a saved place.
-    const opened = last !== null && (shown.current.last === null || shown.current.conversationId !== conversationId);
-    if (opened) nearBottom.current = !messageState?.reading;
+    const place = messageState?.reading;
+    // A chat opens at its newest message unless it has a saved place, and goes there when the place it was moving to is gone.
+    const opened = last !== null && (shown.current.last === null || shown.current.conversationId !== conversationId || shown.current.moving && !place);
+    if (opened) nearBottom.current = !place;
     const target = endOfStream.current;
     if (last !== null && (opened || shown.current.last !== last) && pendingAnchor.current === null && nearBottom.current
       && typeof target?.scrollIntoView === 'function') target.scrollIntoView({ block: 'end' });
-    shown.current = { conversationId, last };
-  }, [messages, conversationId, isLoading]);
+    shown.current = { conversationId, last, moving: Boolean(place && !messageState?.projection) };
+  }, [messages, conversationId, isLoading, messageState?.reading]);
 
   const captureAnchor = useCallback((hold = true) => {
     const stream = streamRef.current;
@@ -217,8 +233,9 @@ export function MessageStreamPane({
       setWindowStart(Math.max(0, windowStart - WINDOW_SHIFT));
       return;
     }
-    const distanceFromBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
-    nearBottom.current = distanceFromBottom < 48;
+    const distanceFromBottom = distanceFromEnd(stream);
+    nearBottom.current = distanceFromBottom < NEAR_END;
+    setAway(!nearBottom.current);
     captureAnchor(false);
     if (distanceFromBottom < 24 && windowEnd < messages.length) {
       setWindowStart(
@@ -226,6 +243,14 @@ export function MessageStreamPane({
       );
     }
   };
+
+  const newerUnloaded = messageState?.hasNewerUncachedItems || windowEnd < messages.length;
+  const showLatest = () => {
+    onLatest?.();
+    if (newerUnloaded) onReloadLatest();
+    else endOfStream.current?.scrollIntoView({ block: 'end' });
+  };
+  const markedMessage = marked && messages.find(({ message_id }) => message_id === marked.messageId);
 
   const title = conversation === null ? 'No conversation selected' : getConversationTitle(conversation);
   const loadingMessages =
@@ -256,13 +281,14 @@ export function MessageStreamPane({
           </Typography>
         </Box>
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-          {messageState?.hasNewerUncachedItems && (
+          {messageState && (messageState.hasNewerUncachedItems || markedMessage && away) && (
             <Button
               size="small"
+              startIcon={<KeyboardArrowDownRounded />}
               disabled={messageState.status === 'loading'}
-              onClick={onReloadLatest}
+              onClick={showLatest}
             >
-              Return to latest
+              Latest messages
             </Button>
           )}
           {conversation !== null && isOnline && (
@@ -281,7 +307,9 @@ export function MessageStreamPane({
           ? 'Loading message history.'
           : messageState?.status === 'error'
             ? 'Message history is unavailable.'
-            : ''}
+            : markedMessage
+              ? `Showing the message from ${formatMessageDateHeading(markedMessage.sent_at)}.`
+              : ''}
       </LiveStatus>
       <Stream hidden={Boolean(fanView)} data-reading-viewport data-region-content sx={{ scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll}>
         {loadingMessages ? (
@@ -341,7 +369,7 @@ export function MessageStreamPane({
             <Alert severity="warning" sx={{ minWidth: 0, overflowWrap: 'anywhere', maxHeight: '100%', overflowY: 'auto' }}>
               {messageState.error ?? 'Messages couldn’t load. Try again.'}
             </Alert>
-            <Button onClick={onReloadLatest} variant="outlined">Try again</Button>
+            <Button onClick={onRetry} variant="outlined">Try again</Button>
           </CenteredState>
         ) : messages.length === 0 ? (
           <CenteredState key="empty">
@@ -409,7 +437,7 @@ export function MessageStreamPane({
                       </Typography>
                     </DateSeparator>
                   )}
-                  <MessageBubble message={message} />
+                  <MessageBubble message={message} marked={message === markedMessage ? marked : null} />
                 </Fragment>
               );
             })}

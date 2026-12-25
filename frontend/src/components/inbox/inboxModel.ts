@@ -110,6 +110,22 @@ function previousCalendarKey(calendarKey: string): string {
   }).format(utcDate);
 }
 
+/** The day and month, with the year when it is not the present one. */
+export function formatMessageDate(
+  value: string,
+  now: Date = new Date(),
+  timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone,
+): string {
+  const date = new Date(value);
+  const year = new Intl.DateTimeFormat('en', { timeZone, year: 'numeric' });
+  return new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    timeZone,
+    ...(year.format(date) === year.format(now) ? {} : { year: 'numeric' }),
+  }).format(date);
+}
+
 export function formatMessageDateHeading(
   value: string | null,
   now: Date = new Date(),
@@ -123,16 +139,7 @@ export function formatMessageDateHeading(
     if (dayKey === todayKey) return 'Today';
     if (dayKey === previousCalendarKey(todayKey)) return 'Yesterday';
   }
-
-  const date = new Date(value);
-  const yearFormatter = new Intl.DateTimeFormat('en', { timeZone, year: 'numeric' });
-  const sameYear = yearFormatter.format(date) === yearFormatter.format(now);
-  return new Intl.DateTimeFormat('en-GB', {
-    day: 'numeric',
-    month: 'short',
-    timeZone,
-    ...(sameYear ? {} : { year: 'numeric' }),
-  }).format(date);
+  return formatMessageDate(value, now, timeZone);
 }
 
 export function formatTimestamp(value: string | null, now: Date = new Date(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {

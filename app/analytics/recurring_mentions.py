@@ -2,6 +2,7 @@
 """Read source-backed mentions and subjects from a saved publication."""
 from datetime import timedelta
 from hashlib import sha256
+from heapq import nlargest
 from math import isfinite
 from time import monotonic
 
@@ -26,6 +27,9 @@ CONVERSATION_SUBJECTS_WALL_CLOCK_MS = 12_000
 CONVERSATION_SUBJECTS_RECORD_LIMIT = 70_000
 NEXT_MESSAGE_LIMIT = 20
 MENTIONS_PER_SUBJECT = 3
+# Up to this many unread messages, the answer doesn't count the messages of the fan.
+UNCOUNTED_MESSAGES = 5
+RANKED_SUBJECTS = 2_000
 
 _ROLLUP = (
     'SELECT subject_id,last_seen,occurrences,messages FROM nlp_subject_senders INDEXED BY nlp_subjects_by_sender '
@@ -39,6 +43,7 @@ _MENTIONS = (
     'WHERE f.account_ref=? AND f.speaker_ref=? AND f.subject_id=? AND f.participant=1 AND f.subject_id IS NOT NULL'
 )
 _MENTION_ORDER = (('f.sent_at', True), ('f.message_id', False), ('f.span_start', False), ('f.span_end', False))
+_LAST_SPAN = 9_007_199_254_740_991
 
 
 def _literal_status(db, account, selected):
@@ -84,14 +89,40 @@ def read(resources, policy, request, budget):
     return read_page(resources, policy, request, budget, query, present)
 
 
-def _mentions(db, account, fan, subject):
-    position = None
+def _mentions(db, account, fan, subject, position=None):
+    """One mention from each of the newest messages, or from the ones before the message at the position."""
     for _ in range(MENTIONS_PER_SUBJECT):
-        hit = next(_seek(db, _MENTIONS, (account, fan, subject), _MENTION_ORDER, position, 1), None)
+        after = position and (*position, _LAST_SPAN, _LAST_SPAN)
+        hit = next(_seek(db, _MENTIONS, (account, fan, subject), _MENTION_ORDER, after, 1), None)
         if hit is None:
             return
         yield hit
-        position = (hit['sent_at'], hit['message_id'], hit['span_start'], hit['span_end'])
+        position = hit['sent_at'], hit['message_id']
+
+
+def _first_seen(db, account, fan, subject):
+    return db.execute(
+        'SELECT sent_at FROM nlp_report_findings INDEXED BY nlp_report_subject_fan WHERE account_ref=? AND speaker_ref=? '
+        'AND subject_id=? AND participant=1 AND subject_id IS NOT NULL ORDER BY sent_at LIMIT 1',
+        (account, fan, subject)).fetchone()[0]
+
+
+def _most_raised(db, account, fan):
+    """The one subject with the highest count. A fan with very many subjects gets none, so the read stays bounded."""
+    rows = db.execute('SELECT occurrences,subject_id FROM nlp_subject_senders INDEXED BY nlp_subjects_by_sender '
+                      'WHERE account_ref=? AND speaker_ref=? LIMIT ?', (account, fan, RANKED_SUBJECTS + 1)).fetchall()
+    if not 1 < len(rows) <= RANKED_SUBJECTS:
+        return None
+    first, second = nlargest(2, map(tuple, rows))
+    return first[1] if first[0] > second[0] else None
+
+
+def _reading(db, account, fan, state):
+    of_fan = ('SELECT count(*) FROM nlp_report_sources INDEXED BY nlp_report_sources_fan_coverage '
+              'WHERE account_ref=? AND speaker_ref=? AND participant=1')
+    unread = db.execute(of_fan + " AND coverage='pending'", (account, fan)).fetchone()[0]
+    messages = db.execute(of_fan, (account, fan)).fetchone()[0] if unread > UNCOUNTED_MESSAGES else None
+    return dict(complete=_unread_reason(db, account, fan, state) is None, unread=unread, messages=messages)
 
 
 def _read_subjects(db, account, fan, cursor, limit):
@@ -104,19 +135,27 @@ def _read_subjects(db, account, fan, cursor, limit):
     return items, boundary
 
 
-def _subject_position(token, key):
-    selected, stamp, subject = _position(token, (str, str, int))
+def _time_position(token, key, last):
+    """Read a cursor that names its page, a time and the row at that time."""
+    selected, stamp, row = _position(token, (str, str, last))
     try:
-        last_seen = float.fromhex(stamp)
+        sent_at = float.fromhex(stamp)
     except (ValueError, OverflowError):
         raise _invalid_cursor() from None
-    if (selected != key or not isfinite(last_seen)
-            or last_seen.hex() != stamp or not 1 <= subject <= 9_007_199_254_740_991):
+    if selected != key or not isfinite(sent_at) or sent_at.hex() != stamp:
+        raise _invalid_cursor()
+    return sent_at, row
+
+
+def _subject_position(token, key):
+    last_seen, subject = _time_position(token, key, int)
+    if not 1 <= subject <= 9_007_199_254_740_991:
         raise _invalid_cursor()
     return last_seen, subject
 
 
-def _empty_reason(db, account, fan, state):
+def _unread_reason(db, account, fan, state):
+    """Why some of the messages of the fan are not completely read. An answer without subjects gives this reason."""
     for order in ('ASC', 'DESC'):
         row = db.execute(
             'SELECT coverage,unrepresentable FROM nlp_report_sources INDEXED BY nlp_report_sources_fan_coverage '
@@ -232,8 +271,20 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
             raise _invalid_cursor()
 
         # A page belongs to its conversation and to the saved rows, also after a removal took other rows away.
-        key = sha256(repr((request.conversation_id, report_cut(state))).encode()).hexdigest()
-        cursor = None if request.row_cursor is None else _subject_position(request.row_cursor, key)
+        def page(*selection):
+            return sha256(repr((request.conversation_id, report_cut(state), *selection)).encode()).hexdigest()
+
+        def earlier_cursor(db, account, subject, hits):
+            last = (hits[-1]['sent_at'], hits[-1]['message_id']) if hits else None
+            if last is None or next(_mentions(db, account, fan, subject, last), None) is None:
+                return None
+            return _cursor([page(subject), last[0].hex(), last[1]])
+
+        key, cursor = page(), None
+        if request.subject_id is not None:
+            cursor = _time_position(request.row_cursor, page(request.subject_id), str)
+        elif request.row_cursor is not None:
+            cursor = _subject_position(request.row_cursor, key)
         if unavailable is None:
             if fan is None:
                 unavailable = 'participant_unavailable'
@@ -247,13 +298,26 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
                     unavailable = 'assessment_incomplete'
                 elif saved[0] != fan:
                     raise ReportReadUnavailable('report_selection_changed', maintain=True)
-        rows, boundary = [], None
+        rows, boundary, most = [], None, None
+        reading = dict(complete=False, unread=0, messages=None, paused=selected.mode == 'paused') if cursor is None else None
         if unavailable is None:
-            rows, boundary = _read_subjects(db, account, fan, cursor, request.row_limit)
+            if reading:
+                reading.update(_reading(db, account, fan, state))
+            most = _most_raised(db, account, fan)
+            if request.subject_id is None:
+                rows, boundary = _read_subjects(db, account, fan, cursor, request.row_limit)
+            else:
+                row = db.execute('SELECT subject_id,last_seen,occurrences,messages FROM nlp_subject_senders '
+                                 'WHERE subject_id=? AND speaker_ref=? AND account_ref=?',
+                                 (request.subject_id, fan, account)).fetchone()
+                hits = list(_mentions(db, account, fan, request.subject_id, cursor))
+                rows = [(row, hits)] if row is not None and hits else []
             if cursor is None and not rows:
-                unavailable = _empty_reason(db, account, fan, state)
-        if unavailable and cursor is not None:
+                unavailable = _unread_reason(db, account, fan, state)
+        if cursor is not None and (unavailable or request.subject_id is not None and not rows):
             raise _invalid_cursor()
+        subjects = [(row, hits, _first_seen(db, account, fan, row['subject_id']),
+                     earlier_cursor(db, account, row['subject_id'], hits)) for row, hits in rows]
 
         effective = AnalyticsWindow(scope=WindowScope.EFFECTIVE)
         expires, through, next_cursor = None, None, None
@@ -268,26 +332,27 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
         return (dict(publication=_publication(state), normalization_sha256=None if unavailable else normalization,
                      effective_window=effective, expires_at=expires,
                      availability='unavailable' if unavailable else 'available', unavailable_reason=unavailable,
-                     conversations=sorted(state['chats'])),
-                rows, next_cursor, through)
+                     conversations=sorted(state['chats']), reading=reading, most_raised=most),
+                subjects, next_cursor, through)
 
     def verify(db, account, state, result):
         if selected_participant(db, account) != fan:
             raise ReportReadUnavailable('report_selection_changed', maintain=True)
-        page, rows, cursor, admitted = result
+        page, subjects, cursor, admitted = result
         now = resources.report_clock()
         through = max(now, admitted) if admitted is not None else now
         advanced = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
                               (account,)).fetchone()[0] != state['source_revision']
         bindings, items = [], []
-        for row, hits in rows:
-            if not hits or row['last_seen'] != hits[0]['sent_at']:
+        for row, hits, first, earlier in subjects:
+            if not hits or request.subject_id is None and row['last_seen'] != hits[0]['sent_at']:
                 raise ReportReadUnavailable('report_invalid', maintain=True)
             mentions = [_mention(db, resources.source, account, fan, state, hit, now, budget, bindings,
                                  through=through, report=publication, advanced=advanced) for hit in hits]
             items.append(dict(subject_id=row['subject_id'], label=mentions[0]['literal_key'],
-                              occurrences=row['occurrences'], messages=row['messages'], last_seen=mentions[0]['sent_at'],
-                              mentions=mentions))
+                              occurrences=row['occurrences'], messages=row['messages'],
+                              first_seen=_instant(first), last_seen=_instant(row['last_seen']),
+                              mentions=mentions, earlier=earlier))
         report = ConversationSubjectsReport(
             **page, row_page=dict(items=items, next_cursor=cursor, has_more=cursor is not None))
         return report, bindings, report_cut(state)

@@ -107,6 +107,8 @@ export interface BridgeTransportStore {
   beginResync(companion?: CompanionStatePayload): void;
   setActiveConversation(conversationId: string | null): void;
   rememberMessage(conversationId: string, messageId?: string, pixelOffset?: number): void;
+  /** Moves a conversation to one of its messages, which loads the page around it when needed. */
+  openMessage(conversationId: string, messageId: string, pixelOffset: number): void;
   beginMessagePage(conversationId: string): number;
   applyMessagePage(
     page: MessagePageResponse,
@@ -272,7 +274,8 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
   let state = initialState();
   let messageCacheOrder: string[] = [];
   let previousSession: BridgeSessionPayload | null = null;
-  let reading: { conversationId: string; messageId: string; pixelOffset: number } | undefined;
+  // Scrolling does not replace a place that is still being opened.
+  let reading: { conversationId: string; messageId: string; pixelOffset: number; opening?: boolean } | undefined;
   let activeConversationId: string | null = null;
   let messageProjectionEpoch = 0;
   const listeners = new Set<TransportListener>();
@@ -315,6 +318,16 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
 
   const placeIn = (conversationId: string) => reading?.conversationId === conversationId
     ? { messageId: reading.messageId, pixelOffset: reading.pixelOffset } : undefined;
+
+  // The open conversation stays on screen, marked by a null projection, until its replacement or the limit.
+  const awaitPage = (conversationId: string, page: ConversationMessageState): ConversationMessageState => {
+    const { items } = page;
+    if (page.projection && items.length) setTimeout(() => {
+      const kept = state.messagePages[conversationId];
+      if (kept?.items === items && !kept.projection) publishMessagePage(conversationId, { ...kept, items: [] });
+    }, KEPT_MESSAGES_LIMIT_MS);
+    return { ...page, projection: null, projectionGeneration: null, status: 'idle', error: null, reading: placeIn(conversationId) };
+  };
 
   const messageLimit = (conversationId: string) =>
     DEFAULT_MESSAGE_PAGE_SIZE *
@@ -430,14 +443,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
         ) {
           messagePages[conversationId] = page;
         } else if (conversationId === activeConversationId) {
-          // The open conversation stays on screen, marked by a null projection, until its replacement or the limit.
-          const { items } = page;
-          messagePages[conversationId] = { ...page, projection: null, projectionGeneration: null, status: 'idle', error: null,
-            reading: placeIn(conversationId) };
-          if (page.projection && items.length) setTimeout(() => {
-            const kept = state.messagePages[conversationId];
-            if (kept?.items === items && !kept.projection) publishMessagePage(conversationId, { ...kept, items: [] });
-          }, KEPT_MESSAGES_LIMIT_MS);
+          messagePages[conversationId] = awaitPage(conversationId, page);
         }
       }
       if (reading && window?.generation && conversationIds.has(reading.conversationId) && !messagePages[reading.conversationId]) {
@@ -495,7 +501,13 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       });
     },
     rememberMessage(conversationId, messageId, pixelOffset = 0) {
-      if (conversationId === activeConversationId) reading = messageId === undefined ? undefined : { conversationId, messageId, pixelOffset };
+      if (conversationId === activeConversationId && !reading?.opening) reading = messageId === undefined ? undefined : { conversationId, messageId, pixelOffset };
+    },
+    openMessage(conversationId, messageId, pixelOffset) {
+      const page = state.messagePages[conversationId] ?? emptyMessagePage(conversationOf(conversationId)?.coverage);
+      const held = Boolean(page.projection && page.items.some(item => item.message_id === messageId));
+      reading = { conversationId, messageId, pixelOffset, opening: !held };
+      publishMessagePage(conversationId, held ? { ...page, reading: placeIn(conversationId) } : awaitPage(conversationId, page));
     },
     setActiveConversation(conversationId) {
       if (conversationId && conversationId !== reading?.conversationId) reading = undefined;
@@ -553,6 +565,10 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       }
       for (const item of page.items) merged.set(item.message_id, { ...item });
       let items = sortMessages([...merged.values()]);
+      if (mode === 'replace' && reading?.conversationId === page.conversation_id && reading.opening) {
+        // A message that is gone leaves the conversation at its newest one.
+        reading = merged.has(reading.messageId) ? { ...reading, opening: false } : undefined;
+      }
       const place = mode === 'replace' ? placeIn(page.conversation_id) : undefined;
       const newest = conversationOf(page.conversation_id)?.latest_message?.message_id;
       let hasNewerUncachedItems = mode === 'prepend' ? Boolean(current?.hasNewerUncachedItems)

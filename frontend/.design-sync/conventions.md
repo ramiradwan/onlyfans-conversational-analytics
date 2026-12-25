@@ -58,7 +58,8 @@ This is a MUI v9 theme/prop system, not a utility-class library. Compose the bun
 - Status: use `StatusChip` with a `tone`; the colored dot carries the tone so the label stays short. Success is deliberately quiet.
 - Settings: build each card from `SectionHeader` (title, one-line summary, status chip) and `SettingRow` (label, short description, action at the end), separated by dividers.
 - Numbers: use the `kpi` typography variant for the single headline number and `metric` for secondary numbers, with tabular numerals. `DashboardOverview` shows one dominant total, the message volume, and its received/sent split.
-- Conversation UI: use `theme.vars.palette.communication.incomingSurface`, `incomingBorder`, `outgoingSurface`, and `outgoingBorder`.
+- Conversation UI: use `theme.vars.palette.communication.incomingSurface`, `incomingBorder`, `outgoingSurface`, and `outgoingBorder`, and `communication.mark` behind the words a quote is about.
+- Recency: use `theme.vars.palette.surface.recency.newest`, `recent`, `earlier`, and `older`, each with `fill`, `ink`, and `note`, for tiles that fade with their age.
 - Analytics: use `theme.vars.palette.chart.categorical1` through `categorical8` in fixed order for identity, and `positive`, `neutral`, `negative`, and `unknown` for sentiment. Keep chart labels in text colors, keep legends for multiple series, and provide a table equivalent.
 - Layout: use `theme.spacing(n)`, responsive `sx`, and theme breakpoints. The shell uses `componentTokens.shell` (64 px desktop rail, 264 px mobile drawer, 72 px header, 1320 px dashboard maximum).
 - Typography: use MUI variants (`h4`, `h5`, `h6`, `subtitle1`, `subtitle2`, `body1`, `body2`, `caption`). Inter ships for prose; locally bundled Space Grotesk is used only by `kpi` and `metric`.

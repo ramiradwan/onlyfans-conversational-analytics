@@ -902,6 +902,137 @@ def test_conversation_subjects_deadline(env, tmp_path, monkeypatch, expires):
 
 
 
+def _fan_card(client, **params):
+    response = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a', **params))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_conversation_subjects_tell_the_first_mention_and_the_one_highest_count(env, tmp_path, monkeypatch):
+    messages = [
+        ('chat-a', 'start', 'fan-1', 'Synthetic text', 40, 'inbound', False),
+        ('chat-a', 'ping-1', 'fan-1', 'ping', 30, 'inbound', False),
+        ('chat-c', 'ping-2', 'fan-1', 'ping', 20, 'inbound', False),
+        ('chat-a', 'wave-1', 'fan-1', 'wave', 10, 'inbound', False),
+        ('chat-b', 'other-1', 'fan-2', 'wave wave wave', 5, 'inbound', False),
+    ]
+    x = env(messages=messages)
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'first', monkeypatch) as (client, _, __):
+        report = _fan_card(client)
+        wave, ping = report['row_page']['items']
+        assert [wave['label'], ping['label']] == ['wave', 'ping']
+        assert wave['first_seen'] == wave['last_seen'] == wave['mentions'][0]['sent_at']
+        assert ping['first_seen'] == ping['mentions'][-1]['sent_at'] < ping['last_seen'] == ping['mentions'][0]['sent_at']
+        assert report['most_raised'] == ping['subject_id']
+        assert report['reading'] == {'complete': True, 'unread': 0, 'messages': None, 'paused': False}
+        assert report['effective_window']['start'] < ping['first_seen']
+
+    from tests.continuous_analytics_fixture import advance
+    from tests.test_report_maintenance import _insert_message
+    with x.repository.database.transaction() as db:
+        _insert_message(db, x.now, 0, 'chat-a', 'wave-2', 'fan-1', 'wave', 2, 'inbound', False)
+        advance(db)
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'tied', monkeypatch) as (client, _, __):
+        report = _fan_card(client)
+        assert [row['occurrences'] for row in report['row_page']['items']] == [2, 2]
+        assert report['most_raised'] is None
+
+
+def test_conversation_subjects_count_the_reading_of_this_fan_only(env, tmp_path, monkeypatch):
+    from app.analytics.opaque_refs import message_ref
+
+    messages = [('chat-a', f'fan-{index}', 'fan-1', 'ping', 20 - index, 'inbound', False) for index in range(8)]
+    messages += [('chat-b', f'other-{index}', 'fan-2', 'wave', 5, 'inbound', False) for index in range(3)]
+    x = env(messages=messages)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'before', monkeypatch) as (client, _, __):
+        report = _fan_card(client)
+        assert report['unavailable_reason'] == 'assessment_incomplete'
+        assert report['reading'] == {'complete': False, 'unread': 8, 'messages': 8, 'paused': False}
+
+    # The runner reads the open chat first, from its newest message.
+    x.runner.open_conversations = lambda account: ('chat-a',)
+    assert x.runner.process_batch(ACCOUNT, maximum=1)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'during', monkeypatch) as (client, _, __):
+        report = _fan_card(client)
+        assert report['reading'] == {'complete': False, 'unread': 7, 'messages': 8, 'paused': False}
+        row, = report['row_page']['items']
+        assert row['mentions'][0]['reference']['message_ref'] == message_ref(ACCOUNT, 'chat-a', 'fan-7')
+
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'after', monkeypatch) as (client, _, __):
+        assert _fan_card(client)['reading'] == {'complete': True, 'unread': 0, 'messages': None, 'paused': False}
+
+
+def test_conversation_subjects_tell_when_the_unread_messages_wait_for_the_creator(env, tmp_path, monkeypatch):
+    x = env(messages=[('chat-a', 'fan', 'fan-1', 'ping', 5, 'inbound', False)])
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        assert _fan_card(client)['reading'] == {'complete': False, 'unread': 1, 'messages': None, 'paused': False}
+        with x.repository.database.transaction() as db:
+            x.jobs.set_enrollment_mode_in(db, x.enrollment.enrollment_id, 'paused', policy=x.policy)
+        assert _fan_card(client)['reading'] == {'complete': False, 'unread': 1, 'messages': None, 'paused': True}
+
+
+def test_earlier_messages_of_a_subject_continue_from_its_mentions(env, tmp_path, monkeypatch):
+    from app.analytics.opaque_refs import message_ref
+
+    # The newest message names the subject four times and takes one place, like every other message.
+    messages = [('chat-a', 'ping-0', 'fan-1', 'ping ping ping ping', 1, 'inbound', False)]
+    messages += [('chat-c' if index % 2 else 'chat-a', f'ping-{index}', 'fan-1', 'ping ping', 1 + index, 'inbound', False)
+                 for index in range(1, 8)]
+    messages += [('chat-a', 'answer', ACCOUNT, 'Synthetic outbound', 4.5, 'outbound', False),
+                 ('chat-a', 'wave', 'fan-1', 'wave', 3, 'inbound', False)]
+    x = env(messages=messages)
+    drain(x)
+    maintained(x, x.cut)
+
+    def location(mention):
+        return mention['reference']['message_ref']
+
+    def saved(start, end):
+        return [message_ref(ACCOUNT, 'chat-c' if index % 2 else 'chat-a', f'ping-{index}') for index in range(start, end)]
+
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        report = _fan_card(client)
+        ping, wave = report['row_page']['items']
+        assert ping['label'] == 'ping' and wave['earlier'] is None
+        assert [location(mention) for mention in ping['mentions']] == saved(0, 3)
+        first = _fan_card(client, row_limit=1)
+        rest = _fan_card(client, row_limit=1, row_cursor=first['row_page']['next_cursor'],
+                         expected_normalization_sha256=first['normalization_sha256'])
+        assert [row['label'] for row in rest['row_page']['items']] == ['wave']
+        # Only the first page looks through the messages of the fan.
+        assert first['reading'] == report['reading'] and rest['reading'] is None
+        pinned = dict(expected_normalization_sha256=report['normalization_sha256'], subject_id=ping['subject_id'])
+        seen, cursor = [], ping['earlier']
+        while cursor:
+            page = _fan_card(client, **pinned, row_cursor=cursor)
+            row, = page['row_page']['items']
+            assert page['publication'] == report['publication'] and page['row_page']['next_cursor'] is None
+            assert page['reading'] is None
+            assert (row['occurrences'], row['messages'], row['last_seen'], row['first_seen']) == (
+                18, 8, ping['last_seen'], ping['first_seen'])
+            seen.append([location(mention) for mention in row['mentions']])
+            cursor = row['earlier']
+        assert seen == [saved(3, 6), saved(6, 8)]
+
+        # The cursor belongs to its subject and to the list it came from.
+        cursor = ping['earlier']
+        for changed in (dict(subject_id=wave['subject_id']), dict(subject_id=None)):
+            params = {key: value for key, value in dict(SUBJECTS_REQUEST, conversation_id='chat-a', row_cursor=cursor,
+                                                        **{**pinned, **changed}).items() if value is not None}
+            assert client.get(CONVERSATION_SUBJECTS, params=params).status_code == 422
+        assert client.get(CONVERSATION_SUBJECTS, params=dict(
+            SUBJECTS_REQUEST, conversation_id='chat-a', subject_id=ping['subject_id'])).status_code == 422
+
+
 def test_conversation_subjects_cannot_retarget_saved_totals(env, tmp_path, monkeypatch):
     x = env(messages=[
         ('chat-a', 'first', 'fan-1', 'ping', 8, 'inbound', False),
