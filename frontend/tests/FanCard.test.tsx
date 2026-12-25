@@ -8,7 +8,7 @@ import type { ConversationSubjectsPage, FanSubject } from '../src/analytics/conv
 import type { FindingsPublication } from '../src/analytics/findingsPublication';
 import { expectedAccountRef, type ReportEvidence } from '../src/analytics/questionContract';
 import { ConversationSubjectsPane } from '../src/components/inbox/ConversationSubjectsPane';
-import { keepPlaces, subjectFact, subjectTitle, todayLabel } from '../src/components/inbox/fanSubjects';
+import { inOrder, keepPlaces, subjectTitle, todayLabel, wantedWords, withoutMessages } from '../src/components/inbox/fanSubjects';
 import type { SavedWords } from '../src/components/inbox/useSavedWords';
 import { analyticsStoreActions } from '../src/store/analyticsStore';
 import { findingsBaselineFixture } from '../src/story-only/findingsFixtures';
@@ -20,6 +20,7 @@ const { requested_window: _, ...baseline } = findingsBaselineFixture;
 const publication = { ...baseline, account_ref: await expectedAccountRef(ACCOUNT) } as FindingsPublication;
 const at = (day: string, hour = 9) => `2026-${day}T${String(hour).padStart(2, '0')}:00:00Z`;
 const NOW = at('06-30', 12);
+const FAN = 'Riley Morgan';
 
 const texts = new Map<string, { text: string; direction: 'inbound' | 'outbound' }>();
 function saved(text: string, sent_at: string, phrase?: string): ReportEvidence {
@@ -33,10 +34,10 @@ function saved(text: string, sent_at: string, phrase?: string): ReportEvidence {
 
 type Mention = FanSubject['mentions'][number];
 /** A message about a subject, with what the creator wrote after it. */
-const mention = (label: string, sent_at: string, reply?: string | null, text = `What about ${label}?`): Mention => ({ literal_key: label, sent_at,
-  reference: saved(text, sent_at, label), next: reply
-    ? { state: 'found', reference: saved(reply, sent_at.replace(':00:00', ':30:00')) }
-    : { state: reply === null ? 'not_within' : 'none_yet', reference: null } } as Mention);
+const mention = (label: string, sent_at: string, after?: string | null, text = `What about ${label}?`, afterAt = sent_at.replace(':00:00', ':30:00')): Mention => ({ literal_key: label, sent_at,
+  reference: saved(text, sent_at, label), next: after
+    ? { state: 'found', reference: saved(after, afterAt) }
+    : { state: after === null ? 'not_within' : 'none_yet', reference: null } } as Mention);
 
 function subject(subject_id: number, label: string, times: number, mentions: Mention[], more: Partial<FanSubject> = {}): FanSubject {
   return { subject_id, label, occurrences: times, messages: Math.max(mentions.length, Math.min(times, 9)), earlier: null, mentions,
@@ -48,7 +49,7 @@ const ALL = { complete: true, unread: 0, messages: null, paused: false };
 function answer(items: FanSubject[], more: Partial<ConversationSubjectsPage> = {}) {
   return { schema_version: 'analytics-conversation-subjects.v1', conversations: ['alice'], publication, normalization_sha256: 'sha256:' + 'a'.repeat(64),
     availability: 'available', unavailable_reason: null, expires_at: null, effective_window: { scope: 'effective', start: at('01-10'), end: NOW },
-    reading: ALL, most_raised: null,
+    reading: ALL,
     row_page: { items, next_cursor: null, has_more: false }, ...more } as ConversationSubjectsPage;
 }
 
@@ -77,14 +78,17 @@ const evidence = (reference: ReportEvidence) => Response.json({ reference, ...te
 type Served = ConversationSubjectsPage | ((params: URLSearchParams) => Answer);
 const publish = (report: Served) => reads.mockImplementation(typeof report === 'function' ? report : () => Response.json(report));
 
-function Card({ id, readiness = 'available' }: { id: string; readiness?: 'pending' | 'unavailable' | 'available' }) {
+function Card({ id, fan = FAN, readiness = 'available' }: { id: string; fan?: string; readiness?: 'pending' | 'unavailable' | 'available' }) {
   const [opened, setOpened] = useState<string | null>(null);
-  return <ThemeProvider theme={theme}><ConversationSubjectsPane account={ACCOUNT} conversationId="alice" readiness={readiness}
-    baseline={readiness === 'available' ? { ...publication, publication_id: id } : null} opened={opened} onOpen={setOpened} onShowInChat={showInChat} /></ThemeProvider>;
+  return <ThemeProvider theme={theme}><ConversationSubjectsPane account={ACCOUNT} conversationId="alice" fan={fan} readiness={readiness}
+    baseline={readiness === 'available' ? { ...publication, publication_id: id } : null} close={null} opened={opened} onOpen={setOpened} onShowInChat={showInChat} /></ThemeProvider>;
 }
 
-const card = () => screen.getByRole('region', { name: 'What this fan raised' });
+const card = () => screen.getByRole('region', { name: 'What you’ve talked about' });
 const area = () => card().querySelector<HTMLElement>('[data-reading-viewport]')!;
+/** The text that is drawn. Parts that are only read out are left away. */
+const drawn = (item: Node): string => item instanceof Element && getComputedStyle(item).width === '1px' ? ''
+  : item instanceof Element ? [...item.childNodes].map(drawn).join('') : item.textContent!;
 const rows = () => [...card().querySelectorAll<HTMLElement>('[data-subject]')];
 const row = (label: RegExp) => rows().find(item => label.test(item.textContent!))!;
 const order = () => rows().map(item => SIX.find(({ label }) => item.textContent!.toLowerCase().includes(label))?.subject_id);
@@ -92,7 +96,11 @@ const messages = () => [...card().querySelectorAll<HTMLElement>('[data-mention]'
 const shapes = () => card().querySelectorAll('.MuiSkeleton-root');
 const openSubject = async (label: RegExp) => { fireEvent.click(within(row(label)).getByRole('button')); await pass(0); };
 const press = async (name: string | RegExp) => { fireEvent.click(screen.getByRole('button', { name })); await pass(0); };
-const gone = () => Response.json({}, { status: 404 });
+/** The answer for a removed message. Without the limit, a card that asks for it forever never lets the test end. */
+const gone = () => {
+  if (words.mock.calls.length > 99) throw new Error('The card asks for a removed message again and again.');
+  return Response.json({}, { status: 404 });
+};
 const tabTo = (target: HTMLElement) => act(() => {
   fireEvent.keyDown(document.body, { key: 'Tab' });
   target.focus();
@@ -131,60 +139,109 @@ afterEach(() => {
 });
 
 describe('the list', () => {
-  it('has one order, a leading tile with the last words of the fan, three tiles and the earlier rows', async () => {
-    await show(answer(SIX, { most_raised: 3 }))();
+  it('has one order, a leading tile with the last words of both sides, three tiles and rows', async () => {
+    await show(answer(SIX))();
     expect(order()).toEqual([1, 2, 3, 4, 5, 6]);
-    expect(rows()[0].textContent).toBe('Came up again todayFull set4timesLast time, on 12 Jun“What about full set?”');
-    expect(rows().slice(1).map(item => item.textContent)).toEqual([
-      '28 JunNew in JuneGarden2times', '20 JunRaised mostMorning posts9times', '11 JunRed dress3times',
-      'EarlierBeach14 May2 times', 'Birthday3 Feb1 time',
+    expect(rows().map(drawn)).toEqual([
+      'Came up again todayFull setRaised 4 times12 JunWhat about full set?You wrote nextAlmost! I’ll post it on Sunday.',
+      '28 JunGarden×2', '20 JunMorning posts×9', '11 JunRed dress×3', 'Beach14 May×2', 'Birthday3 Feb×1',
     ]);
-    expect(within(card()).getAllByRole('heading').map(item => item.textContent)).toEqual(['What this fan raised', 'Earlier']);
     // Only the words that are on the screen are read, and nothing is read again without a reason.
     await pass(600_000);
-    expect(words).toHaveBeenCalledOnce();
+    expect(words).toHaveBeenCalledTimes(2);
     expect(reads).toHaveBeenCalledOnce();
   });
 
-  // The creator wrote after each of these messages, and the list never shows that.
   it.each([
-    ['today with an earlier day', [at('06-30'), at('06-30', 8), at('06-12')], 'Last time, on 12 Jun', at('06-12')],
-    ['today and yesterday', [at('06-30'), at('06-29')], 'Yesterday', at('06-29')],
-    ['only today', [at('06-30'), at('06-30', 8)], '', at('06-30')],
-    ['not today', [at('06-28'), at('06-12')], '', at('06-28')],
-    ['twice on the same earlier day', [at('06-30'), at('06-12', 18), at('06-12')], 'Last time, on 12 Jun', at('06-12', 18)],
-  ])('quotes the fan about a subject that came up %s', async (_case, days, introduction, quoted) => {
+    ['today with an earlier day', [at('06-30'), at('06-30', 8), at('06-12')], 'Came up again today', '12 Jun', at('06-12')],
+    ['today and yesterday', [at('06-30'), at('06-29')], 'Came up again today', 'Yesterday', at('06-29')],
+    ['only today', [at('06-30'), at('06-30', 8)], 'New today', '', at('06-30')],
+    ['not today', [at('06-28'), at('06-12')], '28 Jun', '', at('06-28')],
+    ['twice on the same earlier day', [at('06-30'), at('06-12', 18), at('06-12')], 'Came up again today', '12 Jun', at('06-12', 18)],
+  ])('quotes both sides about a subject that came up %s, and writes a day only once', async (_case, days, label, day, quoted) => {
     await show(answer([subject(1, 'full set', 4, days.map(day => mention('full set', day, 'Almost!')))]))();
-    expect(rows()[0].textContent!.split('times')[1]).toBe(introduction + '“What about full set?”');
-    expect(words.mock.calls.map(([{ sent_at }]) => sent_at)).toEqual([quoted]);
+    expect(drawn(rows()[0])).toBe(`${label}Full setRaised 4 times${day}What about full set?You wrote nextAlmost!`);
+    expect(words.mock.calls.map(([{ sent_at }]) => sent_at)).toEqual([quoted, quoted.replace(':00:00', ':30:00')]);
   });
 
-  it.each([['06-12', '12 Jun'], ['06-29', '29 Jun']])('says no more than the date of %s while messages in between may be unread', async (day, date) => {
-    await show(answer([subject(1, 'full set', 4, [mention('full set', at('06-30')), mention('full set', at(day))])],
-      { reading: { ...ALL, complete: false, unread: 1 } }))();
-    expect(rows()[0].textContent!.split('times')[1]).toBe(date + '“What about full set?”');
+  it('gives the message of the creator its day when that is another one', async () => {
+    await show(answer([subject(1, 'full set', 2, [mention('full set', at('06-12'), 'Almost!', undefined, at('06-14'))])]))();
+    expect(drawn(rows()[0])).toBe('12 JunFull setRaised 2 timesWhat about full set?You wrote next, 14 JunAlmost!');
   });
 
-  it('appears together with the words of the first tile', async () => {
-    const answers = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()];
-    answers.forEach(({ promise }) => words.mockReturnValueOnce(promise));
+  const alone = '28 JunGardenRaised 2 timesWhat about garden?';
+  it.each([
+    ['nothing came next', undefined],
+    ['the next one is too far away', null],
+    ['the next one has no text', '<img src="photo.jpg">'],
+  ])('shows only the message of the fan when %s', async (_case, after) => {
+    await show(answer([subject(2, 'garden', 2, [mention('garden', at('06-28'), after)])]))();
+    expect(drawn(rows()[0])).toBe(alone);
+  });
+
+  it('shows only the message of the fan when the next one can’t be read', async () => {
+    const [found] = [mention('garden', at('06-28'), 'Soon!')];
+    const update = show(answer([subject(2, 'garden', 2, [found])]));
+    await update();
+    expect(drawn(rows()[0])).toBe(alone + 'You wrote nextSoon!');
+    await update(answer([subject(2, 'garden', 2, [{ ...found, next: { state: 'unreadable', reference: null } }])]));
+    expect(drawn(rows()[0])).toBe(alone);
+  });
+
+  it('says how often a subject was raised, also when that was once', async () => {
+    const update = show(answer([subject(1, 'full set', 1, [mention('full set', at('06-28'))]), subject(2, 'garden', 1, [mention('garden', at('06-20'))])]));
+    await update();
+    expect(rows().map(drawn)).toEqual(['28 JunFull setRaised onceWhat about full set?', '20 JunGarden×1']);
+    await openSubject(/Full set/);
+    expect(drawn(area())).toMatch(/^All subjectsFull setRaised once28 Jun/);
+  });
+
+  it('is read out as sentences', async () => {
+    const many = [subject(7, 'live stream', 1_204, [mention('live stream', at('06-28'))]), ...SIX.slice(2)];
+    const names = () => rows().map(item => within(item).getByRole('button'));
+    const update = show(answer([SIX[0], ...many]));
+    await update();
+    const said = ['Came up again today, Full set, Raised 4 times, Riley Morgan, 12 Jun, What about full set? You wrote next, Almost! I’ll post it on Sunday.',
+      '28 Jun, Live stream, raised 1,204 times', '20 Jun, Morning posts, raised 9 times', '11 Jun, Red dress, raised 3 times',
+      'Beach, 14 May, raised 2 times', 'Birthday, 3 Feb, raised once'];
+    // The test page leaves out the space after some of the commas.
+    const read = (name: string) => (heard: string) => heard.replaceAll(/,(?! |\d{3})/g, ', ') === name;
+    said.forEach((name, index) => expect(within(card()).getByRole('button', { name: read(name) })).toBe(names()[index]));
+    expect(drawn(rows()[1])).toBe('28 JunLive stream×1,204');
+    await update(answer([SIX[0], ...many], { reading: { ...ALL, complete: false, unread: 17, messages: 48 } }));
+    said.forEach((name, index) => expect(within(card()).getByRole('button', { name: read(name.replace(/raised (?=once|\S+ times)/i, '$&at least ')) })).toBe(names()[index]));
+  });
+
+  it('appears together with the words of the first tile, and none of them comes later', async () => {
+    const waiting = SIX.slice(1, 3).map(({ mentions: [{ reference }] }) => reference).concat(SIX[0].mentions[1].next.reference!)
+      .map(({ message_ref }) => ({ message_ref, ...Promise.withResolvers<Response>() }));
+    words.mockImplementation(reference => waiting.find(({ message_ref }) => message_ref === reference.message_ref)?.promise ?? evidence(reference));
+    const [garden, posts, hers] = waiting;
     const update = show(answer(SIX.slice(2)));
     await update();
     await pass(5000);
     expect(words).toHaveBeenCalledOnce();
     expect(rows()).toEqual([]);
     expect(shapes()).toHaveLength(4);
-    await act(async () => answers[0].resolve(evidence(SIX[2].mentions[0].reference)));
-    expect(rows()[0].textContent).toContain('“What about morning posts?”');
+    await act(async () => posts.resolve(evidence(SIX[2].mentions[0].reference)));
+    expect(rows()[0].textContent).toContain('What about morning posts?');
     // A new first tile waits for its words too, also when the creator leaves the list before they come.
     fireEvent.pointerEnter(area());
     await update(answer(SIX.slice(1)));
     fireEvent.pointerLeave(area());
     await pass(5000);
     expect(order()).toEqual([3, 4, 5, 6]);
-    await act(async () => answers[1].resolve(evidence(SIX[1].mentions[0].reference)));
+    await act(async () => garden.resolve(evidence(SIX[1].mentions[0].reference)));
     await pass(0);
-    expect(rows()[0].textContent).toContain('“What about garden?”');
+    expect(rows()[0].textContent).toContain('What about garden?');
+    // The words of the fan don’t come before those of the creator.
+    await update(answer(SIX));
+    await pass(5000);
+    expect(words.mock.calls.at(-1)![0].message_ref).toBe(hers.message_ref);
+    expect(order()).toEqual([2, 3, 4, 5, 6]);
+    await act(async () => hers.resolve(evidence(SIX[0].mentions[1].next.reference!)));
+    await pass(0);
+    expect(rows()[0].textContent).toContain('Almost! I’ll post it on Sunday.');
   });
 
   it.each(['the next report', 'the way back from a subject'])('leaves out words that come late, so that nothing below them moves, until %s', async next => {
@@ -192,7 +249,7 @@ describe('the list', () => {
     const update = show(answer(SIX.slice(1)));
     await update();
     const shown = card().textContent;
-    expect(rows()[0].textContent).toBe('28 JunNew in JuneGarden2times');
+    expect(drawn(rows()[0])).toBe('28 JunGardenRaised 2 times');
     words.mockImplementation(evidence);
     await pass(10_000);
     expect(words.mock.settledResults.at(-1)!.value).toHaveProperty('ok', true);
@@ -202,7 +259,7 @@ describe('the list', () => {
       await openSubject(/Red dress/);
       await press('All subjects');
     }
-    expect(rows()[0].textContent).toContain('“What about garden?”');
+    expect(drawn(rows()[0])).toBe('28 JunGardenRaised 2 timesWhat about garden?');
   });
 
   it('keeps the list when a later read fails, and goes on trying', async () => {
@@ -223,7 +280,7 @@ describe('the list', () => {
     await pass(11_000);
     expect(card().textContent).not.toContain('can’t');
     await pass(1000);
-    expect(card().textContent).toBe('What this fan raisedWe can’t show what this fan raisedThe app keeps trying.');
+    expect(card().textContent).toBe('What you’ve talked aboutWe can’t show what you’ve talked aboutThe app keeps trying.');
     publish(answer(SIX));
     await pass(30_000);
     expect(order()).toHaveLength(6);
@@ -243,7 +300,7 @@ describe('the list', () => {
     expect(rows()[0].textContent).toBe(textContent);
     view.rerender(<Card id="1" />);
     await pass(0);
-    expect(rows()[0].textContent).toBe('YesterdayFull set4times“What about full set?”');
+    expect(drawn(rows()[0])).toBe('YesterdayFull setRaised 4 timesWhat about full set?');
   });
 
   const none = { availability: 'unavailable', unavailable_reason: 'assessment_incomplete', normalization_sha256: null,
@@ -253,10 +310,10 @@ describe('the list', () => {
     const update = show(answer([], { ...none, reading: { ...ALL, complete: false, unread: 44, messages: 48 } }));
     await update();
     expect(shapes()).toHaveLength(4);
-    expect(card().textContent).toBe('What this fan raised4 of 48 messages checked');
+    expect(card().textContent).toBe('What you’ve talked about4 of 48 messages checked');
     await update(answer([]));
     expect(shapes()).toHaveLength(0);
-    expect(card().textContent).toBe('What this fan raisedNothing raised yetSubjects show up here as this fan raises them.');
+    expect(card().textContent).toBe('What you’ve talked aboutNothing raised yetSubjects show up here as this fan raises them.');
   });
 
   it('waits for nothing while the reading is paused', async () => {
@@ -264,7 +321,7 @@ describe('the list', () => {
     const update = show(answer([], { ...none, reading: { ...reading, paused: true } }));
     await update();
     expect(shapes()).toHaveLength(0);
-    expect(card().textContent).toBe('What this fan raisedReading was pausedTo continue, go to Settings.4 of 48 messages checked');
+    expect(card().textContent).toBe('What you’ve talked aboutReading was pausedTo continue, go to Settings.4 of 48 messages checked');
     expect(screen.queryByRole('progressbar')).toBeNull();
     await update(answer([], { ...none, reading }));
     expect(shapes()).toHaveLength(4);
@@ -277,9 +334,9 @@ describe('opening', () => {
     await show()();
     expect(shapes()).toHaveLength(4);
     expect(getComputedStyle(shapes()[0].parentElement!).animation).toMatch(/300ms both$/);
-    expect(card().textContent).toBe('What this fan raised');
+    expect(card().textContent).toBe('What you’ve talked about');
     await pass(2000);
-    expect(card().textContent).toContain('Finding what this fan raised…');
+    expect(card().textContent).toContain('Finding subjects…');
   });
 
   it('waits while it is unknown whether the account has results, and says when it has none yet', async () => {
@@ -287,11 +344,11 @@ describe('opening', () => {
     const view = render(<Card id="0" readiness="pending" />);
     await pass(5000);
     expect(shapes()).toHaveLength(4);
-    expect(card().textContent).toContain('Finding what this fan raised…');
+    expect(card().textContent).toContain('Finding subjects…');
     view.rerender(<Card id="0" readiness="unavailable" />);
     await pass(5000);
     expect(shapes()).toHaveLength(0);
-    expect(card().textContent).toBe('What this fan raisedNothing to show yetWhat this fan raises shows up here once the app has checked their messages.');
+    expect(card().textContent).toBe('What you’ve talked aboutNothing to show yetWhat this fan raises shows up here once the app has checked their messages.');
     expect(reads).not.toHaveBeenCalled();
     view.rerender(<Card id="0" />);
     await pass(0);
@@ -299,28 +356,159 @@ describe('opening', () => {
   });
 });
 
+describe('the order', () => {
+  const POTTERY = subject(7, 'pottery class', 1, [mention('pottery class', at('06-30', 11))]);
+  const names = () => rows().map(item => /Pottery class|Full set|Garden|Morning posts/.exec(item.textContent!)![0]);
+
+  it('starts with a subject to go back to when newer ones only came up today', async () => {
+    await show(answer([POTTERY, ...SIX.slice(0, 3)]))();
+    expect(names()).toEqual(['Full set', 'Pottery class', 'Garden', 'Morning posts']);
+    expect(drawn(rows()[0])).toMatch(/^Came up again todayFull setRaised 4 times12 Jun/);
+    expect(drawn(rows()[1])).toBe('TodayPottery class×1');
+  });
+
+  it('starts with the newest subject when none of today came up before', async () => {
+    await show(answer([POTTERY, ...SIX.slice(1, 3)]))();
+    expect(names()).toEqual(['Pottery class', 'Garden', 'Morning posts']);
+    expect(drawn(rows()[0])).toBe('New todayPottery classRaised onceWhat about pottery class?');
+  });
+
+  it('leaves the shown subjects in place until the creator leaves the list', async () => {
+    const update = show(answer([POTTERY, ...SIX.slice(1, 3)]));
+    await update();
+    fireEvent.pointerEnter(area());
+    await update(answer([POTTERY, ...SIX.slice(0, 3)]));
+    expect(names()).toEqual(['Pottery class', 'Garden', 'Morning posts']);
+    fireEvent.pointerLeave(area());
+    expect(names()).toEqual(['Full set', 'Pottery class', 'Garden', 'Morning posts']);
+    expect(rows()[0].textContent).toContain('Almost! I’ll post it on Sunday.');
+  });
+
+  const [garden] = SIX[1].mentions;
+  const added = mention('garden', at('06-30', 10));
+  const wrote = { ...garden, next: { state: 'found', reference: saved('It’s lovely!', at('06-29')) } } as Mention;
+  const list = (...mentions: Mention[]) => answer([subject(2, 'garden', 1 + mentions.length, mentions), ...SIX.slice(2)]);
+  const quiet = (times: number) => `28 JunGardenRaised ${times} timesWhat about garden?`;
+  const grown = 'Came up again todayGardenRaised 3 times28 JunWhat about garden?You wrote next, yesterdayIt’s lovely!';
+
+  it.each(['pointer', 'keyboard focus'])('lets the first tile grow only when the %s has left the list', async inside => {
+    const update = show(list(garden));
+    await update();
+    if (inside === 'pointer') fireEvent.pointerEnter(area());
+    else tabTo(within(rows()[2]).getByRole('button'));
+    await update(list(wrote));
+    expect(drawn(rows()[0])).toBe(quiet(2));
+    await update(list(added, wrote));
+    expect(drawn(rows()[0])).toBe(quiet(3));
+    if (inside === 'pointer') fireEvent.pointerLeave(area());
+    else act(() => (document.activeElement as HTMLElement).blur());
+    expect(drawn(rows()[0])).toBe(grown);
+  });
+
+  it('opens the first tile with the messages that it does not show yet', async () => {
+    const update = show(list(garden));
+    await update();
+    fireEvent.pointerEnter(area());
+    await update(list(added, wrote));
+    expect(drawn(rows()[0])).toBe(quiet(3));
+    await openSubject(/Garden/);
+    expect(messages().map(item => item.textContent)).toEqual(['TodayWhat about garden?', '28 JunWhat about garden?You wrote next, YesterdayIt’s lovely!']);
+  });
+
+  it.each([
+    ['the fan', list(added), /^New todayGardenRaised 2 timesWhat about garden[?]$/],
+    ['the creator', list(added, garden), /^Came up again todayGardenRaised 3 times28 JunWhat about garden[?]$/],
+  ])('takes a removed message of %s off the first tile at once, also under the pointer', async (_case, next, expected) => {
+    const update = show(list(wrote));
+    await update();
+    fireEvent.pointerEnter(area());
+    await update(next);
+    expect(drawn(rows()[0])).toMatch(expected);
+    expect(card().textContent).not.toContain('It’s lovely!');
+  });
+
+  it('shows a corrected message in the first tile at once, also under the pointer', async () => {
+    const update = show(list(wrote));
+    await update();
+    fireEvent.pointerEnter(area());
+    const reference = { ...wrote.next.reference!, source_version_digest: 'sha256:' + 'd'.repeat(64) };
+    texts.set(reference.message_ref, { text: 'It’s in bloom!', direction: 'outbound' });
+    await update(list({ ...wrote, next: { state: 'found', reference } } as Mention));
+    expect(drawn(rows()[0])).toContain('You wrote next, yesterdayIt’s in bloom!');
+  });
+
+  it('goes on with the next subject to go back to when the first one lost its message', async () => {
+    const posts = subject(3, 'morning posts', 9, [mention('morning posts', at('06-30', 7)), mention('morning posts', at('06-20'))]);
+    const [{ message_ref }] = SIX[0].mentions.map(({ reference }) => reference).slice(1);
+    words.mockImplementation(reference => reference.message_ref === message_ref ? gone() : evidence(reference));
+    await show(answer([POTTERY, SIX[0], posts, SIX[1]]))();
+    await pass(1000);
+    expect(names()).toEqual(['Morning posts', 'Pottery class', 'Garden']);
+    expect(rows()[0].textContent).toContain('What about morning posts?');
+  });
+
+  const days = (id: number, ...hours: string[]) => subject(id, 'subject ' + id, 9, hours.map(hour => mention('subject ' + id, hour)));
+  const again = days(1, at('06-30', 9), at('06-12')), later = days(2, at('06-30', 10), at('05-12')), fresh = days(3, at('06-30', 11)),
+    often = days(4, at('06-30', 11), at('06-30', 10), at('06-30', 9)), older = days(5, at('06-29'), at('06-12'));
+  it.each([
+    ['the newest of two subjects to go back to', [often, later, again, older], [2, 4, 1, 5]],
+    ['the newest subject of an earlier day', [older, days(6, at('06-20'), at('06-12'))], [5, 6]],
+    ['the newest when all of today are new', [fresh, often, older], [3, 4, 5]],
+    ['the same one when it is already first', [again, fresh, older], [1, 3, 5]],
+  ])('puts %s first', (_case, list, expected) => {
+    expect(inOrder(list, new Date(NOW)).map(({ subject_id }) => subject_id)).toEqual(expected);
+  });
+
+  it('puts yesterday’s first subject back in its place', () => {
+    expect(inOrder([again, fresh, older], new Date(at('07-01'))).map(({ subject_id }) => subject_id)).toEqual([3, 1, 5]);
+  });
+});
+
 describe('the first reading of a fan', () => {
-  const reading = (unread: number, messages: number | null) => ({ reading: { ...ALL, complete: false, unread, messages }, most_raised: null });
+  const reading = (unread: number, messages: number | null) => ({ reading: { ...ALL, complete: false, unread, messages } });
   const bar = () => card().querySelector('[role="progressbar"]');
 
-  it('counts the messages of this fan, adds subjects below and names the facts in place when it is complete', async () => {
+  it('counts the messages of this fan, adds subjects below and has only lower limits until it is complete', async () => {
     const update = show(answer(SIX.slice(0, 2), reading(17, 48)));
     await update();
     expect(card().textContent).toMatch(/31 of 48 messages checked$/);
     expect(['now', 'min', 'max', 'text'].map(name => bar()!.getAttribute('aria-value' + name))).toEqual(['31', '0', '48', '31 of 48']);
     const [first, second] = rows();
-    expect(second.textContent).toBe('28 JunGarden2times');
+    expect(drawn(first)).toMatch(/^Came up again todayFull setRaised 4[+] times12 Jun/);
+    expect(drawn(second)).toBe('28 JunGarden×2+');
     await update(answer(SIX.slice(0, 3), reading(12, 48)));
     expect(rows().slice(0, 2)).toEqual([first, second]);
-    expect(row(/Morning/).textContent).toBe('20 JunMorning posts9times');
+    expect(drawn(row(/Morning/))).toBe('20 JunMorning posts×9+');
     // The service stops counting for the last few messages, and the line keeps its total.
     await update(answer(SIX, reading(3, null)));
     expect(card().textContent).toMatch(/45 of 48 messages checked$/);
-    await update(answer(SIX, { most_raised: 3 }));
+    expect(rows().slice(3).map(drawn)).toEqual(['11 JunRed dress×3+', 'Beach14 May×2+', 'Birthday3 Feb×1+']);
+    await update(answer(SIX));
     expect(bar()).toBeNull();
     expect(rows().slice(0, 2)).toEqual([first, second]);
-    expect(second.textContent).toBe('28 JunNew in JuneGarden2times');
-    expect(row(/Morning/).textContent).toContain('Raised most');
+    expect(card().textContent).not.toMatch(/[+]|at least/);
+    expect(drawn(first)).toMatch(/^Came up again todayFull setRaised 4 times12 Jun/);
+    expect(rows().slice(1).map(drawn)).toEqual(['28 JunGarden×2', '20 JunMorning posts×9', '11 JunRed dress×3', 'Beach14 May×2', 'Birthday3 Feb×1']);
+  });
+
+  it.each([false, true])('writes one mention as at least once, with a paused reading: %s', async paused => {
+    const once = [subject(1, 'full set', 1, [mention('full set', at('06-28'))]), subject(2, 'garden', 1, [mention('garden', at('06-20'))])];
+    const update = show(answer(once, { reading: { ...reading(17, 48).reading, paused } }));
+    await update();
+    expect(rows().map(drawn)).toEqual(['28 JunFull setRaised at least onceWhat about full set?', '20 JunGarden×1+']);
+    await openSubject(/Full set/);
+    expect(drawn(area())).toMatch(/^All subjectsFull setRaised at least once28 Jun/);
+    await update(answer(once));
+    expect(drawn(area())).toMatch(/^All subjectsFull setRaised once28 Jun/);
+  });
+
+  it('keeps the line over a subject of today while it is unknown whether it is new', async () => {
+    const today = [subject(1, 'full set', 1, [mention('full set', at('06-30'))])];
+    const update = show(answer(today));
+    for (const [report, line] of [[{}, 'New today'], [reading(1, null), 'Today'], [{}, 'New today']] as const) {
+      await update(answer(today, report));
+      expect(drawn(rows()[0])).toBe(line + 'Full setRaised onceWhat about full set?');
+    }
   });
 
   it('says below the list and below an opened subject that the reading was paused', async () => {
@@ -346,9 +534,20 @@ describe('the first reading of a fan', () => {
   it('does not count a few new messages of a fan whose messages have been read', async () => {
     const update = show(answer(SIX));
     await update();
+    const shown = card().textContent;
     await update(answer(SIX, reading(2, null)));
     expect(bar()).toBeNull();
-    expect(order()).toHaveLength(6);
+    expect(card().textContent).toBe(shown);
+  });
+
+  it.each([
+    ['paused with a few unread', { unread: 3, paused: true }, '×2+'],
+    ['incomplete with none unread', { unread: 0 }, '×2+'],
+    ['running with a few new ones', { unread: 5 }, '×2'],
+  ])('writes the numbers of a reading that is %s without a line below the list', async (_case, more, times) => {
+    await show(answer(SIX.slice(0, 2), { reading: { ...ALL, complete: false, ...more } }))();
+    expect(drawn(rows()[1])).toBe('28 JunGarden' + times);
+    expect(card().textContent).not.toMatch(/checked|paused/);
   });
 
   it.each(['pointer', 'keyboard focus'])('inserts no row above the %s inside the list until it leaves', async inside => {
@@ -390,7 +589,7 @@ describe('several pages', () => {
     // The rest of a page that was only read for a shown subject comes with the next step.
     await update(paged([subject(7, 'new shoes', 1, [mention('new shoes', at('06-30', 11))]), ...SIX]));
     expect(rows()).toHaveLength(5);
-    expect(row(/New shoes/)).toBe(rows()[0]);
+    expect(row(/New shoes/)).toBe(rows()[1]);
     await more();
     expect(rows()).toHaveLength(6);
     await more();
@@ -428,7 +627,7 @@ describe('a missing message', () => {
     await pass(600_000);
     expect(reads).toHaveBeenCalledTimes(2);
     expect(order()).toEqual([2, 3, 4, 5, 6]);
-    expect(rows()[0].textContent).toContain('“What about garden?”');
+    expect(rows()[0].textContent).toContain('What about garden?');
     expect(card().textContent).not.toMatch(/full set/i);
     expect(analyticsStoreActions.refreshFindings).toHaveBeenCalledOnce();
     if (when === 'after') return;
@@ -445,12 +644,12 @@ describe('a missing message', () => {
     await update();
     await pass(600_000);
     expect(shapes()).toHaveLength(0);
-    expect(card().textContent).toBe('What this fan raisedNothing raised yetSubjects show up here as this fan raises them.');
+    expect(card().textContent).toBe('What you’ve talked aboutNothing raised yetSubjects show up here as this fan raises them.');
     // As long as messages are unread, more can come.
     await update(answer(SIX.slice(0, 1), { reading: { ...ALL, complete: false, unread: 17, messages: 48 } }));
     await pass(600_000);
     expect(shapes()).toHaveLength(4);
-    expect(card().textContent).toBe('What this fan raised31 of 48 messages checked');
+    expect(card().textContent).toBe('What you’ve talked about31 of 48 messages checked');
   });
 
   it('is found again with the fresh references of the next reading', async () => {
@@ -460,19 +659,31 @@ describe('a missing message', () => {
     words.mockImplementation(reference => reads.mock.calls.length > 1 ? evidence(reference) : gone());
     await openSubject(/Morning/);
     expect(messages().map(item => item.textContent)).toEqual([
-      '20 JunShow in chatWhat about morning posts?', '2 MarShow in chatWhat about morning posts?']);
+      '20 JunWhat about morning posts?', '2 MarWhat about morning posts?']);
     expect(reads).toHaveBeenCalledTimes(2);
     expect(analyticsStoreActions.refreshFindings).not.toHaveBeenCalled();
   });
 
-  it('leaves a subject alone when it is only what came next', async () => {
+  it.each(['before', 'after'])('takes only the message of the creator away when it is what came next, and it goes %s the list was shown', async when => {
     const next = SIX[0].mentions[1].next.reference!.message_ref;
-    words.mockImplementation(reference => reference.message_ref === next ? gone() : evidence(reference));
-    await show(answer(SIX))();
+    const withdrawn = () => words.mockImplementation(reference => reference.message_ref === next ? gone() : evidence(reference));
+    if (when === 'before') withdrawn();
+    const update = show(answer(SIX));
+    await update();
+    if (when === 'after') {
+      expect(rows()[0].textContent).toContain('Almost!');
+      withdrawn();
+      // A corrected message has a new version, and its words are read again.
+      const [today, before] = SIX[0].mentions;
+      const reference = { ...before.next.reference!, source_version_digest: 'sha256:' + 'e'.repeat(64) };
+      await update(answer([{ ...SIX[0], mentions: [today, { ...before, next: { state: 'found', reference } }] }, ...SIX.slice(1)]));
+    }
+    await pass(600_000);
+    expect(reads).toHaveBeenCalledTimes(when === 'before' ? 2 : 3);
+    expect(drawn(rows()[0])).toBe('Came up again todayFull setRaised 4 times12 JunWhat about full set?');
     await openSubject(/Full set/);
     await pass(600_000);
-    expect(messages().map(item => item.textContent)).toEqual(['TodayShow in chatWhat about full set?', '12 JunShow in chatWhat about full set?']);
-    expect(reads).toHaveBeenCalledTimes(2);
+    expect(messages().map(item => item.textContent)).toEqual(['TodayWhat about full set?', '12 JunWhat about full set?']);
   });
 
   it('leaves nothing of the last report when that can’t be read again', async () => {
@@ -489,7 +700,7 @@ describe('a missing message', () => {
 });
 
 describe('an open subject', () => {
-  const five = [mention('full set', at('06-30')), mention('full set', at('06-12'), 'Almost!'), mention('full set', at('05-20'), null),
+  const five = [mention('full set', at('06-30')), mention('full set', at('06-12'), 'Almost!', undefined, at('06-14')), mention('full set', at('05-20'), null),
     mention('full set', at('04-08'), 'Not yet.'), mention('full set', at('03-08'))];
   const long = (shown: Mention[], earlier: string | null) => subject(1, 'full set', 5, shown, { messages: 5, first_seen: at('03-08'), earlier });
 
@@ -508,8 +719,8 @@ describe('an open subject', () => {
     await pass(500);
     await openSubject(/Full set/);
     await pass(500);
-    expect(messages().map(item => item.textContent)).toEqual(['TodayShow in chatWhat about full set?',
-      '12 JunShow in chatWhat about full set?Almost!', '20 MayShow in chatWhat about full set?']);
+    expect(messages().map(item => item.textContent)).toEqual(['TodayWhat about full set?',
+      '12 JunWhat about full set?You wrote next, 14 JunAlmost!', '20 MayWhat about full set?']);
     expect(most).toBe(1);
     expect(words).toHaveBeenCalledTimes(4);
     fireEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }));
@@ -517,9 +728,17 @@ describe('an open subject', () => {
     expect(Object.fromEntries(reads.mock.calls.at(-1)![0])).toMatchObject({ conversation_id: 'alice', subject_id: '1', row_cursor: 'older',
       expected_normalization_sha256: 'sha256:' + 'a'.repeat(64) });
     expect(messages()).toHaveLength(5);
-    expect(messages()[3].textContent).toBe('8 AprShow in chatWhat about full set?Not yet.');
+    expect(messages()[3].textContent).toBe('8 AprWhat about full set?You wrote nextNot yet.');
     expect(screen.queryByRole('button', { name: 'Show earlier messages' })).toBeNull();
     expect(words).toHaveBeenCalledTimes(7);
+  });
+
+  it('has the count under its name, outside of the heading', async () => {
+    await show(serve(five))();
+    await openSubject(/Full set/);
+    const heading = screen.getByRole('heading', { level: 2 });
+    expect(heading.textContent).toBe('Full set');
+    expect(heading.nextElementSibling!.textContent).toBe('Raised 5 times');
   });
 
   it('shows its messages together, also when the list already has the words of one', async () => {
@@ -555,14 +774,14 @@ describe('an open subject', () => {
   it('hands the message to the chat with the words that led to it', async () => {
     await show(answer(SIX))();
     await openSubject(/Full set/);
-    await press(/^Show in chat, 12 Jun, /);
+    await press('12 Jun, 09:00, show in chat');
     expect(showInChat).toHaveBeenCalledExactlyOnceWith({ text: 'What about full set?', browser_span: { start: 11, end: 19 },
       location: { conversation_id: 'alice', message_id: SIX[0].mentions[1].reference.message_ref } });
   });
 });
 
-describe('what a subject is called and what stands next to it', () => {
-  const read = { reading: ALL, most_raised: null, effective_window: { scope: 'effective', start: at('01-10'), end: NOW } } as const;
+describe('what a subject is called and what stands over it', () => {
+  const read = { reading: ALL, effective_window: { scope: 'effective', start: at('01-10'), end: NOW } } as const;
   const now = new Date(NOW);
   const twice = (first: string, last: string) => subject(1, 'set', 2, [mention('set', last), mention('set', first)]);
 
@@ -570,23 +789,21 @@ describe('what a subject is called and what stands next to it', () => {
     'writes %s as %s', (label, title) => expect(subjectTitle(label)).toBe(title));
 
   it.each([
-    ['the highest count', { ...read, most_raised: 1 }, 'Raised most'],
-    ['a first mention in the month', read, 'New in June'],
-    ['unread messages', { ...read, most_raised: 1, reading: { ...ALL, complete: false, unread: 1 } }, null],
-    ['a history that starts in that month', { ...read, effective_window: { ...read.effective_window, start: at('06-02') } }, null],
-  ])('adds a fact for %s', (_case, report, fact) => expect(subjectFact(twice(at('06-04'), at('06-20')), report, now)).toBe(fact));
-
-  it('names no month that is over', () => {
-    expect(subjectFact(twice(at('05-04'), at('06-20')), read, now)).toBeNull();
-    expect(subjectFact(twice(at('06-04'), at('06-20')), read, new Date(at('07-01')))).toBeNull();
-  });
-
-  it.each([
     [at('06-12'), at('06-30'), read, 'Came up again today'],
     [at('06-30', 8), at('06-30'), read, 'New today'],
-    [at('06-30', 8), at('06-30'), { ...read, reading: { ...ALL, complete: false, unread: 9, messages: 48 } }, null],
+    [at('06-30', 8), at('06-30'), { ...read, reading: { ...ALL, complete: false, unread: 9, messages: 48 } }, 'Today'],
     [at('06-12'), at('06-29'), read, null],
   ])('labels a subject from %s to %s', (first, last, report, label) => expect(todayLabel(twice(first, last), report, now)).toBe(label));
+
+  it('never asks again for a message that was removed', () => {
+    const shared = mention('beach', at('06-12'), 'Almost!', 'After the full set, the beach!');
+    const all = [...SIX, subject(7, 'sunset', 3, [mention('sunset', at('06-30'), 'Soon!'), mention('sunset', at('06-30', 7)), { ...shared, literal_key: 'sunset' }]), subject(8, 'beach', 1, [shared])];
+    for (const day of [now, new Date(at('07-01'))]) {
+      const asked = (rows: FanSubject[]) => rows.flatMap(row => wantedWords(rows, row, day)).map(({ reference }) => reference.message_ref);
+      expect(new Set(asked(all)).size).toBe(16);
+      for (const gone of asked(all)) expect(asked(withoutMessages(all, new Set([gone])))).not.toContain(gone);
+    }
+  });
 
   it('keeps every shown item in place and adds new ones only below the last', () => {
     const list = (value: string) => value.split('').map(id => ({ id }));

@@ -908,7 +908,7 @@ def _fan_card(client, **params):
     return response.json()
 
 
-def test_conversation_subjects_tell_the_first_mention_and_the_one_highest_count(env, tmp_path, monkeypatch):
+def test_conversation_subjects_tell_the_first_mention(env, tmp_path, monkeypatch):
     messages = [
         ('chat-a', 'start', 'fan-1', 'Synthetic text', 40, 'inbound', False),
         ('chat-a', 'ping-1', 'fan-1', 'ping', 30, 'inbound', False),
@@ -925,21 +925,8 @@ def test_conversation_subjects_tell_the_first_mention_and_the_one_highest_count(
         assert [wave['label'], ping['label']] == ['wave', 'ping']
         assert wave['first_seen'] == wave['last_seen'] == wave['mentions'][0]['sent_at']
         assert ping['first_seen'] == ping['mentions'][-1]['sent_at'] < ping['last_seen'] == ping['mentions'][0]['sent_at']
-        assert report['most_raised'] == ping['subject_id']
         assert report['reading'] == {'complete': True, 'unread': 0, 'messages': None, 'paused': False}
         assert report['effective_window']['start'] < ping['first_seen']
-
-    from tests.continuous_analytics_fixture import advance
-    from tests.test_report_maintenance import _insert_message
-    with x.repository.database.transaction() as db:
-        _insert_message(db, x.now, 0, 'chat-a', 'wave-2', 'fan-1', 'wave', 2, 'inbound', False)
-        advance(db)
-    drain(x)
-    maintained(x, x.cut)
-    with report_client(x, tmp_path / 'tied', monkeypatch) as (client, _, __):
-        report = _fan_card(client)
-        assert [row['occurrences'] for row in report['row_page']['items']] == [2, 2]
-        assert report['most_raised'] is None
 
 
 def test_conversation_subjects_count_the_reading_of_this_fan_only(env, tmp_path, monkeypatch):

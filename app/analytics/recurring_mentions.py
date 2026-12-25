@@ -2,7 +2,6 @@
 """Read source-backed mentions and subjects from a saved publication."""
 from datetime import timedelta
 from hashlib import sha256
-from heapq import nlargest
 from math import isfinite
 from time import monotonic
 
@@ -29,7 +28,6 @@ NEXT_MESSAGE_LIMIT = 20
 MENTIONS_PER_SUBJECT = 3
 # Up to this many unread messages, the answer doesn't count the messages of the fan.
 UNCOUNTED_MESSAGES = 5
-RANKED_SUBJECTS = 2_000
 
 _ROLLUP = (
     'SELECT subject_id,last_seen,occurrences,messages FROM nlp_subject_senders INDEXED BY nlp_subjects_by_sender '
@@ -105,16 +103,6 @@ def _first_seen(db, account, fan, subject):
         'SELECT sent_at FROM nlp_report_findings INDEXED BY nlp_report_subject_fan WHERE account_ref=? AND speaker_ref=? '
         'AND subject_id=? AND participant=1 AND subject_id IS NOT NULL ORDER BY sent_at LIMIT 1',
         (account, fan, subject)).fetchone()[0]
-
-
-def _most_raised(db, account, fan):
-    """The one subject with the highest count. A fan with very many subjects gets none, so the read stays bounded."""
-    rows = db.execute('SELECT occurrences,subject_id FROM nlp_subject_senders INDEXED BY nlp_subjects_by_sender '
-                      'WHERE account_ref=? AND speaker_ref=? LIMIT ?', (account, fan, RANKED_SUBJECTS + 1)).fetchall()
-    if not 1 < len(rows) <= RANKED_SUBJECTS:
-        return None
-    first, second = nlargest(2, map(tuple, rows))
-    return first[1] if first[0] > second[0] else None
 
 
 def _reading(db, account, fan, state):
@@ -298,12 +286,11 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
                     unavailable = 'assessment_incomplete'
                 elif saved[0] != fan:
                     raise ReportReadUnavailable('report_selection_changed', maintain=True)
-        rows, boundary, most = [], None, None
+        rows, boundary = [], None
         reading = dict(complete=False, unread=0, messages=None, paused=selected.mode == 'paused') if cursor is None else None
         if unavailable is None:
             if reading:
                 reading.update(_reading(db, account, fan, state))
-            most = _most_raised(db, account, fan)
             if request.subject_id is None:
                 rows, boundary = _read_subjects(db, account, fan, cursor, request.row_limit)
             else:
@@ -332,7 +319,7 @@ def read_conversation_subjects(resources, policy, request, *, cancellation_check
         return (dict(publication=_publication(state), normalization_sha256=None if unavailable else normalization,
                      effective_window=effective, expires_at=expires,
                      availability='unavailable' if unavailable else 'available', unavailable_reason=unavailable,
-                     conversations=sorted(state['chats']), reading=reading, most_raised=most),
+                     conversations=sorted(state['chats']), reading=reading),
                 subjects, next_cursor, through)
 
     def verify(db, account, state, result):

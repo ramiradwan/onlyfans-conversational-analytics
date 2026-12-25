@@ -488,19 +488,6 @@
         }
       ]
     },
-    "most_raised": {
-      "anyOf": [
-        {
-          "maximum": 9007199254740991,
-          "minimum": 1,
-          "type": "integer"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "title": "Most Raised"
-    },
     "row_page": {
       "$ref": "#/$defs/ReportPageWithoutTotal_ConversationSubject_"
     }
@@ -514,7 +501,6 @@
     "unavailable_reason",
     "conversations",
     "reading",
-    "most_raised",
     "row_page"
   ],
   "title": "ConversationSubjectsReport",

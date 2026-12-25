@@ -36,6 +36,9 @@ const named = (name: string, hidden = false) => ({ name: new RegExp(name), hidde
 /** A subject in the list of what a fan raised. */
 const subject = (name: string) => screen.getByRole('button', named(name));
 const findSubject = (name: string) => screen.findByRole('button', named(name));
+/** The closed card has a button in the chat header, and the open one closes itself. */
+const showCard = () => screen.queryByRole('button', { name: 'What you’ve talked about' });
+const hideCard = () => screen.queryByRole('button', { name: 'Hide what you’ve talked about' });
 
 const PARTIAL_COVERAGE: ConversationCoverage = {
   status: 'partial',
@@ -632,7 +635,7 @@ it('shows saved subjects without graph insights and advances by the returned cur
     schema_version: 'analytics-conversation-subjects.v1', conversations: ['alice'], publication,
     normalization_sha256: 'sha256:' + 'a'.repeat(64), availability: 'available', unavailable_reason: null, expires_at: null,
     effective_window: { scope: 'effective', start: AS_OF, end: AS_OF },
-    reading: more ? { complete: true, unread: 0, messages: null, paused: false } : null, most_raised: null,
+    reading: more ? { complete: true, unread: 0, messages: null, paused: false } : null,
     row_page: { next_cursor: more ? 'next' : null, has_more: more, items: [{
       subject_id, label, occurrences: 1, messages: 1, first_seen: AS_OF, last_seen: AS_OF, earlier: null,
       mentions: [{ literal_key: label, sent_at: AS_OF, next: more ? { state: 'found', reference: following } : { state: 'none_yet', reference: null },
@@ -644,7 +647,7 @@ it('shows saved subjects without graph insights and advances by the returned cur
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST') {
       const reference = JSON.parse(String(init.body));
-      return Response.json({ reference, text: reference.span ? 'Custom video' : 'The next saved message.',
+      return Response.json({ reference, text: reference.span ? 'Custom video, please!' : 'The next saved message.',
         direction: reference.span ? 'inbound' : 'outbound', checked_at: AS_OF,
         location: { conversation_id: 'alice', message_id: 'synthetic' }, browser_span: reference.span });
     }
@@ -662,10 +665,10 @@ it('shows saved subjects without graph insights and advances by the returned cur
     store.bindAccount(ACCOUNT_ID);
     store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null)]));
     renderInbox(store, apiFor({ alice: page('alice', []) }), true);
-    const subjects = await screen.findByRole('region', { name: 'What this fan raised' });
+    const subjects = await screen.findByRole('region', { name: 'What you’ve talked about' });
     const { formatMessageDateHeading } = await import('../src/components/inbox/inboxModel');
     const day = formatMessageDateHeading(AS_OF);
-    const video = await within(subjects).findByRole('button', { name: new RegExp(day + '.*Custom video ?1 ?time ?“Custom video”') });
+    const video = await within(subjects).findByRole('button', { name: `${day}, Custom video, Raised once, Alice, Custom video, please! You wrote next, ${formatMessageDateHeading(following.sent_at)}, The next saved message.` });
     fireEvent.click(video);
     expect((await within(subjects).findByText('Custom video', { selector: 'mark' }))).toBeTruthy();
     expect(within(subjects).getByRole('heading', { name: day })).toBeTruthy();
@@ -709,7 +712,7 @@ async function reviewedSubjectsFixture() {
     schema_version: 'analytics-conversation-subjects.v1', conversations: ['alice'], publication, expires_at: null,
     normalization_sha256: 'sha256:' + 'a'.repeat(64), availability: 'available', unavailable_reason: null,
     effective_window: { scope: 'effective', start: '2026-07-01T00:00:00Z', end: AS_OF },
-    reading: { complete: true, unread: 0, messages: null as number | null, paused: false }, most_raised: null as number | null,
+    reading: { complete: true, unread: 0, messages: null as number | null, paused: false },
     row_page: { next_cursor: 'next', has_more: true, items: [{
       subject_id: 1, label: 'Ping', occurrences: 2, messages: 2, first_seen: EARLIER, last_seen: AS_OF, earlier: null as string | null,
       mentions: [
@@ -728,7 +731,7 @@ async function reviewedSubjectsFixture() {
   csrf.name = 'csrf-token';
   csrf.content = 'test';
   document.head.append(csrf);
-  const evidence = (init?: RequestInit, words = 'Ping') => {
+  const evidence = (init?: RequestInit, words = 'Ping me later') => {
     const reference = JSON.parse(String(init?.body));
     return Response.json({ reference, text: reference.span ? words : 'The later message.',
       direction: reference.span ? 'inbound' : 'outbound', checked_at: following.sent_at,
@@ -761,7 +764,7 @@ async function openedFixture(expires_at: string | null = null, paged = false) {
     if (url.includes('row_cursor=')) return Response.json({ ...saved, reading: null, row_page: { ...saved.row_page, items: [second] } });
     return Response.json({ ...saved, row_page: { ...saved.row_page, has_more: true, next_cursor: readSubjects.mock.calls.length === 1 ? 'initial' : 'fresh' } });
   });
-  const readWords = vi.fn((init: RequestInit): Answer => f.evidence(init, String(init.body).includes('"end":6') ? 'Second' : 'Ping'));
+  const readWords = vi.fn((init: RequestInit): Answer => f.evidence(init, String(init.body).includes('"end":6') ? 'Second try' : 'Ping me later'));
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => init?.method === 'POST' ? readWords(init) : readSubjects(url));
   f.analyticsStore.setState({ publication: f.publication });
   f.render();
@@ -771,7 +774,7 @@ async function openedFixture(expires_at: string | null = null, paged = false) {
     messages: () => [...document.querySelectorAll<HTMLElement>('[data-mention]')],
     open: async (name = 'Ping') => {
       const button = await findSubject(name);
-      await screen.findByText('“Ping”');
+      await screen.findByText('Ping me later');
       button.focus();
       fireEvent.click(button);
       expect(document.activeElement).toBe(back());
@@ -787,7 +790,7 @@ async function openedFixture(expires_at: string | null = null, paged = false) {
 it('opens a subject with each message and what came next, and goes back to its place in the list', async () => {
   const f = await openedFixture();
   try {
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     f.pane().scrollTop = 42;
     await f.open();
     expect(f.pane().scrollTop).toBe(0);
@@ -807,7 +810,7 @@ it('opens a subject with each message and what came next, and goes back to its p
 it('leaves an opened subject with a message that is gone, and asks once whether the mentions changed', async () => {
   const f = await openedFixture();
   try {
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     const { message_ref } = f.saved.row_page.items[0].mentions[1].reference;
     f.readWords.mockImplementation(init => String(init.body).includes(message_ref) ? Response.json({}, { status: 404 }) : f.evidence(init));
     await f.open();
@@ -822,7 +825,7 @@ it.each(['report_evidence_changed', 'report_selection_changed', 'report_expired'
   'clears an opened subject on %s and opens it again by itself', async code => {
     const f = await openedFixture();
     try {
-      await screen.findByText('“Ping”');
+      await screen.findByText('Ping me later');
       vi.useFakeTimers();
       f.readWords.mockImplementationOnce(() => Response.json({ detail: { code } }, { status: 503 }));
       f.pane().scrollTop = 42;
@@ -843,7 +846,7 @@ it.each(['report_evidence_changed', 'report_selection_changed', 'report_expired'
 it.each([true, false])('keeps the focus in the card while an open subject can’t be read, present afterwards %s', async present => {
   const f = await openedFixture();
   try {
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     vi.useFakeTimers();
     f.readWords.mockImplementationOnce(() => Response.json({ detail: { code: 'report_expired' } }, { status: 503 }));
     const answer = f.readSubjects.getMockImplementation()!;
@@ -851,12 +854,12 @@ it.each([true, false])('keeps the focus in the card while an open subject can’
     fireEvent.click(subject('Ping'));
     const wait = async (seconds: number) => { while (seconds--) await pass(1000); };
     await wait(14);
-    expect(screen.getByText('We can’t show what this fan raised')).toBeTruthy();
+    expect(screen.getByText('We can’t show what you’ve talked about')).toBeTruthy();
     expect(f.pane().contains(document.activeElement)).toBe(true);
     const { next } = f.replacement();
     f.readSubjects.mockImplementation(present ? answer : () => Response.json({ ...next, row_page: { ...next.row_page, items: [] } }));
     await wait(16);
-    expect(screen.queryByText('We can’t show what this fan raised')).toBeNull();
+    expect(screen.queryByText('We can’t show what you’ve talked about')).toBeNull();
     expect(f.messages()).toHaveLength(present ? 2 : 0);
     expect(f.pane().contains(document.activeElement)).toBe(true);
   } finally { vi.useRealTimers(); f.dispose(); }
@@ -867,7 +870,7 @@ it('opens a subject of the second page again after a refusal, with fresh cursors
   try {
     fireEvent.click(await screen.findByRole('button', { name: 'Show more' }));
     await findSubject('Second');
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     vi.useFakeTimers();
     f.readWords.mockImplementationOnce(() => Response.json({ detail: { code: 'report_evidence_changed' } }, { status: 503 }));
     fireEvent.click(subject('Second'));
@@ -920,7 +923,7 @@ it('adds a newer message to an open subject and keeps the focus on the one the c
     await f.open();
     await waitFor(() => expect(f.messages()).toHaveLength(2));
     const [last, first] = f.messages();
-    within(first).getByRole('button', { name: /^Show in chat/ }).focus();
+    within(first).getByRole('button', { name: /, show in chat$/ }).focus();
     const focused = document.activeElement;
     const { publication, next } = f.replacement();
     const [row] = next.row_page.items;
@@ -940,7 +943,7 @@ it('adds a newer message to an open subject and keeps the focus on the one the c
 it.each(['back', 'account', 'report', 'reconnect', 'fan'])('discards the late words of an open subject after %s', async change => {
   const f = await openedFixture();
   try {
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     const late = Promise.withResolvers<Response>();
     const requests: RequestInit[] = [];
     f.readWords.mockImplementationOnce(init => { requests.push(init); return late.promise; });
@@ -1001,12 +1004,12 @@ it('keeps the rows and starts again from the first page when a continuation is r
   f.analyticsStore.setState({ publication: f.publication });
   try {
     f.render();
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     vi.useFakeTimers();
     fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
     await pass(1900);
     expect(subject('Ping')).toBeTruthy();
-    expect(screen.getByText('“Ping”')).toBeTruthy();
+    expect(screen.getByText('Ping me later')).toBeTruthy();
     expect(cursors).toEqual([null, 'next']);
     await pass(200);
     vi.useRealTimers();
@@ -1034,15 +1037,15 @@ it.each([
   fixture.analyticsStore.setState({ publication: fixture.publication });
   try {
     fixture.render();
-    const subjects = await screen.findByRole('region', { name: 'What this fan raised' });
-    expect(await within(subjects).findByText('“Ping”')).toBeTruthy();
+    const subjects = await screen.findByRole('region', { name: 'What you’ve talked about' });
+    expect(await within(subjects).findByText('Ping me later')).toBeTruthy();
     vi.useFakeTimers();
     if (status) fireEvent.click(within(subjects).getByRole('button', { name: 'Show more' }));
     else act(() => fixture.analyticsStore.setState({ publication: null }));
     await pass(0);
     expect(subjects.textContent).not.toMatch(/Ping|The later message/);
     if (status !== 503) expect(fixture.refresh).toHaveBeenCalled();
-    expect(within(subjects).queryByRole('button')).toBeNull();
+    expect(within(subjects).getAllByRole('button')).toEqual([hideCard()]);
     await pass(status === 403 ? 30_000 : 3000);
     expect(Boolean(screen.queryByRole('button', named('Ping')))).toBe(Boolean(status));
   } finally { vi.useRealTimers(); fixture.dispose(); }
@@ -1085,8 +1088,8 @@ it('reserves the subjects column and scrolling height across loading, empty and 
     expect(await screen.findByText('Nothing raised yet')).toBeTruthy();
     expectFixedArea();
     act(() => fixture.analyticsStore.setState({ publication: updated }));
-    expect(await findSubject('Ping ?2 ?times')).toBeTruthy();
-    expect(screen.getByText('“Ping”')).toBeTruthy();
+    expect(await findSubject('Ping, Raised 2 times, Alice, ')).toBeTruthy();
+    expect(screen.getByText('Ping me later')).toBeTruthy();
     expectFixedArea();
   } finally { fixture.dispose(); }
 });
@@ -1108,7 +1111,7 @@ it.each([
   fixture.analyticsStore.setState({ publication: fixture.publication });
   try {
     fixture.render();
-    expect((await screen.findByText(copy)).parentElement!.textContent).toBe('We can’t show what this fan raised' + copy);
+    expect((await screen.findByText(copy)).parentElement!.textContent).toBe('We can’t show what you’ve talked about' + copy);
     expect(screen.queryByText('Nothing raised yet')).toBeNull();
   } finally { fixture.dispose(); }
 });
@@ -1124,7 +1127,7 @@ it('clears displayed subjects and previews when the saved report expires without
   fixture.analyticsStore.setState({ publication: fixture.publication });
   try {
     fixture.render();
-    expect(await screen.findByText('“Ping”')).toBeTruthy();
+    expect(await screen.findByText('Ping me later')).toBeTruthy();
     await waitFor(() => {
       expect(document.body.textContent).not.toMatch(/Ping|The later message/);
       expect(read).toHaveBeenCalledTimes(2);
@@ -1150,7 +1153,7 @@ it.each([
     const stream = await screen.findByRole('region', { name: 'Alice' });
     expect(stream.parentElement?.children).toHaveLength(2);
     expect(container.querySelector('[data-reserved-region="inbox-insights"]')).toBeNull();
-    expect(screen.queryByRole('heading', { name: 'What this fan raised' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'What you’ve talked about' })).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
   } finally { fixture.dispose(); }
 });
@@ -1162,9 +1165,9 @@ it('shows unavailable readiness in the reserved report workspace without loading
   fixture.analyticsStore.setState({ publication: null, publicationStatus: 'unavailable' });
   try {
     const { container } = fixture.render(true);
-    const pane = await screen.findByRole('region', { name: 'What this fan raised' });
+    const pane = await screen.findByRole('region', { name: 'What you’ve talked about' });
     expect(pane.querySelectorAll('.MuiSkeleton-root')).toHaveLength(0);
-    expect(pane.textContent).toMatch(/^What this fan raisedNothing to show yet/);
+    expect(pane.textContent).toMatch(/^What you’ve talked aboutNothing to show yet/);
     expect(container.querySelector('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
   } finally { fixture.dispose(); }
 });
@@ -1177,7 +1180,7 @@ it('preserves the spaces in saved spellings', async () => {
   const [mention] = row.mentions;
   const label = 'Ping  pong';
   vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) =>
-    init?.method === 'POST' ? fixture.evidence(init, label) : Response.json({ ...fixture.saved,
+    init?.method === 'POST' ? fixture.evidence(init, label + ' match?') : Response.json({ ...fixture.saved,
       row_page: { ...fixture.saved.row_page, items: [{ ...row, label,
         mentions: [{ ...mention, literal_key: label, reference: { ...mention.reference, span: { start: 0, end: label.length } } }],
       }] },
@@ -1186,7 +1189,7 @@ it('preserves the spaces in saved spellings', async () => {
   try {
     fixture.render(true);
     const name = await screen.findByText('Ping pong');
-    expect(name.textContent).toBe(label);
+    expect(name.firstChild!.textContent).toBe(label);
     expect(getComputedStyle(name).whiteSpace).toBe('pre-wrap');
     fireEvent.click(name);
     const heading = screen.getByRole('heading', { name: 'Ping pong' });
@@ -1214,7 +1217,7 @@ function pendingWorkspaceAccess() {
 describe('inbox workspace hint', () => {
   const hint = workspaceHintKey(ACCOUNT_ID);
   const otherHint = workspaceHintKey('other-creator');
-  const column = () => screen.queryByRole('region', { name: 'What this fan raised' });
+  const column = () => screen.queryByRole('region', { name: 'What you’ve talked about' });
   const inboxList = () => within(screen.getByRole('list', { name: 'Conversation list' }))
     .getByRole('button', { name: /Conversation with Alice/u });
 
@@ -1234,7 +1237,7 @@ describe('inbox workspace hint', () => {
       expect(pane).toBeTruthy();
       await act(async () => { await Promise.resolve(); });
       expect(fetcher).toHaveBeenCalledOnce();
-      expect(screen.queryByRole('button', { name: 'What this fan raised' })).toBeNull();
+      expect([showCard(), hideCard()]).toEqual([null, null]);
       await act(async () => answer(false));
       expect(column()?.parentElement).toBeTruthy();
       expect(fetcher).toHaveBeenCalledOnce();
@@ -1253,8 +1256,10 @@ describe('inbox workspace hint', () => {
       expect(pane!.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
       expect(pane?.closest('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
       expect(fetcher).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/paid-insights'), expect.anything());
+      expect([showCard(), hideCard()]).toEqual([null, null]);
       await act(async () => answer(true));
       expect(column()).toBe(pane);
+      expect(hideCard()).not.toBeNull();
       expect(inboxList()).toBe(listItem);
     } finally { fixture.dispose(); }
   });
@@ -1267,11 +1272,10 @@ describe('inbox workspace hint', () => {
       fixture.renderCheckingAccess();
       const listItem = inboxList();
       expect(column()).toBeNull();
-      expect(screen.queryByRole('button', { name: 'What this fan raised' })).toBeNull();
+      expect(showCard()).toBeNull();
       await act(async () => answer(true));
       expect(column()).toBeNull();
-      const show = screen.getByRole('button', { name: 'What this fan raised' });
-      fireEvent.click(show);
+      fireEvent.click(showCard()!);
       expect(column()).not.toBeNull();
       expect(inboxList()).toBe(listItem);
       expect(localStorage.getItem(hint)).toBe('true');
@@ -1319,9 +1323,9 @@ describe('inbox workspace hint', () => {
       const rail = column()!.parentElement!;
       await act(async () => answer(false));
       expect(rail.isConnected).toBe(true);
-      expect(within(rail).getByRole('heading', { name: 'What this fan raised' })).toBeTruthy();
+      expect(within(rail).getByRole('heading', { name: 'What you’ve talked about' })).toBeTruthy();
       expect(column()?.textContent).toContain('It isn’t available for this account on this computer.');
-      expect(screen.queryByRole('button', { name: 'What this fan raised' })).toBeNull();
+      expect([showCard(), hideCard()]).toEqual([null, null]);
       expect(inboxList()).toBe(listItem);
       expect(localStorage.getItem(hint)).toBe('false');
     } finally { fixture.dispose(); }
@@ -1357,7 +1361,7 @@ it('keeps the list and an open subject while their words time out, and adds them
     await findSubject('Ping');
     vi.useFakeTimers();
     await pass(1000);
-    expect(subject('Ping').textContent).not.toContain('“');
+    expect(subject('Ping').textContent).not.toContain('me later');
     f.readWords.mockImplementationOnce(f.evidence);
     fireEvent.click(subject('Ping'));
     await pass(1000);
@@ -1377,10 +1381,41 @@ it('does not ask for a manual update while waiting for the fan report', async ()
   fixture.analyticsStore.setState({ publication: null, publicationStatus: 'pending' });
   try {
     fixture.render();
-    const pane = await screen.findByRole('region', { name: 'What this fan raised' });
-    expect(within(pane).queryByRole('button')).toBeNull();
+    const pane = await screen.findByRole('region', { name: 'What you’ve talked about' });
+    expect(within(pane).getAllByRole('button')).toEqual([hideCard()]);
     expect(within(pane).getByRole('status').className).not.toContain('noWrap');
   } finally { fixture.dispose(); }
+});
+
+it('has one button for the card where it acts, and hands the focus over', async () => {
+  const f = await openedFixture();
+  const words = () => screen.getAllByText('What you’ve talked about');
+  const close = () => {
+    fireEvent.click(hideCard()!);
+    expect(screen.queryByRole('region', { name: 'What you’ve talked about' })).toBeNull();
+    expect(document.activeElement).toBe(showCard());
+    expect(words()).toEqual([showCard()]);
+  };
+  const show = () => {
+    fireEvent.click(showCard()!);
+    expect(document.activeElement).toBe(hideCard());
+    expect(showCard()).toBeNull();
+  };
+  try {
+    await findSubject('Ping');
+    expect(document.activeElement).toBe(document.body);
+    close();
+    show();
+    expect(words()).toEqual([screen.getByRole('heading', { name: 'What you’ve talked about' })]);
+    const button = hideCard();
+    await f.open();
+    expect(hideCard()).toBe(button);
+    expect(screen.queryByText('What you’ve talked about')).toBeNull();
+    close();
+    show();
+    await waitFor(() => expect(f.messages()).toHaveLength(2));
+    expect(document.activeElement).toBe(hideCard());
+  } finally { f.dispose(); }
 });
 
 it('switches between Messages and Fan on narrow screens without stacking them', async () => {
@@ -1394,12 +1429,13 @@ it('switches between Messages and Fan on narrow screens without stacking them', 
     await act(async () => answer(true));
     const fan = screen.getByRole('button', { name: 'Fan' });
     expect(screen.getByRole('button', { name: 'Messages' }).getAttribute('aria-pressed')).toBe('true');
-    expect(screen.queryByRole('heading', { name: 'What this fan raised' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'What you’ve talked about' })).toBeNull();
     fireEvent.click(fan);
-    expect(screen.getByRole('heading', { name: 'What this fan raised' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'What you’ve talked about' })).toBeTruthy();
     expect(document.querySelector('[data-message-scroll]')?.closest('[hidden]')).toBeTruthy();
+    expect([showCard(), hideCard()]).toEqual([null, null]);
     fireEvent.click(screen.getByRole('button', { name: 'Messages' }));
-    expect(screen.queryByRole('heading', { name: 'What this fan raised' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'What you’ve talked about' })).toBeNull();
   } finally { fixture.dispose(); }
 });
 
@@ -1416,7 +1452,7 @@ it.each([false, true])('shows an opened message in its conversation and leads ba
     await f.open();
     await waitFor(() => expect(f.messages()).toHaveLength(2));
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(900);
-    fireEvent.click(within(f.messages()[1]).getByRole('button', { name: /^Show in chat, 10 Jul/ }));
+    fireEvent.click(within(f.messages()[1]).getByRole('button', { name: /^10 Jul, .*, show in chat$/ }));
     const row = document.querySelector<HTMLElement>('[data-message-id="synthetic"]')!;
     const marks = () => [...document.querySelectorAll('[data-message-scroll] mark')].map(item => item.textContent);
     expect(marks()).toEqual(['Ping']);
@@ -1444,7 +1480,7 @@ it.each([[503, true], [404, false]])('after a generic %i for the words of the fi
     fixture.render();
     await act(async () => refuse.resolve(Response.json({}, { status })));
     await waitFor(() => expect(fixture.refresh).toHaveBeenCalledTimes(stays ? 0 : 1));
-    if (stays) expect(subject('Ping').textContent).not.toContain('“');
+    if (stays) expect(subject('Ping').textContent).not.toContain('me later');
     else expect(screen.queryByRole('button', named('Ping'))).toBeNull();
   } finally { fixture.dispose(); }
 });
@@ -1532,7 +1568,7 @@ it('keeps the toggle above the scrolling fan pane', async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
     const header = screen.getByRole('group', { name: 'Conversation view' }).parentElement!.parentElement!;
     expect(getComputedStyle(header).flexShrink).toBe('0');
-    expect(getComputedStyle(screen.getByRole('region', { name: 'What this fan raised' })).flexGrow).toBe('1');
+    expect(getComputedStyle(screen.getByRole('region', { name: 'What you’ve talked about' })).flexGrow).toBe('1');
   } finally { f.dispose(); }
 });
 
@@ -1576,7 +1612,7 @@ async function pendingFanReplacement(empty = false, expires = false) {
   f.analyticsStore.setState({ publication: f.publication });
   return { ...f, signal: () => signal, finish: () => release(), replace: async () => {
     f.render();
-    await screen.findByText(empty ? 'Nothing raised yet' : '“Ping”');
+    await screen.findByText(empty ? 'Nothing raised yet' : 'Ping me later');
     act(() => f.analyticsStore.setState({ publication: next }));
     await waitFor(() => expect(signal).toBeDefined());
   } };
@@ -1586,10 +1622,10 @@ it.each([false, true])('keeps previous fan results during replacement with empty
   const f = await pendingFanReplacement(empty);
   try {
     await f.replace();
-    const previous = screen.getByText(empty ? 'Nothing raised yet' : '“Ping”');
+    const previous = screen.getByText(empty ? 'Nothing raised yet' : 'Ping me later');
     expect(getComputedStyle(previous).visibility).toBe('visible');
     expect(Boolean(screen.queryByRole('button', named('Ping')))).toBe(!empty);
-    expect(screen.queryByText('Finding what this fan raised…')).toBeNull();
+    expect(screen.queryByText('Finding subjects…')).toBeNull();
     await act(async () => f.finish());
     expect(getComputedStyle(await screen.findByText('Nothing raised yet')).visibility).toBe('visible');
   } finally { f.dispose(); }
@@ -1675,7 +1711,7 @@ it('keeps the viewport and an open subject across a same-session renewal and rec
   f.analyticsStore.setState({ publication: f.publication, publicationStatus: 'available' });
   try {
     f.render();
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     fireEvent.click(subject('Ping'));
     await screen.findByRole('heading', { name: 'Ping' });
     const pane = document.querySelector<HTMLElement>('[data-reserved-region="conversation-subjects-content"]')!;
@@ -1714,7 +1750,7 @@ it.each(['the list', 'an open subject'])('says in %s what is coming while the me
   const heard = announcements();
   try {
     f.render();
-    await screen.findByText('“Ping”');
+    await screen.findByText('Ping me later');
     subject('Ping').focus();
     if (place === 'an open subject') {
       fireEvent.click(subject('Ping'));
@@ -1730,14 +1766,14 @@ it.each(['the list', 'an open subject'])('says in %s what is coming while the me
     expect(slot.textContent).toBe('');
     expect(document.activeElement).toBe(screen.getByRole('group', { name: 'Updating' }));
     expect(document.activeElement).toBe(slot);
-    await longGap('Finding what this fan raised…', heard.said);
+    await longGap('Finding subjects…', heard.said);
     act(() => { publish('ready'); });
     await pass(1000);
     vi.useRealTimers();
     expect(document.body.textContent).toContain('Ping');
     expect(document.activeElement?.textContent).toBe(focused);
     expect(screen.queryByRole('group', { name: 'Updating' })).toBeNull();
-    expect(document.body.textContent).not.toContain('Finding what this fan raised…');
+    expect(document.body.textContent).not.toContain('Finding subjects…');
     expect(heard.said).toHaveLength(1);
   } finally { vi.useRealTimers(); heard.stop(); f.dispose(); stop(); }
 });
@@ -1762,7 +1798,7 @@ async function removalFixture() {
   });
   report('ready');
   renderInbox(f.store, apiFor({ alice: page('alice', []), carol: page('carol', []) }), true);
-  await screen.findByText('“Ping”');
+  await screen.findByText('Ping me later');
   fireEvent.click(subject('Ping'));
   await waitFor(() => expect(document.querySelectorAll('[data-mention]')).toHaveLength(2));
   await act(async () => new Promise(resolve => setTimeout(resolve, 500)));
@@ -1813,17 +1849,43 @@ it.each([
   const f = await removalFixture();
   try {
     vi.useFakeTimers();
+    const close = hideCard()!;
+    act(() => close.focus());
     f.refuse();
     f.report('starting', removed);
     f.gone();
     for (let second = 0; second < 20; second++) { await pass(1000); f.gone(); }
-    expect(document.body.textContent).toContain('Finding what this fan raised…');
+    expect(document.body.textContent).toContain('Finding subjects…');
     expect(document.body.textContent).not.toMatch(/couldn’t/);
     f.answer();
     f.report('ready');
     await pass(1000);
     vi.useRealTimers();
     await f.back();
+    expect(document.activeElement).toBe(close);
+  } finally { f.dispose(); }
+});
+
+it('clears the words of both sides in the list for a removal, and only what is left comes back', async () => {
+  const f = await removalFixture();
+  try {
+    const [newest, { next }] = f.saved.row_page.items[0].mentions;
+    newest.next = { state: 'found', reference: { ...next.reference!, sent_at: AS_OF } };
+    f.report('starting', { alice: 1 });
+    fireEvent.click(await screen.findByRole('button', { name: 'All subjects' }));
+    await screen.findByText('Ping me later');
+    expect(screen.getByText('The later message.')).toBeTruthy();
+    expect(screen.getByText(/^You wrote next/)).toBeTruthy();
+    f.refuse();
+    f.report('starting', { alice: 2 });
+    f.gone();
+    expect(screen.queryByText(/^You wrote next/)).toBeNull();
+    newest.next = { state: 'unreadable', reference: null };
+    f.answer();
+    f.report('ready');
+    await screen.findByText('Ping me later');
+    expect(screen.queryByText('The later message.')).toBeNull();
+    expect(screen.queryByText(/^You wrote next/)).toBeNull();
   } finally { f.dispose(); }
 });
 
@@ -1930,7 +1992,7 @@ it.each([[undefined, 'Quit the app from its tray icon, then open it to try again
 
 it('names the fan’s subjects, not a report, and keeps trying by itself when the card can’t open them', async () => {
   const f = await reviewedSubjectsFixture();
-  const words = 'We can’t show what this fan raised';
+  const words = 'We can’t show what you’ve talked about';
   const read = vi.fn(async (): Promise<Response> => new Response(null, { status: 500 }));
   vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => init?.method === 'POST' ? f.evidence(init) : read());
   f.analyticsStore.setState({ publication: f.publication, publicationStatus: 'available' });

@@ -227,6 +227,4 @@ class ConversationSubjectsReport(QuestionRecord):
     conversations: Annotated[tuple[SourceId, ...], Field(min_length=1)]
     # Only the first page of the subjects has it.
     reading: ConversationReading | None
-    # The subject with the highest count, when only one has it.
-    most_raised: SubjectId | None
     row_page: ReportPageWithoutTotal[ConversationSubject]

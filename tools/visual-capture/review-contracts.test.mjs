@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertStateHierarchy, contrastAgainst, near } from './review-contracts.mjs';
+import { contrastAgainst } from './appearance-contracts.mjs';
+import { assertStateHierarchy, near } from './review-contracts.mjs';
 
 const paper = [255, 255, 255, 1];
 const rest = { fill: [0, 0, 0, 0], ink: [110, 110, 110, 1] };

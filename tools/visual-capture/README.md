@@ -39,7 +39,7 @@ node tools/visual-capture/ci/sentinels.mjs
 
 The sentinel uses the actual pinned Playwright package with synthetic metadata and progress probes. It does not use application profiles or live data. Run it under the shared-workstation guard with the other browser-related checks.
 
-The manifest records the source revision, ordinary fold/full captures, diagnostic captures and failures. Existing viewport, overflow, clipping and interaction assertions remain active. Numeric checks require the bundled font to load, keep headings in Inter, preserve the dashboard scale break and align desktop number baselines.
+The manifest records the source revision, ordinary fold/full captures, diagnostic captures and failures. Existing viewport, overflow, clipping and interaction assertions remain active. Numeric checks require the bundled font to load, keep headings in Inter, preserve the dashboard scale break and align desktop number baselines. In the fan card, no words of the interface may stand twice, and every text and icon keeps a contrast of 4.5:1 under the pointer and while pressed.
 
 Native onboarding uses the current three-stage desktop renderer. Its DOM contracts cover loading, disconnected recovery, uncertain operations, accepted account connection and automatic dashboard continuation without a recovery-package form. Browser setup capture retains the current extension renderer, including unavailable runtime, reauthorization and pairing states. The removed browser provisioning page is not a registered capture surface. Native authentication and operation recovery remain covered by the frontend onboarding client tests; these DOM contracts do not establish installed-product qualification.
 

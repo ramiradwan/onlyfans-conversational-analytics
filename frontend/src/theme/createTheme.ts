@@ -199,7 +199,8 @@ export const theme = createTheme({
       },
     },
     MuiButton: {
-      defaultProps: { disableElevation: true },
+      // The focus ring replaces MUI's animated grey keyboard ripple.
+      defaultProps: { disableElevation: true, disableFocusRipple: true },
       styleOverrides: {
         root: ({ theme }: { theme: Theme }) => ({
           borderRadius: `${componentTokens.MuiButton.borderRadius}px`,
@@ -403,6 +404,8 @@ export const theme = createTheme({
       },
     },
     MuiToggleButton: {
+      // The focus ring replaces MUI's animated grey keyboard ripple.
+      defaultProps: { disableFocusRipple: true },
       styleOverrides: {
         root: ({ theme }: { theme: Theme }) => ({
           ...theme.typography.caption,
