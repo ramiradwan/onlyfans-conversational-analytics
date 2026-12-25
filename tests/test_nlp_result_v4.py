@@ -4,6 +4,7 @@ import math
 import sqlite3
 import warnings
 from contextlib import closing
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,47 @@ def test_v4_refuses_wrong_profile_digest():
         v2.read_record(json.dumps(document).encode(), profile=record.profile)
     with pytest.raises(NlpBoundaryError, match="nlp_profile_mismatch"):
         v2.read_record(encoded, profile=wrong_profile)
+
+
+def test_checked_profile_reads_only_its_own_records():
+    record = legacy_record("v3", "mentions")
+    frame = v2.encode_record(record, reference_profile=True)
+    checked = profiles.CheckedProfile(profiles.canonical_bytes(record.profile))
+    resolved = v2.read_record(frame, profile=checked)
+    assert resolved == record and resolved.profile is checked.profile
+    with pytest.raises(NlpBoundaryError, match="nlp_profile_mismatch"):
+        v2.read_record(frame, profile=profiles.CheckedProfile(fixture("v3", "joint-profile")))
+    other = record.profile.model_copy(update={"revision": "another"})
+    with pytest.raises(ValueError, match="record provenance mismatch"):
+        type(resolved).model_validate({**dict(resolved), "profile": other}, context=checked)
+
+
+def test_checked_profile_cannot_be_changed_or_assembled():
+    checked = profiles.CheckedProfile(fixture("v3", "mentions-profile"))
+    other = profiles.CheckedProfile(fixture("v3", "joint-profile"))
+    with pytest.raises(FrozenInstanceError):
+        checked.profile = other.profile
+    with pytest.raises(TypeError):
+        checked.components["component.1"] = "0" * 64
+    with pytest.raises(TypeError):
+        profiles.CheckedProfile(profile=checked.profile, digest=other.digest, components=other.components)
+
+    class Subclass(profiles.CheckedProfile):
+        pass
+
+    frame = v2.encode_record(legacy_record("v3", "mentions"), reference_profile=True)
+    with pytest.raises(NlpBoundaryError, match="nlp_invalid_profile"):
+        v2.read_record(frame, profile=Subclass(fixture("v3", "mentions-profile")))
+
+
+@pytest.mark.parametrize("raw", [b"\\ud800", b"\xed\xa0\x80"], ids=["escaped", "encoded"])
+def test_checked_profile_refuses_invalid_unicode(raw):
+    document = json.loads(fixture("v3", "mentions-profile"))
+    document["revision"] = "REPLACED"
+    frame = json.dumps(document).encode()
+    assert profiles.CheckedProfile(frame).profile.revision == "REPLACED"
+    with pytest.raises(ValueError):
+        profiles.CheckedProfile(frame.replace(b"REPLACED", raw))
 
 
 @pytest.mark.parametrize("operation", ["read", "encode"])
@@ -184,8 +226,9 @@ def test_v4_resolves_through_legacy_family_validation(version, family, fault):
     elif fault == "source_binding":
         document["tasks"][0]["source"]["source_version"] = "0" * 64
 
-    with pytest.raises(NlpBoundaryError, match="nlp_invalid_record"):
-        v2.read_record(json.dumps(document).encode(), profile=record.profile)
+    for profile in (record.profile, profiles.CheckedProfile(profiles.canonical_bytes(record.profile))):
+        with pytest.raises(NlpBoundaryError, match="nlp_invalid_record"):
+            v2.read_record(json.dumps(document).encode(), profile=profile)
     document.pop("profile_sha256")
     document.update(schema_version=record.schema_version, profile=record.profile.model_dump(mode="json"))
     with pytest.raises(NlpBoundaryError, match="nlp_invalid_record"):

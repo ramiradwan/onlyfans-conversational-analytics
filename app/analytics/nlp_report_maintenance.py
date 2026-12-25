@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from app.analytics import nlp_findings_store as storage, nlp_literals
 from app.analytics.canonical_source import REPORT_EVIDENCE_RECORD_COST, read_report_evidence
+from app.analytics.database import generation_retirement_cache
 from app.analytics.errors import ProjectionStorageUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
@@ -178,7 +179,7 @@ def effective_selection(connection, account_id, installation, *, capsule=False):
     return (version, 'selected', row['enrollment_id'], row['profile_sha256'], owner), row
 
 
-def selected_profile(c, account_id, selection, row, profiles):
+def selected_profile(c, account_id, selection, row, profiles, reader=None):
     if selection[1] != 'selected':
         return None, None, 'not_prepared', None
     recovery = None
@@ -194,7 +195,7 @@ def selected_profile(c, account_id, selection, row, profiles):
         except (TypeError, KeyError, ValueError):
             raise ReportMaintenanceRefused('report_selection_unavailable') from None
         scope = account_id, selection[4], recovery['organization']
-        reader = ResultReader(c)
+        reader = reader or ResultReader(c)
         for contribution_id, manifest_sha256 in refs:
             origin = reader.locate(contribution_id)
             if origin is None:
@@ -208,7 +209,7 @@ def selected_profile(c, account_id, selection, row, profiles):
             if origin.proof is not None:
                 if origin_scope(origin.proof.spec) != scope or origin.proof.seal.profile_sha256 != row['profile_sha256']:
                     raise ReportMaintenanceRefused('report_selection_unavailable')
-                return origin.proof.profile, scope, None, recovery
+                return origin.proof.checked.profile, scope, None, recovery
             spec = origin.spec
             if spec is None or spec.organization_id != scope[2] or origin.job['state'] != 'committed':
                 raise ReportMaintenanceRefused('report_selection_unavailable')
@@ -550,7 +551,9 @@ class ReportMaintenance:
                                       "AND consumer='findings' AND scope_kind='account' AND scope_key='*'",
                                       (account_id,)).fetchone()
             selection, row = effective_selection(c, account_id, pair[2], capsule=True)
-            profile, scope, unavailable, recovery = selected_profile(c, account_id, selection, row, self._profiles)
+            # One reader checks each profile document once for every result of the run.
+            reader = ResultReader(c)
+            profile, scope, unavailable, recovery = selected_profile(c, account_id, selection, row, self._profiles, reader)
             reconstruct = (lost or moved or account_scope is not None
                 or (state['selection_version'], state['selection_state'], state['enrollment_id'],
                     state['profile_sha256'], state['selection_installation_id']) != selection
@@ -576,7 +579,7 @@ class ReportMaintenance:
                                   set(messages), set(conversations), tasks, set(), {}, {},
                                   ReconstructionBudget(self._check_cancelled, recovery=recovery is not None), recovery, {})
                 if profile is not None:
-                    capture.prepared = self._rebuild_rows(c, account_id, capture)
+                    capture.prepared = self._rebuild_rows(c, account_id, capture, reader)
                 return capture
 
             budget = QuestionBudget(QuestionLimits(max_records=INCREMENTAL_RECORD_LIMIT, wall_clock_ms=30_000),
@@ -588,9 +591,9 @@ class ReportMaintenance:
                 participants.update(fans)
             related = {}
             if recovery is not None and live:
-                children, related = self._recovery_children(c, account_id, recovery, live, budget, False)
+                children, related = self._recovery_children(c, account_id, recovery, live, budget, False, reader)
             else:
-                children = self._children(c, selection[2], live, budget) if live else {}
+                children = self._children(c, selection[2], live, budget, reader) if live else {}
         return Capture(cut, heads, dirty, complete, reconstruct, pair, selection, scope, availability,
                        set(messages), set(conversations), tasks, participants, live, children, budget, recovery, related)
 
@@ -622,9 +625,9 @@ class ReportMaintenance:
         return ({message: item for (_, message), (item, _) in results.items()},
                 {message for (_, message), (_, participant) in results.items() if participant})
 
-    def _rebuild_rows(self, c, account, capture):
+    def _rebuild_rows(self, c, account, capture, reader):
         """Keep one page of canonical messages and the derived publication payload."""
-        recovered = self._rebuild_recovered(c, account, capture) if capture.recovery is not None else {}
+        recovered = self._rebuild_recovered(c, account, capture, reader) if capture.recovery is not None else {}
         ref = account_ref(account)
         sources, findings, record_bytes = [], [], 0
         for chunk in _chunks(c.execute('SELECT message_id,chat_id FROM account_messages '
@@ -634,7 +637,7 @@ class ReportMaintenance:
             if not capture.live:
                 continue
             if capture.recovery is None:
-                capture.children = self._children(c, capture.selection[2], capture.live, capture.budget)
+                capture.children = self._children(c, capture.selection[2], capture.live, capture.budget, reader)
             batch, hits = self._derive_rows(ref, capture, recovered=recovered)
             if len(sources) + len(batch) > storage.MAX_LOCATORS:
                 raise ReportMaintenanceRefused('report_locator_storage_limit')
@@ -646,11 +649,11 @@ class ReportMaintenance:
         capture.live, capture.children, capture.participants = {}, {}, set()
         return sources, findings
 
-    def _rebuild_recovered(self, c, account, capture):
+    def _rebuild_recovered(self, c, account, capture, reader):
         records, guard = {}, ContributionSourceGuard()
         for origin in sorted(capture.recovery['references']):
             recovery = dict(capture.recovery, references=(origin,))
-            children, _ = self._recovery_children(c, account, recovery, {}, capture.budget, True)
+            children, _ = self._recovery_children(c, account, recovery, {}, capture.budget, True, reader)
             for child in children.values():
                 live = {}
                 locations = ((message, chat) for chat, message in child.result.locations)
@@ -661,12 +664,12 @@ class ReportMaintenance:
         return records
 
     @staticmethod
-    def _children(c, enrollment_id, live, budget, *, include_retired=False):
+    def _children(c, enrollment_id, live, budget, reader=None, *, include_retired=False):
         enrollment = c.execute('SELECT meaning FROM text_analysis_enrollments WHERE enrollment_id=?',
                                (enrollment_id,)).fetchone()
         parameters = _load(EnrollmentIntent, enrollment[0]).parameters
         children = {}
-        reader = ResultReader(c)
+        reader = reader or ResultReader(c)
         for chunk in _chunks(live):
             slots = []
             for message_id in chunk:
@@ -687,10 +690,10 @@ class ReportMaintenance:
         return children
 
     @staticmethod
-    def _recovery_children(c, account, recovery, live, budget, reconstruct):
+    def _recovery_children(c, account, recovery, live, budget, reconstruct, reader=None):
         # Read all siblings of every touched pin before publishing any member.
         pins = dict(recovery['references'])
-        reader = ResultReader(c)
+        reader = reader or ResultReader(c)
         touched = set()
         if not reconstruct:
             for chunk in _chunks(live):
@@ -862,7 +865,7 @@ class ReportMaintenance:
         with self._store() as store:
             if store is None:
                 raise ReportMaintenanceRefused('report_store_unavailable')
-            with store.database.transaction() as f:
+            with store.database.transaction() as f, generation_retirement_cache(f):
                 if self._store_and_erasure(f, ref) != (store_id, erasure):
                     raise ReportMaintenanceRefused('report_state_changed')
                 current = f.execute('SELECT publication_id,publication_revision FROM nlp_report_state '
