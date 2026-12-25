@@ -1,4 +1,5 @@
 import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -95,9 +96,7 @@ describe('Conversation questions', () => {
     expect(screen.getByText('No later reply')).toBeTruthy();
   });
   it('shows startup first and then explains that the app is connecting', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', findings: 'starting', analytics: 'starting' })));
-    let stop!: () => void;
-    await act(async () => { stop = startReadiness(vi.fn()); });
+    const stop = startWith({ inbox: 'starting', findings: 'starting', analytics: 'starting' });
     try {
       setup();
       act(() => controller.actions.setContext({ ...context(), connection: 'connecting', readModelState: 'loading' }));
@@ -299,9 +298,8 @@ it('announces the store for the current conversation read phase', async () => {
   await run();
   fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
   fireEvent.click(await screen.findByRole('button', { name: 'Open conversation' }));
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'starting', findings: 'unavailable', analytics: 'unavailable' })));
   let stop!: () => void;
-  await act(async () => { stop = startReadiness(vi.fn()); });
+  act(() => { stop = startWith({ inbox: 'starting', findings: 'unavailable', analytics: 'unavailable' }); });
   try {
     const dialog = within(screen.getByRole('dialog'));
     expect(dialog.getByText(/couldn’t open your analytics/)).toBeTruthy();

@@ -17,7 +17,7 @@ def require_activated_runtime() -> None:
         )
 
 
-async def admit_bridge_socket(websocket: WebSocket) -> bool:
+async def admit_companion_socket(websocket: WebSocket) -> bool:
     from app.bootstrap import StoreUnavailable, bridge_store
 
     try:

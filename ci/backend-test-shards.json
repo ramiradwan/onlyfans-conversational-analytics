@@ -299,6 +299,7 @@
     "tests/test_authoritative_pair.py": 4,
     "tests/test_bootstrap_status.py": 1,
     "tests/test_bounded_publication.py": 3,
+    "tests/test_bridge_during_startup.py": 1,
     "tests/test_build_extension_identity.py": 3,
     "tests/test_build_windows.py": 1,
     "tests/test_canonical_change_record.py": 2,

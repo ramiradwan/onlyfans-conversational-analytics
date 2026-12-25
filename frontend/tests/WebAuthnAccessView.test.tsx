@@ -104,15 +104,17 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     constructor(path: string) { expect(path).toBe('/api/v1/saved-data/session/events'); }
     addEventListener(name: string, receive: EventListener) {
       events.addEventListener(name, receive);
-      queueMicrotask(() => events.dispatchEvent(archiveFrame('a')));
+      if (name === 'access') queueMicrotask(() => events.dispatchEvent(archiveFrame('a')));
     }
     close = close;
   });
   let opening = action === 'startup';
   let metrics = 0;
+  const opened = () => act(async () => { events.dispatchEvent(new MessageEvent('stores', { data: '{}' })); });
   const request = vi.fn(async (path: string) => {
     if (path.endsWith('/metrics')) {
       if (++metrics === 1) return Response.json({ detail: { availability: 'building' } }, { status: 503 });
+      if (metrics === 2) return Response.json({ detail: { availability: 'error' } }, { status: 503, headers: { 'Retry-After': '5' } });
       return Response.json({ creator_metrics: { conversation_count: 2, message_count: 3, inbound_message_count: 2, outbound_message_count: 1 } });
     }
     if (opening && path.endsWith('/view')) {
@@ -135,13 +137,22 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: true })}</script>
     <SavedDataView />
   </ThemeProvider>);
-  if (action === 'startup') expect(await screen.findByText('Opening your inbox…')).toBeTruthy();
-  expect(await screen.findByText('A saved message', {}, { timeout: 3000 })).toBeTruthy();
+  if (action === 'startup') {
+    expect(await screen.findByText('Opening your inbox…')).toBeTruthy();
+    // One line says why the page waits, and the other one keeps its place.
+    expect(getComputedStyle(screen.getByText('Opening your saved data…')).visibility).toBe('hidden');
+    await opened();
+  }
+  expect(await screen.findByText('A saved message')).toBeTruthy();
   if (action === 'startup') {
     fireEvent.click(screen.getByRole('button', { name: 'View saved metrics' }));
     expect(await screen.findByText('Getting your analytics ready…')).toBeTruthy();
-    expect(await screen.findByText('Messages: 3', {}, { timeout: 3000 })).toBeTruthy();
-    expect(metrics).toBe(2);
+    await opened();
+    // The program tries again by itself, so the line asks for nothing.
+    expect(await screen.findByText('We couldn’t open your analytics. The app keeps trying.')).toBeTruthy();
+    await opened();
+    expect(await screen.findByText('Messages: 3')).toBeTruthy();
+    expect(metrics).toBe(3);
   }
   await waitFor(() => expect(subscribe).toHaveBeenCalledWith('access', expect.any(Function)));
   if (action === 'Lock saved data') {
@@ -873,11 +884,19 @@ it.each(['second', 'unavailable', 'denied', 'lock'] as const)('ends a saved dele
 
 async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 'second' | 'unavailable' | 'denied' | 'lock') {
   nativeOpen(true);
+  const events = new EventTarget();
   vi.stubGlobal('EventSource', class {
-    addEventListener(_name: string, receive: EventListener) { queueMicrotask(() => receive(archiveFrame('a'))); }
+    addEventListener(name: string, receive: EventListener) {
+      events.addEventListener(name, receive);
+      if (name === 'access') queueMicrotask(() => receive(archiveFrame('a')));
+    }
     close() {}
   });
   let state = 'ready';
+  const push = (next: string) => {
+    state = next;
+    events.dispatchEvent(new MessageEvent('stores', { data: '{}' }));
+  };
   const writes: string[] = [];
   const failure = (detail: string) => Response.json({ detail }, { status: 503 });
   const request = vi.fn(async (path: string) => {
@@ -917,7 +936,7 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
   if (mode === 'recover' || mode === 'wait') {
     expect(writes).toHaveLength(0);
     expect(screen.getByText('Opening your inbox…')).toBeTruthy();
-    state = 'ready';
+    push('ready');
     await advance(1000);
   }
   expect(writes).toHaveLength(1);
@@ -926,12 +945,12 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
     expect(screen.getByRole('button', { name: 'Delete saved data' })).toHaveProperty('disabled', true);
   }
   if (mode === 'lock') fireEvent.click(screen.getByRole('button', { name: 'Lock saved data' }));
-  state = mode === 'unavailable' ? 'storage_unavailable' : 'ready';
+  push(mode === 'unavailable' ? 'storage_unavailable' : 'ready');
   await advance(1000);
   if (mode === 'unavailable') expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
   if (mode === 'recover' || mode === 'wait') expect(screen.getByText(kind === 'single' ? 'Message deleted.' : 'Saved data deleted.')).toBeTruthy();
   if (mode === 'second') expect(screen.queryByText('Opening your inbox…')).toBeNull();
-  state = 'ready';
+  push('ready');
   await advance(30000);
   expect(writes).toHaveLength(mode === 'recover' || mode === 'second' ? 2 : 1);
   expect(new Set(writes).size).toBe(1);
@@ -967,14 +986,14 @@ function archiveFrame(version: string) {
   return new MessageEvent('access', { data: JSON.stringify({ access: 'available', revision: version.repeat(64) }) });
 }
 
-it.each([true, false])('tracks committed archive changes only under current access with watcher %s', async watched => {
+it.each([true, false])('tracks committed archive changes only under current access with an account passkey: %s', async passkey => {
   nativeOpen(true);
   let dispatch!: (data: string) => void, disconnect!: () => void;
   vi.stubGlobal('EventSource', class {
     constructor() { disconnect = () => this.onerror(); }
     onerror = () => {};
-    addEventListener(_name: string, receive: (event: MessageEvent) => void) {
-      dispatch = data => receive(new MessageEvent('access', { data }));
+    addEventListener(name: string, receive: (event: MessageEvent) => void) {
+      if (name === 'access') dispatch = data => receive(new MessageEvent('access', { data }));
     }
     close() {}
   });
@@ -990,25 +1009,21 @@ it.each([true, false])('tracks committed archive changes only under current acce
   });
   vi.stubGlobal('fetch', fetcher);
   render(<ThemeProvider theme={theme}>
-    <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: watched })}</script>
+    <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: passkey })}</script>
     <SavedDataView />
   </ThemeProvider>);
-  if (watched) {
-    await waitFor(() => expect(dispatch).toBeTypeOf('function'));
-    expect(screen.getByText('Opening your saved data…')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Lock saved data' })).toBeNull();
-    expect(screen.queryByText(/Use your passkey to open/)).toBeNull();
-    expect(screen.queryByText('Example row')).toBeNull();
-    act(() => dispatch(archiveFrame('a').data));
-  }
+  await waitFor(() => expect(dispatch).toBeTypeOf('function'));
+  expect(getComputedStyle(screen.getByText('Opening your saved data…')).visibility).toBe('visible');
+  expect(screen.queryByRole('button', { name: 'Lock saved data' })).toBeNull();
+  expect(screen.queryByText(/Use your passkey to open/)).toBeNull();
+  expect(screen.queryByText('Example row')).toBeNull();
+  act(() => dispatch(archiveFrame('a').data));
   await screen.findByText('Example row');
   present = false;
-  if (watched) act(() => dispatch(archiveFrame('b').data));
-  else fireEvent.focus(window);
+  act(() => dispatch(archiveFrame('b').data));
   await waitFor(() => expect(screen.queryByText('Example row')).toBeNull());
   expect(screen.getByRole('button', { name: 'Lock saved data' })).toBeTruthy();
-  if (watched) act(() => disconnect());
-  else fireEvent(window, new Event('pagehide'));
+  act(() => disconnect());
   await screen.findByRole('button', { name: 'Unlock saved data' });
   expect(fetcher.mock.calls.filter(([p]) => p.endsWith('/login/begin'))).toHaveLength(1);
   expect(fetcher.mock.calls.filter(([p]) => p.endsWith('/view'))).toHaveLength(2);
@@ -1046,6 +1061,14 @@ it('does not refresh the sign-in behind hidden controls while fonts load', async
 
 it('keeps archive pages on an equal repair and clears results before showing a deleted archive', async () => {
   nativeOpen(true);
+  const events = new EventTarget();
+  vi.stubGlobal('EventSource', class {
+    addEventListener(name: string, receive: EventListener) {
+      events.addEventListener(name, receive);
+      if (name === 'access') queueMicrotask(() => receive(archiveFrame('a')));
+    }
+    close() {}
+  });
   let present = true;
   const fetcher = vi.fn(async (path: string) => {
     if (path.endsWith('/available')) return Response.json({ available: true });
@@ -1074,10 +1097,10 @@ it('keeps archive pages on an equal repair and clears results before showing a d
   await screen.findByLabelText('Saved analysis result');
   fireEvent.click(screen.getByText('View saved metrics'));
   await screen.findByRole('region', { name: 'Saved metrics' });
-  await act(async () => { fireEvent.focus(window); });
+  await act(async () => { events.dispatchEvent(archiveFrame('a')); });
   expect.soft(screen.queryByText('Older row')).toBeTruthy();
   present = false;
-  fireEvent.focus(window);
+  await act(async () => { events.dispatchEvent(archiveFrame('b')); });
   await screen.findByText('Deleting saved data…');
   for (const name of ['Finish deletion', 'Export saved data', 'View saved metrics', 'Export saved metrics', 'Show saved results']) {
     expect(screen.queryByRole('button', { name })).toBeNull();

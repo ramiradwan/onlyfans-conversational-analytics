@@ -1,4 +1,4 @@
-import { startReadiness } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -730,8 +730,7 @@ it('shows inbox unavailability on a refused history change without uncertain rec
   const get = vi.fn(async () => running);
   const api = createHistorySettingsApi({ getCsrfToken: () => 'sample', fetch: async () =>
     Response.json({ detail: 'storage_unavailable' }, { status: 503 }) });
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     render(<ThemeProvider theme={theme}><SettingsView api={{ ...api, get }} /></ThemeProvider>);
     const toggle = await screen.findByRole('switch', { name: 'Add older messages' });

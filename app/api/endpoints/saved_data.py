@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
+from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -16,7 +18,7 @@ from app.api.endpoints.webauthn import (
     LoginFinishRequest, _validated_finish_body, authentication_store, webauthn_service,
 )
 from app.api.security import verify_same_origin
-from app.bootstrap import transport_manager
+from app.bootstrap import canonical_store, transport_manager
 from app.core.config import settings
 from app.onboarding.admission import AdmissionRefused
 from app.onboarding.admission_routes import GENERATION, authorize_desktop_passkey
@@ -90,10 +92,12 @@ def _archive_head(db, account):
 
 @router.get("/session/events")
 def saved_session_events(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store)):
-    """Observe only the currently open archive."""
+    """Observe only the currently open archive. It has no head until its store is open."""
     from app.api.endpoints.webauthn import AccessEventResponse, access_streams
+    from app.persistence.database import LocalSQLite
     token = request.cookies.get(COOKIE, "")
-    database = transport_manager.canonical_database
+    opened = canonical_store.readiness() == "ready"
+    path = transport_manager.canonical_database.path if opened else settings.canonical_database_path
 
     def read():
         if not _sessions.is_open(token):
@@ -102,10 +106,13 @@ def saved_session_events(request: Request, store: SQLiteAuthenticationStore = De
             owner = _access_owner(request, store, connection)
             if owner is None or not _sessions.is_open(token, owner):
                 return ("locked",)
-            with database.read_snapshot() as db:
+            if canonical_store.readiness() != "ready":
+                return "available", ()
+            with transport_manager.canonical_database.read_snapshot() as db:
                 return "available", _archive_head(db, owner.creator_account_id)
 
-    return AccessEventResponse(access_streams(request.app), read, database, lambda: None, archive=True)
+    observed = SimpleNamespace(observe_commits=partial(LocalSQLite.observe_path, path))
+    return AccessEventResponse(access_streams(request.app), read, observed, lambda: None, archive=True)
 
 
 def start_account_passkey_withdrawals(application) -> None:

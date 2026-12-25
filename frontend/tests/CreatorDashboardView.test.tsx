@@ -1,4 +1,5 @@
-import { recheck, startReadiness } from '../src/services/startupReadiness';
+import { recheck } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -1195,8 +1196,7 @@ describe('CreatorDashboardView', () => {
 });
 
 it('hides the dashboard snapshot in place while the inbox returns to starting', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     const view = await renderDashboard(readyStore());
     const overview = screen.getByRole('region', { name: 'Overview' });
@@ -1213,8 +1213,7 @@ it('hides the dashboard snapshot in place while the inbox returns to starting', 
 });
 
 it('overlays the zero activity dashboard without moving its empty card', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     const store = readyStore({ ...snapshot({ analyticsView: analytics([0, 0, 0, 0]) }), conversations: [] });
     store.setAgent({ ...store.getState().agent!, browser: COLLECTION_ON });

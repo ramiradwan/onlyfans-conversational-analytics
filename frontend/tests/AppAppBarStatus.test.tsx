@@ -1,5 +1,5 @@
 import { ThemeProvider } from '@mui/material/styles';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { AppAppBar, getStatusPresentation } from '../src/layouts/AppAppBar';
@@ -114,6 +114,20 @@ describe('AppBar freshness authority', () => {
     expect(details.queryByText(/reload/i)).toBeNull();
     expect(details.queryByRole('button')).toBeNull();
     expect(details.queryByRole('link')).toBeNull();
+  });
+
+  it('keeps the place of the status without a status', () => {
+    bridgeTransportStore.setConnection('reconnecting');
+    render(<ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /></ThemeProvider>);
+    const places = [...document.querySelectorAll('[data-reserved-region="freshness-status"]')];
+    fireEvent.click(screen.getAllByRole('button', { name: 'Status: Reconnecting…. Show details' })[0]!);
+    expect(screen.getByRole('dialog', { name: 'Status details' })).toBeTruthy();
+
+    act(() => bridgeTransportStore.setConnection('handshaking'));
+    expect(screen.queryByRole('dialog', { name: 'Status details' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Status/ })).toBeNull();
+    expect([...document.querySelectorAll('[data-reserved-region="freshness-status"]')]).toEqual(places);
+    expect(places.map(place => getComputedStyle(place).visibility)).toEqual(['hidden', 'hidden']);
   });
 
   it('reports fatal protocol errors without exposing internal details', () => {

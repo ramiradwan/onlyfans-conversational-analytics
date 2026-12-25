@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getStatusPresentation } from '../src/layouts/AppAppBar';
-import { readiness, readStoreData, recheck, resultVersion, startReadiness, verifyBinding } from '../src/services/startupReadiness';
+import { acceptReadiness, readiness, readStoreData, recheck, resultVersion, startReadiness, verifyBinding } from '../src/services/startupReadiness';
 import { parseBridgeToBrainMessage } from '../src/protocol';
 import {
   BridgeWebSocketService,
@@ -11,6 +11,7 @@ import {
 } from '../src/services/websocketService';
 import { createCommittedRead } from '../src/hooks/useCommittedRead';
 import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
+import { checkCloseCode } from './programFixture';
 
 const FIXTURES = resolve(process.cwd(), '../shared/fixtures/protocol/v2');
 const BRIDGE_SESSION_ID = '60000000-0000-4000-8000-000000000001';
@@ -33,6 +34,7 @@ class MockSocket implements WebSocketLike {
   }
 
   close(code?: number): void {
+    checkCloseCode(code);
     this.closeCode = code;
     this.readyState = 3;
     this.onclose?.();
@@ -77,6 +79,24 @@ function completeHandshake(socket: MockSocket, connectionId?: string): void {
   socket.receive(session);
 }
 
+function stateOf(startup: object, marker = 'boot.scope') {
+  const state = fixture('system.state');
+  state.payload.startup = { binding: marker, inbox: 'ready', findings: 'ready', analytics: 'ready', ...startup };
+  return state;
+}
+
+/** Send the session and, unless there is none, the state of the start, which opens the session when the inbox is open. */
+function accept(socket: MockSocket, startup: object | null = {}, session: object = {}) {
+  const frame = fixture('bridge.session');
+  Object.assign(frame.payload, { binding: 'boot.scope' }, session);
+  socket.receive(frame);
+  if (startup) socket.receive(stateOf(startup, frame.payload.binding));
+  return frame;
+}
+
+const checkpoint = (payload: object = {}) => ({ ...fixture('agent.state'), type: 'companion.state', payload: {
+  creator_account_id: 'dev-creator-account', revision: 1, changed_at: new Date().toISOString(), ...payload } });
+
 beforeEach(() => {
   vi.spyOn(Math, 'random').mockReturnValue(0.5);
   vi.useFakeTimers();
@@ -89,30 +109,43 @@ afterEach(() => {
 });
 
 describe('Bridge WebSocket lifecycle', () => {
-  it.each(['upgrade', 'hello', 'first frame', 'checkpoint'])('rebinds on missing %s and ignores the retired socket', async stage => {
+  it.each([
+    ['upgrade', 10_000], ['session', 3000], ['first state', 3000], ['next state of the start', 10_000],
+    ['list', 3000], ['checkpoint', 10_000], ['next checkpoint', 10_000],
+  ])('rebinds on a missing %s and ignores the retired socket', async (stage, limit) => {
     const { service, sockets, store } = harness();
-    service.connect();
-    const socket = sockets[0];
-    if (stage !== 'upgrade') socket.open();
-    if (stage === 'first frame' || stage === 'checkpoint') {
-      const session = fixture('bridge.session');
-      session.payload.binding = 'boot.scope';
-      socket.receive(session);
-      expect(store.getState().connection).toBe('connected');
-    }
-    if (stage === 'checkpoint') {
-      socket.receive(fixture('state.snapshot'));
-      socket.receive({ ...fixture('agent.state'), type: 'companion.state', payload: {
-        creator_account_id: 'dev-creator-account', revision: 1, changed_at: new Date().toISOString(), view_revision: 42,
-      } });
-    }
-    await vi.advanceTimersByTimeAsync(stage === 'checkpoint' ? 9999 : 2999);
-    expect(socket.closeCode).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(501);
-    expect(sockets).toHaveLength(2);
-    socket.receive(fixture('agent.state'));
-    expect(store.getState().agent).toBeNull();
-    service.disconnect();
+    const stop = startReadiness(vi.fn(), 'boot.scope');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null)));
+    try {
+      service.connect();
+      const [socket] = sockets;
+      const frames: [string, () => void][] = [
+        ['session', () => socket.open()],
+        ['first state', () => accept(socket, null)],
+        ['next state of the start', () => socket.receive(stateOf({ inbox: 'starting' }))],
+        ['list', () => socket.receive(stateOf({}))],
+        ['checkpoint', () => socket.receive(fixture('state.snapshot'))],
+        ['next checkpoint', () => socket.receive(checkpoint({ view_revision: 42 }))],
+      ];
+      // Every frame comes just in time for the limit before it, and gives the next one its own.
+      let wait = 9999;
+      for (const [next, receive] of stage === 'upgrade' ? [] : frames) {
+        await vi.advanceTimersByTimeAsync(wait);
+        expect(socket.closeCode).toBeUndefined();
+        receive();
+        expect(store.getState().session === null).toBe(['session', 'first state', 'next state of the start'].includes(next));
+        wait = ['session', 'first state', 'list'].includes(next) ? 2999 : 9999;
+        if (next === stage) break;
+      }
+      expect(wait).toBe(limit - 1);
+      await vi.advanceTimersByTimeAsync(wait);
+      expect(socket.closeCode).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(socket.closeCode).toBe(4000);
+      expect(sockets).toHaveLength(2);
+      socket.receive(fixture('agent.state'));
+      expect(store.getState().agent).toBeNull();
+    } finally { service.disconnect(); stop(); vi.unstubAllGlobals(); }
   });
 
   it('rejects late search replies on replacement, cancellation and disconnect', () => {
@@ -120,9 +153,7 @@ describe('Bridge WebSocket lifecycle', () => {
     service.connect();
     const socket = sockets[0];
     socket.open();
-    const session = fixture('bridge.session');
-    session.payload.binding = 'boot.scope';
-    socket.receive(session);
+    accept(socket);
     const result = vi.fn();
     const receive = (correlation_id: string) => socket.receive({ ...fixture('agent.state'), type: 'inbox.result', correlation_id,
       payload: { creator_account_id: 'dev-creator-account', items: [], total: 0, more: false } });
@@ -147,13 +178,9 @@ describe('Bridge WebSocket lifecycle', () => {
     service.connect();
     const socket = sockets[0];
     socket.open();
-    const session = fixture('bridge.session');
-    session.payload.binding = 'boot.scope';
-    socket.receive(session);
+    accept(socket);
     socket.receive(fixture('state.snapshot'));
-    const head = (view_revision: number) => socket.receive({ ...fixture('agent.state'), type: 'companion.state', payload: {
-      creator_account_id: 'dev-creator-account', revision: 5, changed_at: new Date().toISOString(), view_revision,
-    } });
+    const head = (view_revision: number) => socket.receive(checkpoint({ revision: 5, view_revision }));
     head(42);
     expect(socket.sent).toHaveLength(1);
     head(43);
@@ -187,16 +214,13 @@ describe('Bridge WebSocket lifecycle', () => {
   });
 
   it('drops a held analytics reply on same-account replacement and rejects an earlier boot', async () => {
-    let binding = 'old.scope';
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': binding } })));
     const ended = vi.fn();
-    const first = startReadiness(ended, binding);
-    await vi.advanceTimersByTimeAsync(0);
+    const first = startReadiness(ended, 'old.scope');
+    acceptReadiness({ binding: 'old.scope', inbox: 'ready', findings: 'ready', analytics: 'ready' });
     let release!: (response: Response) => void;
     const pending = readStoreData('analytics', () => new Promise(resolve => { release = resolve; }), '/api/v1/analytics', {});
     first();
-    binding = 'new.scope';
-    const second = startReadiness(ended, binding);
+    const second = startReadiness(ended, 'new.scope');
     const { service, sockets, store } = harness();
     try {
       release(Response.json({}));
@@ -205,25 +229,22 @@ describe('Bridge WebSocket lifecycle', () => {
       service.connect();
       sockets[0].open();
       expect(JSON.parse(sockets[0].sent[0]).payload.capabilities).toContain('bridge.lifetime');
-      const session = fixture('bridge.session');
-      session.payload.binding = 'old.scope';
-      sockets[0].receive(session);
+      accept(sockets[0], {}, { binding: 'old.scope' });
       expect(store.getState().protocolError?.code).toBe('unauthorized');
       expect(store.getState().session).toBeNull();
-    } finally { service.disconnect(); second(); vi.unstubAllGlobals(); }
+    } finally { service.disconnect(); second(); }
   });
 
   it('follows a refused analytics session', async () => {
     const ended = vi.fn();
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }, { headers: { 'X-Bridge-Binding': 'boot.scope' } })));
     const stop = startReadiness(ended, 'boot.scope');
+    acceptReadiness({ binding: 'boot.scope', inbox: 'ready', findings: 'ready', analytics: 'ready' });
     try {
-      await vi.advanceTimersByTimeAsync(0);
       const refused = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 401 }));
       await readStoreData('analytics', refused, '/api/v1/analytics', {}).catch(() => undefined);
       expect(new Headers(refused.mock.calls[0][1]?.headers).get('X-Bridge-Binding')).toBe('boot.scope');
       expect(ended).toHaveBeenCalledOnce();
-    } finally { stop(); vi.unstubAllGlobals(); }
+    } finally { stop(); }
   });
   it('negotiates, stores and fences catch-up freshness across reconnects', () => {
     const { service, sockets, store } = harness();
@@ -373,7 +394,7 @@ describe('Bridge WebSocket lifecycle', () => {
     error.payload.retryable = false;
     socket.receive(error);
 
-    expect(socket.closeCode).toBe(1002);
+    expect(socket.closeCode).toBe(4002);
     vi.runAllTimers();
     expect(sockets).toHaveLength(1);
     expect(store.getState().protocolError?.fatal).toBe(true);
@@ -381,36 +402,21 @@ describe('Bridge WebSocket lifecycle', () => {
 });
 
 function readySocket() {
-  let inbox = 'ready';
-  const checks = vi.fn(async () => Response.json({ inbox, findings: 'ready', analytics: 'ready' }));
-  vi.stubGlobal('fetch', checks);
-  const stop = startReadiness(vi.fn());
+  const stop = startReadiness(vi.fn(), 'boot.scope');
   const { service, sockets, store } = harness();
   service.connect();
-  return { sockets, store, checks, setInbox(value: string) { inbox = value; },
-    status: () => getStatusPresentation(store.getState()).label,
-    dispose: () => { service.disconnect(); stop(); vi.unstubAllGlobals(); } };
+  return { sockets, store, status: () => getStatusPresentation(store.getState()).label,
+    dispose: () => { service.disconnect(); stop(); } };
 }
 
-it.each(['inbox', 'analytics'])('replaces discovery on bind, including %s regression and recovery', async store => {
-  const binding = 'boot.scope';
-  const checks = vi.fn(async () => Response.json({ inbox: 'ready', findings: 'starting', analytics: 'starting' }, { headers: { 'X-Bridge-Binding': binding } }));
+it.each(['inbox', 'analytics'])('takes each state from the connection, including %s regression and recovery', async store => {
+  const checks = vi.fn();
   vi.stubGlobal('fetch', checks);
-  const stop = startReadiness(vi.fn(), binding);
-  const { service, sockets } = harness();
+  const { sockets, dispose } = readySocket();
   try {
-    service.connect();
-    await vi.advanceTimersByTimeAsync(0);
     sockets[0].open();
-    const session = fixture('bridge.session');
-    session.payload.binding = binding;
-    sockets[0].receive(session);
-    function push(value: string, marker = binding) {
-      const state = fixture('system.state');
-      state.payload.startup = { binding: marker, findings: 'ready', analytics: 'ready', inbox: 'ready', [store]: value };
-      sockets[0].receive(state);
-    }
-    push('ready');
+    accept(sockets[0]);
+    const push = (value: string, marker?: string) => sockets[0].receive(stateOf({ [store]: value }, marker));
     expect(readiness()?.analytics).toBe('ready');
     push('unavailable', 'former.scope');
     expect(readiness()?.[store]).toBe('ready');
@@ -420,8 +426,33 @@ it.each(['inbox', 'analytics'])('replaces discovery on bind, including %s regres
     await vi.advanceTimersByTimeAsync(2300);
     expect(readiness()?.[store]).toBe('ready');
     expect(sockets).toHaveLength(1);
-    expect(checks).toHaveBeenCalledTimes(2); // Initial GET and session HEAD.
-  } finally { service.disconnect(); stop(); vi.unstubAllGlobals(); }
+    expect(checks).not.toHaveBeenCalled();
+  } finally { dispose(); vi.unstubAllGlobals(); }
+});
+
+it('opens the session once, whenever the inbox opens, and no reader asks before that', async () => {
+  const { sockets, store, dispose } = readySocket();
+  const [socket] = sockets;
+  const sessions = new Set<unknown>();
+  const off = store.subscribe(() => { if (store.getState().session) sessions.add(store.getState().session); });
+  try {
+    socket.open();
+    accept(socket, { inbox: 'starting', findings: 'starting', analytics: undefined });
+    for (let seconds = 0; seconds < 60; seconds += 5) {
+      await vi.advanceTimersByTimeAsync(5000);
+      socket.receive(stateOf({ inbox: 'starting' }));
+    }
+    expect(socket.sent).toHaveLength(1);
+    expect([...sessions]).toEqual([]);
+    socket.receive(stateOf({}));
+    socket.receive(fixture('state.snapshot'));
+    expect(store.getState().readModelState).toBe('realtime');
+    // A store that closes again keeps the session, and its next opening is not another one.
+    socket.receive(stateOf({ inbox: 'starting' }));
+    socket.receive(stateOf({}));
+    expect(sessions.size).toBe(1);
+    expect(socket.sent).toHaveLength(1);
+  } finally { off(); dispose(); }
 });
 
 it('keeps a connection whose list arrives between its first frames and its first checkpoint', async () => {
@@ -430,9 +461,7 @@ it('keeps a connection whose list arrives between its first frames and its first
     service.connect();
     const [socket] = sockets;
     socket.open();
-    const session = fixture('bridge.session');
-    session.payload.binding = 'boot.scope';
-    socket.receive(session);
+    accept(socket);
     // The list is withheld, so the first companion state names no revision of it.
     const companion = { ...fixture('agent.state'), type: 'companion.state', payload: {
       creator_account_id: 'dev-creator-account', revision: 1, changed_at: new Date().toISOString() } };
@@ -450,98 +479,51 @@ it('keeps a connection whose list arrives between its first frames and its first
   } finally { service.disconnect(); }
 });
 
-it.each([0, 1])('opens the connection, and again after %i removals, while the analysis takes longer to tell', async removed => {
-  const binding = 'boot.scope';
-  let removals = 0;
-  // The service answers for the inbox at once, and for the analysis only when the page asks for all of it.
-  const checks = vi.fn((url: string) => url.endsWith('?opening=true')
-    ? Promise.resolve(Response.json({ inbox: 'ready', findings: 'ready', removals }, { headers: { 'X-Bridge-Binding': binding } }))
-    : new Promise<Response>(() => {}));
-  vi.stubGlobal('fetch', checks);
-  const stop = startReadiness(vi.fn(), binding);
-  const { service, sockets } = harness();
+it.each([0, 1])('keeps the analysis as it was across a drop with %i removals until the program can tell', async removed => {
+  const { sockets, dispose } = readySocket();
   try {
-    service.connect();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(sockets).toHaveLength(1);
-    expect(readiness()?.analytics).toBe('checking');
     sockets[0].open();
-    const session = fixture('bridge.session');
-    session.payload.binding = binding;
-    sockets[0].receive(session);
-    const state = fixture('system.state');
-    state.payload.startup = { binding, inbox: 'ready', findings: 'ready', analytics: 'ready', removals: 0 };
-    sockets[0].receive(state);
+    // The first state comes from memory, which can't tell the analysis.
+    accept(sockets[0], { analytics: undefined, removals: 0 });
+    expect(readiness()?.analytics).toBe('checking');
+    sockets[0].receive(stateOf({ removals: 0 }));
     expect(readiness()?.analytics).toBe('ready');
     const metrics = resultVersion('metrics');
-    removals = removed;
     sockets[0].drop();
     await vi.advanceTimersByTimeAsync(100);
-    expect(sockets).toHaveLength(2);
+    expect(readiness()?.analytics).toBe('ready');
+    sockets[1].open();
+    accept(sockets[1], { analytics: undefined, removals: removed });
     // Without a removal, the Summary stays on the page until the connection brings its state.
     expect(readiness()?.analytics).toBe(removed ? 'starting' : 'ready');
     expect(resultVersion('metrics')).toBe(metrics + removed);
-  } finally { service.disconnect(); stop(); vi.unstubAllGlobals(); }
+  } finally { dispose(); }
 });
 
-it('reconnects immediately on unchanged ready after a missed check', async () => {
-  const x = readySocket();
+it('tries again more slowly while connections break off, and at once after one that lasted', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null)));
+  const { sockets, dispose } = readySocket();
   try {
-    await vi.advanceTimersByTimeAsync(0);
-    for (let attempt = 0; attempt < 7; attempt++) {
-      x.sockets.at(-1)!.drop();
-      await vi.advanceTimersByTimeAsync(31000);
-      expect(x.sockets).toHaveLength(attempt + 2);
+    const delays: number[] = [];
+    for (let attempt = 0; attempt < 9; attempt++) {
+      establish(sockets.at(-1)!);
+      for (let seconds = 0; attempt === 8 && seconds < 15; seconds += 5) {
+        await vi.advanceTimersByTimeAsync(5000);
+        sockets.at(-1)!.receive(checkpoint({ view_revision: 42 }));
+      }
+      const dropped = Date.now();
+      const count = sockets.length;
+      sockets.at(-1)!.drop();
+      while (sockets.length === count) await vi.advanceTimersByTimeAsync(1);
+      delays.push(Date.now() - dropped);
     }
-    const before = x.checks.mock.calls.length;
-    x.checks.mockRejectedValueOnce(new Error('missed'));
-    x.sockets.at(-1)!.drop();
-    await vi.advanceTimersByTimeAsync(99);
-    expect(x.checks).toHaveBeenCalledTimes(before + 1);
-    expect(x.sockets).toHaveLength(8);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(x.checks).toHaveBeenCalledTimes(before + 2);
-    expect(x.sockets).toHaveLength(9);
-    await vi.advanceTimersByTimeAsync(31000);
-    expect(x.sockets).toHaveLength(9);
-  } finally { x.dispose(); }
-});
-
-it('reconnects at the successful check after a restart with repeated missed checks', async () => {
-  const x = readySocket();
-  try {
-    await vi.advanceTimersByTimeAsync(0);
-    establish(x.sockets[0]);
-    let reachable = false;
-    const checks: number[] = [];
-    x.checks.mockImplementation(async () => {
-      checks.push(Date.now());
-      if (!reachable) throw new TypeError();
-      return Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' });
-    });
-    x.sockets[0].drop();
-    for (let second = 0; second < 16; second++) {
-      await vi.advanceTimersByTimeAsync(1000);
-      if (x.sockets.at(-1)!.readyState !== 3) x.sockets.at(-1)!.drop();
-    }
-    await vi.advanceTimersByTimeAsync(0);
-    expect(checks.map(value => value - checks[0])).toEqual([0, 100, 350, 850, 1850, 3850, 5850, 7850, 9850, 11850, 13850, 15850]);
-    expect(x.sockets).toHaveLength(1);
-    const count = x.sockets.length;
-    reachable = true;
-    window.dispatchEvent(new Event('online'));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(x.sockets).toHaveLength(count + 1);
-    const last = x.checks.mock.calls.length;
-    await vi.advanceTimersByTimeAsync(60000);
-    expect(x.sockets).toHaveLength(count + 1);
-    expect(x.checks).toHaveBeenCalledTimes(last);
-  } finally { x.dispose(); }
+    expect(delays).toEqual([100, 200, 400, 800, 1600, 2000, 2000, 2000, 100]);
+  } finally { dispose(); vi.unstubAllGlobals(); }
 });
 
 function establish(socket: MockSocket) {
   socket.open();
-  completeHandshake(socket);
+  accept(socket);
   const snapshot = fixture('state.snapshot');
   snapshot.payload.catchup_freshness = { status: 'current', reason: null, gap_epoch: 1, uncertain_since: null,
     check_id: null, last_closed_at: '2026-07-19T10:00:00Z', observing_since: '2026-07-19T10:00:00Z', evaluated_at: '2026-07-19T10:00:00Z' };
@@ -550,10 +532,47 @@ function establish(socket: MockSocket) {
   socket.receive(fixture('agent.state'));
 }
 
+it.each<[string, (socket: MockSocket) => void]>([
+  ['text that is no JSON', socket => { establish(socket); socket.onmessage?.({ data: '{' }); }],
+  ['an unknown frame', socket => { establish(socket); socket.receive({ type: 'unknown' }); }],
+  ['a second session', socket => { establish(socket); accept(socket, null); }],
+  ['a state before the session', socket => { socket.open(); socket.receive(stateOf({})); }],
+])('recovers over a new connection from %s', async (_frame, receive) => {
+  const { sockets, store, dispose } = readySocket();
+  try {
+    receive(sockets[0]);
+    expect(sockets[0].closeCode).toBe(4002);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sockets).toHaveLength(2);
+    establish(sockets[1]);
+    expect(store.getState()).toMatchObject({ connection: 'connected', readModelState: 'realtime' });
+  } finally { dispose(); }
+});
+
+it('has a status during a first start only after a connection was lost', async () => {
+  const { sockets, status, dispose } = readySocket();
+  try {
+    expect(status()).toBe('');
+    sockets[0].open();
+    expect(status()).toBe('');
+    accept(sockets[0], { inbox: 'starting' });
+    expect(status()).toBe('');
+    sockets[0].drop();
+    expect(status()).toBe('Reconnecting…');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(status()).toBe('Reconnecting…');
+    sockets[1].open();
+    accept(sockets[1], { inbox: 'unavailable' });
+    expect(status()).toBe('');
+    sockets[1].receive(stateOf({}));
+    sockets[1].receive(fixture('state.snapshot'));
+    expect(status()).toBe('Catching up');
+  } finally { dispose(); }
+});
+
 it.each(['method', 'callback'])('drops protected data immediately on lock during reconnect by %s', async mode => {
   const x = readySocket();
   try {
-    await vi.advanceTimersByTimeAsync(0);
     establish(x.sockets[0]);
     x.sockets[0].drop();
     expect(x.store.getState().viewRevision).not.toBeNull();
@@ -568,37 +587,41 @@ it.each(['method', 'callback'])('drops protected data immediately on lock during
 it('withdraws a current claim when its live proof expires without another frame', async () => {
   const x = readySocket();
   try {
-    await vi.advanceTimersByTimeAsync(0);
     establish(x.sockets[0]);
-    expect(x.status()).toBe('Up to date');
-    await vi.advanceTimersByTimeAsync(60001);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null)));
+    for (let seconds = 0; seconds < 60; seconds += 5) {
+      expect(x.status()).toBe('Up to date');
+      x.sockets[0].receive(checkpoint({ view_revision: 42 }));
+      await vi.advanceTimersByTimeAsync(5000);
+    }
+    await vi.advanceTimersByTimeAsync(1);
     expect(x.status()).toBe('Catching up');
+    vi.unstubAllGlobals();
   } finally { x.dispose(); }
 });
 
 it.each(['recovers', 'stays offline', 'loses a second session before its snapshot', 'starts again', 'starts during reconnect'])('holds established status across a drop that %s', async outcome => {
   const x = readySocket();
   try {
-    await vi.advanceTimersByTimeAsync(0);
     establish(x.sockets[0]);
     expect(x.status()).toBe('Up to date');
     const labels: string[] = [];
     const off = x.store.subscribe(() => labels.push(x.status()));
-    if (outcome === 'starts again') x.setInbox('starting');
     x.sockets[0].drop();
     expect(x.store.getState().session).toBeNull();
     expect(x.status()).toBe('Reconnecting…');
     await vi.advanceTimersByTimeAsync(1000);
     if (outcome === 'starts again') {
+      x.sockets[1].open();
+      accept(x.sockets[1], { inbox: 'starting' });
       await vi.advanceTimersByTimeAsync(9000);
-      expect(x.sockets).toHaveLength(1);
+      expect(x.sockets).toHaveLength(2);
       expect(x.status()).not.toBe('Status connection interrupted');
       expect(labels).not.toContain('Status connection interrupted');
     } else {
       expect(x.status()).toBe('Reconnecting…');
       expect(x.sockets).toHaveLength(2);
       if (outcome === 'starts during reconnect') {
-        x.setInbox('starting');
         recheck('inbox', 'starting');
         await vi.advanceTimersByTimeAsync(4000);
         expect(x.status()).not.toBe('Status connection interrupted');
@@ -611,7 +634,7 @@ it.each(['recovers', 'stays offline', 'loses a second session before its snapsho
       } else {
         if (outcome === 'loses a second session before its snapshot') {
           x.sockets[1].open();
-          completeHandshake(x.sockets[1]);
+          accept(x.sockets[1]);
           expect(x.status()).toBe('Catching up');
         }
         x.sockets[1].drop();
@@ -632,40 +655,21 @@ it.each(['recovers', 'stays offline', 'loses a second session before its snapsho
   } finally { x.dispose(); }
 });
 
-it('bounds checks when a ready server keeps refusing the socket', async () => {
-  const x = readySocket();
-  try {
-    await vi.advanceTimersByTimeAsync(0);
-    for (let i = 0; i < 50; i++) {
-      if (x.sockets.at(-1)!.readyState !== 3) x.sockets.at(-1)!.drop();
-      await vi.advanceTimersByTimeAsync(100);
-    }
-    expect(x.checks.mock.calls.length).toBeLessThanOrEqual(8);
-    expect(x.sockets.length).toBeGreaterThan(4);
-  } finally { x.dispose(); }
-});
-
 it('dropped same-revision rebind snapshot gets repaired while checkpoints arrive',async()=>{
   const {service,sockets,store}=harness();
   const baseline=fixture('state.snapshot');
-  const checkpoint=()=>({ ...fixture('agent.state'), type:'companion.state', payload:{
-    creator_account_id:'dev-creator-account', revision:1, changed_at:new Date().toISOString(),view_revision:baseline.payload.view_revision,
-  }});
-  function accept(socket:MockSocket,id:string) {
-    socket.open();
-    const session=fixture('bridge.session');
-    Object.assign(session.payload,{binding:'boot.scope',connection_id:id});
-    socket.receive(session);
-  }
+  const { view_revision } = baseline.payload;
   service.connect();
-  accept(sockets[0],'10000000-0000-4000-8000-000000000001');
+  sockets[0].open();
+  accept(sockets[0], {}, { connection_id: '10000000-0000-4000-8000-000000000001' });
   sockets[0].receive(baseline);
-  sockets[0].receive(checkpoint());
+  sockets[0].receive(checkpoint({ view_revision }));
   sockets[0].drop();
   await vi.advanceTimersByTimeAsync(500);
-  accept(sockets[1],'10000000-0000-4000-8000-000000000002');
+  sockets[1].open();
+  accept(sockets[1], {}, { connection_id: '10000000-0000-4000-8000-000000000002' });
   for(let n=0;n<4;n++){
-    sockets[1].receive(checkpoint());
+    sockets[1].receive(checkpoint({ view_revision }));
     await vi.advanceTimersByTimeAsync(5000);
   }
   service.disconnect();
@@ -677,13 +681,12 @@ it('identity conflict clears the last accepted data',()=>{
   service.connect();
   const socket=sockets[0];
   socket.open();
-  const session=fixture('bridge.session');
-  session.payload.binding='boot.scope';
-  socket.receive(session);
+  accept(socket);
   socket.receive(fixture('state.snapshot'));
   const conflicting=fixture('agent.state');
   conflicting.payload.creator_account_id='other-fixture';
   socket.receive(conflicting);
+  expect(socket.closeCode).toBe(4008);
   expect(store.getState().conversations).toEqual([]);
   expect(store.getState().viewRevision).toBeNull();
   service.disconnect();
@@ -702,38 +705,11 @@ it('clears the invalidated baseline before reconnecting', () => {
   service.disconnect();
 });
 
-it('live starting frame before first snapshot keeps readiness push active',async()=>{
-  const binding='boot.scope';
-  const checks=vi.fn(async()=>Response.json({inbox:'ready',findings:'ready',analytics:'ready'},{headers:{'X-Bridge-Binding':binding}}));
-  vi.stubGlobal('fetch',checks);
-  const stop=startReadiness(vi.fn(),binding);
-  const {service,sockets}=harness();
-  try{
-    service.connect();
-    await vi.advanceTimersByTimeAsync(0);
-    sockets[0].open();
-    const session=fixture('bridge.session');
-    session.payload.binding=binding;
-    sockets[0].receive(session);
-    const state=fixture('system.state');
-    state.payload.startup={binding,inbox:'starting',findings:'ready',analytics:'ready'};
-    sockets[0].receive(state);
-    sockets[0].receive({...fixture('agent.state'),type:'companion.state',payload:{
-      creator_account_id:'dev-creator-account',revision:1,changed_at:new Date().toISOString(),
-    }});
-    expect(readiness()?.inbox).toBe('starting');
-    await vi.advanceTimersByTimeAsync(3001);
-    expect(sockets[0].closeCode).toBeUndefined();
-  }finally{service.disconnect();stop();vi.unstubAllGlobals();}
-});
-
 it('repairs a missed window replacement at the requested place without replaying search', async () => {
   const { sockets, service, store } = harness();
-  const check = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
-    { headers: { 'X-Bridge-Binding': 'boot.scope' } }));
+  const check = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null));
   const stop = startReadiness(vi.fn(), 'boot.scope');
   try {
-    await vi.advanceTimersByTimeAsync(0);
     service.setInboxWindow({ selected: 'outside', start: 'ff01' });
     service.connect();
     const socket = sockets[0];
@@ -742,9 +718,7 @@ it('repairs a missed window replacement at the requested place without replaying
     const hello = JSON.parse(socket.sent[0]);
     expect(hello.payload.capabilities).toContain('inbox.window');
     expect(hello.payload.window).toEqual(expected);
-    const session = fixture('bridge.session');
-    session.payload.binding = 'boot.scope';
-    socket.receive(session);
+    accept(socket);
     const data = fixture('state.snapshot');
     // The page's first chat moved up, so its first row has another rank.
     data.payload.window = { total: 1000, unread: 92, next: 'ff09', previous: '00', selected: null,
@@ -752,7 +726,7 @@ it('repairs a missed window replacement at the requested place without replaying
     socket.receive(data);
     expect(store.getState().window?.total).toBe(1000);
     socket.receive({ ...fixture('agent.state'), type: 'companion.state', payload: {
-      creator_account_id: session.payload.creator_account_id, revision: 7,
+      creator_account_id: 'dev-creator-account', revision: 7,
       changed_at: new Date().toISOString(), view_revision: 43,
     } });
     const retry = JSON.parse(socket.sent.at(-1)!);
@@ -771,20 +745,15 @@ it('repairs a missed window replacement at the requested place without replaying
 
 it('says which conversation is on the screen, and when there is none', async () => {
   const { sockets, service } = harness();
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
-    { headers: { 'X-Bridge-Binding': 'boot.scope' } }));
   const stop = startReadiness(vi.fn(), 'boot.scope');
   try {
-    await vi.advanceTimersByTimeAsync(0);
     service.setInboxWindow({ selected: null, shown: 'first' });
     service.connect();
     const [socket] = sockets;
     socket.open();
     const position = () => JSON.parse(socket.sent.at(-1)!).payload.window;
     expect(position()).toMatchObject({ shown: 'first' });
-    const accept = fixture('bridge.session');
-    accept.payload.binding = 'boot.scope';
-    socket.receive(accept);
+    accept(socket);
     const sent = socket.sent.length;
     service.setInboxWindow({ shown: 'first' });
     expect(socket.sent).toHaveLength(sent);
@@ -795,18 +764,13 @@ it('says which conversation is on the screen, and when there is none', async () 
 
 it('keeps selection changes between the opening request and session acceptance', async () => {
   const { sockets, service } = harness();
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' },
-    { headers: { 'X-Bridge-Binding': 'boot.scope' } }));
   const stop = startReadiness(vi.fn(), 'boot.scope');
   try {
-    await vi.advanceTimersByTimeAsync(0);
     service.connect();
     const socket = sockets[0];
     socket.open();
     service.setInboxWindow({ selected: 'deep' });
-    const accept = fixture('bridge.session');
-    accept.payload.binding = 'boot.scope';
-    socket.receive(accept);
+    accept(socket);
     expect(JSON.parse(socket.sent.at(-1)!).payload.window.selected).toBe('deep');
   } finally { service.disconnect(); stop(); }
 });
@@ -816,9 +780,7 @@ it('rejects late samples and retires the report subscription with its last reade
   service.connect();
   const socket = sockets[0];
   socket.open();
-  const session = fixture('bridge.session');
-  session.payload.binding = 'boot.scope';
-  socket.receive(session);
+  const session = accept(socket);
   const receive = vi.fn();
   const stop = service.watchReport(receive);
   const second = service.watchReport(vi.fn());
@@ -846,9 +808,7 @@ it('rejects late samples and retires the model subscription with its last reader
   service.connect();
   const socket = sockets[0];
   socket.open();
-  const session = fixture('bridge.session');
-  session.payload.binding = 'boot.scope';
-  socket.receive(session);
+  const session = accept(socket);
   const receive = vi.fn();
   const stop = service.watchModel(receive);
   const second = service.watchModel(vi.fn());
@@ -876,9 +836,7 @@ it('repairs pins once when a new companion head also reports a missing view', as
   service.connect();
   const socket = sockets[0];
   socket.open();
-  const session = fixture('bridge.session');
-  session.payload.binding = 'boot.scope';
-  socket.receive(session);
+  const session = accept(socket);
   socket.receive(fixture('state.snapshot'));
   const checkpoint = (revision: number, view_revision: number) => socket.receive({
     ...fixture('agent.state'), type: 'companion.state', payload: {
@@ -908,9 +866,7 @@ it('keeps a confirmed pairing change on the live binding across the previous idl
   service.connect();
   const socket = sockets[0];
   socket.open();
-  const session = fixture('bridge.session');
-  session.payload.binding = 'boot.scope';
-  socket.receive(session);
+  const session = accept(socket);
   const snapshot = fixture('state.snapshot');
   socket.receive(snapshot);
   const notice = { ...fixture('agent.state'), type: 'companion.state', payload: {

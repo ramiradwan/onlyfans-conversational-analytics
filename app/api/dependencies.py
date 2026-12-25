@@ -52,7 +52,7 @@ def require_analytics_account(account: str, *, runtime: bool = True, scoped: boo
     from app.persistence import sqlite_api
     from app.persistence.database import SQLiteConfigurationError
 
-    availability = "building"
+    availability, headers = "building", {"Cache-Control": "no-store"}
     try:
         if runtime:
             analytics_source.require(None if scoped else account)
@@ -66,13 +66,15 @@ def require_analytics_account(account: str, *, runtime: bool = True, scoped: boo
     except StoreUnavailable as error:
         if error.detail != "starting":
             availability = "error"
+            if error.retrying:
+                headers["Retry-After"] = "5"
     except (sqlite_api.Error, SQLiteConfigurationError):
         availability = "error"
     error = ProjectionUnavailable(availability=availability)
     raise HTTPException(503, detail={
         "code": error.code, "message": error.public_message,
         "availability": error.availability, "retryable": error.retryable,
-    }, headers={"Cache-Control": "no-store"})
+    }, headers=headers)
 
 
 def get_analytics_account_session(

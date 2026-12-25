@@ -87,7 +87,7 @@ function observe(page) {
       try {
         const message = JSON.parse(String(payload));
         if (message.type === 'bridge.session') {
-          bound = { connection_id: message.payload.connection_id,
+          bound = { connection_id: message.payload.connection_id, binding: message.payload.binding,
             bridge_session_id: message.payload.bridge_session_id, creator_account_id: message.payload.creator_account_id };
           sessions.push(bound);
         } else if (message.type === 'state.snapshot' || message.type === 'state.delta') {
@@ -459,17 +459,21 @@ export async function withTextAnalysis(scenario, run, { sharedConversation = fal
       const binding = () => page.evaluate(() =>
         JSON.parse(document.getElementById('fastapi-config').textContent).BRIDGE_BINDING);
       const oldBinding = await binding();
-      const prior = log.sessions.at(-1), sessionCount = log.sessions.length;
+      const prior = log.sessions.at(-1);
       await brain.stop();
       brain = new BrainProcess({ ...paths, textAnalysisFixture: next }); await brain.start();
       await waitForStartupReadiness(page);
-      await expect.poll(() => log.sessions.length, {
+      // The old page can still reach the new program. It then loads again and connects with the new binding.
+      await expect.poll(async () => {
+        const shown = await binding().catch(() => null);
+        return Boolean(oldBinding && shown && shown !== oldBinding && log.sessions.at(-1).binding === shown
+          && log.sessions.at(-1).bridge_session_id !== prior.bridge_session_id);
+      }, {
         timeout: bridgeReconnectDeadline,
         message: 'The real Bridge connection must recover within five seconds of startup readiness.',
-      }).toBeGreaterThan(sessionCount);
+      }).toBe(true);
       const current = log.sessions.at(-1);
-      const newBinding = await binding();
-      check(oldBinding && newBinding && newBinding !== oldBinding && log.closedConnections.has(prior.connection_id)
+      check(log.closedConnections.has(prior.connection_id)
         && current.creator_account_id === prior.creator_account_id && current.bridge_session_id !== prior.bridge_session_id
         && current.connection_id !== prior.connection_id, 'reconnection_binding');
       await bridgeCurrent(log, current, conversationCount);

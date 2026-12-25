@@ -7,7 +7,7 @@ import { FreshnessStatus } from '@/components/ui/FreshnessStatus';
 import { readiness, subscribeReadiness } from '@/services/startupReadiness';
 import { componentTokens } from '@/theme';
 import { coverageProgressLabel, messagesCurrent } from '@/utils/dataReadiness';
-import { collectionRestriction, freshnessRows, presentFreshness, viewerTimeZone, type FreshnessPresentation } from '@/utils/freshnessPresentation';
+import { collectionRestriction, freshnessRows, noStatus, presentFreshness, viewerTimeZone, type FreshnessPresentation } from '@/utils/freshnessPresentation';
 import { extensionConnection, protocolErrorText } from '@/utils/statusCopy';
 import { bridgeTransportStore, type BridgeTransportState } from '@store/transportStore';
 
@@ -28,6 +28,9 @@ function appBarFreshness(state: Readonly<BridgeTransportState>): FreshnessPresen
     now: new Date(), timeZone: viewerTimeZone() };
   if (state.protocolError?.fatal) return { label: 'Action needed', title: 'Action needed', sentence: protocolErrorText(state.protocolError),
     icon: 'dot', tone: 'error' };
+  // The page itself says what a first start waits for. A connection that was lost on the way has a status.
+  if (state.viewRevision === null && (state.connection === 'handshaking'
+    || state.connection === 'connecting' && (!startup || startup.inbox === 'checking'))) return noStatus;
   // A saved catch-up result describes past observation. Current, account-
   // matched collection restrictions take precedence over a settled result.
   const agent = state.agent;

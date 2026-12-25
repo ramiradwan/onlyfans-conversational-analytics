@@ -3,6 +3,7 @@ import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { analyticsUpdateFixture } from './analyticsFixture';
+import { checkpointReads, programFixture, type Stores } from './programFixture';
 import { answer, catalog, context, evidence, NOW, plan, thread } from './questionFixture';
 import { reportFixture, reportRequest } from './recurringMentionsFixture';
 import snapshotFrame from '../../shared/fixtures/protocol/v2/state.snapshot.json';
@@ -11,19 +12,18 @@ import { createRecurringMentionsClient } from '../src/analytics/recurringMention
 import { PaidRecurringReport } from '../src/components/analytics/PaidRecurringReport';
 import { RecurringMentionsReport } from '../src/components/analytics/RecurringMentionsReport';
 import { isBrainToBridgeMessage } from '../src/protocol/parse';
-import { acceptReadiness, checkConnectionReadiness, namedStep, onResultsRemoved, readiness as snapshot, recheck, startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, connectionLost, namedStep, onResultsRemoved, readiness as snapshot, recheck, startReadiness } from '../src/services/startupReadiness';
 import { presentFreshness } from '../src/utils/freshnessPresentation';
 import { createMessageApi } from '../src/services/messageApi';
 import { createQuestionStore } from '../src/store/questionStore';
 import { createQuestionApi } from '../src/services/questionApi';
-import type { WebSocketLike } from '../src/services/websocketService';
 import { analyticsStore, analyticsStoreActions } from '../src/store/analyticsStore';
 import { bridgeTransportStore } from '../src/store/transportStore';
 import { findingsAccount, identity } from '../src/story-only/findingsFixtures';
 import AnalyticsView from '../src/views/AnalyticsView';
 import OperatorInboxView from '../src/views/OperatorInboxView';
 
-let binding: string | undefined;
+const binding = 'workspace';
 vi.mock('../src/config/fastapiConfig', () => ({
   getConfig: () => ({ FASTAPI_WS_URL: '/ws/bridge', BRIDGE_AUTH_TICKET: 'fixture', BRIDGE_ROLE: 'creator',
     CREATOR_ID: findingsAccount, BRIDGE_BINDING: binding }),
@@ -44,17 +44,19 @@ vi.mock('../src/routing/AppRouter', () => ({
 const inbox = 'Opening your inbox…';
 const analytics = 'Getting your analytics ready…';
 const report = 'Getting your report ready…';
+const quitAndOpen = 'Quit the app from its tray icon, then open it to try again.';
+const keepsTrying = 'The app keeps trying.';
 const starting = () => Response.json({ detail: 'starting' }, { status: 503 });
-const sockets: WebSocketLike[] = [];
-const opened: number[] = [];
-const checks: number[] = [];
-let stores: { inbox: string; findings: string; analytics: string; removals?: number; steps?: Record<string, string> };
-let readiness: () => Promise<Response>;
+const everyStore = (state: string) => ({ inbox: state, findings: state, analytics: state });
+let program: ReturnType<typeof programFixture>;
 let metrics: () => Response;
 let history: () => Response;
 const request = vi.fn<typeof fetch>();
 const advance = async (ms = 0) => { await act(() => vi.advanceTimersByTimeAsync(ms)); };
-async function open() {
+const asked = () => request.mock.calls.map(([path, init]) => `${init?.method ?? 'GET'} ${path}`).filter(name => !(name in checkpointReads));
+const push = async (changes: Partial<Stores>) => { act(() => program.push(changes)); await advance(); };
+async function open(changes: Partial<Stores> = {}) {
+  Object.assign(program.stores, changes);
   render(<App />);
   const button = screen.getByText('Keep focus');
   button.focus();
@@ -68,22 +70,15 @@ function status(text: string, count = 1) {
 }
 
 beforeEach(() => {
-  binding = undefined;
   vi.useFakeTimers();
   vi.setSystemTime(0);
   vi.spyOn(Math, 'random').mockReturnValue(0.5);
   vi.stubGlobal('crypto', webcrypto);
-  stores = { inbox: 'starting', findings: 'starting', analytics: 'starting' };
-  opened.length = sockets.length = checks.length = 0;
-  readiness = async () => Response.json(stores);
+  program = programFixture(findingsAccount, binding, everyStore('starting'));
   metrics = () => Response.json(analyticsUpdateFixture());
   history = starting;
   request.mockReset().mockImplementation(async (path, init) => {
     const url = new URL(String(path), window.location.origin);
-    if (url.pathname === '/api/v1/startup/readiness') {
-      checks.push(Date.now());
-      return readiness();
-    }
     if (url.pathname.endsWith('/full')) return metrics();
     if (url.pathname.endsWith('/messages')) return history();
     if (url.pathname.endsWith('/recurring-mentions')) return Response.json(reportFixture());
@@ -91,17 +86,11 @@ beforeEach(() => {
     return new Response(null, { status: 404 });
   });
   vi.stubGlobal('fetch', request);
-  vi.stubGlobal('WebSocket', class {
-    constructor() {
-      const socket = { readyState: 0, onopen: null, onerror: null, onclose: null, onmessage: null, close: vi.fn(), send: vi.fn() };
-      opened.push(Date.now());
-      sockets.push(socket);
-      return socket;
-    }
-  });
+  vi.stubGlobal('WebSocket', program.WebSocket);
 });
 afterEach(() => {
   cleanup();
+  program.stop();
   bridgeTransportStore.reset();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -117,18 +106,36 @@ it('shows starting in polite reserved regions without alerts or moving focus', a
   expect(screen.getByText(analytics).closest('[data-reserved-region="analytics-content"]')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
   expect(document.activeElement).toBe(focus);
-  expect(request.mock.calls[0]).toMatchObject(['/api/v1/startup/readiness', { cache: 'no-store', credentials: 'same-origin' }]);
-  expect(request.mock.calls.filter(([url]) => String(url).includes('/insights/'))).toHaveLength(0);
 });
 
-const everyStore = (step: string) => ({ inbox: step, findings: step, analytics: step });
+it('connects at once, takes every state from the connection and asks for nothing until the inbox opens', async () => {
+  const focus = await open();
+  expect(program.opened).toEqual([0]);
+  await advance(60_000);
+  expect(request).not.toHaveBeenCalled();
+  await push({ analytics: 'ready' });
+  expect(analyticsStore.getState().state.data).toBeTruthy();
+  expect(screen.queryByText(analytics)).toBeNull();
+  status(inbox);
+  // The session is held back until the inbox is open, so no command and no read uses it before that.
+  expect(bridgeTransportStore.getState().session).toBeNull();
+  expect(program.sent().map(({ type }) => type)).toEqual(['bridge.hello']);
+  await push({ inbox: 'ready' });
+  expect(bridgeTransportStore.getState()).toMatchObject({ connection: 'connected', readModelState: 'realtime' });
+  expect(screen.queryByText(inbox)).toBeNull();
+  expect(document.activeElement).toBe(focus);
+  await push({ findings: 'ready' });
+  await advance(1000);
+  request.mockClear();
+  await advance(120_000);
+  expect(asked()).toEqual([]);
+  expect(program.opened).toEqual([0]);
+});
 
-// The checks answer at 0, 100, 350, 850, 1350, 1850, 2350 ms and then every 500 ms.
-it('names a check in the place of the general line on the first answer after two seconds of it', async () => {
-  stores.steps = everyStore('messages_check');
-  await open();
+it('names a check in the place of the general line after two seconds of it', async () => {
+  await open({ steps: everyStore('messages_check') });
   const line = screen.getByText(inbox);
-  await advance(2349);
+  await advance(1999);
   expect(line.textContent).toBe(inbox);
   expect(screen.queryByText('Checking your messages…')).toBeNull();
   await advance(1);
@@ -136,75 +143,73 @@ it('names a check in the place of the general line on the first answer after two
   expect(line.textContent).toBe('Checking your messages…');
   status('Checking your messages…', 4);
   for (const general of [inbox, analytics, report]) expect(screen.queryByText(general)).toBeNull();
-  // The next checks are seen at 2850 ms. The first line stays for its second, and the next one comes with
-  // the first answer after its own two.
-  stores.steps = { inbox: 'inbox_check', findings: 'analytics_check', analytics: 'analytics_check' };
+  // The first line stays for its second, and the next one comes after its own two.
+  await push({ steps: { inbox: 'inbox_check', findings: 'analytics_check', analytics: 'analytics_check' } });
   await advance(999);
   expect(line.textContent).toBe('Checking your messages…');
   await advance(1);
   expect(line.textContent).toBe(inbox);
-  await advance(1499);
+  await advance(999);
   expect(line.textContent).toBe(inbox);
   await advance(1);
   expect(line.textContent).toBe('Checking your inbox…');
   status('Checking your analytics…', 3);
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await advance(8000);
+  await push(everyStore('ready'));
   expect(screen.queryByText(/^Checking your/)).toBeNull();
   expect(screen.queryByText(inbox)).toBeNull();
 });
 
-it.each([1500, 1900])('says nothing extra for a step that ends after %i ms', async end => {
-  stores.steps = everyStore('messages_check');
-  await open();
+it.each([1500, 1999])('says nothing extra for a step that ends after %i ms', async end => {
+  await open({ steps: everyStore('messages_check') });
   const line = screen.getByText(inbox);
   const said = new Set<string | null>();
   const observer = new MutationObserver(() => said.add(line.textContent));
   observer.observe(line, { characterData: true, childList: true, subtree: true });
-  // At 1900 ms the last answer with the step is 50 ms old, and the next one comes at 2350 ms.
   await advance(end);
-  delete stores.steps;
+  await push({ steps: undefined });
   await advance(6000);
   observer.disconnect();
   expect(line.textContent).toBe(inbox);
   expect([...said]).toEqual([]);
 });
 
-it('takes a line back when a check fails, and names the step again only after two more seconds of answers', async () => {
-  stores.steps = everyStore('messages_check');
-  await open();
+it('takes a line back while the program is away, and names the step again only after two more seconds', async () => {
+  await open({ steps: everyStore('messages_check') });
   const line = screen.getByText(inbox);
-  await advance(2350);
+  await advance(2000);
   expect(line.textContent).toBe('Checking your messages…');
-  const answer = readiness;
-  readiness = async () => new Response(null, { status: 503 });
-  await advance(500);
+  program.running = false;
+  act(() => program.drop());
+  await advance(1000);
   expect(line.textContent).toBe(inbox);
-  readiness = answer;
-  await advance(2499);
+  await advance(10_000);
+  expect(line.textContent).toBe(inbox);
+  program.running = true;
+  while (program.socket().readyState !== 1) await advance(1);
+  await advance(1999);
   expect(line.textContent).toBe(inbox);
   await advance(1);
   expect(line.textContent).toBe('Checking your messages…');
 });
 
 it('names the update of the inbox for the inbox alone and keeps the general line for a step without words', async () => {
-  stores.steps = { inbox: 'inbox_update', analytics: 'granted', findings: 'toString' };
-  await open();
-  await advance(2350);
+  await open({ steps: { inbox: 'inbox_update', analytics: 'granted', findings: 'toString' } });
+  await advance(2000);
   status('Updating your inbox…');
   status(analytics);
   status(report, 2);
 });
 
 it('takes a step from the connection, by the time that has passed and whatever the clock says', async () => {
-  readiness = async () => new Response(null, { status: 503 });
-  const frame = { binding: 'fixture', inbox: 'ready', findings: 'starting', analytics: 'starting' } as const;
-  const valid = (steps: unknown) => isBrainToBridgeMessage({ type: 'system.state', message_id: crypto.randomUUID(), protocol_version: '2', payload: {
+  const known = { binding: 'fixture', inbox: 'ready', findings: 'starting' } as const;
+  const frame = { ...known, analytics: 'starting' } as const;
+  const valid = (startup: object) => isBrainToBridgeMessage({ type: 'system.state', message_id: crypto.randomUUID(), protocol_version: '2', payload: {
     creator_account_id: findingsAccount, processing_mode: 'realtime', readiness: 'ready', updated_at: new Date().toISOString(),
-    detail: null, startup: { ...frame, steps } } });
+    detail: null, startup } });
   // The service's model takes and refuses the same values (tests/test_startup_review_regressions.py).
-  expect([everyStore('analytics_check'), { inbox: 'inbox_update' }, {}, { inbox: '' }, { vault: 'inbox_check' }, { inbox: true }, null].map(valid))
-    .toEqual([true, true, true, false, false, false, false]);
+  expect([everyStore('analytics_check'), { inbox: 'inbox_update' }, {}, { inbox: '' }, { vault: 'inbox_check' }, { inbox: true }, null]
+    .map(steps => valid({ ...frame, steps }))).toEqual([true, true, true, false, false, false, false]);
+  expect([known, { ...frame, retrying: true }, { ...frame, retrying: 'yes' }].map(valid)).toEqual([true, true, false]);
   const stop = startReadiness(vi.fn(), 'fixture');
   const step = everyStore('analytics_check');
   try {
@@ -230,11 +235,12 @@ it('takes a step from the connection, by the time that has passed and whatever t
     // A step that ends for good keeps its line to the end of that second and no longer.
     acceptReadiness(frame);
     expect(namedStep('analytics')).toBeUndefined();
-    // On a lost connection nothing is known, and a ready store has no line.
+    // On a lost connection nothing is known, so a line stays for its second only, and a ready store has none.
     acceptReadiness({ ...frame, steps: step });
     await advance(2000);
     expect(namedStep('analytics')).toBe('analytics_check');
-    checkConnectionReadiness();
+    connectionLost();
+    await advance(1000);
     expect(namedStep('analytics')).toBeUndefined();
     acceptReadiness({ ...frame, steps: step });
     await advance(2000);
@@ -244,194 +250,125 @@ it('takes a step from the connection, by the time that has passed and whatever t
   } finally { stop(); }
 });
 
-it('does not name a step by an answer that was asked for before its two seconds', async () => {
-  stores.steps = everyStore('messages_check');
-  // The check at 1850 ms reads the step and answers 200 ms later. The step ends at 1900 ms.
-  readiness = async () => {
-    const sampled = JSON.stringify(stores);
-    if (Date.now() === 1850) await new Promise(resolve => setTimeout(resolve, 200));
-    return new Response(sampled, { headers: { 'Content-Type': 'application/json' } });
-  };
-  await open();
-  const line = screen.getByText(inbox);
-  const said = new Set<string | null>();
-  const observer = new MutationObserver(() => said.add(line.textContent));
-  observer.observe(line, { characterData: true, childList: true, subtree: true });
-  await advance(1900);
-  delete stores.steps;
-  await advance(6000);
-  observer.disconnect();
-  expect(checks).toContain(1850);
-  expect([...said]).toEqual([]);
-});
-
 it.each(['one second into a step', 'after its line appeared'])('takes the lines back on a close that ends the connection, %s', async when => {
-  const workspace = await openPublicationWorkspace('starting');
-  stores.steps = everyStore('analytics_check');
-  workspace.connect();
-  const socket = sockets.at(-1)!;
-  const receive = (type: string, payload: object) => act(() => socket.onmessage?.({
-    data: JSON.stringify({ type, message_id: crypto.randomUUID(), protocol_version: '2', payload }) }));
-  receive('system.state', { creator_account_id: findingsAccount, processing_mode: 'realtime', readiness: 'ready',
-    updated_at: new Date().toISOString(), detail: null,
-    startup: { binding, inbox: 'ready', findings: 'starting', analytics: 'starting', steps: stores.steps } });
+  await open({ inbox: 'ready', steps: everyStore('analytics_check') });
   await advance(when.startsWith('one') ? 1000 : 2000);
   expect(namedStep('analytics')).toBe(when.startsWith('one') ? undefined : 'analytics_check');
-  receive('protocol.error', { code: 'identity_conflict', fatal: true, retryable: false, detail: 'Identity conflict', related_message_id: null });
-  act(() => socket.onclose?.({ code: 1002 }));
+  act(() => {
+    program.receive('protocol.error', { code: 'identity_conflict', fatal: true, retryable: false, detail: 'Identity conflict', related_message_id: null });
+    program.drop(1002);
+  });
+  await advance(1000);
   expect(namedStep('analytics')).toBeUndefined();
   await advance(10_000);
   expect(namedStep('analytics')).toBeUndefined();
   // The close ended the connection: no other one was opened.
-  expect(sockets).toHaveLength(1);
+  expect(program.sockets).toHaveLength(1);
 });
 
 it('refuses a page from an earlier start of the service before it reads any state', async () => {
   // Every start of the service gives its pages another binding, so a page that the previous version
-  // served is turned away at its first check and opens no connection.
-  binding = 'earlier-start';
-  stores = { inbox: 'ready', findings: 'starting', analytics: 'starting', steps: everyStore('analytics_check') };
-  readiness = async () => Response.json(stores, { headers: { 'X-Bridge-Binding': 'this-start' } });
+  // served is turned away at its first connection.
+  program = programFixture(findingsAccount, 'this-start', { ...everyStore('ready'), steps: everyStore('analytics_check') });
+  vi.stubGlobal('WebSocket', program.WebSocket);
   await open();
   await advance(30_000);
   expect(bridgeTransportStore.getState().protocolError).toMatchObject({ code: 'unauthorized', fatal: true });
+  expect(bridgeTransportStore.getState().session).toBeNull();
   expect(snapshot()?.inbox).not.toBe('ready');
-  expect(sockets).toHaveLength(0);
-  expect(checks.filter(at => at > 0)).toEqual([]);
+  expect(program.sockets).toHaveLength(1);
+  // It asks once whether its cookie has a session with the new start, which gives it a new page.
+  expect(request.mock.calls.map(([path, init]) => [path, init?.method])
+    .filter(([path]) => String(path).includes('readiness'))).toEqual([['/api/v1/startup/readiness', 'HEAD']]);
   // A frame for another binding is dropped whole, with or without steps.
   expect(acceptReadiness({ binding: 'this-start', inbox: 'ready', findings: 'starting', analytics: 'starting',
     steps: everyStore('analytics_check') })).toBe(false);
   expect(snapshot()?.steps).toBeUndefined();
 });
 
-it('recovers automatically for each store and stops checking once both are ready', async () => {
-  const focus = await open();
-  expect(analyticsStore.getState().state.data).toBeNull();
-  stores.analytics = 'ready';
-  await advance(1000);
-  expect(analyticsStore.getState().state.data).toBeTruthy();
-  expect(screen.queryByText(analytics)).toBeNull();
-  status(inbox);
-  stores.inbox = 'ready';
-  await advance(2000);
-  expect(screen.queryByText(inbox)).toBeNull();
-  expect(document.activeElement).toBe(focus);
-  await advance(90000);
-  expect(checks).toEqual([0, 100, 350, 850, 1350]);
-});
-
-it('opens no WebSocket before inbox readiness and ignores a refused upgrade while starting', async () => {
+it('stays quiet and keeps the state through a connection that is dropped while the inbox opens', async () => {
   await open();
-  expect(sockets).toHaveLength(0);
-  stores.inbox = 'ready';
-  await advance(1000);
-  expect(sockets).toHaveLength(1);
-  stores.inbox = 'starting';
+  const labels: string[] = [];
   const connections: string[] = [];
-  const unsubscribe = bridgeTransportStore.subscribe(() => connections.push(bridgeTransportStore.getState().connection));
-  act(() => { sockets[0].onerror?.(); sockets[0].onclose?.(); });
-  await advance(15000);
+  const unsubscribe = bridgeTransportStore.subscribe(() => {
+    const { connection } = bridgeTransportStore.getState();
+    connections.push(connection);
+    labels.push(presentFreshness({ bridge: connection, snapshotUsable: false, freshness: null, now: new Date(), timeZone: 'UTC' }).label);
+  });
+  program.running = false;
+  act(() => program.drop());
+  await advance(15_000);
+  status(inbox);
+  program.running = true;
+  await push({ inbox: 'ready' });
+  await advance(2000);
   unsubscribe();
   expect(connections).not.toContain('error');
-  expect(sockets).toHaveLength(1);
-  status(inbox);
-  stores.inbox = 'ready';
-  await advance(8000);
-  expect(sockets).toHaveLength(2);
+  expect(labels).not.toContain('Status connection interrupted');
+  expect(screen.queryByText(inbox)).toBeNull();
+  expect(request.mock.calls.filter(([path]) => String(path).includes('readiness'))).toEqual([]);
 });
 
 it('returns to starting on a message read and repeats the read only after readiness', async () => {
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await open();
+  await open(everyStore('ready'));
   const page = thread();
   const read = createMessageApi().getPage({ conversationId: page.conversation_id }).catch(() => null);
-  stores.inbox = 'starting';
+  program.stores.inbox = 'starting';
   await advance(2000);
   status(inbox);
   expect(request.mock.calls.filter(([url]) => String(url).includes('/messages'))).toHaveLength(1);
   expect(screen.queryByText(analytics)).toBeNull();
   history = () => Response.json(page);
-  stores.inbox = 'ready';
-  await advance(8000);
+  await push({ inbox: 'ready' });
+  await advance(50);
   expect((await read)?.conversation_id === page.conversation_id).toBe(true);
   expect(screen.queryByText(inbox)).toBeNull();
   expect(request.mock.calls.filter(([url]) => String(url).includes('/messages'))).toHaveLength(2);
 });
 
 it('uses unavailable copy only for a reported failure and recovers from it', async () => {
-  stores = { inbox: 'unavailable', findings: 'unavailable', analytics: 'unavailable' };
-  await open();
-  status('We couldn’t open your inbox. Quit the app from its tray icon, then open it to try again.');
+  await open(everyStore('unavailable'));
+  status(`We couldn’t open your inbox. ${quitAndOpen}`);
   expect(screen.getByText('Restart the app to open your inbox.')).toBeTruthy();
   expect(screen.getByText('Change dates').closest('[inert]')).toBeTruthy();
   const heading = screen.getByRole('heading', { name: 'We couldn’t open your analytics.' });
   const region = heading.closest('[role="status"][aria-live="polite"]');
-  expect(region?.textContent).toContain('Quit the app from its tray icon, then open it to try again.');
-  status('We couldn’t open your report. Quit the app from its tray icon, then open it to try again.', 2);
-  expect(sockets).toHaveLength(0);
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await advance(8000);
+  expect(region?.textContent).toContain(quitAndOpen);
+  status(`We couldn’t open your report. ${quitAndOpen}`, 2);
+  await push(everyStore('ready'));
+  await advance(50);
   expect(screen.queryByText(/Quit the app/)).toBeNull();
-  expect(sockets).toHaveLength(1);
+  expect(program.sockets).toHaveLength(1);
 });
 
-it.each(['starting', 'missed', 'slow', 'stalled'])('serializes discovery through %s readiness and stops when ready', async mode => {
-  let stale!: (response: Response) => void;
-  readiness = async () => {
-    if (mode === 'missed') throw new TypeError();
-    if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 750));
-    if (mode === 'stalled') return new Promise(resolve => { stale = resolve; });
-    return Response.json(stores);
-  };
-  const stop = startReadiness(vi.fn());
-  try {
-    const cost = mode === 'slow' ? 750 : mode === 'stalled' ? 2000 : 0;
-    const schedule = [0];
-    for (const gap of [100, 250, ...Array(98).fill(500), 10000]) schedule.push(schedule.at(-1)! + cost + gap);
-    await advance(schedule.at(-1)! - 1);
-    expect(checks).toEqual(schedule.slice(0, -1));
-    readiness = async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' });
-    await advance(1);
-    expect(checks).toEqual(schedule);
-    expect(snapshot()?.inbox).toBe('ready');
-    if (mode === 'stalled') {
-      expect(request.mock.calls[schedule.length - 2][1]?.signal?.aborted).toBe(true);
-      stale(Response.json(stores));
-    }
-    await advance(60000);
-    expect(checks).toEqual(schedule);
-    expect(snapshot()?.analytics).toBe('ready');
-  } finally { stop(); }
+it('asks for a restart only for a failure that does not end by itself', async () => {
+  await open({ inbox: 'ready', findings: 'unavailable', analytics: 'unavailable', retrying: true });
+  const heading = screen.getByRole('heading', { name: 'We couldn’t open your analytics.' });
+  const icon = () => document.querySelectorAll('[role="status"] [data-testid="ErrorOutlinedIcon"]').length;
+  expect(heading.closest('[role="status"]')?.textContent).toContain(keepsTrying);
+  status(`We couldn’t open your report. ${keepsTrying}`, 2);
+  expect(screen.queryByText(/Quit the app/)).toBeNull();
+  const icons = icon();
+  await push({ retrying: undefined });
+  expect(heading.isConnected).toBe(true);
+  expect(heading.closest('[role="status"]')?.textContent).toContain(quitAndOpen);
+  status(`We couldn’t open your report. ${quitAndOpen}`, 2);
+  expect(document.body.textContent).not.toContain(keepsTrying);
+  expect(icon()).toBe(icons);
+  await push({ retrying: true });
+  expect(screen.queryByText(/Quit the app/)).toBeNull();
 });
 
-it('keeps a healthy slow body alive and honors a discovery retry limit on resume', async () => {
-  readiness = async () => new Response(null, { status: 503, headers: { 'Retry-After': '3' } });
-  const stop = startReadiness(vi.fn());
-  try {
-    await advance();
-    window.dispatchEvent(new Event('online'));
-    await advance(2999);
-    expect(checks).toEqual([0]);
-    readiness = async () => {
-      const response = Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' });
-      const json = response.json.bind(response);
-      response.json = async () => { await new Promise(resolve => setTimeout(resolve, 1200)); return json(); };
-      return response;
-    };
-    await advance(1000);
-    window.dispatchEvent(new Event('online'));
-    await advance(201);
-    expect(checks).toEqual([0, 3000]);
-    expect(request.mock.calls[1][1]?.signal?.aborted).toBe(false);
-    expect(snapshot()?.analytics).toBe('ready');
-  } finally { stop(); }
-});
-
-it('stops the readiness clock on teardown', async () => {
+it('leaves no connection, request or timer behind on teardown', async () => {
   await open();
   cleanup();
-  await advance(60000);
-  expect(checks).toEqual([0]);
+  expect(program.socket().close).toHaveBeenCalled();
+  program.stop();
+  await advance(1000);
+  expect(vi.getTimerCount()).toBe(0);
+  await advance(60_000);
+  expect(program.sockets).toHaveLength(1);
+  expect(request).not.toHaveBeenCalled();
 });
 
 it('never converts elapsed time into an error or estimate', async () => {
@@ -445,24 +382,26 @@ it('never converts elapsed time into an error or estimate', async () => {
 });
 
 it('waits out a starting report read and retries the original page', async () => {
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await open();
+  await open(everyStore('ready'));
   const read = vi.fn<typeof fetch>().mockResolvedValueOnce(starting()).mockResolvedValueOnce(Response.json(reportFixture()));
-  stores.findings = stores.analytics = 'starting';
+  await push({ findings: 'starting', analytics: 'starting' });
   const result = createRecurringMentionsClient(read).report(reportRequest, new AbortController().signal).catch(() => null);
   await advance(60000);
   status(report, 2);
+  expect(read).toHaveBeenCalledTimes(0);
+  await push({ findings: 'ready', analytics: 'ready' });
+  // The answer can be older than the state, so a refusal waits for the next one.
   expect(read).toHaveBeenCalledTimes(1);
-  stores.findings = stores.analytics = 'ready';
-  await advance(8000);
+  status(report, 2);
+  await push({});
+  await advance(50);
   expect(await result).toMatchObject({ availability: 'available' });
   expect(read.mock.calls[0][0]).toBe(read.mock.calls[1][0]);
 });
 
 it('rechecks after a starting analytics response without losing the date range', async () => {
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await open();
-  stores.analytics = 'starting';
+  await open(everyStore('ready'));
+  program.stores.analytics = 'starting';
   metrics = starting;
   const range = { startDate: '2026-06-01', endDate: '2026-06-30' };
   act(() => { void analyticsStoreActions.setDateRange(range); });
@@ -470,12 +409,12 @@ it('rechecks after a starting analytics response without losing the date range',
   expect(screen.queryByText(analytics)).toBeNull();
   expect(screen.getByText('Your replies')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
-  stores.analytics = 'ready';
   const updated = analyticsUpdateFixture();
   updated.graph.node_count = 7;
   updated.graph.node_counts_by_kind.message = 4;
   metrics = () => Response.json(updated);
-  await advance(8000);
+  await push({ analytics: 'ready' });
+  await advance(50);
   const ranged = request.mock.calls.map(([url]) => new URL(String(url), window.location.origin))
     .filter(url => url.pathname.endsWith('/full') && url.searchParams.has('start_date'));
   expect(ranged).toHaveLength(2);
@@ -488,49 +427,39 @@ it('rechecks after a starting analytics response without losing the date range',
   expect(screen.queryByText(analytics)).toBeNull();
 });
 
-it('ends an unauthorized session without opening the socket or retrying', async () => {
-  readiness = async () => new Response(null, { status: 401 });
+it('ends an unauthorized session without trying again', async () => {
+  program.answers = false;
   await open();
+  const socket = program.socket();
+  socket.readyState = 1;
+  act(() => {
+    socket.onopen?.();
+    program.receive('protocol.error', { code: 'unauthorized', fatal: true, retryable: false, detail: 'Ended', related_message_id: null });
+    program.drop(1002);
+  });
   await advance(60000);
   expect(screen.queryByText('You were signed out.')).toBeTruthy();
-  expect(checks).toHaveLength(1);
-  expect(sockets).toHaveLength(0);
+  expect(program.sockets).toHaveLength(1);
 });
 
 it('does not spend the quote deadline waiting for analytics', async () => {
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await open();
+  await open(everyStore('ready'));
   const read = vi.fn<typeof fetch>().mockResolvedValueOnce(starting()).mockResolvedValueOnce(Response.json(evidence()));
-  stores.analytics = 'starting';
+  program.stores.analytics = 'starting';
   const api = createQuestionApi({ fetcher: read, csrf: () => 'fixture' });
   const result = api.evidence(evidence().reference).catch(() => null);
   await advance(90000);
   expect(read).toHaveBeenCalledTimes(1);
   expect(screen.queryByText(analytics)).toBeNull();
-  stores.analytics = 'ready';
-  await advance(8000);
+  await push({ analytics: 'ready' });
+  await advance(50);
   expect(Boolean(await result)).toBe(true);
   expect(read).toHaveBeenCalledTimes(2);
 });
 
-it('ignores malformed readiness and does not let a late response open a former session', async () => {
-  let finish!: (response: Response) => void;
-  readiness = async () => Response.json({ inbox: 'ready' });
-  await open();
-  expect(sockets).toHaveLength(0);
-  readiness = () => new Promise(resolve => { finish = resolve; });
-  await advance(1000);
-  cleanup();
-  finish(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }));
-  await advance(60000);
-  expect(sockets).toHaveLength(0);
-  expect(checks).toHaveLength(2);
-});
-
 it.each(['storage_unavailable', 'projection_unavailable', 'analytics_projection_storage_unavailable'])(
   'identifies a failed data store from %s without exposing the code', async detail => {
-    stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-    await open();
+    await open(everyStore('ready'));
     const analyticsFailure = detail.startsWith('analytics');
     const failure = () => Response.json({ detail }, { status: 503 });
     const abort = new AbortController();
@@ -542,8 +471,7 @@ it.each(['storage_unavailable', 'projection_unavailable', 'analytics_projection_
       void createMessageApi().getPage({ conversationId: 'sample', signal: abort.signal }).catch(() => null);
     }
     await advance();
-    status(analyticsFailure ? 'We couldn’t open your analytics.'
-      : 'We couldn’t open your inbox. Quit the app from its tray icon, then open it to try again.');
+    status(analyticsFailure ? 'We couldn’t open your analytics.' : `We couldn’t open your inbox. ${quitAndOpen}`);
     expect(screen.queryByText(detail)).toBeNull();
     abort.abort();
     await advance(2000);
@@ -552,9 +480,7 @@ it.each(['storage_unavailable', 'projection_unavailable', 'analytics_projection_
 );
 
 async function openPublicationWorkspace(analytics: 'starting' | 'ready') {
-  binding = 'workspace';
-  stores = { inbox: 'ready', findings: analytics, analytics };
-  readiness = async () => Response.json(stores, { headers: { 'X-Bridge-Binding': 'workspace' } });
+  program.answers = false;
   let publication = identity;
   const previous = request.getMockImplementation()!;
   request.mockImplementation(async (path, init) => {
@@ -568,29 +494,21 @@ async function openPublicationWorkspace(analytics: 'starting' | 'ready') {
     });
     return previous(path, init);
   });
-  await open();
-  let socket = sockets[0];
-  const receive = (type: string, payload: object) => act(() => socket.onmessage?.({
-    data: JSON.stringify({ type, message_id: crypto.randomUUID(), protocol_version: '2', payload }),
-  }));
+  await open({ inbox: 'ready', findings: analytics, analytics });
   return {
     connect() {
-      socket = sockets.at(-1)!;
-      socket.readyState = 1;
-      act(() => socket.onopen?.());
-      const hello = JSON.parse(vi.mocked(socket.send).mock.calls[0][0]);
-      expect(hello.payload.capabilities).toContain('analytics.heads');
-      receive('bridge.session', { binding, creator_account_id: findingsAccount, connection_id: crypto.randomUUID(),
-        bridge_session_id: hello.payload.bridge_session_id, negotiated_protocol_version: '2', server_version: 'example' });
-      receive('state.snapshot', { ...snapshotFrame.payload, creator_account_id: findingsAccount, conversations: [] });
+      // The program reads the publications after the list.
+      program.publications = undefined;
+      act(() => program.answer());
+      expect(program.sent()[0].payload.capabilities).toContain('analytics.heads');
     },
     publish(metrics: string, findings: number, state: 'starting' | 'ready', removals?: number) {
       publication = { ...identity, publication_revision: findings };
-      receive('companion.state', { creator_account_id: findingsAccount, revision: 1,
-        changed_at: new Date().toISOString(), view_revision: snapshotFrame.payload.view_revision });
-      receive('system.state', { creator_account_id: findingsAccount, processing_mode: 'realtime', readiness: 'ready',
-        updated_at: new Date().toISOString(), detail: null, publications: { metrics, findings: String(findings) },
-        startup: { binding, inbox: 'ready', findings: state, analytics: state, removals } });
+      program.publications = { metrics, findings: String(findings) };
+      act(() => {
+        program.checkpoint();
+        program.push({ findings: state, analytics: state, removals });
+      });
     },
   };
 }
@@ -621,83 +539,36 @@ it('resumes publication notifications with a fresh read after an analytics wait'
   await read;
   expect(publications()).toBe(before + 1);
   expect(analyticsStore.getState().publication?.publication_revision).toBe(identity.publication_revision + 1);
-  expect(sockets).toHaveLength(1);
+  expect(program.sockets).toHaveLength(1);
 });
 
-it('keeps the ready inbox visible through a dropped socket and a missed check', async () => {
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await open();
-  readiness = async () => { throw new Error('offline'); };
-  act(() => sockets[0].onclose?.());
-  await advance(1600);
-  expect(checks.length).toBeGreaterThan(1);
+it('keeps the ready inbox visible while the program is away', async () => {
+  await open(everyStore('ready'));
+  program.running = false;
+  act(() => program.drop());
+  await advance(60_000);
   expect(screen.queryByText(inbox)).toBeNull();
-  expect(snapshot()?.inbox).toBe('ready');
+  expect(snapshot()).toMatchObject(everyStore('ready'));
 });
 
-it('does not announce opening before a server response', async () => {
-  readiness = async () => new Response(null, { status: 500 });
+it('says nothing about the start before the program answers, and asks for it only by connecting', async () => {
+  vi.mocked(Math.random).mockReturnValue(0.99);
+  program.running = false;
   await open();
-  await advance(8000);
-  expect(screen.queryByText(inbox)).toBeNull();
-  expect(screen.queryByText(analytics)).toBeNull();
-  expect(screen.queryAllByText(report)).toHaveLength(0);
-  expect(sockets).toHaveLength(0);
-});
-
-it('keeps a refused startup connection quiet', async () => {
-  stores.inbox = 'ready';
-  await open();
-  stores.inbox = 'starting';
-  const labels: string[] = [];
-  const off = bridgeTransportStore.subscribe(() => labels.push(presentFreshness({
-    bridge: bridgeTransportStore.getState().connection, snapshotUsable: false, freshness: null,
-    now: new Date(), timeZone: 'UTC',
-  }).label));
-  act(() => { sockets[0].onerror?.(); sockets[0].onclose?.(); });
-  await advance(3000);
-  off();
+  await advance(60_000);
+  for (const text of [inbox, analytics, report]) expect(screen.queryByText(text)).toBeNull();
+  expect(request).not.toHaveBeenCalled();
+  // A program that comes back is found within two seconds, however long it was away.
+  program.opened.slice(1).forEach((at, index) =>
+    expect(at - program.opened[index]).toBeCloseTo(Math.min(149 * 2 ** index, 2000), -1));
+  program.running = true;
+  await advance(2000);
   status(inbox);
-  expect(labels).not.toContain('Status connection interrupted');
-});
-
-it('cancels the accumulated reconnect delay when the inbox becomes ready', async () => {
-  stores = { inbox: 'ready', findings: 'ready', analytics: 'ready' };
-  await open();
-  for (let attempt = 0; attempt < 7; attempt++) {
-    act(() => sockets.at(-1)!.onclose?.());
-    await advance(45000);
-    expect(sockets.length).toBe(attempt + 2);
-  }
-  stores.inbox = 'starting';
-  act(() => sockets.at(-1)!.onclose?.());
-  await advance(1500);
-  status(inbox);
-  stores.inbox = 'ready';
-  await advance(8000);
-  expect(sockets.length).toBe(9);
-  expect(opened[8] - checks.at(-1)!).toBeGreaterThanOrEqual(0);
-  expect(opened[8] - checks.at(-1)!).toBeLessThanOrEqual(1000);
-  await advance(45000);
-  expect(sockets.length).toBe(9);
-});
-
-it.each([200, 401])('ignores a previous readiness owner returning %s', async code => {
-  let finish!: (response: Response) => void;
-  readiness = () => new Promise(resolve => { finish = resolve; });
-  const ended = vi.fn();
-  const old = startReadiness(ended);
-  readiness = async () => Response.json(stores);
-  const stop = startReadiness(ended);
-  try {
-    await advance();
-    old();
-    finish(Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }, { status: code }));
-    await advance();
-    expect(ended).not.toHaveBeenCalled();
-    expect(snapshot()).toMatchObject(stores);
-    expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
-  } finally { stop(); }
+  const attempts = program.opened.length;
+  await push({ inbox: 'ready' });
+  await advance(60_000);
+  expect(program.opened).toHaveLength(attempts);
+  expect(bridgeTransportStore.getState().connection).toBe('connected');
 });
 
 it('queues both initial notifications over unfinished publication reads', async () => {
@@ -730,7 +601,7 @@ it('queues both initial notifications over unfinished publication reads', async 
   await advance(50);
   for (let turn = 0; turn < 20 && held.length < 4; turn++) await advance(10);
   expect(held.sort()).toEqual(['full', 'full', 'publication', 'publication']);
-  expect(sockets).toHaveLength(1);
+  expect(program.sockets).toHaveLength(1);
 });
 
 async function readyWorkspace(revision = 2) {
@@ -779,8 +650,8 @@ it('keeps values and an open question source through ten ordinary publications',
       expect(analyticsStore.getState().state.data?.graph.nodeCount).toBe(revision + 3);
       expect(analyticsStore.getState().publication?.publication_revision).toBe(revision);
     }
-    act(() => sockets[0].onclose?.());
-    await advance();
+    act(() => program.drop());
+    await advance(150);
     workspace.connect();
     workspace.publish('12', 12, 'ready');
     await advance(1200);
@@ -789,7 +660,7 @@ it('keeps values and an open question source through ten ordinary publications',
   } finally { off.forEach(stop => stop()); close(); }
 });
 
-it.each(['frame', 'check'])('clears everything when only the count in the next %s tells of a missed removal', async place => {
+it.each(['state of the start', 'full state'])('clears everything when only the count in the next %s tells of a missed removal', async place => {
   const workspace = await readyWorkspace();
   const { questions, close } = await openQuestion();
   const cleared = new Set<string>();
@@ -799,21 +670,17 @@ it.each(['frame', 'check'])('clears everything when only the count in the next %
     questions.subscribe(({ result, source }) => note({ result, source })),
   ];
   try {
-    stores.removals = 4;
     workspace.publish('a', 2, 'ready', 4);
-    if (place === 'check') stores.removals = 5;
-    act(() => sockets[0].onclose?.());
-    await advance();
-    if (place === 'frame') {
-      workspace.connect();
+    act(() => program.drop());
+    await advance(150);
+    if (place !== 'full state') program.stores.removals = 5;
+    workspace.connect();
+    if (place === 'full state') {
       expect([...cleared]).toEqual([]);
       workspace.publish('a', 2, 'ready', 5);
     }
     expect([...cleared].sort()).toEqual(['publication', 'result', 'source', 'summary']);
-    if (place === 'check') {
-      workspace.connect();
-      workspace.publish('a', 2, 'ready', 5);
-    }
+    workspace.publish('a', 2, 'ready', 5);
     await advance(1200);
     expect(analyticsStore.getState().state.data).toBeTruthy();
     expect(analyticsStore.getState().publication?.publication_revision).toBe(2);
@@ -848,12 +715,10 @@ it.each(['report_expired', 'report_waiting_for_capture'])('removes the saved rep
 
 it.each(['equal', 'metrics', 'findings'])('compares reconnect markers once (%s)', async kind => {
   const workspace = await readyWorkspace();
-  stores.removals = 4;
   workspace.publish('a', 2, 'ready', 4);
   const old = analyticsStore.getState();
-  act(() => sockets[0].onclose?.());
-  await advance();
-  expect(sockets).toHaveLength(2);
+  act(() => program.drop());
+  await advance(150);
   workspace.connect();
   expect(analyticsStore.getState().state.data).toBe(old.state.data);
   expect(analyticsStore.getState().publication).toBe(old.publication);
@@ -874,8 +739,8 @@ it('finishes an ordinary update interrupted before its read by a reconnect', asy
   const workspace = await readyWorkspace();
   const old = analyticsStore.getState();
   workspace.publish('b', 3, 'ready');
-  act(() => sockets[0].onclose?.());
-  await advance();
+  act(() => program.drop());
+  await advance(150);
   workspace.connect();
   workspace.publish('b', 3, 'ready');
   expect(analyticsStore.getState().state.data).toBe(old.state.data);

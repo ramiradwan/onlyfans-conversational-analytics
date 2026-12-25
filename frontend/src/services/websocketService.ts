@@ -1,9 +1,10 @@
-import { onResultsRemoved, acceptReadiness, checkConnectionReadiness, currentBinding, forgetSteps, readiness, subscribeReadiness, verifyBinding } from './startupReadiness';
+import { onResultsRemoved, acceptReadiness, connectionLost, currentBinding, readiness, verifyBinding } from './startupReadiness';
 import {
   parseBrainToBridgeMessage,
   parseBridgeToBrainMessage,
   type BrainToBridgeMessage,
   type BridgeSessionMessage,
+  type BridgeSessionPayload,
   type CompanionStatePayload,
   type BridgeToBrainMessage, type InboxPosition, type InboxResult, type ReportSample,
   type PresenceStateMessage,
@@ -73,7 +74,8 @@ function normalizeUrl(url: string): string {
 
 export class BridgeWebSocketService {
   private socket: WebSocketLike | null = null;
-  private stopWaiting: (() => void) | null = null;
+  // The session of a connection whose inbox is not open yet. Until then it only brings the state of the start.
+  private opening: BridgeSessionPayload | null = null;
   private arm(socket: WebSocketLike | null, delay = 3000) {
     this.clearReconnectTimer();
     if (socket) this.reconnectTimer = this.scheduler.setTimeout(() => {
@@ -100,6 +102,7 @@ export class BridgeWebSocketService {
   private readonly reconnectMaxMs: number;
   private readonly protocolVersion: ProtocolVersion;
   private reconnectAttempt = 0;
+  private lastClose = 0;
   private manuallyStopped = true;
   private reconnectAllowed = true;
 
@@ -113,11 +116,11 @@ export class BridgeWebSocketService {
       options.webSocketFactory ?? ((url) => new WebSocket(url) as unknown as WebSocketLike);
     this.store = options.store ?? bridgeTransportStore;
     this.scheduler = options.scheduler ?? defaultScheduler;
-    this.random = options.random ?? Math.random;
+    this.random = options.random ?? (() => Math.random());
     this.idFactory = options.idFactory ?? defaultIdFactory;
     this.now = options.now ?? Date.now;
-    this.reconnectBaseMs = options.reconnectBaseMs ?? 500;
-    this.reconnectMaxMs = options.reconnectMaxMs ?? 30_000;
+    this.reconnectBaseMs = options.reconnectBaseMs ?? 100;
+    this.reconnectMaxMs = options.reconnectMaxMs ?? 2000;
     this.protocolVersion = options.protocolVersion ?? '2';
   }
 
@@ -149,13 +152,11 @@ export class BridgeWebSocketService {
   disconnect(): void {
     this.manuallyStopped = true;
     this.reconnectAllowed = false;
-    this.stopWaiting?.();
-    this.stopWaiting = null;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
     this.clearPresenceTimer();
     const socket = this.socket;
-    this.socket = null;
+    this.socket = this.opening = null;
     this.pending = undefined;
     if (socket) socket.close(1000, 'Bridge stopped');
     this.store.markDisconnected();
@@ -243,36 +244,15 @@ export class BridgeWebSocketService {
     return true;
   }
 
-  private watchReadiness(): void {
-    if (this.stopWaiting || !readiness()) return;
-    let waiting = readiness()?.inbox !== 'ready';
-    this.stopWaiting = subscribeReadiness(() => {
-      if (readiness()?.inbox !== 'ready') {
-        waiting = true;
-        this.store.setConnection('connecting');
-      } else {
-        this.clearReconnectTimer();
-        if (waiting) this.reconnectAttempt = 0;
-        this.openSocket(!waiting && this.store.getState().connection === 'reconnecting');
-      }
-    });
-  }
-
   private openSocket(reconnecting: boolean): void {
-    const startup = readiness();
-    if (startup && startup.inbox !== 'ready') {
-      this.watchReadiness();
-      return;
-    }
-    this.stopWaiting?.();
-    this.stopWaiting = null;
     this.store.setConnection(reconnecting ? 'reconnecting' : 'connecting');
     const socket = this.webSocketFactory(this.url);
     this.socket = socket;
-    if (!startup || currentBinding()) this.arm(socket);
+    // The browser itself can hold an attempt back for five seconds after some that failed.
+    this.arm(socket, 10000);
     socket.onopen = () => {
       if (this.socket !== socket) return;
-      if (!startup || currentBinding()) this.arm(socket);
+      this.arm(socket);
       this.store.setConnection('handshaking');
       this.openingPosition = this.position;
       const hello: BridgeToBrainMessage = {
@@ -307,7 +287,7 @@ export class BridgeWebSocketService {
       decoded = JSON.parse(String(data));
     } catch {
       this.store.setConnection('error');
-      socket.close(1002, 'Malformed JSON from Brain');
+      socket.close(4002, 'Malformed JSON from Brain');
       return;
     }
 
@@ -323,7 +303,7 @@ export class BridgeWebSocketService {
         this.requestResync('invalid_delta');
       } else {
         this.store.setConnection('error');
-        socket.close(1002, 'Invalid protocol frame from Brain');
+        socket.close(4002, 'Invalid protocol frame from Brain');
       }
       return;
     }
@@ -333,11 +313,11 @@ export class BridgeWebSocketService {
       return;
     }
 
-    const session = this.store.getState().session;
+    const session = this.store.getState().session ?? this.opening;
     if (session === null) {
       if (message.type !== 'bridge.session') {
         this.reconnectAllowed = true;
-        socket.close(1002, 'Expected bridge.session');
+        socket.close(4002, 'Expected bridge.session');
         return;
       }
       this.acceptSession(message);
@@ -345,7 +325,7 @@ export class BridgeWebSocketService {
     }
 
     if (message.type === 'bridge.session') {
-      socket.close(1002, 'Duplicate bridge.session');
+      socket.close(4002, 'Duplicate bridge.session');
       return;
     }
     if (message.payload.creator_account_id !== session.creator_account_id) {
@@ -358,7 +338,7 @@ export class BridgeWebSocketService {
   private rejectIdentity(socket: WebSocketLike | null) {
     this.reconnectAllowed = false;
     this.store.setProtocolError({ code: 'identity_conflict', fatal: true, retryable: false, detail: '', related_message_id: null });
-    socket?.close(1008, 'Identity conflict');
+    socket?.close(4008, 'Identity conflict');
   }
 
   private acceptSession(message: BridgeSessionMessage): void {
@@ -375,16 +355,18 @@ export class BridgeWebSocketService {
       return;
     }
     this.arm(payload.binding ? this.socket : null);
-    this.reconnectAttempt = 0;
+    if (payload.binding) this.opening = payload;
+    else this.begin(payload);
+  }
+
+  private begin(payload: BridgeSessionPayload): void {
+    this.opening = null;
     for (const stream of Object.values(this.streams)) stream.watch = stream.sample = undefined;
     this.store.acceptSession(payload);
     for (const key of ['report', 'model'] as const) {
       if (this.streams[key].readers.size && !this.streams[key].watch) this.syncProgress(key);
     }
-    if (payload.binding) {
-      void verifyBinding();
-      if (this.openingPosition !== this.position) this.requestResync('window');
-    }
+    if (payload.binding && this.openingPosition !== this.position) this.requestResync('window');
   }
 
   private dispatchBoundMessage(
@@ -405,11 +387,17 @@ export class BridgeWebSocketService {
       case 'agent.state':
         this.store.setAgent(message.payload);
         return;
-      case 'system.state':
-        if (message.payload.startup && acceptReadiness(message.payload.startup, message.payload.publications)
-          && message.payload.startup.inbox !== 'ready') this.arm(this.socket, 10000);
-        this.store.setSystem(message.payload);
+      case 'system.state': {
+        const { startup, publications } = message.payload;
+        const { opening } = this;
+        if (startup && acceptReadiness(startup, publications, opening !== null) && startup.inbox !== 'ready') this.arm(this.socket, 10000);
+        if (!opening) this.store.setSystem(message.payload);
+        else if (startup?.inbox === 'ready') {
+          this.arm(this.socket);
+          this.begin(opening);
+        }
         return;
+      }
       case 'report.progress':
       case 'model.progress': {
         const stream = message.type === 'model.progress' ? this.streams.model : this.streams.report;
@@ -470,7 +458,7 @@ export class BridgeWebSocketService {
     this.store.setProtocolError(message.payload);
     if (message.payload.fatal) {
       this.reconnectAllowed = message.payload.retryable;
-      this.socket?.close(1002, message.payload.code);
+      this.socket?.close(4002, message.payload.code);
     } else if (message.payload.retryable && message.payload.code === 'validation_failed') {
       this.requestResync('invalid_delta');
     }
@@ -480,37 +468,34 @@ export class BridgeWebSocketService {
     if (this.socket !== socket) return;
     this.clearReconnectTimer();
     if (code === 1012) { this.store.reset(); this.store.bindAccount(this.creatorAccountId); }
-    this.socket = null;
+    this.socket = this.opening = null;
     this.pending = undefined;
-    // A close that ends the connection for good also leaves nothing known about the startup work.
-    forgetSteps();
+    const state = this.store.getState();
+    connectionLost(state.publications);
     if (this.manuallyStopped || !this.reconnectAllowed) {
       this.store.markDisconnected();
       return;
     }
-    this.watchReadiness();
     const startup = readiness();
-    const state = this.store.getState();
     this.store.markDisconnected(Boolean(state.reconnectGrace || state.session && state.readModelState === 'realtime'
       && !state.protocolError?.fatal));
     const quiet = Boolean(startup && (startup.inbox !== 'ready' || state.viewRevision === null));
     this.store.setConnection(quiet ? 'connecting' : 'reconnecting');
-    if (startup) checkConnectionReadiness(state.publications);
-    else this.scheduleReconnect();
+    // Only a connection that lasted starts the delays again.
+    if (this.now() - this.lastClose > 10_000) this.reconnectAttempt = 0;
+    this.lastClose = this.now();
+    this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer !== null) return;
-    const exponential = Math.min(
-      this.reconnectMaxMs,
-      this.reconnectBaseMs * 2 ** this.reconnectAttempt,
-    );
-    const jittered = Math.max(0, Math.round(exponential * (0.5 + this.random())));
+    const exponential = this.reconnectBaseMs * 2 ** this.reconnectAttempt;
+    const delay = Math.min(this.reconnectMaxMs, Math.round(exponential * (0.5 + this.random())));
     this.reconnectAttempt += 1;
     this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.manuallyStopped) this.openSocket(this.store.getState().connection === 'reconnecting');
-    }, jittered);
+    }, delay);
   }
 
   private clearReconnectTimer(): void {

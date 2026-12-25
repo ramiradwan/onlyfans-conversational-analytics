@@ -9,8 +9,8 @@ import {
 } from '../../analytics/conversationSubjects';
 import { FindingsClientError } from '../../analytics/findingsClient';
 import type { FindingsPublication } from '../../analytics/findingsPublication';
-import { useReportReset, useResultLayout, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
-import { quitAndOpen } from '../../services/startupCopy';
+import { useReportReset, useResultLayout, useRetrying, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
+import { keepsTrying, quitAndOpen } from '../../services/startupCopy';
 import { readiness as startupReadiness, resultVersion } from '../../services/startupReadiness';
 import { analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
 import { ResultRead } from '../../store/resultRead';
@@ -73,6 +73,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
 
   const findings = useStartupState('findings');
   const closed = useStartupState('fan') === 'unavailable';
+  const retrying = useRetrying();
   // A removal can take minutes, and the read is refused until it is over.
   const failure = error === 'repeating' && (report || findings === 'starting') ? null : error;
   const waiting = !report && !absent && !failure;
@@ -324,7 +325,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   }
 
   const reading = total !== null && report ? { read: total - report.reading.unread, total } : null;
-  const trouble = closed ? quitAndOpen : failure && 'The app keeps trying.';
+  const trouble = closed && !retrying ? quitAndOpen : (closed || failure) && keepsTrying;
   const unfinished = report?.unavailable_reason === 'assessment_incomplete' && report.reading.unread > 0;
   const paused = report !== null && report.reading.paused && report.reading.unread > 0;
   const shapes = !trouble && !subjects.length && !nothing && !unprepared && !paused && (!report?.unavailable_reason || unfinished);

@@ -3,10 +3,10 @@ import { Typography, type Theme, type TypographyProps } from '@mui/material';
 import type { SystemStyleObject } from '@mui/system';
 
 import { useLongGap } from '../../hooks/useStartupMessage';
-import { quitAndOpen } from '../../services/startupCopy';
+import { isFailure } from '../../services/startupCopy';
 
 export function StartupText({ message }: { message: string }) {
-  return <>{message.endsWith(quitAndOpen) && <ErrorOutlineRounded aria-hidden="true" color="warning"
+  return <>{isFailure(message) && <ErrorOutlineRounded aria-hidden="true" color="warning"
     sx={{ fontSize: '1.2em', verticalAlign: 'text-bottom', mr: 0.75 }} />}{message}</>;
 }
 

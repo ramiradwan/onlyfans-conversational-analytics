@@ -252,14 +252,20 @@ class AccessEventResponse(StreamingResponse):
     def __init__(self, streams: AccessStreams, read: Callable[[], tuple], database,
                  next_boundary: Callable[[], float | None], *, archive=False) -> None:
         self.archive = archive
-        self.retired = False
+        self.retired = self.stores_changed = False
         self.database = database
         self.streams, self.read, self.next_boundary = streams, read, next_boundary
         super().__init__(self.frames(), media_type="text/event-stream",
                          headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
         self.listener = None
 
+    def set(self) -> None:
+        """Wake for a store that opened, failed or closed for a removal."""
+        self.stores_changed = True
+        self.listener[1].set()
+
     async def __call__(self, scope, receive, send) -> None:
+        from app.core.readiness import listeners as readiness_listeners
         from app.provisioning.events import events
 
         if (self.streams.closed or len(self.streams.active) >= _ACCESS_STREAM_LIMIT
@@ -272,10 +278,13 @@ class AccessEventResponse(StreamingResponse):
         self.listener = events.subscribe()
         try:
             loop, signal, *_ = self.listener
+            if self.archive:
+                readiness_listeners.add((loop, self))
             with self.database.observe_commits(lambda: loop.call_soon_threadsafe(signal.set)):
                 await super().__call__(scope, receive, send)
         finally:
             events.unsubscribe(self.listener)
+            readiness_listeners.discard((loop, self))
             self.streams.active.discard(self)
             events.unwatch(self)
 
@@ -288,6 +297,7 @@ class AccessEventResponse(StreamingResponse):
             # Clear before the read. A commit during the read or the send stays
             # set for the next iteration.
             signal.clear()
+            changed, self.stores_changed = self.stores_changed, False
             try:
                 value = await asyncio.to_thread(self.read)
                 boundary = await asyncio.to_thread(self.next_boundary)
@@ -303,6 +313,9 @@ class AccessEventResponse(StreamingResponse):
                 if value[0] == "locked":
                     return
                 previous = value
+            if changed:
+                # A read that was refused while a store was closed can be asked again.
+                yield "event: stores\ndata: {}\n\n"
             wait = _KEEPALIVE_SECONDS if boundary is None else min(
                 _KEEPALIVE_SECONDS, boundary + _BOUNDARY_MARGIN_SECONDS)
             try:

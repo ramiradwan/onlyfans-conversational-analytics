@@ -8,10 +8,9 @@ import { requestLocalAssertion, windowsHelloHeaders, type LoginOptions } from '.
 import { formatMessageTime } from '../analytics/formatAnalytics';
 import { OnboardingWorkspace } from '../components/OnboardingWorkspace';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
-import { getConfig } from '../config/fastapiConfig';
 import { exportSavedJson } from '../services/savedDataExport';
 import { startupCopy } from '../services/startupCopy';
-import { CHECK_INTERVAL_MS, inboxCommand, InboxCommandRefused, storeFailure } from '../services/startupReadiness';
+import { inboxCommand, InboxCommandRefused, storeFailure } from '../services/startupReadiness';
 import { usePasskeyOpen } from '../services/usePasskeyOpen';
 
 interface Archive {
@@ -55,11 +54,20 @@ async function post(path: string, signal: AbortSignal, csrf?: string, body?: obj
   return response;
 }
 
-// Saved data uses its own authenticated archive instead of the bridge readiness route.
+// The page's own stream sends `stores` when a store opens, fails or closes, and `access` at least every 15 seconds.
+const frames = { stores: Promise.withResolvers<void>(), access: Promise.withResolvers<void>() };
+function received({ type }: Event) {
+  const kind = type as keyof typeof frames;
+  frames[kind].resolve();
+  frames[kind] = Promise.withResolvers();
+}
+
+// A read that a store refuses is asked again when the stores change after the question. A failed one does not wait for that.
 async function readSaved(path: string, signal: AbortSignal, csrf: string, status: (text: string) => void, beforeDelete = false) {
   const analytics = path === 'metrics' || path.startsWith('results');
   for (;;) {
     signal.throwIfAborted();
+    const next = { ...frames };
     const response = await post(path, signal, csrf, undefined, true);
     signal.throwIfAborted();
     if (response.status !== 503) {
@@ -71,15 +79,12 @@ async function readSaved(path: string, signal: AbortSignal, csrf: string, status
     if (!failure) throw new Locked();
     void response.body?.cancel().catch(() => undefined);
     if (beforeDelete && failure === 'unavailable') throw new InboxCommandRefused(failure);
-    status(startupCopy[analytics ? 'analytics' : 'inbox'][failure]);
+    const retrying = response.headers.has('Retry-After') && failure === 'unavailable';
+    status(analytics ? startupCopy.analytics[retrying ? 'retrying' : failure] : startupCopy.inbox[failure]);
     await new Promise<void>(resolve => {
-      const finish = () => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', finish);
-        resolve();
-      };
-      const timer = setTimeout(finish, CHECK_INTERVAL_MS);
-      signal.addEventListener('abort', finish, { once: true });
+      void next.stores.promise.then(resolve);
+      if (failure === 'unavailable') void next.access.promise.then(resolve);
+      signal.addEventListener('abort', () => resolve(), { once: true });
     });
   }
 }
@@ -119,7 +124,6 @@ export function SavedDataView() {
   useEffect(() => {
     if (!session) return undefined;
     const timer = window.setTimeout(lock, Math.max(0, session.deadline - Date.now()));
-    const watch = getConfig().ACCOUNT_PASSKEY_ENABLED;
     let events: EventSource | undefined;
     let stale: number | undefined, revision: string | undefined;
     let retired = false;
@@ -128,41 +132,36 @@ export function SavedDataView() {
       if (current.current) { pending.current = refresh; return; }
       void act('refresh');
     };
-    if (watch) {
-      stale = window.setTimeout(lock, 10000);
-      try {
-        events = new EventSource('/api/v1/saved-data/session/events');
-        events.onerror = () => { if (!retired) lock(); };
-        events.addEventListener('access', event => {
-          if (retired) return;
-          try {
-            const frame = JSON.parse((event as MessageEvent<string>).data);
-            if (frame.access !== 'available' || typeof frame.revision !== 'string'
-              || !/^[a-f0-9]{64}$/u.test(frame.revision) || Object.keys(frame).length !== 2) return lock();
-            window.clearTimeout(stale);
-            stale = window.setTimeout(lock, 45000);
-            if (frame.revision === revision) return;
-            if (revision) {
-              content.current = undefined;
-              setArchive(null); setConfirming(null); setResults(null); setShownResult(null); setMetrics(null);
-              current.current?.abort();
-              current.current = null;
-            }
-            revision = frame.revision;
-            refresh();
-          } catch { lock(); }
-        });
-      } catch { lock(); }
-    } else {
-      window.addEventListener('focus', refresh);
-      stale = window.setInterval(refresh, 15000);
-      refresh();
-    }
+    stale = window.setTimeout(lock, 10000);
+    try {
+      events = new EventSource('/api/v1/saved-data/session/events');
+      events.onerror = () => { if (!retired) lock(); };
+      events.addEventListener('stores', received);
+      events.addEventListener('access', event => {
+        if (retired) return;
+        try {
+          const frame = JSON.parse((event as MessageEvent<string>).data);
+          if (frame.access !== 'available' || typeof frame.revision !== 'string'
+            || !/^[a-f0-9]{64}$/u.test(frame.revision) || Object.keys(frame).length !== 2) return lock();
+          window.clearTimeout(stale);
+          stale = window.setTimeout(lock, 45000);
+          received(event);
+          if (frame.revision === revision) return;
+          if (revision) {
+            content.current = undefined;
+            setArchive(null); setConfirming(null); setResults(null); setShownResult(null); setMetrics(null);
+            current.current?.abort();
+            current.current = null;
+          }
+          revision = frame.revision;
+          refresh();
+        } catch { lock(); }
+      });
+    } catch { lock(); }
     return () => {
       retired = true;
       window.clearTimeout(timer);
       window.clearTimeout(stale);
-      window.removeEventListener('focus', refresh);
       events?.close();
     };
   }, [session, lock]);
@@ -307,7 +306,7 @@ export function SavedDataView() {
         <Typography component="h1" variant="h4">Saved data</Typography>
         <div style={{ marginBlock: 0 }}><ReservedNotice id="saved-data-status" label="Saved data" status={waiting} notice={null}
           shortStatus={waiting === startupCopy.analytics.starting ? 'Opening results…'
-            : waiting === startupCopy.inbox.starting ? 'Opening inbox…' : waiting === startupCopy.analytics.unavailable ? 'Can’t open analytics' : 'Can’t open inbox'} /></div>
+            : waiting === startupCopy.inbox.starting ? 'Opening inbox…' : waiting === startupCopy.inbox.unavailable ? 'Can’t open inbox' : 'Can’t open analytics'} /></div>
         {archive?.deletion_pending ? <>
           <Typography role="status">Deleting saved data…</Typography>
           {lockButton}
@@ -349,7 +348,7 @@ export function SavedDataView() {
             {lockButton}
           </Stack>
         </> : session ? <>
-          <Typography role="status" sx={{ py: 1 }}>Opening your saved data…</Typography>
+          <Typography role="status" sx={{ py: 1, visibility: waiting ? 'hidden' : undefined }}>Opening your saved data…</Typography>
         </> : <>
           <Typography>Use your passkey to open your saved messages and analysis on this computer.</Typography>
           <Button variant="contained" disabled={busy} onClick={() => void act('unlock')}>

@@ -158,6 +158,7 @@
     "tests/test_bootstrap_status.py": 8,
     "tests/test_boundary_declaration.py": 8,
     "tests/test_bounded_publication.py": 6,
+    "tests/test_bridge_during_startup.py": 7,
     "tests/test_browser_authentication_client.py": 3,
     "tests/test_browser_ceremony_client.py": 2,
     "tests/test_browser_ceremony_wait_client.py": 2,
@@ -685,11 +686,11 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "22af6a45121103891f4b5f376e45712835ede14a20131542ae4b3fd864c41dce",
+    "inventory_sha256": "0838a42e1c4e09be143ed6f6cc20b45168202deca614d8fa26b01ff83f3a9a5b",
     "changes": {
       "full": {
         "added": [
-          "tests/test_message_analysis.py"
+          "tests/test_bridge_during_startup.py"
         ],
         "removed": [],
         "modeled_load": {
@@ -699,7 +700,7 @@
           "4": 2215,
           "5": 1301,
           "6": 1365,
-          "7": 918,
+          "7": 942,
           "8": 1376
         }
       },
@@ -716,9 +717,7 @@
         }
       },
       "analytics": {
-        "added": [
-          "tests/test_message_analysis.py"
-        ],
+        "added": [],
         "removed": [],
         "modeled_load": {
           "1": 443,

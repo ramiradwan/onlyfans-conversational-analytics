@@ -717,15 +717,15 @@ def test_agent_lease_timing_rejects_heartbeat_at_or_after_timeout(
         )
 
 
-def test_startup_sends_only_one_system_baseline():
+def test_the_first_state_goes_out_before_the_list():
     with TestClient(app) as client, client.websocket_connect("/ws/bridge") as socket:
         hello = fixture("bridge.hello")
         hello["payload"]["capabilities"].extend(["bridge.lifetime", "companion.checkpoint", "startup.ready"])
         socket.send_json(hello)
-        frames = [socket.receive_json()["type"] for _ in range(6)]
-        assert frames[:2] == ["bridge.session", "state.snapshot"]
-        # The startup states come beside the other frames, whenever they are known.
-        assert sorted(frames[2:]) == ["agent.state", "companion.state", "presence.state", "system.state"]
+        frames = [socket.receive_json()["type"] for _ in range(7)]
+        assert frames[:3] == ["bridge.session", "system.state", "state.snapshot"]
+        # The watched states come beside the other frames, whenever they are known.
+        assert sorted(frames[3:]) == ["agent.state", "companion.state", "presence.state", "system.state"]
 
 
 @pytest.fixture
@@ -762,10 +762,11 @@ def test_a_new_connection_gets_its_list_before_the_summary_is_answered(summary_q
         hello["payload"]["capabilities"].extend(
             ["bridge.lifetime", "companion.checkpoint", "startup.ready", "inbox.window"])
         socket.send_json(hello)
-        session, *frames = [socket.receive_json() for _ in range(5)]
+        session, *frames = [socket.receive_json() for _ in range(6)]
         assert not summary_question.done(), "the list waited for the analysis"
         assert [frame["type"] for frame in frames] == [
-            "state.snapshot", "presence.state", "agent.state", "companion.state"]
+            "system.state", "state.snapshot", "presence.state", "agent.state", "companion.state"]
+        assert "analytics" not in frames[0]["payload"]["startup"], "a state was told that only the question knows"
         resync = fixture("state.resync")
         resync["payload"].update(
             connection_id=session["payload"]["connection_id"], creator_account_id=DEV_ACCOUNT_ID,
@@ -1008,7 +1009,7 @@ async def test_a_repeated_answer_is_asked_again_without_another_change(tmp_path)
     loop, again, waits, samples = asyncio.get_running_loop(), asyncio.Event(), [], []
     heads = dict(metrics="1", findings="1")
 
-    async def read(account, last):
+    async def read(account, last, opening=False):
         waits.append(last.pop("wait", None))
         if len(waits) < 5:
             # The even reads repeat the yes of the read before.
@@ -1637,8 +1638,8 @@ async def test_disconnect_during_report_expiry_wake(tmp_path):
     state = SimpleNamespace(publication_path=tmp_path / "reports.sqlite3",
                             publication_delay=60, publication_reader=lambda known: None)
     binding = SimpleNamespace(websocket=SimpleNamespace(state=state), creator_account_id=DEV_ACCOUNT_ID,
-                              marker="boot.scope", model=None, report=None)
-    manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda _: {})
+                              marker="boot.scope", model=None, report=None, connection_id="page", data_revision=0)
+    manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda _: {}, bridges={"page": binding})
     before = set(readiness_listeners)
     await InMemoryTransportManager.watch_startup(
         manager, binding, AsyncMock(return_value=dict(inbox="pending", findings="ready", analytics="ready")))

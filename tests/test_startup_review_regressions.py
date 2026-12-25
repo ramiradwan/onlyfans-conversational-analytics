@@ -697,11 +697,12 @@ async def connected(database, account):
         publication_path=Path("analytics.sqlite3"),
         publication_reader=lambda known: connection.sampled() or dict(heads),
         storage_reader=lambda known: None)
+    # The page of this connection has its first list.
     binding = SimpleNamespace(creator_account_id=account, marker="", model=None, report=None, watching=None,
-        data_revision=None,
+        connection_id="page", data_revision=0,
         websocket=SimpleNamespace(state=connection.state))
     manager = SimpleNamespace(send_bridge=send, send_snapshot=AsyncMock(), schedule_projection=Mock(),
-                              system_state_payload=lambda account: {}, canonical_database=database)
+                              bridges={"page": binding}, system_state_payload=lambda account: {}, canonical_database=database)
     await InMemoryTransportManager.watch_startup(manager, binding, main.store_readiness)
     try:
         yield connection

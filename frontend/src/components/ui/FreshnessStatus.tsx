@@ -39,6 +39,7 @@ export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new D
     setHeld({ value: latest.current, since: performance.now() });
   }, [key, hold, held]);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  if (anchor && !shown.label) setAnchor(null);
   const id = useId();
   const phase = useSyncExternalStore(connectionGrace.subscribe, connectionGrace.getSnapshot);
   const note = connectionNote(phase);
@@ -70,7 +71,7 @@ export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new D
   return <>
     <ButtonBase data-reserved-region="freshness-status" data-region-role="fixed" aria-haspopup="dialog" aria-expanded={Boolean(anchor)} aria-controls={anchor ? id : undefined}
       aria-label={`Status: ${shown.label}. Show details`} onClick={(event) => setAnchor(event.currentTarget)}
-      sx={{ inlineSize: tokens.inlineSize, blockSize: tokens.blockSize, flex: 'none', fontSize: tokens.fontSize, lineHeight: `${tokens.blockSize}px`, px: `${tokens.paddingInline}px`,
+      sx={{ visibility: shown.label ? undefined : 'hidden', inlineSize: tokens.inlineSize, blockSize: tokens.blockSize, flex: 'none', fontSize: tokens.fontSize, lineHeight: `${tokens.blockSize}px`, px: `${tokens.paddingInline}px`,
         display: 'grid', gridTemplateColumns: `${tokens.iconGutter}px minmax(0,1fr)`, columnGap: `${tokens.gap}px`, whiteSpace: 'nowrap', textAlign: 'start', fontVariantNumeric: 'tabular-nums',
         borderRadius: '999px', color: shown.tone === 'settled' ? 'text.secondary' : 'text.primary', transition: 'background-color 120ms', '&:hover': { bgcolor: 'action.hover' },
         '&:focus-visible': { outline: `${effectTokens.focus.width} solid`, outlineColor: 'primary.main', outlineOffset: effectTokens.focus.offset } }}>
