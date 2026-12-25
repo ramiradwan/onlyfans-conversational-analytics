@@ -52,7 +52,7 @@ The historical appearance fixture is unchanged. Compatibility checks retain its 
 
 ## Review contracts
 
-The desktop rail uses opaque paper. Its item width derives from the rail width and the difference between surface and control radii. Hover is weaker than selection; keyboard focus uses the authored hover fill and a visible ring. Icon buttons keep pointer feedback but omit the default animated keyboard ripple. Tooltip colors and both brand tiles use shared intents.
+The desktop rail uses opaque paper. Its item width derives from the rail width and the difference between surface and control radii. Hover is weaker than selection; keyboard focus uses the authored hover fill and a visible ring. Buttons, icon buttons and segments keep pointer feedback but omit the default animated keyboard ripple, because they have the ring. Tabs, checkboxes and radio buttons have no ring and keep it. Tooltip colors and both brand tiles use shared intents.
 
 Motion keyframes live in the token source and run through `presentationMotion.ts`. Arrivals use transform and opacity only, last at most the spatial duration including delay, and stop under reduced motion. The healthy app status settles once; shared section statuses do not animate by default.
 

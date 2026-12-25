@@ -323,7 +323,7 @@ export function SubjectShapes() {
         <Skeleton
           key={opacity}
           variant="rounded"
-          height={index ? 75 : 149}
+          height={index ? 71 : 218}
           sx={(theme) => ({
             bgcolor: theme.vars.palette.surface.recency.older.fill,
             borderRadius: `${fanCard.tileRadius}px`,
@@ -336,20 +336,16 @@ export function SubjectShapes() {
   );
 }
 
-export function MessageShapes() {
+/** The tiles of an opened subject, as high as with messages of one line. A message that came next adds to that, and so does its day when that is another one. */
+export function MessageShapes({ nextDays }: { nextDays: readonly ('none' | 'same' | 'other')[] }) {
   return (
     <LateShapes aria-hidden="true">
-      {['70%', '55%', '80%', '45%'].map((width, index) => (
+      {nextDays.map((day, index) => (
         <Skeleton
-          key={width}
+          key={index}
           variant="rounded"
-          height={44}
-          width={width}
-          sx={(theme) => ({
-            bgcolor: theme.vars.palette.surface.recency.older.fill,
-            borderRadius: `${componentTokens.inbox.bubbleRadius}px`,
-            ml: index % 2 ? 'auto' : 0,
-          })}
+          height={{ none: 94, same: 146, other: 172 }[day]}
+          sx={{ bgcolor: 'background.default', borderRadius: `${fanCard.tileRadius}px` }}
         />
       ))}
     </LateShapes>

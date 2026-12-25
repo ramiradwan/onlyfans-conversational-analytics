@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { assertNumericTypography } from './appearance-contracts.mjs';
+import { assertNumericTypography, lowestContrast, repeatedWords } from './appearance-contracts.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
@@ -8,6 +8,7 @@ import { FIXED_NOW, startHarness } from './capture.mjs';
 import { auditScrolling, installWatcher, readWatcher } from './shift-watcher.mjs';
 import { renderSurfaceState, SURFACE_STATES } from '../../extension/qualification/surface-fixtures.mjs';
 import { openActivationReview, publishActivation } from './desktop-decision-fixtures.mjs';
+import { FAN_CARD_SCREENS, fanCard, prepareFanCard, showFanCard } from './fan-card-fixtures.mjs';
 import { checkReadingPositions, measureDashboardMismatch, measureFindingsStates, measureOfferPrice } from './review-contracts.mjs';
 import { checkAllTopics, prepareFindings } from './screen-matrix.mjs';
 
@@ -418,6 +419,23 @@ for (const [name, layer] of Object.entries({
   } finally { await page.close(); }
 });
 
+test('the checks see words that stand twice and text that a pointer hides', async () => {
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`<!doctype html><style>div{background:rgb(80,60,190);color:white}.opaque:hover{background:rgb(248,249,252)}
+      .clear:hover{background:color-mix(in srgb,black 10%,rgb(80,60,190))}span{position:absolute;width:1px;height:1px;overflow:hidden}</style>
+      <main><div class="opaque">Raised 5 times</div><div class="clear">Raised <b>1,204</b> times</div><p>Ada on 12 Jun, see it</p>
+      <p>Ada today, see it</p><p>See the lake</p><p>×2</p><p>×3+</p><p>Heard</p><span>Heard</span></main>`);
+    assert.deepEqual(await repeatedWords(page.locator('main'), ['Ada', 'See the lake']), [['raised', 2], ['times', 2], ['see it', 2]]);
+    for (const [name, hidden] of [['opaque', true], ['clear', false]]) {
+      const part = page.locator('.' + name);
+      assert((await lowestContrast(part)).contrast >= 4.5);
+      await part.hover();
+      assert.equal((await lowestContrast(part)).contrast < 4.5, hidden);
+    }
+  } finally { await page.close(); }
+});
+
 test('reading audit follows the document scroll owner', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 600 } });
   try {
@@ -571,6 +589,143 @@ for (const fontScale of [1, 2]) test(`inbox pane headers share one height and ti
     assert(Math.abs(list.height - stream.height) < 0.5, `Pane headers are ${list.height}px and ${stream.height}px tall`);
     assert(Math.abs(list.bottom - stream.bottom) < 0.5, 'Pane header dividers do not line up');
     assert(Math.abs(list.line - stream.line) < 0.5, `Pane titles sit ${stream.line - list.line}px apart`);
+  } finally { await page.close(); }
+});
+
+test('a message in an opened subject leads to the chat from everywhere in its tile, and a link in it only opens the link', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+  try {
+    await page.clock.setFixedTime(FIXED_NOW);
+    await page.context().route('https://example.com/**', route => route.fulfill({ contentType: 'text/html', body: 'The linked page' }));
+    await prepareFanCard(page, 'detail', text => text.replace('a week or two', '<a href="https://example.com/">a week or two</a>'));
+    await page.goto(harness.base + '?workspace=inbox&state=populated&stability=subjects');
+    await showFanCard(page, 'detail');
+    await FAN_CARD_SCREENS.detail(page).waitFor();
+    const card = fanCard(page), chat = page.locator('[data-message-scroll]');
+    const opened = async (day) => {
+      await chat.locator(`[data-message-id="full-set-${day}-fan"] mark`).waitFor();
+      assert.equal(await chat.locator('mark').count(), 1, 'The chat marks another message as well');
+    };
+    const [popup] = await Promise.all([page.waitForEvent('popup'), card.getByRole('link', { name: 'a week or two' }).click()]);
+    assert.equal(popup.url(), 'https://example.com/');
+    await popup.close();
+    await settle(page);
+    assert.equal(await chat.locator('mark').count(), 0, 'A link also leads to the chat');
+    // The words lie above the button, and the click goes through them.
+    const click = async (part) => {
+      const { x, y, width, height } = await part.boundingBox();
+      await page.mouse.click(x + width / 2, y + height / 2);
+    };
+    const exchange = words => card.getByRole('listitem').filter({ hasText: words });
+    await click(exchange('Is there a full set').getByText('full set', { exact: true }));
+    await opened('05-28');
+    await click(card.getByText('Almost! I’ll post it on Sunday.', { exact: true }));
+    await opened('06-12');
+    for (const [key, words, day] of [['Enter', 'Is there a full set', '05-28'], ['Space', 'Did you ever finish', '06-12']]) {
+      await exchange(words).getByRole('button').press(key);
+      await opened(day);
+    }
+    await page.setViewportSize({ width: 1440, height: 600 });
+    await card.getByRole('button', { name: 'Show earlier messages', exact: true }).focus();
+    // Back over the link and the three tiles, which come into view below the opened subject.
+    for (const name of [/^a week/, /^28 May/, /^12 Jun/, /^Today/]) {
+      await page.keyboard.press('Shift+Tab');
+      await settle(page);
+      const focused = page.locator(':focus');
+      assert.match(await focused.evaluate(node => node.ariaLabel ?? node.textContent), name);
+      const subject = await card.getByText('Raised 5 times', { exact: true }).boundingBox();
+      assert((await focused.boundingBox()).y > subject.y + subject.height, 'A focused tile is behind the opened subject');
+    }
+  } finally { await page.close(); }
+});
+
+test('messages of one line take the places of their shapes in an opened subject', async () => {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 900 }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+  try {
+    await page.clock.setFixedTime(FIXED_NOW);
+    await prepareFanCard(page, 'nothing-after');
+    await page.goto(harness.base + '?workspace=inbox&state=populated&stability=subjects');
+    await showFanCard(page, 'nothing-after');
+    await FAN_CARD_SCREENS['nothing-after'](page).waitFor();
+    let answer;
+    const answered = new Promise(resolve => { answer = resolve; });
+    await page.route('**/evidence', async (route) => { await answered; await route.fallback(); });
+    await fanCard(page).getByRole('button', { name: /Full set/ }).click();
+    const places = part => part.evaluateAll(nodes => nodes.map((node) => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height };
+    }));
+    const shapes = fanCard(page).locator('.MuiSkeleton-root'), exchanges = fanCard(page).getByRole('listitem');
+    await shapes.nth(2).waitFor();
+    const waiting = await places(shapes);
+    answer();
+    await exchanges.nth(2).waitFor();
+    assert.deepEqual(await places(exchanges), waiting);
+  } finally { await page.close(); }
+});
+
+for (const width of [900, 1024, 1440]) test(`the card opens and closes by mouse and keyboard and leaves the name of the fan on one line at ${width}`, async () => {
+  const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+  try {
+    await page.clock.setFixedTime(FIXED_NOW);
+    await prepareFanCard(page, 'list');
+    await page.goto(harness.base + '?workspace=inbox&state=populated&stability=subjects');
+    await showFanCard(page, 'list');
+    await FAN_CARD_SCREENS.list(page).waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const button = name => page.getByRole('button', { name, exact: true });
+    const show = button('What you’ve talked about'), hide = button('Hide what you’ve talked about'), back = button('All subjects');
+    /** The place of the one control for the card, which has the focus after it was used. */
+    const check = async (control, titles) => {
+      await settle(page);
+      assert.equal(await show.count() + await hide.count(), 1, 'The card has two controls');
+      const lines = await page.getByText('What you’ve talked about', { exact: true }).evaluateAll(nodes => nodes.map((node) => {
+        const words = document.createRange();
+        words.selectNodeContents(node.lastChild);
+        return words.getClientRects().length;
+      }));
+      assert.deepEqual(lines, Array(titles).fill(1), 'The words stand twice or wrap');
+      const name = await page.locator('#message-stream-title').evaluate((node) => {
+        const words = document.createRange();
+        words.selectNodeContents(node);
+        return { lines: words.getClientRects().length, right: words.getBoundingClientRect().right, end: node.getBoundingClientRect().right };
+      });
+      const box = await control.boundingBox();
+      assert.equal(name.lines, 1, 'The name of the fan wraps');
+      assert(name.right <= Math.min(name.end, box.x) + 0.5, 'The name of the fan runs out of its place');
+      return { ...box, middle: box.y + box.height / 2, right: box.x + box.width };
+    };
+    const use = async (action, control, other, titles) => {
+      await action(control);
+      const box = await check(other, titles);
+      assert.deepEqual(await other.evaluate(node => ({ focused: node === document.activeElement, shown: node.matches(':focus-visible') })),
+        { focused: true, shown: action === enter }, 'The focus is lost, or its ring is wrong');
+      return box;
+    };
+    const click = control => control.click(), enter = control => control.press('Enter');
+    const press = (...controls) => use(enter, ...controls);
+    const closing = await check(hide, 1);
+    await use(click, hide, show, 1);
+    await use(click, show, hide, 1);
+    const opening = await press(hide, show, 1);
+    assert(closing.x > opening.x && closing.right <= opening.right && Math.abs(closing.middle - opening.middle) < 0.5,
+      'The button does not stand where the card was closed');
+    assert.deepEqual(await press(show, hide, 1), closing);
+    await fanCard(page).getByRole('button', { name: /Full set/i }).click();
+    assert.deepEqual(await check(hide, 0), closing, 'The close button moves when a subject is opened');
+    const row = await back.boundingBox();
+    assert(closing.x > row.x + row.width && Math.abs(closing.middle - row.y - row.height / 2) < 0.5, 'The close button is out of line with the way back');
+    await press(hide, show, 1);
+    await press(show, hide, 0);
+    for (const control of [hide, back]) {
+      await control.focus();
+      await settle(page);
+      const focused = await control.evaluate((node) => {
+        const { color, outlineColor, outlineStyle, backgroundColor } = getComputedStyle(node);
+        return { ring: outlineStyle === 'solid' && outlineColor === color, field: backgroundColor };
+      });
+      assert.deepEqual(focused, { ring: true, field: 'rgba(0, 0, 0, 0)' }, 'A focused button does not have the colours of the tile');
+    }
   } finally { await page.close(); }
 });
 

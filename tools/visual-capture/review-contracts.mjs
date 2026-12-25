@@ -1,17 +1,11 @@
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { contrastAgainst } from './appearance-contracts.mjs';
 import { reviewCases } from './ci/inventory.mjs';
 import { activationDecision, openActivationReview } from './desktop-decision-fixtures.mjs';
 import { measureFindingCopy, prepareFindings } from './screen-matrix.mjs';
 
-export function contrastAgainst(foreground, backdrop) {
-  const rgb = foreground.slice(0, 3).map((c, i) => (c * foreground[3] + backdrop[i] * (1 - foreground[3])) / 255);
-  const luminance = (channels) => channels.map((c) => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
-    .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
-  const a = luminance(rgb), b = luminance(backdrop.slice(0, 3).map((c) => c / 255));
-  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-}
 export function assertStateHierarchy(rest, hovered, selected, paper) {
   for (const property of ['fill', 'ink']) {
     const ranks = [rest, hovered, selected].map((state) => contrastAgainst(state[property], paper));

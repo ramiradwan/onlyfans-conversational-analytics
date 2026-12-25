@@ -29,7 +29,7 @@ import type {
 import { ChatListPane } from '../components/inbox/ChatListPane';
 import { ConversationInsightsPanel } from '../components/inbox/ConversationInsightsPanel';
 import { ConversationSubjectsPane } from '../components/inbox/ConversationSubjectsPane';
-import { FanCard, FanNote } from '../components/inbox/FanCard';
+import { FanCard, FanNote, HideFanCard } from '../components/inbox/FanCard';
 import { heldText } from '../components/inbox/heldText';
 import { getConversationTitle, sortConversations } from '../components/inbox/inboxModel';
 import type { MarkedMessage } from '../components/inbox/MessageBubble';
@@ -509,6 +509,17 @@ function Inbox({
     setLayout(previous => ({ ...previous, fan: false }));
   };
   const hasSubjects = Boolean(layout.column && account && activeConversationId);
+  // The open card has the button that closes it, and the chat header the one that opens it. The focus goes from one to the other.
+  const cardButton = useRef<HTMLButtonElement>(null);
+  const toggled = useRef(false);
+  const toggleCard = () => {
+    toggled.current = true;
+    setLayout({ ...layout, column: !layout.column });
+  };
+  useLayoutEffect(() => {
+    if (toggled.current) cardButton.current?.focus({ preventScroll: true });
+    toggled.current = false;
+  }, [hasSubjects]);
   const showSegments = reserve && !uncertain;
   const segments = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -526,9 +537,9 @@ function Inbox({
       <ToggleButton value="messages">Messages</ToggleButton>
       <ToggleButton value="fan" sx={{ visibility: showSegments ? 'visible' : 'hidden' }}>Fan</ToggleButton>
     </ToggleButtonGroup>
-  ) : (
-    <Button size="small" startIcon={<ViewSidebarOutlinedIcon />} sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }} aria-expanded={hasSubjects}
-      onClick={() => setLayout({ ...layout, column: !layout.column })}>What this fan raised</Button>
+  ) : !hasSubjects && (
+    <Button ref={cardButton} size="small" startIcon={<ViewSidebarOutlinedIcon />} sx={{ visibility: recurringWorkspace ? 'visible' : 'hidden' }}
+      onClick={toggleCard}>What you’ve talked about</Button>
   ));
 
   const insights = analyticsState !== undefined && (
@@ -541,8 +552,9 @@ function Inbox({
   );
 
   const subjects = (recurringWorkspace || (checkWorkspace && (pending || uncertain))) && selectedConversation && account && activeConversationId
-    ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId}
+    ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId} fan={getConversationTitle(selectedConversation)}
         baseline={recurringWorkspace ? publication : null} readiness={recurringWorkspace ? publicationStatus : 'pending'}
+        close={!isNarrow && recurringWorkspace && <HideFanCard ref={cardButton} onClick={toggleCard} />}
         opened={layout.subject} onOpen={openSubject} onShowInChat={showInChat} />
     : <FanCard><Box role="status" sx={{ p: 1.25 }}><FanNote>It isn’t available for this account on this computer.</FanNote></Box></FanCard>;
 

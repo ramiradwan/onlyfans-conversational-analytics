@@ -25,9 +25,14 @@ describe('reviewed chrome contracts', () => {
     expect(contrastRatio(text.secondary, surface.paper)).toBeGreaterThan(contrastRatio(text.muted, surface.paper));
     expect(contrastRatioOnComposite(surface.tooltip.text, surface.tooltip.fill, surface.canvas)).toBeGreaterThanOrEqual(4.5);
   });
-  it('uses the authored icon-button focus layer without the default pulsating ripple', () => {
-    expect(theme.components?.MuiIconButton?.defaultProps?.disableFocusRipple).toBe(true);
-    expect(theme.components?.MuiIconButton?.defaultProps?.disableRipple).not.toBe(true);
+  it.each(['MuiButton', 'MuiIconButton', 'MuiToggleButton'] as const)('rings keyboard focus on %s without the default pulsating ripple', (name) => {
+    const { defaultProps, styleOverrides } = theme.components![name]!;
+    expect(defaultProps?.disableFocusRipple).toBe(true);
+    expect(defaultProps?.disableRipple).not.toBe(true);
+    const root = styleOverrides?.root;
+    const rules = Object.entries((typeof root === 'function' ? root({ theme } as never) : root) as Record<string, unknown>);
+    expect(rules.find(([selector]) => selector.startsWith('&:focus-visible'))?.[1]).toMatchObject({
+      outline: `${effectTokens.focus.width} solid ${theme.vars.palette.primary.main}` });
   });
   it('rings keyboard focus on menu items inside the menu edge', () => {
     const root = theme.components?.MuiMenuItem?.styleOverrides?.root;

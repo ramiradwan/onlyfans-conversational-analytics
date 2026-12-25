@@ -111,7 +111,7 @@ function previousCalendarKey(calendarKey: string): string {
 }
 
 /** The day and month, with the year when it is not the present one. */
-export function formatMessageDate(
+function formatMessageDate(
   value: string,
   now: Date = new Date(),
   timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone,

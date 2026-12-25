@@ -1,8 +1,8 @@
 import { Box } from '@mui/material';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { FanCard, FanNote, MoreButton, OpenedSubject, ReadingFoot, SubjectList, SubjectMessages } from './FanCard';
-import { keepPlaces, subjectName, wantedWords, withoutMessages } from './fanSubjects';
+import { inOrder, isExact, keepFirst, keepPlaces, nextDay, subjectName, wantedWords, withoutMessages } from './fanSubjects';
 import { useSavedWords, type SavedWords } from './useSavedWords';
 import {
   createConversationSubjectsClient, refusedReport, type ConversationSubjectsPage, type ConversationSubjectsReport, type FanSubject,
@@ -18,8 +18,8 @@ import { ResultSlot } from '../ui/ResultSlot';
 import { MessageShapes, SubjectShapes } from '../ui/Skeletons';
 import { WaitingWords } from '../ui/StartupStatus';
 
-type Props = { account: string; conversationId: string; baseline: FindingsPublication | null;
-  readiness: AnalyticsStoreState['publicationStatus'];
+type Props = { account: string; conversationId: string; fan: string; baseline: FindingsPublication | null;
+  readiness: AnalyticsStoreState['publicationStatus']; close: ReactNode;
   opened: string | null; onOpen: (subject: string | null) => void; onShowInChat: (words: SavedWords) => void };
 
 const unavailableReason = {
@@ -38,7 +38,7 @@ function expired(report: ConversationSubjectsReport) {
 const places = (list: HTMLElement) => [...list.querySelectorAll<HTMLElement>('[data-subject], [data-mention]')];
 const placeName = ({ dataset }: HTMLElement) => dataset.subject ?? dataset.mention!;
 
-export function ConversationSubjectsPane({ account, conversationId, baseline, readiness, opened, onOpen, onShowInChat }: Props) {
+export function ConversationSubjectsPane({ account, conversationId, fan, baseline, readiness, close, opened, onOpen, onShowInChat }: Props) {
   const client = useMemo(() => createConversationSubjectsClient(), []);
   const [repeats] = useState(() => new ResultRead('fan'));
   // Before the first report of the account there is nothing to read, and a new one is announced. A removal only renews it.
@@ -164,20 +164,21 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
         || index >= 0 && new Set(rows[index].mentions.map(mention => mention.reference.message_ref)).size !== rows[index].mentions.length) {
         throw new Error('The subject page changed.');
       }
-      return { page, count: before + whole.length, covered, rows, now: new Date() };
+      const now = new Date();
+      return { page, count: before + whole.length, covered, rows: inOrder(rows, now), now };
     }).then(async result => {
       const { page, covered, now } = result;
       // The list appears with its words, or without them when their read failed. The shown list can ask in between.
       while (!controller.signal.aborted) {
         const { rows } = result;
         const first = [rows, ...(openedNow.current === null && inside() ? [keepPlaces(subjects, rows, subjectName)] : [])].flatMap(list => list.slice(0, 1));
-        const missing = await load(wantedWords(first, rows[find(rows)] ?? null, page.reading.complete, now));
+        const missing = await load(wantedWords(first, rows[find(rows)] ?? null, now));
         if (missing?.size) {
           if (!repeat) {
             if (pending.current === controller) read(null, true);
             break;
           }
-          result.rows = withoutMessages(rows, missing);
+          result.rows = inOrder(withoutMessages(rows, missing), now);
           void analyticsStoreActions.refreshFindings();
         } else if (missing || openedNow.current !== null) break;
       }
@@ -200,7 +201,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
       latest.current = rows;
       setReport(page);
       setNow(now);
-      setSubjects(last => held ? keepPlaces(last, rows, subjectName) : rows);
+      setSubjects(last => held ? keepFirst(last, keepPlaces(last, rows, subjectName), now) : rows);
       setTotal(last => messages ?? (unread ? last : null));
       setNothing(last => page.availability === 'available' ? !rows.length && page.reading.complete : last && unread > 0 && !messages);
       setError(null);
@@ -275,7 +276,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   const index = subjects.findIndex(row => subjectName(row) === opened);
   const subject = index < 0 ? null : subjects[index];
   useEffect(() => {
-    if (report) void load(wantedWords(subjects.slice(0, 1), subject, report.reading.complete, now)).then(missing => {
+    if (report) void load(wantedWords(subjects.slice(0, 1), subject, now)).then(missing => {
       if (missing?.size) {
         if (!pending.current) read(null, true);
       } else if (missing) setReady(opened);
@@ -309,6 +310,7 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   const settle = () => setSubjects(latest.current);
   function open(name: string) {
     listTop.current = scroll.current?.scrollTop ?? 0;
+    setSubjects(last => keepPlaces(last, latest.current, subjectName));
     onOpen(name);
   }
   function showList() {
@@ -325,18 +327,19 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
   }
 
   const reading = total !== null && report ? { read: total - report.reading.unread, total } : null;
+  const atLeast = report !== null && !isExact(report.reading, total);
   const trouble = closed && !retrying ? quitAndOpen : (closed || failure) && keepsTrying;
   const unfinished = report?.unavailable_reason === 'assessment_incomplete' && report.reading.unread > 0;
   const paused = report !== null && report.reading.paused && report.reading.unread > 0;
   const shapes = !trouble && !subjects.length && !nothing && !unprepared && !paused && (!report?.unavailable_reason || unfinished);
   const messages = subject && { ...subject, mentions: subject.mentions.filter(({ reference }) => ready === opened && wordsOf(reference)) };
   // An opened subject also takes the place of the title, so its area is a new one and not the moved list.
-  return <FanCard title={opened === null || Boolean(trouble)}>
+  return <FanCard close={close} title={opened === null || Boolean(trouble)} tile={messages && !renewing ? index : undefined}>
     <Box key={String(opened === null)} ref={scroll} tabIndex={-1} data-reading-viewport aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
       onPointerEnter={() => { pointer.current = true; }} onPointerLeave={() => { pointer.current = false; if (!inside()) settle(); }}
       onBlur={event => { if (!pointer.current && !event.currentTarget.contains(event.relatedTarget)) settle(); }}
       sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pl: 1.25, pt: messages ? 0 : 1.25, '&:focus-visible': { outline: 'none' } }}>
-      <WaitingWords renewing={renewing || shapes && !reading} sx={{ transform: 'translate(18px, 14px)' }}>Finding what this fan raised…</WaitingWords>
+      <WaitingWords renewing={renewing || shapes && !reading} sx={{ transform: 'translate(18px, 14px)' }}>Finding subjects…</WaitingWords>
       <ResultSlot empty={renewing} placeholder={<Box sx={{ position: 'sticky', top: 0, pt: messages ? 1.25 : 0 }}><SubjectShapes /></Box>}>
         <Box role="status">
           {trouble ? <FanNote>{trouble}</FanNote>
@@ -347,13 +350,13 @@ export function ConversationSubjectsPane({ account, conversationId, baseline, re
         </Box>
         {shapes && <SubjectShapes />}
         {messages ? <>
-          <OpenedSubject row={messages} index={index} back={back} onBack={showList} />
-          <Box sx={{ p: '12px 6px 16px', '& > ul + button': { mt: 1.25 } }}>
-            {messages.mentions.length ? <SubjectMessages mentions={messages.mentions} wordsOf={wordsOf} onShow={onShowInChat} /> : <MessageShapes />}
+          <OpenedSubject row={messages} index={index} atLeast={atLeast} back={back} onBack={showList} />
+          <Box sx={{ p: '8px 0 16px', '& > ul + button': { mt: 1.25 } }}>
+            {messages.mentions.length ? <SubjectMessages mentions={messages.mentions} wordsOf={wordsOf} onShow={onShowInChat} /> : <MessageShapes nextDays={subject.mentions.map(nextDay)} />}
             {messages.earlier && messages.mentions.length > 0 && <MoreButton loading={adding} onClick={() => more(true)}>Show earlier messages</MoreButton>}
           </Box>
         </> : report && subjects.length > 0 && <>
-          <SubjectList rows={subjects} report={report} now={now} wordsOf={wordsOf} onOpen={open} />
+          <SubjectList rows={subjects} report={report} now={now} atLeast={atLeast} fan={fan} wordsOf={wordsOf} onOpen={open} />
           {report.row_page.has_more && <MoreButton loading={adding} onClick={() => more(false)}>Show more</MoreButton>}
         </>}
       </ResultSlot>

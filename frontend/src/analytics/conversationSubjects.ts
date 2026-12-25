@@ -42,7 +42,6 @@ const report = z.object({
     'participant_unavailable', 'no_saved_sources', 'assessment_incomplete']).nullable(),
   /** This fan's messages, on the first page of the subjects. The total only comes while more than a few of them are unread. */
   reading: z.object({ complete: z.boolean(), unread: z.number().int().nonnegative(), messages: count.nullable(), paused: z.boolean() }).strict().nullable(),
-  most_raised: count.nullable(),
   row_page: z.object({ items: z.array(subject).max(20), next_cursor: cursor.nullable(), has_more: z.boolean() }).strict(),
 }).strict();
 
@@ -86,7 +85,7 @@ async function verifyReport(value: unknown, request: PageRequest): Promise<Conve
   check(available === (page.normalization_sha256 !== null) && available === (page.unavailable_reason === null));
   check(has_more === (next_cursor !== null) && (!has_more || (items.length > 0 && next_cursor !== request.rowCursor)));
   if (!available) {
-    check(items.length === 0 && !has_more && start === null && end === null && page.expires_at === null && page.most_raised === null);
+    check(items.length === 0 && !has_more && start === null && end === null && page.expires_at === null);
     return page;
   }
   check(!request.subjectId || items.length === 1 && !has_more && items[0].subject_id === request.subjectId);

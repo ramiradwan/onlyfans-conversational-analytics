@@ -2,6 +2,9 @@ import { defineConfig } from 'vitest/config';
 
 import { aliasEntries } from './scripts/aliases.config.js';
 
+// The workers inherit the zone. Without it, every day in a test depends on the computer.
+process.env.TZ = 'UTC';
+
 export default defineConfig({
   resolve: {
     alias: aliasEntries,

@@ -1,10 +1,11 @@
 import ArrowBackRounded from '@mui/icons-material/ArrowBackRounded';
+import CloseRounded from '@mui/icons-material/CloseRounded';
 import MarkChatUnreadOutlined from '@mui/icons-material/MarkChatUnreadOutlined';
-import { Box, Button, ButtonBase, Paper, Stack, styled, Typography, type Theme } from '@mui/material';
+import { Box, Button, ButtonBase, IconButton, Paper, Stack, styled, Typography, type Theme } from '@mui/material';
 import { visuallyHidden } from '@mui/utils';
 import { useState, type ReactNode, type Ref } from 'react';
 
-import { leadWords, subjectFact, subjectName, subjectTitle, todayLabel } from './fanSubjects';
+import { dayInLine, leadMention, subjectName, subjectTitle, todayLabel } from './fanSubjects';
 import { formatMessageDateHeading, formatTimestamp } from './inboxModel';
 import { PaneHeader } from './PaneHeader';
 import type { SavedWords } from './useSavedWords';
@@ -16,48 +17,70 @@ import { messagePreview, sanitizeMessageHtml } from '../../utils/sanitizeMessage
 
 const { fanCard } = componentTokens.inbox;
 const { duration, easing } = effectTokens.motion;
-const tiles = ['newest', 'recent', 'earlier', 'older'] as const;
-type Place = typeof tiles[number] | 'row';
+/** The fills of the tiles in the theme, from the first tile down. */
+const fills = ['newest', 'recent', 'earlier', 'older'] as const;
+type Fill = typeof fills[number] | 'row';
 type WordsOf = (reference: ReportEvidence) => SavedWords | undefined;
 
 /** Size and colour fade with the place in the list. */
-const placeAt = (index: number): Place => tiles[index] ?? 'row';
+const fillAt = (index: number): Fill => fills[index] ?? 'row';
 const count = new Intl.NumberFormat('en-GB');
-const times = (value: number) => value === 1 ? 'time' : 'times';
 const clamp = (lines: number) => ({ display: '-webkit-box', overflow: 'hidden', WebkitBoxOrient: 'vertical', WebkitLineClamp: lines }) as const;
 
-const colors = (place: Place) => ({ vars: { palette } }: Theme) => {
-  const { fill, ink, note } = place === 'row'
-    ? { fill: palette.surface.subtle, ink: palette.text.primary, note: palette.text.secondary } : palette.surface.recency[place];
+const colors = (name: Fill) => ({ vars: { palette } }: Theme) => {
+  const { fill, ink, note } = name === 'row'
+    ? { fill: palette.surface.subtle, ink: palette.text.primary, note: palette.text.secondary } : palette.surface.recency[name];
   return { backgroundColor: fill, color: ink, '--note': note };
 };
 
-const Target = styled(ButtonBase)(({ theme }) => ({
+/** Under the pointer, a tile keeps its fill and gets a clear share of a colour over it. */
+const hover = (color: string, share: number) => {
+  const tint = `color-mix(in oklch, ${color} ${share}%, transparent)`;
+  return { '&:hover': { backgroundImage: `linear-gradient(${tint}, ${tint})` } };
+};
+/** Pressed, it shrinks a little. A ripple on top of that would hide the words, so nothing in the card has one. */
+const press = {
+  transition: `transform ${duration.fast} ${easing.standard}`,
+  '&:active': { transform: `scale(${componentTokens.MuiListItemButton.activeScale})` },
+} as const;
+
+const Target = styled(ButtonBase)(({ theme }) => [{
   width: '100%',
   fontFamily: 'inherit',
   textAlign: 'start',
-  transition: `transform ${duration.fast} ${easing.standard}`,
-  '&:hover': { backgroundImage: `linear-gradient(${theme.vars.palette.action.hover}, ${theme.vars.palette.action.hover})` },
-  '&:active': { transform: `scale(${componentTokens.MuiListItemButton.activeScale})` },
   '&:focus-visible': { outline: `${effectTokens.focus.width} solid ${theme.vars.palette.primary.main}`, outlineOffset: effectTokens.focus.offset },
-}));
+}, press, hover(theme.vars.palette.text.primary, 6), theme.applyStyles('dark', hover(theme.vars.palette.text.primary, 12))]);
 
 const QuietButton = styled(Button)({
   minHeight: 44, borderRadius: fanCard.rowRadius, fontSize: '0.8125rem', lineHeight: 18 / 13, fontWeight: 600,
 });
 
-export function FanCard({ children, title = true }: { children: ReactNode; title?: boolean }) {
+/** In the top row, the focus ring stays inside the button, clear of the title and the edge of the tile, and has the ink of the tile. */
+const innerRing = { '&.Mui-focusVisible': { bgcolor: 'transparent', outlineColor: 'currentcolor', outlineOffset: '-6px' } } as const;
+
+/** The button that closes the card. */
+export function HideFanCard({ onClick, ref }: { onClick: () => void; ref: Ref<HTMLButtonElement> }) {
+  return <IconButton ref={ref} disableTouchRipple color="inherit" aria-label="Hide what you’ve talked about" onClick={onClick}
+    sx={{ p: 1, border: '4px solid transparent', backgroundClip: 'padding-box', ...innerRing }}>
+    <CloseRounded sx={{ fontSize: 20 }} />
+  </IconButton>;
+}
+
+/** The close button is above the title or the opened subject at the place `tile`, so it stays where it is, with the focus, whatever the card shows. */
+export function FanCard({ children, close, title = true, tile }: { children: ReactNode; close?: ReactNode; title?: boolean; tile?: number }) {
   // On a phone, the card is part of the message pane and has no edge of its own.
-  return <Paper component="section" aria-label="What this fan raised" square sx={theme => ({
-    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden',
+  return <Paper component="section" aria-label="What you’ve talked about" square sx={theme => ({
+    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative',
     [theme.breakpoints.up('md')]: theme.effects.cardBorder(theme) })}>
-    {title && <PaneHeader sx={{ flex: 'none' }}><Typography component="h2" variant="subtitle1">What this fan raised</Typography></PaneHeader>}
+    {title && <PaneHeader sx={{ flex: 'none', pr: 5.5 }}><Typography component="h2" variant="subtitle1">What you’ve talked about</Typography></PaneHeader>}
+    {close && <Box sx={[{ position: 'absolute', zIndex: 2, right: 8, top: 10, color: 'text.secondary' },
+      !title && tile !== undefined && (theme => ({ color: colors(fillAt(tile))(theme).color }))]}>{close}</Box>}
     {children}
   </Paper>;
 }
 
 /** One tile in place of the list. */
-export function FanNote({ title = 'We can’t show what this fan raised', children, quiet }: { title?: string; children: ReactNode; quiet?: boolean }) {
+export function FanNote({ title = 'We can’t show what you’ve talked about', children, quiet }: { title?: string; children: ReactNode; quiet?: boolean }) {
   return <Stack sx={theme => ({ borderRadius: `${fanCard.tileRadius}px`, p: 2.25, gap: 0.5,
     ...colors(quiet ? 'earlier' : 'row')(theme), color: 'text.primary' })}>
     <Typography sx={{ fontSize: '1.25rem', lineHeight: 1.3, fontWeight: 700, letterSpacing: '-0.015em', textWrap: 'balance' }}>{title}</Typography>
@@ -65,66 +88,87 @@ export function FanNote({ title = 'We can’t show what this fan raised', childr
   </Stack>;
 }
 
-/** The count moves below a name whose longest word leaves no room beside it. Only a word wider than the tile is broken. */
-function NameAndTimes({ row, lead, component = 'span' }: { row: FanSubject; lead: boolean; component?: 'span' | 'h2' }) {
-  return <Box component="span" sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', columnGap: 1.5, rowGap: 0.5 }}>
-    <Box component={component} sx={{ m: 0, flex: '1 1 min-content', minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'break-word', fontWeight: 700, ...clamp(3),
-      ...(lead ? { fontSize: '1.75rem', lineHeight: 34 / 28, letterSpacing: '-0.02em' } : { fontSize: '1.25rem', lineHeight: 1.3, letterSpacing: '-0.015em' }) }}>
-      {subjectTitle(row.label)}</Box>
-    <Box component="span" sx={{ display: 'flex', alignItems: 'baseline', gap: '5px', flex: 'none' }}>
-      <Box component="span" sx={theme => ({ fontFamily: theme.brandTypography.displayNumeric, fontVariantNumeric: 'tabular-nums', fontSize: lead ? '2.5rem' : '1.875rem', lineHeight: 1, fontWeight: 600, letterSpacing: '-0.03em' })}>
-        {count.format(row.occurrences)}</Box>
-      <Box component="span" sx={{ fontSize: '0.8125rem', lineHeight: 16 / 13, fontWeight: 500, color: 'var(--note)' }}>{times(row.occurrences)}</Box>
-    </Box>
-  </Box>;
-}
-
 const note = { fontSize: '0.8125rem', lineHeight: 18 / 13, fontWeight: 600, color: 'var(--note)' } as const;
+const lightNote = { ...note, fontWeight: 400, overflowWrap: 'anywhere' } as const;
 
-function LeadQuote({ row, complete, now, wordsOf }: { row: FanSubject; complete: boolean; now: Date; wordsOf: WordsOf }) {
-  const { reference, introduction } = leadWords(row, complete, now);
-  const words = messagePreview(wordsOf(reference)?.text ?? '');
-  return words && <Box component="span" sx={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-    {introduction && <Box component="span" sx={{ fontSize: '0.75rem', lineHeight: 16 / 12, fontWeight: 500, color: 'var(--note)' }}>{introduction}</Box>}
-    <Box component="span" dir="auto" sx={{ fontSize: '0.9375rem', lineHeight: 22 / 15, fontWeight: 500, overflowWrap: 'anywhere', ...clamp(3) }}>“{words}”</Box>
-  </Box>;
+const Heard = styled('span')(visuallyHidden);
+/** Only for the ear. The parts of a button are read out as one sentence. */
+const comma = <Heard>, </Heard>;
+
+type Raised = { times: number; /** More messages can still add to the counts. */ atLeast: boolean };
+const inWords = ({ times, atLeast }: Raised) => (atLeast ? 'at least ' : '') + (times === 1 ? 'once' : count.format(times) + ' times');
+
+/** The count in words stands under the largest title. */
+const RaisedInWords = (raised: Raised) => <Box component="span" sx={lightNote}>
+  Raised {raised.atLeast && raised.times > 1 ? <><span aria-hidden="true">{count.format(raised.times)}+ times</span><Heard>{inWords(raised)}</Heard></> : inWords(raised)}</Box>;
+
+/** Every other count is a number, and words for the ear. */
+const RaisedTimes = (raised: Raised) => <Box component="span" sx={{ ...note, flex: 'none', minWidth: 20, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+  <span aria-hidden="true">×{count.format(raised.times)}{raised.atLeast && '+'}</span><Heard>raised {inWords(raised)}</Heard></Box>;
+
+/** Only a word wider than the tile is broken. */
+const tileTitle = { m: 0, minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'break-word', fontSize: '1.25rem', lineHeight: 1.3, fontWeight: 700, letterSpacing: '-0.015em', ...clamp(3) } as const;
+const leadTitle = { ...tileTitle, fontSize: '1.75rem', lineHeight: 34 / 28, letterSpacing: '-0.02em' } as const;
+
+/** One side of the exchange in the first tile. */
+const Said = ({ by, above, lines, children }: { /** Only for the ear. */ by?: string; above: string | false; lines: number; children: string }) => <Box component="span" sx={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+  {by && <Heard>{by}, </Heard>}
+  {above && <Box component="span" sx={{ ...lightNote, fontSize: '0.75rem', lineHeight: 16 / 12 }}>{above}{comma}</Box>}
+  <Box component="span" dir="auto" sx={{ fontSize: '0.9375rem', lineHeight: 22 / 15, fontWeight: 500, overflowWrap: 'anywhere', ...clamp(lines) }}>{children}</Box>
+</Box>;
+
+type ListProps = {
+  rows: readonly FanSubject[]; report: ConversationSubjectsReport; now: Date; atLeast: boolean; wordsOf: WordsOf;
+  /** The name in the chat header. */ fan: string; onOpen: (name: string) => void;
+};
+
+/** The subject to go back to, or else the newest one, with the last words of the fan about it and what the creator wrote next.
+ *  The label on top is about the last mention, and a message only has a day that isn't above it already. */
+function LeadTile({ row, report, now, atLeast, fan, wordsOf }: Omit<ListProps, 'rows' | 'onOpen'> & { row: FanSubject }) {
+  const { reference, next } = leadMention(row, now);
+  const preview = (message: ReportEvidence | null) => message && messagePreview(wordsOf(message)?.text ?? '');
+  const said = preview(reference), after = said && preview(next.reference);
+  const today = todayLabel(row, report, now);
+  const [last, day, nextDay] = [row.last_seen, reference.sent_at, next.reference?.sent_at ?? null].map(at => formatMessageDateHeading(at, now));
+  return <>
+    <Box component="span" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
+      <Box component="span" sx={{ ...note, display: 'flex', alignItems: 'center', gap: 0.75 }}>
+        {today && <MarkChatUnreadOutlined sx={{ fontSize: 15 }} />}<span>{today ?? last}{comma}</span></Box>
+      <Box component="span" sx={leadTitle}>{subjectTitle(row.label)}{comma}</Box>
+      <RaisedInWords times={row.occurrences} atLeast={atLeast} />{comma}
+    </Box>
+    {said && <Box component="span" sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+      <Said by={fan} above={day !== last && day} lines={3}>{said}</Said>
+      {after && <Said above={'You wrote next' + (nextDay === day ? '' : ', ' + dayInLine(next.reference!.sent_at, now))} lines={4}>{after}</Said>}
+    </Box>}
+  </>;
 }
-
-type ListProps = { rows: readonly FanSubject[]; report: ConversationSubjectsReport; now: Date; wordsOf: WordsOf; onOpen: (name: string) => void };
 
 /** Every subject keeps its button while it moves down the list. Words that come later wait for other rows, so nothing below them moves. */
-export function SubjectList({ rows, report, now, wordsOf, onOpen }: ListProps) {
+export function SubjectList({ rows, now, atLeast, wordsOf, onOpen, ...first }: ListProps) {
   const [drawn, setDrawn] = useState({ rows, wordsOf });
   if (drawn.rows !== rows) setDrawn({ rows, wordsOf });
   return <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0, pb: 1 }}>
     {rows.map((row, index) => {
       const name = subjectName(row);
-      const place = placeAt(index);
-      const lead = place === 'newest';
-      const today = lead ? todayLabel(row, report, now) : null;
+      const lead = index === 0;
       const day = formatMessageDateHeading(row.last_seen, now);
-      const small = place === 'row';
+      const small = index >= fills.length;
       return <Box component="li" key={name} data-subject={name} sx={{ '&:not(:last-child)': { mb: small ? 0 : 1 }, px: small || lead ? 0 : 0.5 }}>
-        {index === tiles.length && <Typography component="h3" sx={{ ...note, color: 'text.muted', pt: 0.75, px: 2, mb: 0.25 }}>Earlier</Typography>}
-        <Target data-result-key={'subject ' + name} onClick={() => onOpen(name)} sx={small
-          ? { minHeight: 44, px: 2, gap: 1.5, borderRadius: `${fanCard.rowRadius}px` }
-          : [colors(place), { flexDirection: 'column', alignItems: 'stretch', borderRadius: `${fanCard.tileRadius}px` },
-            lead ? { p: '14px 18px 18px', gap: 1.75 } : { p: '12px 16px 11px', gap: 0.5 }]}>
+        <Target disableTouchRipple data-result-key={'subject ' + name} onClick={() => onOpen(name)} sx={small
+          ? ({ vars }) => ({ minHeight: 44, px: 2.5, gap: 1.5, borderRadius: `${fanCard.rowRadius}px`, '--note': vars.palette.text.secondary })
+          : [colors(fillAt(index)), { flexDirection: 'column', alignItems: 'stretch', borderRadius: `${fanCard.tileRadius}px` },
+            // Only a darker fill keeps the contrast of the white words.
+            lead ? ({ vars }) => ({ p: '14px 18px 18px', gap: 1.75, ...hover(vars.palette.common.black, 10) })
+              : { p: '12px 16px 11px', display: 'grid', gridTemplateColumns: '1fr auto', gap: '4px 12px' }]}>
           {small ? <>
             <Box component="span" sx={{ flex: 1, minWidth: 0, fontSize: '0.9375rem', lineHeight: 20 / 15, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'pre' }}>{subjectTitle(row.label)}</Box>
-            <Box component="span" sx={{ flex: 'none', fontSize: '0.8125rem', lineHeight: 18 / 13, color: 'text.muted' }}>{day}</Box>
-            <Box component="span" sx={theme => ({ flex: 'none', minWidth: 22, textAlign: 'right', fontFamily: theme.brandTypography.displayNumeric, fontVariantNumeric: 'tabular-nums', fontSize: '1.125rem', fontWeight: 600 })}>
-              {count.format(row.occurrences)}</Box>
-            <Box component="span" sx={visuallyHidden}>{' ' + times(row.occurrences)}</Box>
-          </> : <>
-            <Box component="span" sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
-              <Box component="span" sx={{ ...note, display: 'flex', gap: 1.5, justifyContent: 'space-between' }}>
-                {today ? <Box component="span" sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}><MarkChatUnreadOutlined sx={{ fontSize: 15 }} />{today}</Box>
-                  : <><span>{day}</span><span>{day !== 'Today' && subjectFact(row, report, now)}</span></>}
-              </Box>
-              <NameAndTimes row={row} lead={lead} />
-            </Box>
-            {lead && <LeadQuote row={row} complete={report.reading.complete} now={now} wordsOf={drawn.wordsOf} />}
+            <Box component="span" sx={{ flex: 'none', fontSize: '0.8125rem', lineHeight: 18 / 13, color: 'text.muted' }}>{comma}{day}{comma}</Box>
+            <RaisedTimes times={row.occurrences} atLeast={atLeast} />
+          </> : lead ? <LeadTile {...first} row={row} now={now} atLeast={atLeast} wordsOf={drawn.wordsOf} /> : <>
+            <Box component="span" sx={note}>{day}{comma}</Box>
+            <Box component="span" sx={{ ...tileTitle, gridArea: '2 / 1 / auto / span 2' }}>{subjectTitle(row.label)}{comma}</Box>
+            <RaisedTimes times={row.occurrences} atLeast={atLeast} />
           </>}
         </Target>
       </Box>;
@@ -133,23 +177,30 @@ export function SubjectList({ rows, report, now, wordsOf, onOpen }: ListProps) {
 }
 
 /** The subject that takes the place of the list. It stays above its messages. */
-export function OpenedSubject({ row, index, back, onBack }: { row: FanSubject; index: number; back: Ref<HTMLButtonElement>; onBack: () => void }) {
+export function OpenedSubject({ row, index, atLeast, back, onBack }: { row: FanSubject; index: number; atLeast: boolean; back: Ref<HTMLButtonElement>; onBack: () => void }) {
   return <Box sx={{ position: 'sticky', top: 0, zIndex: 1, bgcolor: 'background.paper', pt: 1.25 }}>
-    <Stack sx={[colors(placeAt(index)), { borderRadius: `${fanCard.tileRadius}px`, p: '8px 18px 18px', gap: 1 }]}>
-      <QuietButton ref={back} color="inherit" startIcon={<ArrowBackRounded />} onClick={onBack}
-        sx={{ alignSelf: 'flex-start', ml: -0.75, pl: 0, pr: 1.5, '& .MuiButton-startIcon': { ml: 0, mr: 0.75 } }}>All subjects</QuietButton>
-      <NameAndTimes row={row} lead component="h2" />
+    <Stack sx={[colors(fillAt(index)), { borderRadius: `${fanCard.tileRadius}px`, p: '0 18px 18px', gap: 1 }]}>
+      <QuietButton ref={back} disableTouchRipple color="inherit" startIcon={<ArrowBackRounded />} onClick={onBack}
+        sx={{ alignSelf: 'flex-start', ml: -1.75, pl: 1, pr: 1.5, ...innerRing, '& .MuiButton-startIcon': { ml: 0, mr: 0.75 } }}>All subjects</QuietButton>
+      <Stack sx={{ gap: 0.5 }}>
+        <Box component="h2" sx={leadTitle}>{subjectTitle(row.label)}</Box>
+        <RaisedInWords times={row.occurrences} atLeast={atLeast} />
+      </Stack>
     </Stack>
   </Box>;
 }
 
+/** The day of a message in an opened subject. */
+const dayLabel = { fontSize: '0.75rem', lineHeight: 16 / 12, fontWeight: 600, color: 'text.secondary' } as const;
+
+/** The tile below a bubble takes every click but the one on a link. */
 const Bubble = styled('div', { shouldForwardProp: property => property !== 'mine' })<{ mine?: boolean }>(({ theme: { vars: { palette } }, mine }) => ({
-  alignSelf: mine ? 'flex-end' : 'flex-start', boxSizing: 'border-box', minHeight: 44, maxWidth: '90%',
+  position: 'relative', pointerEvents: 'none', alignSelf: mine ? 'flex-end' : 'flex-start', boxSizing: 'border-box', minHeight: 44, maxWidth: '90%',
   padding: '11px 14px', borderRadius: componentTokens.inbox.bubbleRadius, border: '1px solid ' + (mine ? palette.communication.outgoingBorder : palette.communication.incomingBorder),
   backgroundColor: mine ? palette.communication.outgoingSurface : palette.communication.incomingSurface,
   fontSize: '0.875rem', lineHeight: 20 / 14, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
   '& p, & ul, & ol': { margin: 0 },
-  '& a': { color: 'inherit' },
+  '& a': { color: 'inherit', pointerEvents: 'auto' },
   '& mark': { backgroundColor: palette.communication.mark, borderRadius: 5, boxDecorationBreak: 'clone', color: 'inherit', fontWeight: 600, padding: '1px 3px' },
 }));
 
@@ -157,27 +208,33 @@ const bubbleText = ({ text, browser_span }: SavedWords) => text.trim()
   // The saved text is untrusted and only reaches the page through sanitizeMessageHtml().
   ? { dangerouslySetInnerHTML: { __html: sanitizeMessageHtml(text, browser_span) } } : { children: 'This message has no text.' };
 
-/** The latest messages about a subject whose words are there, each with what came next. */
+/** The latest messages about a subject whose words are there, each with what came next. The whole tile opens the chat there. */
 export function SubjectMessages({ mentions, wordsOf, onShow }: Pick<FanSubject, 'mentions'> & { wordsOf: WordsOf; onShow: (words: SavedWords) => void }) {
-  return <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0, display: 'flex', flexDirection: 'column', gap: 1.75 }}>
+  return <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
     {mentions.map(({ reference, next }) => {
+      const { message_ref, sent_at } = reference;
       const words = wordsOf(reference)!;
       const after = next.reference && wordsOf(next.reference);
-      return <Stack component="li" key={reference.message_ref} data-mention={reference.message_ref} sx={{ gap: 1 }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', minHeight: 44, mt: -1, mb: -0.75 }}>
-          <Typography component="h3" sx={{ fontSize: '0.75rem', lineHeight: 16 / 12, fontWeight: 600, color: 'text.muted' }}>{formatMessageDateHeading(reference.sent_at)}</Typography>
-          <QuietButton color="primary" sx={{ mr: -0.75, px: 0.75 }} data-result-key={'show ' + reference.message_ref}
-            aria-label={`Show in chat, ${formatTimestamp(reference.sent_at)}`} onClick={() => onShow(words)}>Show in chat</QuietButton>
+      const day = formatMessageDateHeading(sent_at), nextDay = after && formatMessageDateHeading(next.reference!.sent_at);
+      // With the scroll margin, a focused tile comes into view below the opened subject.
+      return <Stack component="li" key={message_ref} data-mention={message_ref} sx={{ position: 'relative', gap: 1, p: '34px 8px 8px', transition: press.transition, '&:has(button:active)': press['&:active'] }}>
+        <Box component="h3" sx={{ m: 0 }}>
+          <Target disableTouchRipple data-result-key={'show ' + message_ref} aria-label={`${day}, ${formatTimestamp(sent_at, new Date(sent_at))}, show in chat`} onClick={() => onShow(words)}
+            sx={{ ...dayLabel, scrollMarginTop: 144, position: 'absolute', inset: 0, alignItems: 'flex-start', justifyContent: 'flex-start', p: '12px 18px', borderRadius: `${fanCard.tileRadius}px`, bgcolor: 'background.default', '&:active': { transform: 'none' } }}>{day}</Target>
         </Box>
         <Bubble dir="auto" {...bubbleText(words)} />
-        {after && <Bubble mine dir="auto" {...bubbleText(after)} />}
+        {after && <>
+          {nextDay === day ? <Heard>You wrote next</Heard>
+            : <Typography sx={{ ...dayLabel, position: 'relative', pointerEvents: 'none', alignSelf: 'flex-end', m: '4px 10px -2px' }}><Heard>You wrote next, </Heard>{nextDay}</Typography>}
+          <Bubble mine dir="auto" {...bubbleText(after)} />
+        </>}
       </Stack>;
     })}
   </Box>;
 }
 
 export function MoreButton({ loading, onClick, children }: { loading: boolean; onClick: () => void; children: ReactNode }) {
-  return <QuietButton color="primary" aria-disabled={loading} onClick={loading ? undefined : onClick}
+  return <QuietButton disableTouchRipple color="primary" aria-disabled={loading} onClick={loading ? undefined : onClick}
     sx={{ display: 'flex', mx: 'auto', px: 1.5 }}>{loading ? 'Loading…' : children}</QuietButton>;
 }
 
