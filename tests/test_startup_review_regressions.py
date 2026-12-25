@@ -299,7 +299,7 @@ async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monke
                 await asyncio.to_thread(findings._bind)
         assert heard.is_set()
         assert findings._store is projections.store
-        await main._start_durable_analytics(cancel, asyncio.Event())
+        await main._start_durable_analytics(cancel, asyncio.Event(), SimpleNamespace(state="ready"))
         assert store.readiness() == "unavailable"
         assert not cancel.is_set()
 
@@ -1097,12 +1097,13 @@ async def test_ready_means_the_summary_answers_through_every_change(tmp_path, mo
         monkeypatch.setattr(retention_maintenance, "utc_now", lambda: s.clock.now)
         monkeypatch.setattr(retention_maintenance, "_default_recovery_roots", lambda: ())
         monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
+        monkeypatch.setattr(bootstrap.bridge_store, "failed", True)
         stopped = asyncio.Event()
         # The message a1 passes the working limit of 30 days.
         s.clock.now = NOW + timedelta(days=11)
         try:
             await removed("expiry", lambda: retention_maintenance.start_default_retention_maintenance(
-                initial_sweep_applied=True, startup_cancel=stopped.is_set))
+                startup_cancel=stopped.is_set))
         finally:
             stopped.set()
             assert await retention_maintenance.shutdown_default_retention_maintenance()
@@ -1171,7 +1172,7 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
         ready = ("starting", "ready", "ready", "1")
         count, transaction = s.database._count_deletion, s.database.transaction
 
-        def counted(account, removed):
+        def counted(account, removed, **options):
             # The page reads again when it hears the names, so a new snapshot has none of the messages.
             with s.database.read_snapshot() as db:
                 gone.append(not db.execute("SELECT 1 FROM account_messages WHERE message_id=? AND is_deleted=0",
@@ -1180,7 +1181,7 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
             for _ in range(2):
                 looked.clear()
                 assert looked.wait(TEST_WAIT_SECONDS)
-            count(account, removed)
+            count(account, removed, **options)
 
         def remove(message_id):
             nonlocal target
@@ -1367,7 +1368,6 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
     deletions = Mock()
     deletions.pending_accounts.return_value = []
     monkeypatch.setattr("app.persistence.deletion_operations.ManagedDeletionOperations", lambda database: deletions)
-    monkeypatch.setattr(retention_maintenance, "apply_startup_retention", Mock())
     monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
     projecting, projected = asyncio.Event(), asyncio.Event()
 
@@ -1375,8 +1375,8 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
         projecting.set()
         await projected.wait()
 
-    inbox = SimpleNamespace(projection=SimpleNamespace(pending_accounts=lambda: ["first"]),
-                            project_committed_state=project, start=AsyncMock())
+    projection = SimpleNamespace(pending_accounts=lambda: ["first"], state=lambda account: {"status": "pending"})
+    inbox = SimpleNamespace(projection=projection, project_committed_state=project, start=AsyncMock())
     monkeypatch.setattr(main, "new_transport", lambda repositories: inbox)
     monkeypatch.setattr(main, "_start_durable_analytics", AsyncMock())
 
@@ -1416,7 +1416,9 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
         await asyncio.gather(start, return_exceptions=True)
 
 
-async def test_an_inbox_that_is_current_names_no_update(monkeypatch):
+# Pending work beside a current inbox is the replay of expired messages, which the readers leave out.
+@pytest.mark.parametrize("pending", [[], ["first"]])
+async def test_an_inbox_that_is_current_names_no_update(monkeypatch, pending):
     seen = []
     monkeypatch.setattr(main, "startup_step", lambda *step: seen.append(step) or main.nullcontext())
     state = State()
@@ -1430,9 +1432,9 @@ async def test_an_inbox_that_is_current_names_no_update(monkeypatch):
     deletions = Mock()
     deletions.pending_accounts.return_value = []
     monkeypatch.setattr("app.persistence.deletion_operations.ManagedDeletionOperations", lambda database: deletions)
-    monkeypatch.setattr(retention_maintenance, "apply_startup_retention", Mock())
     monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
-    inbox = SimpleNamespace(projection=SimpleNamespace(pending_accounts=lambda: []), start=AsyncMock())
+    projection = SimpleNamespace(pending_accounts=lambda: pending, state=lambda account: {"status": "current"})
+    inbox = SimpleNamespace(projection=projection, start=AsyncMock())
     monkeypatch.setattr(main, "new_transport", lambda repositories: inbox)
     monkeypatch.setattr(main, "_start_durable_analytics", AsyncMock())
     await main._start_durable_history(Event())

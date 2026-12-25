@@ -290,6 +290,7 @@
     "tests/test_hosted_grants.py": 3,
     "tests/test_hosted_onboarding_v2_compatibility.py": 1,
     "tests/test_hosted_origin_resolution.py": 8,
+    "tests/test_inbox_before_expiry.py": 7,
     "tests/test_inbox_replay.py": 4,
     "tests/test_initial_handoff_contract_conformance.py": 3,
     "tests/test_initial_handoff_expiry.py": 2,
@@ -682,11 +683,11 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "5eb89dff37131816f13c83fc1229596fbce8c1b70f693504e461d31cbedcef38",
+    "inventory_sha256": "094d00c077b65c46667f5c975a2a8195f24310d9184b6e6399e40752b43649c6",
     "changes": {
       "full": {
         "added": [
-          "tests/test_message_expiry.py"
+          "tests/test_inbox_before_expiry.py"
         ],
         "removed": [],
         "modeled_load": {
@@ -694,9 +695,9 @@
           "2": 3042,
           "3": 4534,
           "4": 2214,
-          "5": 1296,
-          "6": 1347,
-          "7": 899,
+          "5": 1300,
+          "6": 1346,
+          "7": 912,
           "8": 1376
         }
       },

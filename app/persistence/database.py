@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
-from threading import Event, RLock, current_thread, get_ident, local
+from threading import RLock, current_thread, get_ident, local
 from typing import Callable, Iterator, TypeVar
 
 from app.core.readiness import publish_readiness
@@ -1068,7 +1068,7 @@ def canonical_validation_cache(connection):
         connection.execute(f"PRAGMA cache_size={previous}")
 
 
-PROJECTION_DELETION_PENDING_SQL = """SELECT 1 FROM projection_work AS work
+PROJECTION_DELETION_PENDING_SQL = """SELECT {value} FROM projection_work AS work
     WHERE work.creator_account_id={account} AND work.canonical_revision>COALESCE((
         SELECT MAX(intent.target_canonical_revision)
         FROM projection_activation_intents AS intent
@@ -1078,7 +1078,12 @@ PROJECTION_DELETION_PENDING_SQL = """SELECT 1 FROM projection_work AS work
     ), -1) AND EXISTS (
         SELECT 1 FROM deletion_barriers AS barrier
         WHERE barrier.creator_account_id=work.creator_account_id AND barrier.deleted_at=work.created_at
-    ) LIMIT 1"""
+    )"""
+# A sweep names the messages of its replays and leaves out the erasure flag that every other deletion sets.
+EXPIRY_WORK = """message_ids IS NOT NULL AND erase=0 AND EXISTS (
+        SELECT 1 FROM deletion_barriers AS barrier
+        WHERE barrier.creator_account_id=projection_work.creator_account_id
+          AND barrier.deleted_at=projection_work.created_at)"""
 
 
 def finish_canonical_change_record(connection, *, restored=False):
@@ -1156,15 +1161,12 @@ class CanonicalSQLite(LocalSQLite):
     _deletion_fences: set[str] | None = None
     _projection_deletion_fences: set[str] | None = None
     _projection_deletions: Counter[str] | None = None
+    # The deletions that closed the inbox. Expiry does not.
+    _projection_closures: Counter[str] | None = None
     # The last deletions, with the conversations that lost messages. None stands for unknown ones.
     _projection_removals: dict[str, tuple[tuple[int, frozenset[str] | None], ...]] | None = None
     # The account whose deletion has raised its fence and not its count. The lock admits one at a time.
     committing_deletion: str | None = None
-
-    def __init__(self, path: str | Path, **options) -> None:
-        super().__init__(path, **options)
-        # By account, for a sweep that needs more than one transaction. The event is set when the sweep ends.
-        self.unfinished_sweeps: dict[str, Event] = {}
 
     def track_deletion_fences(self, accounts: frozenset[str]) -> None:
         with self.read_snapshot() as connection:
@@ -1178,6 +1180,7 @@ class CanonicalSQLite(LocalSQLite):
             }
         self._deletion_fence_lock = RLock()
         self._projection_deletions = self._projection_deletions or Counter()
+        self._projection_closures = self._projection_closures or Counter()
         self._projection_removals = self._projection_removals or {}
         self._deletion_fences = set(accounts)
 
@@ -1207,49 +1210,61 @@ class CanonicalSQLite(LocalSQLite):
         last = {name: number for number, names in named for name in sorted(names)}
         return last if len(last) <= REMOVED_CONVERSATIONS_LIMIT else None
 
-    def _count_deletion(self, account: str, removed: frozenset[str] | None) -> None:
+    def _count_deletion(self, account: str, removed: frozenset[str] | None, *, closing: bool = True) -> None:
         count = self._projection_deletions[account] + 1
         if removed and len(removed) > REMOVED_CONVERSATIONS_LIMIT:
             removed = None
         self._projection_removals[account] = (
             *self._projection_removals.get(account, ())[1 - REMOVALS_KEPT:], (count, removed))
         self._projection_deletions[account] = count
+        self._projection_closures[account] += closing
 
     @staticmethod
     def _removed_conversations(connection: sqlite3.Connection, account: str, revision: int) -> frozenset[str] | None:
         if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
             return None
         names = {row[0] for row in connection.execute(
-            """SELECT conversation_id FROM projection_work
+            f"""SELECT conversation_id FROM projection_work
                WHERE creator_account_id=? AND canonical_revision>? AND work_kind!='coverage'
-                 AND (erase=1 OR conversation_id IS NULL)""", (account, revision),
+                 AND (erase=1 OR conversation_id IS NULL OR {EXPIRY_WORK})""", (account, revision),
         )}
         return None if None in names else frozenset(names)
 
     def projection_deletion_mark(self, account: str) -> int | None:
-        """Return the deletion count, or None while one is pending."""
+        """Return the count of the deletions that close the inbox, or None while one is pending."""
         # A deletion raises its fence before the count, so read them in the opposite order.
-        count = self.deletion_count(account)
+        count = self._projection_closures[account] if self._projection_closures is not None else 0
         return None if self.projection_deletion_fenced(account) else count
 
+    @classmethod
+    def projection_deletion_pending_in(cls, connection: sqlite3.Connection, account: str) -> bool:
+        """Say whether a deletion closes the inbox. A replay of expired messages does not."""
+        return cls.removals_pending_in(connection, account)[0]
+
     @staticmethod
-    def projection_deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
-        if connection.execute("PRAGMA user_version").fetchone()[0] >= 33 and connection.execute(
+    def removals_pending_in(connection: sqlite3.Connection, account: str) -> tuple[bool, str | None, bool]:
+        """Return whether a deletion closes the inbox, the time of the newest sweep that waits for its replay,
+        and whether nothing but sweeps waits.
+        """
+        keyed = connection.execute("PRAGMA user_version").fetchone()[0] >= 33
+        rows = connection.execute(
             # Older writers recorded upstream tombstones without an erasure flag.
-            """SELECT 1 FROM projection_work AS w INDEXED BY projection_work_pending
-               WHERE w.creator_account_id=? AND w.completed_at IS NULL AND (
-                   w.erase=1 OR (w.message_ids IS NULL AND w.work_kind IN ('entity','reseed')
-                   AND EXISTS (
+            f"""SELECT erase OR (message_ids IS NULL AND work_kind!='coverage' AND EXISTS (
                        SELECT 1 FROM entity_tombstones AS t
-                        WHERE t.creator_account_id=w.creator_account_id AND t.deleted_at=w.created_at
-                          AND (w.conversation_id IS NULL OR w.conversation_id=t.chat_id)
-                   ))
-               ) LIMIT 1""", (account,),
-        ).fetchone():
-            return True
-        return connection.execute(
-            PROJECTION_DELETION_PENDING_SQL.format(account="?"), (account,),
-        ).fetchone() is not None
+                        WHERE t.creator_account_id=projection_work.creator_account_id
+                          AND t.deleted_at=projection_work.created_at
+                          AND (projection_work.conversation_id IS NULL OR projection_work.conversation_id=t.chat_id)
+                   )), CASE WHEN {EXPIRY_WORK} THEN created_at END
+                 FROM projection_work INDEXED BY projection_work_pending
+                WHERE creator_account_id=? AND completed_at IS NULL""", (account,),
+        ).fetchall() if keyed else []
+        # Without the keys an expiry looks like any other deletion.
+        other = "work.message_ids IS NULL OR work.erase" if keyed else "1"
+        closing = any(row[0] for row in rows) or any(row[0] for row in connection.execute(
+            PROJECTION_DELETION_PENDING_SQL.format(value=other, account="?"), (account,),
+        ))
+        sweeps = [row[1] for row in rows]
+        return closing, max(filter(None, sweeps), default=None), bool(sweeps) and None not in sweeps
 
     @staticmethod
     def deletion_pending_in(connection: sqlite3.Connection, account: str) -> bool:
@@ -1279,19 +1294,20 @@ class CanonicalSQLite(LocalSQLite):
                 with self.transaction() as connection:
                     revision = connection.execute(head, (account,)).fetchone()
                     yield connection
-                    pending = tuple(check(connection, account) for _, check in checks)
+                    closing, swept_at, _ = self.removals_pending_in(connection, account)
+                    pending = self.deletion_pending_in(connection, account), closing
                     self.committing_deletion = account
                     # Publish before deletion commits and clear after durable activation or acknowledgement.
                     for (tracked, _), blocked in zip(checks, pending):
                         if blocked:
                             tracked.add(account)
                     # Upkeep beside a deletion that still waits for its replay deletes nothing.
-                    if pending[1] and connection.execute(head, (account,)).fetchone() != revision:
+                    if (closing or swept_at) and connection.execute(head, (account,)).fetchone() != revision:
                         removed = self._removed_conversations(connection, account, revision[0] if revision else 0)
                         deleted = removed != frozenset()
             except BaseException:
                 if deleted:
-                    self._count_deletion(account, None)
+                    self._count_deletion(account, None, closing=pending[1])
                 if pending is not None and pending != previous:
                     # A post-commit error can leave the transaction durable.
                     try:
@@ -1305,7 +1321,7 @@ class CanonicalSQLite(LocalSQLite):
             else:
                 # A reader that knows the names can read again at once, so the messages must be gone by then.
                 if deleted:
-                    self._count_deletion(account, removed)
+                    self._count_deletion(account, removed, closing=pending[1])
             finally:
                 self.committing_deletion = None
             for (tracked, _), blocked in zip(checks, pending):

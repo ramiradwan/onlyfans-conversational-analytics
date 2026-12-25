@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-24 (readers leave out expired messages before their removal).
 - Amended: 2026-12-22 (stream membership tables removed).
 - Amended: 2026-12-20 (message observations, explicit reply links and provider pause).
 - Amended: 2026-12-19 (align inbox storage with ADR 0020).
@@ -99,6 +100,8 @@ Projection rows are account-scoped and stored in exactly two slots. Canonical ac
 ### Message expiry and deletion
 
 The retention pass uses the original source instant in UTC, including microseconds. The working purpose lasts 30 days. A finite archive purpose lasts for its configured period. A valid indefinite purpose remains active until deletion. A message expires as soon as no purpose remains valid, including at the exact limit. Marking a message deleted upstream hides it without resetting its clock or exempting its stored content from expiry.
+
+From that instant the inbox, its search, saved data and the archive export leave the message out, whether or not the pass has removed it. While the replay of a pass waits, the time of that pass counts instead of an earlier clock. An expiry therefore does not withhold the inbox, and an inbox that only waits for the replay of expired messages counts as current. Creator and upstream deletions withhold it until the activated generation has applied the erasure. A pass that fails for one account goes on with the others and is not complete. Analytics starts after the first complete pass and is unavailable after an incomplete one.
 
 Expiry and creator deletion keep durable deletion barriers. Ordinary deltas, snapshots, replay and restore must respect them. A deliberate creator import starts a separate lifecycle. Removal clears the canonical row, affected snapshot uploads and matching raw events in the same transaction.
 

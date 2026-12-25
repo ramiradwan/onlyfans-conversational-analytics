@@ -18,6 +18,7 @@ from app.core.customer_release import CustomerReleaseConfig, CustomerReleaseConf
 from app.main import app
 from inner_protocol_harness import inner_protocol_app
 from app.persistence.history import ProjectionRepository, StreamKey
+from app.persistence.retention import due_until
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.security.runtime_policy import AuthorizationEpoch, RuntimePolicy
 from app.security.account_bindings import AccountResolutionRefused, EligibleAccount
@@ -46,6 +47,7 @@ PUBLISHED_CONFIG_REVISION = (
 @pytest.fixture(autouse=True)
 def reset_manager(inner_protocol_app, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(retention_maintenance, "utc_now", fixture_clock)
+    monkeypatch.setattr("app.persistence.history.due_until", lambda days, now: due_until(days, fixture_clock()))
     transport_manager.reset()
     app.dependency_overrides.clear()
     yield

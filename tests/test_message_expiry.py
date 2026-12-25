@@ -1,6 +1,5 @@
 """Messages that expire together, compared with the same messages expiring one at a time."""
 
-import asyncio
 import json
 import random
 import shutil
@@ -18,9 +17,7 @@ from app.analytics.factory import create_analytics_stores
 from app.persistence import retention as module
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.retention import CreatorVaultRetention, _iso
-from app.services import retention_maintenance
-from app.services.retention_maintenance import RetentionMaintenance, apply_startup_retention
-from app.transport.manager import InMemoryTransportManager
+from app.services.retention_maintenance import RetentionMaintenance
 from tests import test_creator_vault_retention as vault
 from tests.continuous_analytics_fixture import ACCOUNT, advance
 from tests.test_findings_erasure import finish, resources
@@ -183,7 +180,7 @@ def test_messages_expiring_together_leave_what_one_at_a_time_leaves(env, tmp_pat
     assert set(order) == set(due) and len(order) == len(due) > 2
     rows = replay_rows(f)
     assert sorted(row[0] for row in rows) == sorted(set(due.values())), "each chat has one replay"
-    assert all(erase == 1 and set(ids) == {m for m in due if due[m] == chat} for chat, ids, erase in rows)
+    assert all(erase == 0 and set(ids) == {m for m in due if due[m] == chat} for chat, ids, erase in rows)
     # The process ends here. The stores alone carry the rest.
     f = opened(places["together"], clock)
     replay(f)
@@ -286,15 +283,8 @@ def test_a_transaction_ends_with_the_group_that_reaches_the_time_limit(due_messa
     assert [(len(expired), finished) for expired, finished in results] == [(4, False), (2, False), (1, True)]
 
 
-@pytest.fixture
-def startup(due_messages, monkeypatch):
-    monkeypatch.setattr(retention_maintenance, "utc_now", lambda: vault.NOW)
-    monkeypatch.setattr(retention_maintenance, "_default_recovery_roots", lambda: ())
-    return lambda: apply_startup_retention(due_messages.db).expired_message_count
-
-
 @pytest.mark.parametrize("state,left", [("missing", 1), ("first two stay", 3), ("all stay", 8)])
-def test_a_removal_ends_when_a_due_message_is_missing_or_stays(due_messages, startup, state, left):
+def test_a_removal_ends_when_a_due_message_is_missing_or_stays(due_messages, state, left):
     with closing(due_messages.db.connect()) as connection:
         connection.execute("PRAGMA foreign_keys=OFF")
         if state == "missing":
@@ -311,7 +301,7 @@ def test_a_removal_ends_when_a_due_message_is_missing_or_stays(due_messages, sta
     # A third rest fails. Six messages in groups of two take at most three transactions.
     rests = iter([False, False])
     sweep(due_messages, transaction_seconds=0, stopping=SimpleNamespace(wait=lambda seconds: next(rests)))
-    startup()
+    sweep(due_messages)
     assert due_messages.left() == left
     with due_messages.db.read() as connection:
         assert connection.execute("SELECT count(*) FROM raw_ingest_events").fetchone()[0] == 0
@@ -338,48 +328,17 @@ def inbox(due_messages):
     return SimpleNamespace(repositories=repositories, shown=shown, withheld=withheld)
 
 
-def test_a_replay_waits_for_the_end_of_a_sweep_while_the_inbox_is_withheld(due_messages, inbox, monkeypatch):
-    manager, to_thread = InMemoryTransportManager(inbox.repositories), asyncio.to_thread
-    replays, rests, first_transaction = [], [], CreatorVaultRetention.enforce_within
+def test_the_inbox_stays_open_while_a_sweep_removes_and_replays(due_messages, inbox):
+    seen = []
 
-    async def run():
-        loop, worker_decided = asyncio.get_running_loop(), asyncio.Event()
+    def rest(seconds):
+        for replay in (lambda account: None, inbox.repositories.projection.catch_up):
+            replay(vault.ACCOUNT)
+            seen.append((inbox.withheld(), len(inbox.shown())))
+        return False
 
-        def recorded(function, *args, **kwargs):
-            if function == manager.projection.catch_up:
-                replays.append(due_messages.left())
-            if function == manager.projection.catch_up or getattr(function, "__name__", "") == "wait":
-                worker_decided.set()
-            return to_thread(function, *args, **kwargs)
-
-        async def capture():
-            manager.schedule_projection(vault.ACCOUNT)
-            await worker_decided.wait()
-
-        def after_a_capture(*args, **kwargs):
-            asyncio.run_coroutine_threadsafe(capture(), loop).result()
-            return first_transaction(*args, **kwargs)
-
-        monkeypatch.setattr(asyncio, "to_thread", recorded)
-        monkeypatch.setattr(CreatorVaultRetention, "enforce_within", after_a_capture)
-
-        def rest(seconds):
-            asyncio.run_coroutine_threadsafe(capture(), loop).result()
-            rests.append((len(replays), inbox.withheld()))
-            return len(rests) == 3
-
-        for _ in range(2):
-            worker_decided.clear()
-            await to_thread(sweep, SimpleNamespace(db=manager.canonical_database), transaction_seconds=0,
-                            stopping=SimpleNamespace(wait=rest))
-            await manager.project_committed_state(vault.ACCOUNT)
-            assert not inbox.withheld()
-        await manager.stop()
-
-    asyncio.run(run())
-    # The first sweep is stopped in its third rest with one message left. The second one removes it.
-    assert rests == [(0, True)] * 3 and set(replays) == {2, 1} and replays[0] == 2
-    assert inbox.shown() == {(0, "message-7"), (1, "message-7")}
+    sweep(due_messages, transaction_seconds=0, stopping=SimpleNamespace(wait=rest))
+    assert seen == [(False, shown) for shown in (16, 12, 12, 8, 8, 4)] and not inbox.withheld()
 
 
 @pytest.mark.parametrize("change,kept", [
@@ -391,26 +350,23 @@ def test_a_replay_waits_for_the_end_of_a_sweep_while_the_inbox_is_withheld(due_m
         INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,created_at)
         SELECT creator_account_id,canonical_revision,'reseed',updated_at FROM account_heads""", 8),
 ], ids=["none", "fewer", "more"])
-def test_full_replays_stay_when_their_number_differs_from_the_removed_messages(due_messages, inbox, startup, change, kept):
+def test_full_replays_stay_when_their_number_differs_from_the_removed_messages(due_messages, inbox, change, kept):
     with due_messages.db.transaction() as connection:
         connection.execute(f"CREATE TRIGGER other_queue AFTER {change}; END")
-    assert startup() == 7
+    assert sweep(due_messages) == 7
     with due_messages.db.read() as connection:
         queued = Counter(row[0] for row in connection.execute(
             "SELECT work_kind FROM projection_work WHERE completed_at IS NULL"))
-    assert queued == Counter({"entity": 2, **({"reseed": kept} if kept else {})}) and inbox.withheld()
+    assert queued == Counter({"entity": 2, **({"reseed": kept} if kept else {})}) and inbox.withheld() == bool(kept)
     inbox.repositories.projection.catch_up(vault.ACCOUNT)
     assert inbox.shown() == {(0, "message-7"), (1, "message-7")} and not inbox.withheld()
 
 
-def test_startup_removal_is_one_transaction_that_an_error_undoes(due_messages, startup):
+def test_a_removal_in_one_transaction_is_undone_by_an_error(due_messages):
     with due_messages.db.transaction() as connection:
         connection.execute("""CREATE TRIGGER failing_removal BEFORE DELETE ON account_messages WHEN OLD.message_id='message-5'
                               BEGIN SELECT RAISE(ABORT,'synthetic failure'); END""")
-    with pytest.raises(Exception, match="synthetic failure"):
-        startup()
-    assert due_messages.left() == 8
+    assert sweep(due_messages) == 0 and due_messages.left() == 8
     with due_messages.db.transaction() as connection:
         connection.execute("DROP TRIGGER failing_removal")
-    assert startup() == 7
-    assert due_messages.left() == 1
+    assert sweep(due_messages) == 7 and due_messages.left() == 1

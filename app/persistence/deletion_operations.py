@@ -165,7 +165,7 @@ class ManagedDeletionOperations:
                     "SELECT w.creator_account_id FROM derived_deletion_work w "
                     "WHERE completed_revision<target_revision OR EXISTS(SELECT 1 FROM managed_deletion_operations o "
                     "WHERE o.creator_account_id=w.creator_account_id AND o.status!='complete') "
-                    f"OR EXISTS({PROJECTION_DELETION_PENDING_SQL.format(account='w.creator_account_id')}) "
+                    f"OR EXISTS({PROJECTION_DELETION_PENDING_SQL.format(value=1, account='w.creator_account_id')}) "
                     "ORDER BY attempted_at,w.creator_account_id LIMIT ?",
                     (limit,),
                 )

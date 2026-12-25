@@ -127,6 +127,19 @@ def test_active_vault_export_manifest_is_bound_to_exported_archive_state(tmp_pat
     assert manifest["copy_domains"]["managed_recovery"]["copies_may_remain"] is False
 
 
+def test_a_short_archive_exports_what_the_working_time_keeps(tmp_path: Path) -> None:
+    db = database(tmp_path / "canonical.sqlite3")
+    seed_message(db)
+    CreatorVaultRetention(db, clock=lambda: NOW).set_policy(
+        ACCOUNT, "finite", finite_horizon_days=1, creator_action_ref="enable-vault")
+
+    def exported(now):
+        return [message["message_id"] for message in CreatorVaultExporter(db, clock=lambda: now).build(ACCOUNT).messages]
+
+    assert exported(NOW + timedelta(days=27)) == ["message-1"]
+    assert exported(NOW + timedelta(days=28)) == []
+
+
 def test_export_after_creator_deletion_reports_empty_live_vault_without_external_delete_claim(tmp_path: Path) -> None:
     db = database(tmp_path / "canonical.sqlite3")
     seed_message(db)

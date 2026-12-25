@@ -378,7 +378,7 @@ async def _start_signing_parameter_service():
         logger.error("startup_store_event store=signing_parameters status=error")
 
 
-async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
+async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, first_sweep):
     from app.analytics.errors import ProjectionStorageUnavailable
     from app.persistence import sqlite_api
     from app.persistence.database import SQLiteConfigurationError
@@ -402,6 +402,8 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
 
         def storage_state():
             state = projections.startup_readiness()
+            if state == "ready":
+                state = first_sweep.state
             if state != "ready" or owner.startup_services_bound(runtime):
                 return state
             services = (runtime.dependencies, runtime.findings)
@@ -416,6 +418,11 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event):
             try:
                 await asyncio.to_thread(projections.ensure_ready)
                 storage_ready.set()
+                # Analytics reads every message, so what was due at the start is removed first.
+                while first_sweep.state != "ready":
+                    if cancel.is_set():
+                        return
+                    await asyncio.sleep(.05)
                 await owner.start_default_analytics_runtime(defer_rebuild=True)
                 break
             except ProjectionStorageUnavailable:
@@ -436,8 +443,8 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
     from app.persistence.deletion_operations import ManagedDeletionOperations
     from app.persistence.history import ProjectionRepository
     from app.persistence.migrations import startup_migration_supervision
-    from app.services.retention_maintenance import apply_startup_retention, start_default_retention_maintenance
-    storage_ready = asyncio.Event()
+    from app.services.retention_maintenance import FirstSweep, start_default_retention_maintenance
+    storage_ready, first_sweep = asyncio.Event(), FirstSweep()
 
     async def open_bridge():
         with startup_span("startup.bridge_checks"):
@@ -454,7 +461,6 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
                 factory = await asyncio.to_thread(import_module, "app.persistence.factory")
                 history = await asyncio.to_thread(factory.open_canonical_history, settings.canonical_database_path)
                 with startup_span("startup.retention"):
-                    await asyncio.to_thread(apply_startup_retention, history.database)
                     deletions = ManagedDeletionOperations(history.database)
                     accounts = await asyncio.to_thread(deletions.fenced_accounts)
                     await asyncio.to_thread(history.database.track_deletion_fences, accounts)
@@ -465,8 +471,8 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
                     return
                 canonical_store.value = history
             await start_default_retention_maintenance(
-                initial_sweep_applied=True,
                 startup_cancel=cancel.is_set,
+                first_sweep=first_sweep,
                 deletion_ready=lambda: storage_ready.is_set() and (bridge_store.value is not None or bridge_store.failed),
             )
             if analytics_after_bridge is None:
@@ -481,7 +487,7 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
             return
 
         analytics = (None if analytics_after_bridge else
-                     asyncio.create_task(_start_durable_analytics(cancel, storage_ready), name="analytics-startup"))
+                     asyncio.create_task(_start_durable_analytics(cancel, storage_ready, first_sweep), name="analytics-startup"))
         try:
             with startup_span("startup.bridge_gate"):
                 verified_database = await bridge_open
@@ -493,7 +499,13 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
                 manager = new_transport(repositories)
                 manager.browser_task_advertised = transport_manager.browser_task_advertised
                 app.state.history_transport = manager
-                behind = await asyncio.to_thread(manager.projection.pending_accounts)
+                def accounts_behind():
+                    # An inbox that only waits for the replay of a sweep is current.
+                    projection = manager.projection
+                    return [account for account in projection.pending_accounts()
+                            if projection.state(account)["status"] != "current"]
+
+                behind = await asyncio.to_thread(accounts_behind)
                 with startup_step("inbox_update", "inbox") if behind else nullcontext():
                     for account in behind:
                         if cancel.is_set():
@@ -509,7 +521,7 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
             if analytics is not None:
                 await analytics
             elif not cancel.is_set():
-                await _start_durable_analytics(cancel, storage_ready)
+                await _start_durable_analytics(cancel, storage_ready, first_sweep)
 
 
 @app.on_event("startup")

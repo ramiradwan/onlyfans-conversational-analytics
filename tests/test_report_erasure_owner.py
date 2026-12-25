@@ -424,11 +424,12 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
     if places is not None:
         monkeypatch.setattr(runtime, 'findings_erasure_places', places)
     monkeypatch.setattr(runtime, 'invalidate_question_sources', lambda account: None)
+    monkeypatch.setattr(bootstrap.bridge_store, 'failed', True)
     sleep, wait_for = asyncio.sleep, asyncio.wait_for
     waits, ended, changed, sweeps = [], [], asyncio.Event(), []
 
     async def sweep_interval(delay, *args):
-        if asyncio.current_task().get_name() != 'retention-maintenance' or delay != 60:
+        if asyncio.current_task().get_name() != 'retention-maintenance' or delay not in (0, 60):
             return await sleep(delay, *args)
         sweeps.append(delay)
         # The first sweep follows the deletion worker's first wait. No later one comes.
@@ -467,8 +468,7 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
             await wait_for(changed.wait(), 30)
 
     stopped = asyncio.Event()
-    await retention_maintenance.start_default_retention_maintenance(
-        initial_sweep_applied=True, startup_cancel=stopped.is_set)
+    await retention_maintenance.start_default_retention_maintenance(startup_cancel=stopped.is_set)
     try:
         yield SimpleNamespace(acknowledged=acknowledged, waiting=waiting, waits=waits, ended=ended)
     finally:

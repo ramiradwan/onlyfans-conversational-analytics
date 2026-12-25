@@ -15,8 +15,9 @@ import pytest
 from app.persistence.backup import backup_canonical_database
 from app.persistence.database import PROJECTION_KEY_SCOPE, ProjectionsSQLite, _TrackedConnection
 from app.persistence.factory import create_canonical_repositories, open_bridge_repositories, open_canonical_history
+from app.persistence.history import _due_time
 from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
-from app.persistence.retention import CreatorVaultRetention
+from app.persistence.retention import CreatorVaultRetention, due_until
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
 from tests.test_projection_v2 import (
     ACCOUNT, INSTALLATION, STREAM, StreamKey, catch_up_window, chat, commit_message_delta, commit_seed, envelope, identity, observe_message_batches, raw_message,
@@ -26,6 +27,15 @@ from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = pytest.mark.ci_tier("integration")
 NOW = datetime(2026, 8, 1, tzinfo=timezone.utc)
+# The oldest messages of these stores are from this day.
+OLDEST = datetime(2026, 3, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def fixture_messages_are_not_due():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("app.persistence.history.due_until", lambda days, now: due_until(days, OLDEST))
+        yield
 
 
 def _open(root):
@@ -171,8 +181,9 @@ def test_indexed_inbox_windows_match_reference_with_key_only_lookahead(tmp_path,
             assert window["total"] == size and window["unread"] == sum(x["unread_count"] > 0 for x in reference)
             assert bool(window["next"]) == (len(expected) > offset + 50)
             assert len(decoded) <= 51
-            assert "SEARCH" in statements[-1] and "COVERING INDEX" in statements[-1]
-            assert "TEMP B-TREE" not in statements[-1] and "rank>?" in statements[-1]
+            # The three parts are read in the order of the index. Only the chats without a message that stays are sorted.
+            assert statements[-1].startswith("MERGE (UNION ALL)") and statements[-1].count("TEMP B-TREE") == 1
+            assert [statements[-1].count(part) for part in ("SEARCH", "COVERING INDEX", "rank>?")] == [3, 3, 3]
     result = owner.inbox_window(ACCOUNT, selected="missing")
     assert result["selected"] is None
     if result["next"]:
@@ -1419,10 +1430,11 @@ def test_inbox_search_combines_changed_keys_and_unread(tmp_path, monkeypatch):
         search.db.set_trace_callback(observe)
         assert read("needle")["total"] == 2
         assert len(visits) <= 6
-        assert statements == ["DELETE", "SELECT", "SELECT"]
+        # Each page looks for matches that fell due before it reads its rows.
+        assert statements == ["DELETE", "SELECT", "SELECT", "SELECT"]
         statements.clear()
         assert len(read("needle")["items"]) == 2
-        assert statements == ["SELECT"]
+        assert statements == ["SELECT", "SELECT"]
     finally:
         search.close()
 
@@ -1612,7 +1624,8 @@ def test_deep_message_seek_has_bounded_sql_work(tmp_path):
             db.set_progress_handler(lambda: calls.append(1) or 0, 100)
             try:
                 rows, more, _ = repo.projection._message_rows_in(db, ("g", 1, 1, "t", "current", slot),
-                    account, cid, ("2026-03-01T00:00:00Z", "0000100"), 50, None, None)
+                    account, cid, ("2026-03-01T00:00:00Z", "0000100"), 50, None, None,
+                    _due_time({"kept_days": 30, "swept_at": None}))
             finally:
                 db.set_progress_handler(None, 0)
             counts.append(len(calls) * 100)

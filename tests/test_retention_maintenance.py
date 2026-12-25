@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from app.persistence.database import CanonicalSQLite, ProjectionsSQLite
 from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
 from app.persistence.retention import utc_now
-from app.services.retention_maintenance import RetentionMaintenance, apply_startup_retention
+from app.services.retention_maintenance import RetentionMaintenance
 
 import pytest
 
@@ -114,6 +114,35 @@ def test_runtime_maintenance_prunes_idle_managed_recovery_cohort(tmp_path: Path)
     assert not backup.with_name(backup.name + ".key.dpapi").exists()
 
 
+def test_a_backup_in_use_does_not_make_the_sweep_incomplete(tmp_path: Path, monkeypatch, caplog) -> None:
+    from app.services import retention_maintenance
+
+    db = database(tmp_path / "canonical.sqlite3")
+    seed_message(db, sent_at=NOW - timedelta(days=31))
+
+    def in_use(root, *, now):
+        raise PermissionError(str(root))
+
+    monkeypatch.setattr(retention_maintenance, "prune_managed_recovery_files", in_use)
+    result = RetentionMaintenance(db, managed_recovery_roots=(tmp_path,), clock=lambda: NOW).run_once()
+    assert (result.expired_message_count, result.failed_account_count) == (1, 0)
+    assert "reason_code=recovery_file_removal_failed error_type=PermissionError" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_waits_for_the_sweep_stops_when_it_is_incomplete(tmp_path: Path, monkeypatch) -> None:
+    import app.bootstrap as bootstrap
+    from app.services import retention_maintenance
+
+    db = database(tmp_path / "canonical.sqlite3")
+    monkeypatch.setattr(bootstrap, "transport_manager", SimpleNamespace(canonical_database=db))
+    monkeypatch.setattr(RetentionMaintenance, "run_once", lambda maintenance: SimpleNamespace(failed_account_count=1))
+    with pytest.raises(RuntimeError, match="retention_maintenance_sweep_incomplete"):
+        await retention_maintenance.start_default_retention_maintenance()
+    assert await retention_maintenance.shutdown_default_retention_maintenance()
+
+
 def test_runtime_maintenance_preserves_current_managed_recovery_cohort(tmp_path: Path) -> None:
     db = database(tmp_path / "canonical.sqlite3")
     recovery = tmp_path / "backups"
@@ -157,14 +186,8 @@ def inbox_backups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Cano
     return database(Path(settings.canonical_database_path)), current, expired
 
 
-def test_start_removes_an_expired_inbox_backup(inbox_backups) -> None:
-    db, current, expired = inbox_backups
-    assert apply_startup_retention(db).removed_recovery_file_count == 1
-    assert current.exists() and not expired.exists()
-
-
 @pytest.mark.asyncio
-async def test_regular_maintenance_removes_an_expired_inbox_backup(monkeypatch, inbox_backups) -> None:
+async def test_the_first_sweep_removes_an_expired_inbox_backup(monkeypatch, inbox_backups) -> None:
     from app import bootstrap
     from app.services import retention_maintenance
 
@@ -178,9 +201,9 @@ async def test_regular_maintenance_removes_an_expired_inbox_backup(monkeypatch, 
         return swept[-1]
 
     monkeypatch.setattr(bootstrap, "transport_manager", SimpleNamespace(canonical_database=db))
-    monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
+    monkeypatch.setattr(bootstrap.bridge_store, "failed", True)
     monkeypatch.setattr(RetentionMaintenance, "run_once", observe)
-    await retention_maintenance.start_default_retention_maintenance(initial_sweep_applied=True)
+    await retention_maintenance.start_default_retention_maintenance(startup_cancel=lambda: False)
     try:
         await asyncio.wait_for(done.wait(), TEST_WAIT_SECONDS)
     finally:

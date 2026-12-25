@@ -346,6 +346,7 @@
     "tests/test_history_kind_adoption.py": 1,
     "tests/test_history_v2.py": 4,
     "tests/test_hosted_origin_resolution.py": 3,
+    "tests/test_inbox_before_expiry.py": 1,
     "tests/test_inbox_replay.py": 4,
     "tests/test_initial_handoff_expiry.py": 2,
     "tests/test_initial_handoff_read.py": 3,

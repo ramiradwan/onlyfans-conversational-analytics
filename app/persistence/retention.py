@@ -11,7 +11,7 @@ from time import monotonic
 from typing import Any, Callable, Literal
 
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.database import CanonicalSQLite, canonical_validation_cache, retention_utc_us
+from app.persistence.database import EXPIRY_WORK, CanonicalSQLite, canonical_validation_cache, retention_utc_us
 
 WORKING_RAW_MAX_DAYS = 30
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
@@ -52,6 +52,33 @@ def _hash(value: Any) -> str:
 
 def production_indefinite_gate_open() -> bool:
     return os.getenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed") == "open"
+
+
+def kept_days(policy: ArchivePolicy, working: int = 1, vault: int = 1) -> int | None:
+    """Return how many days a message with these purposes stays, or None for one that stays until it is deleted."""
+    if vault and policy.policy_type == "indefinite_until_delete":
+        return None
+    # Only a finite policy has a horizon.
+    return max(WORKING_RAW_MAX_DAYS * working, (policy.finite_horizon_days or 0) * vault)
+
+
+def account_kept_days(connection: sqlite3.Connection, account: str) -> int | None:
+    """Return the days for the messages of an account, which all have the same purposes."""
+    row = connection.execute("SELECT * FROM archive_policies WHERE creator_account_id=?", (account,)).fetchone()
+    if row is None:
+        return WORKING_RAW_MAX_DAYS
+    policy = CreatorVaultRetention._policy(row)
+    if policy.policy_type == "indefinite_until_delete" and not production_indefinite_gate_open():
+        raise RetentionPolicyError("indefinite archive policy production gate is closed")
+    return kept_days(policy)
+
+
+def due_until(days: int | None, now: datetime) -> int:
+    """Return the time in microseconds of the newest message that is due at that moment."""
+    if days is None:
+        return -(2**63)
+    # With no valid purpose even a future-dated message must be removed.
+    return retention_utc_us(_iso(now)) - days * 86_400_000_000 if days else 2**63 - 1
 
 
 def storage_heads(database, account, *, creator=True, connection=None):
@@ -132,6 +159,13 @@ class CreatorVaultRetention:
                 (creator_account_id,),
             ).fetchone()[0]) + 1
             enabled = policy_type != "disabled"
+            if connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
+                # A longer horizon would show again what a sweep removed and the inbox still holds.
+                connection.execute(
+                    f"""UPDATE projection_work SET erase=1
+                        WHERE creator_account_id=? AND completed_at IS NULL AND {EXPIRY_WORK}""",
+                    (creator_account_id,),
+                )
             connection.execute(
                 """UPDATE archive_policies
                    SET vault_enabled=?,policy_type=?,finite_horizon_days=?,activated_at=?,
@@ -221,24 +255,14 @@ class CreatorVaultRetention:
         policy = self._policy(row)
         if policy.policy_type == "indefinite_until_delete" and not self._indefinite_gate():
             raise RetentionPolicyError("indefinite archive policy production gate is closed")
-        now_us = retention_utc_us(_iso(current))
         due: list[str] = []
         for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
-            horizon = WORKING_RAW_MAX_DAYS if working else 0
-            if vault and policy.enabled:
-                if policy.policy_type == "indefinite_until_delete":
-                    continue
-                if policy.policy_type == "finite":
-                    assert policy.finite_horizon_days is not None
-                    horizon = max(horizon, policy.finite_horizon_days)
-            # With no valid purpose even a future-dated message must be removed.
-            cutoff = now_us - horizon * 86_400_000_000 if horizon else 2**63 - 1
             due += (row[0] for row in connection.execute(
                 """SELECT message_id FROM archive_membership
                    WHERE creator_account_id=? AND working_purpose=? AND vault_purpose=?
                      AND retention_utc_us(source_event_at)<=?
                    ORDER BY retention_utc_us(source_event_at),message_id""",
-                (creator_account_id, working, vault, cutoff),
+                (creator_account_id, working, vault, due_until(kept_days(policy, working, vault), current)),
             ))
         cutoff = _iso(current - timedelta(days=MANAGED_RECOVERY_MAX_DAYS))
         with canonical_validation_cache(connection):
@@ -309,8 +333,8 @@ class CreatorVaultRetention:
         keyed = connection.execute("PRAGMA user_version").fetchone()[0] >= 33
         connection.executemany(
             f"""INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,
-                                            conversation_id,created_at{",message_ids,erase" if keyed else ""})
-                SELECT creator_account_id,canonical_revision,'entity',?,?{",?,1" if keyed else ""}
+                                            conversation_id,created_at{",message_ids" if keyed else ""})
+                SELECT creator_account_id,canonical_revision,'entity',?,?{",?" if keyed else ""}
                 FROM account_heads WHERE creator_account_id=?""",
             [(chat_id, now, *([json.dumps(ids)] if keyed else ()), account) for chat_id, ids in chats.items()],
         )

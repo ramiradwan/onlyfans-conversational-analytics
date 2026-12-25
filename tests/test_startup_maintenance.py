@@ -778,7 +778,7 @@ def _observe_restored_open(monkeypatch, database, events, *, fault):
     from contextlib import closing
     from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
     from app.persistence.database import CanonicalSQLite, LocalSQLite
-    from app.services import retention_maintenance
+    from app.persistence.deletion_operations import ManagedDeletionOperations
 
     path = database.path
     with closing(database.open_detached(path, read_only=True)) as restored:
@@ -799,13 +799,13 @@ def _observe_restored_open(monkeypatch, database, events, *, fault):
 
     monkeypatch.setattr(LocalSQLite, "connect", observe)
     if isinstance(database, CanonicalSQLite):
-        retain = retention_maintenance.apply_startup_retention
+        fenced = ManagedDeletionOperations.fenced_accounts
 
-        def retention(db):
+        def accounts(operations):
             events.append((path, "reader"))
-            return retain(db)
+            return fenced(operations)
 
-        monkeypatch.setattr(retention_maintenance, "apply_startup_retention", retention)
+        monkeypatch.setattr(ManagedDeletionOperations, "fenced_accounts", accounts)
     else:
         read = SQLiteAnalyticsProjectionStore._read_startup_generations
 
@@ -874,7 +874,8 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     monkeypatch.setattr(main, "new_transport", lambda repos: SimpleNamespace(start=AsyncMock(), projection=repos.projection))
     monkeypatch.setattr(main, "prepare_optional_analytics", lambda: None)
     monkeypatch.setattr(main, "start_optional_dependencies", AsyncMock())
-    monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
+    monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance",
+                        AsyncMock(side_effect=lambda *, first_sweep, **_: setattr(first_sweep, "state", "ready")))
     from app.security.runtime_policy import AuthContext
     request = SimpleNamespace(method="GET")
     policy = SimpleNamespace(identity=AuthContext("reader", "fixture", "creator"))
