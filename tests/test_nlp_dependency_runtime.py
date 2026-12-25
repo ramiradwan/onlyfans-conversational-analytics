@@ -215,26 +215,24 @@ async def test_findings_shutdown_clears_failed_factory_binding_without_service()
 
 @pytest.mark.asyncio
 async def test_open_pages_hear_once_when_binding_fails_and_when_it_succeeds():
-    from app.core.readiness import listeners
+    from app.core.readiness import startup_owner
 
     owner, projections, _, _ = setup_owner()
     factory, owner.factory = owner.factory, lambda *args: 1 / 0
     heard = asyncio.Event()
-    listener = asyncio.get_running_loop(), heard
-    listeners.add(listener)
     try:
-        owner.start()
-        await asyncio.wait_for(heard.wait(), 5)
-        assert owner.failure and not owner.bound
-        heard.clear()
-        owner.factory, projections.store = factory, projections.new_store('second')
-        await asyncio.wait_for(heard.wait(), 5)
-        assert owner.bound
-        heard.clear()
-        await asyncio.sleep(.3)  # The next turn finds the same store.
-        assert not heard.is_set()
+        with startup_owner.listen(heard.set):
+            owner.start()
+            await asyncio.wait_for(heard.wait(), 5)
+            assert owner.failure and not owner.bound
+            heard.clear()
+            owner.factory, projections.store = factory, projections.new_store('second')
+            await asyncio.wait_for(heard.wait(), 5)
+            assert owner.bound
+            heard.clear()
+            await asyncio.sleep(.3)  # The next turn finds the same store.
+            assert not heard.is_set()
     finally:
-        listeners.discard(listener)
         assert await owner.shutdown(5)
 
 

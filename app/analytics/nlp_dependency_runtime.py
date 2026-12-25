@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from app.analytics.errors import ProjectionStorageUnavailable
 from app.analytics.nlp_findings_store import FindingsStore
-from app.core.readiness import readiness_changed
+from app.core.readiness import look_again
 from app.services.nlp_dependencies import dependency_service, configure_dependency_service
 
 
@@ -146,7 +146,7 @@ class DependencyRuntime:
             except Exception:
                 self.failure = 'nlp_dependency_unavailable'
             if known != (self.bound, self.failure):
-                readiness_changed()
+                look_again()
             if not self._stopping:
                 await asyncio.sleep(.25)
 

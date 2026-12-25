@@ -19,7 +19,6 @@ from app.analytics.message_analysis.read import (
 )
 from app.analytics.message_analysis.rows import MessageAnalyzer, message_day, microseconds
 from app.analytics.source_tokens import publication_cut
-from app.core.readiness import readiness_changed
 from app.persistence.database import CanonicalSQLite, LocalSQLite
 
 logger = logging.getLogger(__name__)
@@ -157,15 +156,16 @@ class MessageAnalysisFollower:
                 except Exception as error:
                     if self._stopped.is_set():
                         continue
-                    self._tell_disk_full((getattr(error, "sqlite_errorcode", None) or 0) & 0xFF == sqlite3.SQLITE_FULL)
+                    self._tell_disk_full(rows, (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF == sqlite3.SQLITE_FULL)
                     logger.warning("message_analysis_interrupted error=%s", type(error).__name__)
                     self._stopped.wait(FULL_SECONDS if self._disk_full else delay)
                     delay = min(delay * 2, 60.0)
 
-    def _tell_disk_full(self, full: bool) -> None:
+    def _tell_disk_full(self, rows: LocalSQLite, full: bool) -> None:
         if full != self._disk_full:
             self._disk_full = full
-            readiness_changed()
+            # Whoever follows the file reads the heads again, and they say it.
+            rows.wake_observers()
 
     def _work(self, rows: LocalSQLite) -> bool:
         """Work on this file until it is replaced. Return True when nothing will be left to do."""
@@ -191,7 +191,7 @@ class MessageAnalysisFollower:
                 prepared = False
                 self._stopped.wait(REFUSED_SECONDS)
                 continue
-            self._tell_disk_full(False)
+            self._tell_disk_full(rows, False)
             groups += group is not None
             if groups and (group is None or groups >= CHECKPOINT_GROUPS):
                 with rows.read() as db:

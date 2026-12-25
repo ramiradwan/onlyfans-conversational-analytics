@@ -98,6 +98,8 @@ def saved_session_events(request: Request, store: SQLiteAuthenticationStore = De
     token = request.cookies.get(COOKIE, "")
     opened = canonical_store.readiness() == "ready"
     path = transport_manager.canonical_database.path if opened else settings.canonical_database_path
+    with store.database.transaction(immediate=False) as connection:
+        watched = _access_owner(request, store, connection)
 
     def read():
         if not _sessions.is_open(token):
@@ -112,7 +114,8 @@ def saved_session_events(request: Request, store: SQLiteAuthenticationStore = De
                 return "available", _archive_head(db, owner.creator_account_id)
 
     observed = SimpleNamespace(observe_commits=partial(LocalSQLite.observe_path, path))
-    return AccessEventResponse(access_streams(request.app), read, observed, lambda: None, archive=True)
+    return AccessEventResponse(access_streams(request.app), read, observed, lambda: None,
+        stores=partial(request.app.state.startup_states.listen, watched and watched.creator_account_id))
 
 
 def start_account_passkey_withdrawals(application) -> None:

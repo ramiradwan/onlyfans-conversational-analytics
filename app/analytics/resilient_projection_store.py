@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.core.readiness import publish_readiness, readiness_changed
+from app.core.readiness import look_again, then_look_again
 from app.core.lifecycle_receipts import startup_timed, startup_span
 
 import os
@@ -217,7 +217,7 @@ class LazySQLiteAnalyticsProjectionStore:
     def ensure_ready(self) -> None:
         """Scheduler-only mutation seam that opens, repairs, or recreates storage."""
 
-        with publish_readiness(), self._startup_open_lock():
+        with then_look_again(), self._startup_open_lock():
             if self._closed or self._initial_validation_failed:
                 raise ProjectionStorageUnavailable()
             if self._store is not None:
@@ -597,7 +597,7 @@ class LazySQLiteAnalyticsProjectionStore:
         self._needs_recovery |= quarantine
         if quarantine:
             mark_damaged(self.path)
-        readiness_changed()
+        look_again()
         if self._failure_notified:
             return None
         self._failure_notified = True

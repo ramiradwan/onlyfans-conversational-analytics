@@ -13,6 +13,7 @@ from app.persistence.auth import RevocationKey, RevocationScopeType, SQLiteAuthe
 from app.persistence.retention import CreatorVaultRetention
 from app.security.saved_data import SavedDataSessions
 from app.security.webauthn import WebAuthnAuthorityPort, WebAuthnService
+from app.startup_state import StartupStates
 from test_creator_vault_export import database, seed_message
 import test_creator_vault_export as vault_fixture
 from test_webauthn_routes import (
@@ -35,6 +36,7 @@ def workspace(tmp_path, monkeypatch):
         challenge_ttl_seconds=60, session_ttl_seconds=120, clock=lambda: clock[0])
     port = WebAuthnAuthorityPort(store, clock=lambda: clock[0])
     app = FastAPI()
+    app.state.startup_states = StartupStates(lambda: None)
     app.include_router(saved_data.router)
     app.include_router(webauthn.router)
     app.include_router(text_analysis_preview.router)

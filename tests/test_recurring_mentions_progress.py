@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
+import asyncio
 import json
 from shutil import copyfile
 import threading
@@ -778,6 +779,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
     from app.api.endpoints import transport_ws
     from app.api.security import bridge_binding
     from app.persistence.retention import CreatorVaultRetention
+    from app.startup_state import StartupStates
     from tests.test_report_maintenance import Lifecycle
 
     x = scope
@@ -802,6 +804,10 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: x.http_policy())
         monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=canonical))
         transport_ws._guard_pairing_reader(socket, binding)
+        # The real removal count makes the state different.
+        ready = SimpleNamespace(readiness=lambda account: "ready", retrying=False)
+        states = StartupStates(lambda: (SimpleNamespace(value=SimpleNamespace(database=canonical)), ready, ready, None))
+
         def startup():
             canonical.track_deletion_fences(ManagedDeletionOperations(canonical).fenced_accounts())
             transport_ws._guard_pairing_reader(socket, binding)
@@ -821,41 +827,43 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         async def discard(*args):
             pass
 
-        async def ready(account, last, opening=False):
-            return dict(inbox="ready", findings="ready", analytics="ready", removals=0)
+        async def stop():
+            binding.watching.cancel()
+            done, _ = await asyncio.wait({binding.watching}, timeout=TEST_WAIT_SECONDS)
+            assert binding.watching in done and binding.watching.cancelled()
 
         binding.model = None
         binding.websocket = socket
         binding.report = ProgressStream(socket.state.progress_reader, deliver, clock=lambda: 0)
         binding.listed = 0
         manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda account: {},
-                                  bridges={binding.connection_id: binding})
-        await InMemoryTransportManager.watch_startup(manager, binding, ready)
+                                  schedule_projection=lambda account: None, bridges={binding.connection_id: binding})
+        await InMemoryTransportManager.watch_startup(manager, binding, states)
         await wait_for_test_state(lambda: sent)
         prior = socket.state.report_current
         assert sent == ["current"]
-        revision = CreatorVaultRetention(canonical, clock=lambda: x.f.clock.now).delete_message(ACCOUNT, "a-customer")
         try:
-            assert canonical.deletion_fenced(ACCOUNT)
             with monkeypatch.context() as patch:
                 def held(*args, **kwargs):
                     raise sqlite3.OperationalError("maintenance held")
                 patch.setattr(projections.database, "read_snapshot", held)
-                await binding.refresh_system()
+                revision = CreatorVaultRetention(
+                    canonical, clock=lambda: x.f.clock.now).delete_message(ACCOUNT, "a-customer")
+                assert canonical.deletion_fenced(ACCOUNT)
+                await wait_for_test_state(lambda: len(sent) > 1)
                 assert sent == ["current", "invalidated"]
                 assert not prior()
+                await stop()
                 socket.state = SimpleNamespace()
                 startup()
                 assert canonical.deletion_fenced(ACCOUNT)
                 assert socket.state.publication_reader() is None
                 binding.report = ProgressStream(socket.state.progress_reader, deliver)
-                await binding.refresh_system()
-                assert sent[-2:] == ["invalidated", "invalidated"]
+                await InMemoryTransportManager.watch_startup(manager, binding, states)
+                await wait_for_test_state(lambda: len(sent) > 2)
+                assert sent == ["current", "invalidated", "invalidated"]
         finally:
-            import asyncio
-            binding.watching.cancel()
-            done, _ = await asyncio.wait({binding.watching}, timeout=TEST_WAIT_SECONDS)
-            assert binding.watching in done and binding.watching.cancelled()
+            await stop()
         for started in (False, True):
             if started:
                 FindingsErasure(x.source, projections, clock=lambda: x.f.clock.now).step(ACCOUNT, revision, account_wide=False)

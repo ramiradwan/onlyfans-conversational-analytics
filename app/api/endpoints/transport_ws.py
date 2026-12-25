@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from datetime import datetime
 from time import monotonic
 from typing import Any, Literal
@@ -21,7 +22,6 @@ from app.bootstrap import bridge_store, transport_manager
 from app.api.activation import admit_companion_socket
 from app.api.security import bridge_binding, connection_runtime_policy
 from app.core.config import settings
-from app.core.readiness import listeners as readiness_listeners
 from app.persistence import sqlite_api as sqlite3
 from app.protocol import (
     AGENT_TO_BRAIN_ADAPTER,
@@ -596,7 +596,7 @@ def _guard_pairing_reader(websocket, binding):
                 from app.api.security import get_authenticated_runtime_policy
                 from app.analytics.publication_events import publication_heads
 
-                websocket.state.publication_wait = None
+                websocket.state.publication_delay = websocket.state.publication_wait = None
 
                 def sample(known=None):
                     scheduler = getattr(websocket.app.state, "analytics_scheduler", None)
@@ -604,7 +604,6 @@ def _guard_pairing_reader(websocket, binding):
                     if database is None:
                         return None
                     account = binding.creator_account_id
-                    websocket.state.publication_delay = None
                     canonical = transport_manager.canonical_database
                     with canonical.read_snapshot() as db:
                         deleting = canonical.deletion_pending_in(db, account)
@@ -721,15 +720,14 @@ async def _await_inbox(websocket: WebSocket, account_id: str, marker: str | None
 
     The state goes out when it changes, and again after `STATE_REPEAT_SECONDS` without a change.
     """
-    changed, refusing, told, repeat_at = asyncio.Event(), None, None, None
+    changed, refusing, repeat, repeat_at = asyncio.Event(), None, False, None
     loop = asyncio.get_running_loop()
-    entry = loop, changed
 
-    async def tell(states):
+    async def tell(state):
         if marker:
             await _tell_page(websocket, "system.state", {
                 "creator_account_id": account_id, "processing_mode": "processing_snapshot", "readiness": "degraded",
-                "updated_at": utc_now().isoformat(), "detail": None, "startup": dict(states, binding=marker),
+                "updated_at": utc_now().isoformat(), "detail": None, "startup": dict(state.fields, binding=marker),
             })
 
     async def refuse():
@@ -739,33 +737,30 @@ async def _await_inbox(websocket: WebSocket, account_id: str, marker: str | None
                                   related_message_id=_safe_uuid(document.get("message_id")),
                                   detail="The inbox is not open", fatal=False, retryable=True)
 
-    readiness_listeners.add(entry)
-    try:
-        while True:
-            changed.clear()
-            states = await websocket.app.state.store_readiness(account_id, opening=True)
-            if states["inbox"] == "ready":
-                break
-            if states != told:
-                await tell(states)
-                told, repeat_at = states, loop.time() + STATE_REPEAT_SECONDS
-            if refusing is None:
-                refusing = asyncio.create_task(refuse())
-                refusing.add_done_callback(lambda _: changed.set())
-            try:
-                async with asyncio.timeout_at(repeat_at):
-                    await changed.wait()
-            except TimeoutError:
-                told = None
-            if refusing.done():
-                return await refusing
-            await asyncio.to_thread(admitted)
-    finally:
-        readiness_listeners.discard(entry)
-        if refusing is not None:
-            refusing.cancel()
-            await asyncio.gather(refusing, return_exceptions=True)
-    await tell(states)
+    with websocket.app.state.startup_states.listen(account_id, changed.set) as next_state:
+        try:
+            while True:
+                changed.clear()
+                if state := next_state(repeat):
+                    if state.inbox == "ready":
+                        break
+                    await tell(state)
+                    repeat_at = loop.time() + STATE_REPEAT_SECONDS
+                if refusing is None:
+                    refusing = asyncio.create_task(refuse())
+                    refusing.add_done_callback(lambda _: changed.set())
+                with suppress(TimeoutError):
+                    async with asyncio.timeout_at(repeat_at):
+                        await changed.wait()
+                repeat = not changed.is_set()
+                if refusing.done():
+                    return await refusing
+                await asyncio.to_thread(admitted)
+        finally:
+            if refusing is not None:
+                refusing.cancel()
+                await asyncio.gather(refusing, return_exceptions=True)
+    await tell(state)
 
 
 async def _bridge_socket(websocket: WebSocket) -> None:
@@ -816,8 +811,8 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 if latest is request:
                     latest = None
                     wake.clear()
-        except Exception:
-            await transport_manager.end_desktop_session(binding, 1013)
+        except Exception as error:
+            await transport_manager.end_desktop_session(binding, 1013, "search", error)
         finally:
             search.close()
 
@@ -928,7 +923,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
         if bridge_store.readiness(account_id) == "ready":
             await transport_manager.send_snapshot(binding, again=False)
         if marker and "startup.ready" in binding.capabilities:
-            await transport_manager.watch_startup(binding, websocket.app.state.store_readiness)
+            await transport_manager.watch_startup(binding, websocket.app.state.startup_states)
         await transport_manager.watch_companion(binding, baseline=True)
         # A fresh bind (reload / deep-link) that lands while durable projection work
         # is still pending would otherwise be stranded on the stale bind-time
@@ -978,7 +973,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             if message.type in ("report.watch", "model.watch"):
                 stream = message.type.split(".")[0]
                 channel = stream + ".progress"
-                if not binding.refresh_system or channel not in binding.capabilities:
+                if not binding.queue_system_repair or channel not in binding.capabilities:
                     await websocket.close(code=1008)
                     return
 

@@ -597,6 +597,7 @@
         "desktop/**",
         "app/main.py",
         "app/bootstrap.py",
+        "app/startup_state.py",
         "app/launcher.py",
         "app/packaged_entry.py",
         "app/packaged_transition.py",

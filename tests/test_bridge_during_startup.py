@@ -7,6 +7,7 @@ import json
 import time
 from collections import Counter
 from contextlib import ExitStack
+from functools import partial
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -21,8 +22,8 @@ from starlette.websockets import WebSocketDisconnect
 from app import bootstrap, main
 from app.api.dependencies import require_analytics_account
 from app.api.endpoints import saved_data, transport_ws
-from app.bootstrap import StartupStore, analytics_source, bridge_store, canonical_store, transport_manager
-from app.core.readiness import listeners, readiness_changed, startup_step
+from app.bootstrap import StartupStore, bridge_store, transport_manager
+from app.core.readiness import startup_owner, startup_step
 from app.persistence.history import ProjectionCursorStale
 from app.persistence.retention import CreatorVaultRetention
 from app.protocol import BRIDGE_TO_BRAIN_ADAPTER
@@ -86,7 +87,7 @@ def inbox(monkeypatch):
 @pytest.fixture
 def question(summary_question):  # noqa: F811
     """An open question about the saved Summary, of a program that has nothing published."""
-    main.app.state.analytics_scheduler.pipeline = SimpleNamespace(projections=None)
+    main.app.state.analytics_scheduler.pipeline = SimpleNamespace(projections=None, message_analysis=None)
     return summary_question
 
 
@@ -108,7 +109,9 @@ def the_rest(client, page, socket):
     """What is still on its way to a page, with one repeat of its state."""
     client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
     binding = next(item for item in transport_manager.bridges.values() if str(item.connection_id) == page["connection_id"])
-    client.portal.call(binding.refresh_system, True)
+    told = binding.startup
+    client.portal.call(binding.queue_system_repair)
+    client.portal.call(wait_for_test_state, lambda: binding.startup is not told)
     client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
     client.portal.call(binding.queue.put, ('{"type": "end"}', None))
     return until(socket, lambda frame: frame["type"] == "end")[:-1]
@@ -119,7 +122,9 @@ def lists(frames):
 
 
 def states(frames):
-    return [frame["payload"]["startup"] for frame in frames if frame["type"] == "system.state"]
+    """The states of the start. A frame of another sender carries none before the connection has its first."""
+    return [frame["payload"]["startup"] for frame in frames
+            if frame["type"] == "system.state" and "startup" in frame["payload"]]
 
 
 def seed(account=DEV_ACCOUNT_ID):
@@ -161,10 +166,6 @@ def test_the_state_is_repeated_only_after_its_time(inbox, monkeypatch):
     with inbox.client.websocket_connect("/ws/bridge") as socket:
         connect(socket)
         assert startup(socket)["inbox"] == "starting"
-        for _ in range(3):
-            # Work that changes nothing for the page.
-            inbox.client.portal.call(readiness_changed)
-            inbox.client.portal.call(asyncio.sleep, .05)
         inbox.become("unavailable")
         assert startup(socket)["inbox"] == "unavailable"
     monkeypatch.setattr(transport_ws, "STATE_REPEAT_SECONDS", .01)
@@ -441,20 +442,20 @@ def test_many_pages_leave_nothing_behind_when_they_close_during_a_start(inbox):
     def tasks():
         return Counter(task.get_coro().__qualname__ for task in asyncio.all_tasks())
 
-    before, watching = client.portal.call(tasks), set(listeners)
+    before, watching = client.portal.call(tasks), len(startup_owner.entries)
     for _ in range(3):
         with ExitStack() as pages:
             sockets = [pages.enter_context(client.websocket_connect("/ws/bridge")) for _ in range(8)]
             for socket in sockets:
                 connect(socket)
                 assert startup(socket)["inbox"] == "starting"
-            assert len(listeners) == len(watching) + 8
+            assert len(startup_owner.entries) == watching + 8
             for state in ("unavailable", "starting"):
                 inbox.become(state)
                 for socket in sockets:
                     assert startup(socket)["inbox"] == state
     client.portal.call(wait_for_test_state, lambda: tasks() <= before)
-    assert set(listeners) == watching
+    assert len(startup_owner.entries) == watching
     assert not transport_manager.bridges
 
 
@@ -472,7 +473,7 @@ def test_a_session_that_ends_during_the_start_ends_its_connection(inbox, monkeyp
                 principal_id=identity.principal_id, creator_account_id="another", session_id=identity.session_id))
 
         monkeypatch.setattr(transport_ws, "connection_runtime_policy", changed)
-        inbox.become("starting")
+        inbox.become("unavailable")
         answer = socket.receive_json()
         assert (answer["type"], answer["payload"]["code"], answer["payload"]["fatal"]) == (
             "protocol.error", "unauthorized", True)
@@ -481,25 +482,22 @@ def test_a_session_that_ends_during_the_start_ends_its_connection(inbox, monkeyp
 
 
 async def test_a_binding_that_ended_during_its_first_list_gets_no_watcher():
-    read, before, tasks = AsyncMock(), set(listeners), asyncio.all_tasks()
+    states, tasks = Mock(), asyncio.all_tasks()
     binding = SimpleNamespace(connection_id="page")
     manager = SimpleNamespace(bridges={"page": object()})
-    await InMemoryTransportManager.watch_startup(manager, binding, read)
-    read.assert_not_awaited()
-    assert (set(listeners), asyncio.all_tasks()) == (before, tasks)
+    await InMemoryTransportManager.watch_startup(manager, binding, states)
+    states.listen.assert_not_called()
+    assert asyncio.all_tasks() == tasks
 
 
-def test_a_store_tells_every_change_of_its_state():
+def test_a_store_tells_every_change_of_its_state(monkeypatch):
     store = StartupStore("fixture")
     heard = []
-    entry = Mock(call_soon_threadsafe=lambda call: call()), Mock(set=lambda: heard.append(store.readiness()))
-    listeners.add(entry)
-    try:
-        store.value = object()
-        store.storage_state = lambda: "unavailable"
-        store.failed = True
-    finally:
-        listeners.discard(entry)
+    loop = Mock(call_soon_threadsafe=lambda wake: wake())
+    monkeypatch.setattr(startup_owner, "entries", [(loop, lambda: heard.append(store.readiness()))])
+    store.value = object()
+    store.storage_state = lambda: "unavailable"
+    store.failed = True
     assert heard == ["ready", "unavailable", "unavailable"]
 
 
@@ -515,8 +513,8 @@ async def test_the_state_tells_whether_the_program_tries_again(monkeypatch, caus
     runtime = SimpleNamespace(pipeline=SimpleNamespace(projections=projections), scheduler=None, questions=None,
                               dependencies=services, findings=None, message_analysis=None)
     source = StartupStore("analytics_projection_storage_unavailable")
-    monkeypatch.setattr(main, "analytics_source", source)
-    monkeypatch.setattr(bootstrap, "analytics_source", source)
+    for module in (main, bootstrap):
+        monkeypatch.setattr(module, "analytics_source", source)
     monkeypatch.setattr(main.app.state, "analytics_scheduler", None, raising=False)
     monkeypatch.setattr(main.app.state, "report_clock", None, raising=False)
     monkeypatch.setattr(main, "_check_retained_store", AsyncMock())
@@ -528,16 +526,16 @@ async def test_the_state_tells_whether_the_program_tries_again(monkeypatch, caus
     start = asyncio.create_task(main._start_durable_analytics(cancel, asyncio.Event(), sweep))
     try:
         await wait_for_test_state(lambda: source.readiness() == "unavailable")
-        states = await main.store_readiness(DEV_ACCOUNT_ID)
-        assert (states["analytics"], states.get("retrying", False)) == ("unavailable", retrying)
+        state = await main.app.state.startup_states.read(DEV_ACCOUNT_ID)
+        assert (state.analytics, bool(state.retrying)) == ("unavailable", retrying)
         with pytest.raises(HTTPException) as refused:
             require_analytics_account(DEV_ACCOUNT_ID)
         assert (refused.value.status_code, refused.value.headers.get("Retry-After")) == (503, "5" if retrying else None)
         if cause == "sweep":
             sweep.state = "ready"
             await asyncio.wait_for(start, TEST_WAIT_SECONDS)
-            states = await main.store_readiness(DEV_ACCOUNT_ID)
-            assert (states["analytics"], "retrying" in states) == ("ready", False)
+            state = await main.app.state.startup_states.read(DEV_ACCOUNT_ID)
+            assert (state.analytics, "retrying" in state.fields) == ("ready", False)
     finally:
         cancel.set()
         await asyncio.gather(start, return_exceptions=True)
@@ -559,18 +557,19 @@ async def test_the_saved_data_stream_tells_when_a_store_changes(monkeypatch):
 
     states = ["available", 1]
     database = SimpleNamespace(observe_commits=lambda wake: main.nullcontext())
-    response = AccessEventResponse(streams, lambda: tuple(states), database, lambda: None, archive=True)
-    before = set(listeners)
+    response = AccessEventResponse(streams, lambda: tuple(states), database, lambda: None,
+                                   stores=partial(main.app.state.startup_states.listen, DEV_ACCOUNT_ID))
+    before = len(startup_owner.entries)
     serving = asyncio.create_task(response({"type": "http"}, receive, send))
     try:
         await wait_for_test_state(lambda: any("event: access" in text for text in sent))
         assert not any("event: stores" in text for text in sent)
-        canonical_store.failed = False
+        monkeypatch.setattr(bridge_store, "storage_state", lambda: "unavailable")
         await wait_for_test_state(lambda: any("event: stores" in text for text in sent))
         states[0] = "locked"
-        analytics_source.failed = False
+        monkeypatch.setattr(bridge_store, "storage_state", lambda: "starting")
         await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
     finally:
         closed.set()
         await asyncio.gather(serving, return_exceptions=True)
-    assert set(listeners) == before
+    assert len(startup_owner.entries) == before

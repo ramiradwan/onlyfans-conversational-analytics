@@ -5,9 +5,11 @@ import hashlib
 import json
 from contextlib import contextmanager
 
-from app.core.readiness import readiness_changed
+from app.core.readiness import Listeners
 from app.nlp.profiles import canonical_bytes, artifact_closure_digest, read_profile
 from app.nlp.release_catalog import canonical, require, MAX_PROFILES
+
+model_changes = Listeners()  # For the pages that show the model.
 
 
 class DependencyPersistence:
@@ -112,8 +114,11 @@ class DependencyPersistence:
 
         if value['kind'] == 'acquire':
             self.model_stage = value['id'], value['state'], value.get('in_flight', False)
-            self.model_revision += 1
-            readiness_changed()
+            self.tell_model_change()
+
+    def tell_model_change(self):
+        self.model_revision += 1
+        model_changes.tell()
 
     def install(self, profile, closure, *, planned=False):
         raw = canonical_bytes(profile)

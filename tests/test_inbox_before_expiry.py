@@ -486,7 +486,7 @@ async def test_a_start_opens_the_inbox_first_and_analytics_after_a_complete_swee
         await asyncio.sleep(0 if seconds == 5 else seconds)
 
     monkeypatch.setattr(retention_maintenance, "asyncio", SimpleNamespace(**vars(asyncio) | {"sleep": rest}))
-    monkeypatch.setattr(retention_maintenance, "readiness_changed", lambda: told.append(main.analytics_source.readiness()))
+    monkeypatch.setattr(retention_maintenance, "look_again", lambda: told.append(main.analytics_source.readiness()))
 
     def sweep(maintenance):
         if main.bridge_store.value is None:

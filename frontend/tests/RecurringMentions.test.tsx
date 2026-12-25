@@ -287,10 +287,11 @@ it('offers a local retry only after the saved report lookup is unavailable', asy
   }
 });
 
-it('keeps the saved report dialog and selection while replacing its values', async () => {
+it.each([false, true])('keeps the saved report dialog and selection while replacing its values, after a removal that is over: %s', async over => {
   vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
   const stop = startReadiness(vi.fn(), 'scope');
-  const publish = (findings: 'ready' | 'starting') => acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting' });
+  const publish = (findings: 'ready' | 'starting', removals = 0) =>
+    acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics: 'starting', removals });
   publish('ready');
   try {
     const client = fixture();
@@ -302,13 +303,13 @@ it('keeps the saved report dialog and selection while replacing its values', asy
     await screen.findByRole('blockquote');
     const close = screen.getByRole('button', { name: 'Close' });
     close.focus();
-    act(() => { publish('starting'); });
+    act(() => { publish(over ? 'ready' : 'starting', Number(over)); });
     expect(screen.queryByRole('blockquote')).toBeNull();
     expect(document.body.textContent).not.toContain('2 fans');
     expect(screen.queryByText(/Getting your report/)).toBeNull();
     expect(document.activeElement).toBe(close);
     expect(screen.getByRole('dialog')).toBeTruthy();
-    act(() => { publish('ready'); });
+    act(() => { publish('ready', Number(over)); });
     await screen.findByRole('blockquote');
     expect(document.activeElement).toBe(close);
     expect(client.evidence).toHaveBeenCalledTimes(2);
