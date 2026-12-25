@@ -1,4 +1,4 @@
-import { onResultsRemoved, acceptReadiness, connectionLost, currentBinding, readiness, verifyBinding } from './startupReadiness';
+import { onResultsRemoved, acceptList, acceptReadiness, connectionLost, currentBinding, readiness, verifyBinding } from './startupReadiness';
 import {
   parseBrainToBridgeMessage,
   parseBridgeToBrainMessage,
@@ -374,9 +374,14 @@ export class BridgeWebSocketService {
   ): void {
     switch (message.type) {
       case 'state.snapshot':
-        if (!this.store.applySnapshot(message.payload)) this.requestResync('invalid_delta');
+        // The removals count even when the page cannot use the list.
+        acceptList(message.payload);
+        if (!this.store.applySnapshot(message.payload)) {
+          this.requestResync('invalid_delta');
+          return;
+        }
         // The first list can come later than the other first frames, and well before a checkpoint.
-        else if (this.store.getState().session?.binding) this.arm(this.socket, 10000);
+        if (this.store.getState().session?.binding) this.arm(this.socket, 10000);
         return;
       case 'state.delta':
         this.handleDelta(message);
@@ -390,7 +395,8 @@ export class BridgeWebSocketService {
       case 'system.state': {
         const { startup, publications } = message.payload;
         const { opening } = this;
-        if (startup && acceptReadiness(startup, publications, opening !== null) && startup.inbox !== 'ready') this.arm(this.socket, 10000);
+        if (startup && acceptReadiness(startup, publications, opening !== null)
+          && startup.inbox !== 'ready') this.arm(this.socket, 10000);
         if (!opening) this.store.setSystem(message.payload);
         else if (startup?.inbox === 'ready') {
           this.arm(this.socket);

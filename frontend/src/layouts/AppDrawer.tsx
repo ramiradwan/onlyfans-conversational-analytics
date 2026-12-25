@@ -25,6 +25,7 @@ import { NavLink } from 'react-router-dom';
 
 import { componentTokens, effectTokens } from '@/theme';
 import { usePermissions } from '@hooks/usePermissions';
+import { useStartupMessage } from '@hooks/useStartupMessage';
 import { bridgeTransportStore } from '@store/transportStore';
 
 import { BrandMark } from './BrandMark';
@@ -242,7 +243,8 @@ export function AppDrawer({
   );
   const closeMobileDrawer = onDrawerClose ?? onDrawerToggle;
 
-  const unreadConversations = transport.window?.unread ?? transport.conversations.filter(
+  // The count comes with the list. The inbox hides both until it is open.
+  const unreadConversations = useStartupMessage('inbox') ? 0 : transport.window?.unread ?? transport.conversations.filter(
     (conversation) => conversation.unread_count > 0,
   ).length;
 

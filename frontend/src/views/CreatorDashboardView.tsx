@@ -84,6 +84,7 @@ type CreatorDashboardState = Omit<
     | 'projection'
     | 'protocolError'
     | 'readModelState'
+    | 'removals'
     | 'system'
     | 'viewRevision'
   >,
@@ -523,7 +524,7 @@ export default function CreatorDashboardView({
         </Box>
         <Box data-reserved-region="dashboard-recent" sx={obscured} data-dashboard-section={String(showRecent || recentLoading)}>
           {showRecent && <Box data-region-content style={{ paddingBlockStart: 20 }}>
-            <RecentConversations conversations={state.conversations} showInboxLink={canViewInbox} />
+            <RecentConversations conversations={state.conversations} removals={state.removals} showInboxLink={canViewInbox} />
           </Box>}
           {recentLoading && <Box data-region-content style={{ paddingBlockStart: 20 }}><RecentConversationsSkeleton /></Box>}
         </Box>

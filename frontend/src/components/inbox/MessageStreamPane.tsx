@@ -10,6 +10,7 @@ import {
 } from '@mui/material';
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { heldText } from './heldText';
 import {
   formatMessageDateHeading,
   getConversationTitle,
@@ -18,11 +19,13 @@ import {
 } from './inboxModel';
 import { MessageBubble, type MarkedMessage } from './MessageBubble';
 import { PaneHeader, paneHeaderPaddingY } from './PaneHeader';
+import { useOutdated } from '../../hooks/useStartupMessage';
 import type { ConversationRecord } from '../../protocol';
 import type { ConversationMessageState } from '../../store/transportStore';
 import { componentTokens } from '../../theme';
 import { StatusChip } from '../ui';
 import { LoadingCaption } from '../ui/Skeletons';
+import { WaitingWords } from '../ui/StartupStatus';
 
 export const MAX_RENDERED_MESSAGES = 160;
 const WINDOW_SHIFT = 80;
@@ -93,6 +96,9 @@ const LiveStatus = styled('span')({
   whiteSpace: 'nowrap',
   width: 1,
 });
+
+// The bubbles stay without their text. `:where` lets the view hide them as well while the inbox starts.
+const heldMessages = { ...heldText, '& :where([role=article])': { visibility: 'visible' } } as const;
 
 interface MessageStreamPaneProps {
   fanControl?: ReactNode;
@@ -260,8 +266,10 @@ export function MessageStreamPane({
   const canLoadOlder =
     windowStart > 0 ||
     (messageState?.hasOlderStoredItems === true && messageState.olderCursor !== null);
-  // Shown messages that wait for their replacement have no projection, and loading it changes nothing on screen.
-  const loadingHistory = messageState?.status === 'loading' && (messageState.projection !== null || messages.length === 0);
+  const outdated = useOutdated(messageState?.removals)(conversationId ?? '');
+  // Shown messages that wait for their replacement have no projection. Loading it moves nothing on screen.
+  const waiting = messages.length > 0 && (outdated || messageState?.projection === null);
+  const loadingHistory = messageState?.status === 'loading' && !waiting;
   const showLoadOlder = canLoadOlder || loadingHistory;
 
   // Keyboard focus moves to the history boundary when the button it was on goes away.
@@ -307,11 +315,14 @@ export function MessageStreamPane({
           ? 'Loading message history.'
           : messageState?.status === 'error'
             ? 'Message history is unavailable.'
-            : markedMessage
+            : markedMessage && !outdated
               ? `Showing the message from ${formatMessageDateHeading(markedMessage.sent_at)}.`
               : ''}
       </LiveStatus>
       <Stream hidden={Boolean(fanView)} data-reading-viewport data-region-content sx={{ scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll}>
+        <WaitingWords renewing={outdated && messages.length > 0} sx={{ top: 8, textAlign: 'center' }}>
+          <Box component="span" sx={{ bgcolor: 'background.paper', border: 1, borderColor: 'divider', borderRadius: 1, display: 'inline-block', px: 1.5, py: 0.5 }}>Loading messages…</Box>
+        </WaitingWords>
         {loadingMessages ? (
           <MessagesList key="loading" role="status" aria-live="polite" aria-label="Loading messages" sx={{ pt: 2 }}>
             {[
@@ -380,7 +391,7 @@ export function MessageStreamPane({
             </Typography>
           </CenteredState>
         ) : (
-          <MessagesList aria-label={'Messages with ' + title}>
+          <MessagesList aria-label={'Messages with ' + title} sx={outdated ? heldMessages : undefined}>
             <li>
               <Stack spacing={1} sx={{ alignItems: 'center', pb: 1 }}>
                 {showLoadOlder ? (

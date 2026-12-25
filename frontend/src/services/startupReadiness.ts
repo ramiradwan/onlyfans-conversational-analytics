@@ -1,10 +1,12 @@
 import { startupCopy } from './startupCopy';
+import type { Removals } from '../protocol';
 
 export type Store = 'inbox' | 'findings' | 'analytics' | 'fan';
-type Reported = Record<Exclude<Store, 'fan'>, 'starting' | 'ready' | 'unavailable' | 'checking'> & {
-  retrying?: boolean; removals?: number; removed?: Record<string, number>; steps?: Partial<Record<Exclude<Store, 'fan'>, string>>;
+type Reported = Record<Exclude<Store, 'fan'>, 'starting' | 'ready' | 'unavailable' | 'checking'> & Removals & {
+  retrying?: boolean; steps?: Partial<Record<Exclude<Store, 'fan'>, string>>;
 };
-type Readiness = Reported & { fan: Reported['findings'] };
+/** `settled` is the number of removals when this connection last had the findings ready. */
+type Readiness = Reported & { fan: Reported['findings']; settled?: number };
 const listeners = new Set<() => void>();
 let current: Readiness | null = null;
 let session: { onUnauthorized: () => void; binding?: string; verifying?: boolean } | null = null;
@@ -37,22 +39,35 @@ export function onResultsRemoved(kind: keyof Heads, clear: () => void, conversat
   });
 }
 
-// While the removals are all named, a fan's own report can be asked for. The service answers for each fan.
-function withFan({ removed, ...reported }: Reported): Readiness {
-  return reported.findings === 'starting' && removed ? { ...reported, removed, fan: 'ready' } : { ...reported, fan: reported.findings };
+/** The conversations that lost messages after `known` removals, or undefined when they are not all named. */
+export function removedAfter(known: number | undefined, { removals, removed_since = Infinity, removed = {} }: Removals) {
+  if (known === removals) return {};
+  if (known === undefined || known < removed_since) return undefined;
+  return Object.fromEntries(Object.entries(removed).filter(([, count]) => count > known));
+}
+
+const behind = (older: Removals, newer: Removals) =>
+  older.removals !== undefined && newer.removals !== undefined && older.removals < newer.removals;
+
+// While only removals keep the findings away, and all are named, a fan's own report can be asked for. The service answers for each fan.
+function withFan(reported: Reported): Readiness {
+  const { findings, removals } = reported;
+  const settled = findings === 'ready' ? removals : current?.settled;
+  const removed = findings === 'starting' && settled !== removals && removedAfter(settled, reported);
+  return { ...reported, settled, fan: removed ? 'ready' : findings };
 }
 
 function publish(next: Readiness | null, markers?: Heads) {
   const left = (store: Store) => current?.[store] === 'ready' && next?.[store] !== 'ready';
   const gap = (kind: keyof Heads) => beforeDisconnect && markers && beforeDisconnect[kind] !== markers[kind];
-  const named = Object.entries(next?.removed ?? {}).filter(([id, count]) => current?.removed?.[id] !== count);
-  // The service counts every removal. Without names, a new count can concern any conversation.
   const removal = current?.removals !== undefined && next && next.removals !== current.removals;
-  const unnamed = left('fan') || gap('findings') || removal && !next.removed;
+  // A removal can hide in the gap until the markers are compared, so no name counts before that.
+  const named = removal ? !beforeDisconnect && removedAfter(current?.removals, next) : {};
+  const unnamed = left('fan') || gap('findings') || !named;
   if (left('analytics') || gap('metrics') || removal) versions.metrics++;
-  if (left('findings') || unnamed || named.length) versions.findings++;
+  if (left('findings') || removal || unnamed) versions.findings++;
   if (unnamed) removals.clear();
-  for (const id of unnamed ? [''] : named.map(([id]) => id)) removals.set(id, versions.findings);
+  for (const id of unnamed ? [''] : Object.keys(named)) removals.set(id, versions.findings);
   if (markers || !next) beforeDisconnect = undefined;
   if (JSON.stringify(next) !== JSON.stringify(current)) current = next;
   nameSteps();
@@ -145,8 +160,8 @@ type Pushed = Omit<Reported, 'analytics'> & { binding: string; analytics?: Repor
 /** Take a state from the connection. Before the first list it comes from memory, without publications. */
 export function acceptReadiness({ binding, ...reported }: Pushed, markers?: Heads, opening = false) {
   if (!current || binding !== session?.binding) return false;
-  // A removal can hide in the gap until the markers are compared, so no name counts before that.
-  if (beforeDisconnect) delete reported.removed;
+  // A repeated state can be from before the removals that a list told of. The program sends the next one.
+  if (behind(reported, current)) return false;
   if (beforeDisconnect && reported.findings === 'ready' && !opening) markers ??= { metrics: '', findings: '' };
   // A state that is left out stays as it was, unless messages were removed since.
   const same = (current.removals ?? reported.removals) === reported.removals;
@@ -154,11 +169,17 @@ export function acceptReadiness({ binding, ...reported }: Pushed, markers?: Head
   return true;
 }
 
+/** Take the removals before a list, which can come before the state that tells of them. */
+export function acceptList({ removals, removed_since, removed }: Removals) {
+  if (!current || !behind(current, { removals })) return;
+  publish(withFan({ ...current, removals, removed_since, removed, findings: 'starting', analytics: 'starting' }));
+}
+
 /** Nothing is known about the work of the start until the connection is back. */
 export function connectionLost(publications?: Heads) {
   // A connected page sees every removal. Only a gap needs a marker comparison.
   beforeDisconnect = publications ?? beforeDisconnect;
-  if (current) publish({ ...current, steps: undefined });
+  if (current) publish({ ...current, steps: undefined, settled: undefined });
 }
 
 // A route can be newer than the last state on the connection, which brings the next one.

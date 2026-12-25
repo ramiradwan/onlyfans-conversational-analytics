@@ -645,8 +645,7 @@ async def test_a_yes_is_repeated_until_its_time_ends_or_memory_rules_it_out(monk
         monkeypatch.setattr(owner, "_discovery_pending", True)
         monkeypatch.setattr(main, "summary_answers", ask)
         monkeypatch.setattr(main.canonical_store, "value", SimpleNamespace(
-            database=SimpleNamespace(deletion_count=lambda account: deletions, removed_since=lambda *_: None,
-                                     committing_deletion=None)))
+            database=SimpleNamespace(named_removals=lambda account: {"removals": deletions}, committing_deletion=None)))
         # A yes stands for fifty times as long as its question took.
         assert await read() == ("ready", 1, 50 / 32)
         answers = False
@@ -681,15 +680,22 @@ async def test_a_yes_is_repeated_until_its_time_ends_or_memory_rules_it_out(monk
 
 @asynccontextmanager
 async def connected(database, account):
-    """The watcher of one bridge connection, with the states it sends and the conversations it names."""
-    frames, heads, removed, payloads = asyncio.Queue(), dict(metrics="1", findings="1"), [], []
+    """The watcher of one bridge connection, with the states it sends.
+
+    `removed` holds what a page makes of each: the conversations that lost messages since the report was last ready.
+    """
+    frames, heads, removed, payloads, settled = asyncio.Queue(), dict(metrics="1", findings="1"), [], [], None
     connection = SimpleNamespace(heads=heads, frames=frames, removed=removed, payloads=payloads,
         sampled=lambda: None, sent=lambda: asyncio.wait_for(frames.get(), TEST_WAIT_SECONDS))
 
     async def send(socket, kind, payload):
+        nonlocal settled
         startup = payload["startup"]
         payloads.append(payload)
-        removed.append(startup.get("removed"))
+        if startup["findings"] == "ready":
+            settled = startup["removals"]
+        removed.append({name: count for name, count in startup["removed"].items() if count > settled}
+                       if startup["removed_since"] <= settled else None)
         frames.put_nowait((startup["inbox"], startup["findings"], startup["analytics"],
                            payload.get("publications", {}).get("metrics")))
 
@@ -699,9 +705,9 @@ async def connected(database, account):
         storage_reader=lambda known: None)
     # The page of this connection has its first list.
     binding = SimpleNamespace(creator_account_id=account, marker="", model=None, report=None, watching=None,
-        connection_id="page", data_revision=0,
+        connection_id="page", listed=database.deletion_count(account),
         websocket=SimpleNamespace(state=connection.state))
-    manager = SimpleNamespace(send_bridge=send, send_snapshot=AsyncMock(), schedule_projection=Mock(),
+    manager = SimpleNamespace(send_bridge=send, schedule_projection=Mock(),
                               bridges={"page": binding}, system_state_payload=lambda account: {}, canonical_database=database)
     await InMemoryTransportManager.watch_startup(manager, binding, main.store_readiness)
     try:
@@ -812,34 +818,23 @@ async def test_a_reconnect_tells_of_a_removal_after_the_state_of_the_last_frame(
             assert now != last and (last["removals"], now["removals"]) == (0, 1)
 
 
-@pytest.mark.parametrize("earlier", [62, 63, 64])
-async def test_names_of_removals_count_only_without_a_gap(monkeypatch, earlier):
+@pytest.mark.parametrize("removals", [63, 64, 65])
+async def test_a_state_tells_how_far_back_its_names_are_complete(monkeypatch, removals):
     async with scheduler(monkeypatch):
         repositories = create_canonical_repositories("memory")
         database = repositories.database
         database.track_deletion_fences(frozenset())
         monkeypatch.setattr(main.canonical_store, "value", repositories.history)
         last = {}
-        await main.store_readiness("first", last)
-
-        def remove():
-            number = database._projection_deletions["first"] + 1
+        first = await main.store_readiness("first", last)
+        assert (first["removals"], first["removed_since"], first["removed"]) == (0, 0, {})
+        for number in range(1, removals + 1):
             database._count_deletion("first", frozenset({f"chat-{number}"}))
-
-        for _ in range(earlier):
-            remove()
-        count = database.deletion_count
-
-        def counted(account):
-            result = count(account)
-            # Another removal follows each look at the count. Only the last 64 have their names.
-            remove()
-            return result
-
-        monkeypatch.setattr(database, "deletion_count", counted)
-        assert (await main.store_readiness("first", last))["findings"] == "starting"
-        assert ("removed" in last) == (earlier < 64)
-        assert "removed" not in last or "chat-1" in last["removed"]
+        state = await main.store_readiness("first", last)
+        # Only the last 64 have their names.
+        since = max(0, removals - 64)
+        assert (state["findings"], state["removals"], state["removed_since"]) == ("starting", removals, since)
+        assert state["removed"] == {f"chat-{number}": number for number in range(since + 1, removals + 1)}
 
 
 def test_only_removals_are_counted_and_only_a_limited_number_of_names_is_kept():
@@ -850,15 +845,27 @@ def test_only_removals_are_counted_and_only_a_limited_number_of_names_is_kept():
     account = key.creator_account_id
     assert history.commit_delta(key, deltas.delta(
         1, {"type": "message.delete", "message_id": "message-1", "chat_id": "chat-1"})).status == "accepted"
-    assert database.removed_since(account, 0) == {"chat-1": 1}
+
+    def named():
+        removals = database.named_removals(account)
+        assert removals["removals"] == database.deletion_count(account)
+        return tuple(removals.values())
+
+    assert named() == (1, 0, {"chat-1": 1})
     # This snapshot removes nothing, and the removal before it still waits for its replay.
     deltas.commit_base_snapshot(history, stream_id=uuid4(), chats=[deltas.chat("chat-2")],
                                 messages=[deltas.raw_message("message-2", "chat-2")])
     assert database.projection_deletion_fenced(account)
-    assert (database.deletion_count(account), database.removed_since(account, 1)) == (1, {})
+    assert named() == (1, 0, {"chat-1": 1})
     database._count_deletion(account, frozenset(map(str, range(101))))
     assert database._projection_removals[account][-1] == (2, None)
-    assert database.removed_since(account, 1) is None
+    assert named() == (2, 2, {})
+    for names in ({"chat-1", "chat-2"}, {"chat-1"}):
+        database._count_deletion(account, frozenset(names))
+    assert named() == (4, 2, {"chat-1": 4, "chat-2": 3})
+    # The names go back only as far as they are all below the limit.
+    database._count_deletion(account, frozenset(map(str, range(99))))
+    assert named() == (5, 3, {"chat-1": 4, **dict.fromkeys(map(str, range(99)), 5)})
 
 
 async def test_a_connection_hears_of_a_deletion_during_its_only_question(monkeypatch):
@@ -1209,7 +1216,7 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
                 assert await connection.sent() == away
         await finish()
         assert await connection.sent() == back
-        assert connection.removed == [None, {"chat-b": 1}, {"chat-b": 2}, {"chat-b": 2, "chat-a": 3}, None]
+        assert connection.removed == [{}, {"chat-b": 1}, {"chat-b": 2}, {"chat-b": 2, "chat-a": 3}, {}]
         await s.build.reached()
         s.build.open.set()
         assert await connection.sent() == ready
@@ -1220,7 +1227,7 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
             await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
             assert [await connection.sent(), await connection.sent()] == [away, back]
         assert await connection.sent() == ready
-        assert connection.removed[-3:] == [{"chat-a": 4}, None, None]
+        assert connection.removed[-3:] == [{"chat-a": 4}, {}, {}]
 
         with monkeypatch.context() as fault:
             @contextmanager
@@ -1360,8 +1367,7 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
     for name in ("canonical_store", "bridge_store", "analytics_source"):
         monkeypatch.setattr(main, name, StartupStore("fixture"))
     saved = Mock()
-    saved.database.deletion_count.return_value = 0
-    saved.database.removed_since.return_value = None
+    saved.database.named_removals.return_value = {"removals": 0}
     saved.database.committing_deletion = None
     monkeypatch.setattr(factory, "open_canonical_history", Mock(return_value=saved))
     monkeypatch.setattr(history.ProjectionRepository, "open_database", Mock())

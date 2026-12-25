@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections import Counter
 from contextlib import ExitStack
 from threading import Event
@@ -19,9 +20,10 @@ from starlette.websockets import WebSocketDisconnect
 
 from app import bootstrap, main
 from app.api.dependencies import require_analytics_account
-from app.api.endpoints import transport_ws
+from app.api.endpoints import saved_data, transport_ws
 from app.bootstrap import StartupStore, analytics_source, bridge_store, canonical_store, transport_manager
 from app.core.readiness import listeners, readiness_changed, startup_step
+from app.persistence.history import ProjectionCursorStale
 from app.persistence.retention import CreatorVaultRetention
 from app.protocol import BRIDGE_TO_BRAIN_ADAPTER
 from app.transport import DEV_ACCOUNT_ID
@@ -88,12 +90,53 @@ def question(summary_question):  # noqa: F811
     return summary_question
 
 
-def until_companion(socket):
-    """The frames up to the first companion state, which ends what a new connection gets."""
-    frames = []
-    while not frames or frames[-1]["type"] != "companion.state":
+def until(socket, last):
+    """The frames up to the one that `last` accepts. Frames that repeat cannot keep a test running."""
+    frames, end = [], time.monotonic() + TEST_WAIT_SECONDS
+    while not frames or not last(frames[-1]):
+        assert time.monotonic() < end, Counter(frame["type"] for frame in frames)
         frames.append(socket.receive_json())
     return frames
+
+
+def until_companion(socket):
+    """The frames up to the first companion state, which ends what a new connection gets."""
+    return until(socket, lambda frame: frame["type"] == "companion.state")
+
+
+def the_rest(client, page, socket):
+    """What is still on its way to a page, with one repeat of its state."""
+    client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
+    binding = next(item for item in transport_manager.bridges.values() if str(item.connection_id) == page["connection_id"])
+    client.portal.call(binding.refresh_system, True)
+    client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
+    client.portal.call(binding.queue.put, ('{"type": "end"}', None))
+    return until(socket, lambda frame: frame["type"] == "end")[:-1]
+
+
+def lists(frames):
+    return [frame["payload"] for frame in frames if frame["type"] == "state.snapshot"]
+
+
+def states(frames):
+    return [frame["payload"]["startup"] for frame in frames if frame["type"] == "system.state"]
+
+
+def seed(account=DEV_ACCOUNT_ID):
+    """Add a chat whose only message is due, and return its name. The tests of a worker share the store."""
+    name = f"due-{uuid4()}"
+    commit_seed(SimpleNamespace(history=transport_manager.history), account_id=account, stream_id=uuid4(),
+                chats=[chat(name)], messages=[raw_message(f"message-{name}", name)])
+    transport_manager.projection.catch_up(account)
+    return name
+
+
+def expire(account=DEV_ACCOUNT_ID):
+    """Remove what is due, as a sweep does, and return the new count of removals."""
+    count = transport_manager.canonical_database.deletion_count(account)
+    saved_data._enforce_retention(account)
+    assert transport_manager.canonical_database.deletion_count(account) == count + 1
+    return count + 1
 
 
 def test_a_page_connects_before_the_inbox_opens_and_hears_every_step(inbox):
@@ -172,7 +215,7 @@ def test_no_message_is_carried_out_before_the_inbox_opens(inbox, monkeypatch, ki
 @pytest.mark.parametrize("moment", ["before", "while the state is sent", "after", "closes before the binding",
                                     "closes during the list", "a projection pass lists it"])
 def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, question, moment):
-    lists, tell, snapshot, bind = [], transport_ws._tell_page, transport_manager.send_snapshot, transport_manager.bind_bridge
+    calls, tell, snapshot, bind = [], transport_ws._tell_page, transport_manager.send_snapshot, transport_manager.bind_bridge
 
     async def told(websocket, kind, payload, *args):
         await tell(websocket, kind, payload, *args)
@@ -187,13 +230,13 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
         return binding
 
     async def listed(binding, *args, **kwargs):
-        if moment == "closes during the list" and not lists:
-            lists.append("closed")
+        if moment == "closes during the list" and not calls:
+            calls.append("closed")
             inbox.become("starting")
             asyncio.get_running_loop().call_later(.05, inbox.become, "ready")
             return None
-        if moment == "a projection pass lists it" and not lists:
-            lists.append("passed")
+        if moment == "a projection pass lists it" and not calls:
+            calls.append("passed")
             await snapshot(binding)
         return await snapshot(binding, *args, **kwargs)
 
@@ -203,7 +246,7 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
     if moment not in ("while the state is sent", "after"):
         inbox.become("ready")
     with inbox.client.websocket_connect("/ws/bridge") as socket:
-        connect(socket)
+        page = connect(socket)
         if moment == "after":
             assert startup(socket)["inbox"] == "starting"
             inbox.become("ready")
@@ -211,15 +254,8 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
         # Nothing waited for the analysis, and its answer brings no second list.
         assert not question.done()
         question.set_result(True)
-        while frames[-1]["payload"].get("startup", {}).get("analytics") != "ready":
-            frames.append(socket.receive_json())
-        # Everything that was still on its way comes before a repeated state.
-        binding, = transport_manager.bridges.values()
-        while "state.snapshot" not in [frame["type"] for frame in frames]:
-            frames.append(socket.receive_json())
-        inbox.client.portal.call(binding.refresh_system, True)
-        frames.append(socket.receive_json())
-        assert frames[-1]["type"] == "system.state"
+        frames += until(socket, lambda frame: frame["payload"].get("startup", {}).get("analytics") == "ready")
+        frames += the_rest(inbox.client, page, socket)
     kinds = [frame["type"] for frame in frames]
     assert kinds.count("state.snapshot") == 1, kinds
     states = [frame["payload"]["startup"]["inbox"] for frame in frames[:kinds.index("state.snapshot")]
@@ -247,21 +283,15 @@ def test_a_removal_before_the_first_list_leaves_only_the_new_list(inbox, monkeyp
 
     monkeypatch.setattr(transport_manager, "bind_bridge", bound)
     with inbox.client.websocket_connect("/ws/bridge") as socket:
-        connect(socket)
+        page = connect(socket)
         assert startup(socket)["removals"] == removals
         if moment == "while it starts":
             inbox.client.portal.call(remove)
         inbox.become("ready")
-        frames = until_companion(socket)
-        while "state.snapshot" not in [frame["type"] for frame in frames]:
-            frames.append(socket.receive_json())
-        # Everything that was still on its way comes before a repeated state.
-        binding, = transport_manager.bridges.values()
-        inbox.client.portal.call(binding.refresh_system, True)
-        frames.append(socket.receive_json())
-    assert {row["conversation_id"] for frame in frames if frame["type"] == "state.snapshot"
-            for row in frame["payload"]["conversations"]} == {"kept"}
-    assert frames[-1]["payload"]["startup"]["removals"] == removals + 1
+        frames = until_companion(socket) + the_rest(inbox.client, page, socket)
+    rows = [{row["conversation_id"] for row in item["conversations"]} for item in lists(frames)]
+    assert rows and all("kept" in names and "removed" not in names for names in rows)
+    assert states(frames)[-1]["removals"] == removals + 1
 
 
 def test_an_inbox_that_opens_again_does_not_wait_for_a_running_question(inbox, question):
@@ -270,13 +300,139 @@ def test_an_inbox_that_opens_again_does_not_wait_for_a_running_question(inbox, q
         connect(socket)
         until_companion(socket)
         inbox.become("starting")
-        while startup(socket)["inbox"] != "starting":
-            pass
+        until(socket, lambda frame: frame["payload"].get("startup", {}).get("inbox") == "starting")
         inbox.become("ready")
-        while startup(socket)["inbox"] != "ready":
-            pass
+        frames = until(socket, lambda frame: frame["type"] == "state.snapshot")
+        assert states(frames)[-1]["inbox"] == "ready"
         assert not question.done()
-        assert socket.receive_json()["type"] == "state.snapshot"
+
+
+@pytest.mark.parametrize("remove", [
+    lambda name: expire(),
+    lambda name: CreatorVaultRetention(transport_manager.canonical_database).delete_conversation(DEV_ACCOUNT_ID, name),
+], ids=["expiry", "deletion"])
+def test_a_removal_that_nobody_reports_brings_its_state_and_one_list(inbox, remove):
+    name = seed()
+    removals = transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID)
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket)
+        frames = until_companion(socket) + the_rest(inbox.client, page, socket)
+        assert [item["removals"] for item in lists(frames)] == [removals]
+        remove(name)
+        frames = until(socket, lambda frame: frame["type"] == "state.snapshot") + the_rest(inbox.client, page, socket)
+    assert frames[0]["type"] == "system.state"
+    assert len(lists(frames)) == 1
+    # Each frame tells on its own which chat lost messages.
+    for item in states(frames) + lists(frames):
+        assert (item["removals"], item["removed"][name], item["removed_since"] <= removals) == (removals + 1, removals + 1, True)
+
+
+def test_a_removal_right_after_the_first_list_brings_another_one(inbox, monkeypatch):
+    seed()
+    removals, snapshot = transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID), transport_manager.send_snapshot
+    calls = []
+
+    async def listed(*args, **kwargs):
+        await snapshot(*args, **kwargs)
+        calls.append(None)
+        if len(calls) == 1:
+            await asyncio.to_thread(expire)
+
+    monkeypatch.setattr(transport_manager, "send_snapshot", listed)
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket)
+        assert startup(socket)["removals"] == removals
+        frames = until_companion(socket) + the_rest(inbox.client, page, socket)
+    assert [item["removals"] for item in lists(frames)] == [removals, removals + 1]
+
+
+def test_removals_are_told_while_the_list_is_still_being_read(inbox, monkeypatch):
+    names = [seed()]
+    read, reading, release = transport_manager.projection.window_snapshot, Event(), Event()
+
+    def held(*args, **options):
+        payload = read(*args, **options)
+        reading.set()
+        assert release.wait(TEST_WAIT_SECONDS)
+        return payload
+
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket)
+        until_companion(socket)
+        inbox.client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
+        monkeypatch.setattr(transport_manager.projection, "window_snapshot", held)
+        try:
+            counts = []
+            for number in range(3):
+                if number:
+                    names.append(seed())
+                counts.append(expire())
+                frames = until(socket, lambda frame: frame["payload"].get("startup", {}).get("removals") == counts[-1])
+                assert not lists(frames) and states(frames)[-1]["removed"][names[-1]] == counts[-1]
+                assert reading.wait(TEST_WAIT_SECONDS)
+        finally:
+            release.set()
+        frames = until(socket, lambda frame: frame["type"] == "state.snapshot")
+        frames += the_rest(inbox.client, page, socket)
+    # The overtaken list goes out with its older count, and one list follows for the removals during its read.
+    assert [item["removals"] for item in lists(frames)] == [counts[0], counts[-1]]
+    assert lists(frames)[-1]["removed"].items() >= dict(zip(names, counts)).items()
+
+
+@pytest.mark.parametrize("cause,refusals", [("removal", 1), ("removal", 2), ("removal", 5), ("question", 2)])
+def test_a_refused_list_comes_later(inbox, monkeypatch, cause, refusals):
+    seed()
+    read, refused = transport_manager.projection.window_snapshot, []
+
+    def refuse(*args, **options):
+        if len(refused) < refusals:
+            refused.append(None)
+            raise ProjectionCursorStale("cursor_stale")
+        return read(*args, **options)
+
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket)
+        until_companion(socket)
+        inbox.client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
+        monkeypatch.setattr(transport_manager.projection, "window_snapshot", refuse)
+        if cause == "removal":
+            expire()
+        else:
+            socket.send_json(dict(protocol_version="2", type="state.resync", message_id=str(uuid4()),
+                                  payload=dict(page, last_applied_view_revision=0, reason="revision_gap")))
+        inbox.client.portal.call(wait_for_test_state, lambda: refused)
+        removals, frames = transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID), []
+        # The program repeats the state every five seconds, and each repeat asks for the list that is missing.
+        for _ in range(refusals):
+            frames += the_rest(inbox.client, page, socket)
+    assert len(refused) == refusals
+    assert [item["removals"] for item in lists(frames)] == [removals]
+
+
+def test_every_page_of_the_account_hears_of_a_removal_and_no_page_of_another(inbox):
+    other = "account-" + str(uuid4())
+    names = [seed(), seed(other)]
+    inbox.become("ready")
+    with ExitStack() as opened:
+        sockets = [opened.enter_context(inbox.client.websocket_connect("/ws/bridge")) for _ in range(2)]
+        pages = [connect(socket) for socket in sockets]
+        for socket in sockets:
+            until_companion(socket)
+        before = transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID)
+        assert expire(other) == 1
+        for page, socket in zip(pages, sockets):
+            frames = the_rest(inbox.client, page, socket)
+            assert (lists(frames), {item["removals"] for item in states(frames)}) == ([], {before})
+        removals = expire()
+        for page, socket in zip(pages, sockets):
+            frames = until(socket, lambda frame: frame["type"] == "state.snapshot") + the_rest(inbox.client, page, socket)
+            assert [item["removals"] for item in lists(frames)] == [removals]
+            assert all(item["removed"][names[0]] == removals and names[1] not in item["removed"]
+                       for item in lists(frames) + states(frames))
 
 
 def test_many_pages_leave_nothing_behind_when_they_close_during_a_start(inbox):

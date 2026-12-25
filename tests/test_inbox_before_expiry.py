@@ -407,7 +407,8 @@ def test_an_expiry_keeps_the_inbox_open_and_a_deletion_beside_it_closes_it(three
     assert before["projection"]["status"] == "current" and owner.window_snapshot(ACCOUNT) == before
     assert database.projection_deletion_mark(ACCOUNT) == mark
     # The findings still learn of it, with the chat that lost a message.
-    assert database.deletion_count(ACCOUNT) == count + 1 and set(database.removed_since(ACCOUNT, count)) == {"due"}
+    assert database.deletion_count(ACCOUNT) == count + 1
+    assert database.named_removals(ACCOUNT)["removed"] == {"due": count + 1}
     three.retention.delete_message(ACCOUNT, "other")
     assert database.projection_deletion_mark(ACCOUNT) is None
     for answer in answers:

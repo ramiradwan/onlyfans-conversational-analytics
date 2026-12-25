@@ -381,7 +381,14 @@ export interface IngestRejectedPayload {
   detail: string;
 }
 
-export interface StateSnapshotPayload {
+/** The removals before a frame was read. After the count `removed_since`, every conversation that lost messages is named with the count of its last one. */
+export interface Removals {
+  removals?: number;
+  removed_since?: number;
+  removed?: Record<string, number>;
+}
+
+export interface StateSnapshotPayload extends Removals {
   window?: {
     start: string;
     rank?: string | null;
@@ -488,7 +495,7 @@ type StoreAvailability = 'ready' | 'starting' | 'unavailable';
 export interface SystemStatePayload {
   storage?: { history: string; vault: string | null };
   publications?: { metrics: string; findings: string };
-  startup?: { binding: string; inbox: StoreAvailability; findings: StoreAvailability; analytics?: StoreAvailability; retrying?: boolean; removals?: number; removed?: Record<string, number>; steps?: Partial<Record<'inbox' | 'findings' | 'analytics', string>> };
+  startup?: Removals & { binding: string; inbox: StoreAvailability; findings: StoreAvailability; analytics?: StoreAvailability; retrying?: boolean; steps?: Partial<Record<'inbox' | 'findings' | 'analytics', string>> };
   creator_account_id: string;
   processing_mode: 'processing_snapshot' | 'realtime' | 'resyncing';
   readiness: 'ready' | 'degraded' | 'unavailable';

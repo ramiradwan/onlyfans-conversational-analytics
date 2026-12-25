@@ -161,6 +161,7 @@ const ingestSnapshot = discriminatedBy('frame_kind', {
   }),
 });
 
+const removals = { removals: integer(0), removed_since: integer(0), removed: values(integer(1)) };
 const inboxPosition = object({ start: nonEmptyString, selected: nullable(nonEmptyString) }, { shown: nullable(nonEmptyString) });
 
 const messagePayloadValidators: Record<string, Validator> = {
@@ -290,6 +291,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     projection: projectionState,
     live_freshness: liveFreshness,
   }, {
+    ...removals,
     catchup_freshness: catchupFreshness,
     window: object({
       start: nonEmptyString, total: integer(0), unread: integer(0), generation: nullable(nonEmptyString), revision: integer(0),
@@ -391,7 +393,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     detail: nullable(string),
   }, { storage: object({ history: nonEmptyString, vault: nullable(nonEmptyString) }), publications: object({ metrics: nonEmptyString, findings: nonEmptyString }), startup: object({
     binding: nonEmptyString, inbox: literal('starting', 'ready', 'unavailable'), findings: literal('starting', 'ready', 'unavailable'),
-  }, { analytics: literal('starting', 'ready', 'unavailable'), retrying: boolean, removals: integer(0), removed: values(integer(1)), steps: object({}, { inbox: nonEmptyString, findings: nonEmptyString, analytics: nonEmptyString }) }) }),
+  }, { analytics: literal('starting', 'ready', 'unavailable'), retrying: boolean, ...removals, steps: object({}, { inbox: nonEmptyString, findings: nonEmptyString, analytics: nonEmptyString }) }) }),
   'companion.state': object({
     creator_account_id: nonEmptyString,
     revision: integer(0),

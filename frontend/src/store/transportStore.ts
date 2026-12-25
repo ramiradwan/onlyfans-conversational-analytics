@@ -19,6 +19,7 @@ import type {
   StateSnapshotPayload,
   SystemStatePayload,
 } from '../protocol';
+import { removedAfter } from '../services/startupReadiness';
 import { connectionGrace, createConnectionGrace } from '../utils/connectionGrace';
 import { coverageProgressPercent } from '../utils/dataReadiness';
 
@@ -41,7 +42,6 @@ export const MAX_INACTIVE_CACHED_CONVERSATIONS = 5;
 export const MAX_CACHED_CONVERSATIONS = MAX_INACTIVE_CACHED_CONVERSATIONS + 1;
 export const MAX_CACHED_MESSAGES_PER_CONVERSATION =
   DEFAULT_MESSAGE_PAGE_SIZE * MAX_ACTIVE_MESSAGE_PAGES;
-export const KEPT_MESSAGES_LIMIT_MS = 3000;
 
 export interface SnapshotProgress {
   phase: HistoricalCoverage['phase'];
@@ -55,6 +55,8 @@ export interface ConversationMessageState {
   items: MessageView[];
   olderCursor: string | null;
   reading?: { messageId: string; pixelOffset: number };
+  /** The number of removals that the messages reflect. */
+  removals?: number;
   hasOlderStoredItems: boolean;
   hasNewerUncachedItems: boolean;
   conversationCoverage: ConversationCoverage;
@@ -76,6 +78,8 @@ export interface BridgeTransportState {
   readModelState: ReadModelState;
   viewRevision: number | null;
   dataRevision?: number;
+  /** The number of removals before the list was read. */
+  removals?: number;
   window?: StateSnapshotPayload['window'];
   conversations: ConversationSummary[];
   analytics: AnalyticsView | null;
@@ -319,15 +323,9 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
   const placeIn = (conversationId: string) => reading?.conversationId === conversationId
     ? { messageId: reading.messageId, pixelOffset: reading.pixelOffset } : undefined;
 
-  // The open conversation stays on screen, marked by a null projection, until its replacement or the limit.
-  const awaitPage = (conversationId: string, page: ConversationMessageState): ConversationMessageState => {
-    const { items } = page;
-    if (page.projection && items.length) setTimeout(() => {
-      const kept = state.messagePages[conversationId];
-      if (kept?.items === items && !kept.projection) publishMessagePage(conversationId, { ...kept, items: [] });
-    }, KEPT_MESSAGES_LIMIT_MS);
-    return { ...page, projection: null, projectionGeneration: null, status: 'idle', error: null, reading: placeIn(conversationId) };
-  };
+  // The open conversation stays on screen, marked by a null projection, until its replacement.
+  const awaitPage = (conversationId: string, page: ConversationMessageState): ConversationMessageState =>
+    ({ ...page, projection: null, projectionGeneration: null, status: 'idle', error: null, reading: placeIn(conversationId) });
 
   const messageLimit = (conversationId: string) =>
     DEFAULT_MESSAGE_PAGE_SIZE *
@@ -399,7 +397,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       }
       publish({
         ...(session.binding && !returning && { ...initialState(), creatorAccountId: session.creator_account_id,
-          dataRevision: undefined, window: undefined, reconnectGrace: undefined,
+          dataRevision: undefined, removals: undefined, window: undefined, reconnectGrace: undefined,
           storage: undefined, publications: undefined }),
         ...(session.binding && { bindingRevision: (state.bindingRevision ?? 0) + 1 }),
         session,
@@ -431,12 +429,20 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
         ? window.generation !== null && window.generation === state.window?.generation
         : state.viewRevision === snapshot.view_revision && state.projection.projected_revision === projection.projected_revision;
 
-      if (!sameProjectionActivation) messageProjectionEpoch += 1;
+      const { removals } = snapshot;
+      const removal = removals !== state.removals;
+      const removed = removedAfter(state.removals, snapshot);
+      // A page that is still on its way can be from before the removal.
+      if (!sameProjectionActivation || removal) messageProjectionEpoch += 1;
 
-      for (const [conversationId, page] of Object.entries(state.messagePages)) {
+      for (const [conversationId, kept] of Object.entries(state.messagePages)) {
         if (!conversationIds.has(conversationId)) continue;
+        // Without names, a removal can concern every conversation.
+        const lost = !removed || conversationId in removed;
+        // Messages that waited for their replacement before still do.
+        const page = removal && !lost && kept.removals === state.removals ? { ...kept, removals } : kept;
         if (
-          sameProjectionActivation &&
+          sameProjectionActivation && !lost &&
           (page.projection?.projected_revision === projection.projected_revision ||
             (page.status === 'loading' && page.projection === null &&
               state.projection.projected_revision === projection.projected_revision))
@@ -463,6 +469,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
         messagePages,
         viewRevision: snapshot.view_revision,
         window,
+        removals,
         dataRevision: window?.revision ?? snapshot.view_revision,
         readModelState: 'realtime',
       });
@@ -585,6 +592,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
 
       publishMessagePage(page.conversation_id, {
         items,
+        removals: mode === 'prepend' && current ? current.removals : state.removals,
         olderCursor: page.older_cursor,
         reading: place,
         hasOlderStoredItems: page.has_older_stored_items,

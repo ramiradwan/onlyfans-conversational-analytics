@@ -996,9 +996,10 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 if message.payload.reason == "window" and window == binding.window:
                     continue
                 binding.window = window
-            if bridge_store.readiness(binding.creator_account_id) == "ready":
+            ready = bridge_store.readiness(binding.creator_account_id) == "ready"
+            if ready:
                 await transport_manager.send_snapshot(binding, message.message_id)
-            else:
+            if not ready or binding.listed is None:
                 transport_manager.schedule_projection(binding.creator_account_id)
             if binding.marker and message.payload.reason != "window":
                 await transport_manager.watch_companion(binding, baseline=True)
