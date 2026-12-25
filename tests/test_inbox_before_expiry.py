@@ -467,7 +467,7 @@ async def test_a_start_opens_the_inbox_first_and_analytics_after_a_complete_swee
         for name, value in dict(value=None, failed=False, storage_state=None, account_fenced=None).items():
             monkeypatch.setattr(gate, name, value)
     projections = SimpleNamespace(ensure_ready=lambda: None, startup_readiness=lambda: "ready")
-    runtime = SimpleNamespace(scheduler=None, pipeline=SimpleNamespace(projections=projections))
+    runtime = SimpleNamespace(scheduler=None, pipeline=SimpleNamespace(projections=projections), message_analysis=None)
     owner = SimpleNamespace(start_default_analytics_runtime=AsyncMock(), startup_services_bound=lambda runtime: True)
     monkeypatch.setattr(main, "_analytics_runtime", lambda: owner)
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: runtime)

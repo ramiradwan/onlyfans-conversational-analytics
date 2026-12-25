@@ -341,7 +341,7 @@ def test_retirement_keeps_caller_owned_graph_with_optional_references(tmp_path, 
             old.close()
 
         def assert_migrated(db):
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 52
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 53
             assert [row[0] for row in db.execute('SELECT creator_account_id FROM projection_generations')] == [account_ref(ACCOUNT)]
             assert db.execute('SELECT count(*) FROM graph_owned_nodes').fetchone()[0] == len(artifact.nodes)
             assert db.execute('SELECT count(*) FROM graph_owned_edges').fetchone()[0] == len(artifact.edges)
@@ -588,7 +588,7 @@ async def test_retirement_does_not_require_a_source_for_every_account(pre_2b_leg
         store = pipeline.projections._store
         with store.database.read() as db:
             store.database.verify_capacity_in(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 52
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 53
     finally:
         assert await scheduler.close(timeout=15)
 
@@ -1452,7 +1452,7 @@ def test_populated_publication_survives_summary_split(tmp_path, pre_retirement_c
             store = pipeline.projections._store
             assert store.get_artifact(ACCOUNT) == fixture.artifacts[ACCOUNT]
             with store.database.read() as db:
-                assert db.execute("PRAGMA user_version").fetchone()[0] == 52
+                assert db.execute("PRAGMA user_version").fetchone()[0] == 53
                 assert active(db, ACCOUNT)["generation_id"] == generation
                 assert tuple(db.execute("SELECT * FROM analysis_publications WHERE generation_id=?",
                                         (generation,)).fetchone()) == (
@@ -1517,7 +1517,7 @@ def _sealed_results(db, account):
 def _check_backfill(db, fixture, account):
     import json
 
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 52
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 53
     generation, raw, replies = fixture.sealed[account]
     current, updated, index = _sealed_results(db, account)
     assert (current, index) == (generation, replies)

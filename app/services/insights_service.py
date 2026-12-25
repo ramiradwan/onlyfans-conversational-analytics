@@ -284,16 +284,17 @@ def _sentiment_trend(
     for message in messages:
         by_day[_utc(message.sent_at).date()].append(message.sentiment.score)
     days = {day: (sum(map(exact, scores)), len(scores)) for day, scores in by_day.items()}
-    provenance = _sentiment_provenance(projection, len(messages), sum(exact(m.sentiment.confidence) for m in messages))
+    count = len(messages)
+    provenance = _sentiment_provenance(projection, count, count, sum(exact(m.sentiment.confidence) for m in messages))
     return _display_sentiment(projection, window, days, provenance, _message_slice_provenance(projection, window, messages))
 
 
-def _sentiment_provenance(projection, count, confidence):
+def _sentiment_provenance(projection, count, eligible, confidence):
     return projection.analyzers[0].model_copy(update={
-        "analyzed_sample_count": count, "eligible_sample_count": count,
-        "sample_coverage": 1.0 if count else None,
+        "analyzed_sample_count": count, "eligible_sample_count": eligible,
+        "sample_coverage": round(count / eligible, 6) if eligible else None,
         "mean_confidence": rounded(confidence, count) if count else None,
-        "unavailable_reason": None if count else "no_eligible_samples",
+        "unavailable_reason": None if eligible else "no_eligible_samples",
     })
 
 
@@ -629,12 +630,13 @@ def _analytics_update_from_projection(
     else:
         totals = read_totals(window)
         conversations = totals.conversations
+        eligible = totals.count + totals.failed
         selected_provenance = _slice_provenance(
-            projection, window, sample_count=totals.count, eligible_sample_count=totals.count,
+            projection, window, sample_count=totals.count, eligible_sample_count=eligible,
             effective_window=AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=totals.first, end=totals.last),
         )
         sentiment = _display_sentiment(projection, window, totals.days,
-            _sentiment_provenance(projection, totals.count, totals.confidence), selected_provenance)
+            _sentiment_provenance(projection, totals.count, eligible, totals.confidence), selected_provenance)
         delays = totals.responses
         response = _display_response(projection, window, selected_provenance, delays.opportunities,
             delays.replied, delays.ticks, delays.turns, delays.chats)
@@ -646,6 +648,7 @@ def _analytics_update_from_projection(
         conversations = ConversationTotals.from_metrics(projection.conversation_metrics)
     conversation_count = projection.creator_metrics.conversation_count
     message_count = projection.creator_metrics.message_count
+    eligible_messages = projection.analyzers[0].eligible_sample_count
     slice_provenance = {
         "topics": selected_provenance,
         "sentiment_trend": selected_provenance,
@@ -668,21 +671,21 @@ def _analytics_update_from_projection(
             projection,
             all_time,
             sample_count=message_count,
-            eligible_sample_count=message_count,
+            eligible_sample_count=eligible_messages,
             effective_window=effective_all_time,
         ),
         "creator_metrics": _slice_provenance(
             projection,
             all_time,
             sample_count=projection.creator_metrics.message_count,
-            eligible_sample_count=message_count,
+            eligible_sample_count=eligible_messages,
             effective_window=effective_all_time,
         ),
         "message_enrichments": _slice_provenance(
             projection,
             all_time,
             sample_count=message_count,
-            eligible_sample_count=message_count,
+            eligible_sample_count=eligible_messages,
             effective_window=effective_all_time,
         ),
         "graph": _slice_provenance(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -192,6 +193,41 @@ def test_report_reads_use_one_publication_boundary() -> None:
                 assert (node.module or "").split(".")[-1] not in retired, path.name
             elif isinstance(node, ast.Attribute):
                 assert node.attr not in retired, path.name
+
+
+def message_analysis_bypasses(source: str) -> list[str]:
+    """What this module uses of the analysis rows apart from their reader and their thread."""
+    package, found = "app.analytics.message_analysis", []
+    public = {"read": {"read_message_analysis", "MessageAnalysisUnavailable", "MessageAnalysis", "Progress"},
+              "thread": {"MessageAnalysisFollower"}}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found += re.findall(r"\bmessage_analysis\w*", node.value)
+        elif isinstance(node, ast.Import):
+            found += [name.name for name in node.names if name.name.startswith(package)]
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module == package or module.startswith(package + "."):
+                found += [f"{module}.{name.name}" for name in node.names
+                          if name.name not in public.get(module.removeprefix(package + "."), ())]
+            elif module == "app.analytics" or node.level:
+                found += [name.name for name in node.names if name.name == "message_analysis"]
+    return found
+
+
+def test_analysis_rows_are_read_through_one_function() -> None:
+    owner = ROOT / "app" / "analytics" / "message_analysis"
+    found = {path.relative_to(ROOT).as_posix(): bypasses for path in (ROOT / "app").rglob("*.py") if owner not in path.parents
+             if "message_analysis" in (source := path.read_text(encoding="utf-8")) and (bypasses := message_analysis_bypasses(source))}
+    assert found == {}
+    for source in ("db.execute(f'SELECT {names} FROM message_analysis WHERE place=?')", "SUMS = 'message_analysis_sums'",
+                   "from app.analytics.message_analysis.position import read_position",
+                   "from app.analytics.message_analysis import read", "from app.analytics import message_analysis",
+                   "import app.analytics.message_analysis.rows as rows"):
+        assert message_analysis_bypasses(source), source
+    created = [path.name for path in owner.glob("*.py") for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+               if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "MessageAnalysis"]
+    assert created == ["read.py"]
 
 
 def test_canonical_persistence_no_upward_contract() -> None:

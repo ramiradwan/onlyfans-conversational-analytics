@@ -322,8 +322,8 @@ def test_canonical_work_budget(samples, size, case):
     # Per-pass setup is paid once even if multiple messages expire together.
     arrivals = size // 720
     hour = 60 * 5280 + 11400 * min(arrivals, 60) + 6200 * max(arrivals - 60, 0)
-    bounds = {"idle": 5280, "one": 16590, "ten": 73000, "message": 11880,
-              "conversation": 34560, "person": 35080, "year": 7360,
+    bounds = {"idle": 5320, "one": 16590, "ten": 73000, "message": 11880,
+              "conversation": 34560, "person": 35080, "year": 7400,
               "insert": 4060, "aged_insert": 4060, "hour": hour}
     passes = 60 if case == "hour" else 1
     changes = {"one": 1, "ten": 10, "hour": size // 720, "message": 1, "conversation": 20,
@@ -337,7 +337,7 @@ def test_canonical_work_budget(samples, size, case):
 def test_insert_is_independent_of_prior_expiries(samples):
     totals = samples(100000)
     fresh, aged, tenfold = (totals[case] for case in ("insert", "aged_insert", "tenfold_insert"))
-    assert aged[1] == tenfold[1] == fresh[1] == 21
+    assert aged[1] == tenfold[1] == fresh[1] == 23
     assert max(fresh[0], aged[0], tenfold[0]) <= 1.03 * min(fresh[0], aged[0], tenfold[0])
 
 
@@ -352,7 +352,7 @@ def test_seven_day_catch_up(samples, size):
 @pytest.mark.parametrize("size", [pytest.param(n, marks=pytest.mark.xdist_group(str(n))) for n in SIZES])
 def test_equal_work_budget(samples, size):
     matched = samples(size)["matched"]
-    baseline = {"one": 16480, "ten": 74070, "year": 7130, "message": 12000,
+    baseline = {"one": 16480, "ten": 74070, "year": 7170, "message": 12000,
                 "conversation": 37190, "person": 37710, "hour": 328000}
     for case, steps in baseline.items():
         assert 0 < matched[case][0] <= steps * 1.03, (case, matched[case], steps)

@@ -31,6 +31,7 @@ LATER = timedelta(days=22)
 # Values drawn at random, read from the wall clock or counted per replay row.
 CHANCE = {
     "account_heads": {"updated_at"},
+    "canonical_revision_marks": {"mark"},
     "analytics_source_tokens": {"token"},
     "analytics_change_heads": {"safety_identity"},
     # All of these changes belong to one commit. Only their order within it differs.

@@ -1,0 +1,47 @@
+# ADR 0061: Keep analysis as rows that follow the messages
+
+- Status: Accepted
+- Date: 2026-12-24
+- Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), section "Analytics projection activation", once the last step below is done
+
+## Decision
+
+`analytics-projections.sqlite3` stores one row for each analyzed message, one row for each subject and one for each mention of it. Sums per account, chat and UTC day change in the same statement as the row. These rows have no generation, publication epoch, receipt or digest. Each row carries the version of its analyzers.
+
+One thread follows `canonical.sqlite3` after each commit. It reads the change record in the order of revisions and applies the changes in small transactions. The same transaction stores the position: the epoch, the revision and the random mark of that revision. The follower never writes to the messages file.
+
+The stored position moves at the end of a revision. A process that ends in the middle of one does that revision again from its start, and the comparison of chats behind a cleaned change record as a whole. When another connection holds the file, the thread waits and goes on where it was.
+
+The messages file keeps two additions. `canonical_revision_marks` holds a random mark for each of the last 20,000 revisions, so an older copy that reaches the same revision again is noticed. `canonical_consumed_locations` holds the revision up to which a finished generation has removed row numbers from the change record. A follower behind it compares the chats that changed since its position.
+
+A row is found by the row number of its message. SQLite can give the number of a removed message to a new one, so whatever a number has is removed before its present message is stored. The messages file is therefore never rebuilt with `VACUUM`.
+
+`read_message_analysis` is the only way to these rows. It opens a snapshot of each file and compares the positions. It refuses if the rows are behind, being compared or past their time, and it refuses a period in which rows are missing or of another analyzer version. It never answers from an earlier state and never adds up rows of two analyzer versions. Other modules don't name the tables.
+
+A row leaves with its message, and at the latest 90 days after the message was sent. The entry of a message without a row leaves in the same way. A deletion is acknowledged only when the rows have reached its revision.
+
+How long a message is kept is decided in the messages file alone. A message that is due keeps its row until the removal has reached it. After a start the follower only removes rows until the first complete removal of expired messages, so it never analyzes a message that fell due while the app was closed. A pending deletion doesn't wait for that.
+
+Averages are rounded once, from exact sums. A generation averages over an account by adding up the rounded averages of its chats, so its last decimal can differ.
+
+## Why
+
+The present storage writes and verifies a generation for each published revision. The work for one message then grows with the account. With rows it follows the change.
+
+The rows have a file of their own, not a place next to the messages, because a damaged or deleted analysis file must not stop capture or removal. ADRs 0009 and 0019 stay as they are. The price is a second commit and a position to compare.
+
+The code opens each file on its own connection instead of attaching one to the other. The checks for open connections before a restore or an exchange, the observation of damage and the keys all belong to one file and its connection. An attached file would escape them.
+
+## Consequences
+
+- A reader has to handle a refusal. A short one ends when the follower has caught up, a long one while an exchanged file is compared or messages are analyzed. After a change of the analyzers the long one ends for the newest period first.
+- Replaced files need no separate procedure. A new analytics file is filled again from the newest message on. After an older messages file, rows stay only if their message is still the same.
+- A message whose analysis fails has no row. It counts as eligible, so the coverage of the values is below 1 until the analysis works or the message leaves. It is tried again after a start and then once a day. A generation isn't built at all when one message fails.
+- Once a day, and for the first time the day after an account was added, the follower analyzes every message again and compares rows and sums. It repairs and counts a difference and logs nothing but the number. Without this a wrong sum would stay unnoticed.
+- The rows are filled only while `MESSAGE_ANALYSIS_ENABLED` is on. Otherwise the thread removes the rows of an earlier run and ends. Nothing reads the rows yet.
+- Generations stay in force until their last reader has moved to the rows. The step that removes them also replaces the "Analytics projection activation" section of ADR 0020: nothing is activated then, and the comparison of positions decides what a reader sees. ADRs 0027 to 0042 stay until their code is removed.
+
+## Related
+
+- [ADR 0009](0009-local-first-topology-and-persistence.md), [ADR 0019](0019-encrypted-local-persistence.md), [ADR 0020](0020-projection-store-topology-and-activation.md)
+- `app/analytics/message_analysis/`, `app/analytics/sql/0053_message_analysis.sql`, `app/persistence/sql/0040_canonical_revision_marks.sql`

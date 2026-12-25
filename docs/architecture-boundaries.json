@@ -658,6 +658,7 @@
         "app/analytics/nlp_findings_store.py",
         "app/analytics/nlp_read_projection.py",
         "app/analytics/nlp_navigation.py",
+        "app/analytics/message_analysis/**",
         "app/analytics/nlp_queue_changes.py",
         "app/analytics/nlp_report_maintenance.py",
         "app/analytics/nlp_report_read.py",
@@ -1529,6 +1530,8 @@
       {
         "invariant": "deletion-closure",
         "path_patterns": [
+          "app/analytics/message_analysis/**",
+          "app/analytics/sql/0053_message_analysis.sql",
           "app/analytics/nlp_report_*.py",
           "app/analytics/nlp_queue_changes.py",
           "app/persistence/findings_selection.py",
@@ -1618,6 +1621,8 @@
       {
         "invariant": "derived-state-determinism",
         "path_patterns": [
+          "app/analytics/message_analysis/**",
+          "app/analytics/sql/0053_message_analysis.sql",
           "app/analytics/nlp_report_*.py",
           "app/analytics/nlp_queue_changes.py",
           "app/analytics/sql/0038_findings_reports.sql",
@@ -1679,6 +1684,8 @@
       {
         "invariant": "projection-publication-revision",
         "path_patterns": [
+          "app/analytics/message_analysis/**",
+          "app/analytics/sql/0053_message_analysis.sql",
           "app/analytics/nlp_report_*.py",
           "app/persistence/findings_selection.py",
           "app/analytics/question_connections.py",
@@ -1711,6 +1718,8 @@
       {
         "invariant": "derived-referential-closure",
         "path_patterns": [
+          "app/analytics/message_analysis/**",
+          "app/analytics/sql/0053_message_analysis.sql",
           "app/analytics/nlp_report_*.py",
           "app/analytics/sql/0038_findings_reports.sql",
           "app/analytics/question_connections.py",

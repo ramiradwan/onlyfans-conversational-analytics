@@ -886,7 +886,7 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
         canonical_identity_reader=lambda account: None,
     )
     projections.require_startup_validation()
-    runtime = SimpleNamespace(pipeline=SimpleNamespace(projections=projections), scheduler=None)
+    runtime = SimpleNamespace(pipeline=SimpleNamespace(projections=projections), scheduler=None, message_analysis=None)
     monkeypatch.setattr(main, "_analytics_runtime", lambda: owner)
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: runtime)
     events = _trace_checks(monkeypatch)

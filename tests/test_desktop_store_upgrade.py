@@ -19,6 +19,7 @@ from app.persistence.database import AuthSQLite, CanonicalSQLite, ProjectionsSQL
 from app.persistence.migrations import MigrationRunner
 from app.persistence.private_files import apply_private_file_security
 from app.security.local_data_key import database_key
+from tests.message_analysis_fixture import World, check_equal
 from tests.test_analysis_facts import pre_retirement_catalog, sealed_publications
 from tests.test_graph_logical_records import ACCOUNT, LONG, build_reference, source_rows
 from tests.test_startup_maintenance import _owner, _retained_stores
@@ -201,6 +202,28 @@ def test_summary_buckets_are_computed_for_existing_metrics(tmp_path, pre_retirem
     assert contents(desktop, ANALYTICS) == contents(owned, ANALYTICS)
 
 
+def test_messages_keep_their_row_numbers_and_get_their_analysis(tmp_path):
+    root = tmp_path / "desktop"
+    root.mkdir()
+    world = World(root, catalogs=(catalog(CANONICAL, 39, tmp_path), catalog(ANALYTICS, 52, tmp_path)))
+    world.fill(world.accounts[0], 40, 4)
+    for _ in range(5):
+        world.retention.delete_message("first", world.pick(world.accounts[0])["message_id"])
+    install(root)
+
+    def numbers():
+        with opened(root, CANONICAL) as db:
+            return db.execute("SELECT rowid,message_id FROM account_messages ORDER BY 1").fetchall()
+    before = numbers()
+    assert len(before) < before[-1][0]
+    admit(root)
+    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (40, 53) and numbers() == before
+    world.catalogs = None, None
+    world.open(root)
+    world.follow()
+    check_equal(world)
+
+
 @pytest.mark.parametrize("ignored", ["set", "restored"])
 def test_validation_cache_failure_is_a_refused_start(tmp_path, monkeypatch, ignored):
     from app.analytics.database import STARTUP_VALIDATION_CACHE_KIB
@@ -262,7 +285,7 @@ def test_next_start_completes_the_state_a_failed_update_left(sealed_publications
     assert len(failed) == 1
     # Canonical storage is migrated, analytics storage is untouched and the intent is on disk.
     assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "intent"
-    assert version(desktop, CANONICAL) == 39 and contents(desktop, ANALYTICS) == before
+    assert version(desktop, CANONICAL) == 40 and contents(desktop, ANALYTICS) == before
     if installed:
         release(monkeypatch, tmp_path, "0.7.6")
     admit(desktop)

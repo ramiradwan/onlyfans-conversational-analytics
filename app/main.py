@@ -418,6 +418,9 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, 
             try:
                 await asyncio.to_thread(projections.ensure_ready)
                 storage_ready.set()
+                if runtime.message_analysis is not None:
+                    # A pending deletion waits for the removal of its rows, not for the sweep.
+                    runtime.message_analysis.start(analyze=False)
                 # Analytics reads every message, so what was due at the start is removed first.
                 while first_sweep.state != "ready":
                     if cancel.is_set():

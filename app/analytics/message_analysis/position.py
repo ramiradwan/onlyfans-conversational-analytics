@@ -1,0 +1,94 @@
+"""How far the rows of an account have followed the messages file, and what one group of work changes."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any, NamedTuple
+
+from app.analytics.message_analysis.rows import MILLION, Missing, Row, digest
+from app.analytics.opaque_refs import account_ref
+
+RESULT_RETENTION = timedelta(days=90)
+# Rows leave this long before their time, so a follower that looks twice a minute is never late.
+EXPIRY_MARGIN_US = 60 * MILLION
+
+
+class Head(NamedTuple):
+    """One state of an account in the messages file."""
+
+    account: str
+    epoch: bytes
+    revision: int
+    mark: bytes
+    # Changes up to this revision may have lost the row numbers of their messages.
+    consumed: int
+
+
+def read_heads(source, account: str | None = None) -> dict[str, Head]:
+    return {row[0]: Head(*row) for row in source.execute("""SELECT h.creator_account_id,e.epoch,h.canonical_revision,m.mark,
+            CASE WHEN c.epoch=e.epoch THEN c.revision ELSE 0 END
+        FROM account_heads h JOIN canonical_change_epochs e USING (creator_account_id)
+        JOIN canonical_revision_marks m ON m.creator_account_id=h.creator_account_id AND m.revision=h.canonical_revision
+        LEFT JOIN canonical_consumed_locations c ON c.creator_account_id=h.creator_account_id
+        WHERE ?1 IS NULL OR h.creator_account_id=?1""", (account,))}
+
+
+def read_position(db, account: str) -> Any | None:
+    return db.execute("SELECT * FROM message_analysis_accounts WHERE account_ref=?", (digest(account_ref(account)),)).fetchone()
+
+
+def continues(source, position, head: Head) -> bool:
+    """Whether the messages file still contains the state that the rows were read from."""
+    return position["epoch"] == head.epoch and source.execute(
+        "SELECT 1 FROM canonical_revision_marks WHERE creator_account_id=? AND revision=? AND mark=?",
+        (head.account, position["revision"], position["mark"])).fetchone() is not None
+
+
+def at_head(position, head: Head) -> bool:
+    """Whether the rows are exactly at this state of the messages."""
+    return (position["epoch"], position["revision"], position["mark"], position["applied"], position["compared"]) == (
+        head.epoch, head.revision, head.mark, head.revision, None)
+
+
+def places_of(db, query: str, *values) -> list[int]:
+    return [row[0] for row in db.execute(query, values)]
+
+
+Outcome = Row | Missing | None
+
+
+@dataclass
+class Work:
+    """An account in this round. One that has left the messages file has no head."""
+
+    head: Head | None
+    position: Any
+    now: int
+
+    @property
+    def account_no(self) -> int:
+        return self.position["account_no"]
+
+    @property
+    def cut(self) -> int:
+        """Messages sent up to this moment have no row."""
+        return self.now - RESULT_RETENTION // timedelta(microseconds=1) + EXPIRY_MARGIN_US
+
+
+@dataclass
+class Group:
+    """Outcomes for row numbers of one account, and the account's position once they are applied.
+
+    An outcome is a row to store, None to remove what is there, or Missing for a message that gets no row yet. A
+    transaction that takes too long leaves out the last ones. ``position`` and ``committed`` therefore get the number of
+    applied outcomes, and ``committed`` also the stored position.
+    """
+
+    work: Work
+    outcomes: list[tuple[int | None, Outcome]] = field(default_factory=list)
+    position: Callable[[int], dict[str, Any]] = lambda count: {}
+    committed: Callable[[int, tuple | None], None] = lambda count, stored: None
+    also: Callable[[Any], None] = lambda db: None
+    can_rest: bool = False
