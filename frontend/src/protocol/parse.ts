@@ -391,8 +391,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     detail: nullable(string),
   }, { storage: object({ history: nonEmptyString, vault: nullable(nonEmptyString) }), publications: object({ metrics: nonEmptyString, findings: nonEmptyString }), startup: object({
     binding: nonEmptyString, inbox: literal('starting', 'ready', 'unavailable'), findings: literal('starting', 'ready', 'unavailable'),
-    analytics: literal('starting', 'ready', 'unavailable'),
-  }, { removals: integer(0), removed: values(integer(1)), steps: object({}, { inbox: nonEmptyString, findings: nonEmptyString, analytics: nonEmptyString }) }) }),
+  }, { analytics: literal('starting', 'ready', 'unavailable'), retrying: boolean, removals: integer(0), removed: values(integer(1)), steps: object({}, { inbox: nonEmptyString, findings: nonEmptyString, analytics: nonEmptyString }) }) }),
   'companion.state': object({
     creator_account_id: nonEmptyString,
     revision: integer(0),

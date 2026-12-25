@@ -406,12 +406,14 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, 
                 state = first_sweep.state
             if state != "ready" or owner.startup_services_bound(runtime):
                 return state
+            return "unavailable" if services_failed() else "starting"
+
+        def services_failed():
             services = (runtime.dependencies, runtime.findings)
-            if any(service is not None and not service.bound and service.failure for service in services):
-                return "unavailable"
-            return "starting"
+            return any(service is not None and not service.bound and service.failure for service in services)
 
         analytics_source.storage_state = storage_state
+        analytics_source.needs_restart = lambda: projections.initial_validation_failed or services_failed()
         app.state.report_clock = lambda: runtime.questions.report_clock()
         app.state.analytics_scheduler = runtime.scheduler
         while not cancel.is_set():
@@ -437,8 +439,6 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, 
     except Exception:
         analytics_source.failed = True
         logger.error("startup_store_event store=analytics status=error")
-    finally:
-        readiness_changed()
 
 
 async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool | None = None):
@@ -672,14 +672,16 @@ async def startup_readiness(
     policy: RuntimePolicy = Depends(get_authenticated_account_session),
     opening: bool = False,
 ) -> dict[Literal["inbox", "findings", "analytics", "removals", "steps"], StartupStoreState | int | dict[str, str]]:
-    """A page that opens its connection needs only the inbox. The connection brings the state that is left out."""
+    """The startup states for a client without a connection. A page has them on its connection and sends only HEAD."""
     from app.api.security import bridge_binding
     account = account_bound_to_session(policy, None)
     if request.method == "HEAD":
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     response.headers["X-Bridge-Binding"] = bridge_binding(policy.identity)
     response.headers["Cache-Control"] = "no-store"
-    return await store_readiness(account, opening=opening)
+    states = await store_readiness(account, opening=opening)
+    states.pop("retrying", None)
+    return states
 
 
 def _store_states(account):
@@ -693,7 +695,10 @@ def _store_states(account):
     if analytics == "ready" and scheduler is not None:
         analytics = scheduler.startup_readiness(account)
         open_scheduler = None if scheduler.closed else scheduler
-    return {"inbox": bridge_store.readiness(account), "findings": findings, "analytics": analytics}, open_scheduler
+    states = {"inbox": bridge_store.readiness(account), "findings": findings, "analytics": analytics}
+    if analytics == "unavailable" and analytics_source.retrying:
+        states["retrying"] = True
+    return states, open_scheduler
 
 
 async def store_readiness(account, last=None, *, opening=False):
@@ -771,6 +776,7 @@ async def _store_readiness(account, last=None, opening=False):
     if opening:
         # Only the question tells this state, and the inbox does not wait for it.
         del states["analytics"]
+        last["wait"] = 0
         return states
     began = loop.time()
     if until > began:
@@ -789,7 +795,7 @@ async def _store_readiness(account, last=None, opening=False):
         question = scheduler.check_state(partial(ask, scheduler))
     except (ProjectionBackpressure, ProjectionCoordinatorClosed):
         return states
-    changed = asyncio.Event()
+    changed, inbox = asyncio.Event(), states["inbox"]
     last["question"], entry = question, (loop, changed)
     question.add_done_callback(lambda _: changed.set())
     readiness_listeners.add(entry)
@@ -802,6 +808,12 @@ async def _store_readiness(account, last=None, opening=False):
             if scheduler is None or current != deletions:
                 question.add_done_callback(lambda _: readiness_changed())
                 return refused(states, scheduler)
+            if states["inbox"] != inbox:
+                # An inbox that opens does not wait either. The last state stands until the question ends.
+                question.add_done_callback(lambda _: readiness_changed())
+                if "ready" in last:
+                    states["analytics"] = "ready"
+                return states
     finally:
         readiness_listeners.discard(entry)
     last.pop("ready", None)

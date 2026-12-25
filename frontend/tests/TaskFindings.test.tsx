@@ -19,6 +19,7 @@ import { AnalyticsPresentation } from '../src/components/analytics/AnalyticsPres
 import { TaskFindings } from '../src/components/analytics/TaskFindings';
 import { FINDINGS } from '../src/config/endpoints';
 import { acceptReadiness, recheck, startReadiness } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { analyticsStore, createAnalyticsStore } from '../src/store/analyticsStore';
 import { createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
@@ -1418,8 +1419,7 @@ it('ends the findings wait on a terminal connection failure', () => {
 });
 
 it.each([true, false])('keeps the findings frame on restart with pending=%s', async pending => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     await act(async () => {});
     setup(pending ? { read: () => new Promise(() => {}) } : {});
@@ -1485,8 +1485,7 @@ it('uses only the shared clock to end a reconnect grace period', () => {
 });
 
 it('keeps the count dialog open while clearing the old counts', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     await act(async () => {});
     setup();

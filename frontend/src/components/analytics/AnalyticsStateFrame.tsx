@@ -12,7 +12,7 @@ import { useState, type ReactNode } from 'react';
 
 import type { AnalyticsReadState } from '../../analytics';
 import { useLongGap, useStartupMessage } from '../../hooks/useStartupMessage';
-import { quitAndOpen, startupCopy } from '../../services/startupCopy';
+import { keepsTrying, quitAndOpen, startupCopy } from '../../services/startupCopy';
 import { ReservedNotice } from '../ui/ReservedRegion';
 import { AnalyticsSummarySkeleton } from '../ui/Skeletons';
 import { WaitingWords } from '../ui/StartupStatus';
@@ -61,13 +61,14 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
   }
 
   if (startup || (state.status === 'building' && state.data === null)) {
+    const advice = [quitAndOpen, keepsTrying].find(text => startup?.endsWith(text));
     return (
       <StateCard data-visual="analytics-empty-state" role="status" aria-live="polite">
         <Typography component="h2" variant="h6">
-          {startup === startupCopy.analytics.unavailable && <ErrorOutlineRoundedIcon color="warning" sx={{ mr: 1, verticalAlign: 'middle' }} />}
-          {startup?.replace(' ' + quitAndOpen, '') ?? startupCopy.analytics.starting}
+          {advice && <ErrorOutlineRoundedIcon color="warning" sx={{ mr: 1, verticalAlign: 'middle' }} />}
+          {startup?.replace(' ' + advice, '') ?? startupCopy.analytics.starting}
         </Typography>
-        {startup === startupCopy.analytics.unavailable && <Typography>{quitAndOpen}</Typography>}
+        {advice && <Typography>{advice}</Typography>}
       </StateCard>
     );
   }

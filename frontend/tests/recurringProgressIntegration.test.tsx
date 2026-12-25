@@ -1,4 +1,5 @@
 import { acceptReadiness, recheck, startReadiness } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
@@ -1102,8 +1103,7 @@ it('reports denied progress without denying a successful saved read', async () =
 });
 
 it('retains the focused overview link when analytics starts again', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     await settle();
     open(progress, 'overview');
@@ -1120,8 +1120,7 @@ it('retains the focused overview link when analytics starts again', async () => 
 });
 
 it('holds the saved report until analytics opens', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'starting', analytics: 'starting' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith({ findings: 'starting', analytics: 'starting' });
   try {
     await settle();
     workspace(() => new Response(null, { status: 404 }), { canProcess: false });
@@ -1133,8 +1132,7 @@ it('holds the saved report until analytics opens', async () => {
 });
 
 it('retains the paid progress footprint while waiting again', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     await settle();
     workspace(() => Response.json(progress));

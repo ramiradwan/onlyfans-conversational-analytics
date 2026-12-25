@@ -11,6 +11,15 @@ export function useStartupState(store: Store) {
   return useSyncExternalStore(subscribeReadiness, readiness)?.[store];
 }
 
+export function useRetrying() {
+  return useSyncExternalStore(subscribeReadiness, readiness)?.retrying === true;
+}
+
+function useFailureLine(surface: keyof typeof startupCopy) {
+  const retrying = useRetrying();
+  return retrying && surface !== 'inbox' ? startupCopy[surface].retrying : startupCopy[surface].unavailable;
+}
+
 // The line for a longer step of the start, in place of the general one.
 function useStepLine(store: Store) {
   return stepCopy(useSyncExternalStore(subscribeSteps, () => namedStep(store)));
@@ -20,8 +29,9 @@ export function useStartupMessage(surface: keyof typeof startupCopy, renewing = 
   const store = surface === 'report' ? 'findings' : surface;
   const state = useStartupState(store);
   const step = useStepLine(store);
+  const failure = useFailureLine(surface);
   if (state === 'starting' && !renewing) return step ?? startupCopy[surface].starting;
-  return state === 'unavailable' ? startupCopy[surface].unavailable : null;
+  return state === 'unavailable' ? failure : null;
 }
 
 // Only a surface that already displayed results reserves their space. The results of one fan pass the fan's conversations.
@@ -30,12 +40,13 @@ export function useSavedResults(surface: 'analytics' | 'report', shown: boolean,
   const store = conversations ? 'fan' : kind === 'metrics' ? 'analytics' : 'findings';
   const state = useStartupState(store);
   const step = useStepLine(store);
+  const failure = useFailureLine(surface);
   const version = useSyncExternalStore(subscribeReadiness, () => resultVersion(kind, conversations));
   const [last, setLast] = useState<number | null>(null);
   const blocked = state === 'starting' || state === 'unavailable';
   if (!blocked && shown && last !== version) setLast(version);
   const renewing = state !== 'unavailable' && last !== null && (blocked || (pending && last !== version));
-  const startup = blocked && !renewing ? state === 'starting' && step || startupCopy[surface][state] : null;
+  const startup = !blocked || renewing ? null : state === 'unavailable' ? failure : step ?? startupCopy[surface].starting;
   return { version, blocked, renewing, startup };
 }
 

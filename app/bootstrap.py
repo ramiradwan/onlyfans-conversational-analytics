@@ -6,15 +6,16 @@ from functools import lru_cache
 from typing import Callable, Literal
 
 from app.core.config import settings
+from app.core.readiness import readiness_changed
 
 
 StartupStoreState = Literal["starting", "ready", "unavailable"]
 
 
 class StoreUnavailable(RuntimeError):
-    def __init__(self, detail: str):
+    def __init__(self, detail: str, retrying: bool = False):
         super().__init__(detail)
-        self.detail = detail
+        self.detail, self.retrying = detail, retrying
 
 
 class StartupStore:
@@ -23,7 +24,12 @@ class StartupStore:
         self.value = None
         self.failed = False
         self.storage_state: Callable[[], StartupStoreState] | None = None
+        self.needs_restart: Callable[[], bool] | None = None
         self.account_fenced: Callable[[str], bool] | None = None
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        readiness_changed()
 
     def readiness(self, account: str | None = None) -> StartupStoreState:
         if self.failed:
@@ -35,10 +41,17 @@ class StartupStore:
             return "starting"
         return state
 
+    @property
+    def retrying(self) -> bool:
+        """Whether the program tries an unavailable store again by itself."""
+        return not (self.failed or self.needs_restart is not None and self.needs_restart())
+
     def require(self, account: str | None = None):
         state = self.readiness(account)
+        if state == "unavailable":
+            raise StoreUnavailable(self.failure_detail, self.retrying)
         if state != "ready":
-            raise StoreUnavailable(self.failure_detail if state == "unavailable" else "starting")
+            raise StoreUnavailable("starting")
         return self.value
 
 

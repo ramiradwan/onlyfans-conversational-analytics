@@ -143,6 +143,22 @@ class ProgressStream:
         return None
 
 
+def frame_text(adapter: Any, message_type: str, payload: dict[str, Any], correlation_id: UUID | str | None = None) -> str:
+    """Return one validated protocol frame as it is sent."""
+    document: dict[str, Any] = {
+        "type": message_type,
+        "protocol_version": "2",
+        "message_id": str(uuid4()),
+        "payload": payload,
+    }
+    if correlation_id is not None:
+        document["correlation_id"] = str(correlation_id)
+    model = adapter.validate_json(json.dumps(document))
+    exclude = ({"payload": {"catchup_freshness"}}
+               if message_type == "state.snapshot" and "catchup_freshness" not in payload else None)
+    return model.model_dump_json(exclude=exclude)
+
+
 @dataclass(slots=True)
 class BridgeBinding:
     websocket: WebSocket
@@ -281,7 +297,8 @@ class InMemoryTransportManager:
             for account, in accounts:
                 self.catchup.epoch_changed(account, now=at, connection=connection)
 
-    def _development_stub_allowed(self) -> bool:
+    @staticmethod
+    def _development_stub_allowed() -> bool:
         auth_mode = settings.websocket_auth_mode
         bind_host = getattr(settings, "websocket_bind_host", "127.0.0.1")
         environment = settings.environment.lower()
@@ -380,8 +397,9 @@ class InMemoryTransportManager:
         ).digest()
         return f"local-v2.{cls._base64(payload)}.{cls._base64(signature)}"
 
+    @classmethod
     def _verify_runtime_ticket(
-        self,
+        cls,
         ticket: str,
         *,
         purpose: Literal["agent-reconnect", "agent-config", "bridge-websocket"],
@@ -402,7 +420,7 @@ class InMemoryTransportManager:
                 (encoded_signature + "=" * (-len(encoded_signature) % 4)).encode("ascii")
             )
             expected = hmac.new(
-                self._runtime_ticket_secret(), payload, hashlib.sha256
+                cls._runtime_ticket_secret(), payload, hashlib.sha256
             ).digest()
             if not hmac.compare_digest(signature, expected):
                 raise ValueError("signature")
@@ -557,8 +575,10 @@ class InMemoryTransportManager:
             now=authenticated_at,
         )
         return principal_id, account_id, reconnect_ticket, config_ticket
+
+    @classmethod
     def authenticate(
-        self,
+        cls,
         auth_ticket: str,
         requested_account: str,
         *,
@@ -567,12 +587,12 @@ class InMemoryTransportManager:
         parent_session_id: str | None = None,
         now: datetime | None = None,
     ) -> tuple[str, str]:
-        self._require_activated_runtime()
+        cls._require_activated_runtime()
         expected_ticket = (
             DEV_AGENT_AUTH_TICKET if role == "agent" else DEV_BRIDGE_AUTH_TICKET
         )
         if (
-            self._development_stub_allowed()
+            cls._development_stub_allowed()
             and auth_ticket == expected_ticket
             and parent_session_id is None
             and requested_account == DEV_ACCOUNT_ID
@@ -580,7 +600,7 @@ class InMemoryTransportManager:
             return DEV_PRINCIPAL_ID, DEV_ACCOUNT_ID
         if role == "bridge":
             try:
-                document = self._verify_runtime_ticket(
+                document = cls._verify_runtime_ticket(
                     auth_ticket,
                     purpose="bridge-websocket",
                     creator_account_id=requested_account,
@@ -592,7 +612,7 @@ class InMemoryTransportManager:
                 # A page-bootstrap ticket predates the client-generated page
                 # session id. Explicitly session-bound tickets never match
                 # this unbound shape and therefore cannot be downgraded.
-                document = self._verify_runtime_ticket(
+                document = cls._verify_runtime_ticket(
                     auth_ticket,
                     purpose="bridge-websocket",
                     creator_account_id=requested_account,
@@ -869,12 +889,13 @@ class InMemoryTransportManager:
         bridge_session_id: UUID,
         capabilities: list[str] | tuple[str, ...] = (),
         parent_session_id: str | None = None,
+        connection_id: UUID | None = None,
     ) -> BridgeBinding:
         binding = BridgeBinding(
             websocket=websocket,
             principal_id=principal_id,
             creator_account_id=creator_account_id,
-            connection_id=uuid4(),
+            connection_id=connection_id or uuid4(),
             bridge_session_id=bridge_session_id,
             capabilities=tuple(capabilities),
             parent_session_id=parent_session_id,
@@ -1009,7 +1030,7 @@ class InMemoryTransportManager:
                     if binding.creator_account_id != account_id:
                         continue
                     try:
-                        await self.send_snapshot(binding)
+                        await self.send_snapshot(binding, again=indexed)
                     except AuthorizationError:
                         await self.end_desktop_session(binding)
                     except Exception:
@@ -1018,7 +1039,8 @@ class InMemoryTransportManager:
             if activation is None and account_id not in self._projection_pending_accounts:
                 return latest
 
-    async def send_snapshot(self, binding, correlation_id=None):
+    async def send_snapshot(self, binding, correlation_id=None, *, again=True):
+        """Send the list. Without `again`, a page that already has this revision does not get it twice."""
         account = binding.creator_account_id
         position = binding.window
         mark = self.canonical_database.projection_deletion_mark(account)
@@ -1031,7 +1053,7 @@ class InMemoryTransportManager:
             return
         if binding.window is not position or self.bridges.get(binding.connection_id) is not binding:
             return
-        if binding.data_revision is not None and payload["view_revision"] < binding.data_revision:
+        if binding.data_revision is not None and payload["view_revision"] < binding.data_revision + (not again):
             return
         await self.send_bridge(binding.websocket, "state.snapshot", payload, correlation_id=correlation_id, mark=mark)
 
@@ -1550,18 +1572,7 @@ class InMemoryTransportManager:
         binding=None,
         mark: int | None = None,
     ) -> dict[str, Any]:
-        document: dict[str, Any] = {
-            "type": message_type,
-            "protocol_version": "2",
-            "message_id": str(uuid4()),
-            "payload": payload,
-        }
-        if correlation_id is not None:
-            document["correlation_id"] = str(correlation_id)
-        model = adapter.validate_json(json.dumps(document))
-        exclude = ({"payload": {"catchup_freshness"}}
-                   if message_type == "state.snapshot" and "catchup_freshness" not in payload else None)
-        serialized = model.model_dump_json(exclude=exclude)
+        serialized = frame_text(adapter, message_type, payload, correlation_id)
         if binding and binding.sender and message_type != "protocol.error":
             try:
                 cut = None
@@ -1871,20 +1882,24 @@ class InMemoryTransportManager:
             entry["ack"].set_result("unconfirmed" if notification is not None and notification["notification"] != "changed" else "dispatched")
 
     async def watch_startup(self, binding, read):
+        if self.bridges.get(binding.connection_id) is not binding:
+            # The connection ended while it got its first list.
+            return
         account, socket = binding.creator_account_id, binding.websocket
         entry = asyncio.get_running_loop(), asyncio.Event()
 
         reader = getattr(getattr(socket, "state", None), "publication_reader", None)
         storage = getattr(getattr(socket, "state", None), "storage_reader", None)
         previous, last_heads, trailing, model_cut = {}, (None, None), None, None
-        answer = {}
+        listed, answer = binding.data_revision is not None, {}
         lock = asyncio.Lock()
 
         async def publish(force=False):
-            nonlocal previous, last_heads, trailing, model_cut
+            nonlocal previous, last_heads, trailing, model_cut, listed
             async with lock:
                 stood = answer.get("ready")
-                current = dict(binding=binding.marker, **await read(account, answer))
+                # A page without a list gets it before anything is asked about the analysis.
+                current = dict(binding=binding.marker, **await read(account, answer, opening=not (previous or listed)))
                 if "removed" in answer:
                     current["removed"] = answer["removed"]
                 known = (None, None) if force else last_heads
@@ -1927,10 +1942,11 @@ class InMemoryTransportManager:
                 await self.send_bridge(socket, "system.state", payload)
                 opened = previous.get("inbox", "ready") != "ready"
                 if current["inbox"] == "ready" and (opened or binding.data_revision is None):
-                    await self.send_snapshot(binding)
+                    await self.send_snapshot(binding, again=listed)
                     if previous:
                         self.schedule_projection(account)
                 previous, last_heads = current, (heads, settings_cut)
+                listed = binding.data_revision is not None
 
         repair = False
 

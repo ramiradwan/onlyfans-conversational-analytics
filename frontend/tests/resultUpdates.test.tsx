@@ -11,7 +11,7 @@ import type { FindingsDirection } from '../src/analytics/findingsContract';
 import { createLiteralsClient } from '../src/analytics/literalsClient';
 import type { BridgeTransportState, BridgeTransportStore } from '../src/store/transportStore';
 import { ResultSlot } from '../src/components/ui/ResultSlot';
-import { acceptReadiness, checkConnectionReadiness, startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, connectionLost, startReadiness } from '../src/services/startupReadiness';
 import { createAnalyticsStore } from '../src/store/analyticsStore';
 import { createFindingsStore } from '../src/store/findingsStore';
 import { createLiteralsStore } from '../src/store/literalsStore';
@@ -81,7 +81,7 @@ function workspace() {
     sync();
   }
   function reconnect(changed: boolean) {
-    checkConnectionReadiness(state.publications);
+    connectionLost(state.publications);
     const previous = state;
     state = { ...state, connection: 'disconnected', readModelState: 'degraded', reconnectGrace: { agent: null, catchupFreshness: null } };
     subscriptions.forEach(f => f());

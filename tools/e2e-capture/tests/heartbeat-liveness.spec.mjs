@@ -211,28 +211,17 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
         else socket.send(frame);
       });
     });
-    // Keep the controlled delay independent of how long the proxy takes to fetch the response.
-    const readiness = await observer.evaluate(async () => {
-      const response = await fetch('/api/v1/startup/readiness', { cache: 'no-store' });
-      if (!response.ok || !response.headers.get('X-Bridge-Binding')) throw Error('Readiness unavailable');
-      return { json: await response.json(), headers: {
-        'X-Bridge-Binding': response.headers.get('X-Bridge-Binding'), 'Cache-Control': 'no-store',
-      } };
-    });
-    expect(readiness.json.inbox).toBe('ready');
     let discoveries = 0, readyFrame;
-    await view.route('**/api/v1/startup/readiness*', async route => {
-      if (route.request().method() !== 'GET' || ++discoveries > 2) return route.continue();
-      if (discoveries === 1) return route.fulfill({ status: 503 });
-      await sleep(1200);
-      await route.fulfill(readiness);
+    view.on('request', request => {
+      if (request.method() === 'GET' && new URL(request.url()).pathname === '/api/v1/startup/readiness') discoveries++;
     });
     await view.goto(BRAIN_ORIGIN + '/');
     await expect(view.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
     await expect(view.locator('[data-reserved-region="dashboard-overview"] [data-region-content]').first()).toBeVisible();
     await expect.poll(() => readyFrame?.inbox).toBe('ready');
     expect(readyFrame.binding).toBe(await view.evaluate(() => JSON.parse(document.getElementById('fastapi-config').textContent).BRIDGE_BINDING));
-    expect(discoveries).toBe(2);
+    // The connection brings the start, so the page asks for none of it.
+    expect(discoveries).toBe(0);
     const freshness = view.locator('[data-reserved-region="freshness-status"]:visible');
     await expect(freshness).toBeVisible();
     await expect(freshness).not.toHaveText(/Reconnecting|Catching up/);

@@ -1,5 +1,7 @@
 // eslint.config.js
 
+import path from "node:path";
+
 import js from "@eslint/js";
 import globals from "globals";
 import tsParser from "@typescript-eslint/parser";
@@ -7,6 +9,51 @@ import tsPlugin from "@typescript-eslint/eslint-plugin";
 import reactPlugin from "eslint-plugin-react";
 import jsxA11yPlugin from "eslint-plugin-jsx-a11y";
 import importPlugin from "eslint-plugin-import";
+
+// The program pushes its state, so a page doesn't ask for it again and again. These timers repeat for another reason.
+const repeatedTimers = {
+  "watchEngine.ts schedule": "The desktop shell runs this download, and it cannot tell the page.",
+  "websocketService.ts scheduleReconnect": "Connects again after the connection was lost.",
+  "websocketService.ts arm": "Ends a connection that went silent.",
+  "analyticsStore.ts scheduleRefresh": "Collects the changes of a second into one read.",
+  "OperatorInboxView.tsx loadPage": "Reads messages again after a failure or a change during the read.",
+  "questionStore.ts answer": "Ends the wait for the next result when no change arrives.",
+  "textAnalysisPreviewStore.ts refresh": "Reads again after a failure.",
+  "CompanionPairingControls.tsx PairingAttemptControls": "Counts seconds down on the screen.",
+  "ConversationSubjectsPane.tsx checkExpiry": "Waits for an expiry that can be further away than one timer reaches.",
+  "transportStore.ts publish": "Waits for the expiry of the live state.",
+  "connectionGrace.ts finish": "Waits for the rest of a deadline that moved.",
+  "startupReadiness.ts nameSteps": "Waits until the next line may be shown.",
+};
+
+const noRepeatedTimer = {
+  meta: { schema: false },
+  create({ filename, options: [allowed], report, sourceCode }) {
+    const named = new Map();
+    const timers = [];
+    const words = node => sourceCode.getTokens(node).map(({ value }) => value);
+    return {
+      "FunctionDeclaration, MethodDefinition, VariableDeclarator[init.type=/Function/]"(node) {
+        named.set((node.id ?? node.key).name, words(node.body ?? node.value ?? node.init));
+      },
+      "CallExpression:matches([callee.name=/^set(Timeout|Interval)$/], [callee.property.name=/^set(Timeout|Interval)$/])"(node) { timers.push(node); },
+      "Program:exit"() {
+        for (const node of timers) {
+          const around = sourceCode.getAncestors(node).slice(0, -1);
+          const names = around.flatMap(({ id, key }) => (id ?? key)?.name ?? []);
+          // Every name that the callback reaches through the functions of this file.
+          const reached = new Set(words(node.arguments[0]));
+          for (const name of reached) for (const word of named.get(name) ?? []) reached.add(word);
+          const repeats = (node.callee.property ?? node.callee).name === "setInterval"
+            || around.some(({ type }) => /^(?:For|While|DoWhile)/.test(type)) || names.some(name => reached.has(name));
+          if (repeats && !(`${path.basename(filename)} ${names.at(-1)}` in allowed)) {
+            report({ node, message: "This timer repeats. Read the state that the program pushes, or name the timer in repeatedTimers with a reason." });
+          }
+        }
+      },
+    };
+  },
+};
 
 const baseRules = {
   // Base recommended rules
@@ -155,6 +202,7 @@ export default [
       react: reactPlugin,
       "jsx-a11y": jsxA11yPlugin,
       import: importPlugin,
+      timers: { rules: { "no-repeat": noRepeatedTimer } },
     },
     settings: {
       react: { version: "detect" },
@@ -168,7 +216,7 @@ export default [
         },
       },
     },
-    rules: baseRules,
+    rules: { ...baseRules, "timers/no-repeat": ["error", repeatedTimers] },
   },
   {
     files: [".design-sync/**/*.{ts,tsx}"],

@@ -1,7 +1,8 @@
 import { createTextAnalysisApi } from '../src/services/textAnalysisApi';
 import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
 import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
-import { readStoreData, recheck, startReadiness } from '../src/services/startupReadiness';
+import { readStoreData, recheck } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { MessageHistoryControls } from '../src/components/MessageHistoryControls';
 import { createHistorySettingsApi } from '../src/services/historySettingsApi';
 import { createCreatorVaultApi } from '../src/services/creatorVaultApi';
@@ -274,8 +275,7 @@ describe('CreatorVaultControls', () => {
 
 it.each(['history', 'stored messages', 'export'])('recovers the %s read after a starting response', async kind => {
   vi.useFakeTimers();
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     await act(() => vi.advanceTimersByTimeAsync(0));
     const get = vi.fn<typeof fetch>();
@@ -297,6 +297,7 @@ it.each(['history', 'stored messages', 'export'])('recovers the %s read after a 
     await act(() => vi.advanceTimersByTimeAsync(50));
     expect(screen.getByText('Opening your inbox…').closest('[aria-live="polite"]')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
+    act(() => { stop.push(); });
     await act(() => vi.advanceTimersByTimeAsync(1000));
     expect(get).toHaveBeenCalledTimes(kind === 'export' ? 3 : 2);
     expect(get.mock.calls.at(-1)?.[0]).toBe(get.mock.calls.at(-2)?.[0]);
@@ -307,8 +308,7 @@ it.each(['history', 'stored messages', 'export'])('recovers the %s read after a 
 });
 
 it('replaces a pending processing check with unavailable analytics in settings', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   const transport = createBridgeTransportStore();
   transport.bindAccount('sample');
   transport.acceptSession({ creator_account_id: 'sample', negotiated_protocol_version: '2', server_version: 'sample',
@@ -331,17 +331,13 @@ it('replaces a pending processing check with unavailable analytics in settings',
 it.each(['history', 'stored messages', 'export', 'publication'])('bounds a stalled 503 body for %s', async kind => {
   vi.useFakeTimers();
   const cancel = vi.fn();
-  const request = vi.fn<typeof fetch>(async url => {
-    if (String(url).endsWith('/startup/readiness')) return Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' });
-    return new Response(new ReadableStream({
-      start(controller) { controller.enqueue(new TextEncoder().encode('{"detail":"starting"}')); },
-      cancel,
-    }), { status: 503 });
-  });
+  const request = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"detail":"starting"}')); },
+    cancel,
+  }), { status: 503 }));
   vi.stubGlobal('fetch', request);
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
-    await vi.advanceTimersByTimeAsync(0);
     const vault = createCreatorVaultApi({ fetch: request });
     const read = kind === 'publication'
       ? readStoreData('analytics', fetch, '/api/v1/insights/findings/publication', { signal: new AbortController().signal })
@@ -352,14 +348,13 @@ it.each(['history', 'stored messages', 'export', 'publication'])('bounds a stall
     await vi.advanceTimersByTimeAsync(5000);
     if (kind === 'publication') expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ status: 503 }));
     else expect(outcome).toHaveBeenCalledWith({ status: 503, name: kind === 'history' ? 'HistorySettingsApiError' : 'CreatorVaultApiError' });
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledOnce();
     expect(cancel).toHaveBeenCalledOnce();
   } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
 });
 
 it('shows unavailable in the open archive dialog instead of a generic save failure', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     const api = createCreatorVaultApi({ getCsrfToken: () => 'sample', fetch: async (_path, init) =>
       init?.method === 'POST' ? Response.json({ detail: 'storage_unavailable' }, { status: 503 }) : Response.json(disabled) });

@@ -4,7 +4,7 @@ import { createBrowserControlApi } from '../src/services/browserControlApi';
 import { createCompanionPairingApi } from '../src/services/companionPairingApi';
 import { createCreatorVaultApi } from '../src/services/creatorVaultApi';
 import { createHistorySettingsApi } from '../src/services/historySettingsApi';
-import { recheck, startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, recheck, startReadiness } from '../src/services/startupReadiness';
 
 const pin = 'A'.repeat(43);
 const operation = { operation_id: 'sample', status: 'complete', deletion_revision: 3 };
@@ -30,12 +30,15 @@ const rejection = (detail: unknown = 'starting', status = 503) => Response.json(
 const advance = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 let state: 'starting' | 'ready' | 'unavailable';
 let stop: () => void;
-beforeEach(async () => {
+// The connection brings a change at once and repeats the state every few seconds.
+const start = () => startReadiness(vi.fn(), 'fixture');
+const tell = () => { acceptReadiness({ binding: 'fixture', inbox: state, findings: 'ready', analytics: 'ready' }); };
+beforeEach(() => {
   vi.useFakeTimers();
   state = 'starting';
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: state, findings: 'ready', analytics: 'ready' })));
-  stop = startReadiness(vi.fn());
-  await advance();
+  stop = start();
+  tell();
+  setInterval(tell, 1000);
 });
 afterEach(() => { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
@@ -116,7 +119,7 @@ it.each(paths)('cancels the queued %s on a session change', async path => {
   await advance();
   stop();
   state = 'ready';
-  stop = startReadiness(vi.fn());
+  stop = start();
   await advance(10000);
   expect(x.send).not.toHaveBeenCalled();
   expect(x.fail).toHaveBeenCalledOnce();
@@ -130,7 +133,7 @@ it.each(['aborted', 'unavailable', 'replaced'])('cancels a refused write when %s
   await advance();
   if (kind === 'aborted') controller.abort();
   if (kind === 'unavailable') state = 'unavailable';
-  if (kind === 'replaced') stop = startReadiness(vi.fn());
+  if (kind === 'replaced') stop = start();
   await advance(1000);
   state = 'ready';
   await advance(5000);
@@ -191,17 +194,4 @@ it('does not replace unavailability with an older refusal or dispatch after reco
   await advance(3000);
   expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ reason: 'unavailable' }));
   expect(send).toHaveBeenCalledOnce();
-});
-
-it('does not miss a held command at the earliest discovery jitter', async () => {
-  const random = vi.spyOn(Math, 'random').mockReturnValue(0);
-  try {
-    const x = command('retry');
-    await advance(15000);
-    expect(x.send).not.toHaveBeenCalled();
-    state = 'ready';
-    await advance(1000);
-    expect(x.send).toHaveBeenCalledOnce();
-    expect(x.ok).toHaveBeenCalledOnce();
-  } finally { random.mockRestore(); }
 });

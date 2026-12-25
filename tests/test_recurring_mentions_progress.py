@@ -793,7 +793,8 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
     with execution_http_client(x, app=sample_app()):
         actor = x.http_policy().identity
         binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id=ACCOUNT,
-            principal_id=actor.principal_id, capabilities=["analytics.heads", "report.progress"], report=object())
+            principal_id=actor.principal_id, capabilities=["analytics.heads", "report.progress"], report=object(),
+            connection_id="page")
         scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=projections))
         socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={},
             app=SimpleNamespace(state=SimpleNamespace(analytics_scheduler=scheduler,
@@ -820,13 +821,15 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         async def discard(*args):
             pass
 
-        async def ready(account, last):
+        async def ready(account, last, opening=False):
             return dict(inbox="pending", findings="ready", analytics="ready")
 
         binding.model = None
         binding.websocket = socket
         binding.report = ProgressStream(socket.state.progress_reader, deliver, clock=lambda: 0)
-        manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda account: {})
+        binding.data_revision = 0
+        manager = SimpleNamespace(send_bridge=discard, system_state_payload=lambda account: {},
+                                  bridges={binding.connection_id: binding})
         await InMemoryTransportManager.watch_startup(manager, binding, ready)
         await wait_for_test_state(lambda: sent)
         prior = socket.state.report_current

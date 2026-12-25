@@ -21,7 +21,7 @@ from app.persistence import history, retention as module
 from app.persistence.archive_export import CreatorVaultExporter
 from app.persistence.database import retention_utc_us
 from app.persistence.factory import create_canonical_repositories
-from app.persistence.history import InboxSearch, ProjectionReplayPending
+from app.persistence.history import InboxSearch, ProjectionCursorStale, ProjectionReplayPending
 from app.persistence.retention import CreatorVaultRetention
 from app.services import retention_maintenance
 from app.services.derived_deletion import DerivedDeletionService
@@ -496,11 +496,16 @@ async def test_a_start_opens_the_inbox_first_and_analytics_after_a_complete_swee
         while main.analytics_source.storage_state is None and time.monotonic() < limit:
             time.sleep(.01)
         inbox = main.bridge_store.require(ACCOUNT).projection
-        sweeps.append((
-            [item["message_id"] for chat_id in ("due", "kept", "other")
-             for item in inbox.message_rows(ACCOUNT, chat_id, before=None, limit=3)[0]],
-            inbox.window_snapshot(ACCOUNT)["projection"]["status"],
-            main.analytics_source.readiness(), owner.start_default_analytics_runtime.await_count))
+        while True:
+            try:
+                shown = ([item["message_id"] for chat_id in ("due", "kept", "other")
+                          for item in inbox.message_rows(ACCOUNT, chat_id, before=None, limit=3)[0]],
+                         inbox.window_snapshot(ACCOUNT)["projection"]["status"])
+                break
+            except ProjectionCursorStale:
+                # As on a page, a read that the replay overtakes is taken again.
+                assert time.monotonic() < limit
+        sweeps.append((*shown, main.analytics_source.readiness(), owner.start_default_analytics_runtime.await_count))
         if len(sweeps) == 1:
             raise OSError("synthetic")
         if len(sweeps) < 4:

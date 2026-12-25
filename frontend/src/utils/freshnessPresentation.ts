@@ -43,6 +43,8 @@ const paused: Record<string, FreshnessPresentation> = {
 };
 export const collectionRestriction = (reason: 'capture_off' | 'user_paused'): FreshnessPresentation => paused[reason]!;
 const unknown: FreshnessPresentation = { label: 'Catching up', title: 'Catching up', sentence: 'New messages appear here as the app catches up.', icon: 'ring', tone: 'unknown' };
+/** A header without a status. Its region keeps the size. */
+export const noStatus: FreshnessPresentation = { label: '', title: '', sentence: '', icon: 'ring', tone: 'unknown' };
 const behind: Record<string, string> = {
   awaiting_check: 'A check is scheduled and starts automatically.',
   daily_cap: 'Today’s checks are used up. The next check runs tomorrow.',

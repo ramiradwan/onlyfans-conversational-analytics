@@ -17,12 +17,14 @@ from fastapi import (
 from pydantic import ValidationError
 
 from app.bootstrap import bridge_store, transport_manager
-from app.api.activation import admit_bridge_socket
+from app.api.activation import admit_companion_socket
 from app.api.security import bridge_binding, connection_runtime_policy
 from app.core.config import settings
+from app.core.readiness import listeners as readiness_listeners
 from app.persistence import sqlite_api as sqlite3
 from app.protocol import (
     AGENT_TO_BRAIN_ADAPTER,
+    BRAIN_TO_BRIDGE_ADAPTER,
     BRIDGE_TO_BRAIN_ADAPTER,
     MAX_SNAPSHOT_FRAME_BYTES,
 )
@@ -41,8 +43,10 @@ from app.transport.manager import (
     AuthenticationError,
     AuthorizationError,
     BridgeBinding,
+    InMemoryTransportManager,
     ProgressStream,
     agent_authorization,
+    frame_text,
     utc_now,
 )
 
@@ -58,6 +62,8 @@ AGENT_TYPES = {
     "config.applied",
     "command.result",
 }
+# A page takes a connection for lost after ten seconds without a message.
+STATE_REPEAT_SECONDS = 5
 BRIDGE_TYPES = {"bridge.hello", "state.resync", "inbox.search", "report.watch"}
 KNOWN_SERVER_TYPES = {
     "inbox.result", "report.progress",
@@ -113,6 +119,11 @@ def _classify_validation_error(
     return "validation_failed", message_id, "Message failed protocol v2 validation"
 
 
+async def _tell_page(websocket: WebSocket, message_type: str, payload: dict[str, Any], correlation_id=None) -> None:
+    """Send a frame that needs no open store."""
+    await websocket.send_text(frame_text(BRAIN_TO_BRIDGE_ADAPTER, message_type, payload, correlation_id))
+
+
 async def _protocol_error(
     websocket: WebSocket,
     role: Literal["agent", "bridge"],
@@ -131,7 +142,7 @@ async def _protocol_error(
         "detail": detail,
     }
     try:
-        sender = transport_manager.send_agent if role == "agent" else transport_manager.send_bridge
+        sender = transport_manager.send_agent if role == "agent" else _tell_page
         await sender(websocket, "protocol.error", payload, correlation_id=related_message_id)
     finally:
         if fatal:
@@ -688,6 +699,58 @@ def _guard_pairing_reader(websocket, binding):
             websocket.state.publication_path = settings.analytics_projection_database_path
 
 
+async def _await_inbox(websocket: WebSocket, account_id: str, marker: str | None, admitted) -> None:
+    """Return when the inbox is open. Until then the page only gets the state of the start, from memory.
+
+    The state goes out when it changes, and again after `STATE_REPEAT_SECONDS` without a change.
+    """
+    changed, refusing, told, repeat_at = asyncio.Event(), None, None, None
+    loop = asyncio.get_running_loop()
+    entry = loop, changed
+
+    async def tell(states):
+        if marker:
+            await _tell_page(websocket, "system.state", {
+                "creator_account_id": account_id, "processing_mode": "processing_snapshot", "readiness": "degraded",
+                "updated_at": utc_now().isoformat(), "detail": None, "startup": dict(states, binding=marker),
+            })
+
+    async def refuse():
+        while True:
+            document = _safe_document(await websocket.receive_text()) or {}
+            await _protocol_error(websocket, "bridge", code="pre_handshake",
+                                  related_message_id=_safe_uuid(document.get("message_id")),
+                                  detail="The inbox is not open", fatal=False, retryable=True)
+
+    readiness_listeners.add(entry)
+    try:
+        while True:
+            changed.clear()
+            states = await websocket.app.state.store_readiness(account_id, opening=True)
+            if states["inbox"] == "ready":
+                break
+            if states != told:
+                await tell(states)
+                told, repeat_at = states, loop.time() + STATE_REPEAT_SECONDS
+            if refusing is None:
+                refusing = asyncio.create_task(refuse())
+                refusing.add_done_callback(lambda _: changed.set())
+            try:
+                async with asyncio.timeout_at(repeat_at):
+                    await changed.wait()
+            except TimeoutError:
+                told = None
+            if refusing.done():
+                return await refusing
+            await asyncio.to_thread(admitted)
+    finally:
+        readiness_listeners.discard(entry)
+        if refusing is not None:
+            refusing.cancel()
+            await asyncio.gather(refusing, return_exceptions=True)
+    await tell(states)
+
+
 async def _bridge_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     binding: BridgeBinding | None = None
@@ -783,7 +846,8 @@ async def _bridge_socket(websocket: WebSocket) -> None:
 
                 parent_session_id = await asyncio.to_thread(desktop_session)
                 websocket.state.desktop_session_is_open = lambda: native.store.desktop_session_is_open(parent_session_id)
-            principal_id, account_id = transport_manager.authenticate(
+            # The class needs no open store.
+            principal_id, account_id = InMemoryTransportManager.authenticate(
                 hello.payload.auth_ticket,
                 hello.payload.requested_creator_account_id,
                 role="bridge",
@@ -791,11 +855,34 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 parent_session_id=parent_session_id,
             )
             marker = None
-            if "bridge.lifetime" in hello.payload.capabilities:
-                identity = (await asyncio.to_thread(connection_runtime_policy, websocket)).identity
-                if not identity or identity.principal_id != principal_id or identity.creator_account_id != account_id:
+
+            def admitted():
+                if native is not None:
+                    desktop_session()
+                if "bridge.lifetime" not in hello.payload.capabilities:
+                    return None
+                identity = connection_runtime_policy(websocket).identity
+                if (not identity or identity.principal_id != principal_id or identity.creator_account_id != account_id
+                        or marker not in (None, bridge_binding(identity))):
                     raise AuthenticationError("Session changed")
-                marker = bridge_binding(identity)
+                return bridge_binding(identity)
+
+            marker = await asyncio.to_thread(admitted)
+            if ("inbox.window" in hello.payload.capabilities and not marker
+                    or hello.payload.window and "inbox.window" not in hello.payload.capabilities):
+                await websocket.close(code=1008)
+                return
+            connection_id = uuid4()
+            await _tell_page(websocket, "bridge.session", {
+                "connection_id": str(connection_id),
+                **({"binding": marker} if marker else {}),
+                "bridge_session_id": str(hello.payload.bridge_session_id),
+                "creator_account_id": account_id,
+                "negotiated_protocol_version": "2",
+                "server_version": settings.version,
+            }, hello.message_id)
+            await _await_inbox(websocket, account_id, marker if "startup.ready" in hello.payload.capabilities else None,
+                               admitted)
         except (AuthenticationError, HTTPException):
             await _protocol_error(
                 websocket,
@@ -806,10 +893,6 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 fatal=True,
             )
             return
-        if ("inbox.window" in hello.payload.capabilities and not marker
-                or hello.payload.window and "inbox.window" not in hello.payload.capabilities):
-            await websocket.close(code=1008)
-            return
         binding = await transport_manager.bind_bridge(
             websocket,
             principal_id=principal_id,
@@ -817,28 +900,16 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             bridge_session_id=hello.payload.bridge_session_id,
             capabilities=hello.payload.capabilities,
             parent_session_id=parent_session_id,
+            connection_id=connection_id,
         )
         binding.marker = marker
         if hello.payload.window:
             binding.window = hello.payload.window.model_dump(exclude={"shown"})
             binding.shown = hello.payload.window.shown
         _guard_pairing_reader(websocket, binding)
-        await transport_manager.send_bridge(
-            websocket,
-            "bridge.session",
-            {
-                "connection_id": str(binding.connection_id),
-                **({"binding": marker} if marker else {}),
-                "bridge_session_id": str(binding.bridge_session_id),
-                "creator_account_id": account_id,
-                "negotiated_protocol_version": "2",
-                "server_version": settings.version,
-            },
-            correlation_id=hello.message_id,
-        )
         # The list needs only the inbox. The startup states can wait for an answer about the analysis.
         if bridge_store.readiness(account_id) == "ready":
-            await transport_manager.send_snapshot(binding)
+            await transport_manager.send_snapshot(binding, again=False)
         if marker and "startup.ready" in binding.capabilities:
             await transport_manager.watch_startup(binding, websocket.app.state.store_readiness)
         await transport_manager.watch_companion(binding, baseline=True)
@@ -947,7 +1018,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
 
 @router.websocket("/ws/agent", name="agentWebSocket")
 async def agent_websocket(websocket: WebSocket) -> None:
-    if not await admit_bridge_socket(websocket):
+    if not await admit_companion_socket(websocket):
         return
     from app.api.endpoints.companion_session import companion_session_socket
 
@@ -956,8 +1027,7 @@ async def agent_websocket(websocket: WebSocket) -> None:
 
 @router.websocket("/ws/bridge", name="bridgeWebSocket")
 async def bridge_websocket(websocket: WebSocket) -> None:
-    if await admit_bridge_socket(websocket):
-        await _bridge_socket(websocket)
+    await _bridge_socket(websocket)
 
 
 async def close_locked_desktop_views(store) -> None:

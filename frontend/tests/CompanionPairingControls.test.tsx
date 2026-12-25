@@ -1,4 +1,4 @@
-import { startReadiness } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -522,8 +522,7 @@ describe('companion pairing controls', () => {
 });
 
 it('shows inbox unavailability when disconnect cannot be admitted', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   const pin = { ...awaiting, state: 'admitted' as const, version: 4, comparison_code: null };
   const request = vi.fn(async () => Response.json({ detail: 'storage_unavailable' }, { status: 503 }));
   try {

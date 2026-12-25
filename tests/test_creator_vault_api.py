@@ -243,6 +243,7 @@ def test_durable_history_startup_gates_allow_shell_before_checks(tmp_path, failu
                AUTH_DATABASE_PATH=str(tmp_path / "auth.sqlite3"),
                SECURITY_SIGNING_SECRET="synthetic-test-signing-secret-for-startup-readiness")
     script = r"""
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -446,10 +447,28 @@ def wait_status(client, path, status, detail=None):
         sleep(.05)
     raise AssertionError((path, response.status_code, response.text))
 
-def bridge_denied(client):
+def fixture(name):
+    return json.loads(Path(f'shared/fixtures/protocol/v2/{name}.json').read_text(encoding='utf-8'))
+
+def bridge_waits(client, inbox='starting'):
+    with client.websocket_connect('/ws/bridge') as socket:
+        hello = fixture('bridge.hello')
+        hello['payload']['capabilities'].extend(['bridge.lifetime', 'startup.ready'])
+        socket.send_json(hello)
+        session, state = socket.receive_json(), socket.receive_json()
+        assert session['type'] == 'bridge.session', session
+        assert state['payload']['startup']['inbox'] == inbox, state
+        resync = fixture('state.resync')
+        resync['payload'].update(connection_id=session['payload']['connection_id'], creator_account_id=DEV_ACCOUNT_ID,
+                                 bridge_session_id=hello['payload']['bridge_session_id'])
+        socket.send_json(resync)
+        while (answer := socket.receive_json())['type'] == 'system.state':
+            pass
+        assert (answer['type'], answer['payload']['code']) == ('protocol.error', 'pre_handshake'), answer
+        assert answer['correlation_id'] == resync['message_id']
     try:
-        with client.websocket_connect('/ws/bridge'):
-            raise AssertionError('unverified bridge opened')
+        with client.websocket_connect('/ws/agent'):
+            raise AssertionError('the companion connected before the inbox opened')
     except WebSocketDenialResponse as error:
         assert error.status_code == 503
 
@@ -473,12 +492,12 @@ with TestClient(app) as client:
         readiness(client, 'starting', 'starting')
         assert client.get(canonical_url).json()['detail'] == 'starting'
         assert client.get(bridge_url).status_code == 503
-        bridge_denied(client)
+        bridge_waits(client)
         release['canonical'].set()
         if failure == 'canonical':
             wait_status(client, canonical_url, 503, 'storage_unavailable')
             readiness(client, 'unavailable', 'unavailable')
-            bridge_denied(client)
+            bridge_waits(client, 'unavailable')
         elif failure == 'pending_lookup':
             wait_readiness(client, 'unavailable', 'unavailable')
             assert client.get(canonical_url).status_code == 200, 'pending lookup closed canonical reads'
@@ -501,19 +520,19 @@ with TestClient(app) as client:
             wait_status(client, canonical_url, 200)
             assert client.get('/').status_code == 200
             assert client.get(bridge_url).json()['detail'] == 'starting'
-            bridge_denied(client)
+            bridge_waits(client)
             release['bridge'].set()
             if failure == 'bridge':
                 wait_status(client, bridge_url, 503, 'projection_unavailable')
                 assert analytics_entered.wait(5)
                 readiness(client, 'unavailable', 'starting')
-                bridge_denied(client)
+                bridge_waits(client, 'unavailable')
             else:
                 if failure == 'manager':
                     assert manager_entered.wait(5)
                     assert client.get(bridge_url).json() == {'detail': 'starting'}, 'inbox opened during manager startup'
                     assert client.get(readiness_url).json()['inbox'] == 'starting'
-                    bridge_denied(client)
+                    bridge_waits(client)
                     manager_release.set()
                 wait_status(client, bridge_url, 404)
                 assert analytics_entered.wait(5)

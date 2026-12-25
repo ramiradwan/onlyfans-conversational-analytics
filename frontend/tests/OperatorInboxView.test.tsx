@@ -20,7 +20,8 @@ import type {
   StateSnapshotPayload,
 } from '../src/protocol';
 import type { MessageApi } from '../src/services/messageApi';
-import { acceptReadiness, checkConnectionReadiness, recheck, startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, connectionLost, recheck, startReadiness } from '../src/services/startupReadiness';
+import { startWith } from './programFixture';
 import { createBridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import OperatorInboxView from '../src/views/OperatorInboxView';
@@ -1455,7 +1456,6 @@ it.each([false, true])('keeps loaded fan pages and scroll when the publication c
   let stop: (() => void) | undefined;
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST') return f.evidence(init);
-    if (url.endsWith('/startup/readiness')) return Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' });
     const publication = f.analyticsStore.getState().publication!;
     const second = url.includes('row_cursor=');
     const spelling = publication === next ? 'MORE' : 'More';
@@ -1474,7 +1474,7 @@ it.each([false, true])('keeps loaded fan pages and scroll when the publication c
     const pane = container.querySelector('[data-reserved-region="conversation-subjects-content"]')!;
     pane.scrollTop = 67;
     if (hidden) {
-      await act(async () => { stop = startReadiness(vi.fn()); });
+      act(() => { stop = startWith(); });
       act(() => recheck('inbox', 'starting'));
       const grid = pane.closest('[aria-busy="true"]')!;
       expect(getComputedStyle(grid).display).not.toBe('none');
@@ -1503,11 +1503,9 @@ function narrowInbox() {
 it('hides fan rows without moving focus from the back button while reopening', async () => {
   const f = await reviewedSubjectsFixture();
   narrowInbox();
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/startup/readiness')
-    ? Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' }) : Response.json(f.saved)));
-  const stop = startReadiness(vi.fn());
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(f.saved)));
+  const stop = startWith();
   try {
-    await act(async () => {});
     f.analyticsStore.setState({ publication: f.publication });
     f.render();
     fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
@@ -1625,8 +1623,7 @@ it.each(['before', 'after'])('lets the expiry of the shown report count only %s 
 });
 
 it('keeps focus on a conversation without announcing a stale unread count', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     const store = createBridgeTransportStore();
     store.bindAccount(ACCOUNT_ID);
@@ -1644,8 +1641,7 @@ it('keeps focus on a conversation without announcing a stale unread count', asyn
 });
 
 it.each(['fatal', 'unavailable'])('prioritizes %s over startup and moves focus outside the grid', async mode => {
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ inbox: 'ready', findings: 'ready', analytics: 'ready' })));
-  const stop = startReadiness(vi.fn());
+  const stop = startWith();
   try {
     const store = createBridgeTransportStore();
     store.bindAccount(ACCOUNT_ID);
@@ -1751,8 +1747,7 @@ async function removalFixture() {
   f.saved.conversations = ['alice', 'alice-second'];
   f.store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null), conversation('carol', 'Carol', AS_OF, null)]));
   const read = vi.fn((): Response | Promise<Response> => Response.json(f.saved));
-  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url.includes('/startup/readiness')
-    ? new Promise<Response>(() => {}) : init?.method === 'POST' ? f.evidence(init) : read());
+  vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => init?.method === 'POST' ? f.evidence(init) : read());
   const stop = startReadiness(vi.fn(), 'scope');
   let analytics: 'ready' | 'starting' = 'ready';
   const report = (findings: 'ready' | 'starting', removed?: Record<string, number>, markers?: { metrics: string; findings: string }) => act(() => {
@@ -1853,7 +1848,7 @@ it.each([
 ])('after a lost connection, %s keep an open subject: %s', async (_case, kept, frame) => {
   const f = await removalFixture();
   try {
-    act(() => checkConnectionReadiness({ metrics: '1', findings: '1' }));
+    act(() => connectionLost({ metrics: '1', findings: '1' }));
     const shown = document.body.innerHTML;
     frame(f);
     if (kept) expect(document.body.innerHTML).toBe(shown);
@@ -1900,6 +1895,19 @@ it('clears an open subject when the next read of the list is refused', async () 
     await f.back();
   } finally { f.dispose(); }
 });
+
+it.each([[undefined, 'Quit the app from its tray icon, then open it to try again.'], [true, 'The app keeps trying.']] as const)(
+  'asks for a restart on the fan card only when the program does not try again, retrying %s', async (retrying, words) => {
+    const f = await reviewedSubjectsFixture();
+    vi.stubGlobal('fetch', async () => Response.json(f.saved));
+    const stop = startWith({ findings: 'unavailable', retrying });
+    try {
+      renderInbox(f.store, apiFor({ alice: page('alice', []) }), true);
+      expect((await screen.findByText(words)).closest('[role="status"]')).toBeTruthy();
+      act(() => stop.push({ retrying: undefined }));
+      expect(screen.queryByText(words)).toBeNull();
+    } finally { stop(); f.dispose(); }
+  });
 
 it('names the fan’s subjects, not a report, and keeps trying by itself when the card can’t open them', async () => {
   const f = await reviewedSubjectsFixture();

@@ -4,6 +4,8 @@
 
 Agent transport amendment: [ADR 0024](0024-authenticated-companion-sessions.md) moves Agent configuration, authentication and storage operations into the authenticated companion session. References below to Agent HTTP transport are superseded by the [session transport contract](../companion-session-transport.md).
 
+Startup amendment: Brain accepts a Bridge connection before its inbox is open. Until then it sends only `bridge.session` and `system.state`, and answers every other message with a retryable `protocol.error`. The initial `state.snapshot` follows the `system.state` that reports the open inbox. See [source verification](../analytics/read-verification.md#source-changes).
+
 ## Context and problem statement
 
 The protocol needs one normative answer to “who may send this message, to whom, and what happens if it is lost or invalid?” Mixed unions and generic forwarding make routing semantics implicit and permit role-confused messages to reach handlers. Role-specific contracts make direction, ownership, and recovery behavior explicit.

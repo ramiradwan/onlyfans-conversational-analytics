@@ -408,7 +408,10 @@ class StartupPayload(StrictModel):
     binding: NonEmptyString
     inbox: Literal["ready", "starting", "unavailable"]
     findings: Literal["ready", "starting", "unavailable"]
-    analytics: Literal["ready", "starting", "unavailable"]
+    # Left out while only a question to the store tells it. A page keeps the state it knew.
+    analytics: Literal["ready", "starting", "unavailable"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Analytics or the report is unavailable, and the program tries again by itself.
+    retrying: bool = Field(default=False, exclude_if=lambda value: not value)
     # Every removal raises this number. The names stand for all removals since the report was last ready.
     # Without them, a new number can concern any conversation.
     removals: NonNegativeInt = 0

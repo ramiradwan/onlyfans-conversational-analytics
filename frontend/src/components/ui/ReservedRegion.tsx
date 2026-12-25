@@ -6,7 +6,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import { RevealGroup } from './RevealGroup';
 import { SettingsSectionSkeleton } from './Skeletons';
 import { VisuallyHidden } from './VisuallyHidden';
-import { quitAndOpen } from '../../services/startupCopy';
+import { isFailure, quitAndOpen } from '../../services/startupCopy';
 import { componentTokens } from '../../theme';
 
 const sizes = componentTokens.reserved;
@@ -66,6 +66,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
 }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const popover = useId();
+  const failed = Boolean(status && isFailure(status));
   const unavailable = status?.endsWith(quitAndOpen);
   const title = unavailable && id === 'inbox-notice' ? 'Restart the app to open your inbox.'
     : status?.replace(' ' + quitAndOpen, '') || notice?.title;
@@ -101,7 +102,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
   return <ReservedRegion id={id} size={{ xs: sizes.notice.narrow, sm: sizes.notice.wide }} grow sx={{ containerType: 'inline-size' }}>
     {/* Measure the text between the icon and the details action. */}
     <Box ref={probe} aria-hidden sx={{ ...probeStyle,
-      insetInlineStart: unavailable || (notice && notice.severity !== 'info') ? 'calc(1rem + 4px)' : 0,
+      insetInlineStart: failed || (notice && notice.severity !== 'info') ? 'calc(1rem + 4px)' : 0,
       insetInlineEnd: body || notice?.details ? '3.25rem' : 0,
     }}>
       <Typography variant="body2" data-fit-text={title} sx={{ lineHeight: '1.25rem', overflowWrap: 'anywhere' }} />
@@ -112,7 +113,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
         alignItems: 'center', columnGap: details ? 1 : 0, height: '1.25rem', '@container (max-width: 15rem)': { height: '2.5rem' } }}>
       <Box role="status" aria-live="polite" aria-atomic="true" sx={{ gridArea: '1 / 1', display: 'flex', height: '100%', alignItems: 'center', minWidth: 0, gap: 0.5 }}>
         {status ? <>
-          {unavailable && <ErrorOutlineOutlined color="warning" aria-hidden sx={{ fontSize: '1rem' }} />}
+          {failed && <ErrorOutlineOutlined color="warning" aria-hidden sx={{ fontSize: '1rem' }} />}
           {compact && <VisuallyHidden>{status}</VisuallyHidden>}
           {visibleTitle}
         </> : notice?.severity === 'info' && <>
