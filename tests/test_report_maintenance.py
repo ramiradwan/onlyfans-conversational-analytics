@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import shutil
+from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.analytics.database import GENERATION_RETIREMENT_CACHE_KIB
 from app.analytics.factory import create_analytics_stores
 from app.analytics.nlp_canonical_execution import CanonicalFindingsExecution
 from app.analytics.nlp_contribution_sources import ContributionSourceGuard
@@ -25,8 +27,9 @@ from app.analytics.query_execution import QuestionLimitExceeded
 from app.models.knowledge_contributions import ContributionManifest, record_digest
 from app.models.text_analysis_jobs import EnrollmentIntent, ExecutionParameters
 from app.nlp import v2
-from app.nlp.profiles import artifact_closure_digest, canonical_bytes, read_profile
+from app.nlp.profiles import AnalysisProfile, Descriptor, artifact_closure_digest, canonical_bytes, read_profile
 from app.persistence import sqlite_api
+from app.persistence.committed_results import ResultReader
 from app.persistence.contributions import ContributionRepository
 from app.persistence.database import CanonicalSQLite
 from app.persistence.retention import CreatorVaultRetention
@@ -2762,6 +2765,115 @@ def test_subject_after_cut_stays_in_the_saved_publication(env, tmp_path, monkeyp
         assert client.get('/api/v1/insights/findings/recurring-mentions', params=params).json() == report
 
 
+@pytest.fixture
+def profile_checks(monkeypatch):
+    """Count the profile validations and the descriptor digests."""
+    counts = Counter()
+    validate, digest = AnalysisProfile.model_validate_json.__func__, Descriptor.identity_digest
+
+    def validated(cls, *args, **kwargs):
+        counts['validated'] += 1
+        return validate(cls, *args, **kwargs)
+
+    def digested(self):
+        counts['digested'] += 1
+        return digest(self)
+
+    monkeypatch.setattr(AnalysisProfile, 'model_validate_json', classmethod(validated))
+    monkeypatch.setattr(Descriptor, 'identity_digest', digested)
+    return counts
+
+
+# The selection and the saved results each name one profile document. A result document also names its component.
+@pytest.mark.parametrize('size', [2, 66])
+def test_a_rebuild_checks_each_profile_document_once(env, profile_checks, size):
+    x = env(messages=[('chat-a', f'm{index}', 'fan-1', 'echo', 1, 'inbound', False) for index in range(size)])
+    drain(x)
+    profile_checks.clear()
+    result = x.maintenance.run(ACCOUNT)
+    assert (result.outcome, result.reconstructed, result.sources) == ('applied', True, size)
+    assert profile_checks == {'validated': 2, 'digested': 3}
+
+
+@pytest.mark.parametrize('size', [2, 66])
+def test_a_saved_view_checks_its_profile_document_once(contribution_data, profile_checks, size):
+    from app.analytics import nlp_literals
+    from app.analytics.nlp_recovery import _binding
+    from app.persistence.findings_selection import select_in
+    from tests.test_recurring_mentions_preview import mentions_only
+
+    f, repository, template, _, joint, _, policy = contribution_data
+    profile = mentions_only(joint)
+    template = template.model_copy(update={'algorithm_profile_sha256': profile.identity_digest()})
+    sources = [(f'm{index}', 'chat-a') for index in range(size)]
+    with repository.database.transaction() as db:
+        db.execute('DELETE FROM account_messages WHERE creator_account_id=?', (ACCOUNT,))
+        _insert_chat(db, f.clock.now, 'chat-a', 'fan-1')
+        for index, (message, chat) in enumerate(sources):
+            _insert_message(db, f.clock.now, index, chat, message, 'fan-1', 'echo', 1, 'inbound', False)
+        advance(db)
+    refs, _ = _scale_seal(repository, template, profile, policy, f.source, sources, members_per_seal=22)
+    assert len(refs) == (1 if size == 2 else 3)
+    with repository.database.transaction() as db:
+        select_in(db, template.installation_id, ACCOUNT, profile.identity_digest(), intent=str(uuid4()),
+                  binding=_binding(refs, None, nlp_literals._POLICY_BYTES, template.organization_id))
+    maintenance = ReportMaintenance(repository.database, Lifecycle(f.stores.projections),
+                                    clock=lambda: f.clock.now.timestamp())
+    profile_checks.clear()
+    result = maintenance.run(ACCOUNT)
+    assert (result.outcome, result.reconstructed, result.findings) == ('applied', True, size)
+    assert profile_checks == {'validated': 1, 'digested': 2}
+
+
+def test_a_changed_profile_document_is_checked_again(env):
+    x = env(messages=MESSAGES[:2])
+    drain(x)
+    with x.repository.database.transaction() as db:
+        first, second = (row[0] for row in db.execute('SELECT contribution_id FROM knowledge_seals'))
+        reader = ResultReader(db)
+        checked = reader.locate(first).proof.checked
+        assert reader.locate(second).proof.checked is checked
+        db.execute("CREATE TEMP VIEW knowledge_result_profiles AS SELECT digest,CAST(document||' ' AS BLOB) AS document "
+                   'FROM main.knowledge_result_profiles')
+        assert (reader.locate(second).error, reader.locate(second).proof) == ('knowledge_profile_corrupt', None)
+        db.execute('DROP VIEW temp.knowledge_result_profiles')
+        assert reader.locate(second).proof.checked is checked
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_report_write_returns_its_cache(env, monkeypatch, fails):
+    x = env()
+    drain(x)
+    database, sizes = x.f.stores.database, []
+    transaction, insert = database.transaction, ReportMaintenance._insert
+
+    def cache_size(db):
+        sizes.append(db.execute('PRAGMA cache_size').fetchone()[0])
+
+    @contextmanager
+    def observed(*args, **kwargs):
+        with transaction(*args, **kwargs) as db:
+            cache_size(db)
+            try:
+                yield db
+            finally:
+                cache_size(db)
+
+    def inserted(db, *args):
+        cache_size(db)
+        insert(db, *args)
+        if fails:
+            raise RuntimeError('failed write')
+
+    monkeypatch.setattr(database, 'transaction', observed)
+    monkeypatch.setattr(ReportMaintenance, '_insert', staticmethod(inserted))
+    with pytest.raises(RuntimeError, match='failed write') if fails else nullcontext():
+        assert x.maintenance.run(ACCOUNT).outcome == 'applied'
+    before, during, after = sizes
+    assert during == -GENERATION_RETIREMENT_CACHE_KIB
+    assert before == after != during
+
+
 def test_reconstruction_source_chunks_do_not_eagerly_read_the_snapshot():
     from app.analytics.nlp_report_maintenance import _chunks
 
@@ -2833,7 +2945,7 @@ def test_report_admission_rejects_an_extra_committed_child_or_record_byte(tmp_pa
         assert db.execute('SELECT value FROM analytics_capacity WHERE name=?', ('record_bytes',)).fetchone()[0] == v2.MAX_RECORD_BYTES
 
 
-def _scale_seal(repository, template, profile, policy, source, sources, *, mentions_per_result=1):
+def _scale_seal(repository, template, profile, policy, source, sources, *, mentions_per_result=1, members_per_seal=2_000):
     """Write sealed rows directly. The report rebuild under test validates every one of them."""
     import zlib
 
@@ -2855,11 +2967,11 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
         db.execute('DROP TRIGGER knowledge_seal_proof')
         db.execute('DROP TRIGGER knowledge_result_proof')
         insert_compact_row(db, 'knowledge_result_profiles', dict(digest=profile_digest, document=profile_bytes))
-    for chunk in range(0, len(sources), 2_000):
+    for chunk in range(0, len(sources), members_per_seal):
         with repository.database.transaction() as db:
             messages = []
-            for page in range(chunk, min(chunk + 2_000, len(sources)), 64):
-                locations = sources[page:min(page + 64, chunk + 2_000)]
+            for page in range(chunk, min(chunk + members_per_seal, len(sources)), 64):
+                locations = sources[page:min(page + 64, chunk + members_per_seal)]
                 live, _ = ReportMaintenance._live_sources(db, ACCOUNT, locations, _scale_seed_budget())
                 messages.extend(live[message] for message, _ in locations)
             members = [SourceMemberSpec(ordinal=i, location=message.location.model_dump(), source=source_binding(message),

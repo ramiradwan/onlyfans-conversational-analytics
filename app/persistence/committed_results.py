@@ -14,10 +14,10 @@ from app.models.knowledge_contributions import (
     inventory_digest, members_digest, record_digest,
 )
 from app.nlp import v2
-from app.nlp.profiles import AnalysisProfile, canonical_bytes, read_profile
+from app.nlp.profiles import CheckedProfile, canonical_bytes
 from app.persistence.database import _checked_durable_capacity
 from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
-from app.persistence.seal_integrity import SealDigestInput, SealMember, seal_digest, verify_profile
+from app.persistence.seal_integrity import SealDigestInput, SealMember, check_profile, seal_digest
 
 MAX_MEMBERS = 4096
 _JOB_FIELDS = ('job_id', 'state', 'contribution_id', 'creator_account_id', 'installation_id',
@@ -87,7 +87,7 @@ class CompactProof:
     seal: SealDigestInput
     manifest: ContributionManifest
     spec: JobSpec
-    profile: AnalysisProfile
+    checked: CheckedProfile
     sources: tuple
 
 
@@ -128,6 +128,7 @@ class ResultReader:
     def __init__(self, db):
         self.db = db
         self._catalog_version = None
+        self._profiles = {}
 
     def locate(self, identifier, *, by_job=False, budget=None):
         column = 'job_id' if by_job else 'contribution_id'
@@ -215,7 +216,10 @@ class ResultReader:
         try:
             if stored is None or type(stored[0]) is not bytes:
                 raise ValueError()
-            profile = verify_profile(stored[0], seal.profile_sha256)
+            document, checked = self._profiles.get(seal.profile_sha256, (None, None))
+            if document != stored[0]:
+                checked = check_profile(stored[0], seal.profile_sha256)
+                self._profiles[seal.profile_sha256] = stored[0], checked
         except (ValueError, TypeError, RecursionError, OverflowError):
             raise ValueError('knowledge_profile_corrupt') from None
         try:
@@ -229,7 +233,7 @@ class ResultReader:
         _check((spec.creator_account_id, spec.installation_id, spec.organization_id) ==
                (seal.creator_account_id, seal.installation_id, seal.organization_id), 'knowledge_scope_invalid')
         _check(spec.algorithm_profile_sha256 == seal.profile_sha256, 'knowledge_profile_corrupt')
-        return CompactProof(seal, manifest, spec, profile, tuple(rows))
+        return CompactProof(seal, manifest, spec, checked, tuple(rows))
 
     @staticmethod
     def _capture(origin, rows):
@@ -367,12 +371,16 @@ class SealedMember:
 @dataclass(frozen=True, slots=True, repr=False)
 class SealedResult:
     spec: JobSpec
-    profile: AnalysisProfile
+    checked: CheckedProfile
     manifest: ContributionManifest
     members: tuple[SealedMember, ...]
     compact: bool
     created_at: float
     sealed_at: float | None
+
+    @property
+    def profile(self):
+        return self.checked.profile
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -434,14 +442,14 @@ def _compact_payload_matches(frame, identity):
     return type(frame) is bytes and 0 < len(frame) <= v2.MAX_RECORD_BYTES and sha(frame) == identity.record_sha256
 
 
-def _compact_members(rows, seal, profile, source_guard):
+def _compact_members(rows, seal, checked, source_guard):
     for row, identity in zip(rows, seal.members, strict=True):
         try:
             frame = row['payload']
             _check(row['job_id'] == seal.job_id
                    and all(row[name] == getattr(identity, name) for name in SealMember.model_fields)
                    and _compact_payload_matches(frame, identity), 'knowledge_member_corrupt')
-            record = v2.read_record(frame, profile=profile)
+            record = v2.read_record(frame, profile=checked)
             _check(json.loads(frame)['schema_version'] == 'nlp-result.v4', 'knowledge_member_corrupt')
         except (IndexError, KeyError, TypeError, ValueError):
             raise ValueError('knowledge_member_corrupt') from None
@@ -513,20 +521,17 @@ def prepare_seal(rows, *, scope, source_guard, profile_sha256=None, expected_loc
            'knowledge_job_corrupt')
     _check(origin_scope(spec) == scope and origin.scope == scope[:2], 'knowledge_scope_invalid')
     try:
-        if compact:
-            profile = origin.proof.profile
-        else:
-            profile = read_profile(rows.profile_bytes)
+        checked = origin.proof.checked if compact else CheckedProfile(rows.profile_bytes)
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise ValueError('knowledge_profile_corrupt') from None
-    digest = profile.identity_digest()
+    digest = checked.digest
     _check(digest == spec.algorithm_profile_sha256 and (profile_sha256 is None or digest == profile_sha256),
            'knowledge_profile_corrupt')
     if compact:
         seal, manifest = origin.proof.seal, origin.proof.manifest
         _check(seal.account_ref == source_guard.account_ref(seal.creator_account_id), 'knowledge_seal_corrupt')
         _check(len(rows.sources) == seal.member_count, 'knowledge_inventory_invalid')
-        members = tuple(_compact_members(rows.sources, seal, profile, source_guard))
+        members = tuple(_compact_members(rows.sources, seal, checked, source_guard))
         _check_inventory(spec, tuple(member.source for member in members))
     else:
         manifest = _legacy_header(header, job)
@@ -539,7 +544,7 @@ def prepare_seal(rows, *, scope, source_guard, profile_sha256=None, expected_loc
            'knowledge_manifest_corrupt')
     _check(expected_location is None or (len(members) == 1 and members[0].location == expected_location),
            'knowledge_inventory_invalid')
-    return SealedResult(spec, profile, manifest, members, compact, job['created_at'],
+    return SealedResult(spec, checked, manifest, members, compact, job['created_at'],
                         header['sealed_at'] if compact else job['committed_at'])
 
 
@@ -571,9 +576,9 @@ def validate_committed(rows, live, *, scope, now, source_guard, profile_sha256=N
             return CommittedValidation('superseded', 'knowledge_source_expired')
         try:
             if member.record is None:
-                record = source_guard.record(seal.profile, source, member.frame)
+                record = source_guard.record(seal.checked, source, member.frame)
             else:
-                record = source_guard.record(seal.profile, source, member.frame, resolved=member.record)
+                record = source_guard.record(seal.checked, source, member.frame, resolved=member.record)
         except ValueError:
             return CommittedValidation('invalid', 'knowledge_member_corrupt')
         records.append((record, member.identity.record_sha256))

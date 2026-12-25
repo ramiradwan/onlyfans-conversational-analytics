@@ -5,12 +5,12 @@ import hashlib
 import json
 from typing import Annotated, Literal, TypeVar
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, model_validator
 
 from app.nlp import contracts as v1
 from app.nlp.contracts import Contract, Coverage, Digest, Identifier, NlpBoundaryError, SourceBinding, Span
-from app.nlp.profiles import (AnalysisProfile, SubsetAnalysisProfile, ComponentDescriptor, Descriptor,
-                              TASK_CONTRACTS, TaskName, canonical_bytes, read_profile)
+from app.nlp.profiles import (AnalysisProfile, CheckedProfile, SubsetAnalysisProfile, ComponentDescriptor, Descriptor,
+                              TASK_CONTRACTS, TaskName, canonical_bytes, profile_digests)
 
 MAX_FRAME_BYTES = v1.MAX_FRAME_BYTES
 MAX_RECORD_BYTES = 65_536
@@ -159,9 +159,8 @@ class WorkerResponse(Contract):
     items: Annotated[tuple[WorkerItemResult, ...], Field(min_length=1, max_length=16)]
 
 
-def _validate_task(component: ComponentDescriptor, result: BoundTaskResult) -> None:
-    if (result.component_id != component.component_id or
-            result.component_sha256 != component.identity_digest()):
+def _validate_task(component: ComponentDescriptor, digest: str, result: BoundTaskResult) -> None:
+    if result.component_id != component.component_id or result.component_sha256 != digest:
         raise NlpBoundaryError("nlp_component_mismatch")
     descriptors = {task.task: task for task in component.tasks}
     payload = result.payload
@@ -245,7 +244,7 @@ def validate_response(profile: AnalysisProfile, request: WorkerRequest, frame: b
         if sum(len(task.payload.findings) for task in item.tasks) > component.max_output_findings:
             raise NlpBoundaryError("nlp_output_limit")
         for task in item.tasks:
-            _validate_task(component, task)
+            _validate_task(component, component.identity_digest(), task)
             if task.text_sha256 != original.text_sha256:
                 raise NlpBoundaryError("nlp_source_digest_mismatch")
             if task.payload.coverage.source_codepoints != len(original.text):
@@ -271,7 +270,7 @@ class EnrichmentRecord(Contract):
     tasks: Annotated[tuple[StoredTask, ...], Field(min_length=2, max_length=2)]
 
     @model_validator(mode="after")
-    def coherent(self):
+    def coherent(self, info: ValidationInfo):
         expected_profile = "nlp-profile.v3" if self.schema_version == "nlp-result.v3" else "nlp-profile.v2"
         if self.profile.schema_version != expected_profile:
             raise ValueError("record profile version mismatch")
@@ -283,10 +282,16 @@ class EnrichmentRecord(Contract):
         lengths = {task.result.payload.coverage.source_codepoints for task in self.tasks}
         if len(text_digests) != 1 or len(lengths) != 1:
             raise ValueError("record source mismatch")
+        checked = info.context
+        if type(checked) is CheckedProfile and checked.profile is self.profile:
+            digest, components = checked.digest, checked.components
+        else:
+            digest, components = profile_digests(self.profile)
         for task in self.tasks:
-            if task.source != self.source or task.profile_sha256 != self.profile.identity_digest():
+            if task.source != self.source or task.profile_sha256 != digest:
                 raise ValueError("record provenance mismatch")
-            _validate_task(self.profile.component(bindings[task.result.payload.task]), task.result)
+            component_id = bindings[task.result.payload.task]
+            _validate_task(self.profile.component(component_id), components[component_id], task.result)
         for component in self.profile.components:
             if sum(len(task.result.payload.findings) for task in self.tasks
                    if task.result.component_id == component.component_id) > component.max_output_findings:
@@ -366,27 +371,31 @@ def decode_snapshot(frame: bytes) -> EnrichmentSnapshot | SubsetEnrichmentSnapsh
     return _decode(model, frame, "snapshot", MAX_RECORD_BYTES)
 
 
-def _validated_record_profile(profile: AnalysisProfile) -> AnalysisProfile:
+def _validated_record_profile(profile: AnalysisProfile | CheckedProfile) -> CheckedProfile:
+    if type(profile) is CheckedProfile:
+        return profile
     if type(profile) not in (AnalysisProfile, SubsetAnalysisProfile):
         raise NlpBoundaryError("nlp_invalid_profile")
     try:
-        return read_profile(type(profile).model_dump_json(profile, warnings=False))
+        return CheckedProfile(type(profile).model_dump_json(profile, warnings=False))
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise NlpBoundaryError("nlp_invalid_profile") from None
 
 
-def _read_referenced_record(frame: bytes, profile: AnalysisProfile) -> EnrichmentRecord:
+def _read_referenced_record(frame: bytes, checked: CheckedProfile) -> EnrichmentRecord:
     reference = _decode(ReferencedEnrichmentRecord, frame, "record", MAX_RECORD_BYTES)
-    if profile.identity_digest() != reference.profile_sha256:
+    if checked.digest != reference.profile_sha256:
         raise NlpBoundaryError("nlp_profile_mismatch")
-    model = SubsetEnrichmentRecord if isinstance(profile, SubsetAnalysisProfile) else EnrichmentRecord
+    model = SubsetEnrichmentRecord if isinstance(checked.profile, SubsetAnalysisProfile) else EnrichmentRecord
     try:
-        return model(profile=profile, source=reference.source, analyzed_at=reference.analyzed_at, tasks=reference.tasks)
+        return model.model_validate(dict(profile=checked.profile, source=reference.source,
+                                         analyzed_at=reference.analyzed_at, tasks=reference.tasks), context=checked)
     except ValueError:
         raise NlpBoundaryError("nlp_invalid_record") from None
 
 
-def read_record(frame: bytes, *, profile: AnalysisProfile | None = None) -> v1.EnrichmentRecord | EnrichmentRecord:
+def read_record(frame: bytes, *, profile: AnalysisProfile | CheckedProfile | None = None
+                ) -> v1.EnrichmentRecord | EnrichmentRecord:
     """Read a record in its family, resolving a v4 profile reference when present."""
     if len(frame) > MAX_RECORD_BYTES:
         raise NlpBoundaryError("nlp_frame_too_large")
@@ -409,13 +418,13 @@ def read_record(frame: bytes, *, profile: AnalysisProfile | None = None) -> v1.E
 
 def encode_record(record: EnrichmentRecord, *, reference_profile: bool = False) -> bytes:
     if reference_profile:
-        profile = _validated_record_profile(record.profile)
+        checked = _validated_record_profile(record.profile)
         reference = ReferencedEnrichmentRecord(
-            schema_version="nlp-result.v4", source=record.source, profile_sha256=profile.identity_digest(),
+            schema_version="nlp-result.v4", source=record.source, profile_sha256=checked.digest,
             analyzed_at=record.analyzed_at, tasks=record.tasks,
         )
         frame = canonical_bytes(reference)
-        _read_referenced_record(frame, profile)
+        _read_referenced_record(frame, checked)
         return frame
     frame = canonical_bytes(record)
     read_record(frame)

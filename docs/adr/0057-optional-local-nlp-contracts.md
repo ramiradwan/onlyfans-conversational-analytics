@@ -150,7 +150,7 @@ The second recurring preview selection policy ranks folded subject keys and disp
 
 ### 2026-12-16 Profile references for full-analysis records
 
-`nlp-result.v4` replaces the embedded profile with its SHA-256 identity digest. One schema covers both profile families. Canonical encoding includes all defaults. Reading and writing v4 re-validate the supplied profile through its class serializer with warnings disabled. The re-validated profile supplies the canonical identity digest. Records then follow the existing v2 or v3 validation rules for their profile family.
+`nlp-result.v4` replaces the embedded profile with its SHA-256 identity digest. One schema covers both profile families. Canonical encoding includes all defaults. Reading and writing v4 re-validate the supplied profile through its class serializer with warnings disabled. The re-validated profile supplies the canonical identity digest. A report run validates each stored profile once from its bytes. It compares the stored bytes again at each use and gives the validated profile with its digests to the records. Records then follow the existing v2 or v3 validation rules for their profile family.
 
 Stored profiles have a 1,048,576-byte limit, matching contribution admission. Verification requires canonical bytes and a matching digest. The separate seal digest uses SHA-256 over the versioned `knowledge-seal.v1` tag, a zero byte, and canonical JSON for the seal metadata and ordered members. Seal timestamps use positive zero so the digest stays stable through a SQLite REAL round trip. The record digest for each member binds its stored bytes. The v4 contract and digest functions are available for later storage integration. Saved previews keep their existing formats.
 

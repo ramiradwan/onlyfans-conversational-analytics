@@ -8,7 +8,7 @@ from pydantic import AfterValidator, Field, field_validator
 
 from app.models.knowledge_contributions import Count, Fence, MemberIdentity, Name, UUIDRecord
 from app.nlp.contracts import Digest, Identifier, NlpBoundaryError
-from app.nlp.profiles import AnalysisProfile, canonical_bytes, read_profile
+from app.nlp.profiles import AnalysisProfile, CheckedProfile, canonical_bytes
 
 # Match canonical contribution profile admission.
 MAX_STORED_PROFILE_BYTES = 1_048_576
@@ -58,16 +58,20 @@ def seal_digest(seal: SealDigestInput) -> str:
     return hashlib.sha256(b"knowledge-seal.v1\0" + canonical_bytes(seal)).hexdigest()
 
 
-def verify_profile(frame: bytes, expected_sha256: str) -> AnalysisProfile:
+def check_profile(frame: bytes, expected_sha256: str) -> CheckedProfile:
     """Decode a stored profile and check its canonical bytes and identity."""
     if len(frame) > MAX_STORED_PROFILE_BYTES:
         raise NlpBoundaryError("nlp_frame_too_large")
     try:
-        profile = read_profile(frame)
+        checked = CheckedProfile(frame)
     except (ValueError, RecursionError, OverflowError):
         raise NlpBoundaryError("nlp_invalid_profile") from None
-    if frame != canonical_bytes(profile):
+    if frame != canonical_bytes(checked.profile):
         raise NlpBoundaryError("nlp_noncanonical_profile")
-    if profile.identity_digest() != expected_sha256:
+    if checked.digest != expected_sha256:
         raise NlpBoundaryError("nlp_profile_mismatch")
-    return profile
+    return checked
+
+
+def verify_profile(frame: bytes, expected_sha256: str) -> AnalysisProfile:
+    return check_profile(frame, expected_sha256).profile

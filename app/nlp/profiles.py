@@ -1,8 +1,10 @@
 """Immutable descriptors for the closed message-analysis task family."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
+from types import MappingProxyType
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -339,3 +341,20 @@ def read_profile(frame: bytes | str) -> AnalysisProfile | SubsetAnalysisProfile:
     if model is None:
         raise ValueError("unknown profile version")
     return model.model_validate_json(frame)
+
+
+def profile_digests(profile: AnalysisProfile) -> tuple[str, MappingProxyType[str, str]]:
+    return profile.identity_digest(), MappingProxyType({c.component_id: c.identity_digest() for c in profile.components})
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class CheckedProfile:
+    """A profile read from its document, with the digests that its records must name."""
+    profile: AnalysisProfile
+    digest: str
+    components: MappingProxyType[str, str]
+
+    def __init__(self, frame: bytes | str):
+        profile = read_profile(frame)
+        for name, value in zip(self.__slots__, (profile, *profile_digests(profile)), strict=True):
+            object.__setattr__(self, name, value)
