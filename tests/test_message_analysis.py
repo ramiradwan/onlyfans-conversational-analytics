@@ -25,6 +25,7 @@ from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.message_analysis import check, follow, thread as thread_module
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, message_analysis_follows
+from app.analytics.message_analysis.rows import microseconds
 from app.analytics.message_analysis.thread import MessageAnalysisFollower
 from app.analytics.opaque_refs import account_ref
 from app.core.config import settings
@@ -107,7 +108,7 @@ def small_groups(monkeypatch):
 
 @pytest.mark.parametrize(("archive", "seed"), [(False, 4), (True, 8)], ids=["thirty_days", "archive"])
 def test_random_changes_leave_the_rows_equal_to_a_new_analysis(template, tmp_path, monkeypatch, small_groups, archive, seed):
-    """Some messages can't be analyzed. They count as eligible until the analysis works again."""
+    """Some messages can't be analyzed, and at times there is no licence. Both count as eligible until the analysis works again."""
     if archive:
         world = template.copy(tmp_path / "world")
         world.random.seed(seed)
@@ -123,11 +124,13 @@ def test_random_changes_leave_the_rows_equal_to_a_new_analysis(template, tmp_pat
     for seconds in (0.1, 0):
         monkeypatch.setattr(follow, "WRITE_SECONDS", seconds)
         with world.opened():
-            for _ in range(24):
+            for step in range(24):
+                world.admitted = step % 5 != 4
                 changes.step()
                 if world.random.random() < 0.6:
                     world.follow(world.random.randrange(1, 4))
                 shown += check_nothing_removed_is_shown(world)
+        world.admitted = True
         world.follow()
         check_equal(world)
         assert value(world, "SELECT count(*) FROM message_analysis_missing WHERE failed") > 0
@@ -234,7 +237,7 @@ def test_an_older_copy_of_a_file_is_noticed(world, exchanged):
     if exchanged == "both":
         assert message_analysis_follows(world.rows, world.messages, "first")
     else:
-        assert reason(world, first) == ("absent" if exchanged == "empty_rows" else "behind")
+        assert reason(world, first) == "behind"
         assert message_analysis_follows(world.rows, world.messages, "first") is (exchanged == "empty_rows")
     with world.opened():
         while world.follow(1):
@@ -388,24 +391,24 @@ def test_a_failed_message_lowers_the_coverage_until_it_leaves_and_is_tried_again
     before = len(stored_rows(world, first))
     chat = world.pick(first, "account_chats")["chat_id"]
     old, new = (world.add_message(first, chat, sent, text="unlucky")
-                for sent in (world.now - timedelta(days=90) + timedelta(hours=3), world.now))
+                for sent in (world.now - timedelta(days=90) + timedelta(minutes=30), world.now))
     world.add_message(first, chat, world.now)
     world.follow()
     # Once when it came and once in the first round of this worker.
     assert Counter(analyzer.tried) == {old: 2, new: 2}
+    failed = "SELECT count(*) FROM message_analysis_missing WHERE failed"
+    assert value(world, failed) == 2
     with world.read(first) as values:
-        progress = values.progress()
-        assert (progress.waiting, progress.failed, progress.filling) == (0, 2, None)
-        sentiment = values.account_values(analyzer.stage).analyzers[0]
-        assert (sentiment.analyzed_sample_count, sentiment.eligible_sample_count) == (before + 1, before + 3)
+        assert samples(values) == (before + 1, before + 3)
     assert not {place_of(world, first, message) for message in (old, new)} & stored_rows(world, first).keys()
     check_equal(world)
 
-    # Past its time a failed message leaves with the others, on the same day.
-    world.now += timedelta(hours=4)
+    # Past its time a failed message leaves like any other, on the same day. Until it has left, nothing is shown.
+    world.now += timedelta(minutes=40)
+    assert value(world, "SELECT min(at) FROM message_analysis") > microseconds(world.now - timedelta(days=90))
+    assert reason(world, first) == "expired"
     world.follow()
-    with world.read(first) as values:
-        assert values.progress().failed == 1
+    assert value(world, failed) == 1
     check_equal(world)
     assert len(analyzer.tried) == 4
     world.now += timedelta(days=1)
@@ -434,10 +437,18 @@ def test_a_failed_message_that_turns_out_to_be_a_system_entry_is_forgotten(world
     check_equal(world)
 
 
+def samples(values) -> tuple[int, int]:
+    """How many messages are counted, and how many should be."""
+    return values.analyzers[0].analyzed_sample_count, values.analyzers[0].eligible_sample_count
+
+
 def test_without_a_licence_rows_are_only_removed(world):
+    """A message that isn't analyzed lowers the coverage. An account of which some part was never counted is refused."""
     first = world.accounts[0]
-    world.admitted = False
     removed = world.pick(first)
+    entries = [world.add_message(first, removed["chat_id"], world.now, text="Sample") for _ in range(2)]
+    world.follow()
+    world.admitted = False
     place = place_of(world, first, removed["message_id"])
     new = world.add_message(first, removed["chat_id"], world.now)
     world.retention.delete_message("first", removed["message_id"])
@@ -446,9 +457,23 @@ def test_without_a_licence_rows_are_only_removed(world):
     assert message_analysis_follows(world.rows, world.messages, "first")
     rows = stored_rows(world, first)
     assert place not in rows and len(rows) == before - 1
-    assert reason(world, first) == "filling"
     with world.read(first) as values:
-        assert values.progress().waiting == 1
+        assert values.counted_from == 0 and samples(values) == (before - 1, before)
+    # System entries don't count, whether they had a row or not, and also when only their chat is known to have changed.
+    entries += [world.add_message(first, removed["chat_id"], world.now, text="Sample") for _ in range(2)]
+    world.follow()
+    for index, counted in enumerate(((before - 2, before), (before - 3, before - 2))):
+        for entry in entries[index::2]:
+            world.add_message(first, removed["chat_id"], world.now, text="Sample", message_id=entry, kind="non_message_event")
+        if index:
+            world.publish(first)
+        world.follow()
+        with world.read(first) as values:
+            assert samples(values) == counted
+    world.rows.path.unlink()
+    world.open(world.folder)
+    world.follow()
+    assert reason(world, first) == "refused"
     world.admitted = True
     world.follow()
     assert place_of(world, first, new) in stored_rows(world, first)
@@ -469,23 +494,19 @@ def test_a_new_analyzer_version_replaces_the_rows_from_the_newest_on(world, monk
             rows = rows_of(world, "first", "m.analyzer_no,at")
             fresh = [row[0] for row in rows]
             assert fresh == sorted(fresh, reverse=True)
+            seen.append(fresh.count(2))
             with world.read(first) as values:
-                progress = values.progress()
-                if progress.filling is None:
-                    values.account_values(world.analyzer.stage)
-                else:
+                counted = values.counted_from
+                assert (values.creator_metrics is None) is (values.graph is None) is (counted > 0)
+                assert all(row["at"] < counted for row in rows[seen[-1]:])
+                if counted:
+                    values.require_filled(counted)
                     with pytest.raises(MessageAnalysisUnavailable, match="filling"):
-                        values.account_values(world.analyzer.stage)
-                if 0 < progress.done < total:
-                    oldest = rows[fresh.count(2) - 1]["at"]
-                    values.require_filled(oldest + 1)
-                    with pytest.raises(MessageAnalysisUnavailable, match="filling"):
-                        values.require_filled(oldest)
-            seen.append((progress.done, progress.total))
-            if progress.done == 40:
+                        values.require_filled(counted - 1)
+            if seen[-1] == 40:
                 # The next process goes on where this one stopped.
                 world.worker = world.new_worker()
-    assert (20, total) in seen and (40, total) in seen and seen[-1] == (total, total)
+    assert 20 in seen and 40 in seen and seen[-1] == total and not counted
     assert set(row[0] for row in rows_of(world, "first", "m.analyzer_no")) == {2}
     check_equal(world)
 
@@ -527,7 +548,7 @@ def test_one_account_is_removed_while_another_is_filled(world, small_groups, how
                 db.execute(f"DELETE FROM {table} WHERE creator_account_id='first'")
     assert not message_analysis_follows(world.rows, world.messages, "first")
     world.worker.step()
-    assert reason(world, world.accounts[0]) == "behind"
+    assert reason(world, world.accounts[0]) == ("behind" if how == "everything_deleted" else "absent")
     world.follow()
     assert message_analysis_follows(world.rows, world.messages, "first")
     assert not stored_rows(world, world.accounts[0])
@@ -756,10 +777,10 @@ def runtime(world, monkeypatch):
         configured.message_analysis._clock = lambda: world.now
         return configured
 
-    source = HistoryAnalyticsSource(world.history)
+    source, previous = HistoryAnalyticsSource(world.history), analytics_runtime._DEFAULT_CONFIGURATION
     yield configure
     analytics_runtime.reset_analytics_runtimes()
-    analytics_runtime._DEFAULT_CONFIGURATION = None
+    analytics_runtime._DEFAULT_CONFIGURATION = previous
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
@@ -772,6 +793,7 @@ def test_the_app_acknowledges_a_deletion_once_its_rows_are_gone(world, runtime, 
     deletions = DerivedDeletionService(operations, project_committed=None, budget_seconds=0.1,
                                        reconcile_findings=analytics_runtime.reconcile_findings_erasure)
     assert not deletions.reconcile("first")
+    deletions.budget_seconds = 2.0
     assert "first" in operations.fenced_accounts() and place in stored_rows(world)
 
     async def run():
@@ -807,7 +829,7 @@ def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyz
     new = world.add_message(first, message["chat_id"], world.now)
     configured, first_sweep, cancel = runtime(True), FirstSweep(), Event()
     operations = ManagedDeletionOperations(world.messages)
-    deletions = DerivedDeletionService(operations, project_committed=None, budget_seconds=0.1,
+    deletions = DerivedDeletionService(operations, project_committed=None,
                                        reconcile_findings=analytics_runtime.reconcile_findings_erasure)
     monkeypatch.setattr(main.app, "state", SimpleNamespace())
     for name, value_of_name in dict(value=None, failed=False, storage_state=None).items():

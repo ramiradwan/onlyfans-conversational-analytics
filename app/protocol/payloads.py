@@ -14,7 +14,7 @@ from .common import (
     AnalyticsView, CapabilityStatus, CommandAction, CommandError, CommandOutput,
     ConversationSummary, HealthSummary, HistoricalCoverage, LastPresenceObservation,
     LiveFreshness, MAX_SNAPSHOT_FRAME_BYTES, MAX_SNAPSHOT_RECORD_BYTES,
-    MAX_SNAPSHOT_RECORDS_PER_CHUNK, NonEmptyString, NonNegativeInt, ProjectionState,
+    MAX_SNAPSHOT_RECORDS_PER_CHUNK, NonEmptyString, NonNegativeInt, PositiveInt, ProjectionState,
     RawIngestChange, SnapshotChatRecord, SnapshotMessageRecordUnion, StateChange,
     StrictModel, Timestamp, CatchupFreshness,
 )
@@ -430,9 +430,28 @@ class StartupPayload(RemovalsPayload):
         default_factory=dict, exclude_if=lambda value: not value)
 
 
+class CountedDay(StrictModel):
+    date: Timestamp
+    sentiment_score: float = Field(ge=-1, le=1)
+    message_count: PositiveInt
+
+
+class CountingPayload(StrictModel):
+    """The UTC day from which on every message is counted, and the days since then that have messages."""
+
+    # The `removals` of the startup state that the days reflect.
+    removals: NonNegativeInt
+    counted_from: Timestamp | None
+    days: list[CountedDay]
+
+
 class PublicationHeads(StrictModel):
-    metrics: str
+    # Left out while it isn't known what the Summary can answer.
+    metrics: str | None = Field(default=None, exclude_if=lambda value: value is None)
     findings: str
+    # Only while messages are still counted.
+    counting: CountingPayload | None = Field(default=None, exclude_if=lambda value: value is None)
+    disk_full: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class StorageHeads(StrictModel):

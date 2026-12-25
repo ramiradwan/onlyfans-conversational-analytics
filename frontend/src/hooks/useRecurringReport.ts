@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { useReportReset, useSavedResults } from './useStartupMessage';
-import { findingsScope } from '../analytics';
+import { findingsScope, rangeDates } from '../analytics';
 import { createCommittedRead, type Checkpoints } from './useCommittedRead';
 import { expectedAccountRef } from '../analytics/questionContract';
 import { createRecurringMentionsClient, type PaidInsightsCapability, type RecurringMentionsClient, type RecurringReport } from '../analytics/recurringMentions';
@@ -90,8 +90,8 @@ export function useRecurringAccess(store: Checkpoints = bridgeTransportStore, en
 
 export function useFindingsScope() {
   const publication = useAnalyticsStore(store => store.publication);
-  const range = useAnalyticsStore(store => store.dateRange);
-  return useMemo(() => publication ? findingsScope(publication, range) : null, [publication, range]);
+  const { startDate, endDate } = rangeDates(useAnalyticsStore(store => store.dateRange));
+  return useMemo(() => publication ? findingsScope(publication, { startDate, endDate }) : null, [publication, startDate, endDate]);
 }
 
 type Observation = { key: string; read: ProgressRead; minutes: number | null; lostEstimate: boolean };

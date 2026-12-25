@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   adaptAnalyticsReadModel, AnalyticsClientError, AnalyticsContractError, classifyAnalyticsModel,
-  type AnalyticsUpdateDocument,
+  lastMonth, type AnalyticsUpdateDocument,
 } from '../src/analytics';
 import { createAnalyticsStore } from '../src/store/analyticsStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
@@ -91,7 +91,7 @@ it('reloads saved analytics on publication with no conversation revision change 
   const pending = deferred<AnalyticsUpdateDocument>();
   const original = analyticsUpdateFixture();
   const newer = JSON.parse(JSON.stringify(original), (key, value) =>
-    key === 'projection_generation' ? value + 1 : value) as AnalyticsUpdateDocument;
+    key === 'source_revision' ? value + 1 : value) as AnalyticsUpdateDocument;
   const fetchUpdate = vi.fn().mockResolvedValueOnce(analyticsUpdateFixture()).mockReturnValueOnce(pending.promise)
     .mockResolvedValue(newer);
   const store = createAnalyticsStore({ source, fetchUpdate });
@@ -107,7 +107,7 @@ it('reloads saved analytics on publication with no conversation revision change 
   await vi.advanceTimersByTimeAsync(1);
   expect(fetchUpdate).toHaveBeenCalledTimes(3);
   expect(source.getState().projection.canonical_revision).toBe(revision);
-  expect(store.getState().state.data?.projectionGeneration).toBe(newer.projection_generation);
+  expect(store.getState().state.data?.sourceRevision).toBe(newer.source_revision);
   store.getState().actions.deactivate();
   changed();
   await vi.advanceTimersByTimeAsync(60000);
@@ -201,8 +201,8 @@ function baseline(document: AnalyticsUpdateDocument): AnalyticsUpdateDocument {
     item.mode = 'baseline';
     item.calibration_status = 'not_calibrated';
   });
-  result.creator_metrics.provenance.mode = 'baseline';
-  result.creator_metrics.provenance.calibration_status = 'not_calibrated';
+  result.creator_metrics!.provenance.mode = 'baseline';
+  result.creator_metrics!.provenance.calibration_status = 'not_calibrated';
   result.response_time_metrics.provenance.mode = 'baseline';
   result.response_time_metrics.provenance.calibration_status = 'not_calibrated';
   result.all_conversations_model = false;
@@ -213,17 +213,17 @@ describe('analytics session store', () => {
   it('classifies a calibrated frame and each independent baseline source', () => {
     const update = analyticsUpdateFixture();
     // The fixture shares this object with the response metrics.
-    update.creator_metrics.provenance = { ...update.creator_metrics.provenance };
-    expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update))).toBe('model');
+    update.creator_metrics!.provenance = { ...update.creator_metrics!.provenance };
+    expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update, lastMonth))).toBe('model');
     const mixed = { ...update, all_conversations_model: false };
-    expect(classifyAnalyticsModel(adaptAnalyticsReadModel(mixed))).toBe('baseline');
-    for (const source of [update.analyzer_provenance[0], update.creator_metrics.provenance,
+    expect(classifyAnalyticsModel(adaptAnalyticsReadModel(mixed, lastMonth))).toBe('baseline');
+    for (const source of [update.analyzer_provenance[0], update.creator_metrics!.provenance,
       update.response_time_metrics.provenance]) {
       source.calibration_status = 'not_calibrated';
-      expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update))).toBe('baseline');
+      expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update, lastMonth))).toBe('baseline');
       source.calibration_status = 'calibrated';
       source.mode = 'baseline';
-      expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update))).toBe('baseline');
+      expect(classifyAnalyticsModel(adaptAnalyticsReadModel(update, lastMonth))).toBe('baseline');
       source.mode = 'model';
     }
   });

@@ -1437,19 +1437,19 @@ def test_deletion_during_build_retries_from_clean_snapshot(ready, monkeypatch):
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
-def test_deletion_during_topic_aggregation(ready, monkeypatch):
+def test_deletion_while_a_summary_is_assembled(ready, monkeypatch):
     from app.persistence.retention import CreatorVaultRetention
     from app.services import insights_service
 
-    original = insights_service._topic_metrics
+    original = insights_service._analytics_update_from_projection
 
     def remove(*args):
         data = original(*args)
         CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
         return data
 
-    monkeypatch.setattr(insights_service, "_topic_metrics", remove)
-    assert ready.client.get("/api/v1/insights/topics").status_code == 503
+    monkeypatch.setattr(insights_service, "_analytics_update_from_projection", remove)
+    assert ready.client.get("/api/v1/insights/full").status_code == 503
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)

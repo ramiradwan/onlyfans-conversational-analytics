@@ -1782,7 +1782,7 @@ def test_only_changed_heads_need_a_session_check(monkeypatch, reader, source):
     from app.security.runtime_policy import AuthContext
 
     actor = AuthContext("reader", "creator", "creator", session_id="original")
-    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=SimpleNamespace(database=object())))
+    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=SimpleNamespace(database=object()), message_analysis=None))
     socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=SimpleNamespace(
         state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator", principal_id="reader",
@@ -1815,6 +1815,132 @@ def test_only_changed_heads_need_a_session_check(monkeypatch, reader, source):
     # A changed value never leaves without its checks.
     actor = AuthContext("reader", "creator", "creator", session_id="replacement")
     assert read(known) is None
+
+
+@pytest.fixture
+def rows(monkeypatch):
+    """What a page is told of the analysis rows. A test sets the clock, the rows and the removals."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from app.analytics.message_analysis.read import MessageAnalysisUnavailable
+    from app.analytics.message_analysis.thread import MessageAnalysisFollower
+    from app.api import activation, dependencies
+    from app.api.endpoints import transport_ws
+    from app.api.security import bridge_binding
+    from app.security.runtime_policy import AuthContext
+
+    actor = AuthContext("reader", "creator", "creator", session_id="original")
+    world = SimpleNamespace(clock=100.0, waits=[], findings="1", removals=0, answering=True, counting=lambda: None)
+    rows = MessageAnalysisFollower(SimpleNamespace(deletion_count=lambda _: world.removals), None, None, None, enabled=True)
+
+    def answer_from_the_rows(account, consume, timeout):
+        world.waits.append(timeout)
+        if not world.answering:
+            raise MessageAnalysisUnavailable("behind")
+        return consume(SimpleNamespace(heads=dict(metrics=str(int(world.clock * 100)), counting=world.counting())))
+
+    monkeypatch.setattr(rows, "read", answer_from_the_rows)
+    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=SimpleNamespace(database=object()), message_analysis=rows))
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=SimpleNamespace(
+        state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
+    binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator", principal_id="reader",
+        capabilities=["analytics.heads"], report=None)
+    monkeypatch.setattr(transport_ws, "monotonic", lambda: world.clock)
+    monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=SimpleNamespace(
+        read_snapshot=nullcontext, deletion_pending_in=lambda *_: False)))
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=actor))
+    monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
+    monkeypatch.setattr(dependencies, "require_analytics_account", lambda _: None)
+    monkeypatch.setattr("app.analytics.publication_events.publication_heads",
+        lambda *args, **options: dict(metrics="of a projection", findings=world.findings))
+    transport_ws._guard_pairing_reader(socket, binding)
+    world.read, world.state = socket.state.publication_reader, socket.state
+    return world
+
+
+def test_many_changes_of_the_analysis_rows_are_told_as_few(rows):
+    """A page reads once for each change it is told of. The last one waits until the time is over."""
+    from app.analytics.message_analysis.thread import READ_SECONDS
+    from app.api.endpoints import transport_ws
+    from app.protocol.payloads import PublicationHeads
+
+    read, state, rows.answering = rows.read, rows.state, False
+    known = read()
+    # A frame without a marker says that it isn't known what can be answered. One with a marker alone says everything can.
+    assert PublicationHeads(**known).model_dump() == dict(findings="1") and state.publication_wait is None
+    rows.answering = True
+    rows.clock += 1
+    known = read(known)
+    assert PublicationHeads(**known).model_dump() == dict(metrics="10100", findings="1") and state.publication_wait is None
+    told = [known["metrics"]]
+    for _ in range(300):
+        rows.clock += 0.01
+        answer = read(known)
+        assert (state.publication_wait is None) == (answer != known) and (state.publication_wait or 0) <= transport_ws.ROWS_SECONDS
+        if answer != known:
+            told.append(answer["metrics"])
+        known = answer
+    # Only a new page waits for the rows. A change is read once to notice it and once after the checks of the session.
+    assert len(told) == 5 and rows.waits == [READ_SECONDS] + [0.0] * 2 * len(told)
+    # Findings are told at once, and that doesn't put off the rows.
+    rows.findings, rows_told = "2", state.rows_told
+    rows.clock += 0.01
+    assert read(known) == dict(known, findings="2") and state.rows_told == rows_told
+
+
+def test_a_count_names_the_removals_that_it_reflects(rows):
+    """A page leaves out a count from before a removal it knows of, so a repeated count names the old number."""
+    from app.protocol.payloads import PublicationHeads
+
+    rows.counting = lambda: dict(counted_from=None, days=[])
+    known = rows.read()
+    assert PublicationHeads(**known).counting.removals == 0
+    rows.removals, rows.findings = 1, "2"
+    rows.clock += 0.01
+    known_of_findings = dict(known, findings="2")
+    assert rows.read(known) == known_of_findings and rows.state.publication_wait
+    rows.answering, rows.findings = False, "3"
+    rows.clock += 1
+    assert rows.read(known_of_findings) == dict(known, findings="3") and rows.state.publication_wait is None
+    rows.answering = True
+    rows.clock += 1
+    known = rows.read(known)
+    assert known["counting"]["removals"] == 1
+
+    def removed_while_counting():
+        rows.removals += 1
+        return dict(counted_from=None, days=[])
+
+    rows.counting = removed_while_counting
+    rows.clock += 1
+    assert rows.read(known)["counting"]["removals"] == rows.removals - 1 > 1
+
+
+@pytest.mark.asyncio
+async def test_heads_that_had_to_wait_follow_without_another_change(tmp_path):
+    from types import SimpleNamespace
+    from app.analytics.database import ProjectionsDatabase
+
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events, waits = [], [0.02, 0.02]
+    socket = RecordingWebSocket("analytics", events)
+
+    def reader(known):
+        socket.state.publication_wait = waits.pop() if waits else None
+        return dict(metrics="1" if waits else "2", findings="1")
+
+    socket.state = SimpleNamespace(publication_path=ProjectionsDatabase(tmp_path / "analytics.sqlite3").path, publication_reader=reader)
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["companion.checkpoint"])
+    binding.marker = "boot.scope"
+    try:
+        await manager.watch_startup(
+            binding, AsyncMock(return_value=dict(inbox="starting", findings="ready", analytics="ready", removals=0)))
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            while waits or [f["payload"]["publications"]["metrics"] for _, _, f in events if f["type"] == "system.state"] != ["1", "2"]:
+                await asyncio.sleep(0.01)
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
 
 
 @pytest.mark.asyncio

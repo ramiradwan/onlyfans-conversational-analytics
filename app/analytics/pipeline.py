@@ -230,6 +230,8 @@ class AnalyticsPipeline:
         self._direct_publication_capability = secrets.token_hex(32)
         from app.analytics.pending_questions import PendingQuestions
         self._pending_questions = PendingQuestions()
+        # The analysis rows, when they answer in place of the projections.
+        self.message_analysis = None
 
     def _build_cutoff(self) -> datetime:
         return historical_retention_cutoff(projection_boundary(self._retention_clock()))

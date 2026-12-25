@@ -2,7 +2,7 @@ import { Component, createRef, type ReactNode } from 'react';
 
 import { fingerprint } from '../../utils/fingerprint';
 
-type Props = { empty: boolean; children: ReactNode; inline?: boolean; placeholder?: ReactNode };
+type Props = { empty: boolean; children: ReactNode; inline?: boolean; placeholder?: ReactNode; keep?: boolean };
 const controls = 'button, a[href], input, select, textarea, [tabindex]';
 
 function name(node: Element) {
@@ -14,6 +14,7 @@ function name(node: Element) {
 
 // Measure only on the edge, before React removes the values. Never copy text,
 // attributes, paths or elements from the outgoing result into the reservation.
+// The slot is a `div`, so in a list it stands inside an item.
 export class ResultSlot extends Component<Props> {
   private slot = createRef<HTMLDivElement>();
   private focused: string | null = null;
@@ -65,10 +66,11 @@ export class ResultSlot extends Component<Props> {
   }
 
   render() {
-    const { empty, children, inline, placeholder } = this.props;
+    // Kept children show by themselves that their values are missing.
+    const { empty, children, inline, placeholder, keep } = this.props;
     return <div ref={this.slot} data-result-slot="" aria-busy={empty || undefined}
       style={{ minWidth: 0, display: inline ? 'inline-block' : 'flow-root' }}>
-      {empty ? placeholder && <div aria-hidden="true" style={{ height: '100%', overflow: 'clip' }}>{placeholder}</div> : children}
+      {empty && !keep ? placeholder && <div aria-hidden="true" style={{ height: '100%', overflow: 'clip' }}>{placeholder}</div> : children}
     </div>;
   }
 }

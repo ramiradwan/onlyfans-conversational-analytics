@@ -5,7 +5,8 @@
 import type {
   AccountRef,
   AnalyticsConversationInsight,
-  AnalyticsDateRange,
+  AnalyticsCountingState,
+  AnalyticsDates,
   AnalyticsReadModel,
   AnalyticsReadState,
   AnalyticsWindowDocument,
@@ -18,21 +19,15 @@ import type {
 
 export const STORY_ONLY_NOTICE = 'STORY ONLY · synthetic values · not product data';
 
-export const storyDateRange: AnalyticsDateRange = {
+export const storyDateRange: AnalyticsDates = {
   startDate: '2026-06-01',
   endDate: '2026-06-30',
 };
 
 const accountRef = `a1:${'1'.repeat(64)}` as AccountRef;
 const conversationRef = `c1:${'2'.repeat(64)}` as ConversationRef;
-const projectionDigest = `sha256:${'3'.repeat(64)}`;
-const canonicalContentDigest = `sha256:${'4'.repeat(64)}`;
-const graphDigest = `sha256:${'5'.repeat(64)}`;
-const pipelineConfigDigest = `sha256:${'6'.repeat(64)}`;
-const pipelineIdentityDigest = `sha256:${'7'.repeat(64)}`;
 const metricConfigDigest = `sha256:${'8'.repeat(64)}`;
 const analyzerConfigDigest = `sha256:${'9'.repeat(64)}`;
-const pipelineRevision = 'story.analytics.pipeline.v1';
 
 const allTimeWindow: AnalyticsWindowDocument = {
   scope: 'all_time',
@@ -53,13 +48,6 @@ const effectiveWindow: AnalyticsWindowDocument = {
 const identity = {
   account_ref: accountRef,
   source_revision: 42,
-  projection_generation: 3,
-  projection_digest: projectionDigest,
-  canonical_content_digest: canonicalContentDigest,
-  graph_digest: graphDigest,
-  pipeline_revision: pipelineRevision,
-  pipeline_config_digest: pipelineConfigDigest,
-  pipeline_identity_digest: pipelineIdentityDigest,
 };
 
 function slice(window: AnalyticsWindowDocument, sampleCount: number): SliceProvenanceDocument {
@@ -114,22 +102,15 @@ export const storyWindowSources: AnalyticsWindowSources = {
 function analyticsModel(mode: 'baseline' | 'model'): AnalyticsReadModel {
   const metricProvenance = metric(mode);
   return {
+    range: storyDateRange,
     accountRef,
     sourceRevision: 42,
-    projectionGeneration: 3,
-    projectionDigest,
-    canonicalContentDigest,
-    graphDigest,
-    pipelineRevision,
-    pipelineConfigDigest,
-    pipelineIdentityDigest,
     analyzerProvenance: [analyzer(mode)],
     metricProvenance: {
       response_time_metrics: metricProvenance,
       conversation_metrics: metricProvenance,
       creator_metrics: metricProvenance,
     },
-    windowSources: storyWindowSources,
     topics: [
       { id: 'planning', label: 'Planning', volume: 18, sharePercent: 37.5, trendPercent: 12.5 },
       { id: 'check-ins', label: 'Check-ins', volume: 12, sharePercent: 25, trendPercent: -4 },
@@ -241,6 +222,22 @@ export const storyBuildingState: AnalyticsReadState = {
   message: 'Your analytics are still being prepared.',
   previousStatus: 'baseline',
 };
+export const storyCountingState: AnalyticsCountingState = {
+  status: 'building',
+  data: null,
+  isRefreshing: false,
+  message: 'Your analytics are still being prepared.',
+  previousStatus: null,
+  days: ['2026-06-02T00:00:00.000Z', '2026-06-28T00:00:00.000Z'],
+  counting: {
+    removals: 0,
+    counted_from: '2026-06-14T00:00:00.000Z',
+    days: storyAnalyticsModel.sentimentTrend.slice(2)
+      .map((point) => ({ date: point.at, sentiment_score: point.value, message_count: point.sampleCount })),
+  },
+};
+/** The counting state with a full disk, which the page takes next to the state. */
+export const storyDiskFullState: AnalyticsReadState = { ...storyCountingState };
 export const storyErrorState: AnalyticsReadState = {
   status: 'error',
   data: null,
@@ -249,11 +246,13 @@ export const storyErrorState: AnalyticsReadState = {
   previousStatus: null,
 };
 
-export type StoryAnalyticsStateKey = 'loading' | 'renewing' | 'unavailable' | 'building' | 'baseline' | 'model' | 'error';
+export type StoryAnalyticsStateKey = 'loading' | 'renewing' | 'unavailable' | 'counting' | 'disk-full' | 'building' | 'baseline' | 'model' | 'error';
 export const storyAnalyticsStateOptions: readonly { key: StoryAnalyticsStateKey; label: string }[] = [
   { key: 'loading', label: 'Loading' },
   { key: 'renewing', label: 'Renewing' },
   { key: 'unavailable', label: 'Unavailable' },
+  { key: 'counting', label: 'Counting' },
+  { key: 'disk-full', label: 'Disk full' },
   { key: 'building', label: 'Building' },
   { key: 'baseline', label: 'Baseline' },
   { key: 'model', label: 'Model' },
@@ -264,6 +263,8 @@ export function storyAnalyticsState(key: StoryAnalyticsStateKey): AnalyticsReadS
   if (key === 'renewing') return { status: 'renewing', data: null, isRefreshing: false, message: null };
   if (key === 'loading') return storyLoadingState;
   if (key === 'unavailable') return storyUnavailableState;
+  if (key === 'counting') return storyCountingState;
+  if (key === 'disk-full') return storyDiskFullState;
   if (key === 'building') return storyBuildingState;
   if (key === 'baseline') return storyBaselineState;
   if (key === 'error') return storyErrorState;

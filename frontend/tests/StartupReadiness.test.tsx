@@ -8,6 +8,7 @@ import { answer, catalog, context, evidence, NOW, plan, thread } from './questio
 import { reportFixture, reportRequest } from './recurringMentionsFixture';
 import snapshotFrame from '../../shared/fixtures/protocol/v2/state.snapshot.json';
 import { App } from '../src/App';
+import { AppAppBar } from '../src/layouts/AppAppBar';
 import { createRecurringMentionsClient } from '../src/analytics/recurringMentions';
 import { PaidRecurringReport } from '../src/components/analytics/PaidRecurringReport';
 import { RecurringMentionsReport } from '../src/components/analytics/RecurringMentionsReport';
@@ -31,7 +32,7 @@ vi.mock('../src/config/fastapiConfig', () => ({
 vi.mock('../src/routing/AppRouter', () => ({
   AppRouter: () => {
     const client = createRecurringMentionsClient();
-    return <><button>Keep focus</button>
+    return <><AppAppBar onDrawerToggle={() => {}} /><button>Keep focus</button>
       <OperatorInboxView recurringWorkspace={false} />
       <AnalyticsView />
       <PaidRecurringReport account={findingsAccount} profile={identity.profile_sha256.slice(7)} scope="fixture"
@@ -63,10 +64,12 @@ async function open(changes: Partial<Stores> = {}) {
   await advance();
   return button;
 }
+/** The header stands on the page for a wide and for a narrow window. */
+const header = 2;
 function status(text: string, count = 1) {
-  const elements = screen.queryAllByText(text);
+  const elements = screen.queryAllByText(text, { ignore: '[data-reserved-region="freshness-status"] *' });
   expect(elements.length).toBe(count);
-  for (const element of elements) expect(element.closest('[role="status"][aria-live="polite"]')).toBeTruthy();
+  for (const element of elements) expect(element.closest('header [aria-live="polite"], [role="status"][aria-live="polite"]')).toBeTruthy();
 }
 
 beforeEach(() => {
@@ -100,10 +103,12 @@ afterEach(() => {
 it('shows starting in polite reserved regions without alerts or moving focus', async () => {
   const focus = await open();
   status(inbox);
-  status(analytics);
+  // The Summary opens with its cards in place and says what is coming after 2 seconds.
+  status(analytics, 0);
   status(report, 2);
+  await advance(2000);
+  status(analytics, header);
   expect(screen.getByText(inbox).closest('[data-reserved-region="inbox-notice"]')).toBeTruthy();
-  expect(screen.getByText(analytics).closest('[data-reserved-region="analytics-content"]')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
   expect(document.activeElement).toBe(focus);
 });
@@ -141,7 +146,7 @@ it('names a check in the place of the general line after two seconds of it', asy
   await advance(1);
   expect(line.isConnected).toBe(true);
   expect(line.textContent).toBe('Checking your messages…');
-  status('Checking your messages…', 4);
+  status('Checking your messages…', 3 + header);
   for (const general of [inbox, analytics, report]) expect(screen.queryByText(general)).toBeNull();
   // The first line stays for its second, and the next one comes after its own two.
   await push({ steps: { inbox: 'inbox_check', findings: 'analytics_check', analytics: 'analytics_check' } });
@@ -153,7 +158,7 @@ it('names a check in the place of the general line after two seconds of it', asy
   expect(line.textContent).toBe(inbox);
   await advance(1);
   expect(line.textContent).toBe('Checking your inbox…');
-  status('Checking your analytics…', 3);
+  status('Checking your analytics…', 2 + header);
   await push(everyStore('ready'));
   expect(screen.queryByText(/^Checking your/)).toBeNull();
   expect(screen.queryByText(inbox)).toBeNull();
@@ -196,7 +201,7 @@ it('names the update of the inbox for the inbox alone and keeps the general line
   await open({ steps: { inbox: 'inbox_update', analytics: 'granted', findings: 'toString' } });
   await advance(2000);
   status('Updating your inbox…');
-  status(analytics);
+  status(analytics, header);
   status(report, 2);
 });
 
@@ -375,7 +380,7 @@ it('never converts elapsed time into an error or estimate', async () => {
   await open();
   await advance(600000);
   status(inbox);
-  status(analytics);
+  status(analytics, header);
   status(report, 2);
   expect(screen.queryByText(/longer than|too long|try again|couldn.t|minutes?|seconds?/i)).toBeNull();
   expect(screen.queryByRole('alert')).toBeNull();
@@ -406,23 +411,23 @@ it('rechecks after a starting analytics response without losing the date range',
   const range = { startDate: '2026-06-01', endDate: '2026-06-30' };
   act(() => { void analyticsStoreActions.setDateRange(range); });
   await advance(60000);
-  expect(screen.queryByText(analytics)).toBeNull();
+  status(analytics, header);
   expect(screen.getByText('Your replies')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
   const updated = analyticsUpdateFixture();
-  updated.graph.node_count = 7;
-  updated.graph.node_counts_by_kind.message = 4;
+  updated.graph!.node_count = 7;
+  updated.graph!.node_counts_by_kind.message = 4;
   metrics = () => Response.json(updated);
   await push({ analytics: 'ready' });
   await advance(50);
   const ranged = request.mock.calls.map(([url]) => new URL(String(url), window.location.origin))
-    .filter(url => url.pathname.endsWith('/full') && url.searchParams.has('start_date'));
+    .filter(url => url.pathname.endsWith('/full') && url.searchParams.get('start_date')?.startsWith('2026'));
   expect(ranged).toHaveLength(2);
   for (const url of ranged) {
     expect(url.searchParams.get('start_date')).toBe('2026-06-01T00:00:00.000Z');
     expect(url.searchParams.get('end_date')).toBe('2026-06-30T23:59:59.999Z');
   }
-  expect(analyticsStore.getState().state.data?.graph.nodeCount).toBe(7);
+  expect(analyticsStore.getState().state.data?.graph?.nodeCount).toBe(7);
   expect(analyticsStore.getState().dateRange).toEqual(range);
   expect(screen.queryByText(analytics)).toBeNull();
 });
@@ -450,7 +455,7 @@ it('does not spend the quote deadline waiting for analytics', async () => {
   const result = api.evidence(evidence().reference).catch(() => null);
   await advance(90000);
   expect(read).toHaveBeenCalledTimes(1);
-  expect(screen.queryByText(analytics)).toBeNull();
+  status(analytics, header);
   await push({ analytics: 'ready' });
   await advance(50);
   expect(Boolean(await result)).toBe(true);
@@ -502,9 +507,9 @@ async function openPublicationWorkspace(analytics: 'starting' | 'ready') {
       act(() => program.answer());
       expect(program.sent()[0].payload.capabilities).toContain('analytics.heads');
     },
-    publish(metrics: string, findings: number, state: 'starting' | 'ready', removals?: number) {
+    publish(metrics: string | undefined, findings: number, state: 'starting' | 'ready', removals?: number) {
       publication = { ...identity, publication_revision: findings };
-      program.publications = { metrics, findings: String(findings) };
+      program.publications = { ...(metrics && { metrics }), findings: String(findings) };
       act(() => {
         program.checkpoint();
         program.push({ findings: state, analytics: state, removals });
@@ -638,8 +643,8 @@ it('keeps values and an open question source through ten ordinary publications',
   try {
     for (let revision = 3; revision <= 12; revision++) {
       const fresh = analyticsUpdateFixture();
-      fresh.graph.node_count = revision + 3;
-      fresh.graph.node_counts_by_kind.message = revision;
+      fresh.graph!.node_count = revision + 3;
+      fresh.graph!.node_counts_by_kind.message = revision;
       metrics = () => Response.json(fresh);
       workspace.publish(String(revision), revision, 'ready');
       expect(gaps).toEqual([]);
@@ -647,7 +652,7 @@ it('keeps values and an open question source through ten ordinary publications',
       expect(screen.getAllByText('Support').length).toBeGreaterThan(0);
       expect(document.querySelectorAll('[data-visual="reply-metric-value"]')[2].textContent).toContain('1');
       await advance(1);
-      expect(analyticsStore.getState().state.data?.graph.nodeCount).toBe(revision + 3);
+      expect(analyticsStore.getState().state.data?.graph?.nodeCount).toBe(revision + 3);
       expect(analyticsStore.getState().publication?.publication_revision).toBe(revision);
     }
     act(() => program.drop());
@@ -713,6 +718,17 @@ it.each(['report_expired', 'report_waiting_for_capture'])('removes the saved rep
   } finally { off(); }
 });
 
+it('takes the analytics away when the program can’t say after a reconnect whether they are still true', async () => {
+  const workspace = await readyWorkspace();
+  const old = analyticsStore.getState();
+  act(() => program.drop());
+  await advance(150);
+  workspace.connect();
+  workspace.publish(undefined, 2, 'ready');
+  expect(analyticsStore.getState().state.data).toBeNull();
+  expect(analyticsStore.getState().publication).toBe(old.publication);
+});
+
 it.each(['equal', 'metrics', 'findings'])('compares reconnect markers once (%s)', async kind => {
   const workspace = await readyWorkspace();
   workspace.publish('a', 2, 'ready', 4);
@@ -771,7 +787,8 @@ it.each(['starting', 'between renders', 'reconnect'])('renews saved results in p
     expect(screen.queryByText(analytics)).toBeNull();
     expect(screen.getByText('Your replies')).toBeTruthy();
     expect(document.querySelector('[data-visual="reply-coverage-fill"]')).toBeNull();
-    expect(screen.queryByRole('table', { name: 'Message tone over time data' })).toBeNull();
+    const table = screen.getByRole('table', { name: 'Message tone over time data' });
+    expect([...table.querySelectorAll('tbody tr')].map(row => row.textContent)).toEqual(['']);
     expect(document.activeElement).toBe(button);
     expect(button.getAttribute('aria-pressed')).toBe('true');
   };
@@ -788,16 +805,16 @@ it.each(['starting', 'between renders', 'reconnect'])('renews saved results in p
   }
   request.mockImplementation(fetch);
   const fresh = analyticsUpdateFixture();
-  fresh.graph.node_count = 7;
-  fresh.graph.node_counts_by_kind.message = 4;
+  fresh.graph!.node_count = 7;
+  fresh.graph!.node_counts_by_kind.message = 4;
   metrics = () => Response.json(fresh);
   if (mode !== 'between renders') workspace.publish('b', identity.publication_revision + 1, 'ready');
   waiting();
   held.resolve(Response.json(analyticsUpdateFixture()));
   await advance(1200);
-  expect(analyticsStore.getState().state.data?.graph.nodeCount).toBe(7);
+  expect(analyticsStore.getState().state.data?.graph?.nodeCount).toBe(7);
   expect(analyticsStore.getState().publication?.publication_revision).toBe(identity.publication_revision + 1);
-  expect(screen.getByRole('table', { name: 'Message tone over time data' })).toBeTruthy();
+  expect(screen.getByRole('table', { name: 'Message tone over time data' }).textContent).not.toContain('—');
   expect(document.activeElement).toBe(button);
 });
 

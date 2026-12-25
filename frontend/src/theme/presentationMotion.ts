@@ -11,6 +11,9 @@ const reveal = keyframes(frames.lineArrival);
 const pop = keyframes(frames.pointArrival);
 const settled = keyframes(frames.statusSettled);
 
+/** Fades in a value that takes the place of a wait. The theme ends it at once for reduced motion. */
+export const appear: CSSObject = { transition: `opacity ${duration.standard} ${easing.standard}`, '@starting-style': { opacity: 0 } };
+
 /** One mount-time arrival. Delays plus duration never exceed the spatial budget. */
 export function surfaceArrival(step = 0, stationary = false): CSSObject {
   const delay = Math.min(2, Math.max(0, step)) * Number.parseInt(duration.fast, 10) / 3;

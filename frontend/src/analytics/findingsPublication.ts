@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import type { AnalyticsDateRange } from './analyticsReadModel';
+import type { AnalyticsDates } from './analyticsRange';
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 export const publicationId = z.string().regex(/^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/);
@@ -38,7 +38,7 @@ export const findingsReadiness = z.object({
     && new Set(r.coverage.map(c => c.task)).size === r.coverage.length;
 });
 
-export function findingsScope(report: FindingsPublication, range?: AnalyticsDateRange) {
+export function findingsScope(report: FindingsPublication, range?: AnalyticsDates) {
   return {
     ...report,
     requested_window: {

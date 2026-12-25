@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime
+from time import monotonic
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -52,6 +53,9 @@ from app.transport.manager import (
 
 
 router = APIRouter()
+
+# A page reads once for each change of the analysis rows, so it isn't told of more than one change in this time.
+ROWS_SECONDS = 0.75
 
 AGENT_TYPES = {
     "agent.hello",
@@ -592,7 +596,9 @@ def _guard_pairing_reader(websocket, binding):
                 from app.api.security import get_authenticated_runtime_policy
                 from app.analytics.publication_events import publication_heads
 
-                def sample():
+                websocket.state.publication_wait = None
+
+                def sample(known=None):
                     scheduler = getattr(websocket.app.state, "analytics_scheduler", None)
                     database = scheduler and getattr(scheduler.pipeline.projections, "database", None)
                     if database is None:
@@ -604,12 +610,21 @@ def _guard_pairing_reader(websocket, binding):
                         deleting = canonical.deletion_pending_in(db, account)
                     if deleting and binding.report:
                         websocket.state.progress_stage = (True,)
-                    return publication_heads(database, account, deleting=deleting,
+                    heads = publication_heads(database, account, deleting=deleting,
                         now=websocket.app.state.report_clock().timestamp(),
                         stage=(lambda value: setattr(websocket.state, "progress_stage", value)) if binding.report else None,
                         schedule=lambda delay: setattr(websocket.state, "publication_delay", delay))
+                    rows = scheduler.pipeline.message_analysis
+                    if rows is None or heads is None:
+                        return heads
+                    wait = websocket.state.rows_told + ROWS_SECONDS - monotonic() if known else 0
+                    if wait > 0:
+                        # The newest state is read and sent when the time is over.
+                        websocket.state.publication_wait = wait
+                        return dict(known, findings=heads["findings"])
+                    return dict(rows.heads(account, known), findings=heads["findings"])
 
-                if unchanged(sample, known):
+                if unchanged(lambda: sample(known), known):
                     return known
                 admission = matched_policy()
                 if admission is None or websocket.headers.get("sec-fetch-site") not in (None, "same-origin"):
@@ -618,7 +633,9 @@ def _guard_pairing_reader(websocket, binding):
                     require_activated_runtime()
                     policy = get_authenticated_runtime_policy(admission)
                     require_analytics_account(account_bound_to_session(policy, binding.creator_account_id))
-                    heads = sample()
+                    heads = sample(known)
+                    if websocket.state.publication_wait is None:
+                        websocket.state.rows_told = monotonic()
                     return heads if current() else None
                 except (HTTPException, sqlite3.Error):
                     return None

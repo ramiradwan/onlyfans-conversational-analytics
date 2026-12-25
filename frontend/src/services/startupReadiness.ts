@@ -17,7 +17,7 @@ export function subscribeReadiness(listener: () => void) {
 }
 export function readiness() { return current; }
 
-type Heads = { metrics: string; findings: string };
+type Heads = { metrics?: string; findings: string };
 let beforeDisconnect: Heads | undefined;
 const versions = { metrics: 0, findings: 0 };
 // The findings version of the last removal in a conversation. The empty name stands for every conversation.
@@ -59,7 +59,7 @@ function withFan(reported: Reported): Readiness {
 
 function publish(next: Readiness | null, markers?: Heads) {
   const left = (store: Store) => current?.[store] === 'ready' && next?.[store] !== 'ready';
-  const gap = (kind: keyof Heads) => beforeDisconnect && markers && beforeDisconnect[kind] !== markers[kind];
+  const gap = (kind: keyof Heads) => beforeDisconnect && markers && (!markers[kind] || beforeDisconnect[kind] !== markers[kind]);
   const removal = current?.removals !== undefined && next && next.removals !== current.removals;
   // A removal can hide in the gap until the markers are compared, so no name counts before that.
   const named = removal ? !beforeDisconnect && removedAfter(current?.removals, next) : {};

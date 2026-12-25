@@ -1,7 +1,9 @@
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { Component, type ReactNode } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { usePageStatus, type PageStatus } from '../src/hooks/usePageStatus';
 import { AppAppBar, getStatusPresentation } from '../src/layouts/AppAppBar';
 import type { BridgeTransportState } from '../src/store/transportStore';
 import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
@@ -97,6 +99,60 @@ function partialState(phase: 'backfilling' | 'paused'): BridgeTransportState {
     },
   });
 }
+
+describe('the status of the open page', () => {
+  const counting: PageStatus = { label: 'Getting your analytics ready…', sentence: 'A value appears when all its messages are counted.', waiting: true };
+  function Page({ status, broken }: { status: PageStatus | null; broken?: boolean }) {
+    usePageStatus(status);
+    if (broken) throw new Error('fixture');
+    return null;
+  }
+  class Boundary extends Component<{ children: ReactNode }> {
+    state = { failed: false };
+    static getDerivedStateFromError() { return { failed: true }; }
+    render() { return this.state.failed ? null : this.props.children; }
+  }
+  const view = (page: ReactNode) => <ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /><Boundary>{page}</Boundary></ThemeProvider>;
+  const labels = () => screen.queryAllByRole('button', { name: /^Status: /, hidden: true }).filter((pill) => getComputedStyle(pill).visibility !== 'hidden').map((pill) => pill.getAttribute('aria-label')!.slice(8, -14));
+
+  it('comes after an error of the whole app and a lost connection, and before the status of the messages', () => {
+    act(() => bridgeTransportStore.setConnection('connected'));
+    const { rerender } = render(view(<Page status={null} />));
+    const messages = labels();
+    expect(messages).toHaveLength(2);
+    rerender(view(<Page status={counting} />));
+    expect(labels()).toEqual(Array(2).fill(counting.label));
+    fireEvent.click(screen.getAllByRole('button', { name: /^Status: / })[0]!);
+    const details = screen.getByRole('dialog', { name: 'Status details' });
+    expect(within(details).getByText('Getting your analytics ready')).toBeTruthy();
+    expect(within(details).getByText(counting.sentence)).toBeTruthy();
+    // The status of the messages stays available beside it.
+    expect(within(details).getByText('Messages').nextElementSibling!.textContent).toBe(messages[0]);
+
+    act(() => bridgeTransportStore.setConnection('reconnecting'));
+    expect(labels()).toEqual(Array(2).fill('Reconnecting…'));
+    // The first start of the app has no words of its own.
+    act(() => bridgeTransportStore.setConnection('handshaking'));
+    expect(labels()).toEqual(Array(2).fill(counting.label));
+    act(() => bridgeTransportStore.setProtocolError({ code: 'unsupported_version', related_message_id: null, retryable: false, fatal: true, detail: '' }));
+    expect(labels()).toEqual(Array(2).fill('Action needed'));
+  });
+
+  it('leaves with its page, also when the page fails', () => {
+    act(() => bridgeTransportStore.setConnection('connected'));
+    const { rerender } = render(view(null));
+    const messages = labels();
+    rerender(view(<Page status={counting} />));
+    expect(labels()).toEqual(Array(2).fill(counting.label));
+    rerender(view(null));
+    expect(labels()).toEqual(messages);
+    rerender(view(<Page status={counting} />));
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    rerender(view(<Page status={counting} broken />));
+    expect(labels()).toEqual(messages);
+    report.mockRestore();
+  });
+});
 
 describe('AppBar freshness authority', () => {
   it.each([['wide', 0], ['narrow', 1]] as const)('opens the %s version mismatch details without a recovery action', (_layout, index) => {

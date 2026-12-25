@@ -198,8 +198,7 @@ def test_report_reads_use_one_publication_boundary() -> None:
 def message_analysis_bypasses(source: str) -> list[str]:
     """What this module uses of the analysis rows apart from their reader and their thread."""
     package, found = "app.analytics.message_analysis", []
-    public = {"read": {"read_message_analysis", "MessageAnalysisUnavailable", "MessageAnalysis", "Progress"},
-              "thread": {"MessageAnalysisFollower"}}
+    public = {"read": {"MessageAnalysisUnavailable"}, "thread": {"MessageAnalysisFollower"}}
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             found += re.findall(r"\bmessage_analysis\w*", node.value)
@@ -222,6 +221,7 @@ def test_analysis_rows_are_read_through_one_function() -> None:
     assert found == {}
     for source in ("db.execute(f'SELECT {names} FROM message_analysis WHERE place=?')", "SUMS = 'message_analysis_sums'",
                    "from app.analytics.message_analysis.position import read_position",
+                   "from app.analytics.message_analysis.read import read_message_analysis",
                    "from app.analytics.message_analysis import read", "from app.analytics import message_analysis",
                    "import app.analytics.message_analysis.rows as rows"):
         assert message_analysis_bypasses(source), source

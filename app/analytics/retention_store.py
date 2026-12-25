@@ -12,6 +12,7 @@ from app.analytics.historical_derivation import (
     HistoricalDerivationProvenance,
     provenance_for_projection,
 )
+from app.analytics.graph_analysis_versions import remove_generations
 from app.analytics.identity import CanonicalIdentity
 from app.analytics.projection_store import CLEAR_PIPELINE_REVISION, empty_projection
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
@@ -93,8 +94,10 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
         activation: ProjectionActivationRepository,
         canonical_identity_reader: Callable[[str], CanonicalIdentity | None],
         clock: Callable[[], datetime] = utc_now,
+        builds: bool = True,
         **kwargs,
     ) -> None:
+        self._builds = builds
         self._retention_clock = clock
         self._retention_lock = RLock()
         self._expiring_accounts: set[str] = set()
@@ -117,6 +120,20 @@ class RetentionBoundSQLiteAnalyticsProjectionStore(SQLiteAnalyticsProjectionStor
     def close(self) -> None:
         self.close_retention_scheduler()
         super().close()
+
+    def _reconcile_startup_rows(self, rows) -> dict[str, int]:
+        """Check what an earlier run has published. Remove it when nothing is built any more."""
+        if self._builds:
+            return super()._reconcile_startup_rows(rows)
+        for intent in [self.activation.get(row["generation_id"]) for row in rows]:
+            if intent is not None and intent.state == "completed":
+                self.activation.reconcile_completed(intent)
+        for intent in self.activation.pending():
+            self.activation.cancel(intent.intent_id)
+        if rows:
+            with self.database.transaction() as connection:
+                remove_generations(connection, _utc(self._retention_clock()))
+        return {"retired": len(rows)}
 
     def stage_artifact(self, artifact: RebuildArtifact, **kwargs) -> str:
         expired, _ = self._artifact_retention_state(
@@ -483,8 +500,9 @@ class RetentionBoundLazySQLiteAnalyticsProjectionStore(
 ):
     """Lazy disposable store that opens the retention-aware SQLite implementation."""
 
-    def __init__(self, *args, clock: Callable[[], datetime] = utc_now, **kwargs) -> None:
+    def __init__(self, *args, clock: Callable[[], datetime] = utc_now, builds: bool = True, **kwargs) -> None:
         self._retention_clock = clock
+        self._builds = builds
         super().__init__(*args, **kwargs)
 
     def close(self) -> None:
@@ -511,6 +529,7 @@ class RetentionBoundLazySQLiteAnalyticsProjectionStore(
             rollback_retention=self.rollback_retention,
             gc_batch_size=self.gc_batch_size,
             clock=self._retention_clock,
+            builds=self._builds,
             startup_pipeline=self._startup_pipeline,
             busy_timeout_ms=self.busy_timeout_ms,
             contributions=self.contributions,

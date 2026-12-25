@@ -350,15 +350,10 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
                     await owned.scheduler.wait(ACCOUNT)
                 projection = owned.pipeline.projections.get(ACCOUNT)
                 assert projection is not None
-                current = await asyncio.to_thread(client.get, '/api/v1/insights/projection')
-                assert current.status_code == 200, current.text
-                assert current.json() == projection.model_dump(mode='json')
                 full = await asyncio.to_thread(client.get, '/api/v1/insights/full')
                 assert full.status_code == 200, full.text
-                for field in ('source_revision', 'projection_generation', 'projection_digest',
-                              'canonical_content_digest', 'graph_digest', 'pipeline_revision',
-                              'pipeline_config_digest', 'pipeline_identity_digest'):
-                    assert full.json()[field] == getattr(projection, field)
+                assert full.json()['source_revision'] == projection.source_revision
+                assert full.json()['creator_metrics'] == projection.creator_metrics.model_dump(mode='json')
             baseline = x.http_policy()
             assert baseline.text_analysis_authority is None
             saved_reads = x.source.full_reads
@@ -390,7 +385,7 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
             monkeypatch.setattr(x.environment.engine, 'open', unavailable)
             monkeypatch.setattr(owned.pipeline, 'build_candidate', unavailable)
             assert await insights_service.active_projection(ACCOUNT) == retained
-            assert (await insights_service.get_full_snapshot(ACCOUNT)).analytics.pipeline_revision == retained.pipeline_revision
+            assert (await insights_service.build_analytics_update(ACCOUNT, None, None)).source_revision == retained.source_revision
             with pytest.raises(ProjectionUnavailable):
                 await insights_service.fetch_findings(stale, request)
             assert (await insights_service.fetch_findings(x.http_policy(), request)).processing_mode == 'paused'

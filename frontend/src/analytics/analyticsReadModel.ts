@@ -6,12 +6,8 @@ import type {
   MetricProvenanceDocument,
   SliceProvenanceDocument,
 } from './analyticsContract';
-import type { AnalyticsWindowSources } from './analyticsWindow';
-
-export interface AnalyticsDateRange {
-  startDate: string;
-  endDate: string;
-}
+import type { AnalyticsDateRange } from './analyticsRange';
+import type { Counting } from '../protocol/types';
 
 export interface AnalyticsTopicMetric {
   id: string;
@@ -72,32 +68,46 @@ export interface AnalyticsGraphSummary {
 }
 
 export interface AnalyticsReadModel {
+  range: AnalyticsDateRange;
   accountRef: AccountRef;
   sourceRevision: number;
-  projectionGeneration: number;
-  projectionDigest: string;
-  canonicalContentDigest: string;
-  graphDigest: string;
-  pipelineRevision: string;
-  pipelineConfigDigest: string;
-  pipelineIdentityDigest: string;
   analyzerProvenance: readonly AnalyzerProvenanceDocument[];
   metricProvenance: Readonly<Record<string, MetricProvenanceDocument>>;
-  windowSources: AnalyticsWindowSources;
   topics: readonly AnalyticsTopicMetric[];
   sentimentTrend: readonly AnalyticsTrendPoint[];
   response: AnalyticsResponseMetrics;
-  creator: AnalyticsCreatorMetrics;
+  /** The values over all messages, null while older messages are still counted. */
+  creator: AnalyticsCreatorMetrics | null;
   allConversationsModel: boolean;
-  graph: AnalyticsGraphSummary;
+  graph: AnalyticsGraphSummary | null;
 }
 
+/** The values of dates that have no messages. */
+export const noResults: { topics: AnalyticsTopicMetric[]; response: Omit<AnalyticsResponseMetrics, 'provenance'> } = {
+  topics: [],
+  response: { averageHandlingMinutes: null, silencePercent: null, turns: null, responseCoverage: null,
+    responseOpportunityCount: 0, respondedCount: 0 },
+};
+
 export type AnalyticsFrameStatus = 'baseline' | 'model';
+
+/** The messages of the chosen dates are still being counted. */
+export interface AnalyticsCountingState {
+  status: 'building';
+  data: null;
+  isRefreshing: false;
+  message: string;
+  previousStatus: null;
+  /** The first and the last UTC day with messages in these dates, none, or null when the service didn't say. */
+  days: readonly string[] | null;
+  counting: Counting | null;
+}
 
 export type AnalyticsReadState =
   | { status: 'renewing'; data: null; isRefreshing: false; message: null }
   | { status: 'loading'; data: null; isRefreshing: false; message: string }
-  | { status: 'building'; data: AnalyticsReadModel | null; isRefreshing: false; message: string; previousStatus: AnalyticsFrameStatus | null }
+  | { status: 'building'; data: AnalyticsReadModel; isRefreshing: false; message: string; previousStatus: AnalyticsFrameStatus }
+  | AnalyticsCountingState
   | { status: 'unavailable'; data: null; isRefreshing: false; message: string }
   | { status: AnalyticsFrameStatus; data: AnalyticsReadModel; isRefreshing: boolean; message: string | null }
   | {
@@ -108,37 +118,42 @@ export type AnalyticsReadState =
       previousStatus: AnalyticsFrameStatus | null;
     };
 
-function windowSource(
-  update: AnalyticsUpdateDocument,
-  name: string,
-): AnalyticsWindowSources[keyof AnalyticsWindowSources] {
-  return {
-    window: update.slice_windows[name],
-    provenance: update.slice_provenance[name],
-  };
+/** The tone of each day that is counted, between the first and the last day with messages. */
+export interface AnalyticsToneDays {
+  first: string | null;
+  last: string | null;
+  points: readonly AnalyticsTrendPoint[];
+  /** The time from which on every message is counted: Infinity before the first day, -Infinity once all are. */
+  countedFrom: number;
 }
 
-export function adaptAnalyticsReadModel(update: AnalyticsUpdateDocument): AnalyticsReadModel {
+const trendPoints = (days: Counting['days']): AnalyticsTrendPoint[] => days
+  .map((point) => ({ at: point.date, value: point.sentiment_score, sampleCount: point.message_count }))
+  .sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+
+export function toneDays(state: AnalyticsReadState): AnalyticsToneDays {
+  if (state.data) {
+    const points = state.data.sentimentTrend;
+    return { first: points[0]?.at ?? null, last: points.at(-1)?.at ?? null, points, countedFrom: -Infinity };
+  }
+  const days = state.status === 'building' ? state.days : null;
+  if (!days) return { first: null, last: null, points: [], countedFrom: Infinity };
+  if (!days.length) return { first: null, last: null, points: [], countedFrom: -Infinity };
+  const counting = state.status === 'building' ? state.counting : null;
+  const [first, last] = [days[0], days.at(-1)!];
+  return { first, last,
+    points: trendPoints(counting?.days ?? []).filter(({ at }) => Date.parse(at) >= Date.parse(first) && Date.parse(at) <= Date.parse(last)),
+    countedFrom: counting?.counted_from ? Date.parse(counting.counted_from) : Infinity };
+}
+
+export function adaptAnalyticsReadModel(update: AnalyticsUpdateDocument, range: AnalyticsDateRange): AnalyticsReadModel {
+  const { creator_metrics: creator, graph } = update;
   return {
+    range,
     accountRef: update.account_ref,
     sourceRevision: update.source_revision,
-    projectionGeneration: update.projection_generation,
-    projectionDigest: update.projection_digest,
-    canonicalContentDigest: update.canonical_content_digest,
-    graphDigest: update.graph_digest,
-    pipelineRevision: update.pipeline_revision,
-    pipelineConfigDigest: update.pipeline_config_digest,
-    pipelineIdentityDigest: update.pipeline_identity_digest,
     analyzerProvenance: update.analyzer_provenance,
     metricProvenance: update.metric_provenance,
-    windowSources: {
-      creatorMetrics: windowSource(update, 'creator_metrics'),
-      responseMetrics: windowSource(update, 'response_time_metrics'),
-      sentimentTrend: windowSource(update, 'sentiment_trend'),
-      topics: windowSource(update, 'topics'),
-      conversationInsights: windowSource(update, 'conversation_metrics'),
-      graph: windowSource(update, 'graph'),
-    },
     topics: update.topics
       .map((topic) => ({
         id: topic.topic,
@@ -148,9 +163,7 @@ export function adaptAnalyticsReadModel(update: AnalyticsUpdateDocument): Analyt
         trendPercent: topic.trend,
       }))
       .sort((left, right) => right.volume - left.volume || left.label.localeCompare(right.label)),
-    sentimentTrend: update.sentiment_trend.trend
-      .map((point) => ({ at: point.date, value: point.sentiment_score, sampleCount: point.message_count }))
-      .sort((left, right) => Date.parse(left.at) - Date.parse(right.at)),
+    sentimentTrend: trendPoints(update.sentiment_trend.trend),
     response: {
       averageHandlingMinutes: update.response_time_metrics.average_handling_time_minutes,
       silencePercent: update.response_time_metrics.silence_percentage,
@@ -160,25 +173,25 @@ export function adaptAnalyticsReadModel(update: AnalyticsUpdateDocument): Analyt
       respondedCount: update.response_time_metrics.responded_count,
       provenance: update.response_time_metrics.provenance,
     },
-    creator: {
-      conversationCount: update.creator_metrics.conversation_count,
-      participantCount: update.creator_metrics.participant_count,
-      messageCount: update.creator_metrics.message_count,
-      inboundMessageCount: update.creator_metrics.inbound_message_count,
-      outboundMessageCount: update.creator_metrics.outbound_message_count,
-      averageMessagesPerConversation: update.creator_metrics.average_messages_per_conversation,
-      averageResponseSeconds: update.creator_metrics.average_response_seconds,
-      averageSentimentScore: update.creator_metrics.average_sentiment_score,
-      responseCoverage: update.creator_metrics.response_coverage,
-      provenance: update.creator_metrics.provenance,
+    creator: creator && {
+      conversationCount: creator.conversation_count,
+      participantCount: creator.participant_count,
+      messageCount: creator.message_count,
+      inboundMessageCount: creator.inbound_message_count,
+      outboundMessageCount: creator.outbound_message_count,
+      averageMessagesPerConversation: creator.average_messages_per_conversation,
+      averageResponseSeconds: creator.average_response_seconds,
+      averageSentimentScore: creator.average_sentiment_score,
+      responseCoverage: creator.response_coverage,
+      provenance: creator.provenance,
     },
     allConversationsModel: update.all_conversations_model,
-    graph: {
-      sourceRevision: update.graph.source_revision,
-      nodeCount: update.graph.node_count,
-      edgeCount: update.graph.edge_count,
-      nodeCountsByKind: update.graph.node_counts_by_kind,
-      edgeCountsByRelation: update.graph.edge_counts_by_relation,
+    graph: graph && {
+      sourceRevision: graph.source_revision,
+      nodeCount: graph.node_count,
+      edgeCount: graph.edge_count,
+      nodeCountsByKind: graph.node_counts_by_kind,
+      edgeCountsByRelation: graph.edge_counts_by_relation,
     },
   };
 }
@@ -191,7 +204,7 @@ export function classifyAnalyticsModel(model: AnalyticsReadModel): AnalyticsFram
   const displayedProvenance = [
     ...model.analyzerProvenance,
     model.response.provenance,
-    model.creator.provenance,
+    ...(model.creator ? [model.creator.provenance] : []),
   ];
   return model.allConversationsModel && displayedProvenance.every(provenanceIsModel)
     ? 'model'

@@ -1,17 +1,16 @@
 import { Box, Stack, Typography, styled } from '@mui/material';
-import { useMemo, type CSSProperties } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 
 import {
   formatCount,
   formatPercentValue,
   type AnalyticsTopicMetric,
 } from '../../analytics';
-import { useResultLayout } from '../../hooks/useStartupMessage';
 import { componentTokens, layoutTokens } from '../../theme';
 import { barArrival } from '../../theme/presentationMotion';
 import { ReservedRegion } from '../ui/ReservedRegion';
 import { ResultSlot } from '../ui/ResultSlot';
-import { LabelShape, TopicShapes } from '../ui/Skeletons';
+import { ComingValue } from '../ui/Skeletons';
 
 // The table shows once its panel holds topicTableMinWidth, and the list shows below that.
 const tableFits = `@container topics (min-width: ${componentTokens.analytics.topicTableMinWidth})`;
@@ -65,10 +64,28 @@ const NarrowTopic = styled('li')(({ theme }) => ({
   padding: theme.spacing(1.75, 0),
 }));
 
-// Quiet rows with the measures of a listed topic and of a table row. They stay in view when the list is scrolled.
-const inView = { position: 'sticky', top: 0 };
-const listShape = { gap: 2.25, pt: 2.5, pb: 5.5, '&& > p': { display: 'none' } };
-const rowShape = { gridTemplateColumns: componentTokens.analytics.topicColumns, py: 1, '&& > *': { mx: 1.25, textAlign: 'start' } };
+const change = 'Change from first\u00a0half';
+
+interface TopicRow {
+  id: string;
+  name: ReactNode;
+  /** The part of its track that the bar fills, in percent. */
+  bar: number;
+  /** The values, or null while they are still coming. */
+  values: { count: string; share: string; trend: string } | null;
+}
+
+// Rows as high as the finished ones, so the topics take their places.
+const comingRows: TopicRow[] = ['6.5em', '5em', '7.5em', '5.5em', '6em'].map((width) =>
+  ({ id: width, name: <ComingValue width={width} radius={4} />, bar: 0, values: null }));
+
+function topicRows(topics: readonly AnalyticsTopicMetric[]): TopicRow[] {
+  const maximum = Math.max(1, ...topics.map((topic) => topic.volume));
+  return topics.map((topic) => ({ id: topic.id, name: topic.label, bar: (topic.volume / maximum) * 100, values: {
+    count: formatCount(topic.volume), share: formatPercentValue(topic.sharePercent),
+    trend: topic.trendPercent === null ? '—' : formatPercentValue(topic.trendPercent),
+  } }));
+}
 
 const MagnitudeCell = styled(Box, { shouldForwardProp: (p) => p !== '$labelled' })<{ $labelled?: boolean }>(({ theme, $labelled }) => ({
   alignItems: 'center',
@@ -107,80 +124,72 @@ export interface TopicsTableProps {
   topics: readonly AnalyticsTopicMetric[] | null;
 }
 
-export function TopicsTable({ topics: values }: TopicsTableProps) {
-  const topics = values ?? [];
-  const maximum = useMemo(
-    () => Math.max(1, ...topics.map((topic) => topic.volume)),
-    [topics],
-  );
-
-  const countWidth = `${Math.max(3, ...topics.map((topic) => formatCount(topic.volume).length))}ch`;
+export function TopicsTable({ topics }: TopicsTableProps) {
+  const rows = topics ? topicRows(topics) : comingRows;
+  const countWidth = `${Math.max(3, ...rows.map(({ values }) => values?.count.length ?? 0))}ch`;
   const columnStyle = { '--topic-count-width': countWidth } as CSSProperties;
+  const track = (bar: number) => <BarTrack aria-hidden="true" data-visual="topic-track"><Bar style={{ width: `${bar}%` }} /></BarTrack>;
 
-  if (useResultLayout(values ? topics.length === 0 : null, false)) {
-    return <ResultSlot empty={!values} placeholder={<LabelShape />}><Typography sx={{ color: 'text.secondary' }}>No topics found for these dates.</Typography></ResultSlot>;
-  }
-
-  const header = <thead>
-    <tr role="row">
-      <th scope="col">Topic</th>
-      <th scope="col">Messages</th>
-      <th scope="col">Share</th>
-      <th scope="col">Change from previous period</th>
-    </tr>
-  </thead>;
+  const list = (
+    <ul aria-label="Topics">
+      {rows.map(({ id, name, bar, values }) => (
+        <NarrowTopic key={id}>
+          <Typography component="p" variant="subtitle2">{name}</Typography>
+          <MagnitudeCell $labelled>
+            {track(bar)}
+            <Typography component="span" variant="body2" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+              {values ? <><Typography component="span" variant="numericBody">{values.count}</Typography> messages</> : '\u00a0'}
+            </Typography>
+          </MagnitudeCell>
+          <NarrowMetadata>
+            <Typography variant="caption">{values ? `Share ${values.share}` : '\u00a0'}</Typography>
+            <Typography variant="caption">{values && `${change} ${values.trend}`}</Typography>
+          </NarrowMetadata>
+        </NarrowTopic>
+      ))}
+    </ul>
+  );
+  const table = (
+    <table aria-label="Topics" role="table">
+      <thead>
+        <tr role="row">
+          <th scope="col">Topic</th>
+          <th scope="col">Messages</th>
+          <th scope="col">Share</th>
+          <th scope="col">{change}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(({ id, name, bar, values }) => (
+          <tr role="row" key={id}>
+            <td>{name}</td>
+            <td>
+              <MagnitudeCell>
+                {track(bar)}
+                <Typography component="span" variant="numericBody">{values?.count ?? '\u00a0'}</Typography>
+              </MagnitudeCell>
+            </td>
+            <td>{values?.share}</td>
+            <td>{values?.trend}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+  // While they are coming, the rows stay in view when the list is scrolled.
+  const shown = (rowsOf: ReactNode) => <ResultSlot empty={!topics} placeholder={<Box sx={{ position: 'sticky', top: 0 }}>{rowsOf}</Box>}>{rowsOf}</ResultSlot>;
+  if (topics && !topics.length) return <Typography sx={{ color: 'text.secondary' }}>No topics found for these dates.</Typography>;
   // A scrolling list shows part of its next row. The list keeps one size whatever the topic count, so new dates
   // move nothing below it.
   return (
     <Box sx={{ containerName: 'topics', containerType: 'inline-size' }}>
     <ReservedRegion id="topics-list" scrollLabel="Scroll through topics" regionRole="scroll" size={{ xs: topicRegionSize.list }} sx={{ [tableFits]: { blockSize: topicRegionSize.table } }}>
       <NarrowTopics data-region-content style={columnStyle}>
-        <ResultSlot empty={!values} placeholder={<Box sx={inView}><TopicShapes row={listShape} /></Box>}><ul aria-label="Topics and trend">
-        {topics.map((topic) => (
-          <NarrowTopic key={topic.id}>
-            <Typography component="p" variant="subtitle2">{topic.label}</Typography>
-            <MagnitudeCell $labelled>
-              <BarTrack aria-hidden="true" data-visual="topic-track">
-                <Bar style={{ width: `${(topic.volume / maximum) * 100}%` }} />
-              </BarTrack>
-              <Typography component="span" variant="body2" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                <Typography component="span" variant="numericBody">{formatCount(topic.volume)}</Typography> messages
-              </Typography>
-            </MagnitudeCell>
-            <NarrowMetadata>
-              <Typography variant="caption">Share {formatPercentValue(topic.sharePercent)}</Typography>
-              <Typography variant="caption">
-                Change {topic.trendPercent === null ? '—' : formatPercentValue(topic.trendPercent)}
-              </Typography>
-            </NarrowMetadata>
-          </NarrowTopic>
-        ))}
-        </ul></ResultSlot>
+        {shown(list)}
       </NarrowTopics>
 
       <WideTopics data-region-content style={columnStyle}>
-        <ResultSlot empty={!values} placeholder={<><table>{header}</table><Box sx={inView}><TopicShapes row={rowShape} /></Box></>}>
-        <table aria-label="Topics and trend" role="table">
-          {header}
-          <tbody>
-            {topics.map((topic) => (
-              <tr role="row" key={topic.id}>
-                <td>{topic.label}</td>
-                <td>
-                  <MagnitudeCell>
-                    <BarTrack aria-hidden="true" data-visual="topic-track">
-                      <Bar style={{ width: `${(topic.volume / maximum) * 100}%` }} />
-                    </BarTrack>
-                    <Typography component="span" variant="numericBody">{formatCount(topic.volume)}</Typography>
-                  </MagnitudeCell>
-                </td>
-                <td>{formatPercentValue(topic.sharePercent)}</td>
-                <td>{topic.trendPercent === null ? '—' : formatPercentValue(topic.trendPercent)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        </ResultSlot>
+        {shown(table)}
       </WideTopics>
     </ReservedRegion>
     </Box>

@@ -57,11 +57,13 @@ def create_analytics_stores(
     gc_batch_size: int = 8,
     lazy: bool = False,
     retention_clock: Callable[[], datetime] = utc_now,
+    builds: bool = True,
 ) -> AnalyticsStores:
     """Build the projection stores for one backend.
 
     ``retention_clock`` reads the time the sqlite stores measure the analytics
     retention window against. The memory backend binds no window and ignores it.
+    Without ``builds`` the sqlite store removes the generations it finds when it opens.
     """
     if backend == "memory":
         repository = InMemoryGraphRepository(
@@ -108,6 +110,7 @@ def create_analytics_stores(
             rollback_retention=rollback_retention,
             gc_batch_size=gc_batch_size,
             clock=retention_clock,
+            builds=builds,
             contributions=contributions,
         )
         return AnalyticsStores(
@@ -123,6 +126,7 @@ def create_analytics_stores(
         rollback_retention=rollback_retention,
         gc_batch_size=gc_batch_size,
         clock=retention_clock,
+        builds=builds,
         busy_timeout_ms=busy_timeout_ms,
         contributions=contributions,
     )

@@ -26,14 +26,10 @@ from app.api.dependencies import (
     get_analytics_account_session,
     get_scoped_analytics_session,
 )
-from app.models.analytics import AnalyticsProjection
 from app.security.runtime_policy import RuntimePolicy
 from app.models.insights import (
     AnalyticsErrorResponse,
     AnalyticsUpdate,
-    ResponseTimeMetricsResponse,
-    SentimentTrendResponse,
-    TopicMetricsCollection,
     FindingsReadiness,
     FindingsRequest,
     GroupedFindingsRequest,
@@ -91,13 +87,15 @@ def _analytics_http_error(error: AnalyticsError) -> HTTPException:
     else:
         status_code = 503
         availability = "unavailable"
-    detail: dict[str, str | bool] = {
+    detail: dict[str, object] = {
         "code": error.code,
         "message": error.public_message,
         "availability": availability,
     }
     if isinstance(error, ProjectionUnavailable):
         detail["retryable"] = error.retryable
+        if error.days is not None:
+            detail["days"] = [day.isoformat() for day in error.days]
     return HTTPException(status_code=status_code, detail=detail)
 
 
@@ -109,77 +107,6 @@ def _request_context(
 ) -> tuple[str, datetime | None, datetime | None]:
     account_id = account_bound_to_session(policy, creator_account_id)
     return account_id, _timestamp(start_date), _timestamp(end_date)
-
-
-@router.get(
-    "/topics",
-    response_model=TopicMetricsCollection,
-    operation_id="getTopics",
-    responses=PROTECTED_ERROR_RESPONSES,
-)
-async def get_topic_metrics(
-    start_date: str | None = Query(None),
-    end_date: str | None = Query(None),
-    creator_account_id: str | None = Query(None),
-    policy: RuntimePolicy = Depends(
-        get_analytics_account_session, scope="function"
-    ),
-) -> TopicMetricsCollection:
-    try:
-        account_id, start, end = _request_context(
-            policy, creator_account_id, start_date, end_date
-        )
-        return await insights_service.fetch_topic_metrics(start, end, account_id)
-    except AnalyticsError as error:
-        raise _analytics_http_error(error) from error
-
-
-@router.get(
-    "/sentiment-trend",
-    response_model=SentimentTrendResponse,
-    operation_id="getSentimentTrend",
-    responses=PROTECTED_ERROR_RESPONSES,
-)
-async def get_sentiment_trend(
-    start_date: str | None = Query(None),
-    end_date: str | None = Query(None),
-    creator_account_id: str | None = Query(None),
-    policy: RuntimePolicy = Depends(
-        get_analytics_account_session, scope="function"
-    ),
-) -> SentimentTrendResponse:
-    try:
-        account_id, start, end = _request_context(
-            policy, creator_account_id, start_date, end_date
-        )
-        return await insights_service.fetch_sentiment_trend(start, end, account_id)
-    except AnalyticsError as error:
-        raise _analytics_http_error(error) from error
-
-
-@router.get(
-    "/response-time",
-    response_model=ResponseTimeMetricsResponse,
-    operation_id="getResponseTimeMetrics",
-    responses=PROTECTED_ERROR_RESPONSES,
-)
-async def get_response_time_metrics(
-    start_date: str | None = Query(None),
-    end_date: str | None = Query(None),
-    creator_account_id: str | None = Query(None),
-    policy: RuntimePolicy = Depends(
-        get_analytics_account_session, scope="function"
-    ),
-) -> ResponseTimeMetricsResponse:
-    try:
-        account_id, start, end = _request_context(
-            policy, creator_account_id, start_date, end_date
-        )
-        return await insights_service.fetch_response_time_metrics(
-            start, end, account_id
-        )
-    except AnalyticsError as error:
-        raise _analytics_http_error(error) from error
 
 
 @router.get(
@@ -205,26 +132,6 @@ async def get_full_analytics(
         )
     except AnalyticsError as error:
         raise _analytics_http_error(error) from error
-
-
-@router.get(
-    "/projection",
-    response_model=AnalyticsProjection,
-    operation_id="getAnalyticsProjection",
-    responses=PROTECTED_ERROR_RESPONSES,
-)
-async def get_projection(
-    creator_account_id: str | None = Query(None),
-    policy: RuntimePolicy = Depends(
-        get_analytics_account_session, scope="function"
-    ),
-) -> AnalyticsProjection:
-    account_id = account_bound_to_session(policy, creator_account_id)
-    try:
-        return await insights_service.active_projection(account_id)
-    except AnalyticsError as error:
-        raise _analytics_http_error(error) from error
-
 
 
 async def get_findings(request: Request, response: Response,

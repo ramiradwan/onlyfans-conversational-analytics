@@ -1385,7 +1385,7 @@ async def roll_runtime(roll_account, monkeypatch):
     from app.services import insights_service
 
     f = roll_account
-    f.scheduler = InProcessProjectionScheduler(f.pipeline)
+    f.scheduler, f.message_analysis = InProcessProjectionScheduler(f.pipeline), None
     monkeypatch.setattr(insights_service, 'analytics_runtime', lambda source=None: f)
     try:
         await f.scheduler.start()
@@ -1423,7 +1423,7 @@ async def test_roll_summary_refuses_selection_swap(roll_runtime, monkeypatch):
 
 def _check_stored_messages(f, update, expected):
     def check(projection):
-        assert projection.projection_generation == update.projection_generation
+        assert projection.source_revision == update.source_revision
         assert len(projection.message_enrichments) == update.creator_metrics.message_count == expected
         return True
 

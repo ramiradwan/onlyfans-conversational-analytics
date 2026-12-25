@@ -16,9 +16,11 @@ const tokens = componentTokens.FreshnessStatus;
 const breathe = keyframes({ from: { opacity: 0.45 }, to: { opacity: 1 } });
 const fade = keyframes({ from: { opacity: 0 }, to: { opacity: 1 } });
 
-export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new Date(), timeZone = viewerTimeZone(), override, onboarding = desktopOnboardingApi }: {
+export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new Date(), timeZone = viewerTimeZone(), override, messages, onboarding = desktopOnboardingApi }: {
   freshness: CatchupFreshness | null | undefined; bridge: BridgeConnectionState; snapshotUsable: boolean;
   now?: Date; timeZone?: string; override?: FreshnessPresentation;
+  /** The status of the messages while the status of a page stands in its place. */
+  messages?: string;
   onboarding?: DesktopOnboardingApi;
 }) {
   useSyncExternalStore(onboarding.subscribe, onboarding.getState, onboarding.getState);
@@ -87,7 +89,7 @@ export function FreshnessStatus({ freshness, bridge, snapshotUsable, now = new D
         <Box><Typography variant="subtitle2">{current.title}</Typography><Typography variant="body2">{current.sentence}</Typography></Box>
         {navigationError instanceof InboxCommandRefused ? <StartupStatus message={navigationError.message} />
           : navigationError && <Typography data-journey-state="desktop.browser_action_unavailable" role="alert" variant="body2">The browser action could not be opened. Open Chrome and try again.</Typography>}
-        <Box component="dl" sx={{ display: 'grid', gap: 1, m: 0 }}>{[...(note ? [{ label: 'Connection', value: note }] : []), ...rows].slice(0, 3).map((row) => <Box key={row.label}><Typography component="dt" variant="caption">{row.label}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, fontVariantNumeric: 'tabular-nums' }}>{row.value}</Typography></Box>)}</Box>
+        <Box component="dl" sx={{ display: 'grid', gap: 1, m: 0 }}>{[...(messages ? [{ label: 'Messages', value: messages }] : []), ...(note ? [{ label: 'Connection', value: note }] : []), ...rows].slice(0, 3).map((row) => <Box key={row.label}><Typography component="dt" variant="caption">{row.label}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, fontVariantNumeric: 'tabular-nums' }}>{row.value}</Typography></Box>)}</Box>
         {current.action && <Button disabled={opening} size="small" variant="outlined" component={current.action.destination === 'settings' ? 'a' : 'button'} href={current.action.destination === 'settings' ? '/settings#browser-extension' : undefined}
           onClick={() => { const destination = current.action?.destination; if (destination === 'creator' || destination === 'setup') void open(destination); }} sx={{ alignSelf: 'flex-start' }}>{current.action.label}</Button>}
       </Stack>

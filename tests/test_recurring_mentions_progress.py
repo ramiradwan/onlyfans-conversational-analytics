@@ -795,7 +795,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id=ACCOUNT,
             principal_id=actor.principal_id, capabilities=["analytics.heads", "report.progress"], report=object(),
             connection_id="page")
-        scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=projections))
+        scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=projections, message_analysis=None))
         socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={},
             app=SimpleNamespace(state=SimpleNamespace(analytics_scheduler=scheduler,
                 report_clock=lambda: x.f.clock.now)))

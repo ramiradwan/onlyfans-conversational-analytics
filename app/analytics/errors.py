@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 
 class AnalyticsError(RuntimeError):
     """Base error whose public fields never contain canonical values."""
@@ -35,6 +37,8 @@ class ProjectionUnavailable(AnalyticsError):
         self.building = availability == "building"
         self.reason_code = reason_code
         self.retryable = True
+        # The first and the last day with messages in the requested period, or none. Not set when they aren't known.
+        self.days: list[date] | None = None
         if self.building:
             self.code = "analytics_projection_building"
             self.public_message = "Analytics are being prepared."

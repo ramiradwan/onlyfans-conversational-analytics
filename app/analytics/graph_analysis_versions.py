@@ -449,6 +449,36 @@ def _maintained_metrics(db, account, generation, seq, plan):
         yield header
 
 
+def remove_generations(db, now):
+    """Remove every generation in one short transaction. Their versions stay for ``remove_left_versions``."""
+    db.execute("UPDATE projection_generations SET status='retired',retired_at=? WHERE status<>'retired'", (timestamp(now),))
+    collectors = db.execute("""SELECT name,sql FROM sqlite_schema WHERE type='trigger'
+        AND name IN ('analysis_collect','analysis_empty','analysis_minutes_collect') ORDER BY rowid""").fetchall()
+    # They would remove all versions in this transaction, and that can take a minute.
+    for name, _ in collectors:
+        db.execute(f"DROP TRIGGER {name}")
+    for table in ("graph_owned_edges", "graph_owned_nodes", "projection_generations"):
+        db.execute(f"DELETE FROM {table}")
+    for _, sql in collectors:
+        db.execute(sql)
+
+
+def remove_left_versions(database):
+    """Remove some of the versions that ``remove_generations`` has left. Return whether there were any."""
+    minute = "creator_account_id,conversation_ref,minute,valid_from"
+    with database.read() as db:
+        if db.execute("SELECT 1 FROM analysis_publications LIMIT 1").fetchone():
+            return False
+        table, key, limit = next((left for left in (
+            ("messages", "row_id", 200), ("metrics", "row_id", 200), ("relationships", "row_id", 2_000), ("ranks", "row_id", 2_000),
+            ("minutes", minute, 2_000)) if db.execute(f"SELECT 1 FROM analysis_{left[0]} LIMIT 1").fetchone()), (None, None, None))
+    if table is not None:
+        with database.transaction() as db:
+            db.execute(f"DELETE FROM analysis_{table} WHERE ({key}) IN (SELECT {key} FROM analysis_{table} ORDER BY {key} LIMIT ?)",
+                       (limit,))
+    return table is not None
+
+
 def write_versions(writer, conversations, plan, check, stats):
     account, generation = writer.partition_key, writer.generation_id
     check()
@@ -458,6 +488,12 @@ def write_versions(writer, conversations, plan, check, stats):
         current = db.execute("SELECT seq FROM analysis_publications WHERE generation_id=? AND published=1",
                              (parent,)).fetchone()
         basis = current[0] if current else 0
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version >= 53 and not db.execute(
+                "SELECT 1 FROM analysis_publications WHERE creator_account_id=? LIMIT 1", (account,)).fetchone():
+            # What ``remove_generations`` left would stay for good once the account has a publication again.
+            for table in ("messages", "metrics", "relationships", "ranks", "minutes"):
+                db.execute(f"DELETE FROM analysis_{table} WHERE creator_account_id=?", (account,))
         seq = db.execute("""INSERT INTO analysis_publications(generation_id,creator_account_id,basis,retention_cutoff)
             VALUES (?,?,?,?)""", (generation, account, basis, plan.cutoff)).lastrowid
         if plan.parent != parent:
@@ -504,7 +540,6 @@ def write_versions(writer, conversations, plan, check, stats):
                 db.execute("INSERT INTO analysis_ranks VALUES (NULL,?,?,?,?,?,?,?)", (account, seq, seq, *key, diff))
         from app.analytics.summary_buckets import MINUTES, stage_minutes
 
-        version = db.execute("PRAGMA user_version").fetchone()[0]
         if version >= 50:
             stage_minutes(db, account, seq, plan, replace_all, check)
         for header in _maintained_metrics(db, account, generation, seq, plan):

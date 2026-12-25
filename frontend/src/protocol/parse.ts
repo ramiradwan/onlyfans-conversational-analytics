@@ -31,6 +31,7 @@ import {
   rawChat,
   rawIngestChange,
   rawMessage,
+  score,
   stateChange,
   string,
   uuid,
@@ -391,7 +392,11 @@ const messagePayloadValidators: Record<string, Validator> = {
     readiness: literal('ready', 'degraded', 'unavailable'),
     updated_at: isoDateTime,
     detail: nullable(string),
-  }, { storage: object({ history: nonEmptyString, vault: nullable(nonEmptyString) }), publications: object({ metrics: nonEmptyString, findings: nonEmptyString }), startup: object({
+  }, { storage: object({ history: nonEmptyString, vault: nullable(nonEmptyString) }), publications: object({ findings: nonEmptyString }, {
+    metrics: nonEmptyString,
+    counting: object({ removals: integer(0), counted_from: nullable(isoDateTime), days: array(object({ date: isoDateTime, sentiment_score: score, message_count: integer(1) })) }),
+    disk_full: literal(true),
+  }), startup: object({
     binding: nonEmptyString, inbox: literal('starting', 'ready', 'unavailable'), findings: literal('starting', 'ready', 'unavailable'),
   }, { analytics: literal('starting', 'ready', 'unavailable'), retrying: boolean, ...removals, steps: object({}, { inbox: nonEmptyString, findings: nonEmptyString, analytics: nonEmptyString }) }) }),
   'companion.state': object({

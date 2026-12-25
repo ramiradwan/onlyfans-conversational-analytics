@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from typing import Any, Iterable, NamedTuple
 
 from app.analytics.enrichment import EnrichmentStage
 from app.analytics.enrichment_inputs import analyzer_policy
-from app.analytics.opaque_refs import conversation_ref, participant_ref
+from app.analytics.opaque_refs import REF_PREFIXES, RefDomain, conversation_ref, participant_ref
 from app.analytics.query_facts import imported_history_kind
 from app.models.analytics import MessageAnalysisInput
 
@@ -75,6 +75,11 @@ def digest(ref: str) -> bytes:
     return bytes.fromhex(ref[3:])
 
 
+def reference(domain: RefDomain, stored: bytes) -> str:
+    """The opaque reference that is stored in this form."""
+    return f"{REF_PREFIXES[domain]}:{stored.hex()}"
+
+
 def person(account: str, chat_id: str, participant: str | None) -> bytes:
     return digest(participant_ref(account, participant or f"placeholder:{chat_id}"))
 
@@ -94,10 +99,8 @@ class MessageAnalyzer:
                 raise ValueError("message_analysis_needs_independent_messages")
         self.config_digest = self.stage.config_digest
 
-    def __call__(self, account: str, message: Any) -> Row | None:
-        """Analyze one message of the messages file. System entries have no analysis."""
-        if message["event_kind"] is not None and imported_history_kind(message["event_kind"], message["chat_id"]) == "system":
-            return None
+    def __call__(self, account: str, message: Any) -> Row:
+        """Analyze one message of the messages file."""
         item = MessageAnalysisInput(
             creator_account_id=account, conversation_id=message["chat_id"],
             participant_id=message["participant"] or f"placeholder:{message['chat_id']}",
@@ -115,9 +118,28 @@ class MessageAnalyzer:
             engagement.state.value, _millionths(engagement.confidence), tuple(mentions))
 
 
+def counts(event_kind: str | None, chat: str) -> bool:
+    """Whether a message is one to count. System entries aren't."""
+    return event_kind is None or imported_history_kind(event_kind, chat) != "system"
+
+
 def read_messages(source, account: str, places: Iterable[int]) -> dict[int, Any]:
-    """The messages that are at these row numbers now, without removed ones."""
-    return {row["place"]: row for row in source.execute(_MESSAGES, (account, json.dumps(list(places))))}
+    """The messages to count that are at these row numbers now."""
+    return {row["place"]: row for row in source.execute(_MESSAGES, (account, json.dumps(list(places))))
+            if counts(row["event_kind"], row["chat_id"])}
+
+
+def message_day(source, account: str, start: datetime, end: datetime | None, order: str) -> date | None:
+    """The first or the last UTC day of a period on which there is a message to count."""
+    low = start.astimezone(timezone.utc).isoformat()[:19]
+    high = "~" if end is None else end.astimezone(timezone.utc).isoformat()[:19] + "~"
+    for sent_at, kind, chat in source.execute(f"""SELECT m.sent_at,m.event_kind_json,m.chat_id
+            FROM account_messages m JOIN account_chats c USING (creator_account_id,chat_id)
+            WHERE m.creator_account_id=? AND m.is_deleted=0 AND +c.is_deleted=0 AND m.sent_at BETWEEN ? AND ?
+            ORDER BY m.sent_at {order}""", (account, low, high)):
+        if counts(kind, chat):
+            return date.fromisoformat(sent_at[:10])
+    return None
 
 
 def read_rows(db, places: Iterable[int]) -> dict[int, tuple[int, int, Row]]:

@@ -1920,15 +1920,17 @@ class InMemoryTransportManager:
                                **await read(account, answer, opening=not previous and binding.listed is None))
                 known = (None, None) if force else last_heads
                 heads = None
+                # A yes is asked again when its time ends.
+                delays = [answer["wait"]] if "wait" in answer else []
                 if reader and current["findings"] == "ready":
                     # The known heads stand while the same yes is repeated.
                     repeated = known[0] and stood and "wait" in answer and answer.get("ready") == stood
                     heads = known[0] if repeated else await asyncio.to_thread(reader, known[0])
+                    if not repeated and (wait := getattr(socket.state, "publication_wait", None)):
+                        delays.append(wait)
                 if trailing:
                     trailing.cancel()
                     trailing = None
-                # A yes is asked again when its time ends.
-                delays = [answer["wait"]] if "wait" in answer else []
                 if binding.model:
                     model = binding.model
                     stage, revision = socket.state.model_stage()

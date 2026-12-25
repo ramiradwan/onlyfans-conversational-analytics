@@ -449,6 +449,11 @@ class InProcessProjectionScheduler:
         if pending is not None:
             pending.register(self._pending_question_state)
 
+    @property
+    def _builds(self) -> bool:
+        """Not while the analysis rows answer. Reads and report maintenance still run here then."""
+        return self.pipeline.message_analysis is None
+
     def _pending_question_state(self, account):
         """A refusal hint bound to the currently owned attempt, not a ready result."""
         with self._state_lock:
@@ -686,6 +691,8 @@ class InProcessProjectionScheduler:
     ) -> None:
         """Queue one coalesced scheduler-owned repair/rebuild and return."""
 
+        if not self._builds:
+            return
         with publish_readiness(), self._state_lock:
             if self._publication_closed.is_set():
                 return
@@ -863,6 +870,8 @@ class InProcessProjectionScheduler:
     async def _reconcile_accounts(self) -> None:
         await self._ensure_projection_storage()
         await self._ensure_publication_epoch()
+        if not self._builds:
+            return
         projections = getattr(self.pipeline, "projections", None)
         reconcile = getattr(projections, "reconcile_retention", None)
         if callable(reconcile):
@@ -926,6 +935,8 @@ class InProcessProjectionScheduler:
             raise ValueError("canonical_revision must be non-negative")
         if rebuild_scope is not None and not force:
             raise ValueError("creator admission requires an explicit rebuild")
+        if not self._builds:
+            return
         with self._state_lock:
             if self._publication_closed.is_set():
                 raise ProjectionCoordinatorClosed()

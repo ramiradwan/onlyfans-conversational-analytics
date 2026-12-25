@@ -1,4 +1,4 @@
-"""Compatibility snapshots use retained analytics without deleting history."""
+"""Analytics answers use retained messages without deleting history."""
 
 from __future__ import annotations
 
@@ -9,11 +9,10 @@ import pytest
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.errors import CanonicalAccountNotFound
-from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
+from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref, participant_ref
 from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.runtime import AnalyticsRuntime
 from app.analytics.scheduling import InProcessProjectionScheduler
-from app.models.analytics import WindowScope
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
 from app.services import insights_service
 
@@ -95,7 +94,7 @@ def _runtime(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["expired", "mixed", "empty_chat", "empty_account"])
-async def test_snapshot_uses_only_current_projection_membership(
+async def test_answers_use_only_retained_messages(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     state: str,
@@ -125,7 +124,7 @@ async def test_snapshot_uses_only_current_projection_membership(
         "empty_chat": {"empty": []},
         "empty_account": {},
     }[state]
-    expected_ids = ["recent-in", "recent-out"] if state == "mixed" else []
+    expected = 2 if state == "mixed" else 0
     repositories = create_canonical_repositories(
         "sqlite", canonical_path=tmp_path / "canonical.sqlite3"
     )
@@ -134,70 +133,57 @@ async def test_snapshot_uses_only_current_projection_membership(
     try:
         canonical_before = runtime.source.account_read_model(ACCOUNT)
         projection = runtime.pipeline.project_account(ACCOUNT).artifact.projection
-        snapshot = await insights_service.get_full_snapshot(ACCOUNT, source=runtime.source)
-        compatibility = await insights_service.fetch_conversations_for_account(
-            ACCOUNT, source=runtime.source
-        )
+        answer = await insights_service.build_analytics_update(ACCOUNT, None, None, source=runtime.source)
+        saved = insights_service.saved_metrics(ACCOUNT)
 
-        assert compatibility == snapshot.conversations
-        assert [message.id for chat in snapshot.conversations for message in chat.messages] == expected_ids
-        assert [chat.analyticsRef for chat in snapshot.conversations] == [
-            item.conversation_ref for item in projection.conversation_metrics
-        ]
-        assert snapshot.analytics.creator_metrics.message_count == len(expected_ids)
+        assert answer.creator_metrics.message_count == expected
         assert not {"message_enrichments", "conversation_metrics", "priorityScores",
-                    "unreadCounts"}.intersection(snapshot.analytics.model_dump())
+                    "unreadCounts"}.intersection(answer.model_dump())
         stored = runtime.pipeline.projections.get(ACCOUNT)
-        assert stored.projection_generation == snapshot.analytics.projection_generation
         assert stored.message_enrichments == projection.message_enrichments
         assert stored.conversation_metrics == projection.conversation_metrics
-        assert snapshot.analytics.all_conversations_model == all(
+        assert answer.all_conversations_model == all(
             item.provenance.mode == "model" and item.provenance.calibration_status == "calibrated"
             for item in projection.conversation_metrics
         )
-        assert snapshot.account_ref == snapshot.analytics.account_ref == account_ref(ACCOUNT)
-        assert snapshot.conversation_window == projection.window
-        assert snapshot.conversation_window.scope is WindowScope.ALL_TIME
-        provenance = snapshot.conversation_range_provenance
+        assert answer.account_ref == account_ref(ACCOUNT)
+        assert answer.source_revision == saved["source_revision"] == canonical_before.view_revision
+        assert answer.requested_window == answer.slice_windows["conversation_metrics"] == projection.window
+        provenance = answer.slice_provenance["conversation_metrics"]
         assert provenance.source_revision == canonical_before.view_revision
-        assert provenance.projection_generation == projection.projection_generation
-        assert provenance.projection_digest == projection.content_digest
-        assert provenance.canonical_content_digest == projection.canonical_content_digest
-        assert provenance.graph_digest == projection.graph_digest
-        assert provenance.sample_count == provenance.eligible_sample_count == len(expected_ids)
-        assert snapshot.conversation_metric_provenance.sample_count == len(expected_ids)
-        if expected_ids:
-            chat = snapshot.conversations[0]
-            assert chat.conversationId == "partially-retained"
-            assert chat.messageCount == 2
-            assert chat.startDate == recent[0][1]
-            assert chat.endDate == recent[1][1]
-            assert chat.averageResponseTime == 5
+        assert provenance.sample_count == provenance.eligible_sample_count == expected
+        assert answer.metric_provenance["conversation_metrics"].sample_count == expected
+        if expected:
+            [chat] = saved["conversation_metrics"]
+            assert chat["conversation_ref"] == conversation_ref(ACCOUNT, "partially-retained")
+            assert chat["message_count"] == 2
+            assert (datetime.fromisoformat(chat["started_at"]), datetime.fromisoformat(chat["ended_at"])) == (
+                recent[0][1], recent[1][1])
+            assert chat["average_response_seconds"] == 300
             assert provenance.sample_coverage == 1.0
             assert provenance.unavailable_reason is None
         else:
-            assert snapshot.conversations == []
-            assert snapshot.analytics.creator_metrics.conversation_count == 0
+            assert saved["conversation_metrics"] == []
+            assert answer.creator_metrics.conversation_count == 0
             assert provenance.effective_window.start is None
             assert provenance.effective_window.end is None
             assert provenance.sample_coverage is None
             assert provenance.unavailable_reason == "no_eligible_samples"
 
-        serialized = snapshot.model_dump_json()
+        serialized = answer.model_dump_json() + str(saved)
         for chat_id, messages in conversations.items():
             for message_id, _, text, _ in messages:
-                if message_id not in expected_ids:
-                    assert text not in serialized
-                    assert message_ref(ACCOUNT, chat_id, message_id) not in serialized
+                assert text not in serialized
+                assert message_ref(ACCOUNT, chat_id, message_id) not in serialized
         assert runtime.source.account_read_model(ACCOUNT) == canonical_before
         with pytest.raises(CanonicalAccountNotFound):
-            await insights_service.get_full_snapshot("unknown-account", source=runtime.source)
+            await insights_service.build_analytics_update("unknown-account", None, None, source=runtime.source)
     finally:
         assert await runtime.scheduler.close(timeout=1)
 
 
 @pytest.mark.asyncio
-async def test_retained_snapshots_do_not_mix_accounts_with_identical_local_ids(
+async def test_answers_do_not_mix_accounts_with_identical_local_ids(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -219,16 +205,12 @@ async def test_retained_snapshots_do_not_mix_accounts_with_identical_local_ids(
     try:
         for account_id in ("account-a", "account-b"):
             runtime.pipeline.project_account(account_id)
-            snapshot = await insights_service.get_full_snapshot(account_id, source=runtime.source)
-            assert snapshot.account_ref == account_ref(account_id)
-            assert len(snapshot.conversations) == 1
-            chat = snapshot.conversations[0]
-            assert chat.analyticsRef == conversation_ref(account_id, "shared-chat")
-            assert [message.text for message in chat.messages] == [f"Private {account_id}"]
-            assert chat.withUser.id == f"participant-{account_id}-shared-chat"
-            other_account = "account-b" if account_id == "account-a" else "account-a"
-            assert f"Private {other_account}" not in snapshot.model_dump_json()
-            assert f"Expired {account_id}" not in snapshot.model_dump_json()
-            assert message_ref(account_id, "shared-chat", "expired-message") not in snapshot.model_dump_json()
+            answer = await insights_service.build_analytics_update(account_id, None, None, source=runtime.source)
+            assert answer.account_ref == account_ref(account_id)
+            assert answer.creator_metrics.message_count == 1
+            [chat] = insights_service.saved_metrics(account_id)["conversation_metrics"]
+            assert chat["conversation_ref"] == conversation_ref(account_id, "shared-chat")
+            assert chat["participant_ref"] == participant_ref(account_id, f"participant-{account_id}-shared-chat")
+            assert chat["message_count"] == 1
     finally:
         assert await runtime.scheduler.close(timeout=1)

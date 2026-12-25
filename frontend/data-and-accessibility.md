@@ -45,7 +45,8 @@ Automated scans provide evidence but do not establish accessibility conformance 
 
 Acquisition coverage, projection readiness, and live freshness are separate states and remain separately available to the user.
 
-- **Up to date** is used only when applicable acquisition is complete, the projection is current, live freshness is current, and desired and effective history settings agree.
+- **Up to date** is used only when applicable acquisition is complete, the message list and live freshness are current, and desired and effective history settings agree. It says nothing about analytics. While the Analytics summary is open and something about it needs saying, the header shows the summary's status instead, and the status of the messages is the first row of its details.
+- While messages are being counted, Analytics shows a value only when every message in it is counted. Days that aren't counted yet are shaded, a grey block stands for a value that is still coming, a dash means that there is no value, and no value is corrected after it has appeared.
 - Combined status indicators use text and an icon or other non-color signal instead of color alone.
 - Partial analytics identify their basis, observed and complete ranges where applicable, sample size, as-of time, and projection revision.
 - A partial zero is not presented as an unqualified lifetime zero.

@@ -10,9 +10,10 @@ import {
 import { componentTokens, layoutTokens } from '../../theme';
 import { barArrival } from '../../theme/presentationMotion';
 import { ResultSlot } from '../ui/ResultSlot';
-import { TrackShape, ValueShape } from '../ui/Skeletons';
+import { ComingValue } from '../ui/Skeletons';
 
 const UNAVAILABLE = '—';
+const coming = <ComingValue />;
 
 function NumberParts({ parts }: { parts: Intl.NumberFormatPart[] | null }) {
   if (parts === null) return <>{UNAVAILABLE}</>;
@@ -59,7 +60,7 @@ const MetricSupport = styled('span')(({ theme }) => ({
 }));
 
 export interface ResponseOverviewProps {
-  metrics: AnalyticsResponseMetrics | null;
+  metrics: Omit<AnalyticsResponseMetrics, 'provenance'> | null;
 }
 
 export function ResponseOverview({ metrics }: ResponseOverviewProps) {
@@ -69,9 +70,9 @@ export function ResponseOverview({ metrics }: ResponseOverviewProps) {
   const coveragePercent = metrics?.responseCoverage == null
     ? null
     : formatRatioPercentParts(metrics.responseCoverage);
-  const coverageSupport = metrics?.responseCoverage == null
-    ? null
-    : `${formatCount(metrics.respondedCount)} of ${formatCount(metrics.responseOpportunityCount)} messages`;
+  // The bar and its caption keep their space while there is no value.
+  const track = { height: componentTokens.analytics.coverageHeight, mt: 1, mb: 0.5 };
+  const noCoverage = <><Box sx={track} /><MetricSupport sx={{ display: 'block' }}>{'\u00a0'}</MetricSupport></>;
   const turns = metrics?.turns == null ? UNAVAILABLE : formatDecimal(metrics.turns, 0);
 
   return (
@@ -81,7 +82,7 @@ export function ResponseOverview({ metrics }: ResponseOverviewProps) {
           <Typography component="dt" variant="body2" sx={{ color: 'text.secondary' }}>
             Average reply time
           </Typography>
-          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={<ValueShape />}>
+          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={coming}>
             <NumberParts parts={replyTime} />
           </ResultSlot></MetricValue>
         </Metric>
@@ -89,28 +90,29 @@ export function ResponseOverview({ metrics }: ResponseOverviewProps) {
           <Typography component="dt" variant="body2" sx={{ color: 'text.secondary' }}>
             Messages you replied to
           </Typography>
-          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={<ValueShape />}>
+          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={coming}>
             <NumberParts parts={coveragePercent} />
           </ResultSlot></MetricValue>
-          <ResultSlot empty={!metrics} placeholder={<Box sx={{ pt: 1 }}><TrackShape height={componentTokens.analytics.coverageHeight} /></Box>}>
-          {metrics?.responseCoverage != null && (
+          <Box component="dd" sx={{ m: 0 }}><ResultSlot empty={!metrics} placeholder={noCoverage}>
+          {metrics?.responseCoverage == null ? noCoverage : <>
             <Box aria-hidden="true" data-visual="reply-coverage-track" sx={{
-              bgcolor: 'surface.subtle', borderRadius: `${layoutTokens.radius.pill}px`,
-              height: componentTokens.analytics.coverageHeight, overflow: 'hidden', mt: 1, mb: 0.5,
+              ...track, bgcolor: 'surface.subtle', borderRadius: `${layoutTokens.radius.pill}px`, overflow: 'hidden',
             }}>
               <Box data-visual="reply-coverage-fill" sx={{ bgcolor: 'measurement.main', height: '100%', borderRadius: 'inherit', ...barArrival }}
                 style={{ width: `${Math.min(1, Math.max(0, metrics.responseCoverage)) * 100}%` }} />
             </Box>
-          )}
-          {coverageSupport && <MetricSupport sx={{ display: 'block' }}>{coverageSupport}</MetricSupport>}
-          </ResultSlot>
+            <MetricSupport sx={{ display: 'block' }}>
+              {formatCount(metrics.respondedCount)} of {formatCount(metrics.responseOpportunityCount)} messages
+            </MetricSupport>
+          </>}
+          </ResultSlot></Box>
         </Metric>
         <Metric>
           <Typography component="dt" variant="body2" sx={{ color: 'text.secondary' }}>
             Turns per conversation
           </Typography>
-          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={<ValueShape />}>
-            {turns}
+          <MetricValue data-visual="reply-metric-value"><ResultSlot empty={!metrics} placeholder={coming}>
+            <span>{turns}</span>
           </ResultSlot></MetricValue>
         </Metric>
       </Metrics>

@@ -43,7 +43,7 @@ def test_saved_metrics_read_only_retained_current_publication(ready, monkeypatch
     projection = ready.pipeline.project_account(ACCOUNT).artifact.projection
     calls = [analyzer.calls for analyzer in ready.analyzers]
     expected = projection.model_dump(mode="json", include={
-        "source_revision", "projection_generation", "projection_digest", "creator_metrics", "conversation_metrics",
+        "source_revision", "creator_metrics", "conversation_metrics",
     })
     assert insights_service.saved_metrics(ACCOUNT) == expected
     assert expected["creator_metrics"]["message_count"] == 9

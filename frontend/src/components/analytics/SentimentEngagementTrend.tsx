@@ -1,18 +1,17 @@
 import { Box, Stack, ToggleButton, ToggleButtonGroup, Typography, styled, useTheme } from '@mui/material';
-import { useId, useMemo, useState } from 'react';
+import { useId, useState } from 'react';
 
 import {
   formatDateLabel,
-  formatRatioPercent,
+  formatDay,
   formatSentimentScore,
   sentimentLabel,
-  type AnalyticsTrendPoint,
+  type AnalyticsToneDays,
 } from '../../analytics';
-import { useResultLayout } from '../../hooks/useStartupMessage';
 import { componentTokens } from '../../theme';
-import { lineArrival, pointArrival } from '../../theme/presentationMotion';
+import { appear, lineArrival, pointArrival } from '../../theme/presentationMotion';
 import { ResultSlot } from '../ui/ResultSlot';
-import { ChartShape, LabelShape, ValueShape } from '../ui/Skeletons';
+import { ComingValue } from '../ui/Skeletons';
 
 const WIDTH = 640;
 const HEIGHT = 260;
@@ -23,14 +22,14 @@ const RIGHT = 28;
 const TOP = 18;
 const BOTTOM = 38;
 const PLOT_WIDTH = WIDTH - LEFT - RIGHT;
+const PLOT_END = WIDTH - RIGHT;
 const PLOT_HEIGHT = HEIGHT - TOP - BOTTOM;
 const ZERO_Y = TOP + PLOT_HEIGHT / 2;
 
-type Polarity = 'positive' | 'neutral' | 'negative' | 'engagement';
+type Polarity = 'positive' | 'neutral' | 'negative';
 
 interface ActivePoint {
-  series: 'sentiment' | 'engagement';
-  index: number;
+  at: string;
   left: number;
   top: number;
   label: string;
@@ -43,8 +42,13 @@ const Plot = styled(Box)(({ theme }) => ({
   minHeight: componentTokens.analytics.chartHeight,
   overflow: 'hidden',
   position: 'relative',
-  '& path': lineArrival,
+  // The introduction plays for a chart that opens complete. A growing chart fades in day by day.
+  '&[data-arriving] path': lineArrival,
+  '&[data-arriving] [data-endpoint="true"]::before': pointArrival,
 }));
+
+// Covers the days that were just counted and fades out over them, so the older part of the chart stands still.
+const Uncovering = styled('rect')({ ...appear, opacity: 0, '@starting-style': { opacity: 1 } });
 
 const ChartSvg = styled('svg')({
   display: 'block',
@@ -117,7 +121,7 @@ const MarkButton = styled('button', {
       height: componentTokens.analytics.latestMarkSize,
       width: componentTokens.analytics.latestMarkSize,
       boxSizing: 'content-box',
-      ...pointArrival,
+      '@starting-style': { opacity: 0 },
     },
     '&[data-endpoint="true"] .chart-marker-symbol': { color: theme.vars.palette.measurement.contrastText, transform: 'none' },
     '&:focus-visible': {
@@ -151,29 +155,6 @@ const TooltipBox = styled(Box)(({ theme }) => ({
   zIndex: theme.zIndex.tooltip,
 }));
 
-const Legend = styled(Stack)(({ theme }) => ({
-  alignItems: 'center',
-  flexDirection: 'row',
-  flexWrap: 'wrap',
-  gap: theme.spacing(2),
-}));
-
-const LegendItem = styled(Stack)(({ theme }) => ({
-  alignItems: 'center',
-  flexDirection: 'row',
-  gap: theme.spacing(0.75),
-}));
-
-const LegendLine = styled('span', {
-  shouldForwardProp: (property) => property !== '$color',
-})<{ $color: string }>(({ $color }) => ({
-  backgroundColor: $color,
-  borderRadius: componentTokens.analytics.dataEndRadius,
-  display: 'inline-block',
-  height: 2,
-  width: 24,
-}));
-
 const DateExtent = styled(Stack)(({ theme }) => ({
   flexDirection: 'row',
   justifyContent: 'space-between',
@@ -201,34 +182,8 @@ const TableScroller = styled(Box)(({ theme }) => ({
   },
 }));
 
-function xFor(index: number, count: number): number {
-  if (count <= 1) return LEFT + PLOT_WIDTH / 2;
-  return LEFT + (index / (count - 1)) * PLOT_WIDTH;
-}
-
 function yForSentiment(value: number): number {
   return TOP + ((1 - value) / 2) * PLOT_HEIGHT;
-}
-
-function yForRatio(value: number): number {
-  return TOP + (1 - value) * PLOT_HEIGHT;
-}
-
-function linePath(points: readonly AnalyticsTrendPoint[], ratio = false): string {
-  return points
-    .map((point, index) => {
-      const x = xFor(index, points.length);
-      const y = ratio ? yForRatio(point.value) : yForSentiment(point.value);
-      return `${index === 0 ? 'M' : 'L'} ${x.toFixed(2)} ${y.toFixed(2)}`;
-    })
-    .join(' ');
-}
-
-function areaPath(points: readonly AnalyticsTrendPoint[]): string {
-  if (points.length === 0) return '';
-  const firstX = xFor(0, points.length);
-  const lastX = xFor(points.length - 1, points.length);
-  return `${linePath(points)} L ${lastX.toFixed(2)} ${ZERO_Y.toFixed(2)} L ${firstX.toFixed(2)} ${ZERO_Y.toFixed(2)} Z`;
 }
 
 function pointPolarity(value: number): Polarity {
@@ -240,36 +195,38 @@ function pointPolarity(value: number): Polarity {
 function markerSymbol(polarity: Polarity): string {
   if (polarity === 'positive') return '+';
   if (polarity === 'negative') return '−';
-  if (polarity === 'neutral') return '•';
-  return '×';
+  return '•';
 }
 
 export interface SentimentEngagementTrendProps {
-  sentiment: readonly AnalyticsTrendPoint[] | null;
-  engagement?: readonly AnalyticsTrendPoint[];
+  days: AnalyticsToneDays;
+  /** Says that these dates have no messages. */
+  none: string | null;
 }
 
-export function SentimentEngagementTrend({
-  sentiment: values,
-  engagement,
-}: SentimentEngagementTrendProps) {
+export function SentimentEngagementTrend({ days: { first, last, points, countedFrom }, none }: SentimentEngagementTrendProps) {
   const theme = useTheme();
   const tooltipId = useId().replace(/:/g, '') + '-tooltip';
   const [active, setActive] = useState<ActivePoint | null>(null);
   const [view, setView] = useState<'chart' | 'table'>('chart');
-  const engagementByDate = useMemo(
-    () => new Map((engagement ?? []).map((point) => [point.at, point])),
-    [engagement],
-  );
+  if (active && !points.some((point) => point.at === active.at)) setActive(null);
 
-  const sentiment = values ?? [];
-  if (!values && active) setActive(null);
-  if (useResultLayout(values ? sentiment.length === 0 : null, false)) {
-    return <ResultSlot empty={!values} placeholder={<LabelShape />}><Typography sx={{ color: 'text.secondary' }}>Nothing to show for these dates.</Typography></ResultSlot>;
-  }
+  const latest = points.at(-1);
+  const waiting = !latest && !none;
+  const start = first ? Date.parse(first) : 0;
+  const span = last ? Date.parse(last) - start : 0;
+  const xFor = (at: string) => LEFT + (span ? (Date.parse(at) - start) / span : 0.5) * PLOT_WIDTH;
+  // The shade ends at the first day that is counted.
+  const shadeEnd = countedFrom <= start ? LEFT : countedFrom > start + span ? PLOT_END
+    : LEFT + ((countedFrom - start) / span) * PLOT_WIDTH;
+  const [shade, setShade] = useState({ end: shadeEnd, before: shadeEnd });
+  if (shade.end !== shadeEnd) setShade({ end: shadeEnd, before: shade.end });
+  const [arriving] = useState(points.length > 0 && countedFrom === -Infinity);
 
-  const latestSentiment = sentiment[sentiment.length - 1];
-  const latestEngagement = engagement?.[engagement.length - 1];
+  const line = points.map((point, index) =>
+    `${index === 0 ? 'M' : 'L'} ${xFor(point.at).toFixed(2)} ${yForSentiment(point.value).toFixed(2)}`).join(' ');
+  const area = latest && `${line} L ${xFor(latest.at).toFixed(2)} ${ZERO_Y.toFixed(2)} L ${xFor(points[0].at).toFixed(2)} ${ZERO_Y.toFixed(2)} Z`;
+  const day = (at: string) => formatDateLabel(at, 'UTC');
 
   return (
     <Stack spacing={1.5}>
@@ -279,29 +236,21 @@ export function SentimentEngagementTrend({
         useFlexGap
         sx={{ alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}
       >
-        <ResultSlot empty={!values} inline placeholder={<ValueShape variant="insight" />}>
-        {values && <Legend aria-label={engagement?.length ? 'Chart legend' : 'Series label'}>
-          <LegendItem>
-            {latestEngagement && <LegendLine $color={theme.vars.palette.chart.sentiment} aria-hidden="true" />}
-            <Box data-visual="latest-tone" sx={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 1.5 }}>
+        {/* One width and one line height for the value and for what takes its place, so nothing moves around them. */}
+        <Box sx={{ flex: '1 1 15rem', minWidth: 0 }}>
+          <ResultSlot empty={waiting} placeholder={<Typography variant="insight"><ComingValue /></Typography>}>
+            {latest ? <Box data-visual="latest-tone" sx={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 1.5 }}>
               <Typography component="span" variant="detailLabel" sx={{ color: 'text.secondary' }}>
-                Tone: {sentimentLabel(latestSentiment.value)}{' '}
+                {formatDay(latest.at)}: {sentimentLabel(latest.value)}{' '}
               </Typography>
               <Typography component="span" variant="insight" sx={{ color: 'measurement.dark' }}>
-                {formatSentimentScore(latestSentiment.value)}
+                {formatSentimentScore(latest.value)}
               </Typography>
-            </Box>
-          </LegendItem>
-          {latestEngagement && (
-            <LegendItem>
-              <LegendLine $color={theme.vars.palette.chart.neutral} aria-hidden="true" />
-              <Typography variant="caption">
-                Engagement: {formatRatioPercent(latestEngagement.value)}
-              </Typography>
-            </LegendItem>
-          )}
-        </Legend>}
-        </ResultSlot>
+            </Box> : <Typography component="p" variant="insight">
+              <Typography component="span" role="status" sx={{ color: 'text.secondary', letterSpacing: 'normal' }}>{none}</Typography>
+            </Typography>}
+          </ResultSlot>
+        </Box>
         <ToggleButtonGroup
           aria-label="View"
           exclusive
@@ -320,10 +269,10 @@ export function SentimentEngagementTrend({
       </Stack>
 
       <Box data-reserved-region="tone-view" data-region-role="scroll" sx={{ height: componentTokens.analytics.chartHeight + 32, overflowY: 'auto', scrollbarGutter: 'stable' }}>
-      <ResultSlot empty={!values} placeholder={<ChartShape />}>
-      {values && (view === 'chart' ? (
+      <ResultSlot empty={waiting} keep>
+      {view === 'chart' ? (
         <>
-          <Plot>
+          <Plot data-arriving={arriving || undefined}>
             <ChartSvg
               viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
               preserveAspectRatio="none"
@@ -336,7 +285,7 @@ export function SentimentEngagementTrend({
                   <line
                     key={tick}
                     x1={LEFT}
-                    x2={WIDTH - RIGHT}
+                    x2={PLOT_END}
                     y1={y}
                     y2={y}
                     stroke={theme.vars.palette.chart.grid}
@@ -345,9 +294,11 @@ export function SentimentEngagementTrend({
                   />
                 );
               })}
+              <rect data-visual="uncounted-days" x={LEFT} width={shadeEnd - LEFT} y={TOP} height={PLOT_HEIGHT}
+                fill={theme.vars.palette.surface.subtle} />
               <line
-                x1={LEFT}
-                x2={WIDTH - RIGHT}
+                x1={PLOT_END}
+                x2={shadeEnd}
                 y1={ZERO_Y}
                 y2={ZERO_Y}
                 data-visual="tone-baseline"
@@ -365,9 +316,9 @@ export function SentimentEngagementTrend({
                 strokeWidth="1"
                 vectorEffect="non-scaling-stroke"
               />
-              <path d={areaPath(sentiment)} fill={theme.vars.palette.chart.area} />
+              <path d={area} fill={theme.vars.palette.chart.area} />
               <path
-                d={linePath(sentiment)}
+                d={line}
                 fill="none"
                 stroke={theme.vars.palette.chart.sentiment}
                 strokeLinecap="round"
@@ -375,18 +326,8 @@ export function SentimentEngagementTrend({
                 strokeWidth="2.5"
                 vectorEffect="non-scaling-stroke"
               />
-              {engagement?.length ? (
-                <path
-                  d={linePath(engagement, true)}
-                  fill="none"
-                  stroke={theme.vars.palette.chart.neutral}
-                  strokeDasharray="6 4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="1.5"
-                  vectorEffect="non-scaling-stroke"
-                />
-              ) : null}
+              {shade.before > shadeEnd && <Uncovering key={shadeEnd} x={shadeEnd} width={shade.before - shadeEnd} y={TOP} height={PLOT_HEIGHT}
+                fill={theme.vars.palette.surface.subtle} />}
             </ChartSvg>
 
             {[1, 0, -1].map((tick) => (
@@ -402,55 +343,31 @@ export function SentimentEngagementTrend({
               </AxisLabel>
             ))}
 
-            {sentiment.map((point, index) => {
-              const x = xFor(index, sentiment.length);
+            {points.map((point) => {
+              const x = xFor(point.at);
               const y = yForSentiment(point.value);
               const polarity = pointPolarity(point.value);
-              const label = `${formatDateLabel(point.at)}: ${sentimentLabel(point.value)} tone, ${formatSentimentScore(point.value)}, ${point.sampleCount} messages`;
+              const label = `${day(point.at)}: ${sentimentLabel(point.value)} tone, ${formatSentimentScore(point.value)}, ${point.sampleCount} messages`;
               return (
                 <MarkButton
-                  key={'sentiment-' + point.at}
+                  key={point.at}
                   type="button"
                   $polarity={polarity}
                   aria-label={label}
-                  aria-describedby={active?.series === 'sentiment' && active.index === index ? tooltipId : undefined}
-                  data-emphasized={index === sentiment.length - 1 ? 'true' : undefined}
-                  data-endpoint={index === sentiment.length - 1 ? 'true' : undefined}
+                  aria-describedby={active?.at === point.at ? tooltipId : undefined}
+                  data-emphasized={point === latest ? 'true' : undefined}
+                  data-endpoint={point === latest ? 'true' : undefined}
                   data-hit-target={componentTokens.analytics.markHitTarget}
                   style={{ left: `${(x / WIDTH) * 100}%`, top: `${(y / HEIGHT) * 100}%` }}
-                  onMouseEnter={() => setActive({ series: 'sentiment', index, left: x, top: y, label })}
+                  onMouseEnter={() => setActive({ at: point.at, left: x, top: y, label })}
                   onMouseLeave={() => setActive(null)}
-                  onFocus={() => setActive({ series: 'sentiment', index, left: x, top: y, label })}
+                  onFocus={() => setActive({ at: point.at, left: x, top: y, label })}
                   onBlur={() => setActive(null)}
                   onKeyDown={(event) => {
                     if (event.key === 'Escape') setActive(null);
                   }}
                 >
                   <MarkerSymbol className="chart-marker-symbol" aria-hidden="true">{markerSymbol(polarity)}</MarkerSymbol>
-                </MarkButton>
-              );
-            })}
-
-            {engagement?.map((point, index) => {
-              const x = xFor(index, engagement.length);
-              const y = yForRatio(point.value);
-              const label = `${formatDateLabel(point.at)}: engagement ${formatRatioPercent(point.value)}, ${point.sampleCount} observations`;
-              return (
-                <MarkButton
-                  key={'engagement-' + point.at}
-                  type="button"
-                  $polarity="engagement"
-                  aria-label={label}
-                  aria-describedby={active?.series === 'engagement' && active.index === index ? tooltipId : undefined}
-                  data-emphasized={index === engagement.length - 1 ? 'true' : undefined}
-                  data-hit-target={componentTokens.analytics.markHitTarget}
-                  style={{ left: `${(x / WIDTH) * 100}%`, top: `${(y / HEIGHT) * 100}%` }}
-                  onMouseEnter={() => setActive({ series: 'engagement', index, left: x, top: y, label })}
-                  onMouseLeave={() => setActive(null)}
-                  onFocus={() => setActive({ series: 'engagement', index, left: x, top: y, label })}
-                  onBlur={() => setActive(null)}
-                >
-                  <MarkerSymbol className="chart-marker-symbol" aria-hidden="true">{markerSymbol('engagement')}</MarkerSymbol>
                 </MarkButton>
               );
             })}
@@ -471,10 +388,10 @@ export function SentimentEngagementTrend({
 
           <DateExtent aria-hidden="true">
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-              {formatDateLabel(sentiment[0].at)}
+              {first ? day(first) : '\u00a0'}
             </Typography>
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-              {formatDateLabel(latestSentiment.at)}
+              {last && day(last)}
             </Typography>
           </DateExtent>
         </>
@@ -486,28 +403,21 @@ export function SentimentEngagementTrend({
                 <th scope="col">Date</th>
                 <th scope="col">Tone (−1 to +1)</th>
                 <th scope="col">Messages</th>
-                {engagement?.length ? <th scope="col">Engagement</th> : null}
               </tr>
             </thead>
             <tbody>
-              {sentiment.map((point) => (
+              {!latest && <tr><td colSpan={3}>{none ? '—' : <ComingValue radius={4} />}</td></tr>}
+              {[...points].reverse().map((point) => (
                 <tr key={point.at}>
-                  <td>{formatDateLabel(point.at)}</td>
+                  <td>{day(point.at)}</td>
                   <td>{sentimentLabel(point.value)} · {formatSentimentScore(point.value)}</td>
                   <td>{point.sampleCount}</td>
-                  {engagement?.length ? (
-                    <td>
-                      {engagementByDate.has(point.at)
-                        ? formatRatioPercent(engagementByDate.get(point.at)?.value ?? 0)
-                        : '—'}
-                    </td>
-                  ) : null}
                 </tr>
               ))}
             </tbody>
           </table>
         </TableScroller>
-      ))}
+      )}
       </ResultSlot>
       </Box>
     </Stack>

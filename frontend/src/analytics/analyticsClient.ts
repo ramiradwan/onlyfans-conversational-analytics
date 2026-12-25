@@ -5,7 +5,7 @@ import {
   parseAnalyticsUpdate,
   type AnalyticsUpdateDocument,
 } from './analyticsContract';
-import type { AnalyticsDateRange } from './analyticsReadModel';
+import { rangeDates, type AnalyticsDateRange } from './analyticsRange';
 import { INSIGHTS_FULL } from '../config/endpoints';
 import { readStoreData } from '../services/startupReadiness';
 
@@ -15,6 +15,7 @@ const errorDetailSchema = z
     message: z.string().min(1),
     availability: z.string().nullable().optional(),
     retryable: z.boolean().nullable().optional(),
+    days: z.array(z.iso.date()).max(2).nullable().optional(),
   })
   .strict();
 const errorEnvelopeSchema = z.object({ detail: errorDetailSchema }).strict();
@@ -26,6 +27,8 @@ export class AnalyticsClientError extends Error {
   readonly code: string;
   readonly availability: string | null;
   readonly retryable: boolean;
+  /** The first and the last UTC day with messages in the requested dates, none, or null when the service didn't say. */
+  readonly days: readonly string[] | null;
 
   constructor(options: {
     status?: AnalyticsHttpStatus;
@@ -33,6 +36,7 @@ export class AnalyticsClientError extends Error {
     message: string;
     availability?: string | null;
     retryable?: boolean;
+    days?: readonly string[] | null;
   }) {
     super(options.message);
     this.name = 'AnalyticsClientError';
@@ -40,6 +44,7 @@ export class AnalyticsClientError extends Error {
     this.code = options.code;
     this.availability = options.availability ?? null;
     this.retryable = options.retryable ?? false;
+    this.days = options.days ?? null;
   }
 }
 
@@ -51,8 +56,11 @@ function utcBoundary(date: string, boundary: 'start' | 'end'): string {
 export function buildAnalyticsUrl(baseUrl: string, range?: AnalyticsDateRange): string {
   const base = baseUrl.replace(/\/$/, '');
   const url = new URL(`${base}${INSIGHTS_FULL}`, window.location.origin);
-  if (range?.startDate) url.searchParams.set('start_date', utcBoundary(range.startDate, 'start'));
-  if (range?.endDate) url.searchParams.set('end_date', utcBoundary(range.endDate, 'end'));
+  if (!range) return url.toString();
+  const { startDate, endDate } = rangeDates(range);
+  if (startDate) url.searchParams.set('start_date', utcBoundary(startDate, 'start'));
+  // The last days have no end, so a message that is stamped slightly ahead of this clock counts too.
+  if (endDate && !('days' in range)) url.searchParams.set('end_date', utcBoundary(endDate, 'end'));
   return url.toString();
 }
 
@@ -85,6 +93,7 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
       ? 'Your analytics are still being prepared.' : fallback.message,
     availability: detail?.availability ?? null,
     retryable: detail?.retryable ?? status === 503,
+    days: detail?.days,
   });
 }
 

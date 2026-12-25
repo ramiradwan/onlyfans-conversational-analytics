@@ -17,7 +17,7 @@ import { OBSERVER_REGIONS as REQUIRED_REGIONS, collectObserverDiagnostics } from
 export { OBSERVER_REGIONS as REQUIRED_REGIONS } from './observer-diagnostics.mjs';
 export const REQUIRED_STATES = {
   home: ['loading', 'snapshot:fresh', 'snapshot:syncing', 'snapshot:populated', 'read-model:resyncing', 'read-model:realtime', 'agent:config-mismatch', 'counts:null', 'coverage:blocked'],
-  analytics: ['loading', 'loading:model', 'model:error', 'tone:Table', 'tone:Chart', 'dates:invalid'],
+  analytics: ['loading', 'loading:model', 'loading:counting', 'counting:model', 'model:disk-full', 'model:error', 'tone:Table', 'tone:Chart', 'dates:invalid'],
   inbox: ['loading', 'message:pending', 'message:error', 'message:empty:success', 'message:populated:error', 'message:populated:prepend', 'message:populated:long'],
   settings: ['loading', 'control:pending', 'control:9999', 'control:10000', 'control:authoritative', 'disconnect:cancel', 'archive:invalid', 'delete:error', 'redemption:success:readiness', 'redemption:network:readiness', 'export:success:response', 'pairing:expired', 'pairing:confirmed:result'],
   graph: ['loading', 'pending:current', 'current:pending', 'current:unavailable', 'current:degraded'],
@@ -26,7 +26,7 @@ export const REQUIRED_STATES = {
   options: ['unknown:phase', 'unknown:pairing', 'unknown:commercial'],
   'production-boot': ['delayed-renderer-and-fonts', 'request-error:Sign in with passkey', 'request-error:Create passkey', 'session-status-unavailable'],
 };
-const TRANSITION_COUNTS = { home: { 390: 75, 1440: 73 }, analytics: 18, inbox: { 390: 56, 820: 56, 1440: 55 }, settings: 269, passkey: 17, graph: 9, setup: 84, options: 16, 'production-boot': 4 };
+const TRANSITION_COUNTS = { home: { 390: 75, 1440: 73 }, analytics: 21, inbox: { 390: 56, 820: 56, 1440: 55 }, settings: 269, passkey: 17, graph: 9, setup: 84, options: 16, 'production-boot': 4 };
 export function validateInventory(reports, expected = DYNAMIC_VIEWS) {
   for (const report of reports) {
     assert(DYNAMIC_VIEWS.includes(report.view), `Unknown captured view: ${report.view}`);
@@ -82,10 +82,12 @@ async function driveWorkspace(page, view, base, step, mode) {
     return;
   }
   if (view === 'analytics') {
-    for (const prior of ['loading', 'model']) for (const state of ['loading', 'building', 'unavailable', 'baseline', 'model', 'error']) {
+    for (const prior of ['loading', 'model']) for (const state of ['loading', 'counting', 'disk-full', 'building', 'unavailable', 'model', 'error']) {
       await push('analytics', prior);
       await step(`${prior}:${state}`, () => push('analytics', state));
     }
+    await push('analytics', 'counting');
+    await step('counting:model', () => push('analytics', 'model'));
     await driveWorkspaceDetails(page, view, step, unseen);
     return;
   }

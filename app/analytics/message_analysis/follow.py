@@ -16,7 +16,8 @@ from time import perf_counter
 from app.analytics.message_analysis.check import plan_check
 from app.analytics.message_analysis.position import EXPIRY_MARGIN_US, Group, Head, Outcome, Work, continues, places_of, read_heads
 from app.analytics.message_analysis.rows import (
-    DAY_US, MessageAnalyzer, Missing, Row, digest, mark_missing, microseconds, moment, person, put, read_messages, remove, set_person,
+    DAY_US, MessageAnalyzer, Missing, Row, counts, digest, mark_missing, microseconds, moment, person, put, read_messages, remove,
+    set_person,
 )
 from app.analytics.opaque_refs import account_ref, conversation_ref
 from app.persistence.database import LocalSQLite
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 WRITE_SECONDS = 0.1
 CHANGES, ANALYZED, COMPARED = 256, 200, 1_000
 # What restarts the filler from the newest message.
-FROM_THE_TOP = dict(fill_sent_at=None, fill_place=None, fill_done=0)
+FROM_THE_TOP = dict(fill_sent_at=None, fill_place=None)
 
 
 class MessageAnalysisWorker:
@@ -81,7 +82,7 @@ class MessageAnalysisWorker:
             number = db.execute("SELECT analyzer_no FROM message_analysis_analyzers WHERE config_digest=?",
                                 (self._analyzer.config_digest,)).fetchone()[0]
             db.execute("""UPDATE message_analysis_accounts SET analyzer_no=?1,filling=ifnull(filling,'renewed'),
-                fill_sent_at=NULL,fill_place=NULL,fill_done=0 WHERE analyzer_no IS NOT ?1""", (number,))
+                fill_sent_at=NULL,fill_place=NULL WHERE analyzer_no IS NOT ?1""", (number,))
         self._analyzer_no = number
 
     def _add_accounts(self, heads: dict[bytes, Head], now: int) -> None:
@@ -296,12 +297,7 @@ class MessageAnalysisWorker:
         if position["filling"] is None or not self._may_analyze(work):
             return None
         oldest = moment(work.cut).isoformat()
-        total = position["fill_total"]
-        since = position["fill_sent_at"], position["fill_place"]
-        if since[0] is None:
-            since = "~", 0
-            total = source.execute("SELECT count(*) FROM account_messages WHERE creator_account_id=? AND is_deleted=0 AND sent_at>?",
-                                   (account, oldest)).fetchone()[0]
+        since = ("~", 0) if position["fill_sent_at"] is None else (position["fill_sent_at"], position["fill_place"])
         page = source.execute("""SELECT rowid,sent_at FROM account_messages
             WHERE creator_account_id=? AND is_deleted=0 AND sent_at>? AND (sent_at,rowid)<(?,?)
             ORDER BY sent_at DESC,rowid DESC LIMIT ?""", (account, oldest, *since, COMPARED)).fetchall()
@@ -315,10 +311,9 @@ class MessageAnalysisWorker:
 
         def filled(count):
             if complete and count == len(lacking):
-                return dict(filling=None, fill_done=total, fill_total=total)
+                return dict(filling=None)
             last = len(page) - 1 if count == len(lacking) else lacking[count - 1]
-            return dict(fill_sent_at=page[last][1], fill_place=page[last][0], fill_total=total,
-                        fill_done=min(total, position["fill_done"] + last + 1))
+            return dict(fill_sent_at=page[last][1], fill_place=page[last][0])
 
         return Group(work, list(self._analyze(source, work, (page[index][0] for index in lacking)).items()), filled, can_rest=True)
 
@@ -346,10 +341,12 @@ class Identity(tuple):
 def _present(source, account: str, where: str, *values) -> dict[int, Identity]:
     references: dict[str, bytes] = {}
     found = {}
-    for place, chat, *identity in source.execute(f"""SELECT m.rowid,m.chat_id,retention_utc_us(m.sent_at),
+    for place, kind, chat, *identity in source.execute(f"""SELECT m.rowid,m.event_kind_json,m.chat_id,retention_utc_us(m.sent_at),
             m.winning_stream_epoch,m.winning_source_seq,m.message_id,m.direction='inbound'
             FROM account_messages m JOIN account_chats c USING (creator_account_id,chat_id)
             WHERE {where} AND m.is_deleted=0 AND c.is_deleted=0""", (account, *values)):
+        if not counts(kind, chat):
+            continue
         if chat not in references:
             references[chat] = digest(conversation_ref(account, chat))
         found[place] = Identity((references[chat], *identity))

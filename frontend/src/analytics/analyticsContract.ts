@@ -71,23 +71,20 @@ const metricProvenanceSchema = z
   })
   .strict();
 
+const identityFields = {
+  account_ref: accountRefSchema,
+  source_revision: nonNegativeInteger,
+} as const;
+
 const sliceProvenanceSchema = z
   .object({
-    account_ref: accountRefSchema,
+    ...identityFields,
     requested_window: analyticsWindowSchema,
     effective_window: analyticsWindowSchema,
     sample_count: nonNegativeInteger,
     eligible_sample_count: nonNegativeInteger,
     sample_coverage: ratio.nullable(),
     unavailable_reason: z.string().nullable(),
-    source_revision: nonNegativeInteger,
-    projection_generation: z.number().int().positive(),
-    projection_digest: digest,
-    canonical_content_digest: digest,
-    graph_digest: digest,
-    pipeline_revision: z.string().min(1),
-    pipeline_config_digest: digest,
-    pipeline_identity_digest: digest,
   })
   .strict();
 
@@ -108,18 +105,6 @@ const sentimentTrendPointSchema = z
     message_count: nonNegativeInteger,
   })
   .strict();
-
-const identityFields = {
-  account_ref: accountRefSchema,
-  source_revision: nonNegativeInteger,
-  projection_generation: z.number().int().positive(),
-  projection_digest: digest,
-  canonical_content_digest: digest,
-  graph_digest: digest,
-  pipeline_revision: z.string().min(1),
-  pipeline_config_digest: digest,
-  pipeline_identity_digest: digest,
-} as const;
 
 const sentimentTrendSchema = z
   .object({
@@ -199,24 +184,13 @@ const analyticsUpdateSchema = z
     slice_provenance: z.record(z.string(), sliceProvenanceSchema),
     analyzer_provenance: z.array(analyzerProvenanceSchema),
     metric_provenance: z.record(z.string(), metricProvenanceSchema),
-    creator_metrics: creatorMetricsSchema,
-    graph: graphSummarySchema,
+    // Both are about all messages, so they are left out while older messages are still counted.
+    creator_metrics: creatorMetricsSchema.nullable(),
+    graph: graphSummarySchema.nullable(),
   })
   .strict();
 
-const generationIdentityKeys = [
-  'account_ref',
-  'source_revision',
-  'projection_generation',
-  'projection_digest',
-  'canonical_content_digest',
-  'graph_digest',
-  'pipeline_revision',
-  'pipeline_config_digest',
-  'pipeline_identity_digest',
-] as const;
-
-type GenerationIdentity = Pick<z.infer<typeof analyticsUpdateSchema>, (typeof generationIdentityKeys)[number]>;
+type Identity = Pick<z.infer<typeof analyticsUpdateSchema>, keyof typeof identityFields>;
 
 function assertNoForbiddenAnalyticsProperties(value: unknown, path: readonly string[] = []): void {
   if (Array.isArray(value)) {
@@ -236,11 +210,9 @@ function assertNoForbiddenAnalyticsProperties(value: unknown, path: readonly str
   }
 }
 
-function assertIdentity(expected: GenerationIdentity, candidate: GenerationIdentity, label: string): void {
-  for (const key of generationIdentityKeys) {
-    if (candidate[key] !== expected[key]) {
-      throw new AnalyticsContractError(`${label} does not match the active analytics generation.`);
-    }
+function assertIdentity(expected: Identity, candidate: Identity, label: string): void {
+  if (candidate.account_ref !== expected.account_ref || candidate.source_revision !== expected.source_revision) {
+    throw new AnalyticsContractError(`${label} does not match the answer it came with.`);
   }
 }
 
@@ -252,20 +224,18 @@ function validateUpdateIdentities(update: z.infer<typeof analyticsUpdateSchema>)
   for (const [name, provenance] of Object.entries(update.slice_provenance)) {
     assertIdentity(update, provenance, `Slice ${name}`);
   }
-  if (update.creator_metrics.account_ref !== update.account_ref || update.graph.account_ref !== update.account_ref) {
+  if (update.graph) assertIdentity(update, update.graph, 'Graph summary');
+  if (update.creator_metrics && update.creator_metrics.account_ref !== update.account_ref) {
     throw new AnalyticsContractError('Analytics account references do not match.');
   }
-  if (update.graph.source_revision !== update.source_revision) {
-    throw new AnalyticsContractError('Graph summary does not match the active analytics revision.');
-  }
-  const requiredSlices = ['topics', 'sentiment_trend', 'response_time_metrics', 'conversation_metrics', 'creator_metrics', 'graph'];
+  const creator = update.creator_metrics ? ['conversation_metrics', 'creator_metrics'] : [];
+  const requiredSlices = ['topics', 'sentiment_trend', 'response_time_metrics', ...creator, ...(update.graph ? ['graph'] : [])];
   for (const name of requiredSlices) {
     if (!update.slice_windows[name] || !update.slice_provenance[name]) {
       throw new AnalyticsContractError(`Analytics slice ${name} has incomplete window provenance.`);
     }
   }
-  const requiredMetrics = ['response_time_metrics', 'conversation_metrics', 'creator_metrics'];
-  for (const name of requiredMetrics) {
+  for (const name of ['response_time_metrics', ...creator]) {
     if (!update.metric_provenance[name]) {
       throw new AnalyticsContractError(`Analytics metric ${name} has no provenance.`);
     }

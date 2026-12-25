@@ -186,28 +186,18 @@ def bind_session(account_id: str) -> None:
 async def test_insights_service_derives_real_metrics_from_canonical_state() -> None:
     payload = await seed_default_runtime()
 
-    topics = await insights_service.fetch_topic_metrics(
-        None, None, payload.creator_account_id
-    )
-    sentiment = await insights_service.fetch_sentiment_trend(
-        None, None, payload.creator_account_id
-    )
-    response = await insights_service.fetch_response_time_metrics(
-        None, None, payload.creator_account_id
-    )
     full = await insights_service.build_analytics_update(
         payload.creator_account_id, None, None
     )
 
-    assert {item.topic for item in topics} >= {"Media", "Pricing", "Support"}
-    assert sum(item.volume for item in topics) == 16
-    assert len(sentiment.trend) == 3
-    assert response.average_handling_time_minutes == pytest.approx(220 / 60)
-    assert response.response_coverage == 0.75
+    assert {item.topic for item in full.topics} >= {"Media", "Pricing", "Support"}
+    assert sum(item.volume for item in full.topics) == 16
+    assert len(full.sentiment_trend.trend) == 3
+    assert full.response_time_metrics.average_handling_time_minutes == pytest.approx(220 / 60)
+    assert full.response_time_metrics.response_coverage == 0.75
     assert full.source_revision == 1
     assert full.creator_metrics is not None
     assert full.creator_metrics.message_count == 7
-    assert full.projection_digest.startswith("sha256:")
     assert full.graph is not None and full.graph.node_count == 34
 
 
@@ -222,15 +212,12 @@ async def test_canonical_route_is_session_bound_and_legacy_alias_is_removed() ->
         compatibility = client.get(
             f"/api/insights/api/v1/insights/full?{query}"
         )
-        projection = client.get(f"/api/v1/insights/projection?{query}")
 
     assert canonical.status_code == 200
     assert compatibility.status_code == 404
     assert canonical.json()["account_ref"] == account_ref(payload.creator_account_id)
     assert canonical.json()["creator_metrics"]["conversation_count"] == 3
-    assert projection.status_code == 200
-    assert projection.json()["source_revision"] == 1
-    assert projection.json()["creator_metrics"]["message_count"] == 7
+    assert canonical.json()["creator_metrics"]["message_count"] == 7
 
 
 @pytest.mark.asyncio

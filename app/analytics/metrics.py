@@ -289,10 +289,15 @@ def build_conversation_metrics_from_bound_values(account, conversation, particip
         entity_counts, engagement_counts)
 
 
+def sample_coverage(count: int, missing: int = 0) -> float | None:
+    """The share of the messages that have values, or nothing when there are no messages."""
+    return round(count / (count + missing), 6) if count or missing else None
+
+
 def conversation_totals(account, conversation, participant, unread_count, started_at, ended_at,
                         count, inbound, outbound, turn_count, response_opportunities, replied,
                         response_total, middle, maximum, average_sentiment, sentiment_counts,
-                        topic_counts, entity_counts, engagement_counts):
+                        topic_counts, entity_counts, engagement_counts, *, missing=0):
     duration = (
         max(0.0, (ended_at - started_at).total_seconds())
         if started_at is not None and ended_at is not None
@@ -327,18 +332,18 @@ def conversation_totals(account, conversation, participant, unread_count, starte
             else None
         ),
         average_response_seconds=(
-            round(response_total / replied, 6)
+            float(round(response_total / replied, 6))
             if replied
             else None
         ),
         median_response_seconds=(
-            round(middle, 6) if replied else None
+            float(round(middle, 6)) if replied else None
         ),
         maximum_silence_seconds=(
-            round(maximum, 6) if maximum is not None else None
+            float(round(maximum, 6)) if maximum is not None else None
         ),
         average_sentiment_score=(
-            round(average_sentiment, 6) if average_sentiment is not None else None
+            float(round(average_sentiment, 6)) if average_sentiment is not None else None
         ),
         sentiment_counts=_ordered_counts(sentiment_counts),
         topic_counts=_ordered_counts(topic_counts),
@@ -347,7 +352,7 @@ def conversation_totals(account, conversation, participant, unread_count, starte
         provenance=CONVERSATION_METRICS_PROVENANCE.model_copy(
             update={
                 "sample_count": count,
-                "sample_coverage": 1.0 if count else None,
+                "sample_coverage": sample_coverage(count, missing),
                 "unavailable_reason": None if count else "no_messages",
             }
         ),
@@ -445,7 +450,7 @@ def _creator(account, ordered, *totals):
 
 def creator_metrics(account, conversation_count, participant_count, first, last, message_count, inbound, outbound,
                     opportunities, responded, sentiment_counts, topic_counts, entity_counts, engagement_counts,
-                    *, weighted_response_total, weighted_sentiment_total, coverage=1.0):
+                    *, weighted_response_total, weighted_sentiment_total, missing=0):
     unavailable_reasons: dict[str, str] = {}
     if not conversation_count:
         unavailable_reasons["average_messages_per_conversation"] = "no_conversations"
@@ -487,7 +492,7 @@ def creator_metrics(account, conversation_count, participant_count, first, last,
         provenance=CREATOR_METRICS_PROVENANCE.model_copy(
             update={
                 "sample_count": message_count,
-                "sample_coverage": coverage if message_count else None,
+                "sample_coverage": sample_coverage(message_count, missing),
                 "unavailable_reason": None if message_count else "no_messages",
             }
         ),

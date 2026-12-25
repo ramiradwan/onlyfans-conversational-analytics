@@ -440,29 +440,19 @@ def isolated_default_runtime(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
-async def test_http_analytics_and_bootstrap_are_bound_to_one_session_account() -> None:
+async def test_http_analytics_are_bound_to_one_session_account() -> None:
     alpha = await seed_default("creator-alpha")
     beta = await seed_default("creator-beta")
     bind_session(alpha.creator_account_id)
-    # /api/v1/frontend/bootstrap (the old ticket-era JSON bootstrap envelope)
-    # is retired; the frontend now hydrates from the session-bound HTML page
-    # instead (see app/api/endpoints/frontend.py). The service function it
-    # used to wrap, insights_service.get_full_snapshot, is still the
-    # account-bound bootstrap surface, so it stands in for the identity and
-    # cross-account assertions this test previously made through that route.
-    snapshot_response = await insights_service.get_full_snapshot(
-        alpha.creator_account_id
-    )
 
     with TestClient(app) as client:
         own = client.get("/api/v1/insights/full")
         matching = client.get(
-            "/api/v1/insights/projection",
+            "/api/v1/insights/full",
             params={"creator_account_id": alpha.creator_account_id},
         )
-        topics = client.get("/api/v1/insights/topics")
-        sentiment = client.get("/api/v1/insights/sentiment-trend")
-        response_time = client.get("/api/v1/insights/response-time")
+        retired = [client.get(f"/api/v1/insights/{name}")
+                   for name in ("projection", "topics", "sentiment-trend", "response-time")]
         cross = client.get(
             "/api/v1/insights/full",
             params={"creator_account_id": beta.creator_account_id},
@@ -470,54 +460,13 @@ async def test_http_analytics_and_bootstrap_are_bound_to_one_session_account() -
         old_alias = client.get("/api/insights/api/v1/insights/full")
         openapi = client.get("/openapi.json").json()
 
-    assert {
-        own.status_code,
-        matching.status_code,
-        topics.status_code,
-        sentiment.status_code,
-        response_time.status_code,
-    } == {200}
-    expected_account_ref = account_ref(alpha.creator_account_id)
-    assert own.json()["account_ref"] == expected_account_ref
-    assert matching.json()["account_ref"] == expected_account_ref
-    assert snapshot_response.account_ref == expected_account_ref
-    projection_identity = {
-        key: matching.json()[key]
-        for key in (
-            "canonical_content_digest",
-            "projection_generation",
-            "projection_digest",
-            "graph_digest",
-            "pipeline_revision",
-            "pipeline_config_digest",
-            "pipeline_identity_digest",
-        )
-    }
-    identity_documents = [
-        own.json(),
-        json.loads(snapshot_response.analytics.model_dump_json()),
-        topics.json(),
-        sentiment.json(),
-        response_time.json(),
-    ]
-    assert all(
-        {key: document[key] for key in projection_identity} == projection_identity
-        for document in identity_documents
-    )
-    nested_provenance = [
-        {
-            key: getattr(snapshot_response.conversation_range_provenance, key)
-            for key in projection_identity
-        },
-        topics.json()["range_provenance"],
-        sentiment.json()["range_provenance"],
-        response_time.json()["range_provenance"],
-        *own.json()["slice_provenance"].values(),
-    ]
-    assert all(
-        {key: document[key] for key in projection_identity} == projection_identity
-        for document in nested_provenance
-    )
+    assert own.status_code == matching.status_code == 200
+    assert {response.status_code for response in retired} == {404}
+    assert own.json() == matching.json()
+    document = own.json()
+    slices = [document["sentiment_trend"], document["response_time_metrics"], *document["slice_provenance"].values()]
+    assert {(item["account_ref"], item["source_revision"]) for item in [document, *slices]} == {
+        (account_ref(alpha.creator_account_id), 1)}
     assert cross.status_code == 403
     assert beta.creator_account_id not in cross.text
     assert old_alias.status_code == 404
@@ -530,16 +479,10 @@ async def test_http_analytics_and_bootstrap_are_bound_to_one_session_account() -
     }
     assert "creator_id" not in parameter_names
     assert "broadcast" not in parameter_names
-    for schema_name in (
-        "AnalyticsProjection",
-        "AnalyticsUpdate",
-        "TopicMetricsCollection",
-        "SentimentTrendResponse",
-        "ResponseTimeMetricsResponse",
-        "SliceProvenance",
-    ):
-        required = set(openapi["components"]["schemas"][schema_name]["required"])
-        assert set(projection_identity) <= required
+    for schema_name in ("AnalyticsUpdate", "SentimentTrendResponse", "ResponseTimeMetricsResponse", "SliceProvenance"):
+        schema = openapi["components"]["schemas"][schema_name]
+        assert {"account_ref", "source_revision"} <= set(schema["required"])
+        assert not [name for name in schema["properties"] if name.endswith(("_digest", "_generation"))]
 
 
 def test_pipeline_rejects_a_graph_reader_outside_atomic_projection_store() -> None:
@@ -656,13 +599,13 @@ async def test_http_projection_failure_is_sanitized_and_recovery_is_coalesced(
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            responses.append(await client.get("/api/v1/insights/projection"))
+            responses.append(await client.get("/api/v1/insights/full"))
             entered = await asyncio.to_thread(
                 recovery_entered.wait, recovery_timeout_seconds
             )
             assert entered
-            responses.append(await client.get("/api/v1/insights/projection"))
-            responses.append(await client.get("/api/v1/insights/projection"))
+            responses.append(await client.get("/api/v1/insights/full"))
+            responses.append(await client.get("/api/v1/insights/full"))
         recovery_task = scheduler._recovery_task
         assert recovery_task is not None
         release_recovery.set()
@@ -710,7 +653,7 @@ async def test_missing_authenticated_account_is_404_not_a_zero_projection() -> N
     bind_session(missing_account)
 
     with TestClient(app) as client:
-        response = client.get("/api/v1/insights/projection")
+        response = client.get("/api/v1/insights/full")
 
     assert response.status_code == 404
     assert response.json()["detail"] == {
@@ -733,13 +676,13 @@ def test_development_authenticator_is_the_http_account_authority(
     monkeypatch.setattr(settings, "websocket_auth_mode", "local_session")
 
     with TestClient(app) as client:
-        missing_session = client.get("/api/v1/insights/projection")
+        missing_session = client.get("/api/v1/insights/full")
         invalid_session = client.get(
-            "/api/v1/insights/projection",
+            "/api/v1/insights/full",
             cookies={settings.bridge_session_cookie_name: "not-a-real-session"},
         )
         cross_account = client.get(
-            "/api/v1/insights/projection",
+            "/api/v1/insights/full",
             cookies=session_cookie(session_account),
             params={"creator_account_id": requested_account},
         )
@@ -1452,87 +1395,6 @@ async def test_scheduler_canonical_io_does_not_hold_state_lock_or_event_loop(
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_retries_from_one_complete_projection_generation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "synthetic-bootstrap-generation-account"
-    source = MutableCanonicalSource({account_id: 1})
-    runtime = analytics_runtime.analytics_runtime(source)
-    runtime.pipeline.project_account(account_id)
-    original = insights_service._conversations_from_snapshot
-    calls = 0
-
-    def advance_once(creator_account_id, account, projection):
-        nonlocal calls
-        calls += 1
-        conversations = original(creator_account_id, account, projection)
-        if calls == 1:
-            source.revisions[account_id] = 2
-            runtime.pipeline.project_account(account_id)
-        return conversations
-
-    monkeypatch.setattr(
-        insights_service,
-        "_conversations_from_snapshot",
-        advance_once,
-    )
-    snapshot_response = await insights_service.get_full_snapshot(
-        account_id,
-        source=source,
-    )
-
-    assert calls == 2
-    assert snapshot_response.analytics.source_revision == 2
-    generation = snapshot_response.analytics.projection_generation
-    assert generation == 2
-    assert snapshot_response.conversation_range_provenance.source_revision == 2
-    assert snapshot_response.conversation_range_provenance.projection_generation == generation
-    assert all(
-        item.source_revision == 2 and item.projection_generation == generation
-        for item in snapshot_response.analytics.slice_provenance.values()
-    )
-    assert snapshot_response.analytics.creator_metrics.response_coverage is None
-    assert (
-        snapshot_response.analytics.creator_metrics.unavailable_reasons[
-            "response_coverage"
-        ]
-        == "no_response_opportunities"
-    )
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_generation_retry_is_strictly_bounded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "synthetic-bootstrap-moving-account"
-    source = MutableCanonicalSource({account_id: 1})
-    runtime = analytics_runtime.analytics_runtime(source)
-    runtime.pipeline.project_account(account_id)
-    original = insights_service._conversations_from_snapshot
-    calls = 0
-
-    def always_advance(creator_account_id, account, projection):
-        nonlocal calls
-        calls += 1
-        conversations = original(creator_account_id, account, projection)
-        source.revisions[account_id] += 1
-        runtime.pipeline.project_account(account_id)
-        return conversations
-
-    monkeypatch.setattr(
-        insights_service,
-        "_conversations_from_snapshot",
-        always_advance,
-    )
-    with pytest.raises(ProjectionUnavailable) as unavailable:
-        await insights_service.get_full_snapshot(account_id, source=source)
-
-    assert calls == 2
-    assert unavailable.value.availability == "unavailable"
-    assert unavailable.value.retryable is True
-
-
-@pytest.mark.asyncio
 async def test_projection_build_coordination_is_per_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1987,31 +1849,22 @@ async def test_analytics_surfaces_store_only_domain_separated_opaque_references(
     default_scheduler = analytics_runtime.projection_scheduler()
     await default_scheduler.schedule(account_marker, default_account.view_revision)
     await default_scheduler.wait(account_marker)
-    # /api/v1/frontend/bootstrap (the old ticket-era JSON bootstrap envelope)
-    # is retired; insights_service.get_full_snapshot is still the account-
-    # bound bootstrap surface underneath it, and it is what legitimately
-    # carries plaintext conversation content plus a correlating analytics
-    # reference for the authenticated owner -- the contrast this test draws
-    # against the privacy-scrubbed analytics-only HTTP surfaces below.
-    snapshot_response = await insights_service.get_full_snapshot(account_marker)
     bind_session(account_marker)
     caplog.set_level(logging.INFO)
     with TestClient(app) as client:
-        projection_response = client.get("/api/v1/insights/projection")
         full_response = client.get("/api/v1/insights/full")
         error_response = client.get(
             "/api/v1/insights/full",
             params={"start_date": content_marker},
         )
-    assert projection_response.status_code == full_response.status_code == 200
+    assert full_response.status_code == 200
     assert error_response.status_code == 422
 
     rest_analytics_surfaces = (
-        projection_response.text,
+        json.dumps(insights_service.saved_metrics(account_marker)),
         full_response.text,
         error_response.text,
     )
-    canonical_bootstrap = snapshot_response.model_dump_json()
     application_logs = "\n".join(
         record.getMessage()
         for record in caplog.records
@@ -2028,13 +1881,6 @@ async def test_analytics_surfaces_store_only_domain_separated_opaque_references(
         assert marker not in derived_surface
         assert all(marker not in surface for surface in rest_analytics_surfaces)
         assert marker not in application_logs
-
-    # The authorized canonical bootstrap stays unchanged and carries one server
-    # produced analytics reference only as a correlation aid.
-    assert conversation_marker in canonical_bootstrap
-    assert display_marker in canonical_bootstrap
-    assert content_marker in canonical_bootstrap
-    assert snapshot_response.conversations[0].analyticsRef.startswith("c1:")
 
     projection_bytes = b"".join(
         candidate.read_bytes()
@@ -2096,22 +1942,15 @@ async def test_range_and_baseline_provenance_are_explicit_on_every_full_slice() 
             "/api/v1/insights/full",
             params={"start_date": start, "end_date": end},
         )
-        empty_topics = client.get(
-            "/api/v1/insights/topics",
-            params={
-                "start_date": "2030-01-01T00:00:00Z",
-                "end_date": "2030-01-01T01:00:00Z",
-            },
-        )
-        empty_response = client.get(
-            "/api/v1/insights/response-time",
+        empty = client.get(
+            "/api/v1/insights/full",
             params={
                 "start_date": "2030-01-01T00:00:00Z",
                 "end_date": "2030-01-01T01:00:00Z",
             },
         )
 
-    assert response.status_code == empty_topics.status_code == empty_response.status_code == 200
+    assert response.status_code == empty.status_code == 200
     document = response.json()
     requested = document["requested_window"]
     assert requested["scope"] == "requested"
@@ -2132,13 +1971,9 @@ async def test_range_and_baseline_provenance_are_explicit_on_every_full_slice() 
         point["message_count"]
         for point in document["sentiment_trend"]["trend"]
     ) == 2
-    assert document["projection_generation"] >= 1
-    assert document["projection_digest"].startswith("sha256:")
     assert set(document["slice_provenance"]) == set(document["slice_windows"])
     for slice_name, provenance in document["slice_provenance"].items():
         assert provenance["source_revision"] == document["source_revision"]
-        assert provenance["projection_generation"] == document["projection_generation"]
-        assert provenance["projection_digest"] == document["projection_digest"]
         assert "requested_window" in provenance
         assert provenance["effective_window"]["scope"] == "effective"
         if slice_name in {
@@ -2171,14 +2006,12 @@ async def test_range_and_baseline_provenance_are_explicit_on_every_full_slice() 
         document["response_time_metrics"]["provenance"]["calibration_status"]
         == "not_calibrated"
     )
-    assert empty_topics.json()["topics"] == []
-    assert empty_topics.json()["window"]["scope"] == "requested"
-    assert empty_topics.json()["range_provenance"]["sample_coverage"] is None
-    assert (
-        empty_topics.json()["range_provenance"]["unavailable_reason"]
-        == "no_eligible_samples"
-    )
-    empty_response_document = empty_response.json()
+    assert empty.json()["topics"] == []
+    assert empty.json()["slice_windows"]["topics"]["scope"] == "requested"
+    empty_topics = empty.json()["slice_provenance"]["topics"]
+    assert empty_topics["sample_coverage"] is None
+    assert empty_topics["unavailable_reason"] == "no_eligible_samples"
+    empty_response_document = empty.json()["response_time_metrics"]
     assert empty_response_document["average_handling_time_minutes"] is None
     assert empty_response_document["silence_percentage"] is None
     assert empty_response_document["turns"] is None

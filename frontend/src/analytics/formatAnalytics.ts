@@ -67,6 +67,11 @@ export function formatDateLabel(value: string, timeZone?: string): string {
   }).format(new Date(value));
 }
 
+/** A UTC day without its year, such as "Jun 30". */
+export function formatDay(value: string): string {
+  return new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(new Date(value));
+}
+
 export function formatDurationFromSeconds(value: number | null): string {
   if (value === null) return 'Unavailable';
   if (value < 60) return formatDecimal(value, 0) + ' sec';
