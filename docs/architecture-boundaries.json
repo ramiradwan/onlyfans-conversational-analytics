@@ -379,6 +379,7 @@
         "app/persistence/catchup.py",
         "app/persistence/catchup_events.py",
         "app/persistence/database.py",
+        "app/persistence/store_writer.py",
         "app/persistence/migrations.py",
         "app/persistence/upgrade_lifecycle.py",
         "app/persistence/deletion_operations.py",

@@ -10,7 +10,6 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import require_analytics_account
 from app.api.endpoints import creator_vault
@@ -267,19 +266,23 @@ def export(request: Request, store: SQLiteAuthenticationStore = Depends(authenti
             "Content-Disposition": 'attachment; filename="creator-vault-export.json"'})
 
 
-@router.post("/delete")
-async def delete(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict[str, str]:
+def _delete_saved_messages(request: Request, store: SQLiteAuthenticationStore) -> tuple[str, str]:
     with _opened(request, store) as (owner, _):
         account = owner.creator_account_id
-        operations = creator_vault._deletions()
-        pending = operations.outstanding(account)
+        pending = creator_vault._deletions().outstanding(account)
         operation_id = pending.operation_id if pending else str(uuid4())
         if not pending:
             creator_vault._retention().delete_all(account, provenance=f"creator_delete:{operation_id}")
+        from app.analytics.runtime import invalidate_question_sources
+        invalidate_question_sources(account)
+        return account, operation_id
+
+
+@router.post("/delete")
+async def delete(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict[str, str]:
+    account, operation_id = await transport_manager.canonical_database.writer.run(_delete_saved_messages, request, store)
     # An accepted deletion can finish after the session ends. Reuse the durable retry journal.
-    from app.analytics.runtime import invalidate_question_sources
-    invalidate_question_sources(account)
-    operation = await creator_vault._finish_deletion(account, operation_id, operations)
+    operation = await creator_vault._finish_deletion(account, operation_id, creator_vault._deletions())
     assert operation is not None
     return {"status": operation.status}
 
@@ -344,7 +347,7 @@ def _delete_saved_message(request: Request, message_id: str, store: SQLiteAuthen
 @router.post("/messages/delete")
 async def delete_message(request: Request, message_id: str = Query(min_length=1, max_length=2048),
                          store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict[str, bool]:
-    account = await run_in_threadpool(_delete_saved_message, request, message_id, store)
+    account = await transport_manager.canonical_database.writer.run(_delete_saved_message, request, message_id, store)
     await creator_vault._finish_deletion(account, None, creator_vault._deletions())
     return {"deleted": True}
 

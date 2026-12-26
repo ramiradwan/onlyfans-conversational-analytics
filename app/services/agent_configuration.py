@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from abc import ABC, abstractmethod
@@ -293,7 +292,6 @@ class AgentConfigurationAuthority:
         authorized_platform_identities: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
         self.repository = repository
-        self._publish_lock = asyncio.Lock()
         self._authorized_accounts = authorized_accounts
         self._authorized_platform_identities = authorized_platform_identities
         # The authorized account is supplied by the caller. No account is derived
@@ -583,7 +581,7 @@ class AgentConfigurationAuthority:
             return self.repository.required_document(creator_account_id)
         return current
 
-    async def publish(
+    def publish(
         self,
         creator_account_id: str,
         *,
@@ -593,28 +591,27 @@ class AgentConfigurationAuthority:
         issued_at: datetime | None = None,
     ) -> AgentConfigDocumentResponse:
         _ensure_dependency_closed_capture_policy(capture_policy)
-        async with self._publish_lock:
-            policy = self._bind_platform_identity(
-                creator_account_id,
-                history_acquisition or BOOTSTRAP_HISTORY_ACQUISITION_POLICY,
+        policy = self._bind_platform_identity(
+            creator_account_id,
+            history_acquisition or BOOTSTRAP_HISTORY_ACQUISITION_POLICY,
+        )
+        document = build_config_document(
+            creator_account_id=creator_account_id,
+            config_revision=self.repository.next_revision(creator_account_id),
+            issued_at=issued_at or datetime.now(timezone.utc),
+            capture_policy=capture_policy,
+            command_policy=command_policy,
+            history_acquisition=policy,
+        )
+        publish_document = getattr(self.repository, "publish_document", None)
+        if callable(publish_document):
+            publish_document(document)
+        else:
+            self.repository.add_document(document)
+            self.repository.require_for_account(
+                creator_account_id, document.config_revision
             )
-            document = build_config_document(
-                creator_account_id=creator_account_id,
-                config_revision=self.repository.next_revision(creator_account_id),
-                issued_at=issued_at or datetime.now(timezone.utc),
-                capture_policy=capture_policy,
-                command_policy=command_policy,
-                history_acquisition=policy,
-            )
-            publish_document = getattr(self.repository, "publish_document", None)
-            if callable(publish_document):
-                publish_document(document)
-            else:
-                self.repository.add_document(document)
-                self.repository.require_for_account(
-                    creator_account_id, document.config_revision
-                )
-            return document
+        return document
 
     def bind_installation(
         self,

@@ -860,7 +860,41 @@ def test_an_unfinished_history_is_read_without_a_write(rig):
         assert not wakes
     with r.h.database.transaction() as c:
         c.execute("UPDATE coverage_generations SET state='complete'")
-    assert state(r)["status"] == "behind" and row(r)["last_closed_at"] == START.isoformat()
+    assert state(r)["status"] == "behind"
+    r.l.expire(now=START)
+    assert row(r)["last_closed_at"] == START.isoformat()
+
+
+@pytest.mark.parametrize("due", ["heartbeat_lost", "report_old", "check_expired", "next_day", "first_row"])
+def test_the_state_shows_what_is_due_and_leaves_it_to_a_writer(rig, due):
+    r = rig
+    if due == "first_row":
+        with r.h.database.transaction() as c:
+            c.execute("DELETE FROM message_catchup")
+    elif due in {"check_expired", "next_day"}:
+        check = canary(r)
+        r.clock.now += timedelta(seconds=301)
+        if due == "next_day":
+            r.l.report(ACCOUNT_ID, report(START, 2, automatic_pages_today=1000), now=START)
+            r.l.begin(ACCOUNT_ID, request(trigger="renew", active_check_id=check["check_id"]), now=START)
+            r.clock.now = START + timedelta(days=1)
+    else:
+        current(r)
+        r.clock.now += timedelta(seconds=91)
+        if due == "report_old":
+            with r.h.database.transaction() as c:
+                c.execute("UPDATE message_catchup SET last_heartbeat_at=?", (r.clock.now.isoformat(),))
+    wakes = []
+    with r.h.database.observe_commits(lambda: wakes.append(1)):
+        shown = state(r)
+        assert not wakes
+        if due == "first_row":
+            with r.h.database.transaction() as c:
+                r.l._save(c, r.l._load(c, ACCOUNT_ID))
+        else:
+            r.l.expire(now=r.clock.now)
+        assert len(wakes) == 1
+    assert state(r) == shown
 
 
 @pytest.mark.windows_compat

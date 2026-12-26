@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/protocol/payloads.py app/protocol/common.py app/transport/ingestion.py app/transport/manager.py app/persistence/history.py extension/transport/read-only-durable-outbox.mts extension/transport/entity-merge.mts extension/transport/read-only-indexeddb-ingestion-storage.mts extension/transport/read-only-agent-websocket.mts -->
+<!-- CODE-VERIFY: app/protocol/payloads.py app/protocol/common.py app/transport/ingestion.py app/transport/manager.py app/persistence/history.py app/persistence/store_writer.py extension/transport/read-only-durable-outbox.mts extension/transport/entity-merge.mts extension/transport/read-only-indexeddb-ingestion-storage.mts extension/transport/read-only-agent-websocket.mts -->
 
 # Ingestion state contract
 
@@ -735,6 +735,9 @@ PRAGMA cipher_plaintext_header_size = 0;
 
 - **Encryption:** SQLCipher 256-bit AES encryption with 32-byte device-bound key managed by `LocalDataKey` / DPAPI.
 - **Concurrency:** Fresh `check_same_thread=False` connections use SQLite `BEGIN IMMEDIATE` writer serialization. `_connection_locks` protect connection accounting and lifecycle changes, not transaction execution.
+- **Order of changes:** What the event loop starts in the message store, which is every save, removal and change of a lease or of the history settings, runs through `CanonicalSQLite.writer`, one at a time in the order it arrives, each in a thread while the event loop goes on. Work that has a thread of its own, such as a synchronous endpoint, the retention sweep, the projection and the acknowledgement of a clean-up, takes no turn, and SQLite orders it among the others. A change keeps its turn until it has ended, also when its caller is cancelled. A lease changes only within such a turn, so the lease check and the write it admits stay one unit. The clean-up after a removal takes a turn only for each of its marks. Closing the program refuses everyone who still waits, and returns when the running change has ended. `tests/loop_writes.py` lists the functions that still change a store on the event loop, and a test in which any other function does it fails.
+- **Limit during a removal of saved data:** It holds the sign-in store until it has committed, so a sign-in at that moment can hold up the event loop for up to `busy_timeout`.
+- **Limit during a removal of about ten seconds or more:** The extension's connection can reach its ten-second call limit or fill its queue of eight frames and end, and the extension then reconnects and sends again what was not acknowledged.
 - **Connection model:** `_TrackedConnection` records active connections. WAL checkpoints may overlap application connections.
 
 ### 6.2 Distinction between local development and shipped package

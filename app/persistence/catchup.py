@@ -29,6 +29,11 @@ PAUSED = {
     "storage_locked": "applying_settings", "no_onlyfans_tab": "no_onlyfans_tab",
     "tab_frozen": "onlyfans_sleeping", "tab_discarded": "onlyfans_sleeping",
 }
+# The row of an account that has none yet, as far as its state is read from it.
+UNSEEN = dict(
+    gap_open=1, gap_epoch=1, uncertain_since=None, last_closed_at=None, observing_since=None, last_report_at=None,
+    active_check_id=None, observing=0, reported_observing=0, session_present=0, last_heartbeat_at=None, disconnected_at=None,
+)
 COUNTERS = ("canary_list", "catchup_list", "catchup_messages", "history_list",
             "history_messages", "identity", "retries", "expired", "rejected")
 
@@ -72,28 +77,25 @@ class CatchupLedger:
 
     def _load(self, c, account):
         r = self._existing(c, account)
-        if r is not None and r["last_closed_at"] is not None:
-            return r
-        baseline = self._baseline(c, account)
         if r is None:
-            c.execute("""INSERT OR IGNORE INTO message_catchup
-                (creator_account_id,uncertain_since,last_closed_at) VALUES (?,?,?)""",
-                (account, baseline, baseline))
+            c.execute("INSERT INTO message_catchup(creator_account_id) VALUES (?)", (account,))
             r = self._existing(c, account)
-        if r["last_closed_at"] is None and baseline is not None:
+        return self._seed(c, r)
+
+    def _seed(self, c, r):
+        if r["last_closed_at"] is None and (baseline := self._baseline(c, r["creator_account_id"])) is not None:
             r["last_closed_at"] = baseline
             r["uncertain_since"] = earlier(r["uncertain_since"], baseline)
         return r
 
     def _stable_row(self, c, account, now):
         """A snapshot can answer only when no durable transition is needed."""
-        r = self._existing(c, account)
-        if r is None or (r["last_closed_at"] is None and self._baseline(c, account) is not None):
-            return None  # Initialization/baseline seeding uses the writer.
-        original = r.copy()
-        if not self._tick(c, r, now, persist=False) or r != original:
+        original = self._existing(c, account)
+        if original is None:
             return None
-        return r
+        r = self._seed(c, original.copy())
+        check = self._tick(c, r, now, persist=False)
+        return r if r == original and check == self._active(c, original) else None
 
     @staticmethod
     def _save(c, r):
@@ -126,6 +128,7 @@ class CatchupLedger:
         return last is not None and (now - instant(last)).total_seconds() <= self.policy.agent_lease_timeout_seconds
 
     def _tick(self, c, r, now, *, persist=True):
+        """Bring the row to `now` and return its active check. Without `persist` the store keeps what it has."""
         live = self._live(r, now)
         if not live and r["last_heartbeat_at"] is not None and not r["loss_recorded"]:
             self._trigger(c, r, r["last_heartbeat_at"])
@@ -142,18 +145,17 @@ class CatchupLedger:
         r["observing"] = int(observing)
         check = self._active(c, r)
         if check is not None and check["state"] == "suspended" and check["suspended_day"] < now.date().isoformat():
-            if not persist:
-                return False
             midnight = datetime.combine(instant(check["suspended_day"]).date() + timedelta(days=1), datetime.min.time(), timezone.utc)
-            check.update(state="active", lease_expires_at=(midnight + timedelta(seconds=self.policy.catchup_lease_seconds)).isoformat())
-            c.execute("UPDATE message_checks SET state='active',suspended_day=NULL,lease_expires_at=? WHERE check_id=?", (check["lease_expires_at"], check["check_id"]))
+            check.update(state="active", suspended_day=None,
+                         lease_expires_at=(midnight + timedelta(seconds=self.policy.catchup_lease_seconds)).isoformat())
+            if persist:
+                c.execute("UPDATE message_checks SET state='active',suspended_day=NULL,lease_expires_at=? WHERE check_id=?", (check["lease_expires_at"], check["check_id"]))
         if check is not None and check["state"] == "active" and now >= instant(check["lease_expires_at"]):
-            if not persist:
-                return False
-            c.execute("UPDATE message_checks SET state='abandoned',reason='lease_expired' WHERE check_id=?", (check["check_id"],))
-            r["active_check_id"] = None
+            if persist:
+                c.execute("UPDATE message_checks SET state='abandoned',reason='lease_expired' WHERE check_id=?", (check["check_id"],))
+            check = r["active_check_id"] = None
             r["incomplete"] = 1
-        return True
+        return check
 
     def admit(self, account, *, installation, stream, supported, now):
         with self.database.transaction() as c:
@@ -358,24 +360,17 @@ class CatchupLedger:
                          page_budget=min(remaining, self.policy.catchup_grant_page_chunk), lease_expires_at=active["lease_expires_at"], resume=renewal))
 
     def state(self, account, *, now=None):
+        """Return the state at `now`. The transitions that are due by then are left for the writers to store."""
         now = now or datetime.now(timezone.utc)
 
         def read(c):
-            r = self._stable_row(c, account, now)
-            return None if r is None else self._state(c, r, account, now)
+            r = self._seed(c, self._existing(c, account) or {**UNSEEN, "creator_account_id": account})
+            return self._state(c, r, self._tick(c, r, now, persist=False), account, now)
 
-        def write(c):
-            r = self._load(c, account)
-            self._tick(c, r, now)
-            result = self._state(c, r, account, now)
-            self._save(c, r)
-            return result
+        return self.database.read_or_transaction(read)
 
-        return self.database.read_or_transaction(read, write)
-
-    def _state(self, c, r, account, now):
+    def _state(self, c, r, active, account, now):
         paused = self._paused(c, r, now)
-        active = self._active(c, r)
         status, reason = "current", None
         if paused is not None:
             status, reason = "paused", paused

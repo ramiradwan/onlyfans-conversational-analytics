@@ -477,6 +477,7 @@ async def test_signing_setup_failure_preserves_independent_shutdown(monkeypatch,
     state.history_transport = SimpleNamespace(stop=AsyncMock())
     grant_refresh = SimpleNamespace(stop=AsyncMock())
     monkeypatch.setattr(main.settings, "canonical_persistence_backend", "sqlite")
+    monkeypatch.setattr(main, "canonical_store", type(main.canonical_store)("fixture"))
     monkeypatch.setattr(main, "_analytics_runtime", lambda: SimpleNamespace(shutdown_default_analytics_runtime=drained))
     monkeypatch.setattr(main, "_grant_refresh", grant_refresh)
     monkeypatch.setattr(main.broadcast, "disconnect", AsyncMock())

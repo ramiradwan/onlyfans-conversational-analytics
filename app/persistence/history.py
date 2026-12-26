@@ -1709,8 +1709,7 @@ class HistoryRepository:
 
     def live_freshness(self, account_id: str, now: datetime | None = None, *, catchup=None) -> dict[str, Any]:
         now = now or utc_now()
-        # Reuse the supported check and ingest-state read within this synchronous
-        # operation. A catchup transition still gets its own durable transaction.
+        # Reuse the supported check and ingest-state read within this synchronous operation.
         with self.database.shared_reads():
             if self.catchup.supported(account_id):
                 status = catchup if catchup is not None else self.catchup.state(account_id, now=now)

@@ -20,6 +20,7 @@ from app.persistence.managed_recovery import (
     remove_set_aside_stores,
 )
 from app.persistence.retention import CreatorVaultRetention, utc_now
+from app.persistence.store_writer import WriterClosed
 
 
 LOGGER = logging.getLogger(__name__)
@@ -249,6 +250,8 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
             for _ in range(STARTUP_DELETION_PASSES):
                 try:
                     await _owned(deletions.run_pending(startup_cancel=startup_cancel))
+                except WriterClosed:
+                    return
                 except Exception:
                     LOGGER.exception("retention_maintenance_event reason_code=startup_erasure_failed")
         rest = DEFAULT_MAINTENANCE_INTERVAL_SECONDS
@@ -267,6 +270,8 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
                 # Any other pass keeps the full pause.
                 if moved_forward(before, await _owned(asyncio.to_thread(erasure_places))):
                     rest = min(rest, max(loop.time() - started, MINIMUM_ERASURE_REST_SECONDS))
+            except WriterClosed:
+                return
             except Exception:
                 LOGGER.exception("retention_maintenance_event reason_code=periodic_erasure_failed")
 

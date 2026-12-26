@@ -98,6 +98,8 @@ class DerivedDeletionService:
         )
 
     async def finish(self, account_id, operation_id=None, *, startup_cancel=None, background=False):
+        # Saves go on between the steps.
+        write = self.operations.database.writer.run
         failed = False
         try:
             if background:
@@ -116,12 +118,13 @@ class DerivedDeletionService:
                 "derived_deletion_event status=incomplete reason_code=findings_cleanup_failed"
             )
         if operation_id is None:
-            operation = self.operations.outstanding(account_id)
+            operation = await write(self.operations.outstanding, account_id)
             operation_id = operation.operation_id if operation else None
         if operation_id is None:
             return None
         if failed or not complete:
-            return self.operations.mark_incomplete(
+            return await write(
+                self.operations.mark_incomplete,
                 account_id,
                 operation_id,
                 (
@@ -130,7 +133,7 @@ class DerivedDeletionService:
                     else "derived_cleanup_pending"
                 ),
             )
-        return self.operations.get(account_id, operation_id)
+        return await write(self.operations.get, account_id, operation_id)
 
     async def run_pending(self, *, startup_cancel=None):
         limit = 4 if startup_cancel is None else -1

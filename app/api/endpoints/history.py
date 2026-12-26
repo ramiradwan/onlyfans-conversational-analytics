@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from functools import partial
 from typing import Annotated, Any
 from uuid import uuid4
 
@@ -58,6 +59,16 @@ def _settings_response(
     response.headers["Cache-Control"] = "no-store"
     response.headers["ETag"] = f'"{public.settings_revision}"'
     return public
+
+
+async def _change_settings(policy, expected_revision, choose, response) -> HistorySettingsResponse:
+    try:
+        changed = await bridge_store.require().change_history_settings(
+            policy.identity.creator_account_id, expected_revision=expected_revision, choose=choose)
+    except LookupError as error:
+        code = 412 if str(error) == "settings_revision_conflict" else 409
+        raise HTTPException(status_code=code, detail=str(error)) from error
+    return _settings_response(changed, response)
 
 
 def _expected_revision(if_match: str | None) -> int:
@@ -197,8 +208,14 @@ async def update_history_settings(
     verify_same_origin(request)
     verify_csrf_token(policy, csrf)
     expected_revision = _expected_revision(if_match)
-    manager = bridge_store.require()
-    current = manager.history.history_settings(policy.identity.creator_account_id)
+    return await _change_settings(
+        policy, expected_revision, partial(_requested_settings, policy, settings_request), response)
+
+
+def _requested_settings(
+    policy: RuntimePolicy, settings_request: UpdateHistorySettingsRequest, current: dict[str, Any],
+) -> dict[str, Any]:
+    """Check the request against the stored settings, and return what it makes of them."""
     consent_revision = current["consent_revision"]
     authorized_platform_creator_id = current["authorized_platform_creator_id"]
     if settings_request.accept_consent:
@@ -227,34 +244,17 @@ async def update_history_settings(
         consent_revision is None or authorized_platform_creator_id is None
     ):
         raise HTTPException(status_code=422, detail="Consent is required to start historical sync")
-    try:
-        updated = manager.history.update_history_settings(
-            policy.identity.creator_account_id,
-            expected_revision=expected_revision,
-            values={
-                "consent_policy_version": current["consent_policy_version"],
-                "consent_revision": consent_revision,
-                "authorized_platform_creator_id": authorized_platform_creator_id,
-                "desired_state": settings_request.desired_state,
-                "recent_window_days": settings_request.recent_window_days,
-                "page_size": settings_request.page_size,
-                "pages_per_wake": settings_request.pages_per_wake,
-                "request_interval_ms": settings_request.request_interval_ms,
-                "retry_limit": settings_request.retry_limit,
-            },
-        )
-    except LookupError as error:
-        raise HTTPException(status_code=412, detail="settings_revision_conflict") from error
-    try:
-        await manager.publish_history_settings(
-            policy.identity.creator_account_id, updated
-        )
-    except LookupError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    return _settings_response(
-        manager.history.history_settings(policy.identity.creator_account_id),
-        response,
-    )
+    return {
+        "consent_policy_version": current["consent_policy_version"],
+        "consent_revision": consent_revision,
+        "authorized_platform_creator_id": authorized_platform_creator_id,
+        "desired_state": settings_request.desired_state,
+        "recent_window_days": settings_request.recent_window_days,
+        "page_size": settings_request.page_size,
+        "pages_per_wake": settings_request.pages_per_wake,
+        "request_interval_ms": settings_request.request_interval_ms,
+        "retry_limit": settings_request.retry_limit,
+    }
 
 
 @router.delete("/settings/history/consent", response_model=HistorySettingsResponse)
@@ -269,33 +269,9 @@ async def revoke_history_settings(
     verify_same_origin(request)
     verify_csrf_token(policy, csrf)
     expected_revision = _expected_revision(if_match)
-    manager = bridge_store.require()
-    current = manager.history.history_settings(policy.identity.creator_account_id)
-    try:
-        updated = manager.history.update_history_settings(
-            policy.identity.creator_account_id,
-            expected_revision=expected_revision,
-            values={
-                "consent_policy_version": current["consent_policy_version"],
-                "consent_revision": None,
-                "authorized_platform_creator_id": None,
-                "desired_state": "revoked",
-                "recent_window_days": current["recent_window_days"],
-                "page_size": current["page_size"],
-                "pages_per_wake": current["pages_per_wake"],
-                "request_interval_ms": current["request_interval_ms"],
-                "retry_limit": current["retry_limit"],
-            },
-        )
-    except LookupError as error:
-        raise HTTPException(status_code=412, detail="settings_revision_conflict") from error
-    try:
-        await manager.publish_history_settings(
-            policy.identity.creator_account_id, updated
-        )
-    except LookupError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    return _settings_response(
-        manager.history.history_settings(policy.identity.creator_account_id),
-        response,
-    )
+    return await _change_settings(policy, expected_revision, lambda current: {
+        **current,
+        "consent_revision": None,
+        "authorized_platform_creator_id": None,
+        "desired_state": "revoked",
+    }, response)

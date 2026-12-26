@@ -21,6 +21,7 @@ from app.persistence.private_files import (
     private_file_identity,
     reject_path_aliases,
 )
+from app.persistence.store_writer import StoreWriter
 from app.security.local_data_key import (
     LocalDataKeyError,
     database_key,
@@ -956,14 +957,14 @@ class LocalSQLite:
             connection._configuration_proof = None
 
     def read_or_transaction(
-        self, read: Callable[[sqlite3.Connection], _T | None], write: Callable[[sqlite3.Connection], _T],
+        self, read: Callable[[sqlite3.Connection], _T | None], write: Callable[[sqlite3.Connection], _T] | None = None,
     ) -> _T:
         """Evaluate on a consistent, enforced read-only snapshot first.
 
         A read result of None requires a durable transaction. Discard the
         snapshot and re-evaluate under the ordinary write transaction; never
         promote a stale snapshot to a writer. A shared read connection serves
-        only the snapshot.
+        only the snapshot. Without `write` the snapshot is the whole operation.
         """
         shared = self._shared_connection()
         if shared is not None and shared.in_transaction:
@@ -978,7 +979,7 @@ class LocalSQLite:
                 connection.execute("PRAGMA query_only = OFF")
             if connection.execute("PRAGMA query_only").fetchone()[0] != 0:
                 raise SQLiteConfigurationError("SQLite query-only mode could not be cleared")
-            if result is not None:
+            if result is not None or write is None:
                 return result
             if shared is None:
                 with self._transaction(connection, immediate=True):
@@ -1168,6 +1169,10 @@ class CanonicalSQLite(LocalSQLite):
     _projection_removals: dict[str, tuple[tuple[int, frozenset[str] | None], ...]] | None = None
     # The account whose deletion has raised its fence and not its count. The lock admits one at a time.
     committing_deletion: str | None = None
+
+    def __init__(self, *args, **options) -> None:
+        super().__init__(*args, **options)
+        self.writer = StoreWriter()
 
     def track_deletion_fences(self, accounts: frozenset[str]) -> None:
         with self.read_snapshot() as connection:

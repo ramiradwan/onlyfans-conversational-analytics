@@ -38,6 +38,7 @@ from app.persistence.history import IngestResult, InvariantViolation, Projection
 from app.persistence.catchup import CatchupPolicy
 from app.persistence.catchup_events import subscribe_authority_changes
 from app.persistence.nlp_dependencies import model_changes
+from app.persistence.store_writer import WriterClosed
 from app.provisioning.events import events
 from app.provisioning.progress_reporting import (
     OnboardingProgressCoordinator,
@@ -273,7 +274,6 @@ class InMemoryTransportManager:
         self.commands = CommandService(repositories.commands)
         self.canonical_database = repositories.database
         self.projection_database = repositories.projection_database
-        self._agent_command_lock = asyncio.Lock()
         self._sweeper_task: asyncio.Task[None] | None = None
         self._projection_tasks: dict[
             str, asyncio.Task[dict[str, Any] | None]
@@ -718,9 +718,10 @@ class InMemoryTransportManager:
             await asyncio.gather(*projection_tasks, return_exceptions=True)
 
     async def _sweep(self) -> None:
-        while True:
-            await asyncio.sleep(1)
-            await self.expire(utc_now())
+        with suppress(WriterClosed):
+            while True:
+                await asyncio.sleep(1)
+                await self.expire(utc_now())
 
     def reset(self) -> None:
         """Clear replaceable state between isolated application/test runs."""
@@ -743,6 +744,7 @@ class InMemoryTransportManager:
             if not task.done() and not task.get_loop().is_closed():
                 task.cancel()
         self._companion_tasks.clear()
+        self.canonical_database.writer.open()
         self.projection.reset()
         self.history.reset()
         self.commands.reset()
@@ -753,24 +755,14 @@ class InMemoryTransportManager:
         self._projection_tasks.clear()
         self._projection_pending_accounts.clear()
 
-    async def bind_agent(
-        self,
-        websocket: WebSocket,
-        *,
-        principal_id: str,
-        creator_account_id: str,
-        agent_installation_id: UUID,
-        agent_stream_id: UUID,
-        config_auth_ticket: str = DEV_AGENT_AUTH_TICKET,
-        applied_config_revision: str | None,
-        capabilities: list[str] | tuple[str, ...] = (),
-        now: datetime | None = None,
-    ) -> AgentLease:
-        with agent_authorization(websocket):
+    def _admit_agent(self, lease: AgentLease, *, catchup: bool, now: datetime | None):
+        """Bind the installation's configuration and make this lease the account's current one."""
+        creator_account_id = lease.creator_account_id
+        with agent_authorization(lease.websocket):
             config_record = self.config_authority.bind_installation(
                 creator_account_id,
-                agent_installation_id,
-                applied_config_revision,
+                lease.agent_installation_id,
+                lease.applied_config_revision,
             )
             history_settings = self.history.history_settings(creator_account_id)
             if history_settings["required_config_revision"] is None:
@@ -817,6 +809,30 @@ class InMemoryTransportManager:
                     creator_account_id,
                     config_record.required_config_revision,
                 )
+            lease.applied_config_revision = config_record.applied_config_revision
+            lease.last_heartbeat_at = now or utc_now()
+            previous = self.active_agents.get(creator_account_id)
+            if previous is not None:
+                previous.status = "disconnected"
+            self.active_agents[creator_account_id] = lease
+            self.agent_connections[lease.connection_id] = lease
+            self.catchup.admit(creator_account_id, installation=str(lease.agent_installation_id),
+                stream=str(lease.agent_stream_id), supported=catchup, now=lease.last_heartbeat_at)
+        return config_record
+
+    async def bind_agent(
+        self,
+        websocket: WebSocket,
+        *,
+        principal_id: str,
+        creator_account_id: str,
+        agent_installation_id: UUID,
+        agent_stream_id: UUID,
+        config_auth_ticket: str = DEV_AGENT_AUTH_TICKET,
+        applied_config_revision: str | None,
+        capabilities: list[str] | tuple[str, ...] = (),
+        now: datetime | None = None,
+    ) -> AgentLease:
         lease = AgentLease(
             websocket=websocket,
             principal_id=principal_id,
@@ -826,25 +842,22 @@ class InMemoryTransportManager:
             agent_installation_id=agent_installation_id,
             agent_stream_id=agent_stream_id,
             config_auth_ticket=config_auth_ticket,
-            applied_config_revision=config_record.applied_config_revision,
+            applied_config_revision=applied_config_revision,
             last_heartbeat_at=now or utc_now(),
         )
-        async with self._agent_command_lock:
-            with agent_authorization(websocket):
-                previous = self.active_agents.get(creator_account_id)
-                if previous is not None:
-                    previous.status = "disconnected"
-                self.active_agents[creator_account_id] = lease
-                self.agent_connections[lease.connection_id] = lease
-                self.catchup.admit(creator_account_id, installation=str(agent_installation_id),
-                    stream=str(agent_stream_id), supported="history.catchup.v1" in capabilities,
-                    now=lease.last_heartbeat_at)
-        await self.broadcast_agent_state(creator_account_id)
-        await self.broadcast_catchup(creator_account_id)
-        await self._observe_companion_progress(
-            lease, config_record,
-            echoed_revision=applied_config_revision,
-        )
+        try:
+            config_record = await self.canonical_database.writer.run(
+                self._admit_agent, lease, catchup="history.catchup.v1" in capabilities, now=now)
+            await self.broadcast_agent_state(creator_account_id)
+            await self.broadcast_catchup(creator_account_id)
+            await self._observe_companion_progress(
+                lease, config_record,
+                echoed_revision=applied_config_revision,
+            )
+        except BaseException:
+            # The caller has no lease to give back, and a started admission still ends.
+            await self.disconnect_agent(lease.connection_id)
+            raise
         return lease
 
     async def _observe_companion_progress(
@@ -928,18 +941,17 @@ class InMemoryTransportManager:
         except Exception as error:
             await self.end_desktop_session(binding, 1013, "frames", error)
 
+    def _retire_agent(self, connection_id: UUID) -> AgentLease | None:
+        lease = self.agent_connections.pop(connection_id, None)
+        if lease is None or self.active_agents.get(lease.creator_account_id) is not lease:
+            return None
+        lease.status = "disconnected"
+        self.catchup.disconnect(lease.creator_account_id, now=utc_now())
+        return lease
+
     async def disconnect_agent(self, connection_id: UUID) -> None:
-        should_broadcast = False
-        async with self._agent_command_lock:
-            lease = self.agent_connections.pop(connection_id, None)
-            if lease is None:
-                return
-            active = self.active_agents.get(lease.creator_account_id)
-            if active is lease:
-                lease.status = "disconnected"
-                self.catchup.disconnect(lease.creator_account_id, now=utc_now())
-                should_broadcast = True
-        if should_broadcast:
+        lease = await self.canonical_database.writer.run(self._retire_agent, connection_id)
+        if lease is not None:
             await self.broadcast_agent_state(lease.creator_account_id)
             await self.broadcast_catchup(lease.creator_account_id)
 
@@ -1137,7 +1149,7 @@ class InMemoryTransportManager:
     ) -> CommandRecord:
         """Issue only to the currently fenced, non-stale Agent writer."""
 
-        async with self._agent_command_lock:
+        async with self.canonical_database.writer.turn():
             lease, target, unavailable_reason = self._command_delivery(
                 creator_account_id
             )
@@ -1169,7 +1181,7 @@ class InMemoryTransportManager:
         record = self.commands.get(command_id)
         if record is None:
             raise LookupError(f"Unknown command {command_id}")
-        async with self._agent_command_lock:
+        async with self.canonical_database.writer.turn():
             lease, target, unavailable_reason = self._command_delivery(
                 record.creator_account_id
             )
@@ -1187,6 +1199,10 @@ class InMemoryTransportManager:
                 now=now,
             )
 
+    @_guard_agent_write
+    def record_command_result(self, lease: AgentLease, payload: Any):
+        return self.commands.record_result(payload)
+
     def command_record(self, command_id: UUID) -> CommandRecord | None:
         return self.commands.get(command_id)
 
@@ -1195,15 +1211,9 @@ class InMemoryTransportManager:
     ) -> list[CommandRecord]:
         return self.commands.list(creator_account_id)
 
-    async def heartbeat(
-        self,
-        lease: AgentLease,
-        applied_revision: str | None,
-        now: datetime | None = None,
-    ) -> None:
-        with agent_authorization(lease.websocket), self.canonical_database.shared_reads():
-            if not self.is_current_fence(lease):
-                raise AuthorizationError("Agent connection is no longer current")
+    @_guard_agent_write
+    def _record_heartbeat(self, lease: AgentLease, applied_revision: str | None, now: datetime | None):
+        with self.canonical_database.shared_reads():
             lease.last_heartbeat_at = now or utc_now()
             self.catchup.heartbeat(lease.creator_account_id, now=lease.last_heartbeat_at)
             previous_record = self.config_authority.installation(
@@ -1225,6 +1235,15 @@ class InMemoryTransportManager:
                 self.history.mark_history_config_applied(
                     lease.creator_account_id, record.applied_config_revision
                 )
+        return record, changed
+
+    async def heartbeat(
+        self,
+        lease: AgentLease,
+        applied_revision: str | None,
+        now: datetime | None = None,
+    ) -> None:
+        record, changed = await self.canonical_database.writer.run(self._record_heartbeat, lease, applied_revision, now)
         if changed:
             await self.broadcast_agent_state(lease.creator_account_id)
         await self.broadcast_catchup(lease.creator_account_id)
@@ -1243,7 +1262,8 @@ class InMemoryTransportManager:
         except LookupError:
             return None
 
-    async def observe_presence(
+    @_guard_agent_write
+    def _record_presence(
         self,
         lease: AgentLease,
         *,
@@ -1252,51 +1272,46 @@ class InMemoryTransportManager:
         online_platform_user_ids: list[str],
         now: datetime | None = None,
     ) -> bool:
-        with agent_authorization(lease.websocket):
-            if not self.is_current_fence(lease):
-                raise AuthorizationError("Agent connection is no longer current")
-            received_at = now or utc_now()
-            existing = self.presence.get(lease.creator_account_id)
-            if existing is not None and (
-                observation_id <= existing.observation_id
-                or observed_at <= existing.observed_at
-            ):
-                return False
-            if observed_at + timedelta(seconds=PRESENCE_TTL_SECONDS) <= received_at:
-                return False
-            record = PresenceRecord(
-                creator_account_id=lease.creator_account_id,
-                observation_id=observation_id,
-                observed_at=observed_at,
-                server_received_at=received_at,
-                expires_at=received_at + timedelta(seconds=PRESENCE_TTL_SECONDS),
-                online_platform_user_ids=list(online_platform_user_ids),
-            )
-            self.presence[lease.creator_account_id] = record
-        await self.broadcast_presence_state(lease.creator_account_id)
+        received_at = now or utc_now()
+        existing = self.presence.get(lease.creator_account_id)
+        if existing is not None and (
+            observation_id <= existing.observation_id
+            or observed_at <= existing.observed_at
+        ):
+            return False
+        if observed_at + timedelta(seconds=PRESENCE_TTL_SECONDS) <= received_at:
+            return False
+        self.presence[lease.creator_account_id] = PresenceRecord(
+            creator_account_id=lease.creator_account_id,
+            observation_id=observation_id,
+            observed_at=observed_at,
+            server_received_at=received_at,
+            expires_at=received_at + timedelta(seconds=PRESENCE_TTL_SECONDS),
+            online_platform_user_ids=list(online_platform_user_ids),
+        )
         return True
 
-    async def expire(self, now: datetime) -> None:
+    async def observe_presence(self, lease: AgentLease, **observation: Any) -> bool:
+        accepted = await self.canonical_database.writer.run(self._record_presence, lease, **observation)
+        if accepted:
+            await self.broadcast_presence_state(lease.creator_account_id)
+        return accepted
+
+    def _expire(self, now: datetime) -> tuple[list[str], list[tuple[str, AgentLease]]]:
+        """Store what is due, and return the accounts whose lease changed its state and the retired leases."""
         with self.canonical_database.shared_reads():
             self.commands.expire(now)
             self.catchup.expire(now=now)
+        changed: list[str] = []
         expired_leases: list[tuple[str, AgentLease]] = []
         for account_id, lease in list(self.active_agents.items()):
             age = (now - lease.last_heartbeat_at).total_seconds()
             if age >= lease.lease_timeout_seconds * 2:
-                hard_expired = False
-                async with self._agent_command_lock:
-                    if self.active_agents.get(account_id) is not lease:
-                        continue
-                    age = (now - lease.last_heartbeat_at).total_seconds()
-                    if age >= lease.lease_timeout_seconds * 2:
-                        self.active_agents.pop(account_id, None)
-                        self.agent_connections.pop(lease.connection_id, None)
-                        lease.status = "disconnected"
-                        expired_leases.append((account_id, lease))
-                        hard_expired = True
-                if hard_expired:
-                    continue
+                self.active_agents.pop(account_id, None)
+                self.agent_connections.pop(lease.connection_id, None)
+                lease.status = "disconnected"
+                expired_leases.append((account_id, lease))
+                continue
 
             # A transport-level disconnect is authoritative until the lease is
             # hard-retired. Only a fresh handshake can make that Agent live again.
@@ -1310,8 +1325,13 @@ class InMemoryTransportManager:
                 desired = "connected"
             if desired != lease.status:
                 lease.status = desired
-                await self.broadcast_agent_state(account_id)
+                changed.append(account_id)
+        return changed, expired_leases
 
+    async def expire(self, now: datetime) -> None:
+        changed, expired_leases = await self.canonical_database.writer.run(self._expire, now)
+        for account_id in changed:
+            await self.broadcast_agent_state(account_id)
         for account_id, lease in expired_leases:
             try:
                 await lease.websocket.close(
@@ -2098,26 +2118,30 @@ class InMemoryTransportManager:
         for connection_id in stale:
             await self.disconnect_bridge(connection_id)
 
-    async def record_config_applied(self, lease: AgentLease, payload: Any) -> None:
-        with agent_authorization(lease.websocket):
-            record = self.config_authority.record_report(
-                lease.creator_account_id,
-                lease.agent_installation_id,
-                config_revision=payload.config_revision,
-                digest=payload.digest,
-                outcome=payload.outcome,
-                capability_details=(
-                    capability.detail for capability in payload.capabilities
-                ),
+    @_guard_agent_write
+    def _record_config_applied(self, lease: AgentLease, payload: Any):
+        record = self.config_authority.record_report(
+            lease.creator_account_id,
+            lease.agent_installation_id,
+            config_revision=payload.config_revision,
+            digest=payload.digest,
+            outcome=payload.outcome,
+            capability_details=(
+                capability.detail for capability in payload.capabilities
+            ),
+        )
+        lease.applied_config_revision = record.applied_config_revision
+        if (
+            payload.outcome == "applied"
+            and record.applied_config_revision == payload.config_revision
+        ):
+            self.history.mark_history_config_applied(
+                lease.creator_account_id, payload.config_revision
             )
-            lease.applied_config_revision = record.applied_config_revision
-            if (
-                payload.outcome == "applied"
-                and record.applied_config_revision == payload.config_revision
-            ):
-                self.history.mark_history_config_applied(
-                    lease.creator_account_id, payload.config_revision
-                )
+        return record
+
+    async def record_config_applied(self, lease: AgentLease, payload: Any) -> None:
+        record = await self.canonical_database.writer.run(self._record_config_applied, lease, payload)
         if getattr(lease.websocket, "authority", None) is not None:
             try:
                 document = self.config_authority.required_document(
@@ -2174,40 +2198,20 @@ class InMemoryTransportManager:
             return False
         return True
 
-    async def publish_config(
-        self,
-        account_id: str,
-        *,
-        capture_policy: dict[str, Any],
-        command_policy: dict[str, Any],
-        history_acquisition: dict[str, Any] | None = None,
-        issued_at: datetime | None = None,
-        signal_available: bool = True,
-    ):
-        document = await self.config_authority.publish(
-            account_id,
-            capture_policy=capture_policy,
-            command_policy=command_policy,
-            history_acquisition=history_acquisition,
-            issued_at=issued_at,
-        )
-        await self.broadcast_agent_state(account_id)
-        if signal_available:
-            await self.signal_config_available(account_id)
-        return document
-
-    async def publish_history_settings(
-        self, account_id: str, history_settings: dict[str, Any]
-    ):
-        """Publish one immutable Agent document and bind it to the desired settings revision."""
+    def _change_history_settings(
+        self, account_id: str, expected_revision: int, choose: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Store the settings, publish the immutable Agent document that carries them and bind the two."""
         current = self.required_config_document(account_id)
-        desired_state = str(history_settings["desired_state"])
-        document = await self.publish_config(
+        history_settings = self.history.update_history_settings(
+            account_id, expected_revision=expected_revision, values=choose(self.history.history_settings(account_id)),
+        )
+        document = self.config_authority.publish(
             account_id,
             capture_policy=current.capture_policy.model_dump(mode="json"),
             command_policy=current.command_policy.model_dump(mode="json"),
             history_acquisition={
-                "enabled": desired_state == "running",
+                "enabled": history_settings["desired_state"] == "running",
                 "consent_revision": history_settings["consent_revision"],
                 "authorized_platform_creator_id": history_settings[
                     "authorized_platform_creator_id"
@@ -2218,7 +2222,6 @@ class InMemoryTransportManager:
                 "request_interval_ms": int(history_settings["request_interval_ms"]),
                 "retry_limit": int(history_settings["retry_limit"]),
             },
-            signal_available=False,
         )
         self.history.bind_history_config(
             account_id,
@@ -2233,6 +2236,14 @@ class InMemoryTransportManager:
             self.history.mark_history_config_applied(
                 account_id, document.config_revision
             )
+        return self.history.history_settings(account_id)
+
+    async def change_history_settings(
+        self, account_id: str, *, expected_revision: int, choose: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Change the settings to what `choose` makes of the stored ones, and tell the Agent and the pages."""
+        history_settings = await self.canonical_database.writer.run(
+            self._change_history_settings, account_id, expected_revision, choose)
         await self.signal_config_available(account_id)
         await self.broadcast_agent_state(account_id)
-        return document
+        return history_settings

@@ -104,7 +104,7 @@ async def test_configuration_immutability_monotonic_digest_etag_and_drift_contra
     assert initial.required_config_revision == BOOTSTRAP_CONFIG_REVISION
     assert initial.applied_config_revision == BOOTSTRAP_CONFIG_REVISION
 
-    published = await authority.publish(
+    published = authority.publish(
         ACCOUNT_ID,
         capture_policy=CAPTURE_POLICY,
         command_policy={

@@ -48,6 +48,7 @@ from app.core.readiness import STORES, startup_step
 from app.core.resource_paths import resource_path
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
 from app.persistence.history import ProjectionReplayPending
+from app.persistence.store_writer import WriterClosed
 from app.security.activation_gate import (
     evaluate_runtime_activation,
     record_activation,
@@ -262,9 +263,9 @@ app.state.startup_states = StartupStates(lambda: (
 
 @app.exception_handler(StoreUnavailable)
 @app.exception_handler(ProjectionReplayPending)
-async def unavailable_store(request: Request, error: StoreUnavailable | ProjectionReplayPending):
-    detail = error.detail if isinstance(error, StoreUnavailable) else "starting"
-    return JSONResponse({"detail": detail}, status_code=503,
+@app.exception_handler(WriterClosed)
+async def unavailable_store(request: Request, error: StoreUnavailable | ProjectionReplayPending | WriterClosed):
+    return JSONResponse({"detail": getattr(error, "detail", "starting")}, status_code=503,
                         headers={"Cache-Control": "no-store"})
 
 
@@ -540,6 +541,8 @@ async def startup_event():
         from app.persistence.deletion_operations import ManagedDeletionOperations
 
         database = transport_manager.canonical_database
+        # This store is older than the program that starts. A durable one is opened by it.
+        database.writer.open()
         accounts = await asyncio.to_thread(ManagedDeletionOperations(database).fenced_accounts)
         await asyncio.to_thread(database.track_deletion_fences, accounts)
         analytics_source.account_fenced = database.deletion_fenced
@@ -584,6 +587,9 @@ async def shutdown_event():
     global _grant_refresh
     app.state.runtime_shutdown_drained = False
     disposable = settings.canonical_persistence_backend == "memory"
+    if canonical_store.value is not None:
+        # The steps below can end early. No change may still run in its thread then.
+        await canonical_store.value.database.writer.close()
     if not disposable:
         startup = app.state.history_startup
         app.state.history_cancel.set()

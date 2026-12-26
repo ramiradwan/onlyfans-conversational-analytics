@@ -800,18 +800,14 @@ async def test_current_frame_does_not_allow_post_revocation_state_write(
 
 
 @pytest.mark.asyncio
-async def test_waiting_lease_admission_rechecks_authority_after_command_lock(route):
-    lock = route.manager._agent_command_lock
-    await lock.acquire()
-    task = asyncio.create_task(_bind_protected_lease(route, _protected_socket(route)))
-    try:
+async def test_waiting_lease_admission_rechecks_authority_when_its_turn_comes(route):
+    async with route.manager.canonical_database.writer.turn():
+        task = asyncio.create_task(_bind_protected_lease(route, _protected_socket(route)))
         await asyncio.sleep(0)
         assert not task.done()
         route.local.store.revoke(
             RevocationKey(RevocationScopeType.CREATOR_ACCOUNT, route.local.account)
         )
-    finally:
-        lock.release()
     with pytest.raises(CompanionSessionError):
         await task
     assert not route.manager.active_agents
