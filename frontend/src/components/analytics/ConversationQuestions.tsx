@@ -7,6 +7,7 @@ import { ReadingTable } from './ReadingTable';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
 import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { usePageStatus } from '../../hooks/usePageStatus';
 import { useQuietReturn, useSavedResults } from '../../hooks/useStartupMessage';
 import { isFailure } from '../../services/startupCopy';
@@ -24,11 +25,11 @@ const labels: Record<QuestionId, string> = {
   'pricing_discussions.v1': 'Pricing discussions',
 };
 
-function QuestionField({ onChange, ...props }: { value: QuestionId; onChange: (id: QuestionId) => void; children: ReactNode }) {
+function QuestionField({ onChange, ...props }: { value: QuestionId; disabled: boolean; onChange: (id: QuestionId) => void; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const shown = useOpenUncovered(open);
   return <TextField select size="small" label="Question" sx={{ maxWidth: 440 }} {...props}
-    onChange={(event) => onChange(event.target.value as QuestionId)}
+    onChange={(event) => { if (!props.disabled) onChange(event.target.value as QuestionId); }}
     slotProps={{ select: { open: shown, onOpen: () => setOpen(true), onClose: () => setOpen(false) } }} />;
 }
 
@@ -56,6 +57,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   }, [questions, transport]);
   const enabled = state.catalog?.questions.find((item) => item.question === question)?.enabled === true;
   const busy = state.status === 'running' || state.status === 'loading';
+  const interrupted = useInterrupted(transport);
   const choices = (Object.keys(labels) as QuestionId[]).filter(id => id === question
     || state.catalog?.questions.some(item => item.question === id && item.enabled));
   const { startup, renewing } = useSavedResults('analytics', Boolean(state.result), busy || !state.canRun);
@@ -73,7 +75,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   const undetermined = result?.page.undetermined_conversation_count ?? 0;
   function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || interrupted) return;
     try {
       const plan = activity ? makeActivityPlan(through) : makeQuestionPlan(question, dates.start, dates.end);
       setValidation(null);
@@ -99,6 +101,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
         <Stack component="form" onSubmit={submit} spacing={2}>
           <QuestionField
             value={question}
+            disabled={interrupted}
             onChange={(id) => {
               setQuestion(id);
               setValidation(null);
@@ -110,7 +113,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             </MenuItem>)}
           </QuestionField>
           {activity ? (
-            <TextField size="small" type="datetime-local" label="Compare through" value={through} sx={{ maxWidth: 440 }}
+            <TextField size="small" type="datetime-local" label="Compare through" value={through} disabled={interrupted} sx={{ maxWidth: 440 }}
               onChange={(event) => {
                 setChosenTime({ account: creatorAccountId, value: event.target.value });
                 setValidation(null);
@@ -119,9 +122,9 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
               slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: localMinute(new Date()) } }} />
           ) : (
             <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ maxWidth: 440 }}>
-              <TextField size="small" type="date" label="Start date" value={dates.start} onChange={(event) => changeDates('start', event.target.value)}
+              <TextField size="small" type="date" label="Start date" value={dates.start} disabled={interrupted} onChange={(event) => changeDates('start', event.target.value)}
                 slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: localDate(new Date()) } }} fullWidth />
-              <TextField size="small" type="date" label="End date" value={dates.end} onChange={(event) => changeDates('end', event.target.value)}
+              <TextField size="small" type="date" label="End date" value={dates.end} disabled={interrupted} onChange={(event) => changeDates('end', event.target.value)}
                 slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: localDate(new Date()) } }} fullWidth />
             </Stack>
           )}
@@ -180,7 +183,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
                 {row.reason === 'participant_activity_decline'
                   ? <><TableCell align="right">{row.earlier_messages}</TableCell><TableCell align="right">{row.recent_messages}</TableCell></>
                   : <TableCell>{formatMessageTime(row.latest_evidence_at)}</TableCell>}
-                <TableCell>{row.evidence.map((reference, n) => <Button key={reference.message_ref} size="small" variant="outlined"
+                <TableCell>{row.evidence.map((reference, n) => <Button key={reference.message_ref} size="small" variant="outlined" disabled={interrupted}
                   data-result-key={JSON.stringify([reference.conversation_ref, reference.message_ref])} aria-label={activityResult ? undefined : `View source ${n + 1} for conversation ${index + 1}`} onClick={() => void questions.actions.openSource(reference)}>
                   {activityResult
                     ? Date.parse(reference.sent_at) < Date.parse(result.question.cutoff) - activityWeekMs ? 'Earlier week message' : 'Recent week message'
@@ -190,9 +193,9 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             </ReadingTable></TableContainer>
           </>}
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-            <Button size="small" variant="outlined" disabled={state.pageNumber <= 1} onClick={() => void questions.actions.previous()}>Previous page</Button>
+            <Button size="small" variant="outlined" disabled={interrupted || state.pageNumber <= 1} onClick={() => void questions.actions.previous()}>Previous page</Button>
             <Typography variant="body2" color="text.secondary">Page {state.pageNumber}</Typography>
-            <Button size="small" variant="outlined" disabled={!result.next_cursor || state.pageNumber >= 50} onClick={() => void questions.actions.next()}>Next page</Button>
+            <Button size="small" variant="outlined" disabled={interrupted || !result.next_cursor || state.pageNumber >= 50} onClick={() => void questions.actions.next()}>Next page</Button>
           </Stack>
         </Stack>}</ResultSlot></Box>}
       </Stack>

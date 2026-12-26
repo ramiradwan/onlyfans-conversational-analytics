@@ -35,11 +35,14 @@ afterEach(() => {
 
 function workspace() {
   let revision = 2;
+  let removals = 0;
   const heads = () => ({ metrics: String(revision), findings: String(revision) });
   const ready = (analytics: 'ready' | 'starting') =>
-    acceptReadiness({ binding: 'test', inbox: 'ready', findings: analytics, analytics }, heads());
+    acceptReadiness({ binding: 'test', inbox: 'ready', findings: analytics, analytics, removals });
   ready('ready');
-  let state: BridgeTransportState = { ...context(), publications: heads() };
+  const first = context();
+  let state: BridgeTransportState = { ...first, publications: heads(), session: { binding: 'test', connection_id: 'fixture',
+    bridge_session_id: 'fixture', creator_account_id: first.creatorAccountId!, negotiated_protocol_version: '2', server_version: 'synthetic' } };
   const subscriptions = new Set<() => void>();
   const source: Pick<BridgeTransportStore, 'getState' | 'subscribe'> = {
     getState: () => state,
@@ -80,16 +83,19 @@ function workspace() {
     subscriptions.forEach(f => f());
     sync();
   }
-  function reconnect(changed: boolean) {
-    connectionLost(state.publications);
+  // The first state after a lost connection says how many removals there were. It comes before anything else.
+  function reconnect(changed: boolean, removed = false) {
+    connectionLost();
     const previous = state;
-    state = { ...state, connection: 'disconnected', readModelState: 'degraded', reconnectGrace: { agent: null, catchupFreshness: null } };
+    state = { ...state, connection: 'reconnecting', readModelState: 'degraded' };
     subscriptions.forEach(f => f());
     sync();
-    state = previous;
+    if (changed) revision++;
+    if (removed) removals++;
+    ready('ready');
+    state = { ...previous, publications: heads() };
     subscriptions.forEach(f => f());
-    if (changed) publish();
-    else { ready('ready'); sync(); }
+    sync();
   }
   function values() {
     const { state: frame, publication } = summary.getState();
@@ -108,7 +114,7 @@ function workspace() {
     expect(place()).toEqual(['ready', revision, rows, quotes, phrase]);
   }
   return { summary, findings, literals, actions, metrics, publication, topics, phrases, publish, reconnect, values, place, open,
-    filters, saved: server.saved, remove: () => ready('starting'), revision: () => revision };
+    filters, saved: server.saved, remove: () => ready('starting'), revision: () => revision, connection: () => state };
 }
 const phraseIds = (count: number) => Array.from({ length: count }, (_, index) => index + 2);
 
@@ -374,13 +380,13 @@ it.each([
   await tick();
   const scope = { ...findingsBaselineFixture, ...x.summary.getState().publication! };
   const topic = { task: 'message_topics', category_id: 'synthetic-topic' } as const;
-  x.findings.actions.setContext(scope, context(), 'all', topic);
+  x.findings.actions.setContext(scope, x.connection(), 'all', topic);
   await tick();
   expect(x.findings.getState().result?.category_filter).toEqual(topic);
   const success = x.topics.getMockImplementation()!;
   x.topics.mockRejectedValue(error);
   if (choice === 'the next messages') void x.findings.actions.read(50);
-  else x.findings.actions.setContext(scope, context(), choice === 'another topic' ? 'all' : 'inbound',
+  else x.findings.actions.setContext(scope, x.connection(), choice === 'another topic' ? 'all' : 'inbound',
     choice === 'another topic' ? { task: 'concept_mentions', category_id: 'synthetic-mention' } : topic);
   await tick(11999);
   expect(x.findings.getState().status).toBe('loading');
@@ -462,9 +468,10 @@ it('converges after seeded publications, removals, interruptions and failed read
         await tick(Math.floor(random() * 500));
         x.publish();
       } else if (event < 0.45) {
-        const gap = random() < 0.5;
-        x.reconnect(gap);
-        if (gap) minimum = x.revision();
+        const changed = random() < 0.5;
+        const removed = changed && random() < 0.5;
+        x.reconnect(changed, removed);
+        if (removed) minimum = x.revision();
       } else x.publish();
       check();
       await tick(500 + Math.floor(random() * 3500));
@@ -554,14 +561,14 @@ it('keeps the displayed direction after a failed change until it is chosen again
   await tick();
   x.topics.mockRejectedValueOnce(new Error('offline'));
   const scope = { ...findingsBaselineFixture, ...x.summary.getState().publication! };
-  x.findings.actions.setContext(scope, context(), 'inbound');
+  x.findings.actions.setContext(scope, x.connection(), 'inbound');
   await tick();
   const attempts = x.topics.mock.calls.length;
   await tick(60000);
   expect(x.topics).toHaveBeenCalledTimes(attempts);
   expect(x.findings.getState().result?.direction).toBe('all');
   expect(x.findings.getState().failedDirection).toBe('inbound');
-  x.findings.actions.setContext(scope, context(), 'inbound');
+  x.findings.actions.setContext(scope, x.connection(), 'inbound');
   await tick();
   expect(x.findings.getState().result?.direction).toBe('inbound');
   expect(x.findings.getState().failedDirection).toBeNull();

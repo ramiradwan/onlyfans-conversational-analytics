@@ -461,7 +461,7 @@ describe('preview list recovery', () => {
     const { card } = await show(x);
     expect(card.getByRole('status').textContent).toBe('Waiting for previews…');
     act(() => x.transport.markDisconnected());
-    expect(screen.getByText('Waiting for connection…')).toBeTruthy();
+    expect(screen.queryByText('Waiting for connection…')).toBeNull();
     await advance(60_000);
     expect(x.api.savedList).toHaveBeenCalledOnce();
     await act(async () => connect(x.transport, ACCOUNT, '2'));

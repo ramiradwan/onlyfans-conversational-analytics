@@ -86,7 +86,7 @@ export function WorkspaceRouteSkeleton() {
     <Box
       role="status"
       aria-live="polite"
-      aria-label="Loading workspace"
+      aria-label="Loading…"
       sx={{
         bgcolor: 'background.default',
         display: 'grid',
@@ -100,7 +100,7 @@ export function WorkspaceRouteSkeleton() {
         <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center' }}>
           <LoadingDot />
           <Typography variant="subtitle1" sx={{ color: 'text.primary' }}>
-            Loading workspace
+            Loading…
           </Typography>
         </Stack>
       </Stack>

@@ -28,7 +28,7 @@ import type { HistorySettings } from '../protocol';
 import { LoadingCaption } from './ui/Skeletons';
 import { StartupStatus } from './ui/StartupStatus';
 import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
-import { desktopOnboardingApi, selectAnalysisReadiness, type DesktopOnboardingApi } from '../services/desktopOnboarding';
+import { answered, desktopOnboardingApi, selectAnalysisReadiness, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import { focusDesktopWindow } from '../services/desktopWindow';
 import { historyRecoveryJournal, type HistoryChange, type HistoryBaseline, type HistoryRecoveryJournal } from '../services/historyRecovery';
 import {
@@ -37,7 +37,7 @@ import {
   type HistorySettingsApi,
 } from '../services/historySettingsApi';
 import { InboxCommandRefused } from '../services/startupReadiness';
-import { bridgeTransportStore, type BridgeTransportStore } from '../store/transportStore';
+import { bridgeTransportStore, isInterrupted, type BridgeTransportStore } from '../store/transportStore';
 import { presentHistory } from '../utils/historyPresentation';
 import { extensionConnection } from '../utils/statusCopy';
 
@@ -170,21 +170,22 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
   const [openingPermission, setOpeningPermission] = useState(false);
   const mutation = useRef<AbortController | null>(null);
   const review = reviewCreatorId !== undefined;
-  const reviewCurrent = () => {
+  // What is shown goes by the last answers. A command needs both connections.
+  const reviewCurrent = (shown = false) => {
     if (!review) return true;
     const current = store.getState();
     const owner = desktopApi.getState();
     const readiness = selectAnalysisReadiness(owner, reviewCreatorId);
     const browser = current.agent?.browser;
-    return current.creatorAccountId === reviewCreatorId && current.connection === 'connected'
+    return current.creatorAccountId === reviewCreatorId && (shown || current.connection === 'connected')
       && current.agent?.creator_account_id === reviewCreatorId && extensionConnection(current.agent) === 'connected'
-      && owner.connected && owner.snapshot?.generation === desktop.snapshot?.generation
+      && (shown ? answered(owner) : owner.connected) && owner.snapshot?.generation === desktop.snapshot?.generation
       && owner.snapshot?.journey_id === desktop.snapshot?.journey_id
       && readiness.availability === 'current' && readiness.value?.commercial_authority === 'active'
       && readiness.value?.analysis_admission === 'admitted'
       && browser?.capture === 'active' && browser.site_access === 'granted' && !browser.legal_review_required;
   };
-  const reviewAvailable = reviewCurrent();
+  const reviewAvailable = reviewCurrent(true);
   const reviewJourney = review ? desktop.snapshot?.journey_id : undefined;
   useEffect(() => {
     setBusy(false);
@@ -463,17 +464,19 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
   const update = (desired: 'running' | 'paused', acceptConsent = false) => submitChange(desired, acceptConsent);
   const revoke = () => submitChange('revoked');
   const controlsDisabled = loading || busy || pendingChange !== null || pendingScopeCheck || accountId === null
-    || transport.creatorAccountId !== accountId || refusedIdentity === identity && identity !== null;
+    || transport.creatorAccountId !== accountId || refusedIdentity === identity && identity !== null || isInterrupted(transport);
 
   const hasConsent = settings !== null
     && settings.consent_revision !== null
     && settings.desired_state !== 'revoked';
   const paused = hasConsent && settings.desired_state === 'paused';
-  const agent = transport.connection === 'connected' ? transport.agent : null;
+  const agent = transport.agent;
   const waitingForExtension = settings !== null && !hasConsent && (!agent || extensionConnection(agent) === 'offline');
   const presentation = settings && !pendingChange ? presentHistory(settings, agent, transport.coverage) : null;
+  // What the browser does right now is known only over the connection. A setting and what is saved stay.
+  const unknown = transport.connection !== 'connected' && !['Off', 'Paused', 'Saved'].includes(presentation?.label ?? 'Off');
   // The Settings index names a history status only when it needs the creator.
-  const statusLabel = loading || presentation?.tone !== 'warning' ? null : presentation.label;
+  const statusLabel = loading || unknown || presentation?.tone !== 'warning' ? null : presentation.label;
   useEffect(() => {
     onStatusLabelChange?.(statusLabel);
   }, [onStatusLabelChange, statusLabel]);
@@ -529,8 +532,9 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
     // While the consent dialog is open it carries the feedback, so the row behind it doesn't repeat it.
     const detailText = (consentOpen ? null : error) ?? (waitingForExtension ? WAITING_FOR_EXTENSION
       : !hasConsent ? HISTORY_PURPOSE
-        : presentation?.label === 'Adding messages' ? ADDING_HISTORY
-          : permissionNeeded ? PERMISSION_PURPOSE : presentation?.detail ?? null);
+        : permissionNeeded ? PERMISSION_PURPOSE
+          : unknown ? null
+            : presentation?.label === 'Adding messages' ? ADDING_HISTORY : presentation?.detail ?? null);
     const control = permissionNeeded && canUseActions ? (
       <Button key="permission" disabled={controlsDisabled || openingPermission} onClick={() => void allowBrowserHistory()}
         size="small" variant="outlined">
@@ -605,7 +609,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
             </DialogContentText>
           </DialogContent>
           <DialogActions sx={{ flexWrap: 'wrap', gap: 0.5 }} disableSpacing>
-            <Button disabled={controlsDisabled} onClick={() => setRevokeSelection(null)}>Keep message history on</Button>
+            <Button disabled={busy} onClick={() => setRevokeSelection(null)}>Keep message history on</Button>
             <Button color="error" disabled={controlsDisabled} onClick={() => void revoke()} variant="contained">
               Turn off
             </Button>

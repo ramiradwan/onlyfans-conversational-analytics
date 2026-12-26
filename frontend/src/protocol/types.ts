@@ -250,7 +250,7 @@ export interface BridgeHelloPayload {
   auth_ticket: string;
   bridge_session_id: UUID;
   requested_creator_account_id: string;
-  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.heartbeat' | 'bridge.lifetime' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads' | 'text_analysis.heads')[];
+  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.heartbeat' | 'bridge.lifetime' | 'session.remaining' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads' | 'text_analysis.heads')[];
   client_version: string;
   last_view_revision: number | null;
 }
@@ -263,6 +263,7 @@ export interface BridgeSessionPayload {
   negotiated_protocol_version: ProtocolVersion;
   server_version: string;
   heartbeat_interval_seconds?: number;
+  session_remaining_seconds?: number;
 }
 
 export interface AgentHeartbeatPayload {

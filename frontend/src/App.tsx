@@ -12,7 +12,7 @@ import { useUserStore } from '@store/userStore';
 
 import type { ProtocolErrorPayload } from './protocol';
 import { AppRouter } from './routing/AppRouter';
-import { authorityRecoveryApi, desktopOnboardingState, reconnectDesktopOnboarding } from './services/desktopOnboarding';
+import { authorityRecoveryApi, reconnectDesktopOnboarding } from './services/desktopOnboarding';
 import { colorSchemeProps, theme } from './theme';
 import { protocolErrorText } from './utils/statusCopy';
 import { SavedDataView } from './views/SavedDataView';
@@ -66,6 +66,7 @@ function RuntimeApp() {
   const config = getConfig();
   const [departed, setDeparted] = useState(false);
   const [endedSession, setEndedSession] = useState<ProtocolErrorPayload | null>(null);
+  const [reopening, setReopening] = useState(false);
   const userRole = config.BRIDGE_ROLE === 'creator'
     ? 'creator-ceo'
     : config.BRIDGE_ROLE === 'operator'
@@ -94,26 +95,42 @@ function RuntimeApp() {
     let active = true;
     let previous: number | undefined;
     const unsubscribe = bridgeTransportStore.subscribe(() => {
-      const { protocolError: error, bindingRevision } = bridgeTransportStore.getState();
+      const { protocolError: error, bindingRevision, session } = bridgeTransportStore.getState();
       if (bindingRevision && bindingRevision !== previous) {
-        if (previous && desktopOnboardingState().connected) reconnectDesktopOnboarding();
+        if (previous) reconnectDesktopOnboarding();
         previous = bindingRevision;
         sessionStorage.removeItem('bridge-replaced');
       }
-      if (error?.fatal && error.code === 'unauthorized') {
+      // An older program can reject this page's hello before it checks the ticket. Load the page
+      // served by that program once if the sign-in is still valid. Never repeat the refused hello.
+      const incompatible = previous && !session && (error?.code === 'validation_failed' || error?.code === 'unsupported_version');
+      if (error?.fatal && (error.code === 'unauthorized' || incompatible)) {
         stopSession();
-        setEndedSession(error);
         const marker = config.BRIDGE_BINDING;
-        if (marker && sessionStorage.getItem('bridge-replaced') !== marker) {
+        const untried = marker && sessionStorage.getItem('bridge-replaced') !== marker;
+        const signedOut = () => {
+          if (lifetime.signal.aborted) return;
+          useUserStore.getState().actions.setUserRole(null);
+          setEndedSession(error);
+        };
+        if (untried && (error.retryable || incompatible)) {
+          // After a restart of the program the sign-in can still be valid. The page is empty until that is known.
+          bridgeTransportStore.reset();
+          bridgeTransportStore.bindAccount(creatorAccountId);
+          useUserStore.getState().actions.setUserRole(userRole);
+          setReopening(true);
+        } else signedOut();
+        if (untried) {
           sessionStorage.setItem('bridge-replaced', marker);
           void fetch('/api/v1/startup/readiness', { method: 'HEAD', cache: 'no-store' }).then(response => {
-            if (response.ok && !lifetime.signal.aborted) restore();
-          }).catch(() => undefined);
+            if (!response.ok) signedOut();
+            else if (!lifetime.signal.aborted) restore();
+          }).catch(signedOut);
         }
       }
     });
     const stopReadiness = startReadiness(() => bridgeTransportStore.setProtocolError({
-      code: 'unauthorized', fatal: true, retryable: false, related_message_id: null, detail: 'Session ended',
+      code: 'unauthorized', fatal: true, retryable: true, related_message_id: null, detail: 'Session ended',
     }), config.BRIDGE_BINDING);
     function stopSession() {
       if (!active) return;
@@ -143,7 +160,7 @@ function RuntimeApp() {
     <>
       {hasSessionIdentity && !endedSession ? (
         <BrowserRouter>
-          <AppRouter />
+          <AppRouter reopening={reopening} />
         </BrowserRouter>
       ) : <LockedAccess nativePresentation={nativePresentation}
         sessionNotice={endedSession ? protocolErrorText(endedSession) : undefined} />}

@@ -51,7 +51,8 @@ export function SummaryFrame({ state, startup, dateRange, empty, diskFull = fals
   const answered = useStartupState('analytics') !== 'checking';
   const long = useLongGap(answered && (missing || Boolean(state.data) && state.status === 'building'));
   // A read that only brings the shown dates up to date says nothing, because every new message starts one.
-  const told = counting || chosen || long;
+  const repeating = state.data && state.isRefreshing && state.repeating;
+  const told = counting || chosen || repeating || long;
   // The end of a wait is spoken once, and only after its words.
   const [spoken, setSpoken] = useState<'waiting' | 'ready' | null>(null);
   const next = missing ? told ? 'waiting' : spoken === 'ready' ? null : spoken

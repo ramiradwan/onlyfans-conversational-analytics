@@ -1,6 +1,7 @@
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, Typography, useMediaQuery } from '@mui/material';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { useSavedResults } from '../../hooks/useStartupMessage';
 import { contextRetry, contextUnavailable } from '../../services/questionApi';
 import { startupCopy } from '../../services/startupCopy';
@@ -71,6 +72,7 @@ export function MentionEvidenceDialog({ state, actions, conversations, onExited 
   }, [source, state.sourceContext]);
   const actionFocused = useRef(false);
   const close = useRef<HTMLButtonElement>(null);
+  const interrupted = useInterrupted();
   useLayoutEffect(() => {
     if (state.sourceError && actionFocused.current) {
       close.current?.focus({ preventScroll: true });
@@ -148,7 +150,7 @@ export function MentionEvidenceDialog({ state, actions, conversations, onExited 
       <Button sx={{ justifySelf: 'start', ...(unavailable && { color: 'text.disabled', pointerEvents: 'none' }) }}
         onFocus={() => { actionFocused.current = true; }}
         onBlur={() => { actionFocused.current = false; }}
-        onClick={inactive ? undefined : actions.showContext} aria-disabled={inactive}>
+        onClick={inactive ? undefined : actions.showContext} aria-disabled={inactive} disabled={interrupted}>
         Show surrounding messages
       </Button>
       <StatusLine id="quote-context-feedback" essential size={{ xs: 20 }}
@@ -157,7 +159,7 @@ export function MentionEvidenceDialog({ state, actions, conversations, onExited 
         tone={state.contextError ? 'error' : 'secondary'} />
     </Box>}
     <DialogActions sx={{ mt: 'auto', ...(actions.showContext && { p: 0 }) }}>
-      {!startup && state.sourceError && state.retrySource && <Button onClick={state.retrySource}>Try again</Button>}
+      {!startup && state.sourceError && state.retrySource && <Button disabled={interrupted} onClick={state.retrySource}>Try again</Button>}
       <Button ref={close} sx={actions.showContext ? { position: 'absolute', top: 12, right: 12 } : undefined}
         onClick={actions.closeSource}>Close</Button>
     </DialogActions>

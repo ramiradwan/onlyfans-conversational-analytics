@@ -10,7 +10,7 @@ import { AppShell } from '../layouts/AppShell';
  * the dynamic, role-based routes from useAppRoutes()
  * to render the correct view inside the shell's <Outlet />.
  */
-export function AppRouter() {
+export function AppRouter({ reopening = false }: { reopening?: boolean }) {
   // Get the routes array based on the user's role
   const appRoutes = useAppRoutes();
 
@@ -19,7 +19,8 @@ export function AppRouter() {
     {
       path: '/*', // All routes are children of the AppShell
       element: <AppShell />,
-      children: appRoutes, // Render the role-based routes inside the shell
+      // Render the role-based routes inside the shell. A page that opens again has no content.
+      children: reopening ? [{ path: '*', element: <GlobalLoader /> }] : appRoutes,
     },
   ];
 

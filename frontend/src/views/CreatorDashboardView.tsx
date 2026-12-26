@@ -21,6 +21,7 @@ import { OnboardingAction, OnboardingCard, OnboardingSpot, OnboardingStatus } fr
 import { RecentConversationsSkeleton } from '../components/ui/Skeletons';
 import { StartupStatus } from '../components/ui/StartupStatus';
 import { StartupCard } from '../components/ui/StateCard';
+import { useInterrupted } from '../hooks/useInterrupted';
 import { usePermissions } from '../hooks/usePermissions';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import type { AnalyticsMetric, HistoricalCoverage } from '../protocol';
@@ -50,7 +51,6 @@ import {
   humanizeProjectionReason,
   isConfigurationAligned,
   isFullyCurrent,
-  messagesCurrent,
   summarizeMetricEvidence,
   type DataReadiness,
   type MetricEvidence,
@@ -82,7 +82,7 @@ type CreatorDashboardState = Omit<
     | 'connection'
     | 'conversations'
     | 'coverage'
-    | 'liveFreshness'
+    | 'messagesVerified'
     | 'projection'
     | 'protocolError'
     | 'readModelState'
@@ -339,6 +339,7 @@ function PausedCollection({ api, canReview, current, compact }: {
   const operation = useRef<AbortController | null>(null);
   const [opening, setOpening] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const interrupted = useInterrupted();
   useEffect(() => () => operation.current?.abort(), []);
 
   async function review() {
@@ -362,10 +363,10 @@ function PausedCollection({ api, canReview, current, compact }: {
 
   if (compact) return feedback || !canReview
     ? <Box role="status" sx={{ py: 0.75 }}>{feedback ?? 'Resume in the extension.'}</Box>
-    : <Button size="small" aria-disabled={opening || undefined} onClick={() => void review()}>Review in browser</Button>;
+    : <Button size="small" disabled={interrupted} aria-disabled={opening || undefined} onClick={() => void review()}>Review in browser</Button>;
   return <Box sx={{ maxWidth: 760 }}>
     <OnboardingCard title="Paused by you" body="New messages aren’t being collected." spot={<OnboardingSpot icon="pause" />}
-      actions={canReview && <OnboardingAction><Button aria-disabled={opening || undefined} aria-busy={opening || undefined}
+      actions={canReview && <OnboardingAction><Button disabled={interrupted} aria-disabled={opening || undefined} aria-busy={opening || undefined}
         onClick={() => void review()} variant="contained">Review in browser</Button></OnboardingAction>}
       status={feedback && <OnboardingStatus tone="attention">{feedback}</OnboardingStatus>} />
   </Box>;
@@ -388,10 +389,9 @@ export default function CreatorDashboardView({
   const startup = useStartupMessage('inbox');
   const hasSnapshot = state.viewRevision !== null;
   const readiness: DataReadiness = {
-    verified: messagesCurrent(state),
+    verified: state.messagesVerified,
     coverage: state.coverage,
     projection: state.projection,
-    liveFreshness: state.liveFreshness,
     configurationAligned: isConfigurationAligned(
       state.agent as BridgeTransportState['agent'],
     ),
@@ -406,9 +406,8 @@ export default function CreatorDashboardView({
   const format = (metric: AnalyticsMetric | null | undefined) =>
     formatAdditiveMetric(metric, readiness, (value) => Number(value) > 9_999_999 ? '10M+' : NUMBER_FORMAT.format(value)).replace(/\+\+$/, '+');
   const agent = state.agent as BridgeTransportState['agent'];
-  const connection = extensionConnection(state.connection === 'connected' && agent?.creator_account_id === state.creatorAccountId ? agent : null);
-  const browser = connection === 'connected' && state.connection === 'connected'
-    && agent?.creator_account_id === state.creatorAccountId ? agent?.browser ?? null : null;
+  const connection = extensionConnection(agent?.creator_account_id === state.creatorAccountId ? agent : null);
+  const browser = connection === 'connected' ? agent?.browser ?? null : null;
   const collecting = collectionOn(browser);
   // The current browser owner can admit collection before commercial activation.
   // A reported off state is not Full intent or consent; review remains explicit.
@@ -457,7 +456,7 @@ export default function CreatorDashboardView({
   const issue = getIssue(state, hasSnapshot && !allZero && visibleMetrics.length > 0,
     browser?.history_error_code === 'software_update_required');
   const currentEmpty = hasSnapshot && !hasActivity && issue === null && collecting
-    && fullAnalyticsReady === true && analysis.availability === 'current' && state.readModelState === 'realtime';
+    && fullAnalyticsReady === true && analysis.availability === 'current';
   const emptySample = hasSnapshot && allZero && state.coverage.status === 'complete' && fullAnalyticsReady === true && split?.sample?.count === 0
     && metrics.every(metric => metric?.basis === 'complete' && metric.sample_size === 0 && metric.as_of === split.sample?.asOf);
   const completeEmpty = currentEmpty && emptySample && isFullyCurrent(readiness);
@@ -503,7 +502,8 @@ export default function CreatorDashboardView({
         <Box data-reserved-region="dashboard-overview" data-dashboard-section={`${showOverview}:${overviewLoading}:${Boolean(progress)}`}>
           {showOverview && <Box data-region-content sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>
             <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
-              messages={format(analytics?.total_messages)} progress={progress} received={format(analytics?.inbound_messages)}
+              messages={format(analytics?.total_messages)} progress={progress}
+              progressUnknown={state.connection !== 'connected' && progress?.percent === null} received={format(analytics?.inbound_messages)}
               sent={format(analytics?.outbound_messages)} split={split} />
           </Box>}
         </Box>

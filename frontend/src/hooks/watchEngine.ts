@@ -1,6 +1,6 @@
 import { limitPassiveRead } from './useCommittedRead';
 import type { EngineAcquisitionApi, EngineStatus } from '../api/engineAcquisition';
-import { bridgeTransportStore } from '../store/transportStore';
+import { bridgeTransportStore, isAway } from '../store/transportStore';
 
 type Receive = (value: EngineStatus | null) => void;
 const watches = new WeakMap<EngineAcquisitionApi, ReturnType<typeof observe>>();
@@ -18,14 +18,17 @@ function observe(api: EngineAcquisitionApi) {
     clearTimeout(timer);
     timer = setTimeout(() => { void check(); }, delay);
   }
+  const away = () => isAway(bridgeTransportStore.getState());
   function publish(value: EngineStatus | null) {
+    // The return of the connection reads again.
+    if (!value && away()) return;
     latest = value;
     readers.forEach(receive => receive(value));
     due = Date.now() + 1000;
     schedule(!value || value.in_flight ? 1000 : 5000);
   }
   function check() {
-    if (signal.aborted || writing || flight) return flight;
+    if (signal.aborted || writing || flight || away()) return flight;
     clearTimeout(timer);
     const start = version;
     const attempt = request = new AbortController();

@@ -31,10 +31,10 @@ export function OnboardingPasskeyTask({
   const needsDesktop = nativeRequired && (!nativePresentation || enrolled === false);
   const canAct = !checking && !statusUnavailable && !lapsed && !needsDesktop;
   const family = checking ? 'checking' : access ?? (statusUnavailable ? 'unavailable' : create ? 'create' : 'sign-in');
-  const title = lapsed?.title ?? (checking ? 'Checking this computer…' : statusUnavailable ? 'Can’t check your passkey right now'
+  const title = lapsed?.title ?? (checking ? 'Checking for a passkey…' : statusUnavailable ? 'Can’t check your passkey right now'
     : needsDesktop ? (nativePresentation ? 'Finish passkey setup' : 'Open the app')
       : create ? 'Set up a passkey' : 'Confirm it’s you');
-  const body = lapsed?.body ?? (checking || statusUnavailable ? undefined : needsDesktop
+  const body = lapsed?.body ?? (checking ? sessionNotice : statusUnavailable ? undefined : needsDesktop
     ? enrolled === false ? 'Finish setting up your passkey in the desktop app.' : 'Open the desktop app to unlock it.'
     : (!create && sessionNotice) || 'Your computer will ask you to confirm it’s you.');
   const status = lapsed ? lapsed.status : error ?? (statusUnavailable ? 'This page updates by itself.' : body === sessionNotice ? null : sessionNotice);

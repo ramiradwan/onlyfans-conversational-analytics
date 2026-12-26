@@ -2,8 +2,9 @@ import { webcrypto } from 'node:crypto';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { startWith } from './programFixture';
 import type { QuestionResult } from '../src/analytics/questionContract';
-import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
+import { acceptReadiness, connectionLost, startReadiness } from '../src/services/startupReadiness';
 import type { QuestionApi } from '../src/services/questionApi';
 import { createQuestionStore, type QuestionStore } from '../src/store/questionStore';
 import { answer, catalog, context, evidence, NOW, plan, thread } from './questionFixture';
@@ -112,7 +113,7 @@ describe('Question lifecycle', () => {
   it('holds the shown answer through a reconnect and keeps its original expiry', async () => {
     const { api } = await setup();
     const next = context();
-    const session = { connection_id: 'first', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
+    const session = { connection_id: 'first', binding: 'run', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
       negotiated_protocol_version: '2' as const, server_version: 'synthetic' };
     controller.actions.setContext({ ...next, session });
     await Promise.resolve();
@@ -121,8 +122,8 @@ describe('Question lifecycle', () => {
     expect(shown).toBeTruthy();
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     for (const connection of ['disconnected', 'reconnecting', 'connecting'] as const) {
-      controller.actions.setContext({ ...next, session: null, connection, readModelState: 'degraded' });
-      expect(controller.getState().message).toBe('Questions are unavailable while the app connects.');
+      controller.actions.setContext({ ...next, session, connection, readModelState: 'degraded' });
+      expect(controller.getState().message).toBeNull();
       expect(controller.getState().canRun).toBe(false);
       expect(controller.getState().result).toBe(shown);
       await controller.actions.run(plan);
@@ -143,12 +144,12 @@ describe('Question lifecycle', () => {
   it('clears the held answer when a different session connects', async () => {
     await setup();
     const next = context();
-    const session = { connection_id: 'first', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
+    const session = { connection_id: 'first', binding: 'run', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
       negotiated_protocol_version: '2' as const, server_version: 'synthetic' };
     controller.actions.setContext({ ...next, session });
     await Promise.resolve();
     await controller.actions.run(plan);
-    controller.actions.setContext({ ...next, connection: 'disconnected', session: null });
+    controller.actions.setContext({ ...next, connection: 'disconnected', session });
     expect(controller.getState().result).toBeTruthy();
     controller.actions.setContext({ ...next, session: { ...session, bridge_session_id: 'other' } });
     expect(controller.getState().result).toBeNull();
@@ -462,6 +463,27 @@ it.each([false, true])('removes a question, quote, thread and late history befor
     await vi.waitFor(() => expect(controller.getState().source).toEqual(evidence()));
     expect(api.answer).toHaveBeenCalledTimes(2);
     expect(controller.getState().result).toEqual(answer());
+  } finally { stop(); }
+});
+
+it.each([0, 1])('takes an answer and its quote away with the first state after a lost connection only when it tells of a removal: %i', async removals => {
+  const stop = startWith({ removals: 0 });
+  try {
+    await setup();
+    const next = context();
+    const session = { connection_id: 'first', binding: 'scope', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
+      negotiated_protocol_version: '2' as const, server_version: 'synthetic' };
+    controller.actions.setContext({ ...next, session });
+    await Promise.resolve();
+    await controller.actions.run(plan);
+    await controller.actions.openSource(evidence().reference);
+    const { result, source } = controller.getState();
+    expect(result && source).toBeTruthy();
+    connectionLost();
+    controller.actions.setContext({ ...next, session, connection: 'reconnecting', readModelState: 'degraded' });
+    expect(controller.getState()).toMatchObject({ result, source });
+    stop.push({ removals });
+    expect(controller.getState()).toMatchObject(removals ? { result: null, source: null, thread: null } : { result, source });
   } finally { stop(); }
 });
 

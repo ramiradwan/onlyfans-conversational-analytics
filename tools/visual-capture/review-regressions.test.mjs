@@ -1171,6 +1171,10 @@ test('a new status in the Dashboard rows moves nothing beside it', async () => {
     }));
     const before = await places();
     await page.evaluate(() => window.__workspaceFixture.disconnected());
+    await page.getByRole('button', { name: /^Status: Reconnecting/ }).waitFor();
+    assert.equal(await row.getByText('Catching up', { exact: true }).count(), 0, 'Only the program knows the current extension status');
+    assert.deepEqual(await places(), before);
+    await page.evaluate(() => { const fixture = window.__workspaceFixture; fixture.agent({ ...fixture.agentSample(), status: 'disconnected' }); });
     await row.getByText('Catching up', { exact: true }).waitFor({ state: 'detached' });
     assert.deepEqual(await places(), before);
   } finally { await page.close(); }
@@ -1475,7 +1479,7 @@ for (const width of [320, 390]) for (const mode of ['light', 'dark']) for (const
         return route.fulfill({ body, contentType: path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : path.endsWith('.woff2') ? 'font/woff2' : 'text/html' });
       });
       await page.goto('http://production-status.localhost/', { waitUntil: 'domcontentloaded' });
-      await page.getByRole('heading', { name: 'Checking this computer…', exact: true }).waitFor();
+      await page.getByRole('heading', { name: 'Checking for a passkey…', exact: true }).waitFor();
       await page.evaluate(() => document.fonts.ready); await settle(page);
       const title = page.getByRole('heading', { level: 1 });
       const start = await title.boundingBox();

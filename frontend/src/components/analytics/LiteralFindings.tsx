@@ -9,6 +9,7 @@ import type { FindingsCategoryFilter, FindingsDirection } from '../../analytics/
 import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount } from '../../analytics/formatAnalytics';
 import { literalOffsetCeiling, subjectKey } from '../../analytics/literalsContract';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { useFindingSource, useSavedResults } from '../../hooks/useStartupMessage';
 import { createLiteralsStore, literalsBinding, type LiteralsStore } from '../../store/literalsStore';
 import type { BridgeTransportStore } from '../../store/transportStore';
@@ -41,6 +42,7 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const detailsOpen = useOpenUncovered(Boolean(anchor));
   const title = useId();
+  const interrupted = useInterrupted(transport);
   const coverage = result?.extraction;
   const groups = result?.normalization_coverage;
   useEffect(() => { if (!coverage && !loading) setAnchor(null); }, [coverage, loading]);
@@ -50,7 +52,7 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
       {state.status === 'error' ? <Typography role="alert">Phrases couldn’t load.</Typography>
         : state.message && <Typography role="status">{state.message}</Typography>}
       {(baseline || renewing) && !result && state.status !== 'loading' && <Stack direction="row">
-        <Button size="small" variant="outlined" onClick={() => void store.actions.load()}>
+        <Button size="small" variant="outlined" disabled={interrupted} onClick={() => void store.actions.load()}>
           {state.status === 'idle' ? 'Show phrases' : 'Try again'}
         </Button>
       </Stack>}
@@ -67,7 +69,7 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
             {showType && <TableCell>{row.label_status === 'id_only' ? 'Unknown type' : row.display_label}</TableCell>}
             <TableCell>{formatCount(row.supporting_conversations)}</TableCell><TableCell>{formatCount(row.supporting_messages)}</TableCell><TableCell>{formatCount(row.occurrences)}</TableCell>
             <TableCell>{formatCount(row.complete_supporting_messages)} / {formatCount(row.partial_supporting_messages)}</TableCell>
-            <TableCell><Button data-result-key={subjectKey(row.literal_key)} size="small" variant="outlined" sx={{ minWidth: '7.5rem' }} aria-label={`${open ? 'Show all quotes instead of' : 'Show quotes for'} ${row.literal_key} · Row ${rows.offset + index + 1}`} aria-pressed={open} aria-disabled={state.status === 'loading'} onClick={() => state.status !== 'loading' && void store.actions.selectValue(open ? null : row.subject_id, open ? null : row.category_id)}>{open ? 'Show all quotes' : 'Show quotes'}</Button></TableCell>
+            <TableCell><Button data-result-key={subjectKey(row.literal_key)} size="small" variant="outlined" sx={{ minWidth: '7.5rem' }} aria-label={`${open ? 'Show all quotes instead of' : 'Show quotes for'} ${row.literal_key} · Row ${rows.offset + index + 1}`} aria-pressed={open} disabled={interrupted} aria-disabled={state.status === 'loading'} onClick={() => state.status !== 'loading' && void store.actions.selectValue(open ? null : row.subject_id, open ? null : row.category_id)}>{open ? 'Show all quotes' : 'Show quotes'}</Button></TableCell>
           </TableRow>;
           })}</TableBody>
         </ReadingTable></TableContainer>
@@ -76,22 +78,22 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
         </Typography>
         {!rows.total && <Typography variant="body2" sx={{ color: 'text.secondary' }}>No grouped phrases in these messages.</Typography>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-          <Button size="small" variant="outlined" disabled={rows.offset === 0} onClick={() => void store.actions.pageRows(Math.max(0, rows.offset - rows.limit))}>Previous phrases</Button>
-          <Button size="small" variant="outlined" disabled={!rows.has_more || rows.offset + rows.limit > literalOffsetCeiling} onClick={() => void store.actions.pageRows(rows.offset + rows.limit)}>Next phrases</Button>
+          <Button size="small" variant="outlined" disabled={interrupted || rows.offset === 0} onClick={() => void store.actions.pageRows(Math.max(0, rows.offset - rows.limit))}>Previous phrases</Button>
+          <Button size="small" variant="outlined" disabled={interrupted || !rows.has_more || rows.offset + rows.limit > literalOffsetCeiling} onClick={() => void store.actions.pageRows(rows.offset + rows.limit)}>Next phrases</Button>
           <Typography variant="caption" sx={{ color: 'text.secondary', ml: 0.5 }}>Phrases {formatCount(rows.offset + (rows.items.length ? 1 : 0))}–{formatCount(rows.offset + rows.items.length)} of {formatCount(rows.total)}.</Typography>
         </Stack>
         {state.status === 'loading' && result.publication.publication_id === baseline?.publication_id ? <Typography role="status">Opening quotes…</Typography> : <>
-        {result.subject_id && <Typography role="status">Quotes for the selected phrase. <Button size="small" variant="outlined" sx={{ ml: 1 }} onClick={() => void store.actions.selectValue(null)}>Show all quotes</Button></Typography>}
+        {result.subject_id && <Typography role="status">Quotes for the selected phrase. <Button size="small" variant="outlined" sx={{ ml: 1 }} disabled={interrupted} onClick={() => void store.actions.selectValue(null)}>Show all quotes</Button></Typography>}
         <Typography variant="caption" sx={{ color: 'text.secondary' }}>Quotes {formatCount(evidence.offset + (evidence.items.length ? 1 : 0))}–{formatCount(evidence.offset + evidence.items.length)} of {formatCount(evidence.total)}.</Typography>
         {!evidence.items.length && <Typography variant="body2" sx={{ color: 'text.secondary' }}>No quotes on this page.</Typography>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          {evidence.items.map((item, index) => <Button key={JSON.stringify([item.reference.conversation_ref, item.reference.message_ref, item.reference.span])} data-result-key={JSON.stringify([item.reference.conversation_ref, item.reference.message_ref, item.reference.span])} size="small" variant="outlined" onClick={() => void dialog.actions.openSource(item.reference)}>
+          {evidence.items.map((item, index) => <Button key={JSON.stringify([item.reference.conversation_ref, item.reference.message_ref, item.reference.span])} data-result-key={JSON.stringify([item.reference.conversation_ref, item.reference.message_ref, item.reference.span])} size="small" variant="outlined" disabled={interrupted} onClick={() => void dialog.actions.openSource(item.reference)}>
             Quote {evidence.offset + index + 1}: {item.assessment === 'complete' ? 'message read in full' : 'message partly read'}
           </Button>)}
         </Stack>
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          <Button size="small" variant="outlined" disabled={evidence.offset === 0} onClick={() => void store.actions.pageEvidence(Math.max(0, evidence.offset - evidence.limit))}>Previous quotes</Button>
-          <Button size="small" variant="outlined" disabled={!evidence.has_more || evidence.offset + evidence.limit > literalOffsetCeiling} onClick={() => void store.actions.pageEvidence(evidence.offset + evidence.limit)}>Next quotes</Button>
+          <Button size="small" variant="outlined" disabled={interrupted || evidence.offset === 0} onClick={() => void store.actions.pageEvidence(Math.max(0, evidence.offset - evidence.limit))}>Previous quotes</Button>
+          <Button size="small" variant="outlined" disabled={interrupted || !evidence.has_more || evidence.offset + evidence.limit > literalOffsetCeiling} onClick={() => void store.actions.pageEvidence(evidence.offset + evidence.limit)}>Next quotes</Button>
         </Stack>
         </>}
       </>}

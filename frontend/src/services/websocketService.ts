@@ -20,6 +20,7 @@ import {
 
 
 const OPEN = 1;
+const POLICY_REFUSED = 1008;
 // The program closes a connection with this code only when it stops.
 const PROGRAM_STOPS = 1012;
 const DEFAULT_URL = 'ws://bridge.localhost:17871/ws/bridge';
@@ -77,11 +78,15 @@ function normalizeUrl(url: string): string {
 
 export class BridgeWebSocketService {
   private socket: WebSocketLike | null = null;
-  // The session of a connection whose inbox is not open yet. Until then it only brings the state of the start.
-  private opening: BridgeSessionPayload | null = null;
+  // The session of this connection, and when it came. The store gets it when the inbox is open. Until then the
+  // connection only brings the state of the start.
+  private session: BridgeSessionPayload | null = null;
+  private heardAt = 0;
+  private opening = false;
+  private get open() { return this.opening ? null : this.session; }
   /** Any frame shows that the connection lives. After three heartbeats without one the page tries a new connection. */
   private heard(socket: WebSocketLike) {
-    const interval = (this.opening ?? this.store.getState().session)?.heartbeat_interval_seconds;
+    const interval = this.session?.heartbeat_interval_seconds;
     if (this.socket !== socket || !interval) return;
     this.clearReconnectTimer();
     this.reconnectTimer = this.scheduler.setTimeout(() => {
@@ -163,7 +168,8 @@ export class BridgeWebSocketService {
     this.clearReconnectTimer();
     this.clearPresenceTimer();
     const socket = this.socket;
-    this.socket = this.opening = null;
+    this.socket = this.session = null;
+    this.opening = false;
     this.pending = undefined;
     if (socket) socket.close(1000, 'Bridge stopped');
     this.store.markDisconnected();
@@ -195,7 +201,7 @@ export class BridgeWebSocketService {
   private syncProgress(key: 'report' | 'model') {
     const stream = this.streams[key];
     stream.watch = stream.sample = undefined;
-    const session = this.store.getState().session;
+    const session = this.open;
     if (key === 'report' && readiness()?.findings === 'starting') return;
     if (!session?.binding || this.socket?.readyState !== OPEN) return;
     const { connection_id, bridge_session_id, creator_account_id } = session;
@@ -209,7 +215,7 @@ export class BridgeWebSocketService {
   private pending?: { id: string; frame: string; receive: (result: InboxResult) => void };
   search(query: string | null, unread: boolean, after: string | null, receive?: (result: InboxResult) => void) {
     this.pending = undefined;
-    const session = this.store.getState().session;
+    const session = this.open;
     if (!session?.binding || this.socket?.readyState !== OPEN) return;
     const { connection_id, bridge_session_id, creator_account_id } = session;
     const id = defaultIdFactory();
@@ -230,7 +236,7 @@ export class BridgeWebSocketService {
   }
 
   requestResync(reason: 'revision_gap' | 'invalid_delta' | 'reconnect' | 'manual' | 'window', checkpoint?: CompanionStatePayload): boolean {
-    const session = this.store.getState().session;
+    const session = this.open;
     if (!session || !this.socket || this.socket.readyState !== OPEN) return false;
     const message: BridgeToBrainMessage = {
       type: 'state.resync',
@@ -257,7 +263,6 @@ export class BridgeWebSocketService {
     this.socket = socket;
     socket.onopen = () => {
       if (this.socket !== socket) return;
-      this.store.setConnection('handshaking');
       this.openingPosition = this.position;
       const hello: BridgeToBrainMessage = {
         type: 'bridge.hello',
@@ -268,7 +273,7 @@ export class BridgeWebSocketService {
           bridge_session_id: this.bridgeSessionId,
           requested_creator_account_id: this.creatorAccountId,
           capabilities: ['state.snapshot', 'state.delta', 'presence.state', 'message.page', 'state.catchup_freshness', 'companion.checkpoint', 'bridge.heartbeat',
-            ...(currentBinding() ? ['bridge.lifetime' as const, 'startup.ready' as const, 'inbox.search' as const, 'inbox.window' as const, 'analytics.heads' as const, 'report.progress' as const, 'model.progress' as const, 'storage.heads' as const, 'text_analysis.heads' as const] : [])],
+            ...(currentBinding() ? ['bridge.lifetime' as const, 'session.remaining' as const, 'startup.ready' as const, 'inbox.search' as const, 'inbox.window' as const, 'analytics.heads' as const, 'report.progress' as const, 'model.progress' as const, 'storage.heads' as const, 'text_analysis.heads' as const] : [])],
           ...(currentBinding() && { window: this.position }),
           client_version: this.clientVersion,
           last_view_revision: this.store.getState().viewRevision,
@@ -317,7 +322,7 @@ export class BridgeWebSocketService {
       return;
     }
 
-    const session = this.store.getState().session ?? this.opening;
+    const { session } = this;
     if (session === null) {
       if (message.type !== 'bridge.session') {
         this.reconnectAllowed = true;
@@ -356,17 +361,22 @@ export class BridgeWebSocketService {
       return;
     }
     if (currentBinding() && payload.binding !== currentBinding()) {
-      this.store.setProtocolError({ code: 'unauthorized', fatal: true, retryable: false, detail: '', related_message_id: null });
+      // Another run of the program or a new sign-in. The page has to load again.
+      this.store.setProtocolError({ code: 'unauthorized', fatal: true, retryable: true, detail: '', related_message_id: null });
       return;
     }
-    if (payload.binding) this.opening = payload;
-    else this.begin(payload);
+    this.session = payload;
+    this.heardAt = Date.now();
+    if (payload.binding) {
+      this.opening = true;
+      this.store.setConnection('handshaking');
+    } else this.begin(payload);
   }
 
   private begin(payload: BridgeSessionPayload): void {
-    this.opening = null;
+    this.opening = false;
     for (const stream of Object.values(this.streams)) stream.watch = stream.sample = undefined;
-    this.store.acceptSession(payload);
+    this.store.acceptSession(payload, this.heardAt);
     for (const key of ['report', 'model'] as const) {
       if (this.streams[key].readers.size && !this.streams[key].watch) this.syncProgress(key);
     }
@@ -392,11 +402,10 @@ export class BridgeWebSocketService {
         this.store.setAgent(message.payload);
         return;
       case 'system.state': {
-        const { startup, publications } = message.payload;
-        const { opening } = this;
-        if (startup) acceptReadiness(startup, publications, opening !== null);
-        if (!opening) this.store.setSystem(message.payload);
-        else if (startup?.inbox === 'ready') this.begin(opening);
+        const { startup } = message.payload;
+        if (startup) acceptReadiness(startup);
+        if (!this.opening) this.store.setSystem(message.payload);
+        else if (startup?.inbox === 'ready') this.begin(this.session!);
         return;
       }
       case 'report.progress':
@@ -452,9 +461,13 @@ export class BridgeWebSocketService {
   }
 
   private handleProtocolError(message: ProtocolErrorMessage): void {
-    this.store.setProtocolError(message.payload);
     if (message.payload.fatal) {
       this.reconnectAllowed = message.payload.retryable;
+      // A refused hello cannot renew the authority for showing the previous connection's page.
+      if (!this.session && this.store.getState().session?.binding) this.store.reset();
+    }
+    this.store.setProtocolError(message.payload);
+    if (message.payload.fatal) {
       this.socket?.close(4002, message.payload.code);
     } else if (message.payload.retryable && message.payload.code === 'validation_failed') {
       this.requestResync('invalid_delta');
@@ -464,20 +477,21 @@ export class BridgeWebSocketService {
   private handleClose(socket: WebSocketLike, code?: number): void {
     if (this.socket !== socket) return;
     this.clearReconnectTimer();
+    // A policy close can arrive without its error frame.
+    if (code === POLICY_REFUSED && !this.store.getState().protocolError?.fatal) this.rejectIdentity(null);
     if (code === PROGRAM_STOPS) { this.store.reset(); this.store.bindAccount(this.creatorAccountId); }
-    this.socket = this.opening = null;
+    this.socket = this.session = null;
+    this.opening = false;
     this.pending = undefined;
     const state = this.store.getState();
-    connectionLost(state.publications);
+    connectionLost();
     if (this.manuallyStopped || !this.reconnectAllowed) {
       this.store.markDisconnected();
       return;
     }
-    const startup = readiness();
     this.store.markDisconnected(Boolean(state.reconnectGrace || state.session && state.readModelState === 'realtime'
       && !state.protocolError?.fatal));
-    const quiet = Boolean(startup && (startup.inbox !== 'ready' || state.viewRevision === null));
-    this.store.setConnection(quiet ? 'connecting' : 'reconnecting');
+    this.store.setConnection('reconnecting');
     // Only a connection that lasted starts the delays again.
     if (this.now() - this.lastClose > 10_000) this.reconnectAttempt = 0;
     this.lastClose = this.now();

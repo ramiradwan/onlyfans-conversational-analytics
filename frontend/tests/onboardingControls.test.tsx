@@ -75,7 +75,7 @@ describe('owner-driven onboarding controls', () => {
     expect(screen.getByText('Checking your activation…')).toBeTruthy();
   });
 
-  it('refreshes activation on owner commits and removes certainty when the owner disconnects', async () => {
+  it('refreshes activation on owner commits, keeps it while the owner is away and removes it when the session ends', async () => {
     const desktop = desktopFixture(false);
     const api = {
       readiness: vi.fn(async () => ({ schema: 'ofca-analysis-readiness/v1' as const,
@@ -91,10 +91,13 @@ describe('owner-driven onboarding controls', () => {
     expect(screen.queryByText('New messages aren’t being analyzed')).toBeNull();
     expect(screen.getByText('On')).toBeTruthy();
     expect(api.readiness).not.toHaveBeenCalled();
+    const shown = document.body.innerHTML;
     await act(async () => desktop.publish({ connected: false }));
     expect(api.readiness).not.toHaveBeenCalled();
-    expect(screen.queryByText('New messages aren’t being analyzed')).toBeNull();
-    expect(screen.getByText('Activation status could not be received.')).toBeTruthy();
+    expect(document.body.innerHTML).toBe(shown);
+    await act(async () => desktop.publish({ connected: false, error: 'session_unavailable' }));
+    expect(screen.queryByText('On')).toBeNull();
+    expect(screen.getByText('The setup session ended. Reconnecting…')).toBeTruthy();
   });
 
   it('settles capture from Brain-published state and ignores the retired direct extension projection', async () => {

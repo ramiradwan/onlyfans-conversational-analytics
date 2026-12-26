@@ -70,7 +70,7 @@ export function useRecurringAccess(store: Checkpoints = bridgeTransportStore, en
   const current = () => {
     const state = store.getState();
     const account = enabled ? state.creatorAccountId ?? null : null;
-    const session = state.session ?? state.reconnectGrace?.session;
+    const { session } = state;
     if (session?.binding) return JSON.stringify([account, role, session.binding, session.bridge_session_id]);
     return JSON.stringify([textAnalysisScopeKey({ ...state, creatorAccountId: account }, role, account), state.bindingRevision]);
   };
@@ -83,7 +83,7 @@ export function useRecurringAccess(store: Checkpoints = bridgeTransportStore, en
     if (enabled) entries.set(store, entry);
   }
   const ready = textAnalysisScopeReady({ ...state, creatorAccountId: account }, role, account);
-  const returning = Boolean(state.reconnectGrace?.session?.binding && account && role === 'creator-ceo');
+  const returning = Boolean(state.session?.binding && account && role === 'creator-ceo');
   const result = useSyncExternalStore(ready || returning ? entry.subscribe : inactive, entry.read, entry.read);
   return { account, scope, client: entry.client, checkAccess: entry.checkAccess, notifyAccess: entry.notify, ...result };
 }

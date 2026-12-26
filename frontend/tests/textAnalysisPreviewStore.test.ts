@@ -7,6 +7,8 @@ import outcomeFixture from '../../shared/nlp/application/v1/fixtures/preview-out
 import savedFixture from '../../shared/nlp/application/v1/fixtures/preview-saved.json';
 import prepareRecord from '../../shared/nlp/application/v1/fixtures/client-prepare-intent.json';
 import { parseSavedPreview, textAnalysisDigest, verifyPreviewOutcome, type ClientIntentRecord, type PreviewOutcome } from '../src/analytics/textAnalysisContract';
+import { startWith } from './programFixture';
+import { connectionLost } from '../src/services/startupReadiness';
 import { createTextAnalysisApi, TextAnalysisApiError, type TextAnalysisApi } from '../src/services/textAnalysisApi';
 import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
 import { createTextAnalysisPreviewStore, type TextAnalysisPreviewStore } from '../src/store/textAnalysisPreviewStore';
@@ -144,6 +146,91 @@ describe('preview recovery and saved output state', () => {
       change === 'role' ? 'operator' : 'creator-ceo', 'example-account');
     release(); await work; expect(store.getState()).toMatchObject({ saved: null, source: null, sourceLoading: false });
   });
+});
+
+it.each([0, 1])('takes an open preview and its quote away with the first state after a lost connection only when it tells of a removal: %i', async removals => {
+  const stop = startWith({ removals: 0 });
+  try {
+    const { saved } = await fixture();
+    const { session, ...here } = context();
+    const bound = { ...here, session: { ...session, binding: 'scope' } };
+    store.actions.setContext(bound, 'creator-ceo', 'example-account');
+    await vi.waitFor(() => expect(store.getState().busy).toBe(false));
+    await store.actions.openSaved(saved.output.contribution_id);
+    await store.actions.openSource(saved.output.summaries[1].evidence[0].reference);
+    const { source } = store.getState();
+    expect(source).toBeTruthy();
+    connectionLost();
+    store.actions.setContext({ ...bound, connection: 'reconnecting' }, 'creator-ceo', 'example-account');
+    expect(store.getState()).toMatchObject({ saved, source });
+    stop.push({ removals });
+    expect(store.getState()).toMatchObject(removals ? { saved: null, source: null } : { saved, source });
+  } finally { stop(); }
+});
+
+it('closes a preview quote on a removal in its conversation, and clears all results on an unnamed removal', async () => {
+  const stop = startWith({ removals: 0 });
+  try {
+    const { saved } = await fixture();
+    await store.actions.openSaved(saved.output.contribution_id);
+    await store.actions.openSource(saved.output.summaries[1].evidence[0].reference);
+    const { source } = store.getState();
+    expect(source).toBeTruthy();
+    stop.push({ removals: 1, removed_since: 0, removed: { another: 1 } });
+    expect(store.getState()).toMatchObject({ saved, source });
+    stop.push({ removals: 2, removed_since: 1, removed: { 'example-conversation': 2 } });
+    expect(store.getState()).toMatchObject({ saved: null, source: null, savedIds: [] });
+    await store.actions.openSaved(saved.output.contribution_id);
+    expect(store.getState().saved).toBeTruthy();
+    stop.push({ removals: 3, removed_since: 3 });
+    expect(store.getState()).toMatchObject({ saved: null, source: null });
+  } finally { stop(); }
+});
+
+it('does not let a preview read from before a removal restore the quote', async () => {
+  const stop = startWith({ removals: 0 });
+  try {
+    const { api, saved } = await fixture();
+    await store.actions.openSaved(saved.output.contribution_id);
+    const reference = saved.output.summaries[1].evidence[0].reference;
+    const source = await api.evidence(saved.output.contribution_id, reference);
+    let release!: () => void;
+    api.evidence.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(source); }));
+    const opening = store.actions.openSource(reference);
+    expect(store.getState().sourceLoading).toBe(true);
+    stop.push({ removals: 1, removed_since: 0, removed: { 'example-conversation': 1 } });
+    release();
+    await opening;
+    expect(store.getState()).toMatchObject({ saved: null, source: null, sourceLoading: false });
+  } finally { stop(); }
+});
+
+it('withdraws an unverified preview and ignores an older passive list after a named removal', async () => {
+  const stop = startWith({ removals: 0 });
+  try {
+    const { api, saved } = await fixture();
+    const id = saved.output.contribution_id;
+    await store.actions.openSaved(id);
+    let release!: () => void;
+    api.savedList.mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve({ items: [{ contribution_id: id }], next_after: null });
+    })).mockResolvedValue({ items: [], next_after: null });
+    window.dispatchEvent(new Event('pageshow'));
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    const signal = api.savedList.mock.calls.at(-1)![1];
+    expect(store.getState()).toMatchObject({ busy: false, saved, savedIds: [id], source: null });
+    stop.push({ removals: 1, removed_since: 0, removed: { 'example-conversation': 1 } });
+    expect(signal?.aborted).toBe(true);
+    expect(store.getState()).toMatchObject({ saved: null, savedIds: [], source: null, outcome: null });
+    const updates: string[][] = [];
+    const unsubscribe = store.subscribe(state => updates.push(state.savedIds));
+    release();
+    await vi.waitFor(() => expect(api.savedList).toHaveBeenCalledTimes(3));
+    unsubscribe();
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.flat()).toEqual([]);
+    expect(store.getState().saved).toBeNull();
+  } finally { stop(); }
 });
 
 it('lets the reader reopen a preview quote after the local time limit', async () => {

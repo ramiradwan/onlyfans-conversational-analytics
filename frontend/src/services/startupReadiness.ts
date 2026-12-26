@@ -5,7 +5,7 @@ export type Store = 'inbox' | 'findings' | 'analytics' | 'fan';
 type Reported = Record<Exclude<Store, 'fan'>, 'starting' | 'ready' | 'unavailable' | 'checking'> & Removals & {
   retrying?: boolean; steps?: Partial<Record<Exclude<Store, 'fan'>, string>>;
 };
-/** `settled` is the number of removals when this connection last had the findings ready. */
+/** `settled` is the number of removals when this page last had the findings ready. */
 type Readiness = Reported & { fan: Reported['findings']; settled?: number };
 const listeners = new Set<() => void>();
 let current: Readiness | null = null;
@@ -17,25 +17,24 @@ export function subscribeReadiness(listener: () => void) {
 }
 export function readiness() { return current; }
 
-type Heads = { metrics?: string; findings: string };
-let beforeDisconnect: Heads | undefined;
 const versions = { metrics: 0, findings: 0 };
 // The findings version of the last removal in a conversation. The empty name stands for every conversation.
 const removals = new Map<string, number>();
 
 /** A reader of some conversations passes them, so the removals in all others leave its version as it is. */
-export function resultVersion(kind: keyof Heads, conversations?: readonly string[]) {
+export function resultVersion(kind: keyof typeof versions, conversations?: readonly string[]) {
   return conversations ? Math.max(...['', ...conversations].map(id => removals.get(id) ?? 0)) : versions[kind];
 }
 
 // Invalidate synchronously, including when both edges pass between React renders.
-export function onResultsRemoved(kind: keyof Heads, clear: () => void, conversations?: () => readonly string[]) {
+export function onResultsRemoved(kind: keyof typeof versions, clear: (affected: (conversation: string) => boolean) => void,
+  conversations?: () => readonly string[]) {
   let seen = versions[kind];
   return subscribeReadiness(() => {
     if (seen === versions[kind]) return;
-    const removed = resultVersion(kind, conversations?.()) > seen;
+    const previous = seen;
     seen = versions[kind];
-    if (removed) clear();
+    if (resultVersion(kind, conversations?.()) > previous) clear(id => resultVersion(kind, [id]) > previous);
   });
 }
 
@@ -57,18 +56,16 @@ function withFan(reported: Reported): Readiness {
   return { ...reported, settled, fan: removed ? 'ready' : findings };
 }
 
-function publish(next: Readiness | null, markers?: Heads) {
+function publish(next: Readiness | null) {
   const left = (store: Store) => current?.[store] === 'ready' && next?.[store] !== 'ready';
-  const gap = (kind: keyof Heads) => beforeDisconnect && markers && (!markers[kind] || beforeDisconnect[kind] !== markers[kind]);
+  // One program run counts every removal, also while a page has no connection, so the first state after a gap tells of them.
   const removal = current?.removals !== undefined && next && next.removals !== current.removals;
-  // A removal can hide in the gap until the markers are compared, so no name counts before that.
-  const named = removal ? !beforeDisconnect && removedAfter(current?.removals, next) : {};
-  const unnamed = left('fan') || gap('findings') || !named;
-  if (left('analytics') || gap('metrics') || removal) versions.metrics++;
+  const named = removal ? removedAfter(current?.removals, next) : {};
+  const unnamed = left('fan') || !named;
+  if (left('analytics') || removal) versions.metrics++;
   if (left('findings') || removal || unnamed) versions.findings++;
   if (unnamed) removals.clear();
   for (const id of unnamed ? [''] : Object.keys(named)) removals.set(id, versions.findings);
-  if (markers || !next) beforeDisconnect = undefined;
   if (JSON.stringify(next) !== JSON.stringify(current)) current = next;
   nameSteps();
   for (const listener of listeners) listener();
@@ -157,15 +154,14 @@ export function startReadiness(onUnauthorized: () => void, binding?: string) {
 
 type Pushed = Omit<Reported, 'analytics'> & { binding: string; analytics?: Reported['analytics'] };
 
-/** Take a state from the connection. Before the first list it comes from memory, without publications. */
-export function acceptReadiness({ binding, ...reported }: Pushed, markers?: Heads, opening = false) {
+/** Take a state from the connection. */
+export function acceptReadiness({ binding, ...reported }: Pushed) {
   if (!current || binding !== session?.binding) return false;
   // A repeated state can be from before the removals that a list told of. The program sends the next one.
   if (behind(reported, current)) return false;
-  if (beforeDisconnect && reported.findings === 'ready' && !opening) markers ??= { metrics: '', findings: '' };
   // A state that is left out stays as it was, unless messages were removed since.
   const same = (current.removals ?? reported.removals) === reported.removals;
-  publish(withFan({ ...reported, analytics: reported.analytics ?? (same ? current.analytics : 'starting') }), markers);
+  publish(withFan({ ...reported, analytics: reported.analytics ?? (same ? current.analytics : 'starting') }));
   return true;
 }
 
@@ -176,10 +172,8 @@ export function acceptList({ removals, removed_since, removed }: Removals) {
 }
 
 /** Nothing is known about the work of the start until the connection is back. */
-export function connectionLost(publications?: Heads) {
-  // A connected page sees every removal. Only a gap needs a marker comparison.
-  beforeDisconnect = publications ?? beforeDisconnect;
-  if (current) publish({ ...current, steps: undefined, settled: undefined });
+export function connectionLost() {
+  if (current) publish({ ...current, steps: undefined });
 }
 
 // A route can be newer than the last state on the connection, which brings the next one.

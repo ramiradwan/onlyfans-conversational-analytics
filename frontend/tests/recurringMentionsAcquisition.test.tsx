@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RecurringMentionsAcquisition } from '../src/components/analytics/RecurringMentionsAcquisition';
+import { useRecurringAccess } from '../src/hooks/useRecurringReport';
 import { createTextAnalysisAcquisitionApi, type AcquisitionFlow, type AcquisitionKind } from '../src/services/textAnalysisAcquisitionApi';
 import { textAnalysisScopeKey } from '../src/store/textAnalysisExecutionStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
@@ -47,7 +48,7 @@ function setup(kind: AcquisitionKind = 'paid', existing: AcquisitionFlow | null 
   return { api, transport, view, fetcher, openEntry, adopt, paths, scope };
 }
 beforeEach(() => { useUserStore.getState().actions.setUserRole('creator-ceo'); });
-afterEach(() => { cleanup(); useUserStore.getState().actions.setUserRole(null); });
+afterEach(() => { cleanup(); useUserStore.getState().actions.setUserRole(null); vi.unstubAllGlobals(); });
 
 describe('Installed text analysis acquisition', () => {
   it.each(['preview', 'paid'] as const)('offers an explicit retry of a locally prepared %s request', async (kind) => {
@@ -131,6 +132,22 @@ it.each([[404, false], [409, false], [503, true]])('after the failure %s asks ag
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(x.paths().length > 1).toBe(again);
   } finally { vi.useRealTimers(); }
+});
+
+it.each(['preview', 'paid'] as const)('reads %s access for the scope of the page, keeps it without a connection, and reads it again after that', async kind => {
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+  const x = setup(kind);
+  const { session } = x.transport.getState();
+  x.transport.acceptSession({ ...session!, binding: 'run' });
+  function Page() { return x.view(false, true, useRecurringAccess(x.transport).scope); }
+  render(<Page />);
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: kind === 'preview' ? 'Request free preview' : 'Start test checkout' });
+  expect([button.disabled, x.paths()]).toEqual([false, ['']]);
+  act(() => x.transport.markDisconnected(true));
+  expect([button.isConnected, button.disabled]).toEqual([true, true]);
+  act(() => x.transport.acceptSession({ ...session!, binding: 'run', connection_id: reviewId }));
+  await waitFor(() => expect(x.paths()).toEqual(['', '']));
+  expect([button.isConnected, button.disabled]).toEqual([true, false]);
 });
 
 it('observes only local acquisition status on a bound report return', async () => {

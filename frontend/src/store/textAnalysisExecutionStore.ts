@@ -9,11 +9,14 @@ import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLif
 export type TextAnalysisContext = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection'> & Partial<Pick<BridgeTransportState, 'storage'>>;
 export type TextAnalysisRole = 'creator-ceo' | 'operator' | null;
 export function textAnalysisScopeKey(context: TextAnalysisContext, role: TextAnalysisRole, account: string | null) {
-  return JSON.stringify([account, context.creatorAccountId, role, context.connection, context.session?.connection_id, context.session?.bridge_session_id]);
+  return JSON.stringify([account, context.creatorAccountId, role, context.session?.bridge_session_id]);
+}
+/** Whether the page shows this account's results, also while their connection is lost. */
+export function textAnalysisScopeHeld(context: TextAnalysisContext, role: TextAnalysisRole, account: string | null) {
+  return Boolean(account && context.creatorAccountId === account && context.session?.creator_account_id === account && role === 'creator-ceo');
 }
 export function textAnalysisScopeReady(context: TextAnalysisContext, role: TextAnalysisRole, account: string | null) {
-  return Boolean(account && context.creatorAccountId === account && context.session?.creator_account_id === account
-    && context.connection === 'connected' && role === 'creator-ceo');
+  return textAnalysisScopeHeld(context, role, account) && context.connection === 'connected';
 }
 export interface TextAnalysisExecutionState {
   binding: string;
@@ -32,6 +35,7 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
   const store = createStore<TextAnalysisExecutionState>(() => ({ ...initial }));
   let key = '', account: string | null = null, enabled = false, sequence = 0;
   let page: ClientIntentCursor | undefined;
+  let context: TextAnalysisContext;
   let watcher: ReturnType<typeof followAnalysis> | undefined;
   let controller: AbortController | null = null;
   function invalidate() { sequence += 1; controller?.abort(); controller = null; }
@@ -89,15 +93,24 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     if (merged.length > 4096) { store.setState({ recoveryOverflow: true }); return store.getState().observations; }
     return merged;
   }
-  function setContext(context: TextAnalysisContext, role: TextAnalysisRole, expectedAccount: string | null) {
-    const next = textAnalysisScopeKey(context, role, expectedAccount); if (next === key) {
-      watcher?.changed(context.storage?.text_analysis);
+  function setContext(next: TextAnalysisContext, role: TextAnalysisRole, expectedAccount: string | null) {
+    context = next;
+    const scope = textAnalysisScopeKey(next, role, expectedAccount), ready = textAnalysisScopeReady(next, role, expectedAccount);
+    if (scope !== key) {
+      stop();
+      page = undefined;
+      key = scope; account = expectedAccount;
+      store.setState({ ...initial, binding: key, ...(textAnalysisScopeHeld(next, role, expectedAccount) && { message: null }) });
+    } else if (ready === enabled) {
+      watcher?.changed(next.storage?.text_analysis);
       return;
     }
-    watcher?.stop();
-    page = undefined;
-    invalidate(); key = next; account = expectedAccount; enabled = textAnalysisScopeReady(context, role, expectedAccount);
-    store.setState({ ...initial, binding: key }); if (enabled) {
+    enabled = ready;
+    if (!ready) {
+      // The view stays until the connection is back.
+      invalidate(); store.setState({ busy: false });
+    } else if (watcher) watcher.refresh();
+    else {
       watcher = followAnalysis(() => refresh(page, true), () => store.getState().busy, { getState: () => context });
       void refresh();
     }
@@ -153,7 +166,8 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     const intent = observation.intent;
     return observe((lifetime) => client.retry(intent, lifetime));
   }
-  function dispose() { watcher?.stop(); invalidate(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
+  function stop() { watcher?.stop(); watcher = undefined; invalidate(); }
+  function dispose() { stop(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, refresh, buildCommand, submit, recover, retry, dispose } };
 }
 export type TextAnalysisExecutionStore = ReturnType<typeof createTextAnalysisExecutionStore>;

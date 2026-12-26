@@ -172,9 +172,12 @@ it('gates mismatch independently of identity labels and uses only current bindin
   expect(status.getAttribute('data-tone')).toBe('attention');
   expect(within(status).getByTestId('ErrorOutlineOutlinedIcon')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /activate|review|activation code/i })).toBeNull();
+  const message = status.textContent;
   await act(async () => fixture.publish({ connected: false }));
+  expect(screen.getByRole('status').textContent).toBe(message);
+  await act(async () => fixture.publish({ connected: false, error: 'session_unavailable' }));
   expect(screen.queryByText('Switch to the OnlyFans account you used for setup.')).toBeNull();
-  await act(async () => { fixture.readiness(required, 'another-creator'); fixture.publish({ connected: true }); });
+  await act(async () => { fixture.readiness(required, 'another-creator'); fixture.publish({ connected: true, error: null }); });
   expect(screen.queryByText('Switch to the OnlyFans account you used for setup.')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Review offer' })).toBeNull();
   expect(fixture.api.begin).not.toHaveBeenCalled();
@@ -658,8 +661,7 @@ describe('native commercial activation', () => {
     openReview();
     await act(async () => fixture.publish({ connected: false }));
     expect((screen.getByRole('button', { name: 'Activate for free' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText('Activation status could not be received.')).toBeTruthy();
-    expect(document.body.textContent).not.toMatch(/saved data|removed|safe/i);
+    expect(document.body.textContent).not.toMatch(/saved data|removed|safe|received|connection|unavailable/i);
     expect(fixture.api.begin).not.toHaveBeenCalled();
   });
 

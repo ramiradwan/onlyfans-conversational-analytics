@@ -1,5 +1,5 @@
 import { Box, Stack, Tab, Tabs, Typography, styled } from '@mui/material';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import { AnalyticsFilterRow } from './AnalyticsFilterRow';
 import { SummaryFrame } from './AnalyticsStateFrame';
@@ -16,6 +16,7 @@ import {
   type AnalyticsReadState,
 } from '../../analytics';
 import { labels } from '../../analytics/findingsCopy';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
 import { componentTokens, layoutTokens, ringRoom } from '../../theme';
 import { appear } from '../../theme/presentationMotion';
@@ -98,6 +99,8 @@ export function AnalyticsPresentation({
   const tabsId = useId();
   const activeTab = (tab === 'questions' && !questions) || (tab === 'findings' && !findings)
     ? 'summary' : tab;
+  // Changing tabs disposes the current view and a new view needs a read.
+  const interrupted = useInterrupted();
   const canOpenReport = Boolean(recurringMentions);
   const focused = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -106,12 +109,10 @@ export function AnalyticsPresentation({
       focused.current = null;
     }
   }, [recurringMentions, activeTab, tabsId]);
+  const openUnlockCard = useEffectEvent(() => {
+    if (!interrupted && canOpenReport && ['#unlock', '#recurring-report'].includes(window.location.hash)) setTab('recurring');
+  });
   useEffect(() => {
-    function openUnlockCard() {
-      if (['#unlock', '#recurring-report'].includes(window.location.hash) && canOpenReport) {
-        setTab('recurring');
-      }
-    }
     openUnlockCard();
     window.addEventListener('hashchange', openUnlockCard);
     return () => window.removeEventListener('hashchange', openUnlockCard);
@@ -168,10 +169,10 @@ export function AnalyticsPresentation({
                 '& .MuiTab-root': { minHeight: 44, py: 1 },
               }}
             >
-              <Tab value="summary" label="Summary" id={`${tabsId}-summary`} aria-controls={tabsId} />
-              {questions && <Tab value="questions" label="Conversation questions" id={`${tabsId}-questions`} aria-controls={tabsId} />}
-              {findings && <Tab value="findings" label={labels.tab} id={`${tabsId}-findings`} aria-controls={tabsId} />}
-              {(recurringMentions || activeTab === 'recurring') && <Tab aria-hidden={checkingAccess && activeTab !== 'recurring'} disabled={checkingAccess && activeTab !== 'recurring'} value="recurring" label="Recurring mentions" id={tabsId + '-recurring'} aria-controls={tabsId} />}
+              <Tab disabled={interrupted && activeTab !== 'summary'} value="summary" label="Summary" id={`${tabsId}-summary`} aria-controls={tabsId} />
+              {questions && <Tab disabled={interrupted && activeTab !== 'questions'} value="questions" label="Conversation questions" id={`${tabsId}-questions`} aria-controls={tabsId} />}
+              {findings && <Tab disabled={interrupted && activeTab !== 'findings'} value="findings" label={labels.tab} id={`${tabsId}-findings`} aria-controls={tabsId} />}
+              {(recurringMentions || activeTab === 'recurring') && <Tab aria-hidden={checkingAccess && activeTab !== 'recurring'} disabled={(checkingAccess || interrupted) && activeTab !== 'recurring'} value="recurring" label="Recurring mentions" id={tabsId + '-recurring'} aria-controls={tabsId} />}
             </Tabs>
           ) : (
             <Box />
