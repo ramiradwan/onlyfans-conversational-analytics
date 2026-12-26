@@ -102,6 +102,31 @@ const PRODUCT_PAGES = {
     + `<main><button>Continue</button><button class="secondary">Back</button><div class="provider-choices">
       <button class="provider-button" data-provider="google">Google</button><button class="provider-button" data-provider="default">Other</button></div></main>`,
 };
+test('measures a link that wraps by its lines, not by the width of the paragraph', async () => {
+  const css = 'p { width: 600px; line-height: 20px; } p a { display: inline; padding: 0; color: #0f7a72; } p a:hover { text-decoration-thickness: 2px; } p a:active { color: #222; }';
+  const { controls, faults } = await inspect('<p><span style="padding-left:540px"></span><a class="on" style="background:none" href="#x">two short lines</a></p>', css);
+  assert.deepEqual([controls, faults], [1, []]);
+});
+
+test('the link in the footer of the extension setup is as wide as its words, and pointing at it shows', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  try {
+    await page.goto(new URL('../../desktop/shell/unavailable.html', import.meta.url).href);
+    await page.setContent(`<!doctype html>${product('extension/popup.css', 'extension/setup.css')}<body class="onboarding-workspace"><main></main>
+      <footer class="onboarding-footer"><span>Independent software.</span><a href="#notice">Extension Privacy Notice</a></footer>`, { waitUntil: 'load' });
+    const targets = await page.locator('footer a').evaluate(link => {
+      const range = document.createRange();
+      range.selectNodeContents(link);
+      const { left, right, top, height } = range.getBoundingClientRect();
+      const hitsLink = x => document.elementFromPoint(x, top + height / 2) === link;
+      return { onText: hitsLink((left + right) / 2), besideText: hitsLink(right + 4) };
+    });
+    assert.deepEqual(targets, { onText: true, besideText: false });
+    const { controls, faults } = await inspectInteractions(page);
+    assert.deepEqual([controls, faults], [1, []]);
+  } finally { await page.close(); }
+});
+
 for (const [place, html] of Object.entries(PRODUCT_PAGES)) for (const colorScheme of ['light', 'dark']) {
   test(`a button of ${place} looks the same pressed by a key or the pointer, stays readable, and shows nothing when it is disabled, in ${colorScheme}`, async () => {
     const page = await browser.newPage({ colorScheme, reducedMotion: 'reduce' });

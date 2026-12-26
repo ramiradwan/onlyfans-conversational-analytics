@@ -875,6 +875,7 @@ button:disabled { cursor: not-allowed; opacity: 1; color: var(--dipsy-color-text
 footer {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 4px;
   margin-top: 14px;
   color: var(--dipsy-color-text-muted);
