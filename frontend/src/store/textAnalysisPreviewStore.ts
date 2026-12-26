@@ -139,9 +139,15 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
       savedPage = undefined;
       key = scope; account = expectedAccount;
       store.setState({ ...initial, binding: key, readStatus: next.connection === 'connected' && role === 'operator' ? 'creator' : 'waiting' });
-      stopRemovals = onResultsRemoved('findings', () => {
-        // With a connection, the new state of the text analysis brings the next read.
-        if (!enabled) store.setState({ outcome: null, saved: null, source: null, sourceError: null, retrySource: undefined });
+      stopRemovals = onResultsRemoved('findings', affected => {
+        // The list and a pending read have unknown sources. A single-source preview with its
+        // quote open is the one case where the page knows the entire sample's conversation.
+        const { source, saved } = store.getState();
+        const unaffected = source && saved?.output.source_count === 1 && !affected(source.location.conversation_id);
+        invalidate();
+        store.setState({ busy: false, savedIds: [], nextSaved: null, sourceLoading: false, sourceError: null, retrySource: undefined,
+          ...(!unaffected && { outcome: null, saved: null, source: null }) });
+        if (enabled) watcher?.refresh();
       });
     } else if (ready === enabled) {
       watcher?.changed(next.storage?.text_analysis);
@@ -253,7 +259,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
     store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
     void watcher?.drain();
   }
-  function stop() { stopRemovals?.(); watcher?.stop(); watcher = undefined; invalidate(); }
+  function stop() { stopRemovals?.(); stopRemovals = undefined; watcher?.stop(); watcher = undefined; invalidate(); }
   function dispose() { stop(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, refresh, prepare, confirm, recover, retry, openSaved, openSource, closeSource, dispose } };
 }

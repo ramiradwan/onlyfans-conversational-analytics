@@ -1258,6 +1258,8 @@ it.each(['changed', 'matching', 'expired', 'delta', 'removed'])('rechecks retain
       if (mode === 'removed') acceptReadiness({ ...state, removals: 1, removed_since: 1 });
       if (expired) vi.advanceTimersByTime(3000); else snapshot(mode === 'matching' ? 7 : 8);
     });
+    // Only the program's publication marker triggers another read. A snapshot revision alone does not.
+    expect(readPublication).toHaveBeenCalledTimes(1);
     if (mode !== 'removed') {
       expect(table.isConnected).toBe(true);
       expect(literalStore.getState().source).toBeTruthy();
@@ -1319,7 +1321,7 @@ it('keeps visible findings through reconnect grace and after it', async () => {
     await act(async () => { await analytics.getState().actions.activate(); });
     const table = await screen.findByRole('list', { name: 'Most common topics' });
     const dropped = { ...state, connection: 'reconnecting' as const, readModelState: 'degraded' as const,
-      reconnectGrace: { agent: state.agent, catchupFreshness: state.catchupFreshness } };
+      reconnectGrace: true as const };
     publish(dropped);
     expect(table.isConnected).toBe(true);
     expect(screen.getByRole('button', { name: 'Show phrases' })).toBeTruthy();
@@ -1342,7 +1344,7 @@ it('keeps visible findings through reconnect grace and after it', async () => {
 it('retires held findings immediately when the account changes during grace', async () => {
   const x = setup();
   const table = await screen.findByRole('list', { name: 'Most common topics' });
-  const held = { ...context(), reconnectGrace: { agent: null, catchupFreshness: null } };
+  const held = { ...context(), reconnectGrace: true as const };
   act(() => x.update({ ...held, creatorAccountId: 'other-synthetic-account' }));
   expect(table.isConnected).toBe(false);
   expect(store.getState().result).toBeNull();

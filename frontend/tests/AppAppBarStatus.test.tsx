@@ -130,7 +130,7 @@ describe('the status of the open page', () => {
     expect(within(details).getByText('Messages').nextElementSibling!.textContent).toBe(messages[0]);
 
     act(() => bridgeTransportStore.setConnection('reconnecting'));
-    expect(labels()).toEqual(Array(2).fill('Reconnecting…'));
+    expect(labels()).toEqual(Array(2).fill('Connecting…'));
     // The first start of the app has no words of its own.
     act(() => bridgeTransportStore.setConnection('handshaking'));
     expect(labels()).toEqual(Array(2).fill(counting.label));
@@ -176,7 +176,7 @@ describe('AppBar freshness authority', () => {
     bridgeTransportStore.setConnection('reconnecting');
     render(<ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /></ThemeProvider>);
     const places = [...document.querySelectorAll('[data-reserved-region="freshness-status"]')];
-    fireEvent.click(screen.getAllByRole('button', { name: 'Status: Reconnecting…. Show details' })[0]!);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Status: Connecting…. Show details' })[0]!);
     expect(screen.getByRole('dialog', { name: 'Status details' })).toBeTruthy();
 
     act(() => bridgeTransportStore.setConnection('handshaking'));

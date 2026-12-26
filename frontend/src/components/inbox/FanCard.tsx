@@ -5,13 +5,14 @@ import { Box, Button, ButtonBase, IconButton, Paper, Stack, styled, Typography, 
 import { visuallyHidden } from '@mui/utils';
 import { useState, type ReactNode, type Ref } from 'react';
 
-import { dayInLine, leadMention, subjectName, subjectTitle, todayLabel } from './fanSubjects';
+import { dayInLine, leadMention, subjectName, subjectTitle, todayLabel, wantedWords } from './fanSubjects';
 import { formatMessageDateHeading, formatTimestamp } from './inboxModel';
 import { PaneHeader } from './PaneHeader';
 import type { SavedWords } from './useSavedWords';
 import type { ConversationSubjectsReport, FanSubject } from '../../analytics/conversationSubjects';
 import { pausedWithResults } from '../../analytics/findingsCopy';
 import type { ReportEvidence } from '../../analytics/questionContract';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { componentTokens, effectTokens } from '../../theme';
 import { messagePreview, sanitizeMessageHtml } from '../../utils/sanitizeMessageHtml';
 
@@ -143,6 +144,7 @@ const smallColumns = { display: 'grid', gridTemplateColumns: 'subgrid' } as cons
 
 /** Every subject keeps its button while it moves down the list. Words that come later wait for other rows, so nothing below them moves. */
 export function SubjectList({ rows, now, atLeast, wordsOf, onOpen, ...first }: ListProps) {
+  const interrupted = useInterrupted();
   const [drawn, setDrawn] = useState({ rows, wordsOf });
   if (drawn.rows !== rows) setDrawn({ rows, wordsOf });
   // The day and the count of every small row stand in the same columns. The name wraps, because it is what a row is about.
@@ -153,7 +155,8 @@ export function SubjectList({ rows, now, atLeast, wordsOf, onOpen, ...first }: L
       const day = formatMessageDateHeading(row.last_seen, now);
       const small = index >= fills.length;
       return <Box component="li" key={name} data-subject={name} sx={{ '&:not(:last-child)': { mb: small ? 0 : 1 }, gridColumn: '1 / -1', minWidth: 0, ...(small && smallColumns) }}>
-        <Target data-result-key={'subject ' + name} onClick={() => onOpen(name)} sx={small
+        <Target data-result-key={'subject ' + name} disabled={interrupted && wantedWords([], row, now).some(({ reference }) => !wordsOf(reference))}
+          onClick={() => onOpen(name)} sx={small
           ? ({ vars }) => ({ ...smallColumns, gridColumn: '1 / -1', alignItems: 'center', minHeight: 44, px: 2.25, py: 1, borderRadius: `${fanCard.rowRadius}px`, '--note': vars.palette.text.secondary })
           : [colors(fillAt(index)), { flexDirection: 'column', alignItems: 'stretch', borderRadius: `${fanCard.tileRadius}px` },
             lead ? { p: '14px 18px 18px', gap: 1.75 }
@@ -212,6 +215,7 @@ const bubbleText = ({ text, browser_span }: SavedWords) => text.trim()
 
 /** The latest messages about a subject whose words are there, each with what came next. The whole tile opens the chat there. */
 export function SubjectMessages({ mentions, wordsOf, onShow }: Pick<FanSubject, 'mentions'> & { wordsOf: WordsOf; onShow: (words: SavedWords) => void }) {
+  const interrupted = useInterrupted();
   return <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
     {mentions.map(({ reference, next }) => {
       const { message_ref, sent_at } = reference;
@@ -221,7 +225,7 @@ export function SubjectMessages({ mentions, wordsOf, onShow }: Pick<FanSubject, 
       // With the scroll margin, a focused tile comes into view below the opened subject.
       return <Stack component="li" key={message_ref} data-mention={message_ref} sx={{ position: 'relative', gap: 1, p: '34px 8px 8px', transition: press.transition, '&:has(button:active)': press['&:active'] }}>
         <Box component="h3" sx={{ m: 0 }}>
-          <Target data-result-key={'show ' + message_ref} aria-label={`${day}, ${formatTimestamp(sent_at, new Date(sent_at))}, show in chat`} onClick={() => onShow(words)}
+          <Target data-result-key={'show ' + message_ref} aria-label={`${day}, ${formatTimestamp(sent_at, new Date(sent_at))}, show in chat`} disabled={interrupted} onClick={() => onShow(words)}
             sx={{ ...dayLabel, [highCard]: { scrollMarginTop: openedTallest }, position: 'absolute', inset: 0, alignItems: 'flex-start', justifyContent: 'flex-start', p: '12px 18px', borderRadius: `${fanCard.tileRadius}px`, bgcolor: 'background.default', '&:active': { transform: 'none' } }}>{day}</Target>
         </Box>
         <Bubble dir="auto" {...bubbleText(words)} />
@@ -236,7 +240,8 @@ export function SubjectMessages({ mentions, wordsOf, onShow }: Pick<FanSubject, 
 }
 
 export function MoreButton({ loading, onClick, children }: { loading: boolean; onClick: () => void; children: ReactNode }) {
-  return <QuietButton color="primary" aria-disabled={loading} onClick={loading ? undefined : onClick}
+  const interrupted = useInterrupted();
+  return <QuietButton color="primary" disabled={interrupted} aria-disabled={loading} onClick={loading ? undefined : onClick}
     sx={{ display: 'flex', mx: 'auto', px: 1.5 }}>{loading ? 'Loading…' : children}</QuietButton>;
 }
 

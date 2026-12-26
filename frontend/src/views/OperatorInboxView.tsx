@@ -56,6 +56,7 @@ import { useAnalyticsStore } from '../store/analyticsStore';
 import {
   bridgeTransportStore,
   isAway,
+  isInterrupted,
   type BridgeTransportStore,
   type BridgeTransportState,
 } from '../store/transportStore';
@@ -308,8 +309,8 @@ function Inbox({
   const isShared = useMediaQuery(cardInChat);
   // A narrow window shows the list or the opened conversation. It stays opened at every width until the creator goes back.
   const [detailOpen, setDetailOpen] = useState(false);
-  const listOnly = isNarrow && !detailOpen;
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
+  const interrupted = isInterrupted(state);
   const account = state.creatorAccountId ?? null;
   const { canViewAnalytics } = usePermissions();
   const checkWorkspace = canViewAnalytics && workspaceOverride === undefined;
@@ -330,6 +331,7 @@ function Inbox({
     ? state.window.selected : conversations.find(conversation => conversation.conversation_id === selected);
   const selectedConversation = explicitSelection ?? (requestedConversationId === null ? conversations[0] : null) ?? null;
   const activeConversationId = selectedConversation?.conversation_id ?? null;
+  const listOnly = isNarrow && (!detailOpen || activeConversationId === null);
   const shown = listOnly ? null : activeConversationId;
   useEffect(() => {
     if (store === bridgeTransportStore) websocketService.setInboxWindow({ selected, shown });
@@ -353,6 +355,7 @@ function Inbox({
     : !hasSnapshot && issue && issue.severity !== 'info' ? 'failed'
     : !hasSnapshot || preparing ? 'loading' : showSetup ? 'setup' : 'ready';
   const isOnline =
+    state.connection === 'connected' &&
     selectedConversation !== null &&
     selectedConversation.platform_user_id !== null &&
     state.presence?.freshness === 'current' &&
@@ -415,13 +418,13 @@ function Inbox({
           const epoch = store.beginMessagePage(conversationId);
           try {
             const page = await messageApi.getPage({ before, ...position, conversationId, limit: 50, signal });
-            if (signal.aborted || store.getState().session !== session) return;
+            if (signal.aborted || store.getState().session !== session || isAway(store.getState())) return;
             const result = store.applyMessagePage(page, mode, epoch);
             if (result === 'applied') return;
             if (result === 'invalid') throw new MessageApiError('Brain returned a mismatched message page.');
             throw new StaleMessageCursorError();
           } catch (error) {
-            if (signal.aborted || store.getState().session !== session) return;
+            if (signal.aborted || store.getState().session !== session || isAway(store.getState())) return;
             if (error instanceof StaleMessageCursorError) mode = 'replace';
             else if (!(error instanceof TypeError || error instanceof MessageApiError && [408, 502, 503, 504].includes(error.status ?? 0))) {
               store.failMessagePage(conversationId, 'Messages couldn’t load.');
@@ -488,12 +491,12 @@ function Inbox({
     setDetailOpen(true);
   };
 
-  // Another conversation starts a new reading, and so does the way back to the list. A width only decides where the card stands.
+  // A new conversation starts a new reading. Off line, going back to the list keeps the only copy of the card.
   const readingKey = JSON.stringify([account, state.session?.bridge_session_id, activeConversationId]);
   const newReading = { key: readingKey, column: reserve, fan: false, seen: false, subject: null as string | null };
   const [layout, setLayout] = useState(newReading);
-  const hasSubjects = Boolean(layout.column && account && activeConversationId);
-  const cardShown = hasSubjects && (!isShared || layout.fan);
+  const hasSubjects = Boolean((layout.column || interrupted && layout.seen) && account && activeConversationId);
+  const cardShown = hasSubjects && layout.column && (!isShared || layout.fan);
   if (layout.key !== readingKey) setLayout(newReading);
   // A card that was shown stays mounted. A window that takes its column away starts with the messages alone.
   else if (cardShown && (!layout.seen || !isShared && layout.fan)) setLayout({ ...layout, seen: true, fan: isShared });
@@ -501,7 +504,7 @@ function Inbox({
   const closeNarrowDetail = () => {
     restoreListFocus.current = true;
     setDetailOpen(false);
-    setLayout(newReading);
+    if (!interrupted) setLayout(newReading);
   };
   const openSubject = useCallback((subject: string | null) => setLayout(previous => ({ ...previous, subject })), []);
   const showInChat = ({ location: { conversation_id: conversationId, message_id: messageId }, text, browser_span: span }: SavedWords) => {
@@ -543,7 +546,7 @@ function Inbox({
     // The words end at the edge of the header, and the button at the edge of the one that closes the card.
     <Button ref={cardShown ? undefined : cardButton} size="small" startIcon={<ViewSidebarOutlinedIcon />} aria-label="What you’ve talked about"
       sx={{ pr: 1, mr: -1, flex: 'none', visibility: !cardShown && (isShared ? mayOpenBelow : recurringWorkspace) ? 'visible' : 'hidden' }}
-      onClick={toggleCard}>{isShared ? 'Talked about' : 'What you’ve talked about'}</Button>
+      disabled={interrupted && !layout.seen} onClick={toggleCard}>{isShared ? 'Talked about' : 'What you’ve talked about'}</Button>
   );
 
   const insights = analyticsState !== undefined && (
@@ -562,7 +565,7 @@ function Inbox({
         opened={layout.subject} onOpen={openSubject} onShowInChat={showInChat} />
     : <FanCard><Box role="status" sx={{ p: 1.25 }}><FanNote>It isn’t available for this account on this computer.</FanNote></Box></FanCard>;
 
-  const cardBeside = hasSubjects && !isShared;
+  const cardBeside = cardShown && !isShared;
   const cardBelow = cardShown && isShared;
   // One card for every width. It stands in its column, or below the messages as one surface with them.
   const card = hasSubjects && (cardShown || layout.seen) && (
@@ -606,7 +609,7 @@ function Inbox({
   return (
     <InboxRoot>
       {/* In a narrow window, the messages of an open chat get the room, also while something else stands in their place. */}
-      {isNarrow && detailOpen ? <VisuallyHidden as="h1">Inbox</VisuallyHidden>
+      {isNarrow && !listOnly ? <VisuallyHidden as="h1">Inbox</VisuallyHidden>
         : <Typography component="h1" variant="h4">Inbox</Typography>}
 
       {/* Always mounted at its reserved size, so a notice arriving moves nothing below it. */}
@@ -646,13 +649,15 @@ function Inbox({
                 removals={state.removals}
                 window={state.window}
                 isLoading={pane === 'loading'}
+                canSelectConversation={interrupted ? id => id === activeConversationId ||
+                  !layout.seen && state.messagePages[id]?.status === 'ready' : undefined}
                 onSelectConversation={selectConversation}
                 selectedConversationId={activeConversationId}
               />
             )}
             {/* One chat and one card for every width, so a window that gets narrow or wide keeps what is read. */}
-            {!listOnly && (
-              <Detail sx={isNarrow ? { gridTemplateRows: rowsOf(cardBelow) } : { display: 'contents' }}>
+            {(!listOnly || interrupted && layout.seen) && (
+              <Detail hidden={listOnly} sx={listOnly ? { display: 'none' } : isNarrow ? { gridTemplateRows: rowsOf(cardBelow) } : { display: 'contents' }}>
                 {stream}
                 {card}
                 {isNarrow && !layout.fan && insights}

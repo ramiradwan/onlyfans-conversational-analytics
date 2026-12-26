@@ -2,6 +2,7 @@ import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, 
 
 import { quoteDialogSlots } from './MentionEvidenceDialog';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { useSavedResults, useStartupMessage } from '../../hooks/useStartupMessage';
 import type { QuestionState, QuestionStore } from '../../store/questionStore';
 import { ResultSlot } from '../ui/ResultSlot';
@@ -10,6 +11,7 @@ import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
 export function QuestionSourceDialog({ state, actions }: { state: QuestionState; actions: QuestionStore['actions'] }) {
   const { startup: analytics, renewing } = useSavedResults('analytics', Boolean(state.source), state.sourceLoading);
   const inbox = useStartupMessage('inbox');
+  const interrupted = useInterrupted();
   const { source, thread, threadPhase } = state;
   const phaseMessage = !state.canRun ? analytics ?? state.message : threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening message…';
   return (
@@ -27,7 +29,7 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
           <Box component="blockquote" sx={{ m: 0, p: 2, borderLeft: 3, borderColor: 'divider', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
             {source.text || 'This message has no text.'}
           </Box>
-          <Button variant="outlined" onClick={() => void actions.openConversation()} disabled={threadPhase !== null} sx={{ alignSelf: 'flex-start' }}>
+          <Button variant="outlined" onClick={() => void actions.openConversation()} disabled={interrupted || threadPhase !== null} sx={{ alignSelf: 'flex-start' }}>
             <Box component="span" sx={{ display: 'grid' }}>
               <Box component="span" aria-hidden={Boolean(thread)} sx={{ gridArea: '1 / 1', visibility: thread ? 'hidden' : 'visible' }}>Open conversation</Box>
               <Box component="span" aria-hidden={!thread} sx={{ gridArea: '1 / 1', visibility: thread ? 'visible' : 'hidden' }}>Show latest messages</Box>
@@ -47,13 +49,13 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
               </Box>)}
             </Stack>
             {thread.items.length === 0 && <Typography>No messages are available on this page.</Typography>}
-            {thread.older_cursor && <Button onClick={() => void actions.openConversation(true)}>Show older messages</Button>}
+            {thread.older_cursor && <Button disabled={interrupted} onClick={() => void actions.openConversation(true)}>Show older messages</Button>}
           </>}
         </Stack>}
         </ResultSlot>
       </DialogContent>
       <DialogActions>
-        {state.sourceError && state.retrySource && <Button onClick={state.retrySource}>Try again</Button>}
+        {state.sourceError && state.retrySource && <Button disabled={interrupted} onClick={state.retrySource}>Try again</Button>}
         <Button onClick={actions.closeSource}>Close</Button></DialogActions>
     </Dialog>
   );

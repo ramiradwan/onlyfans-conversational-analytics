@@ -27,13 +27,14 @@ export function resultVersion(kind: keyof typeof versions, conversations?: reado
 }
 
 // Invalidate synchronously, including when both edges pass between React renders.
-export function onResultsRemoved(kind: keyof typeof versions, clear: () => void, conversations?: () => readonly string[]) {
+export function onResultsRemoved(kind: keyof typeof versions, clear: (affected: (conversation: string) => boolean) => void,
+  conversations?: () => readonly string[]) {
   let seen = versions[kind];
   return subscribeReadiness(() => {
     if (seen === versions[kind]) return;
-    const removed = resultVersion(kind, conversations?.()) > seen;
+    const previous = seen;
     seen = versions[kind];
-    if (removed) clear();
+    if (resultVersion(kind, conversations?.()) > previous) clear(id => resultVersion(kind, [id]) > previous);
   });
 }
 

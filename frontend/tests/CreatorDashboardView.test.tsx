@@ -276,7 +276,7 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
   });
 
-  it.each([['No messages to show yet', [0, 0, 0, 0]], ['Connected', [1, 1, 1, 0]]] as const)('keeps "%s" while the program is away', async (text, counts) => {
+  it.each([['No messages to show yet', [0, 0, 0, 0]], ['Connected', [1, 1, 1, 0]]] as const)('keeps the records and hides the live status while the program is away (%s)', async (text, counts) => {
     const data = { ...snapshot({ analyticsView: analytics([...counts]) }), conversations: [] };
     const store = readyStore(data);
     const agent = { ...store.getState().agent!, browser: COLLECTION_ON };
@@ -287,10 +287,11 @@ describe('CreatorDashboardView', () => {
     await renderDashboard(store);
     const [shown, before] = [screen.getByText(text), document.body.textContent];
     act(() => { store.markDisconnected(); store.setConnection('reconnecting'); });
-    expect(shown.isConnected).toBe(true);
-    expect(document.body.textContent).toBe(before);
+    const kept = before!.replace('Connected', '');
+    expect(shown.isConnected).toBe(text !== 'Connected');
+    expect(document.body.textContent).toBe(kept);
     act(() => store.setConnection('connecting'));
-    expect(document.body.textContent).toBe(before);
+    expect(document.body.textContent).toBe(kept);
   });
 
   it.each(['canary', 'later source', 'missing proof', 'expired'])('withholds a complete zero during %s', async reason => {

@@ -176,7 +176,7 @@ describe('companion pairing controls', () => {
     expect(source.api.begin).not.toHaveBeenCalled();
   });
 
-  it('shows catch-up while connected without verified messages and keeps it on a drop', async () => {
+  it('shows catch-up only while connected and keeps the linked extension controls on a drop', async () => {
     const session = { creator_account_id: 'creator-1', binding: 'scope', connection_id: 'first', bridge_session_id: 'page',
       negotiated_protocol_version: '2' as const, server_version: 'test' };
     bridgeTransportStore.acceptSession(session);
@@ -187,11 +187,13 @@ describe('companion pairing controls', () => {
     mount(makeApi({ pins: vi.fn(async () => [{ ...awaiting, state: 'admitted', version: 4, comparison_code: null }]) }));
     await act(async () => {});
     expect(screen.getByText('Catching up', { exact: true })).toBeTruthy();
-    const status = screen.getByText('Catching up', { exact: true });
+    const options = screen.getByRole('button', { name: 'Browser extension options' });
     await act(async () => bridgeTransportStore.markDisconnected());
-    expect(status.isConnected).toBe(true);
+    expect(screen.queryByText('Catching up', { exact: true })).toBeNull();
+    expect(options.isConnected).toBe(true);
     await act(async () => bridgeTransportStore.acceptSession({ ...session, connection_id: 'second' }));
-    expect(status.isConnected).toBe(true);
+    expect(screen.getByText('Catching up', { exact: true })).toBeTruthy();
+    expect(options.isConnected).toBe(true);
   });
   it('restores connected extensions and disconnects only the displayed account connection', async () => {
     const pin = { ...awaiting, state: 'admitted' as const, version: 4, comparison_code: null };

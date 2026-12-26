@@ -22,6 +22,8 @@ export interface DashboardOverviewProps {
   isLoading?: boolean;
   messages: string;
   progress?: OverviewProgress | null;
+  /** The last progress may be over by now. Its place stays. */
+  progressUnknown?: boolean;
   received: string;
   sent: string;
   /** Raw counts for the received/sent bar; omitted when either is unknown. */
@@ -90,7 +92,7 @@ const headlineCount = { width: 'min(9ch, 100%)', lineHeight: 1.4, '& > span': { 
 
 /** Headline counts share a baseline; narrow layouts keep the same reading order. */
 export function DashboardOverview({
-  conversations, isLoading = false, messages, progress = null, received, sent, split = null,
+  conversations, isLoading = false, messages, progress = null, progressUnknown = false, received, sent, split = null,
 }: DashboardOverviewProps) {
   const total = split ? split.received + split.sent : 0;
   const receivedShare = total > 0 && split ? (split.received / total) * 100 : null;
@@ -115,7 +117,7 @@ export function DashboardOverview({
         <Typography variant="kpi" data-reserved-region="metric-conversations" sx={headlineCount} data-visual="conversation-total"><CountValue value={isLoading ? undefined : conversations} step={0} /></Typography>
         {isLoading && progress === null ? <LoadingCaption>Loading overview…</LoadingCaption> : shown && (
           // The bar and caption repeat the split bar's geometry so both columns end on one baseline.
-          <Stack spacing={1.5} useFlexGap sx={{ maxWidth: 280, alignSelf: 'start', visibility: progress ? undefined : 'hidden' }}>
+          <Stack spacing={1.5} useFlexGap sx={{ maxWidth: 280, alignSelf: 'start', visibility: progress && !progressUnknown ? undefined : 'hidden' }}>
             <LinearProgress
               data-journey-state="desktop.history_syncing"
               sx={{ mt: 1, height: 8, borderRadius: 999,

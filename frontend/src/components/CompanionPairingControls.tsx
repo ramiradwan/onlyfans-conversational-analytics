@@ -231,9 +231,8 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
 
   // The status names the most important current fact: a link problem, then what
   // the extension itself reports, then a healthy link. A running attempt reads
-  // as connecting rather than as not connected. Nothing is known about the
-  // extension before the app itself has a connection. When that is lost, the
-  // last status stays and the header says why.
+  // as connecting rather than as not connected. While the app itself has no
+  // connection, nothing is known about the extension, and the header says why.
   const sectionStatus: SectionStatus<(typeof BROWSER_STATUS_LABELS)[number]> | null = !appConnected ? null : starting
     ? { label: 'Connecting', tone: 'info' }
     : connected
@@ -265,7 +264,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
     setFailed(false);
     setManualRecovery(true);
   };
-  const optionsAction = (leading = false) => <Button aria-label={status?.state === 'expired' ? 'Connect again' : 'Connection options'} onClick={openOptions}
+  const optionsAction = (leading = false) => <Button aria-label={status?.state === 'expired' ? 'Connect again' : 'Connection options'} disabled={interrupted} onClick={openOptions}
     // Leading the row, the label rather than the button padding lines up with the text column.
     sx={leading ? { marginInlineStart: `-${componentTokens.MuiButton.textInset.medium}px` } : undefined}>{status?.state === 'expired' ? 'Connect again' : 'Options'}</Button>;
   useEffect(() => {
@@ -296,7 +295,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
       <AdmittedPairings
         api={api}
         browserApi={browserApi}
-        connection={connection}
+        connection={appConnected ? connection : null}
         creatorAccountId={creatorAccountId}
         onBrowserFeedback={setBrowserFeedback}
         onFeedback={setListFeedback}
@@ -334,7 +333,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
         </DialogActions>
       </Dialog>
       <Dialog open={manualRecovery} onClose={() => {
-        if (active && !busy && !elapsed) void run('cancel');
+        if (active && !busy && !elapsed && !interrupted) void run('cancel');
         else if (!busy) setManualRecovery(false);
       }} aria-labelledby="pairing-options-title" fullWidth maxWidth="sm" scroll={narrowDialog ? 'body' : 'paper'}
         slotProps={{ container: { sx: { alignItems: 'flex-start' } },
@@ -376,7 +375,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
           )}
         </DialogContent>
         <DialogActions sx={{ flexWrap: 'wrap', gap: 0.5, '& > button': { px: { xs: 0.5, sm: 2 }, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' } }} disableSpacing>
-          <Button disabled={busy || (active && elapsed)} onClick={() => active ? void run('cancel') : setManualRecovery(false)}>
+          <Button disabled={busy || (active && (elapsed || interrupted))} onClick={() => active ? void run('cancel') : setManualRecovery(false)}>
             {active ? 'Cancel' : 'Close'}
           </Button>
           {awaiting && <>
@@ -385,7 +384,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
               Confirm connection
             </Button>
           </>}
-          {!active && !openingWindow && !failed && <Button disabled={busy || !desktop.connected}
+          {!active && !openingWindow && !failed && <Button disabled={busy || interrupted || !desktop.connected}
             onClick={() => { setEntryError(null); void run('open'); }}>
             Compare connection codes
           </Button>}
@@ -401,7 +400,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
 function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBrowserFeedback, onFeedback, onMenu }: {
   api: CompanionPairingApi;
   browserApi: BrowserControlApi;
-  connection: ExtensionConnection;
+  connection: ExtensionConnection | null;
   creatorAccountId: string;
   onBrowserFeedback: (text: string | null) => void;
   onFeedback: (feedback: PairingListFeedback | null) => void;
@@ -510,7 +509,7 @@ export function CompanionPairingControls({ api = companionPairingApi, browserApi
   embedded?: boolean;
 }) {
   const { canViewSettings } = usePermissions();
-  const { agent, creatorAccountId, connection, session } = useSyncExternalStore(
+  const { agent, creatorAccountId, connection } = useSyncExternalStore(
     bridgeTransportStore.subscribe,
     bridgeTransportStore.getState,
     bridgeTransportStore.getState,
@@ -526,7 +525,7 @@ export function CompanionPairingControls({ api = companionPairingApi, browserApi
         <PairingAttemptControls
           key={creatorAccountId}
           api={api}
-          appConnected={connection === 'connected' || session !== null}
+          appConnected={connection === 'connected'}
           browserApi={browserApi}
           onboarding={onboarding}
           connection={extensionConnection(agent?.creator_account_id === creatorAccountId ? agent : null)}

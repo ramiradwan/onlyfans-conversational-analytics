@@ -449,12 +449,12 @@ return [
       fixture.agent(fixture.agentSample());
       bridgeTransportStore.markDisconnected();
     }),
-    // The link and its last status stay, and only the header says what is wrong.
+    // The link stays, and only the header says what is wrong.
     ready: (page) => page.getByRole('button', { name: /^Status: Reconnecting/ }),
     assert: async (page) => {
       const section = page.locator('[data-journey-state="desktop.extension_pairing"]');
       await section.getByRole('button', { name: 'Browser extension options', exact: true }).waitFor();
-      if (!await section.locator('[data-settings-status]').count()) throw new Error('A lost connection took the status of the extension away');
+      if (await section.locator('[data-settings-status]').count()) throw new Error('A disconnected page still shows the extension status');
     },
   },
 ];

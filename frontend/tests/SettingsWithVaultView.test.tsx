@@ -1,5 +1,5 @@
 import { ThemeProvider } from '@mui/material/styles';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -247,7 +247,7 @@ describe('SettingsWithVaultView', () => {
 
 function startSettingsSession() {
   bridgeTransportStore.acceptSession({ creator_account_id: 'creator-1', binding: 'boot.scope',
-    connection_id: crypto.randomUUID(), bridge_session_id: crypto.randomUUID(), negotiated_protocol_version: '2', server_version: 'test' });
+    connection_id: crypto.randomUUID(), bridge_session_id: 'this-page', negotiated_protocol_version: '2', server_version: 'test' });
 }
 
 it('keeps the archive confirmation mounted during an inbox repair and a reconnect but closes it for another account', async () => {
@@ -265,6 +265,42 @@ it('keeps the archive confirmation mounted during an inbox repair and a reconnec
   expect(confirm.isConnected).toBe(true);
   await act(async () => bridgeTransportStore.bindAccount('creator-2'));
   expect(confirm.isConnected).toBe(false);
+});
+
+it.each([
+  ['archive', 'changed'], ['archive', 'same'], ['delete', 'changed'], ['delete', 'same'], ['delete', 'cancel'],
+] as const)('checks the policy before accepting a retained %s confirmation after reconnect (%s)', async (action, outcome) => {
+  startSettingsSession();
+  const props = apis('pairing');
+  renderSettings(<SettingsWithVaultView {...props} />);
+  const archive = action === 'archive';
+  fireEvent.click(await screen.findByRole(archive ? 'switch' : 'button', { name: archive ? 'Archive' : 'Delete all messages' }));
+  const confirm = screen.getByRole<HTMLButtonElement>('button', { name: archive ? 'Turn on archive' : 'Delete all' });
+  const blocked = () => {
+    expect(confirm.isConnected).toBe(true);
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(confirm);
+    expect(props.vaultApi.command).not.toHaveBeenCalled();
+  };
+  expect(confirm.disabled).toBe(false);
+  await act(async () => bridgeTransportStore.markDisconnected(true));
+  blocked();
+  let reply!: (status: CreatorVaultStatus) => void;
+  vi.mocked(props.vaultApi.get).mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  await act(async () => startSettingsSession());
+  expect(props.vaultApi.get).toHaveBeenCalledTimes(2);
+  blocked();
+  if (outcome === 'cancel') fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await act(async () => reply(outcome === 'changed' ? { ...vaultStatus, policy: { ...vaultStatus.policy, revision: 2 } } : vaultStatus));
+  if (outcome === 'same') {
+    expect(confirm.disabled).toBe(false);
+    await act(async () => fireEvent.click(confirm));
+    expect(props.vaultApi.command).toHaveBeenCalledExactlyOnceWith(archive
+      ? { action: 'enable_finite', finite_horizon_days: 365 } : { action: 'delete_all' });
+  } else {
+    await waitFor(() => expect(confirm.isConnected).toBe(false));
+    expect(props.vaultApi.command).not.toHaveBeenCalled();
+  }
 });
 
 it('shows the saved history switch when permission arrives during an inbox repair', async () => {

@@ -27,13 +27,13 @@ const interrupted = () => inboxReady() && connectionGrace.getSnapshot() === 'int
 function appBarFreshness(state: Readonly<BridgeTransportState>): FreshnessPresentation {
   const check = state.catchupFreshness;
   const input = { freshness: check?.status === 'current' && !messagesCurrent(state) || check?.reason === 'extension_offline'
-    ? null : check, bridge: state.connection, interrupted: interrupted(),
+    ? null : check, bridge: state.connection, interrupted: interrupted(), first: state.viewRevision === null,
     snapshotUsable: inboxReady() && state.viewRevision !== null && state.readModelState === 'realtime',
     now: new Date(), timeZone: viewerTimeZone() };
   if (state.protocolError?.fatal) return { label: 'Action needed', title: 'Action needed', sentence: protocolErrorText(state.protocolError),
     icon: 'dot', tone: 'error' };
-  // The page itself says what a first start waits for. A connection that was lost on the way has a status.
-  if (state.viewRevision === null && (state.connection === 'handshaking' || state.connection === 'connecting')) return noStatus;
+  // The page itself says what a first start waits for. A connection that was refused or lost on the way has a status.
+  if (input.first && (state.connection === 'handshaking' || state.connection === 'connecting')) return noStatus;
   // A saved catch-up result describes past observation. Current, account-
   // matched collection restrictions take precedence over a settled result.
   const agent = state.agent;

@@ -3,11 +3,13 @@ import { useState } from 'react';
 
 import { passkeyWindow } from '../../shared-setup/passkey-window.js';
 import { getConfig } from '../config/fastapiConfig';
+import { useInterrupted } from '../hooks/useInterrupted';
 
 export default function AccountView() {
   const [opening, setOpening] = useState(false);
   const [locking, setLocking] = useState(false);
   const [error, setError] = useState('');
+  const interrupted = useInterrupted();
   const host = globalThis as typeof globalThis & {
     __TAURI__?: { core?: { invoke(command: string, args: { browser?: string }): Promise<unknown> } };
   };
@@ -55,7 +57,7 @@ export default function AccountView() {
           <Box>
             <Typography component="h2" variant="h6">This computer</Typography>
             <Typography color="text.secondary">The app is unlocked on this computer.</Typography>
-            {accountPasskeys && <Button variant="outlined" sx={{ mt: 1 }} disabled={locking}
+            {accountPasskeys && <Button variant="outlined" sx={{ mt: 1 }} disabled={interrupted || locking}
               onClick={() => void lockDesktop()}>Lock the app</Button>}
           </Box>
           {accountPasskeys && <Box>
@@ -64,8 +66,8 @@ export default function AccountView() {
               View or remove your account passkeys in your browser.
             </Typography>
             {native
-              ? <Button variant="outlined" disabled={opening} onClick={() => void managePasskeys()}>Manage passkeys</Button>
-              : <Button variant="outlined" component="a" href="/account/manage-passkeys" rel="noreferrer">Manage passkeys</Button>}
+              ? <Button variant="outlined" disabled={interrupted || opening} onClick={() => void managePasskeys()}>Manage passkeys</Button>
+              : <Button variant="outlined" component="a" disabled={interrupted} href="/account/manage-passkeys" rel="noreferrer">Manage passkeys</Button>}
           </Box>}
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>

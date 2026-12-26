@@ -469,7 +469,7 @@ export default function CreatorDashboardView({
     || collectionReview && activationAdmitted && !desktop.pending && !collection.reviewOperation);
   const connectionSummary = <DashboardConnection browser={browser} connection={connection}
     current={Boolean(readiness.verified)} action={compact ? collectionReview : null}
-    canViewSettings={canViewSettings && !collectionReview} />;
+    desktopConnected={state.connection === 'connected'} canViewSettings={canViewSettings && !collectionReview} />;
   const continuation = (!compact && collectionReview) || showActivation ? <Stack spacing={1}>
     {!compact && collectionReview}
     {showActivation && <CommercialActivationControls api={activationApi} onboarding={onboardingApi} creatorAccountId={state.creatorAccountId}
@@ -502,7 +502,8 @@ export default function CreatorDashboardView({
         <Box data-reserved-region="dashboard-overview" data-dashboard-section={`${showOverview}:${overviewLoading}:${Boolean(progress)}`}>
           {showOverview && <Box data-region-content sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>
             <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
-              messages={format(analytics?.total_messages)} progress={progress} received={format(analytics?.inbound_messages)}
+              messages={format(analytics?.total_messages)} progress={progress}
+              progressUnknown={state.connection !== 'connected' && progress?.percent === null} received={format(analytics?.inbound_messages)}
               sent={format(analytics?.outbound_messages)} split={split} />
           </Box>}
         </Box>

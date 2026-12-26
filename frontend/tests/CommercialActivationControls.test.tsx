@@ -172,8 +172,9 @@ it('gates mismatch independently of identity labels and uses only current bindin
   expect(status.getAttribute('data-tone')).toBe('attention');
   expect(within(status).getByTestId('ErrorOutlineOutlinedIcon')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /activate|review|activation code/i })).toBeNull();
+  const message = status.textContent;
   await act(async () => fixture.publish({ connected: false }));
-  expect(status.textContent).toBe('Switch to the OnlyFans account you used for setup.');
+  expect(screen.getByRole('status').textContent).toBe(message);
   await act(async () => fixture.publish({ connected: false, error: 'session_unavailable' }));
   expect(screen.queryByText('Switch to the OnlyFans account you used for setup.')).toBeNull();
   await act(async () => { fixture.readiness(required, 'another-creator'); fixture.publish({ connected: true, error: null }); });

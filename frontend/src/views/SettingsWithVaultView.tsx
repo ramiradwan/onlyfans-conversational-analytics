@@ -191,7 +191,7 @@ export default function SettingsWithVaultView({
 
   const agent = transport.agent?.creator_account_id === transport.creatorAccountId
     ? transport.agent : null;
-  const extensionSummary = browserSummary(extensionConnection(agent), agent?.browser ?? null);
+  const extensionSummary = transport.connection === 'connected' ? browserSummary(extensionConnection(agent), agent?.browser ?? null) : null;
 
   const sectionHint = (id: SettingsSectionId): string | null => {
     if (id === 'browser-extension') return attentionHint(extensionSummary);

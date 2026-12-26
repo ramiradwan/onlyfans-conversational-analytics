@@ -95,13 +95,16 @@ function RuntimeApp() {
     let active = true;
     let previous: number | undefined;
     const unsubscribe = bridgeTransportStore.subscribe(() => {
-      const { protocolError: error, bindingRevision } = bridgeTransportStore.getState();
+      const { protocolError: error, bindingRevision, session } = bridgeTransportStore.getState();
       if (bindingRevision && bindingRevision !== previous) {
         if (previous) reconnectDesktopOnboarding();
         previous = bindingRevision;
         sessionStorage.removeItem('bridge-replaced');
       }
-      if (error?.fatal && error.code === 'unauthorized') {
+      // An older program can reject this page's hello before it checks the ticket. Load the page
+      // served by that program once if the sign-in is still valid. Never repeat the refused hello.
+      const incompatible = previous && !session && (error?.code === 'validation_failed' || error?.code === 'unsupported_version');
+      if (error?.fatal && (error.code === 'unauthorized' || incompatible)) {
         stopSession();
         const marker = config.BRIDGE_BINDING;
         const untried = marker && sessionStorage.getItem('bridge-replaced') !== marker;
@@ -110,7 +113,7 @@ function RuntimeApp() {
           useUserStore.getState().actions.setUserRole(null);
           setEndedSession(error);
         };
-        if (untried && error.retryable) {
+        if (untried && (error.retryable || incompatible)) {
           // After a restart of the program the sign-in can still be valid. The page is empty until that is known.
           bridgeTransportStore.reset();
           bridgeTransportStore.bindAccount(creatorAccountId);

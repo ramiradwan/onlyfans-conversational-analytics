@@ -20,6 +20,7 @@ import {
 
 
 const OPEN = 1;
+const POLICY_REFUSED = 1008;
 // The program closes a connection with this code only when it stops.
 const PROGRAM_STOPS = 1012;
 const DEFAULT_URL = 'ws://bridge.localhost:17871/ws/bridge';
@@ -460,9 +461,13 @@ export class BridgeWebSocketService {
   }
 
   private handleProtocolError(message: ProtocolErrorMessage): void {
-    this.store.setProtocolError(message.payload);
     if (message.payload.fatal) {
       this.reconnectAllowed = message.payload.retryable;
+      // A refused hello cannot renew the authority for showing the previous connection's page.
+      if (!this.session && this.store.getState().session?.binding) this.store.reset();
+    }
+    this.store.setProtocolError(message.payload);
+    if (message.payload.fatal) {
       this.socket?.close(4002, message.payload.code);
     } else if (message.payload.retryable && message.payload.code === 'validation_failed') {
       this.requestResync('invalid_delta');
@@ -472,6 +477,8 @@ export class BridgeWebSocketService {
   private handleClose(socket: WebSocketLike, code?: number): void {
     if (this.socket !== socket) return;
     this.clearReconnectTimer();
+    // A policy close can arrive without its error frame.
+    if (code === POLICY_REFUSED && !this.store.getState().protocolError?.fatal) this.rejectIdentity(null);
     if (code === PROGRAM_STOPS) { this.store.reset(); this.store.bindAccount(this.creatorAccountId); }
     this.socket = this.session = null;
     this.opening = false;

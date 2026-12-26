@@ -19,6 +19,7 @@ import {
 } from './inboxModel';
 import { MessageBubble, type MarkedMessage } from './MessageBubble';
 import { PaneHeader } from './PaneHeader';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { useOutdated } from '../../hooks/useStartupMessage';
 import type { ConversationRecord } from '../../protocol';
 import type { ConversationMessageState } from '../../store/transportStore';
@@ -317,6 +318,7 @@ export function MessageStreamPane({
     scrolling.current = false;
   };
 
+  const interrupted = useInterrupted();
   const newerUnloaded = messageState?.hasNewerUncachedItems || windowEnd < messages.length;
   const showLatest = () => {
     onLatest?.();
@@ -325,7 +327,7 @@ export function MessageStreamPane({
   };
   const markedMessage = marked && messages.find(({ message_id }) => message_id === marked.messageId);
 
-  const title = conversation === null ? 'No conversation selected' : getConversationTitle(conversation);
+  const title = conversation === null ? 'Messages' : getConversationTitle(conversation);
   const heading = isLoading ? 'Messages' : title;
   const online = conversation !== null && isOnline;
   const loadingMessages =
@@ -429,9 +431,6 @@ export function MessageStreamPane({
         ) : conversation === null ? (
           <CenteredState key="unselected">
             <Typography component="p" variant="body1">Select a conversation</Typography>
-            <Typography component="p" variant="body2">
-              Choose a conversation to read its messages.
-            </Typography>
           </CenteredState>
         ) : messageState?.status === 'error' && messages.length === 0 ? (
           <CenteredState key="error" sx={{ gap: 1.5 }}>
@@ -439,7 +438,7 @@ export function MessageStreamPane({
             <Typography role="alert" variant="body1" sx={{ color: 'text.primary', maxWidth: '100%', overflowWrap: 'anywhere' }}>
               {messageState.error ?? 'Messages couldn’t load.'}
             </Typography>
-            <Button onClick={onRetry} variant="outlined">Try again</Button>
+            <Button disabled={interrupted} onClick={onRetry} variant="outlined">Try again</Button>
           </CenteredState>
         ) : messages.length === 0 ? (
           <CenteredState key="empty">
@@ -457,6 +456,7 @@ export function MessageStreamPane({
                 {showLoadOlder ? (
                   <Button
                     aria-disabled={loadingHistory}
+                    disabled={interrupted && windowStart === 0}
                     onClick={loadOlder}
                     ref={loadOlderButton}
                     size="small"
@@ -520,7 +520,7 @@ export function MessageStreamPane({
         // Over the messages, so it moves nothing when it comes and goes.
         <Box sx={theme => ({ bgcolor: 'background.paper', borderRadius: `${componentTokens.MuiButton.borderRadius}px`, boxShadow: theme.vars.palette.surface.overlay,
           gridArea: '2 / 1', mb: 1.5, placeSelf: 'end center' })}>
-          <Button disabled={messageState.status === 'loading'} onClick={showLatest} size="small" startIcon={<KeyboardArrowDownRounded />} variant="outlined">
+          <Button disabled={messageState.status === 'loading' || interrupted && newerUnloaded} onClick={showLatest} size="small" startIcon={<KeyboardArrowDownRounded />} variant="outlined">
             Latest messages
           </Button>
         </Box>

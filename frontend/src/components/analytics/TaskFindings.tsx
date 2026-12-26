@@ -22,6 +22,7 @@ import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countBasis, c
 import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount, formatMessageTime } from '../../analytics/formatAnalytics';
 import { evidenceKey } from '../../analytics/questionContract';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { usePageStatus } from '../../hooks/usePageStatus';
 import { useFindingSource, useLongGap, useResultLayout, useSavedResults, useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
 import { isFailure } from '../../services/startupCopy';
@@ -45,13 +46,13 @@ type Scope = { result: FindingsResponse; task: FindingsTask };
 type Selection = { filter: FindingsCategoryFilter };
 type Choices = { selected?: FindingsCategoryFilter; choose: (value: Selection) => void };
 
-function Switch<T extends string>({ label, value, options, change, chips = false, focus = false }: {
-  label: string; value: T; options: { id: T; text: string }[]; change: (id: T) => void; chips?: boolean; focus?: boolean;
+function Switch<T extends string>({ label, value, options, change, chips = false, focus = false, disabled }: {
+  label: string; value: T; options: { id: T; text: string }[]; change: (id: T) => void; chips?: boolean; focus?: boolean; disabled?: boolean;
 }) {
-  return <ToggleButtonGroup exclusive role="radiogroup" aria-label={label} size="small" value={value}
+  return <ToggleButtonGroup exclusive role="radiogroup" aria-label={label} size="small" value={value} disabled={disabled}
     onChange={(_, id) => { if (id !== null) change(id); }}
     onKeyDown={event => {
-      if (!['ArrowRight', 'ArrowDown', 'ArrowUp', 'ArrowLeft'].includes(event.key)) return;
+      if (disabled || !['ArrowRight', 'ArrowDown', 'ArrowUp', 'ArrowLeft'].includes(event.key)) return;
       event.preventDefault();
       const step = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : -1;
       const index = (options.findIndex(item => item.id === value) + step + options.length) % options.length;
@@ -143,8 +144,9 @@ function TopicRow({ result, task, row, index, first, selected, choose }: Scope &
   const trend = rowTrend(result, task, row);
   const name = nameOf(task, row);
   const pressed = selected?.task === task.task && selected.category_id === row.category_id;
+  const interrupted = useInterrupted();
   return <Box component="li">
-    <ButtonBase data-result-key={row.category_id} aria-pressed={pressed} onClick={() => choose({ filter: { task: task.task, category_id: row.category_id } })}
+    <ButtonBase data-result-key={row.category_id} aria-pressed={pressed} disabled={interrupted} onClick={() => choose({ filter: { task: task.task, category_id: row.category_id } })}
       sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto', gap: '12px', width: '100%', p: '14px 12px 16px 16px',
         textAlign: 'start', borderRadius: '16px', border: 1, borderColor: pressed ? 'primary.main' : 'divider', bgcolor: 'background.paper' }}>
       <Box sx={{ minWidth: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'start', gap: 1, typography: 'body1', fontWeight: 600 }}>
@@ -364,6 +366,7 @@ function TopicMessages({ renewing, category, heading, state, changing, actions, 
   const loading = state.status === 'loading' && (!state.replacing || !page);
   const failed = !state.result && !state.replacing && !loading;
   const headingId = useId();
+  const interrupted = useInterrupted();
   const entry = { minHeight: 48, borderRadius: '12px' };
   return <Panel component="section" aria-labelledby={headingId}>
     <Stack spacing={2}>
@@ -371,13 +374,14 @@ function TopicMessages({ renewing, category, heading, state, changing, actions, 
         <Typography id={headingId} component="h2" variant="h6" ref={heading} tabIndex={-1} sx={{ flex: '1 1 12rem' }}>
           <ResultSlot empty={renewing}>{messageTitle(filter.task, label)}</ResultSlot>
         </Typography>
-        <Button sx={{ minHeight: 40 }} size="small" variant="outlined" aria-label={renewing ? undefined : closeMessages(label)} onClick={close}>{labels.close}</Button>
+        {/* Clearing the topic filter also requests all phrases again. */}
+        <Button disabled={interrupted} sx={{ minHeight: 40 }} size="small" variant="outlined" aria-label={renewing ? undefined : closeMessages(label)} onClick={close}>{labels.close}</Button>
       </Stack>
       <ResultSlot empty={renewing}><Stack spacing={2} inert={changing} aria-hidden={changing} sx={changing ? { '&& button, && .MuiTypography-root': loadingBlock } : {}}>
         {task && row && <Typography>{messagesSentence(task, row)} {trend?.sentence}</Typography>}
         {failed ? <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
           <Typography role="status">{labels.failed}</Typography>
-          <Button variant="outlined" sx={{ minHeight: 44 }} onClick={() => void actions.retryPage()}>{labels.retry}</Button>
+          <Button variant="outlined" sx={{ minHeight: 44 }} disabled={interrupted} onClick={() => void actions.retryPage()}>{labels.retry}</Button>
         </Stack> : <>
           {loading && <Box role="status" sx={visuallyHidden}>{labels.opening}</Box>}
           {!loading && !items.length && <Typography>{labels.noMessages}</Typography>}
@@ -388,17 +392,17 @@ function TopicMessages({ renewing, category, heading, state, changing, actions, 
                 const repeat = task?.task === 'concept_mentions' && items[i - 1]?.reference.message_ref === reference.message_ref;
                 const tags = [assessment === 'partial' && labels.partial, repeat && labels.repeat].filter(Boolean);
                 return <Button key={evidenceKey(reference)} data-result-key={JSON.stringify([reference.conversation_ref, reference.message_ref, reference.span])} variant="outlined" aria-label={[openMessage(reference.sent_at), ...tags].join(' ')}
-                  onClick={() => void actions.openSource(reference)} sx={{ ...entry, gap: 1, flexWrap: 'wrap' }}>
+                  disabled={interrupted} onClick={() => void actions.openSource(reference)} sx={{ ...entry, gap: 1, flexWrap: 'wrap' }}>
                   {formatMessageTime(reference.sent_at)}
                   {tags.map(tag => <Typography key={String(tag)} variant="caption">{tag}</Typography>)}
                 </Button>;
               })}
           </Box>
           {page && page.total > page.limit && <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.previousMessages} disabled={!page.offset || !state.result}
+            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.previousMessages} disabled={interrupted || !page.offset || !state.result}
               onClick={() => void actions.read(Math.max(0, page.offset - page.limit))}>{labels.previous}</Button>
             <Typography variant="numericBody">{pageRange(page)}</Typography>
-            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.nextMessages} disabled={!page.has_more || !state.result || page.offset + page.limit > 1_000_000}
+            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.nextMessages} disabled={interrupted || !page.has_more || !state.result || page.offset + page.limit > 1_000_000}
               onClick={() => void actions.read(page.offset + page.limit)}>{labels.next}</Button>
           </Stack>}
         </>}
@@ -428,6 +432,7 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
   const state = useStore(store);
   const { version, renewing, blocked, startup: analytics, shownBefore } = useSavedResults('analytics', Boolean(state.result || state.retained),
     Boolean(publicationPending || state.status === 'loading' || baseline && !state.result && !state.retained && state.status === 'unavailable'), 'findings');
+  const interrupted = useInterrupted(transport);
   const [direction, setDirection] = useState<FindingsDirection>(initialDirection);
   const [category, setCategory] = useState<Selection | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -589,13 +594,13 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
       <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5,
         '& [role="radio"]': { width: '3.5rem' } }}>
         <Typography variant="body2" color="text.secondary" data-region-content>{labels.direction}</Typography>
-        <Switch label={labels.direction} value={direction} change={setDirection}
+        <Switch label={labels.direction} value={direction} change={setDirection} disabled={interrupted}
           options={(Object.keys(from) as FindingsDirection[]).map(id => ({ id, text: from[id] }))} />
       </Stack>
       <Stack role="status" direction="row" sx={{ height: 36, gap: 1, alignItems: 'center' }}>
         {failedDirection && result && <>
           <Typography component="span" variant="body2">Couldn’t show {from[failedDirection]}.</Typography>
-          <Button onClick={() => {
+          <Button disabled={interrupted} onClick={() => {
             directions.current?.querySelector<HTMLButtonElement>(`[value="${failedDirection}"]`)?.focus();
             setDirection(failedDirection);
           }}>{labels.retry}</Button>
@@ -616,7 +621,7 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
               : <FindingsCard title={insightTitle} data-journey-state="findings.unavailable">
                 {!failed && state.status === 'building' ? <OnboardingStatus tone="neutral">{labels.waiting}</OnboardingStatus> : <>
                   <OnboardingStatus tone="attention">{repeating ? labels.unavailable + ' ' + labels.keepsTrying : labels.unavailable}</OnboardingStatus>
-                  {!repeating && (state.established || state.status === 'error') && (baseline || refreshing) && <Button variant="outlined" disabled={refreshing}
+                  {!repeating && (state.established || state.status === 'error') && (baseline || refreshing) && <Button variant="outlined" disabled={interrupted || refreshing}
                     sx={{ mt: 2, minHeight: 44 }} onClick={() => void refresh()}>{labels.retry}</Button>}
                 </>}
               </FindingsCard>}

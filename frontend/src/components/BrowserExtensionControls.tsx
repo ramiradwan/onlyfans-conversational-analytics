@@ -57,8 +57,8 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   api: BrowserControlApi;
   browser: BrowserSurfacePayload | null;
   canManage: boolean;
-  /** Ingestion link state, used when no browser surface is available. */
-  connection: ExtensionConnection;
+  /** Ingestion link state, used when no browser surface is available. Null while the app itself has no connection. */
+  connection: ExtensionConnection | null;
   onboarding?: DesktopOnboardingApi;
   /** Settings combines its control, pairing and connection-list feedback. */
   onFeedback?: (text: string | null) => void;
@@ -179,11 +179,13 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
     </Box>;
   }
   if (browser === null) {
+    // Empty text keeps the height of the row.
+    const unknown = connection === null ? <></> : null;
     return <Stack spacing={0} useFlexGap sx={{ minWidth: 0 }} data-browser-controls="waiting">
       <SettingRow title="Collect new messages" reserveActions={captureLabels} reserveDescriptions={captureDescriptions}
-        description={connection === 'connected' || connection === 'unknown' ? captureCopy.waiting : captureCopy.disconnected} action={emptyAction} />
+        description={unknown ?? (connection === 'connected' || connection === 'unknown' ? captureCopy.waiting : captureCopy.disconnected)} action={emptyAction} />
       <SettingRow title="Site access" reserveActions={accessLabels} reserveDescriptions={accessDescriptions}
-        description={accessCopy.unchecked} action={emptyAction} />
+        description={unknown ?? accessCopy.unchecked} action={emptyAction} />
       {feedback}
     </Stack>;
   }

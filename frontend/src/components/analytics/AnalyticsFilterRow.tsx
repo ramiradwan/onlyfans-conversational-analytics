@@ -3,6 +3,7 @@ import { Box, Button, Chip, Popover, Stack, TextField, Typography, styled } from
 import { type FormEvent, useEffect, useId, useState } from 'react';
 
 import { allTime, type AnalyticsDateRange, formatCalendarDate, formatCalendarRange, lastMonth, rangeDates } from '../../analytics';
+import { useInterrupted } from '../../hooks/useInterrupted';
 
 const DateFields = styled(Box)(({ theme }) => ({
   display: 'grid',
@@ -44,6 +45,8 @@ function rangeLabel(range: AnalyticsDateRange): string {
 export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) {
   const [draft, setDraft] = useState(() => rangeDates(value));
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  // Other dates empty every number until the program answers.
+  const interrupted = useInterrupted();
   const open = anchor !== null;
   const popoverId = useId();
   const titleId = useId();
@@ -56,6 +59,7 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
   };
 
   const apply = (range: AnalyticsDateRange) => {
+    if (interrupted) return;
     setDraft(rangeDates(range));
     onApply(range);
     setAnchor(null);
@@ -76,6 +80,7 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
         aria-controls={open ? popoverId : undefined}
         aria-expanded={open}
         aria-haspopup="dialog"
+        disabled={interrupted}
         onClick={(event) => setAnchor(event.currentTarget)}
         size="small"
         startIcon={<CalendarMonthOutlinedIcon />}
@@ -109,6 +114,7 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
                 <Chip
                   aria-pressed={selected}
                   color={selected ? 'primary' : 'default'}
+                  disabled={interrupted}
                   key={preset.label}
                   label={preset.label}
                   onClick={() => apply(preset.range)}
@@ -137,7 +143,7 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
           </DateFields>
           <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
             <Button onClick={close} type="button">Cancel</Button>
-            <Button type="submit" variant="contained">Apply</Button>
+            <Button type="submit" variant="contained" disabled={interrupted}>Apply</Button>
           </Stack>
         </Stack>
       </Popover>

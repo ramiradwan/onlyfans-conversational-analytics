@@ -473,8 +473,10 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
   const agent = transport.agent;
   const waitingForExtension = settings !== null && !hasConsent && (!agent || extensionConnection(agent) === 'offline');
   const presentation = settings && !pendingChange ? presentHistory(settings, agent, transport.coverage) : null;
+  // What the browser does right now is known only over the connection. A setting and what is saved stay.
+  const unknown = transport.connection !== 'connected' && !['Off', 'Paused', 'Saved'].includes(presentation?.label ?? 'Off');
   // The Settings index names a history status only when it needs the creator.
-  const statusLabel = loading || presentation?.tone !== 'warning' ? null : presentation.label;
+  const statusLabel = loading || unknown || presentation?.tone !== 'warning' ? null : presentation.label;
   useEffect(() => {
     onStatusLabelChange?.(statusLabel);
   }, [onStatusLabelChange, statusLabel]);
@@ -530,8 +532,9 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
     // While the consent dialog is open it carries the feedback, so the row behind it doesn't repeat it.
     const detailText = (consentOpen ? null : error) ?? (waitingForExtension ? WAITING_FOR_EXTENSION
       : !hasConsent ? HISTORY_PURPOSE
-        : presentation?.label === 'Adding messages' ? ADDING_HISTORY
-          : permissionNeeded ? PERMISSION_PURPOSE : presentation?.detail ?? null);
+        : permissionNeeded ? PERMISSION_PURPOSE
+          : unknown ? null
+            : presentation?.label === 'Adding messages' ? ADDING_HISTORY : presentation?.detail ?? null);
     const control = permissionNeeded && canUseActions ? (
       <Button key="permission" disabled={controlsDisabled || openingPermission} onClick={() => void allowBrowserHistory()}
         size="small" variant="outlined">

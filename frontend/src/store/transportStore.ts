@@ -70,8 +70,8 @@ export interface ConversationMessageState {
 
 export interface BridgeTransportState {
   connection: BridgeConnectionState;
-  /** What the header still says in the first seconds without a connection. */
-  reconnectGrace?: Pick<BridgeTransportState, 'catchupFreshness' | 'agent'>;
+  /** The first seconds without a connection, in which the header stays quiet. */
+  reconnectGrace?: true;
   creatorAccountId: string | null;
   /** Whose data is shown. It outlives its connection, up to the end of the sign-in. */
   session: BridgeSessionPayload | null;
@@ -170,7 +170,7 @@ export const isLive = ({ connection, readModelState }: Connection) => connection
 /** The connection is lost or did not come. What is shown stays, and nothing is read before the program is back. */
 export const isAway = ({ session, connection }: Pick<Connection, 'session' | 'connection'>) =>
   connection === 'reconnecting' || session !== null && connection !== 'connected';
-/** The header says so by now. Until the program is back, nothing can be changed. */
+/** The header warns of it by now. Until the program is back, nothing can be changed. */
 export const isInterrupted = (state: Pick<Connection, 'session' | 'connection'> & Pick<BridgeTransportState, 'reconnectGrace'>) =>
   isAway(state) && !state.reconnectGrace;
 
@@ -425,7 +425,9 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       // The same page and sign-in keeps what it shows until the next snapshot.
       const returning = session.binding === state.session?.binding
         && session.bridge_session_id === state.session?.bridge_session_id;
-      endsAt = heardAt + 1000 * (session.session_remaining_seconds ?? Infinity);
+      const end = heardAt + 1000 * (session.session_remaining_seconds ?? Infinity);
+      // One sign-in has one end, so an answer that comes late never moves it.
+      endsAt = session.binding && session.binding === state.session?.binding ? Math.min(endsAt, end) : end;
       if (checkEnd()) return;
       if (session.binding) {
         messageProjectionEpoch += 1;
@@ -699,9 +701,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
     },
     markDisconnected(holdStatus = false) {
       publish({
-        reconnectGrace: holdStatus && grace.getSnapshot() !== 'interrupted' ? state.reconnectGrace ?? {
-          agent: state.agent, catchupFreshness: state.catchupFreshness,
-        } : undefined,
+        reconnectGrace: holdStatus && grace.getSnapshot() !== 'interrupted' ? true : undefined,
         connection: 'disconnected',
         // The first state after a reconnect tells which messages were removed, but only to a page that has a binding.
         session: state.session?.binding ? state.session : null,
