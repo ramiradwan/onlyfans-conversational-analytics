@@ -23,6 +23,7 @@ from tests.test_projection_v2 import (
     ACCOUNT, INSTALLATION, STREAM, StreamKey, catch_up_window, chat, commit_message_delta, commit_seed, envelope, identity, observe_message_batches, raw_message,
 )
 
+from tests.kept_connections import connections_kept
 from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = pytest.mark.ci_tier("integration")
@@ -556,7 +557,7 @@ def replay_seed(tmp_path_factory):
     return root, key, _reference(repo, root, 2)
 
 
-def test_inbox_authority_can_open_during_update_handle_check(tmp_path, replay_seed, monkeypatch):
+def test_inbox_authority_can_open_while_a_kept_connection_checks_its_files(tmp_path, replay_seed, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -564,23 +565,20 @@ def test_inbox_authority_can_open_during_update_handle_check(tmp_path, replay_se
     repo = _open(tmp_path)
     pause, resume = Event(), Event()
 
+    check = repo.database._same_files
+
+    def paused(connection):
+        pause.set()
+        assert resume.wait(10)
+        return check(connection)
+
     def update():
-        with repo.database.update_connections():
-            with repo.database.read():
-                pass
-            slot = repo.database._update_slot.get()
-            check = slot._checked_files
+        with repo.database.read():
+            pass
 
-            def paused():
-                pause.set()
-                assert resume.wait(10)
-                return check()
-
-            monkeypatch.setattr(slot, "_checked_files", paused)
-            with repo.database.read():
-                pass
-
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    with connections_kept(), ThreadPoolExecutor(max_workers=2) as workers:
+        update()
+        monkeypatch.setattr(repo.database, "_same_files", paused)
         running = workers.submit(update)
         try:
             assert pause.wait(5)
@@ -1720,7 +1718,8 @@ def test_window_delivery_shares_handles_without_sharing_snapshots(tmp_path, repl
 
     observe(repo.database)
     observe(repo.projection.database)
-    assert repo.projection.window_snapshot(ACCOUNT)["conversations"]
+    with connections_kept():
+        assert repo.projection.window_snapshot(ACCOUNT)["conversations"]
     assert sorted(opened) == ["canonical", "projections"]
 
 def test_capture_proof_leaves_window_files_admissible(tmp_path):

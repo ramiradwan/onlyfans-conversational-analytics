@@ -114,13 +114,12 @@ class MessageAnalysisFollower:
         Rows that are behind are waited for, but not longer than this.
         """
         until = monotonic() + timeout
-        with self._messages.update_connections():
-            while True:
-                try:
-                    return self._read(account, consume)
-                except MessageAnalysisUnavailable as error:
-                    if error.reason != "behind" or monotonic() + FOLLOWS_SECONDS > until or self._stopped.wait(FOLLOWS_SECONDS):
-                        raise
+        while True:
+            try:
+                return self._read(account, consume)
+            except MessageAnalysisUnavailable as error:
+                if error.reason != "behind" or monotonic() + FOLLOWS_SECONDS > until or self._stopped.wait(FOLLOWS_SECONDS):
+                    raise
 
     def _read(self, account: str, consume: Callable[[MessageAnalysis], Answer]) -> Answer:
         rows = self._projections.database
@@ -177,9 +176,8 @@ class MessageAnalysisFollower:
                     self._stopped.wait(1.0)
                     continue
                 try:
-                    with self._messages.update_connections(), rows.update_connections():
-                        if self._work(rows):
-                            return
+                    if self._work(rows):
+                        return
                 except Exception as error:
                     if self._stopped.is_set():
                         continue
@@ -201,26 +199,24 @@ class MessageAnalysisFollower:
 
     def _work(self, rows: LocalSQLite) -> bool:
         """Work on this file until it is replaced. Return True when nothing will be left to do."""
-        worker = MessageAnalysisWorker(self._messages, rows, self._analyzer, self._may_analyze, self._clock)
-        groups, prepared, left = 0, False, self.enabled
+        # Closing doesn't wait for the end of a long statement.
+        messages = self._messages.ending_with(self._stopped)
+        file = rows.ending_with(self._stopped, busy_timeout_ms=BUSY_MILLISECONDS)
+        worker = MessageAnalysisWorker(messages, file, self._analyzer, self._may_analyze, self._clock)
+        groups, left = 0, self.enabled
         while not self._stopped.is_set() and self._projections.database is rows:
             self._wake.clear()
             self._refused = False
             began = perf_counter()
             try:
-                if not prepared:
-                    self._prepare(rows)
-                    prepared = True
                 group = worker.step() if self.enabled else worker.leave()
                 if group is None and left:
-                    left = remove_left_versions(rows)
+                    left = remove_left_versions(file)
                     groups += left
             except Exception as error:
                 if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
                     raise
                 # Another writer holds the file. Nothing was written, and this worker still knows how far it has come.
-                # A connection is closed after a failure, so the next ones need their settings again.
-                prepared = False
                 self._stopped.wait(REFUSED_SECONDS)
                 continue
             self._tell_disk_full(rows, False)
@@ -229,7 +225,7 @@ class MessageAnalysisFollower:
             self._delay = FAILED_SECONDS
             groups += group is not None
             if groups and (group is None or groups >= CHECKPOINT_GROUPS):
-                with rows.read() as db:
+                with file.read() as db:
                     db.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 groups = 0
             if group is None:
@@ -239,14 +235,6 @@ class MessageAnalysisFollower:
             elif group.can_rest:
                 self._pause(perf_counter() - began)
         return False
-
-    def _prepare(self, rows: LocalSQLite) -> None:
-        with rows.read() as db:
-            db.execute(f"PRAGMA busy_timeout={BUSY_MILLISECONDS}")
-        for database in (self._messages, rows):
-            with database.read() as db:
-                # Closing doesn't wait for the end of a long statement.
-                db.set_progress_handler(self._stopped.is_set, 100_000)
 
     def _pause(self, seconds: float) -> None:
         """Wait for the next commit of the messages, but not longer than this."""

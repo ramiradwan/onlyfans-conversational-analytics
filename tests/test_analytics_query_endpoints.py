@@ -25,6 +25,7 @@ from app.api.dependencies import get_authenticated_account_session
 from app.api.endpoints import insights
 from app.api.security import csrf_token
 from app.services import insights_service
+from tests.kept_connections import connections_kept
 from tests.test_analytics_evidence import _seed_repositories, policy, ACCOUNT, OTHER, LOCATION, NOW as FIXTURE_NOW
 
 from tests.wait_support import TEST_WAIT_SECONDS
@@ -55,7 +56,9 @@ def stored(request, tmp_path, analytics_schema):
     if request.param == "sqlite":
         for path in analytics_schema[:2]:
             copyfile(path, tmp_path / path.name)
-    return _seed_repositories(request.param, tmp_path)
+    # The connections close before the files are deleted.
+    with connections_kept():
+        yield _seed_repositories(request.param, tmp_path)
 
 
 @pytest.fixture
@@ -705,7 +708,8 @@ def test_connection_cost_stays_inside_original_budget_without_duplicate_opens(la
         ready.resources.evidence, ready.pipeline.pipeline_revision, ready.pipeline.pipeline_config_digest)
     service = AnalyticsQuestionService(reader, [REPLY], clock=lambda: NOW,
         monotonic=lambda: now[0], limits=QuestionLimits(wall_clock_ms=1000))
-    response = service.execute(policy(), plan())
+    with store.database.nothing_kept():
+        response = service.execute(policy(), plan())
     assert len(response.page.rows) == 2 and opens == [0.22]
 
 
@@ -723,7 +727,7 @@ def test_publication_connection_timeout_does_not_quarantine_valid_store(lazy_rea
     reader=PublishedQuestionReader(ready.source,store,ACCOUNT,policy(),ready.resources.evidence,
         ready.pipeline.pipeline_revision,ready.pipeline.pipeline_config_digest)
     service=AnalyticsQuestionService(reader,[REPLY],clock=lambda:NOW,monotonic=lambda:now[0])
-    with pytest.raises(QuestionLimitExceeded):service.execute(policy(),plan())
+    with store.database.nothing_kept(),pytest.raises(QuestionLimitExceeded):service.execute(policy(),plan())
     assert store._store is opened_store and not store._needs_recovery
 
 

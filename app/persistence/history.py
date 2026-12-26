@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import re
+import sys
 from threading import BoundedSemaphore, Lock
 from collections.abc import Callable
+from contextlib import ExitStack
 from app.persistence import sqlite_api as sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -1942,13 +1944,13 @@ class InboxSearch:
     def __init__(self, owner, account):
         self.owner, self.account = owner, account
         self.db = self.query = self.cut = None
-        self.anchors = {}
+        self.lent, self.anchors = ExitStack(), {}
 
     def close(self):
         self._wait()
         self.anchors.clear()
         if self.db is not None:
-            self.db.close()
+            self.lent.__exit__(*sys.exc_info())
             self.db = self.query = self.cut = None
             self.capacity.release()
             self.available(self.capacity)
@@ -2008,7 +2010,7 @@ class InboxSearch:
                 raise ProjectionReplayPending("search_busy")
             try:
                 self._wait()
-                self.db = self.owner.database.connect(existing_only=True)
+                self.db = self.lent.enter_context(self.owner.database.lend(existing_only=True))
                 self.db.execute("PRAGMA temp_store=MEMORY")
             except Exception:
                 if self.db is None:
@@ -2467,7 +2469,7 @@ class ProjectionRepository:
         finish_reseed: bool = False,
     ) -> None:
         """Converge the canonical activation intent after projection commit/restart."""
-        with self.canonical.database.deletion_transaction(account_id) as connection:
+        with self.canonical.database.deletion_transaction(account_id, removes=False) as connection:
             head = connection.execute(
                 "SELECT view_revision FROM account_heads WHERE creator_account_id=?",
                 (account_id,),
@@ -2819,11 +2821,9 @@ class ProjectionRepository:
                      AND (message_ids IS NOT NULL OR erase=1)""", (account_id, revision),
             )
 
-    @observing_damage(lambda self: self.canonical.database)
     def catch_up(self, account_id: str) -> dict[str, Any] | None:
         """Replay durable work into the inactive slot, then canonically activate it."""
-        canonical_connection = self.canonical.database.connect()
-        try:
+        with self.canonical.database.lend() as canonical_connection:
             canonical_connection.execute("BEGIN")
             work = canonical_connection.execute(
                 """SELECT MAX(canonical_revision) FROM projection_work INDEXED BY projection_work_pending
@@ -3205,8 +3205,6 @@ class ProjectionRepository:
                         (target_revision, now, account_id, active_slot),
                     )
             canonical_connection.rollback()
-        finally:
-            canonical_connection.close()
 
         self._activate_committed_projection(
             account_id,
@@ -3391,7 +3389,7 @@ class ProjectionRepository:
                 metric["sample_size"] -= sum(gone.values())
 
     def window_snapshot(self, account_id: str, *, start="00", selected=None) -> dict[str, Any]:
-        with self.page_reads(), self.database.update_connections():
+        with self.page_reads():
             return self._window_snapshot(account_id, start, selected)
 
     def _window_snapshot(self, account_id, start, selected):

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from copy import copy
 from functools import wraps
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
-from threading import RLock, current_thread, get_ident, local
-from typing import Callable, Iterator, TypeVar
+from threading import Event, RLock, current_thread, get_ident, local
+from time import monotonic
+from typing import Any, Callable, Iterator, NamedTuple, TypeVar
+from weakref import ref
 
 from app.core.readiness import erasure_due, then_look_again
 from app.persistence import sqlite_api as sqlite3
+from app.persistence.message_observations import merge_observation
 from app.persistence.private_files import (
     PrivateFileSecurityError,
     create_private_windows_wal_files,
@@ -235,15 +239,15 @@ def _require_query_only(connection):
         raise SQLiteConfigurationError("SQLite query-only mode was refused")
 
 
-def _configure_constraints(connection: sqlite3.Connection, store_name: str, *, snapshot=False) -> None:
+def _configure_constraints(connection: sqlite3.Connection, store_name: str) -> None:
     if store_name == "projections":
         connection.create_function("inbox_rank", 1, inbox_rank, deterministic=True)
+    if store_name == "canonical":
+        connection.create_function("merge_observation", 2, merge_observation, deterministic=True)
     connection.execute("PRAGMA foreign_keys = ON")
     if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
         raise SQLiteConfigurationError(f"{store_name} SQLite foreign keys are disabled")
-    if snapshot:
-        _require_query_only(connection)
-    elif store_name in {"canonical", "auth"}:
+    if store_name in {"canonical", "auth"}:
         connection.execute("PRAGMA recursive_triggers = ON")
         if connection.execute("PRAGMA recursive_triggers").fetchone()[0] != 1:
             raise SQLiteConfigurationError(f"{store_name} SQLite recursive triggers are disabled")
@@ -339,8 +343,95 @@ def observing_damage_within(database_of):
 _LIFECYCLE_LOCKS: dict[Path, RLock] = {}
 _CONNECTION_TRANSITION_LOCKS: dict[Path, RLock] = {}
 _DEPENDENCY_AUTHORITY_LOCKS: dict[Path, RLock] = {}
-# Processing slots under the counts lock. None seals checkout during exclusive work.
-_PROCESSING: dict[Path, set | None] = {}
+# Processing slots under the counts lock.
+_PROCESSING: dict[Path, set] = {}
+_KEPT_PER_FILE = 8
+# Only an opening reads the schema from disk, so damage to a schema page shows within this time while the app works.
+KEPT_SECONDS = 60
+# What an operation can change on its connection. The next one starts with the values from the opening.
+_SETTINGS = ("query_only", "foreign_keys", "recursive_triggers", "synchronous", "busy_timeout", "cache_size",
+             "wal_autocheckpoint", "temp_store", "secure_delete")
+# The rest is under the counts lock.
+_keeping = False
+# Open connections that no operation uses, with the ones whose closing failed.
+_IDLE: dict[Path, list[_TrackedConnection]] = {}
+# A connection is kept only in the generation of its file that it was opened in.
+_GENERATIONS: Counter[Path] = Counter()
+# Exclusive and migration work that runs. Nothing that opens meanwhile is kept.
+_EXCEPTIONAL: Counter[Path] = Counter()
+# Files whose WAL still holds rows that a removal has taken out.
+_REMOVED_IN_WAL: set[Path] = set()
+
+
+class _Owner:
+    """Identifies a database object and its copies. A connection goes back to no other one."""
+
+    __slots__ = ("__weakref__",)
+
+
+class _Opening(NamedTuple):
+    owner: ref[_Owner]
+    generation: int
+    at: float
+    settings: dict[str, int]
+    attributes: dict[str, Any]
+
+
+def keep_connections(keep: bool) -> None:
+    """Say whether connections stay open between operations. They do while the app runs."""
+    global _keeping
+    with _CONNECTION_COUNTS_LOCK:
+        _keeping = keep
+        paths = () if keep else tuple(_CONNECTION_COUNTS)
+    with ExitStack() as closing_all:
+        for path in paths:
+            closing_all.callback(_close_kept, path)
+
+
+def _generation(path: Path) -> int | None:
+    """Return the generation that a new connection belongs to, or None when it is not kept."""
+    return _GENERATIONS[path] if _keeping and not _EXCEPTIONAL[path] else None
+
+
+def _close_kept(path: Path) -> None:
+    """Close the idle connections of a file. One that is in use closes when it comes back."""
+    with _CONNECTION_COUNTS_LOCK:
+        _GENERATIONS[path] += 1
+        idle = tuple(_IDLE.get(path, ()))
+    with ExitStack() as closing_all:
+        for connection in idle:
+            closing_all.callback(connection.close)
+
+
+@contextmanager
+def _nothing_kept(path: Path) -> Iterator[None]:
+    with _CONNECTION_COUNTS_LOCK:
+        _EXCEPTIONAL[path] += 1
+    try:
+        _close_kept(path)
+        yield
+    finally:
+        with _CONNECTION_COUNTS_LOCK:
+            _EXCEPTIONAL[path] -= 1
+
+
+def _discard(connection: _TrackedConnection) -> None:
+    """Close a connection. When that fails it stays in the list, and the next work that needs the file tries again."""
+    with _CONNECTION_COUNTS_LOCK:
+        if connection._tracking_closed:
+            return
+        connection._opening = None
+        idle = _IDLE.setdefault(connection._tracked_path, [])
+        if connection not in idle:
+            idle.append(connection)
+    connection.close()
+
+
+def _wal_used(path: Path) -> bool:
+    try:
+        return os.stat(f"{path}-wal").st_size > 0
+    except OSError:
+        return False
 
 
 def _connection_locks(path: Path) -> tuple[RLock, RLock]:
@@ -352,7 +443,18 @@ def _connection_locks(path: Path) -> tuple[RLock, RLock]:
     return lifecycle, transition
 
 
+def _registering(name):
+    def register(self, *args, **options):
+        # Nothing lists what was registered, so the connection ends with its operation.
+        self._opening = None
+        return getattr(sqlite3.Connection, name)(self, *args, **options)
+    return register
+
+
 class _TrackedConnection(sqlite3.Connection):
+    create_function = _registering("create_function")
+    create_aggregate = _registering("create_aggregate")
+    create_collation = _registering("create_collation")
     _tracked_path: Path | None = None
     _opened_in_wal: bool = False
     _owner_token: object | None = None
@@ -363,6 +465,7 @@ class _TrackedConnection(sqlite3.Connection):
     _configuration_proof = None
     _secured_file_identity: tuple[int, int] | None = None
     _secured_file_identities: tuple | None = None
+    _opening: _Opening | None = None
 
     def _mark_rollback_only(self):
         self._rollback_only = True
@@ -389,6 +492,9 @@ class _TrackedConnection(sqlite3.Connection):
                     _CONNECTION_COUNTS[path] = remaining
                 else:
                     _CONNECTION_COUNTS.pop(path, None)
+                idle = _IDLE.get(path, ())
+                if self in idle:
+                    idle.remove(self)
             self._tracking_closed = True
 
 
@@ -518,7 +624,7 @@ class _ProcessingSlot:
         lifecycle, _ = _connection_locks(self.path)
         with lifecycle:
             with _CONNECTION_COUNTS_LOCK:
-                if self.busy or _PROCESSING.get(self.path, ()) is None:
+                if self.busy or _EXCEPTIONAL[self.path]:
                     return None
                 self.busy = True
                 _PROCESSING.setdefault(self.path, set()).add(self)
@@ -648,6 +754,7 @@ class LocalSQLite:
     """Open independently scoped connections with the accepted SQLite profile."""
 
     store_name = "local"
+    _stopped: Event | None = None
     _observers = set()
     _observer_lock = RLock()
 
@@ -691,10 +798,9 @@ class LocalSQLite:
         except PrivateFileSecurityError as error:
             raise SQLiteConfigurationError("SQLite path is not safe") from error
         self.busy_timeout_ms = busy_timeout_ms
-        self._connection_owner_token = object()
+        self._connection_owner_token = _Owner()
         self._private_observation_local = local()
         self._shared_read: ContextVar[list | None] = ContextVar("shared_read", default=None)
-        self._update_slot = ContextVar("update_slot", default=None)
         self.key_scope = key_scope or self.store_name
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -710,7 +816,7 @@ class LocalSQLite:
         if len(self._encryption_key) != 32:
             raise SQLiteConfigurationError("SQLite encryption key must contain 32 bytes")
 
-    def connect(self, *, existing_only: bool = False, snapshot: bool = False) -> sqlite3.Connection:
+    def connect(self, *, existing_only: bool = False) -> sqlite3.Connection:
         location = f"{self.path.as_uri()}?mode=rw" if existing_only else self.path
         lifecycle, transition = _connection_locks(self.path)
         with lifecycle:
@@ -757,7 +863,7 @@ class LocalSQLite:
                     f"{self.store_name} SQLite did not enter WAL mode: {journal_mode!r}"
                 )
             connection.execute("PRAGMA synchronous = FULL")
-            _configure_constraints(connection, self.store_name, snapshot=snapshot)
+            _configure_constraints(connection, self.store_name)
             if connection.execute("PRAGMA synchronous").fetchone()[0] != 2:
                 raise SQLiteConfigurationError(
                     f"{self.store_name} SQLite is not synchronous=FULL"
@@ -829,37 +935,175 @@ class LocalSQLite:
     def _configure_cipher(self, connection: sqlite3.Connection) -> None:
         _configure_connection_cipher(connection, self._encryption_key)
 
-    @contextmanager
-    def update_connections(self):
-        """Share a handle between sequential operations of one synchronous update."""
-        slot = _ProcessingSlot(self)
-        slot.owner = current_thread()
-        token = self._update_slot.set(slot)
-        try:
-            yield
-        finally:
-            self._update_slot.reset(token)
-            slot.owner = None
-            slot.drain()
+    def ending_with(self, stopped: Event, *, busy_timeout_ms: int | None = None) -> LocalSQLite:
+        """The same store for work whose statements end once the event is set."""
+        store = copy(self)
+        store._stopped = stopped
+        if busy_timeout_ms is not None:
+            store.busy_timeout_ms = busy_timeout_ms
+        return store
 
     @contextmanager
-    def _operation_connection(self):
-        slot = self._update_slot.get()
+    def fresh(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection for a copy, a restore or a migration. It is never kept."""
+        with observe_damage(self.path), closing(self.connect()) as connection:
+            yield connection
+
+    @contextmanager
+    def nothing_kept(self) -> Iterator[None]:
+        """Close the idle connections, and keep none that is open before the block ends."""
+        with _nothing_kept(self.path):
+            yield
+
+    @contextmanager
+    def lend(self, *, existing_only: bool = False) -> Iterator[sqlite3.Connection]:
+        """Lend one connection to one operation. An operation that fails has its connection closed."""
         with observe_damage(self.path):
-            db = slot.take() if slot is not None and slot.owner is current_thread() else None
-        if db is None:
-            with observe_damage(self.path), closing(self.connect()) as fresh:
-                yield fresh
-            return
-        failed = True
+            connection, clean = self._take(existing_only), False
+            try:
+                opening = connection._opening
+                if opening is not None and opening.settings["busy_timeout"] != self.busy_timeout_ms:
+                    connection.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+                if self._stopped is not None:
+                    connection.set_progress_handler(self._stopped.is_set, 100_000)
+                yield connection
+                clean = True
+            finally:
+                self._give_back(connection, clean)
+
+    def _take(self, existing_only: bool) -> sqlite3.Connection:
+        """Return a connection that an earlier operation of this object has left, or a new one."""
+        now = monotonic()
+        with _CONNECTION_COUNTS_LOCK:
+            generation, idle = _generation(self.path), _IDLE.get(self.path, [])
+            usable = [other for other in idle if other._opening is not None and other._opening.generation == generation
+                      and now - other._opening.at < KEPT_SECONDS and other._opening.owner() is not None]
+            unusable = [other for other in idle if other not in usable]
+            connection = next(
+                (other for other in reversed(usable) if other._opening.owner() is self._connection_owner_token), None)
+            if connection is not None:
+                idle.remove(connection)
+                connection._owner_token = self._connection_owner_token
+        if connection is not None and not self._same_files(connection):
+            try:
+                _discard(connection)
+            finally:
+                _close_kept(self.path)
+            connection = None
+        if connection is None:
+            connection = self._open(existing_only)
+        # Only now, because the last connection that closes also empties and removes the WAL.
+        for other in unusable:
+            # A connection that does not close stays in the list and is tried again.
+            with suppress(sqlite3.Error):
+                other.close()
+        return connection
+
+    def _open(self, existing_only: bool) -> sqlite3.Connection:
+        at = monotonic()
+        with _CONNECTION_COUNTS_LOCK:
+            generation = _generation(self.path)
+        connection = self.connect(existing_only=True) if existing_only else self.connect()
+        if generation is not None:
+            try:
+                settings = {name: connection.execute(f"PRAGMA {name}").fetchone()[0] for name in _SETTINGS}
+            except BaseException:
+                connection.close()
+                raise
+            attributes = {name: value for name, value in vars(connection).items() if name != "_owner_token"}
+            connection._opening = _Opening(ref(self._connection_owner_token), generation, at, settings, attributes)
+        return connection
+
+    def _same_files(self, connection: sqlite3.Connection) -> bool:
         try:
-            with observe_damage(self.path):
-                yield db
-                if db.in_transaction:
-                    db.rollback()
-            failed = False
+            return self._observe_private_files() == connection._secured_file_identities
+        except SQLiteConfigurationError:
+            return False
+
+    def _give_back(self, connection: sqlite3.Connection, clean: bool) -> None:
+        kept = False
+        try:
+            kept = clean and connection._opening is not None and self._settled(connection) and self._keep(connection)
+        except sqlite3.Error as error:
+            note_damage(self.path, error)
         finally:
-            slot.release(failed)
+            if not kept:
+                _discard(connection)
+                with _CONNECTION_COUNTS_LOCK:
+                    alone = _CONNECTION_COUNTS.get(self.path, 0) == len(_IDLE.get(self.path, ())) > 0
+                    full = alone and self._leaves_no_wal and _wal_used(self.path)
+                if full:
+                    _close_kept(self.path)
+
+    def _settled(self, connection: sqlite3.Connection) -> bool:
+        """Return the connection to the state after its opening, or say that something of the operation stays."""
+        opening = connection._opening
+        connection.set_authorizer(None)
+        connection.set_progress_handler(None, 0)
+        connection.set_trace_callback(None)
+        connection.rollback()
+        # Fails the next statement if an earlier one still runs. Otherwise it has no effect.
+        connection.interrupt()
+        for name, value in opening.settings.items():
+            if connection.execute(f"PRAGMA {name}").fetchone()[0] != value:
+                connection.execute(f"PRAGMA {name}={value}")
+                if connection.execute(f"PRAGMA {name}").fetchone()[0] != value:
+                    return False
+        if (connection.row_factory is not sqlite3.Row or connection.text_factory is not str
+                or connection.isolation_level is not None):
+            return False
+        files = {row[1] for row in connection.execute("PRAGMA database_list")}
+        if files - {"main", "temp"}:
+            return False
+        if "temp" in files:
+            for (name,) in connection.execute("SELECT name FROM temp.sqlite_schema WHERE type='table'").fetchall():
+                connection.execute(f'DROP TABLE temp."{name}"')
+            if connection.execute("SELECT 1 FROM temp.sqlite_schema LIMIT 1").fetchone():
+                return False
+        # The next operation reads its pages from the file, so it meets damage there as a new connection would.
+        connection.execute("PRAGMA shrink_memory")
+        state = vars(connection)
+        state.clear()
+        state.update(opening.attributes, _opening=opening)
+        return True
+
+    @property
+    def _leaves_no_wal(self) -> bool:
+        """Whether the last operation that ends empties the WAL, as the last connection that closes does."""
+        return self.key_scope in ("auth", PROJECTION_KEY_SCOPE)
+
+    def _keep(self, connection: sqlite3.Connection) -> bool:
+        """Leave a settled connection to the next operation, unless a new one has to replace it."""
+        opening = connection._opening
+        if self.path in _REMOVED_IN_WAL:
+            # Named again unless the WAL was emptied, so the next operation that ends tries again.
+            _REMOVED_IN_WAL.discard(self.path)
+            emptied = False
+            try:
+                emptied = self._empty_wal(connection)
+            finally:
+                if not emptied:
+                    _REMOVED_IN_WAL.add(self.path)
+        while True:
+            with _CONNECTION_COUNTS_LOCK:
+                idle = _IDLE.setdefault(self.path, [])
+                if (opening.generation != _generation(self.path) or monotonic() - opening.at >= KEPT_SECONDS
+                        or len(idle) >= _KEPT_PER_FILE):
+                    return False
+                alone = _CONNECTION_COUNTS[self.path] == len(idle) + 1
+                if not (alone and self._leaves_no_wal and _wal_used(self.path)):
+                    idle.append(connection)
+                    return True
+            if not self._empty_wal(connection):
+                return False
+
+    @staticmethod
+    def _empty_wal(connection: sqlite3.Connection) -> bool:
+        """Copy the WAL to the database and empty it, unless another connection reads or writes."""
+        connection.execute("PRAGMA busy_timeout=0")
+        busy = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        connection.execute(f"PRAGMA busy_timeout={connection._opening.settings['busy_timeout']}")
+        return not busy
 
     @contextmanager
     def shared_reads(self) -> Iterator[None]:
@@ -871,7 +1115,7 @@ class LocalSQLite:
         if self._shared_read.get() is not None:
             yield
             return
-        with self._operation_connection() as connection:
+        with self.lend() as connection:
             holder = [connection, get_ident()]
             token = self._shared_read.set(holder)
             try:
@@ -894,27 +1138,16 @@ class LocalSQLite:
         if shared is not None:
             yield shared
             return
-        with self._operation_connection() as connection:
+        with self.lend() as connection:
             yield connection
 
     @contextmanager
     def read_snapshot(self, *, existing_only: bool = False) -> Iterator[sqlite3.Connection]:
         """Read several related facts on one owned connection without reserving the writer."""
-        dedicated = self.store_name == "auth" and (existing_only or self._update_slot.get() is None)
-
-        def owner():
-            if dedicated:
-                return closing(self.connect(existing_only=existing_only, snapshot=True))
-            return closing(self.connect(existing_only=True)) if existing_only else self._operation_connection()
-
-        with observe_damage(self.path), owner() as connection:
-            if not dedicated:
-                _require_query_only(connection)
+        with self.lend(existing_only=existing_only) as connection:
+            _require_query_only(connection)
             connection.execute("BEGIN")
             yield connection
-            if not dedicated and not existing_only and self._update_slot.get() is not None:
-                connection.rollback()
-                connection.execute("PRAGMA query_only=OFF")
 
     @contextmanager
     def transaction(self, *, immediate: bool = True, connections=None) -> Iterator[sqlite3.Connection]:
@@ -922,7 +1155,7 @@ class LocalSQLite:
             with connections.operation(self, write=True, immediate=immediate) as operation:
                 yield operation
             return
-        with self._operation_connection() as connection:
+        with self.lend() as connection:
             with self._transaction(connection, immediate=immediate):
                 yield connection
 
@@ -930,6 +1163,7 @@ class LocalSQLite:
     def _transaction(self, connection: sqlite3.Connection, *, immediate: bool) -> Iterator[sqlite3.Connection]:
         connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         connection._immediate_writer = immediate
+        before = connection.total_changes
         try:
             # BEGIN IMMEDIATE forces WAL/SHM creation before caller-controlled
             # values are written, so their DACL/mode can be verified first.
@@ -939,9 +1173,11 @@ class LocalSQLite:
                 raise SQLiteConfigurationError('Canonical transaction requires rollback')
             if self.store_name == "canonical":
                 finish_canonical_change_record(connection)
-            if self.store_name == "auth" and self.finalize_evidence and (connection.total_changes or connection._configuration_proof):
+            if self.store_name == "auth" and self.finalize_evidence and (
+                    connection.total_changes != before or connection._configuration_proof):
                 self.finalize_evidence(connection)
-            changed = (self.store_name in ("auth", "canonical") or self.key_scope == "analytics-projection") and connection.total_changes
+            changed = ((self.store_name in ("auth", "canonical") or self.key_scope == "analytics-projection")
+                       and connection.total_changes != before)
             connection.commit()
             if changed:
                 self.wake_observers()
@@ -969,7 +1205,7 @@ class LocalSQLite:
         shared = self._shared_connection()
         if shared is not None and shared.in_transaction:
             shared = None
-        with self._operation_connection() if shared is None else nullcontext(shared) as connection:
+        with self.lend() if shared is None else nullcontext(shared) as connection:
             _require_query_only(connection)
             connection.execute("BEGIN")
             try:
@@ -1038,9 +1274,9 @@ class LocalSQLite:
         except PrivateFileSecurityError as error:
             raise SQLiteConfigurationError("SQLite path is not safe") from error
         lifecycle, _ = _connection_locks(target)
-        with lifecycle:
+        with lifecycle, _nothing_kept(target):
             with _CONNECTION_COUNTS_LOCK:
-                slots = tuple(_PROCESSING.get(target) or ())
+                slots = tuple(_PROCESSING.get(target, ()))
             for slot in slots:
                 slot.drain()
             with _CONNECTION_COUNTS_LOCK:
@@ -1049,14 +1285,7 @@ class LocalSQLite:
                     raise StartupValidationUnavailable(
                         "SQLite lifecycle operation requires closed connections"
                     )
-                nested = _PROCESSING.get(target, ()) is None
-                _PROCESSING[target] = None
-            try:
-                yield target
-            finally:
-                if not nested:
-                    with _CONNECTION_COUNTS_LOCK:
-                        del _PROCESSING[target]
+            yield target
 
 
 @contextmanager
@@ -1280,15 +1509,18 @@ class CanonicalSQLite(LocalSQLite):
         ).fetchone() is not None
 
     @contextmanager
-    def deletion_transaction(self, account: str) -> Iterator[sqlite3.Connection]:
+    def deletion_transaction(self, account: str, *, removes: bool = True) -> Iterator[sqlite3.Connection]:
         """Commit what can remove something, and tell the erasure worker if it did and derived clean-up is left.
 
         What was left before is not told, because each pass of the worker commits here and would wake it again.
+        An activation of the inbox only ends a removal. It says that it removes nothing itself.
         """
         fences = self._deletion_fences
         projection_fences = self._projection_deletion_fences
         if fences is None or projection_fences is None:
             with self.transaction() as connection:
+                if removes:
+                    _REMOVED_IN_WAL.add(self.path)
                 yield connection
             return
 
@@ -1302,6 +1534,8 @@ class CanonicalSQLite(LocalSQLite):
             deleted, removed = False, None
             try:
                 with self.transaction() as connection:
+                    if removes:
+                        _REMOVED_IN_WAL.add(self.path)
                     revision = connection.execute(head, (account,)).fetchone()
                     yield connection
                     closing, swept_at, _ = self.removals_pending_in(connection, account)

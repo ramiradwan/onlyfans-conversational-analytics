@@ -16,6 +16,7 @@ from app.core.first_run import VerifiedGrantBindings, initialize_production_conf
 from app.core.startup_maintenance import StartupRefused, inspect_retained_state
 from app.persistence.database import AuthSQLite
 from app.security import local_data_key
+from tests.kept_connections import connections_kept
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat, pytest.mark.serial]
 ROOT = Path(__file__).resolve().parents[1]
@@ -1130,7 +1131,7 @@ def test_start_with_pending_migration_ignores_the_record(tmp_path, monkeypatch):
     assert [event for event in statements if event[0] == path] == _pair(path) * 4
 
 
-@pytest.mark.parametrize("damage", ["read", "snapshot", "processing", "update_slot", "recovery"])
+@pytest.mark.parametrize("damage", ["read", "snapshot", "processing", "kept", "recovery"])
 def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
     from app.persistence import sqlite_api
     from app.persistence.database import ProcessingConnections, SQLiteFileChangedError
@@ -1154,14 +1155,14 @@ def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
         monkeypatch.setattr(store, "_quarantine_unlocked", lambda: None)
         with pytest.raises(ProjectionStorageUnavailable):
             store.ensure_ready()
-    elif damage == "update_slot":
+    elif damage == "kept":
         database = _owner(stores[2])(paths[2])
         error = sqlite_api.DatabaseError("synthetic")
         error.sqlite_errorcode = 11
-        with database.update_connections():
+        with connections_kept():
             with database.read():
                 pass
-            # The connection kept for the update reports the damage.
+            # The connection that the first read has left reports the damage.
             with pytest.raises(sqlite_api.DatabaseError), database.read():
                 raise error
     else:

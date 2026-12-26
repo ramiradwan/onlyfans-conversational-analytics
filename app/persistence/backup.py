@@ -62,7 +62,7 @@ class _PinnedReadSnapshot:
 @contextmanager
 def _pinned_read_snapshot(database):
     """Issue only newly opened query-only snapshots; never borrow a writer."""
-    with database.read() as connection:
+    with database.fresh() as connection:
         connection.execute('PRAGMA query_only=ON')
         connection.execute('BEGIN')
         connection.execute('SELECT count(*) FROM sqlite_master').fetchone()
@@ -211,7 +211,7 @@ def create_online_backup(
     try:
         with LocalSQLite.exclusive_lifecycle(destination_path):
             _require_exclusive(destination_path)
-            with (database.read() if _pinned_source is None else nullcontext(_pinned_source.connection)) as source:
+            with (database.fresh() if _pinned_source is None else nullcontext(_pinned_source.connection)) as source:
                 source_high_water = high_water_reader(source)
                 witnesses = _witnesses(source) if store_name == "canonical" else []
                 schema_version = int(source.execute("PRAGMA user_version").fetchone()[0])

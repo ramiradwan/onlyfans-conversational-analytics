@@ -45,6 +45,7 @@ async def test_durable_shell_does_not_wait_for_signing_configuration(monkeypatch
         await startup
         if main.app.state.signing_parameters_startup is not None:
             await main.app.state.signing_parameters_startup
+        main.keep_connections(False)
 
 
 def test_configured_application_defers_optional_analysis_services():

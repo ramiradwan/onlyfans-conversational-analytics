@@ -288,7 +288,7 @@ class FindingsErasure:
         if state["phase"] == "scan":
             if state["cursor"].startswith("{"):
                 return self._erase_pages(account_id, state, deadline)
-            with self.source.history.database.shared_reads(), self.database.update_connections():
+            with self.source.history.database.shared_reads():
                 self._scan(account_id, state, deadline)
             return None
         if state["phase"] != "erase":

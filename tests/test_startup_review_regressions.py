@@ -1011,7 +1011,7 @@ async def served(tmp_path, monkeypatch):
         analytics_scheduler=s.scheduler, startup_states=main.app.state.startup_states)))
     for store, values in ((bootstrap.analytics_source, dict(
             value=object(), failed=False, storage_state=s.projections.startup_readiness,
-            account_fenced=s.database.deletion_fenced)),
+            needs_restart=None, account_fenced=s.database.deletion_fenced)),
             (bootstrap.canonical_store, dict(value=s.history, failed=False))):
         for name, value in values.items():
             monkeypatch.setattr(store, name, value)

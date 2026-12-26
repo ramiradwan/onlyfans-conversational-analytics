@@ -1,5 +1,5 @@
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copy2, copytree
 
@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.api import security
 from app.persistence import auth
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
+from tests.kept_connections import connections_kept
 from tests.test_auth_store import issue_session
 
 
@@ -204,20 +205,21 @@ def test_pairing_probe_reuses_admission_connection(request_store, monkeypatch):
     assert len(connections) == 1
 
 
-def test_session_snapshots_skip_writer_trigger_setup(request_store, monkeypatch):
-    from app.persistence.database import _TrackedConnection
-
+@pytest.mark.parametrize("ending", ["revoked", "principal revoked", "expired"])
+def test_an_ended_session_is_refused_at_the_next_request_while_connections_stay_open(request_store, monkeypatch, ending):
     client, database, _, _, _ = request_store
-    statements = []
-    execute = _TrackedConnection.execute
-
-    def counted(self, sql, *args):
-        if "recursive_triggers" in sql:
-            statements.append(sql)
-        return execute(self, sql, *args)
-
-    monkeypatch.setattr(_TrackedConnection, "execute", counted)
-    assert client.get("/protected").status_code == 200
-    assert statements == []
-    with database.transaction() as connection:
-        assert connection.execute("PRAGMA recursive_triggers").fetchone()[0] == 1
+    with connections_kept():
+        store = auth.SQLiteAuthenticationStore(database.path)
+        for _ in range(2):
+            assert client.get("/protected").status_code == 200
+        with store.database.read() as connection:
+            session, principal = connection.execute("SELECT session_id, principal_id FROM bridge_sessions").fetchone()
+        assert database.open_connection_count(database.path)
+        if ending == "revoked":
+            store.revoke(auth.RevocationKey(auth.RevocationScopeType.BRIDGE_SESSION, session))
+        elif ending == "principal revoked":
+            store.revoke(auth.RevocationKey(auth.RevocationScopeType.PRINCIPAL, principal))
+        else:
+            later = datetime.now(timezone.utc) + timedelta(hours=1, seconds=1)
+            monkeypatch.setattr(auth.SQLiteAuthenticationStore, "_now", lambda self: later)
+        assert client.get("/protected").status_code == 401

@@ -9,6 +9,7 @@ import pytest
 
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, cleanup, cold_equal, insert_message
 from tests.test_dominant_append_reuse import dominant_fixture
+from tests.kept_connections import connections_kept
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -70,20 +71,20 @@ def test_update_reuses_connections_between_checks(tmp_path, analytics_schema, mo
 
     f = make_fixture(tmp_path, schema=analytics_schema)
     try:
-        f.pipeline.project_account(ACCOUNT)
-        with f.repositories.database.transaction() as db:
-            insert_message(db, "chat-0", "extra", NOW)
-        counts = Counter()
-        for store in (f.repositories.database, f.stores.database):
-            def counted(*args, original=store.connect, **kwargs):
-                counts[original.__self__] += 1
-                return original(*args, **kwargs)
-            monkeypatch.setattr(store, "connect", counted)
-        f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
-        # Build and publication can run independently. The pinned source read,
-        # graph writer and concurrent heartbeat each need a separate handle.
-        assert counts[f.repositories.database] == 3
-        assert counts[f.stores.database] == 4
+        with connections_kept():
+            f.pipeline.project_account(ACCOUNT)
+            with f.repositories.database.transaction() as db:
+                insert_message(db, "chat-0", "extra", NOW)
+            counts = Counter()
+            for store in (f.repositories.database, f.stores.database):
+                def counted(*args, original=store.connect, **kwargs):
+                    counts[original.__self__] += 1
+                    return original(*args, **kwargs)
+                monkeypatch.setattr(store, "connect", counted)
+            f.pipeline.publish_candidate(f.pipeline.build_candidate(ACCOUNT))
+        # Only the graph writer and the concurrent heartbeat open a connection of their own.
+        assert counts[f.repositories.database] == 0
+        assert counts[f.stores.database] == 2
     finally:
         cleanup(f)
 

@@ -696,24 +696,24 @@ def test_the_thread_goes_on_where_it_was_when_another_writer_held_the_file(world
         world.rows.path.unlink()
         world.open(world.folder)
     needed = world.copy(tmp_path / "undisturbed").follow()
-    begin, other = world.rows.transaction, ProjectionsDatabase(world.rows.path)
+    begin, other = ProjectionsDatabase.transaction, ProjectionsDatabase(world.rows.path)
     writes, refused, waits = 0, 0, set()
 
     @contextmanager
-    def transaction(**options):
+    def transaction(database, **options):
         nonlocal writes, refused
         writes += 1
         # The first ones register the analyzers and the accounts.
         if writes in (1, 3) or writes % 4 == 0:
             refused += 1
-            with other.transaction(), begin(**options) as db:
+            with begin(other), begin(database, **options) as db:
                 yield db
         else:
-            with begin(**options) as db:
+            with begin(database, **options) as db:
                 waits.add(db.execute("PRAGMA busy_timeout").fetchone()[0])
                 yield db
 
-    monkeypatch.setattr(world.rows, "transaction", transaction)
+    monkeypatch.setattr(ProjectionsDatabase, "transaction", transaction)
     thread = follower(world)
     thread.start()
     try:
@@ -729,9 +729,10 @@ def test_the_thread_goes_on_where_it_was_when_another_writer_held_the_file(world
 
 def test_closing_does_not_wait_for_another_writer(world, monkeypatch):
     world.retention.delete_message("first", world.pick(world.accounts[0])["message_id"])
-    begin, tried = world.rows.transaction, Event()
-    monkeypatch.setattr(world.rows, "transaction", lambda **options: tried.set() or begin(**options))
-    with ProjectionsDatabase(world.rows.path).transaction():
+    begin, tried, other = ProjectionsDatabase.transaction, Event(), ProjectionsDatabase(world.rows.path)
+    monkeypatch.setattr(ProjectionsDatabase, "transaction",
+                        lambda database, **options: tried.set() or begin(database, **options))
+    with begin(other):
         thread = follower(world)
         thread.start()
         assert tried.wait(120)
@@ -926,7 +927,7 @@ def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyz
     deletions = DerivedDeletionService(operations, project_committed=None,
                                        reconcile_findings=analytics_runtime.reconcile_findings_erasure)
     monkeypatch.setattr(main.app, "state", SimpleNamespace())
-    for name, value_of_name in dict(value=None, failed=False, storage_state=None).items():
+    for name, value_of_name in dict(value=None, failed=False, storage_state=None, needs_restart=None).items():
         monkeypatch.setattr(main.analytics_source, name, value_of_name)
     monkeypatch.setattr(main.canonical_store, "value", world.history)
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: configured)

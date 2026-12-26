@@ -12,10 +12,13 @@ from app.analytics.factory import create_analytics_stores
 from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics.graph_projection import RelationshipGraphProjector
 from app.persistence.factory import create_canonical_repositories
+from tests.kept_connections import install
 from tests.test_enrichment_reuse import counters
 
 NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
 ACCOUNT = 'synthetic-continuous-owner'
+
+install()  # The measuring tools use these conversations outside pytest.
 
 
 def content_identity(source):

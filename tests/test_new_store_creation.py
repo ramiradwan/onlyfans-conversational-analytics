@@ -320,6 +320,7 @@ from app.core.startup_maintenance import admit_retained_schemas, inspect_retaine
 checks = {}
 admit_retained_schemas(inspect_retained_state(root), deferred_checks=checks)
 from app import main
+from app.persistence import database
 from app.services.insights_service import saved_metrics
 
 async def run():
@@ -337,6 +338,7 @@ async def run():
             summary[part] for part in ('creator_metrics', 'conversation_metrics', 'source_revision')]], default=str))
     finally:
         await main.shutdown_event()
+    assert not database._CONNECTION_COUNTS and not list(root.glob('*-wal'))
 
 asyncio.run(run())
 """
