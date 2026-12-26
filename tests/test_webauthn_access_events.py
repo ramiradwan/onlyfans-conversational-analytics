@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
 from app.api.endpoints import webauthn as webauthn_endpoints
 from app.core.config import settings
@@ -64,6 +64,8 @@ class Stream:
     def __init__(self, application: FastAPI, headers: dict[str, str] | None = None) -> None:
         self.status = asyncio.get_running_loop().create_future()
         self.frames: asyncio.Queue[str] = asyncio.Queue()
+        # The entry follows the access value in the same chunk.
+        self.saved: list[dict] = []
         fields = {"host": HOST, "sec-fetch-site": "same-origin", **(headers or {})}
         scope = {
             "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
@@ -85,6 +87,8 @@ class Stream:
             for frame in message.get("body", b"").decode().split("\n\n"):
                 if frame.startswith("event: access\ndata: "):
                     self.frames.put_nowait(json.loads(frame.split("data: ", 1)[1])["access"])
+                elif frame.startswith("event: saved\ndata: "):
+                    self.saved.append(json.loads(frame.split("data: ", 1)[1]))
 
     async def next(self, timeout: float = 3.0) -> str:
         # Every wait here is shorter than the 15 second keepalive read.
@@ -276,5 +280,35 @@ async def test_saved_entry_withdrawal_wakes_equal_access(tmp_path, clock, renewa
         present = False
         store.replace_verified_grant(_membership_reference(store).reference_id, _grant(clock, 'membership_snapshot', 50))
         assert await stream.next() == initial
+        assert stream.saved == [{"available": True}, {"available": False}]
+    finally:
+        await stream.close()
+    # The entry changes while the page has no stream.
+    present = True
+    stream = Stream(application)
+    try:
+        await stream.next()
+        assert stream.saved == [{"available": True}]
+    finally:
+        await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_the_stream_withdraws_the_entry_to_saved_data_where_the_request_for_it_is_refused(
+        tmp_path, clock, renewal, monkeypatch):
+    from app.api.endpoints import saved_data
+
+    def refused(_):
+        raise HTTPException(503, "Local installation unavailable")
+
+    monkeypatch.setattr(saved_data, "_access_owner", lambda *_: object())
+    store = _store(tmp_path, clock)
+    stream = Stream(_streaming(store, clock))
+    try:
+        assert await stream.next() == "available"
+        monkeypatch.setattr(saved_data, "require_local_installation", refused)
+        store.replace_verified_grant(_membership_reference(store).reference_id, _grant(clock, 'membership_snapshot', 50))
+        assert await stream.next() == "available"
+        assert stream.saved == [{"available": True}, {"available": False}]
     finally:
         await stream.close()

@@ -133,6 +133,33 @@ async def test_event_subscribes_before_read_and_retains_changes_while_sending(se
 
 
 @pytest.mark.asyncio
+async def test_a_changed_entry_to_saved_data_follows_an_equal_snapshot(setup):
+    coordinator, _, session, _ = setup
+    offered = [{"available": True}]
+    response = DesktopEventResponse(coordinator, session, actor=lambda: None, active=set(), deadline=lambda: 1000,
+                                    saved=lambda: offered[-1])
+    frames = []
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message["body"].startswith(b"event: setup"):
+            frames.append(message["body"].decode().split("\n\n")[:2])
+            if len(frames) == 2:
+                raise OSError("disconnected")
+            offered.append({"available": False})
+            events.publish()
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    with pytest.raises(ClientDisconnect):
+        # The stream would send the entry at its 15-second repair.
+        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send), 5)
+    assert frames[0][0] == frames[1][0]
+    assert [entry for _, entry in frames] == [
+        'event: saved\ndata: {"available":true}', 'event: saved\ndata: {"available":false}']
+
+
+@pytest.mark.asyncio
 async def test_event_snapshot_reads_leave_the_event_loop_free(setup):
     import threading
     coordinator, _, session, _ = setup

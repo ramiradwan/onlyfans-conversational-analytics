@@ -1,6 +1,7 @@
 """Configured composition of desktop setup; mounted before frontend navigation."""
 from pathlib import Path
 
+from app.api.endpoints.saved_data import pushed_entry
 from app.api.security import get_runtime_policy, verify_csrf_token
 from app.bootstrap import transport_manager
 from app.core.config import settings
@@ -59,7 +60,7 @@ def configure_desktop_setup(application, *, launcher_token, grant_refresh=lambda
         return RuntimeActor(policy)
 
     coordinator = attach_desktop_setup(application, core=core, launcher_token=launcher_token,
-        actor=actor, pairing=core.coordinator.owner.pairing)
+        actor=actor, pairing=core.coordinator.owner.pairing, saved=lambda request: pushed_entry(request, store))
     application.include_router(companion_task_router(coordinator, core.tasks, core.ceremonies,
         manager=transport_manager, actor=actor))
     return coordinator

@@ -21,8 +21,9 @@ const saved = z.object({ current: flow.nullable(), eligible: z.boolean(),
 export type AcquisitionStatus = z.infer<typeof saved>;
 export type AcquisitionFlow = z.infer<typeof flow>;
 const code = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
+const UNVERIFIED = 'The acquisition could not be verified.';
 function check(ok: unknown): asserts ok {
-  if (!ok) throw new Error('The acquisition could not be verified.');
+  if (!ok) throw new Error(UNVERIFIED);
 }
 function verify(view: AcquisitionFlow, kind: AcquisitionKind, id?: string) {
   check((id === undefined || view.flow_id === id) && (!view.navigation_available || view.state === 'awaiting_browser'));
@@ -50,7 +51,8 @@ export function createTextAnalysisAcquisitionApi(options: {
     const response = await fetcher(`/api/v1/nlp/text-analysis-acquisition/${kind}${action}`, { method: body ? 'POST' : 'GET',
       credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers,
       body: body && JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
-    check(response.ok && response.headers.get('Content-Type')?.split(';')[0] === 'application/json');
+    if (!response.ok) throw Object.assign(new Error(UNVERIFIED), { status: response.status });
+    check(response.headers.get('Content-Type')?.split(';')[0] === 'application/json');
     const data = await readBoundedFindingsJson(response, 4096);
     signal.throwIfAborted();
     return data;

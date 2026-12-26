@@ -250,7 +250,7 @@ export interface BridgeHelloPayload {
   auth_ticket: string;
   bridge_session_id: UUID;
   requested_creator_account_id: string;
-  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.heartbeat' | 'bridge.lifetime' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads')[];
+  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.heartbeat' | 'bridge.lifetime' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads' | 'text_analysis.heads')[];
   client_version: string;
   last_view_revision: number | null;
 }
@@ -501,7 +501,8 @@ export interface Counting {
   days: { date: IsoDateTime; sentiment_score: number; message_count: number }[];
 }
 export interface SystemStatePayload {
-  storage?: { history: string; vault: string | null };
+  /** Each marker changes with what the page can read of it. */
+  storage?: { history: string; vault: string | null; text_analysis?: string };
   /** Without `metrics`, it isn't known yet what the Summary can answer. */
   publications?: { metrics?: string; findings: string; counting?: Counting; disk_full?: true };
   startup?: Removals & { binding: string; inbox: StoreAvailability; findings: StoreAvailability; analytics?: StoreAvailability; retrying?: boolean; steps?: Partial<Record<'inbox' | 'findings' | 'analytics', string>> };

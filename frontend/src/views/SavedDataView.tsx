@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { nativePasskeyPresentation, openPasskeySettings, passkeyPermissionMessage, passkeyWindow } from '../../shared-setup/passkey-window.js';
 import { followSavedEntry } from '../../shared-setup/saved-data-entry';
-import { requestLocalAssertion, windowsHelloHeaders, type LoginOptions } from '../../shared-setup/webauthn';
+import { requestLocalAssertion, webauthnApi, windowsHelloHeaders, type LoginOptions } from '../../shared-setup/webauthn';
 import { formatMessageTime } from '../analytics/formatAnalytics';
 import { OnboardingWorkspace } from '../components/OnboardingWorkspace';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
@@ -105,10 +105,14 @@ export function SavedDataView() {
   const nativePresentation = nativePasskeyPresentation();
   const pending = useRef<(() => void) | null>(null);
   const current = useRef<AbortController | null>(null);
+  const nativeEntry = nativePresentation && !session;
   useEffect(() => {
-    if (!nativePresentation) return;
-    return followSavedEntry(entry => setNativeEntryReady(entry === 'available' || entry === 'authorization-expired'));
-  }, [nativePresentation]);
+    if (!nativeEntry) return;
+    const watching = new AbortController();
+    const stop = followSavedEntry(entry => setNativeEntryReady(entry === 'available' || entry === 'authorization-expired'));
+    void webauthnApi.watch?.(watching.signal, () => undefined);
+    return () => { stop(); watching.abort(); };
+  }, [nativeEntry]);
   const lock = useCallback(() => {
     content.current = undefined;
     pending.current = null;

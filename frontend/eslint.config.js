@@ -18,12 +18,13 @@ const repeatedTimers = {
   "analyticsStore.ts scheduleRefresh": "Collects the changes of a second into one read.",
   "OperatorInboxView.tsx loadPage": "Reads messages again after a failure or a change during the read.",
   "questionStore.ts answer": "Ends the wait for the next result when no change arrives.",
-  "textAnalysisPreviewStore.ts refresh": "Reads again after a failure.",
   "CompanionPairingControls.tsx PairingAttemptControls": "Counts seconds down on the screen.",
   "ConversationSubjectsPane.tsx checkExpiry": "Waits for an expiry that can be further away than one timer reaches.",
   "transportStore.ts publish": "Waits for the expiry of the live state.",
   "connectionGrace.ts finish": "Waits for the rest of a deadline that moved.",
   "startupReadiness.ts nameSteps": "Waits until the next line may be shown.",
+  "saved-data-entry.js again": "Asks again after a failure, each time later.",
+  "saved-data-entry.js check": "Asks again when no answer arrives.",
 };
 
 const noRepeatedTimer = {
@@ -165,6 +166,12 @@ export default [
     files: ['browser-tasks/**/*.js', 'setup-code/**/*.js', 'onboarding/**/*.js', 'shared-setup/**/*.js', 'tests/**/*.test.js'],
     languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals: { ...globals.browser } },
     rules: { ...js.configs.recommended.rules },
+  },
+  {
+    // The pages of the app import these modules.
+    files: ['shared-setup/**/*.js'],
+    plugins: { timers: { rules: { "no-repeat": noRepeatedTimer } } },
+    rules: { "timers/no-repeat": ["error", repeatedTimers] },
   },
   {
     // Ignore build artifacts, dependencies, and generated sources

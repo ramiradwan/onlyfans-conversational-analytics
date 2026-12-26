@@ -356,6 +356,18 @@ it('reads 64 committed receipts once and rechecks only changed records', async (
   expect(api.commandReceipt).toHaveBeenCalledTimes(65);
 });
 
+it('hears that the result of a saved preview was deleted, and lists the request only on its own page', async () => {
+  const api = apiFixture(), item = await record(prepareIntent()), result = previewResult(), cursor = { kind: item.kind, key: item.key };
+  api.retainedList.mockImplementation(async after => after ? { items: [], next_after: null } : { items: [item], next_after: cursor });
+  api.outcome.mockImplementation(async () => structuredClone(result));
+  const client = createTextAnalysisClient(api);
+  for (const state of ['committed', 'result_deleted'] as const) {
+    result.receipt.state = state;
+    expect((await client.restore(undefined, lifetime, undefined, true)).items).toMatchObject([{ result: { receipt: { state } } }]);
+    expect((await client.restore(cursor, lifetime, undefined, true)).items).toEqual([]);
+  }
+});
+
 it('rechecks only changed or unfinished preview receipts on a full page', async () => {
   const api = apiFixture();
   const records = await Promise.all(Array.from({ length: 64 }, () => {
@@ -366,7 +378,7 @@ it('rechecks only changed or unfinished preview receipts on a full page', async 
   api.outcome.mockImplementation(async key => {
     const result = previewResult();
     result.request.external_key = key;
-    if (key !== records[0].key) result.receipt.state = 'committed';
+    if (key !== records[0].key) result.receipt.state = 'result_deleted';
     return result;
   });
   const client = createTextAnalysisClient(api);

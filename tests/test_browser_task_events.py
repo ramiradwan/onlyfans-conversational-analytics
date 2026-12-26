@@ -53,7 +53,8 @@ class Served:
         while True:
             chunk = await asyncio.wait_for(self.chunks.get(), timeout)
             if not chunk.startswith(":"):
-                event, data = chunk.strip().split("\n")
+                # An access value can bring the entry to saved data with it.
+                event, data = chunk.split("\n\n")[0].split("\n")
                 return event.removeprefix("event: "), json.loads(data.removeprefix("data: "))
 
     async def close(self):
@@ -710,7 +711,7 @@ async def test_mixed_watches_yield_only_access_and_promote_after_close(tmp_path)
         return watchers[-1]
 
     def access(archive=False):
-        return start(AccessEventResponse(AccessStreams(), lambda: ("available", 1),
+        return start(AccessEventResponse(AccessStreams(), lambda: ("available", {"available": False}),
                                          coordinator.store.database, lambda: None, stores=unchanging if archive else None))
 
     def helper():

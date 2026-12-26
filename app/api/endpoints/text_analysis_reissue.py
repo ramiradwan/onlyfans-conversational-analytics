@@ -44,7 +44,8 @@ def _service(request: Request, policy: RuntimePolicy):
         _refuse(422, 'text_analysis_reissue_invalid')
     service = reissue_service()
     if service is None:
-        _refuse(503, 'text_analysis_reissue_unavailable')
+        # A fault answers 503 and can pass. Without the service, asking again changes nothing.
+        _refuse(404, 'text_analysis_reissue_unavailable')
     return service
 
 

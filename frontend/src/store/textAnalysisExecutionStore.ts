@@ -6,7 +6,7 @@ import { followAnalysis } from '../services/localAnalysis';
 import { textAnalysisApi } from '../services/textAnalysisApi';
 import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLifetime, type TextAnalysisObservation } from '../services/textAnalysisClient';
 
-export type TextAnalysisContext = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection'> & Partial<Pick<BridgeTransportState, 'companion'>>;
+export type TextAnalysisContext = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection'> & Partial<Pick<BridgeTransportState, 'storage'>>;
 export type TextAnalysisRole = 'creator-ceo' | 'operator' | null;
 export function textAnalysisScopeKey(context: TextAnalysisContext, role: TextAnalysisRole, account: string | null) {
   return JSON.stringify([account, context.creatorAccountId, role, context.connection, context.session?.connection_id, context.session?.bridge_session_id]);
@@ -33,7 +33,6 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
   let key = '', account: string | null = null, enabled = false, sequence = 0;
   let page: ClientIntentCursor | undefined;
   let watcher: ReturnType<typeof followAnalysis> | undefined;
-  let checkpoint: TextAnalysisContext['companion'];
   let controller: AbortController | null = null;
   function invalidate() { sequence += 1; controller?.abort(); controller = null; }
   function begin() {
@@ -66,14 +65,20 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     const [current, recovered] = results;
     if (recovered.status === 'fulfilled') page = after;
     let view: EnrollmentView | null = null;
-    if (current.status === 'fulfilled') {
-      try { view = parseEnrollmentView(current.value, account!); } catch { /* Refuse a mismatched view. */ }
+    const failures: unknown[] = [];
+    if (current.status === 'rejected') failures.push(current.reason);
+    else {
+      // Refuse a mismatched view.
+      try { view = parseEnrollmentView(current.value, account!); } catch (error) { failures.push(error); }
     }
+    if (recovered.status === 'rejected') failures.push(recovered.reason);
+    else for (const item of recovered.value.items) if (item.state === 'unknown') failures.push(item.error);
     store.setState({ view, status: view ? 'ready' : 'error', busy: false,
       observations: recovered.status === 'fulfilled' ? mergeObservations(recovered.value.items.filter((item) => item.locator.kind === 'enrollment_command')) : store.getState().observations,
       nextAfter: recovered.status === 'fulfilled' ? recovered.value.next_after : store.getState().nextAfter,
       message: !view ? 'Analysis settings aren’t available right now.'
         : recovered.status === 'rejected' ? 'Waiting for earlier changes.' : null });
+    watcher?.settled(...failures);
     void watcher?.drain();
   }
   function mergeObservations(items: TextAnalysisObservation[]) {
@@ -86,18 +91,14 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
   }
   function setContext(context: TextAnalysisContext, role: TextAnalysisRole, expectedAccount: string | null) {
     const next = textAnalysisScopeKey(context, role, expectedAccount); if (next === key) {
-      if (context.companion && context.companion !== checkpoint) {
-        checkpoint = context.companion;
-        watcher?.refresh();
-      }
+      watcher?.changed(context.storage?.text_analysis);
       return;
     }
     watcher?.stop();
     page = undefined;
-    checkpoint = context.companion;
     invalidate(); key = next; account = expectedAccount; enabled = textAnalysisScopeReady(context, role, expectedAccount);
     store.setState({ ...initial, binding: key }); if (enabled) {
-      watcher = followAnalysis(() => refresh(page, true), () => store.getState().busy);
+      watcher = followAnalysis(() => refresh(page, true), () => store.getState().busy, { getState: () => context });
       void refresh();
     }
   }
@@ -132,7 +133,8 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
       if (lifetime.active()) {
         store.setState({ busy: false });
         watcher?.notify();
-        if (store.getState().observations.some(item => item.state === 'unknown')) watcher?.refresh();
+        const { observations, status } = store.getState();
+        if (status === 'error' || observations.some(item => item.state === 'unknown')) watcher?.refresh();
         else void watcher?.drain();
       }
     }

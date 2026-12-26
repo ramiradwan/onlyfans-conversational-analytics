@@ -9,7 +9,7 @@ export interface TextAnalysisReissueApi {
   openBrowser(flow: string, signal?: AbortSignal): Promise<void>;
 }
 export class TextAnalysisReissueApiError extends Error {
-  constructor(readonly code: 'unavailable' | 'unauthorized' | 'refused' | 'unknown') {
+  constructor(readonly code: 'unavailable' | 'unauthorized' | 'refused' | 'unknown', readonly status: number | null = null) {
     super('Licence recovery could not be verified.');
   }
 }
@@ -72,7 +72,7 @@ export function createTextAnalysisReissueApi(options: {
       const response = await fetcher(endpoint + suffix, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers, body: method === 'POST' ? '{}' : undefined, signal });
       if (!response.ok) throw new TextAnalysisReissueApiError(response.status === 401 || response.status === 403 ? 'unauthorized'
-        : response.status === 503 ? 'unavailable' : response.status === 409 ? 'refused' : 'unknown');
+        : response.status === 503 ? 'unavailable' : response.status === 409 ? 'refused' : 'unknown', response.status);
       return await readDocument(response);
     } catch (error) {
       if (signal?.aborted || error instanceof TextAnalysisReissueApiError) throw error;

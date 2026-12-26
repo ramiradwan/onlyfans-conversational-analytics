@@ -8,7 +8,6 @@ export type Stores = { inbox: string; findings: string; analytics?: string; retr
 /** The requests that a page repeats at every checkpoint, each with the reason. */
 export const checkpointReads: Record<string, string> = {
   'HEAD /api/v1/startup/readiness': 'Only a request carries the browser’s cookie, which can belong to another session by now.',
-  'GET /api/v1/nlp/paid-insights': 'The program does not push it yet. The commits of the databases it reads could wake a push, and a timer its expiry.',
 };
 
 /** A browser accepts only these codes from a page. It throws on any other one and leaves the connection open. */
@@ -54,6 +53,8 @@ export function programFixture(account: string, binding: string, stores: Stores)
     /** Whether the program can be reached, and whether it answers an attempt without `answer()`. */
     running: true, answers: true,
     publications: undefined as { metrics: string; findings: string } | undefined,
+    /** The markers of what the page reads of the settings and of text analysis, which the program knows once the inbox is open. */
+    storage: { history: 'fixture', vault: null, text_analysis: 'fixture' } as { history: string; vault: string | null; text_analysis?: string },
     socket: () => sockets.at(-1)!,
     receive(type: string, payload: object, correlation_id?: string) {
       program.socket().onmessage?.({ data: JSON.stringify({ type, message_id: crypto.randomUUID(), correlation_id, protocol_version: '2', payload }) });
@@ -67,6 +68,7 @@ export function programFixture(account: string, binding: string, stores: Stores)
     state() {
       program.receive('system.state', { creator_account_id: account, processing_mode: 'realtime', readiness: 'ready',
         updated_at: new Date().toISOString(), detail: null, startup: { binding, ...program.stores, ...program.removals() },
+        ...(program.stores.inbox === 'ready' && { storage: program.storage }),
         ...(program.socket().listed && program.publications && { publications: program.publications }) });
     },
     checkpoint() {

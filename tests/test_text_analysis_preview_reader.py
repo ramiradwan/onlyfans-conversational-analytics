@@ -196,6 +196,99 @@ def test_retention_expiry_never_returns_saved_shown_evidence(shown):
         x.service.read_saved_evidence(policy, x.receipt.contribution_id, reference)
 
 
+@pytest.mark.asyncio
+async def test_a_page_hears_of_a_saved_preview_and_of_its_end(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.api import activation
+    from app.api.endpoints import transport_ws
+    from app.api.security import bridge_binding
+    from app.core.config import settings
+    from app.persistence.database import LocalSQLite
+    from app.persistence.text_analysis_heads import text_analysis_head
+    from app.transport.manager import InMemoryTransportManager
+    from tests.test_websocket_transport import unchanging
+    from tests.wait_support import TEST_WAIT_SECONDS
+
+    x = make_preview_fixture(tmp_path)
+    frames, pages = asyncio.Queue(), []
+
+    async def send(_, kind, payload):
+        await frames.put(payload['storage']['text_analysis'])
+
+    manager = SimpleNamespace(canonical_database=x.repository.database, send_bridge=send,
+                              system_state_payload=lambda _: {}, bridges={})
+    monkeypatch.setattr(transport_ws, 'transport_manager', manager)
+    monkeypatch.setattr(transport_ws, 'connection_runtime_policy', lambda _: x.http_policy())
+    monkeypatch.setattr(transport_ws, 'utc_now', lambda: x.f.clock.now)
+    monkeypatch.setattr(activation, 'require_activated_runtime', lambda: None)
+    monkeypatch.setattr(settings, 'auth_database_path', x.auth.database.path)
+
+    async def connect():
+        identity = x.http_policy().identity
+        socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+        page = SimpleNamespace(websocket=socket, marker=bridge_binding(identity), creator_account_id=ACCOUNT,
+            principal_id=identity.principal_id, connection_id='page', model=None, report=None, listed=0,
+            capabilities=['analytics.heads', 'storage.heads', 'text_analysis.heads'])
+        transport_ws._guard_pairing_reader(socket, page)
+        socket.state.publication_reader = None
+        manager.bridges['page'] = page
+        await InMemoryTransportManager.watch_startup(
+            manager, page, unchanging(inbox='ready', findings='ready', analytics='ready'))
+        pages.append(page.watching)
+
+    def marker():
+        with x.repository.database.read_snapshot() as db:
+            return text_analysis_head(db, x.auth, ACCOUNT, now=x.f.clock.now, services=[False] * 3)
+
+    async def told():
+        """Follow the page to the marker of the current state."""
+        current = await asyncio.to_thread(marker)
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            while await frames.get() != current:
+                pass
+        return current
+
+    def save():
+        prepare_preview(x)
+        binding = x.service.bind_pending(x.service.pending_locators()[0])
+        token = x.service.claim(binding)
+        return x.service.commit(binding, token, accumulated_output(x, binding), validation_wall_clock_ms=30000)
+
+    try:
+        with x.repository.database.transaction() as db:
+            db.execute('UPDATE account_messages SET sent_at=? WHERE creator_account_id=? AND message_id=?',
+                ((x.f.clock.now-timedelta(days=90)+timedelta(seconds=1)).isoformat(), ACCOUNT, 'm-0-1'))
+            advance(db)
+        await connect()
+        markers = [await told()]
+        receipt = await asyncio.to_thread(save)
+        markers.append(await told())
+        # The oldest message reaches its limit, and nothing is committed.
+        x.f.clock.now += timedelta(seconds=2)
+        markers.append(await told())
+        # A page that was away gets the state it missed with its first answer.
+        pages.pop().cancel()
+        with pytest.raises(ValueError):
+            await asyncio.to_thread(x.service.read_saved_view, x.http_policy(), receipt.contribution_id)
+        assert frames.empty()
+        await connect()
+        markers.append(await told())
+        assert len(set(markers)) == 4
+        # One answer opens each store once.
+        read, open_store, opened = manager.bridges['page'].websocket.state.storage_reader, LocalSQLite.connect, []
+        known = await asyncio.to_thread(read)
+        monkeypatch.setattr(LocalSQLite, 'connect', lambda store, **options: (
+            opened.append(store.store_name), open_store(store, **options))[1])
+        assert await asyncio.to_thread(read, known) == known
+        assert sorted(opened) == ['auth', 'canonical']
+    finally:
+        for page in pages:
+            page.cancel()
+        await asyncio.gather(*pages, return_exceptions=True)
+        close_preview_fixture(x)
+
+
 def test_hidden_member_expiry_commits_retirement_without_replenishing_spend(tmp_path):
     x = make_preview_fixture(tmp_path)
     try:

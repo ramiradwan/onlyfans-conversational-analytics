@@ -84,6 +84,33 @@ describe('Licence recovery controls', () => {
     expect(x.api.begin).not.toHaveBeenCalled();
   });
 
+  it('hears of a saved request, also of a change while the connection was lost', async () => {
+    const x = fixture(); render(x.view());
+    const say = (text_analysis: string) => act(async () => x.transport.setSystem({ creator_account_id: 'account-1', processing_mode: 'realtime',
+      readiness: 'ready', updated_at: new Date().toISOString(), detail: null, storage: { history: 'one', vault: null, text_analysis } }));
+    await say('one');
+    x.api.status.mockClear().mockResolvedValue(awaiting);
+    for (let n = 0; n < 3; n++) await say('one');
+    expect(x.api.status).not.toHaveBeenCalled();
+    await say('two');
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeTruthy();
+    await act(async () => x.transport.markDisconnected());
+    x.api.status.mockResolvedValue(adopted);
+    await act(async () => connect(x.transport));
+    expect(screen.getByText('Access is saved on this computer.')).toBeTruthy();
+    expect(x.api.status).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([[404, false], [409, false], [503, true], [null, true]])('after the failure %s asks again: %s', async (status, again) => {
+    vi.useFakeTimers();
+    try {
+      const x = fixture(); x.api.status.mockRejectedValue(new TextAnalysisReissueApiError('unknown', status));
+      render(x.view());
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(x.api.status.mock.calls.length > 1).toBe(again);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('recovers an existing licence through explicit browser and original-request actions', async () => {
     const x = fixture(); render(x.view());
     const begin = await openRecoveryItem();

@@ -614,29 +614,40 @@ it('resync during a held attempt at equal revision rejects the old read', async 
   expect(get.mock.calls.length).toBe(2);
 });
 
-it('applies slow capability replies across equal checkpoints and drains once', async () => {
+it('applies a slow reply across equal markers, and reads again after a change or a failure', async () => {
   const { createCommittedRead } = await import('../src/hooks/useCommittedRead');
   let notify = () => {};
-  let companion = { revision: 1 };
+  let storage = { history: 'one', vault: null, text_analysis: 'one' };
+  const say = async (text_analysis: string) => { storage = { ...storage, text_analysis }; notify(); await Promise.resolve(); };
   const applied = vi.fn();
-  let resolve!: () => void;
-  const read = vi.fn(() => new Promise<() => void>(done => { resolve = () => done(applied); }));
+  let resolve!: () => Promise<void>, reject!: () => Promise<void>;
+  const settle = async (end: () => void) => { end(); for (let n = 0; n < 4; n++) await Promise.resolve(); };
+  const read = vi.fn(() => new Promise<() => void>((done, fail) => {
+    resolve = () => settle(() => done(applied));
+    reject = () => settle(() => fail(new Error('unavailable')));
+  }));
   const entry = createCommittedRead(read, vi.fn(), {
     subscribe(callback) { notify = callback; return () => {}; },
-    getState: () => ({ session: null, connection: 'connected', bindingRevision: 1, companion } as ReturnType<typeof bridgeTransportStore.getState>),
+    getState: () => ({ session: null, connection: 'connected', bindingRevision: 1, storage } as ReturnType<typeof bridgeTransportStore.getState>),
   });
   const stop = entry.subscribe();
   try {
-    for (let i = 1; i <= 6; i++) {
-      companion = { revision: 1 }; notify();
-      companion = { revision: 1 }; notify();
-      resolve(); await Promise.resolve();
-      expect(applied).toHaveBeenCalledTimes(i);
-      expect(read).toHaveBeenCalledTimes(i + 1);
-    }
-    companion = { revision: 2 }; notify();
-    resolve(); await Promise.resolve();
-    expect(applied).toHaveBeenCalledTimes(6);
+    for (let n = 0; n < 6; n++) await say('one');
+    await resolve();
+    for (let n = 0; n < 6; n++) await say('one');
+    expect(applied).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+    await say('two');
+    await say('three');
+    await resolve();
+    expect(applied).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledTimes(3);
+    await reject();
+    await say('three');
+    await resolve();
+    await say('three');
+    expect(applied).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(4);
   } finally { stop(); }
 });
 

@@ -1,4 +1,5 @@
 import { openStream } from '../shared-setup/open-stream.js';
+import { receiveSavedEntry } from '../shared-setup/saved-data-entry.js';
 import limits from '../../shared/desktop-onboarding/wire-limits.json' with { type: 'json' };
 import { ONBOARDING_JSON_BYTES } from '../../shared/onboarding/json.mjs';
 
@@ -30,6 +31,7 @@ export async function setupEvents(request, headers, signal, receive) {
       const budget = event === SCOPED_SETUP_EVENT ? limits.setup_frame_utf8_bytes : ONBOARDING_JSON_BYTES;
       if (dataBytes > budget) throw new Error('invalid_stream');
       if (event === SCOPED_SETUP_EVENT && data) receive(data, event);
+      else if (event === 'saved' && data) receiveSavedEntry(data);
       else if (event === 'setup-end' && data === '{}') throw new Error('stream_expired');
       data = ''; dataBytes = 0; event = '';
     } else if (line.startsWith('data:')) {

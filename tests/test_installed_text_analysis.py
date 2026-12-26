@@ -163,6 +163,7 @@ def test_installed_acquisition_prepares_and_resumes_original_entry(tmp_path, sch
 
     from app.core import customer_release
     from app.persistence.auth import SQLiteAuthenticationStore
+    from app.persistence.text_analysis_heads import text_analysis_head
     from app.provisioning import claim_submission
     from app.security.installation_key import InstallationKeyAuthority
     from app.security.text_analysis_acquisition import PAID_TERMS
@@ -233,8 +234,21 @@ def test_installed_acquisition_prepares_and_resumes_original_entry(tmp_path, sch
         acquisition = installed.acquisition(owner)
         assert acquisition.status(policy, kind) == {'eligible': True, 'reason': None, 'current': None}
         assert owner.acquisition_basis(policy)[0] is None
+
+        def marker(after=0):
+            due = []
+            with owner.pair_owner.canonical_database.read_snapshot() as db:
+                value = text_analysis_head(db, identity.auth, policy.identity.creator_account_id,
+                    now=acquisition.clock() + timedelta(seconds=after), schedule=due.append)
+            return value, due
+
+        before, _ = marker()
         view = acquisition.prepare(policy, kind)
         assert view['state'] == 'awaiting_browser' and view['navigation_available']
+        waiting, due = marker()
+        # The entry ends after 30 minutes without a commit.
+        ended, later = marker(1801)
+        assert len({before, waiting, ended}) == 3 and 0 < due[0] <= 1800 and not later
         original = acquisition.store.get(view['flow_id'])
         assert original.data['expected_scope']['seat_id'] == expected_installation_seat(
             identity.identity.organization_id, identity.identity.installation_id)

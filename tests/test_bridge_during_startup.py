@@ -59,7 +59,7 @@ def connect(socket, *more):
     assert session["type"] == "bridge.session"
     # A page that does not ask for heartbeats refuses a field that it does not know.
     assert session["payload"].get("heartbeat_interval_seconds", "none") == (
-        transport_ws.BRIDGE_HEARTBEAT_SECONDS if more else "none")
+        transport_ws.BRIDGE_HEARTBEAT_SECONDS if "bridge.heartbeat" in more else "none")
     return dict(connection_id=session["payload"]["connection_id"], creator_account_id=DEV_ACCOUNT_ID,
                 bridge_session_id=hello["payload"]["bridge_session_id"])
 
@@ -312,6 +312,18 @@ def test_a_removal_before_the_first_list_leaves_only_the_new_list(inbox, monkeyp
     rows = [{row["conversation_id"] for row in item["conversations"]} for item in lists(frames)]
     assert rows and all("kept" in names and "removed" not in names for names in rows)
     assert states(frames)[-1]["removals"] == removals + 1
+
+
+def test_the_state_of_the_text_analysis_does_not_wait_for_the_analytics(inbox, monkeypatch):
+    monkeypatch.setattr(main, "analytics_source", StartupStore("fixture"))
+    monkeypatch.setattr(main.app.state, "report_clock", None, raising=False)
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket, "storage.heads", "text_analysis.heads")
+        told = until(socket, lambda frame: frame["payload"].get("storage", {}).get("text_analysis"))[-1]
+        assert told["payload"]["startup"]["analytics"] == "starting"
+        # The connection lasts.
+        the_rest(inbox.client, page, socket)
 
 
 def test_an_inbox_that_opens_again_does_not_wait_for_a_running_question(inbox, question):

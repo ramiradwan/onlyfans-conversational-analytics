@@ -1966,7 +1966,10 @@ class InMemoryTransportManager:
             if binding.report:
                 stage = state.findings, removals, getattr(page, "progress_stage", None)
                 delays.append(await binding.report.publish(stage, repair=force))
-            settings_cut = await asyncio.to_thread(storage, known[1]) if storage and state.inbox == "ready" else None
+            settings_cut = None
+            if storage and state.inbox == "ready":
+                settings_cut = await asyncio.to_thread(storage, known[1])
+                delays.append(getattr(page, "storage_delay", None))
             if new or force or (heads, settings_cut) != last_heads:
                 # Other senders repeat this state. Only the watcher changes it, so none can overtake it.
                 binding.startup = dict(state.fields, binding=binding.marker)
@@ -1993,7 +1996,8 @@ class InMemoryTransportManager:
                 with (states.listen(account, changed.set, summary=True) as next_state,
                       model_changes.listen(lambda: binding.model and changed.set()),
                       LocalSQLite.observe_path(page.publication_path, committed) if reader else nullcontext(),
-                      self.canonical_database.observe_commits(committed) if storage else nullcontext()):
+                      self.canonical_database.observe_commits(committed) if storage else nullcontext(),
+                      LocalSQLite.observe_path(settings.auth_database_path, committed) if storage else nullcontext()):
                     changed.set()
                     while True:
                         with suppress(TimeoutError):

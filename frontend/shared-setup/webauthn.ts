@@ -1,7 +1,7 @@
 // eslint-disable-next-line import/extensions -- Runtime .mjs has a matching .d.mts declaration.
 import { parseOnboardingJson } from '../../shared/onboarding/json.mjs';
 import { validateEnrollment } from './generated-enrollment.js';
-import { savedDataEntry } from './saved-data-entry';
+import { invalidateSavedEntry, receiveSavedEntry, savedDataEntry } from './saved-data-entry';
 
 interface RegistrationOptions {
   challenge: string;
@@ -294,6 +294,7 @@ async function readAccessEvents(request: typeof fetch, parent: AbortSignal, rece
         if (line.length > 1024) throw new WebAuthnStatusError('invalid');
         if (!line) {
           if (event === 'access' && data) receive(pushedFrame(data), true);
+          else if (event === 'saved' && data) receiveSavedEntry(data);
           data = ''; event = '';
         } else if (line.startsWith('event:')) event = line.slice(6).trim();
         else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).replace(/^ /u, '');
@@ -466,6 +467,7 @@ export function createWebAuthnApi(options: WebAuthnApiOptions = {}): WebAuthnApi
         }
       }
       if (signal.aborted) return;
+      invalidateSavedEntry();
       if (Date.now() - opened > 60_000) delay = 1000;
       await pause(delay + stagger, signal);
       delay = Math.min(delay * 2, 30_000);

@@ -156,6 +156,15 @@ def available(request: Request, store: SQLiteAuthenticationStore = Depends(authe
         return result
 
 
+def pushed_entry(request: Request, store: SQLiteAuthenticationStore) -> dict[str, bool]:
+    """The answer of `available` for a stream. Where that request is refused, there is nothing to open."""
+    try:
+        require_local_installation(store)
+    except HTTPException:
+        return {"available": False}
+    return available(request, store)
+
+
 @router.post("/login/begin")
 def begin(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store),
           service: WebAuthnService = Depends(webauthn_service)) -> dict[str, object]:

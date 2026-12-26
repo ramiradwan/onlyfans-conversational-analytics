@@ -1,6 +1,6 @@
-import type { BridgeTransportStore } from '../store/transportStore';
+import type { BridgeTransportState, BridgeTransportStore } from '../store/transportStore';
 
-type Transport = Pick<BridgeTransportStore, 'getState'> & Partial<Pick<BridgeTransportStore, 'subscribe'>>;
+type Transport = { getState(): Partial<Pick<BridgeTransportState, 'storage'>> } & Partial<Pick<BridgeTransportStore, 'subscribe'>>;
 
 export function notifyAnalysis() {
   if (!window.BroadcastChannel) return;
@@ -9,8 +9,16 @@ export function notifyAnalysis() {
   channel.close();
 }
 
+/** A missing answer or a fault can pass by itself. A refusal ends with a change that the program announces. */
+function canPass(failure: unknown) {
+  const status = (failure as { status?: unknown } | null)?.status;
+  return typeof status !== 'number' || status < 400 || status >= 500 || [408, 425, 429].includes(status);
+}
+
+/** Reads on return to the page, after an action in another window and when the program says that the state changed. */
 export function followAnalysis(read: () => Promise<void>, blocked: () => boolean, transport?: Transport) {
-  let dirty = false, running = false, stopped = false;
+  let dirty = false, running = false, stopped = false, delay = 1000;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   const drain = async () => {
     if (stopped || running || !dirty || blocked()) return;
     dirty = false;
@@ -21,18 +29,32 @@ export function followAnalysis(read: () => Promise<void>, blocked: () => boolean
   const refresh = () => { dirty = true; void drain(); };
   const channel = window.BroadcastChannel && new window.BroadcastChannel('report-access');
   if (channel) channel.onmessage = refresh;
-  let previous = transport?.getState().companion;
-  const unsubscribe = transport?.subscribe?.(() => {
-    const next = transport.getState().companion;
-    if (previous !== next && next) refresh();
-    previous = next;
-  });
+  let known = transport?.getState().storage?.text_analysis;
+  const changed = (next?: string) => {
+    if (!next || next === known) return;
+    known = next;
+    refresh();
+  };
+  const unsubscribe = transport?.subscribe?.(() => changed(transport.getState().storage?.text_analysis));
   const visible = () => { if (!document.hidden) refresh(); };
   window.addEventListener('focus', refresh);
   window.addEventListener('pageshow', refresh);
   document.addEventListener('visibilitychange', visible);
-  return { refresh, drain, notify: () => channel?.postMessage(null), stop() {
+  /** Reads after a pause, also when an action left its outcome open. */
+  const later = () => {
+    clearTimeout(retry);
+    if (!stopped) retry = setTimeout(refresh, delay + Math.random() * 500);
+    delay = Math.min(delay * 2, 30_000);
+  };
+  return { refresh, drain, changed, later, notify: () => channel?.postMessage(null),
+  /** Every read reports what failed in it, because nothing else announces that a missing answer would come now. */
+  settled(...failures: unknown[]) {
+    if (failures.some(canPass)) return later();
+    clearTimeout(retry);
+    delay = 1000;
+  }, stop() {
     stopped = true;
+    clearTimeout(retry);
     channel?.close();
     unsubscribe?.();
     window.removeEventListener('focus', refresh);

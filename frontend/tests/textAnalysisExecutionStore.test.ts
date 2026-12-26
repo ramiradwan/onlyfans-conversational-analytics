@@ -5,7 +5,7 @@ import viewFixture from '../../shared/nlp/application/v1/fixtures/enrollment-vie
 import retainedFixture from '../../shared/nlp/application/v1/fixtures/client-enrollment-record.json';
 import resultFixture from '../../shared/nlp/application/v1/fixtures/enrollment-result.json';
 import { parseEnrollmentView, textAnalysisDigest, type ClientIntentRecord } from '../src/analytics/textAnalysisContract';
-import type { TextAnalysisApi } from '../src/services/textAnalysisApi';
+import { TextAnalysisApiError, type TextAnalysisApi } from '../src/services/textAnalysisApi';
 import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
 import { createTextAnalysisExecutionStore, type TextAnalysisExecutionStore } from '../src/store/textAnalysisExecutionStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
@@ -129,7 +129,7 @@ describe('durable account processing state', () => {
   });
 });
 
-it('drains a local notice during a read and repairs a lost notice on the next checkpoint', async () => {
+it('drains a local notice during a read and hears of changes, also of one while the connection was lost', async () => {
   const channels: BroadcastChannel[] = [];
   vi.stubGlobal('BroadcastChannel', class {
     constructor() { channels.push(this as unknown as BroadcastChannel); }
@@ -142,13 +142,35 @@ it('drains a local notice during a read and repairs a lost notice on the next ch
   await vi.waitFor(() => expect(store.getState().view?.current.mode_version).toBe(2));
   expect(api.current).toHaveBeenCalledTimes(2);
   setView(view);
-  store.actions.setContext({ ...context(), companion: { creator_account_id: 'example-account', revision: 1,
-    changed_at: '2026-10-25T00:00:00Z' } }, 'creator-ceo', 'example-account');
+  const say = (text_analysis: string, more = {}) => store.actions.setContext({ ...context(),
+    storage: { history: 'one', vault: null, text_analysis }, ...more }, 'creator-ceo', 'example-account');
+  say('one');
   await vi.waitFor(() => expect(store.getState().view?.current.mode_version).toBe(1));
+  for (let n = 0; n < 3; n++) say('one');
+  await ready();
+  expect(api.current).toHaveBeenCalledTimes(3);
+  say('one', { session: null, connection: 'disconnected' });
+  setView({ ...view, current: { ...view.current, state: 'paused', mode_version: 4 } });
+  say('two');
+  await vi.waitFor(() => expect(store.getState().view?.current.mode_version).toBe(4));
+  await ready();
+  expect(api.current).toHaveBeenCalledTimes(4);
   expect(api.command).not.toHaveBeenCalled();
   store.actions.dispose();
   window.dispatchEvent(new Event('pageshow'));
-  expect(api.current).toHaveBeenCalledTimes(3);
+  expect(api.current).toHaveBeenCalledTimes(4);
+});
+
+it.each([[404, false], [409, false], [503, true], [null, true]])('after the failure %s asks again: %s', async (status, again) => {
+  const { api } = fixture(); await ready();
+  api.current.mockRejectedValue(new TextAnalysisApiError('unknown', status));
+  vi.useFakeTimers();
+  try {
+    await store.actions.refresh();
+    api.current.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.current.mock.calls.length > 0).toBe(again);
+  } finally { vi.useRealTimers(); }
 });
 
 it('reads a missing original receipt after loss without repeating the command', async () => {

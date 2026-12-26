@@ -17,16 +17,10 @@ import { thread } from './questionFixture';
  * A new page is covered by its route. A read that it repeats because it failed here needs an answer in `answers`.
  */
 
-const textAnalysis = 'The program does not push the state of text analysis, so its stores read it at every checkpoint.';
 /** The only requests that may repeat, each with the reason. */
 const exceptions: Record<string, string> = {
   ...checkpointReads,
   'invoke desktop_engine_acquisition_status': 'The desktop shell runs this download, and it cannot tell the page.',
-  'POST /api/v1/saved-data/available': 'The stream of the session state pushes this answer without a session. The entry to saved data does not use it yet.',
-  'GET /api/v1/nlp/execution/view': textAnalysis,
-  'GET /api/v1/nlp/client-intents': textAnalysis,
-  'GET /api/v1/nlp/license-reissue': textAnalysis,
-  'GET /api/v1/nlp/previews/saved': textAnalysis,
 };
 
 const account = snapshot.payload.creator_account_id;
@@ -45,6 +39,9 @@ const answers: Record<string, () => object> = {
   'GET /api/v1/nlp/paid-insights': () => ({ schema_version: 'paid-insights-pilot.v1', profile_sha256: 'a'.repeat(64),
     can_process: true, can_preview: false, can_acquire_preview: false, can_purchase: false }),
   'GET /api/v1/nlp/previews/saved': () => ({ items: [], next_after: null }),
+  'GET /api/v1/settings/creator-vault': () => ({ creator_account_id: account,
+    policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, revision: 0 },
+    capabilities: { finite_retention: true, indefinite_retention: false, deletion_scopes: [], unlink_archive_treatments: [], export: true } }),
   'GET /api/v1/desktop/session': () => ({ role: 'desktop', stage: 'runtime', generation, csrf_token: 'A'.repeat(43) }),
   'POST /api/v1/saved-data/available': () => ({ available: true }),
   'POST /api/v1/saved-data/login/begin': () => ({ windows_hello: true }),

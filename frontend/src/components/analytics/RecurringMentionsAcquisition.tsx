@@ -41,8 +41,8 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
       const request = ++sequence.current;
       try {
         const saved = await api.status(kind, controller.signal);
-        if (!controller.signal.aborted && active() && sequence.current === request) { setStatus(saved); setFailed(false); }
-      } catch { if (!controller.signal.aborted && active() && sequence.current === request) setFailed(true); }
+        if (!controller.signal.aborted && active() && sequence.current === request) { setStatus(saved); setFailed(false); watcher.settled(); }
+      } catch (reason) { if (!controller.signal.aborted && active() && sequence.current === request) { setFailed(true); watcher.settled(reason); } }
     };
     const watcher = observer.current = followAnalysis(observe, () => running.current, transport);
     watcher.refresh();
@@ -83,7 +83,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
           adopt(await api.submit(kind, current.flow_id, current.review.review_id, signal));
         }
       }
-    } catch { if (valid()) setFailed(true); }
+    } catch { if (valid()) { setFailed(true); observer.current?.later(); } }
     finally {
       running.current = false;
       if (valid()) { setBusy(false); observer.current?.notify(); void observer.current?.drain(); }
