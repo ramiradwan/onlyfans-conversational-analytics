@@ -789,6 +789,35 @@ _EVIDENCE_TABLES = """account_messages AS m
 _EVIDENCE_TEXT_BOUNDS = "length(m.text)<=? AND length(CAST(m.text AS BLOB))<=?"
 
 
+def first_creator_evidence_location(connection, account_id, locations, budget):
+    """Find the first live creator reply in the supplied order without reading text."""
+    if not locations:
+        return None
+
+    from app.analytics.query_facts import imported_history_kind
+
+    budget.check()
+    placeholders = ','.join('(?,?)' for _ in locations)
+    keys = [(location.conversation_id, location.message_id) for location in locations]
+    # CROSS JOIN keeps the locations as the outer loop. Without it a full page makes the planner
+    # read every message the creator sent.
+    rows = connection.execute(
+        f"""WITH requested(chat,message) AS (VALUES {placeholders})
+            SELECT m.chat_id,m.message_id,m.event_kind_json FROM requested CROSS JOIN {_EVIDENCE_TABLES}
+             WHERE requested.chat=m.chat_id AND requested.message=m.message_id AND m.creator_account_id=?
+               AND m.direction='outbound' AND m.sender_platform_user_id=? {_LIVE_EVIDENCE}""",
+        (*(part for key in keys for part in key), account_id, account_id),
+    )
+    eligible = {(chat, message) for chat, message, kind in rows if imported_history_kind(kind, chat) != 'system'}
+    for key, location in zip(keys, locations, strict=True):
+        if key in eligible:
+            return location
+        # A skipped location still costs the same as a full evidence read.
+        budget.consume(2)
+        budget.check()
+    return None
+
+
 def read_incoming_participant_evidence(connection, account_id, locations, budget):
     """Read a bounded page of live messages from known correspondents in this transaction."""
     return {key: message for key, (message, _) in

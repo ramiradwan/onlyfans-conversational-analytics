@@ -5,7 +5,9 @@ from hashlib import sha256
 from math import isfinite
 from time import monotonic
 
-from app.analytics.canonical_source import UnreadableEvidence, read_transaction_evidence
+from app.analytics.canonical_source import (
+    UnreadableEvidence, first_creator_evidence_location, read_transaction_evidence,
+)
 from app.analytics.errors import InvalidAnalyticsRequest
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
@@ -184,13 +186,12 @@ def _mention(db, source, account, fan, state, hit, now, budget, bindings, *, thr
     bindings.append((reference, location, expiry))
 
     following = {'state': 'not_within' if len(locations) > NEXT_MESSAGE_LIMIT else 'none_yet', 'reference': None}
-    for next_location in locations[1:]:
-        candidate = read_transaction_evidence(
-            db, account, next_location, budget, exclude_system=True, distinguish_unreadable=True)
-        if candidate is not None and candidate.direction == 'outbound' and candidate.sender_id == account:
-            if isinstance(candidate, UnreadableEvidence):
-                following = {'state': 'unreadable', 'reference': None}
-                break
+    next_location = first_creator_evidence_location(db, account, locations[1:], budget)
+    if next_location is not None:
+        candidate = read_transaction_evidence(db, account, next_location, budget, distinguish_unreadable=True)
+        if isinstance(candidate, UnreadableEvidence):
+            following = {'state': 'unreadable', 'reference': None}
+        else:
             next_reference = _reference(candidate, state)
             saved = report.execute(
                 'SELECT source_version FROM nlp_report_sources WHERE account_ref=? AND message_id=? AND conversation_id=?',
@@ -200,7 +201,6 @@ def _mention(db, source, account, fan, state, hit, now, budget, bindings, *, thr
             bindings.append((next_reference, next_location,
                              candidate.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)))
             following = {'state': 'found', 'reference': next_reference}
-            break
     return dict(reference=reference, sent_at=message.sent_at, literal_key=hit['literal_key'], next=following)
 
 

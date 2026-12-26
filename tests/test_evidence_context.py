@@ -22,7 +22,7 @@ from app.models.question_evidence import ReportEvidenceReference
 from tests.test_recurring_report_route import (
     CONVERSATION_SUBJECTS, EVIDENCE, REPORT, SUBJECTS_REQUEST, _pin, report_client,
 )
-from tests.test_report_maintenance import authority_basis, drain, env, maintained  # noqa: F401
+from tests.test_report_maintenance import _measured_sqlite, authority_basis, drain, env, maintained  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier('integration')
 
@@ -416,6 +416,28 @@ def test_context_timestamp_budget_caps_dense_buckets(stored):
         source.evidence_context_locations(
             db, ACCOUNT, LOCATION, 0, 20, budget, cutoff=NOW - timedelta(days=90), now=NOW)
     assert budget.records_examined <= EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+
+
+def test_creator_message_search_reads_only_the_given_locations(stored):
+    from app.analytics.canonical_source import first_creator_evidence_location
+    from app.analytics.evidence_contracts import EvidenceLocation
+
+    locations = [EvidenceLocation(conversation_id=LOCATION.conversation_id, message_id=f'next-{index}')
+                 for index in range(20)]
+    steps = []
+    for added in (range(20), range(20, 1_000)):
+        with stored.database.transaction() as db:
+            for index in added:
+                insert(db, f'next-{index}', NOW.isoformat())
+            db.execute("UPDATE account_messages SET direction='outbound',sender_platform_user_id=? "
+                       "WHERE creator_account_id=? AND message_id LIKE 'next-%'", (ACCOUNT, ACCOUNT))
+        budget = QuestionBudget(QuestionLimits(max_records=100, wall_clock_ms=5_000))
+        with stored.database.read_snapshot() as db:
+            found, count = _measured_sqlite(
+                db, lambda: first_creator_evidence_location(db, ACCOUNT, locations, budget))
+        assert found == locations[0]
+        steps.append(count)
+    assert steps[1] <= 1.25 * steps[0]
 
 
 @pytest.mark.parametrize('replace', [True, False])
