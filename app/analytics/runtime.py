@@ -28,7 +28,6 @@ from app.analytics.nlp_navigation import NavigationRegistry
 from app.core.config import settings
 from app.persistence.projection_activation import ProjectionActivationRepository
 from app.persistence.database import CanonicalSQLite
-from app.security.analysis_authorization import clear_analysis_policies
 
 
 AnalyticsBackend = Literal["memory", "sqlite"]
@@ -225,8 +224,8 @@ def _runtime_for_source_locked(
     def require_analysis_run(account):
         if isinstance(pipeline, LicensedAnalyticsPipeline):
             from app.analytics.licensed_pipeline import _auth_store
-            from app.security.analysis_authorization import require_cached_analysis_run
-            require_cached_analysis_run(_auth_store(str(settings.auth_database_path.resolve())), account)
+            from app.security.analysis_authorization import require_stored_analysis_run
+            require_stored_analysis_run(_auth_store(str(settings.auth_database_path.resolve())), account)
 
     findings = None
     if configuration is not None and configuration.findings is not None:
@@ -527,7 +526,6 @@ def reset_analytics_runtimes() -> None:
         for key, runtime in list(_RUNTIMES.items()):
             if _abort_runtime(runtime):
                 _RUNTIMES.pop(key, None)
-    clear_analysis_policies()
     if _STARTUP_TASK is not None and not _STARTUP_TASK.done():
         _STARTUP_TASK.cancel()
     _STARTUP_TASK = None

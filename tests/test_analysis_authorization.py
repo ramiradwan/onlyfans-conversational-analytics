@@ -10,9 +10,7 @@ from app.persistence.auth import AuthorizedAccountBinding
 from app.security.analysis_authorization import (
     AnalysisReadiness,
     build_current_analysis_policy,
-    clear_analysis_policies,
     current_analysis_readiness,
-    require_cached_analysis_run,
     require_current_analysis_run,
 )
 from app.security.grant_types import ACCOUNT_AUTHORITY_GRANT_TYPES
@@ -136,12 +134,8 @@ class _Database:
         self._rows = rows
 
     @contextmanager
-    def read(self):
+    def read_snapshot(self):
         yield _Connection(self._rows)
-
-    @contextmanager
-    def shared_reads(self):
-        yield
 
 
 class _Store:
@@ -155,13 +149,15 @@ class _Store:
         self.binding = binding or _binding()
         self.reference_ids: list[str] = []
 
-    def authorized_account_bindings(self) -> tuple[AuthorizedAccountBinding, ...]:
+    def authorized_account_bindings(self, *, connection) -> tuple[AuthorizedAccountBinding, ...]:
         return (self.binding,)
 
     def build_runtime_policy_from_grants(
         self,
         identity: AuthContext,
         grant_reference_ids: tuple[str, ...],
+        *,
+        connection,
     ) -> RuntimePolicy:
         assert identity == IDENTITY
         assert grant_reference_ids == GRANTS
@@ -176,15 +172,20 @@ class _Store:
         identity: AuthContext,
         grant_reference_ids: tuple[str, ...],
         capability_reference_id: str,
+        *,
+        connection,
     ) -> RuntimePolicy:
         self.reference_ids.append(capability_reference_id)
         return replace(
-            self.build_runtime_policy_from_grants(identity, grant_reference_ids),
+            self.build_runtime_policy_from_grants(identity, grant_reference_ids, connection=connection),
             commercial_authority=_commercial(reference_id=capability_reference_id),
         )
 
-    def runtime_policy_is_current(self, policy: RuntimePolicy) -> bool:
+    def runtime_policy_is_current_in(self, connection, policy: RuntimePolicy, *, now: datetime) -> bool:
         return True
+
+    def _now(self) -> datetime:
+        return NOW
 
 
 def _row(
@@ -302,41 +303,3 @@ def test_customer_readiness_fails_closed_on_ambiguous_commercial_authority() -> 
     assert current_analysis_readiness(store, IDENTITY) == AnalysisReadiness(
         "unavailable", "blocked"
     )
-
-
-def test_customer_readiness_does_not_create_analysis_admission() -> None:
-    clear_analysis_policies()
-    store = _Store([_row("caplic.unique")])
-    try:
-        assert current_analysis_readiness(store, IDENTITY).analysis_admission == "admitted"
-        with pytest.raises(RuntimeAuthorizationDenied, match="Current analysis admission"):
-            require_cached_analysis_run(store, IDENTITY.creator_account_id)  # type: ignore[arg-type]
-    finally:
-        clear_analysis_policies()
-
-
-@pytest.mark.parametrize("field", [
-    "organization_id", "installation_id", "installation_key_id", "installation_key_jkt",
-])
-def test_stale_admission_cannot_move_to_another_verified_scope(monkeypatch, field):
-    from app.security import analysis_authorization as authorization
-
-    clear_analysis_policies()
-    store = _Store([_row("caplic.unique")])
-    try:
-        admitted = build_current_analysis_policy(store, IDENTITY)
-        replacement = replace(
-            admitted,
-            identity_authority=replace(admitted.identity_authority, **{field: "other-scope"}),
-            commercial_authority=replace(admitted.commercial_authority, **{field: "other-scope"}),
-        )
-        monkeypatch.setattr(store, "runtime_policy_is_current", lambda policy: policy is replacement)
-        # The authority composer may establish another valid installation or key;
-        # that does not transfer an existing analysis admission to it.
-        monkeypatch.setattr(authorization, "_compose_current_analysis_policy", lambda *_: replacement)
-        with pytest.raises(RuntimeAuthorizationDenied, match="scope changed"):
-            require_cached_analysis_run(store, IDENTITY.creator_account_id)
-        with pytest.raises(RuntimeAuthorizationDenied, match="admission is required"):
-            require_cached_analysis_run(store, IDENTITY.creator_account_id)
-    finally:
-        clear_analysis_policies()

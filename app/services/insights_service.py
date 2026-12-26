@@ -693,9 +693,7 @@ async def rebuild_projection(policy):
     import anyio
     from app.core.config import settings
     from app.persistence.auth import SQLiteAuthenticationStore
-    from app.security.analysis_authorization import (
-        creator_rebuild_policy, creator_rebuild_scope, require_cached_analysis_run,
-    )
+    from app.security.analysis_authorization import creator_rebuild_policy, creator_rebuild_scope
     from app.security.runtime_policy import authorized_account, require_role
 
     require_role(policy, "creator")
@@ -703,20 +701,16 @@ async def rebuild_projection(policy):
 
     def authorize():
         store = SQLiteAuthenticationStore(settings.auth_database_path)
-        if policy.signed_object_reference_ids:
-            creator_rebuild_policy(store, policy)
-            return {"rebuild_scope": partial(creator_rebuild_scope, store, policy)}
-        # A legacy session may only use an existing agent admission.
-        require_cached_analysis_run(store, account)
-        return {}
+        creator_rebuild_policy(store, policy)
+        return partial(creator_rebuild_scope, store, policy)
 
-    options = await anyio.to_thread.run_sync(authorize)
+    rebuild_scope = await anyio.to_thread.run_sync(authorize)
     runtime = analytics_runtime()
     if runtime.pipeline.message_analysis is not None:
         # The analysis rows follow the messages by themselves.
         raise ProjectionUnavailable()
     revision = await runtime.scheduler.canonical_revision(account)
-    await runtime.scheduler.schedule(account, revision, retry_failed=True, force=True, **options)
+    await runtime.scheduler.schedule(account, revision, retry_failed=True, force=True, rebuild_scope=rebuild_scope)
 
 
 async def resolve_question_evidence(policy, reference):

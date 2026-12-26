@@ -35,7 +35,7 @@ def test_candidate_build_denies_before_canonical_analysis_work(
         raise RuntimeAuthorizationDenied("Current analysis admission is required")
 
     monkeypatch.setattr(
-        "app.analytics.licensed_pipeline.require_cached_analysis_run",
+        "app.analytics.licensed_pipeline.require_stored_analysis_run",
         deny,
     )
 

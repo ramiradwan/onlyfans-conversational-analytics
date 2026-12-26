@@ -46,7 +46,7 @@ def test_warm_cache_does_not_bypass_analysis_admission(setup, monkeypatch):
     def denied(*args):
         raise RuntimeAuthorizationDenied("Analysis is not authorized")
     monkeypatch.setattr(licensed_pipeline, "_auth_store", lambda _: object())
-    monkeypatch.setattr(licensed_pipeline, "require_cached_analysis_run", denied)
+    monkeypatch.setattr(licensed_pipeline, "require_stored_analysis_run", denied)
     protected = licensed_pipeline.LicensedAnalyticsPipeline(source, projections=stores.projections,
         enrichment=pipeline.enrichment, clock=lambda: NOW)
     with pytest.raises(RuntimeAuthorizationDenied):

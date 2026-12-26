@@ -46,7 +46,6 @@ from app.persistence.contributions import ContributionRepository
 from app.persistence.database import AuthSQLite, LocalSQLite
 from app.persistence.text_analysis_authority import TextAnalysisAuthorityStore
 from app.security import text_analysis_contract
-from app.security.analysis_authorization import clear_analysis_policies
 from app.security.runtime_policy import authorized_account
 from app.services import nlp_dependencies
 from app.services.nlp_dependencies import DependencyService
@@ -138,7 +137,6 @@ class Matrix:
         self.owned = self.previous = self.probe = None
         monkeypatch.setattr(settings, 'identity_binding_source', 'verified_grants')
         monkeypatch.setattr(settings, 'auth_database_path', self.x.auth.database.path)
-        clear_analysis_policies()
 
     def enable(self):
         x = self.x

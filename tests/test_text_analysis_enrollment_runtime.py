@@ -20,7 +20,6 @@ from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionCancelled
 from app.core.config import settings
 from app.models.text_analysis_enrollment import EnrollmentBindingSuperseded
-from app.security.analysis_authorization import clear_analysis_policies
 from app.security.runtime_policy import authorized_account, RuntimeAuthorizationDenied
 from app.services.text_analysis_execution import execution_service
 from tests.continuous_analytics_fixture import ACCOUNT
@@ -119,7 +118,6 @@ def canonical(x):
 def verified_grants(monkeypatch,x):
     monkeypatch.setattr(settings,'identity_binding_source','verified_grants')
     monkeypatch.setattr(settings,'auth_database_path',x.auth.database.path)
-    clear_analysis_policies()
 
 
 @pytest.mark.parametrize('error', [
@@ -422,8 +420,8 @@ def composed(tmp_path, monkeypatch):
     x = make_execution_fixture(tmp_path, 'joint')
     try:
         verified_grants(monkeypatch, x)
-        # Stands in for an agent session that cached a current analysis admission for this account.
-        monkeypatch.setattr(licensed_pipeline, 'require_cached_analysis_run', lambda store, account: None)
+        # Stands in for a stored capability licence, which this fixture doesn't have.
+        monkeypatch.setattr(licensed_pipeline, 'require_stored_analysis_run', lambda store, account: None)
         scheduler = runtime.InProcessProjectionScheduler
 
         def notices_only(pipeline, **options):

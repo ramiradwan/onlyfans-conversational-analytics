@@ -25,7 +25,7 @@ from app.models.knowledge_contributions import record_digest
 from app.models.nlp_observations import ObservationLinksRequest
 from app.persistence.nlp_dependencies import DependencyPersistence
 from app.persistence.retention import CreatorVaultRetention
-from app.security.analysis_authorization import clear_analysis_policies, require_cached_analysis_run
+from app.security.analysis_authorization import require_stored_analysis_run
 from app.security.runtime_policy import RuntimeAuthorizationDenied
 from app.services import insights_service
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, insert_message
@@ -54,7 +54,6 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
     x = make_execution_fixture(tmp_path, kind)
     monkeypatch.setattr(settings, 'identity_binding_source', 'verified_grants')
     monkeypatch.setattr(settings, 'auth_database_path', x.auth.database.path)
-    clear_analysis_policies()
     original_open = x.environment.engine.open
     analyzed = []
     resources = runtime_projections = None
@@ -255,7 +254,6 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
                 try:
                     x.f.stores.projections.close()
                 finally:
-                    clear_analysis_policies()
                     close_execution_fixture(x)
 
 
@@ -274,7 +272,6 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
     x = make_execution_fixture(tmp_path, kind)
     monkeypatch.setattr(settings, 'identity_binding_source', 'verified_grants')
     monkeypatch.setattr(settings, 'auth_database_path', x.auth.database.path)
-    clear_analysis_policies()
     original_open = x.environment.engine.open
     acquisitions = list(x.environment.requests)
     analyzed = []
@@ -330,7 +327,7 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
             assert x.source.full_reads == reads
             assert owned.pipeline.projections.get(ACCOUNT) is None
             with pytest.raises(RuntimeAuthorizationDenied):
-                require_cached_analysis_run(x.auth, ACCOUNT)
+                require_stored_analysis_run(x.auth, ACCOUNT)
             app = FastAPI()
             app.include_router(insights.router)
             with execution_http_client(x, service=service, app=app) as client:
@@ -344,7 +341,7 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
 
                 # Admit one independent graph build. Enrollment never grants this capability.
                 with monkeypatch.context() as allowed:
-                    allowed.setattr('app.analytics.licensed_pipeline.require_cached_analysis_run', lambda *_: None)
+                    allowed.setattr('app.analytics.licensed_pipeline.require_stored_analysis_run', lambda *_: None)
                     await owned.scheduler.schedule(ACCOUNT, x.source.read_identity(ACCOUNT).revision,
                                                    retry_failed=True, force=True)
                     await owned.scheduler.wait(ACCOUNT)
@@ -409,7 +406,6 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
                 await insights_service.fetch_findings(x.http_policy(), request)
             assert await insights_service.active_projection(ACCOUNT) == retained
     finally:
-        clear_analysis_policies()
         close_execution_fixture(x)
 
 
@@ -421,7 +417,6 @@ async def test_runnable_enrollment_and_fresh_resume_refuse_unavailable_local_aut
     x = make_execution_fixture(tmp_path, kind)
     monkeypatch.setattr(settings, 'identity_binding_source', 'verified_grants')
     monkeypatch.setattr(settings, 'auth_database_path', x.auth.database.path)
-    clear_analysis_policies()
     original_open = x.environment.engine.open
     opened, analyzed, denied = [], [], []
 
@@ -570,5 +565,4 @@ async def test_runnable_enrollment_and_fresh_resume_refuse_unavailable_local_aut
                     and error.args == ('text_analysis_locator_stale',) else 'unexpected_failure'))
             assert not owned.findings.observed_failures, failures
     finally:
-        clear_analysis_policies()
         close_execution_fixture(x)

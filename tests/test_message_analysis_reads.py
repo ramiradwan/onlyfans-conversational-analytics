@@ -314,7 +314,8 @@ def test_no_way_in_builds_a_generation_while_the_rows_answer(world, runtime, mon
     """Nor does one look for a generation to build. With the setting off each of these ways builds one."""
     first, built, build = world.accounts[0], [], AnalyticsPipeline._build
     monkeypatch.setattr(AnalyticsPipeline, "_build", lambda self, *args, **options: built.append(args[0]) or build(self, *args, **options))
-    monkeypatch.setattr(analysis_authorization, "require_cached_analysis_run", lambda *_: None)
+    for name in ("creator_rebuild_policy", "require_stored_analysis_run"):
+        monkeypatch.setattr(analysis_authorization, name, lambda *_: None)
     configured = runtime(enabled)
     scheduler, source = configured.scheduler, configured.source
     if enabled:

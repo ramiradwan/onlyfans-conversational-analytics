@@ -12,7 +12,7 @@ from app.persistence import sqlite_api as sqlite3
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.persistence.database import SQLiteConfigurationError
 from app.persistence.migrations import MigrationError
-from app.security.analysis_authorization import require_cached_analysis_run
+from app.security.analysis_authorization import require_stored_analysis_run
 
 
 @lru_cache(maxsize=4)
@@ -21,7 +21,7 @@ def _auth_store(path: str) -> SQLiteAuthenticationStore:
 
 
 class LicensedAnalyticsPipeline(AnalyticsPipeline):
-    """Require a revalidated admitted policy before any new candidate build."""
+    """Require the account's stored analysis authority before any new candidate build."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -30,7 +30,7 @@ class LicensedAnalyticsPipeline(AnalyticsPipeline):
 
     def build_candidate(self, creator_account_id: str, **kwargs):
         store = _auth_store(str(settings.auth_database_path.resolve()))
-        require_cached_analysis_run(store, creator_account_id)
+        require_stored_analysis_run(store, creator_account_id)
         return super().build_candidate(creator_account_id, **kwargs)
 
     def open_publication_epoch(

@@ -1298,11 +1298,13 @@ class SQLiteAuthenticationStore:
             row = db.execute("SELECT rowid,principal_id,revoked_at FROM bridge_sessions ORDER BY rowid DESC LIMIT 1").fetchone()
             return (row[0], row[2]) if row and row[1] == principal else None
 
-    def bridge_session_is_current(self, policy: RuntimePolicy) -> bool:
+    def bridge_session_is_current(
+        self, policy: RuntimePolicy, *, connection: sqlite3.Connection | None = None
+    ) -> bool:
         """Read a durable session without minting or replaying any credential."""
         if policy.identity is None or policy.identity.session_id is None:
             return False
-        with self.database.transaction() as connection:
+        with nullcontext(connection) if connection is not None else self.database.transaction() as connection:
             try:
                 row = self._require_session_current(connection, policy.identity.session_id, self._now())
             except AuthenticationStateError:
@@ -3006,9 +3008,11 @@ class SQLiteAuthenticationStore:
         identity: AuthContext,
         grant_reference_ids: tuple[str, ...],
         capability_reference_id: str,
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> RuntimePolicy:
-        policy = self.build_runtime_policy_from_grants(identity, grant_reference_ids)
-        with self.database.read() as connection:
+        policy = self.build_runtime_policy_from_grants(identity, grant_reference_ids, connection=connection)
+        with nullcontext(connection) if connection is not None else self.database.read() as connection:
             row = connection.execute(
                 "SELECT * FROM capability_license_references WHERE reference_id = ?",
                 (capability_reference_id,),
@@ -4697,7 +4701,7 @@ class SQLiteAuthenticationStore:
             self._increment_authorization_epoch(connection)
 
     def authorized_account_bindings(
-        self,
+        self, *, connection: sqlite3.Connection | None = None
     ) -> tuple[AuthorizedAccountBinding, ...]:
         """Return every authorized account binding, revoked ones included.
 
@@ -4706,7 +4710,7 @@ class SQLiteAuthenticationStore:
         predicates rather than treating this collection as an allowlist.
         """
 
-        with self.database.read() as connection:
+        with nullcontext(connection) if connection is not None else self.database.read() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM authorized_account_bindings

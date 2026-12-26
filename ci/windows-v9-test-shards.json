@@ -99,6 +99,7 @@
     "tests/test_agent_configuration.py": 1,
     "tests/test_agent_qualification_evidence.py": 5,
     "tests/test_agent_quick_reconnect.py": 2,
+    "tests/test_analysis_admission_from_store.py": 7,
     "tests/test_analysis_authorization.py": 6,
     "tests/test_analysis_facts.py": 8,
     "tests/test_analysis_restart_offline.py": 8,
@@ -693,11 +694,11 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "66bd01250bab9b8192f8edab0c26b798ff8dfbdd8b7bcb4b8e31ac7d7e2182f9",
+    "inventory_sha256": "4b09eadd1fe81e1a1e3f466be66040f74834bbb10ac3fd64783aba1e2fd9bfd1",
     "changes": {
       "full": {
         "added": [
-          "tests/test_trusted_extensions.py"
+          "tests/test_analysis_admission_from_store.py"
         ],
         "removed": [],
         "modeled_load": {
@@ -706,8 +707,8 @@
           "3": 4553,
           "4": 2219,
           "5": 1304,
-          "6": 1378,
-          "7": 1026,
+          "6": 1373,
+          "7": 1056,
           "8": 1379
         }
       },

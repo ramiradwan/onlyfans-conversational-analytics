@@ -47,7 +47,7 @@ async def configured(tmp_path, monkeypatch, *, hook=None, setup=None):
     x = make_execution_fixture(tmp_path, 'split')
     try:
         verified_grants(monkeypatch, x)
-        monkeypatch.setattr(licensed_pipeline, 'require_cached_analysis_run', lambda store, account: None)
+        monkeypatch.setattr(licensed_pipeline, 'require_stored_analysis_run', lambda store, account: None)
         x.service.command(x.http_policy(), command(x))
         e = x.environment
         if setup:

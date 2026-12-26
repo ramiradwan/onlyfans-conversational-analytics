@@ -42,6 +42,8 @@ After restart, preparation can use the startup binding for the verified active g
 
 The interval is an approximate retry cadence, not a promise that a rebuild finishes within 30 seconds. Canonical checks and full generation work can take longer on large accounts. Failed authorization produces an unavailable or failed analysis state, not an unlicensed rebuild.
 
+Each new analysis reads its admission from the local authorization store in one snapshot: an unlocked desktop, the account's current binding and grants, and exactly one matching capability licence. Nothing is remembered from an earlier answer. Stored messages are therefore analyzed after a restart without a connected extension, and another session that starts or ends refuses nothing. A change that lands while an answer is read counts from the next one. A locked desktop, a withdrawn or expired grant and a withdrawn binding refuse the next analysis. The periodic check asks again, so analysis continues once the authority is current.
+
 ## Verification and measurement
 
 Run the focused tests and the [analytics regression baseline](qualification.md):
