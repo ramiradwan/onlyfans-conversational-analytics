@@ -530,6 +530,10 @@ async def _serve(channel, pin, *, signing_startup=None):
                         result = await browser.capabilities(value["params"])
                     elif value["method"] == "agent.browser-task.waiting":
                         result = await browser.waiting(value["params"])
+                    elif value["method"] in {"capture.state.report", "history.check.begin"}:
+                        result = await transport_manager.canonical_database.writer.run(
+                            rpc.call, value["method"], value["params"]
+                        )
                     else:
                         result = await asyncio.to_thread(
                             rpc.call, value["method"], value["params"]

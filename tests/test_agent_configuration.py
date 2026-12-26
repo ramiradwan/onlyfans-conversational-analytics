@@ -56,6 +56,13 @@ def agent_handshake(socket, hello: dict | None = None) -> tuple[dict, dict]:
     return hello, session
 
 
+def publish_a_change():
+    asyncio.run(transport_manager.change_history_settings(
+        DEV_ACCOUNT_ID, expected_revision=0, choose=lambda current: {**current, "desired_state": "paused"}
+    ))
+    return transport_manager.required_config_document(DEV_ACCOUNT_ID)
+
+
 def bind_report(
     report: dict,
     session: dict,
@@ -89,17 +96,15 @@ def test_repository_seals_each_monotonic_revision_against_mutation() -> None:
             }
         ],
     }
-    published = asyncio.run(
-        authority.publish(
-            DEV_ACCOUNT_ID,
-            capture_policy=capture_policy,
-            command_policy={
-                "allowed_actions": [],
-                "max_text_length": 500,
-                "require_idempotency": True,
-            },
-            issued_at=datetime(2026, 7, 18, 12, 0, tzinfo=timezone.utc),
-        )
+    published = authority.publish(
+        DEV_ACCOUNT_ID,
+        capture_policy=capture_policy,
+        command_policy={
+            "allowed_actions": [],
+            "max_text_length": 500,
+            "require_idempotency": True,
+        },
+        issued_at=datetime(2026, 7, 18, 12, 0, tzinfo=timezone.utc),
     )
     assert published.config_revision == PUBLISHED_CONFIG_REVISION
 
@@ -156,25 +161,23 @@ def test_no_account_is_derived_from_installation_identity(
 def test_publish_rejects_message_capture_without_chat_dependency() -> None:
     authority = AgentConfigurationAuthority(InMemoryAgentConfigRepository())
     with pytest.raises(ValueError, match="requires enabled chat capture"):
-        asyncio.run(
-            authority.publish(
-                DEV_ACCOUNT_ID,
-                capture_policy={
-                    "observation_interval_seconds": 60,
-                    "rules": [
-                        {
-                            "resource": "messages",
-                            "url_pattern": "/api2/v2/chats/*/messages",
-                            "enabled": True,
-                        }
-                    ],
-                },
-                command_policy={
-                    "allowed_actions": [],
-                    "max_text_length": 500,
-                    "require_idempotency": True,
-                },
-            )
+        authority.publish(
+            DEV_ACCOUNT_ID,
+            capture_policy={
+                "observation_interval_seconds": 60,
+                "rules": [
+                    {
+                        "resource": "messages",
+                        "url_pattern": "/api2/v2/chats/*/messages",
+                        "enabled": True,
+                    }
+                ],
+            },
+            command_policy={
+                "allowed_actions": [],
+                "max_text_length": 500,
+                "require_idempotency": True,
+            },
         )
 
 
@@ -183,31 +186,7 @@ def test_publish_signals_connected_agent_and_new_session_self_heals_loss() -> No
     with client.websocket_connect("/__test__/agent-protocol") as agent:
         _, session = agent_handshake(agent)
         assert session["payload"]["required_config_revision"] == BOOTSTRAP_CONFIG_REVISION
-        published = asyncio.run(
-            transport_manager.publish_config(
-                DEV_ACCOUNT_ID,
-                capture_policy={
-                    "observation_interval_seconds": 60,
-                    "rules": [
-                        {
-                            "resource": "chats",
-                            "url_pattern": "/api2/v2/chats",
-                            "enabled": True,
-                        },
-                        {
-                            "resource": "messages",
-                            "url_pattern": "/api2/v2/chats/*/messages",
-                            "enabled": True,
-                        }
-                    ],
-                },
-                command_policy={
-                    "allowed_actions": ["message.send"],
-                    "max_text_length": 800,
-                    "require_idempotency": True,
-                },
-            )
-        )
+        published = publish_a_change()
         available = agent.receive_json()
         assert available["type"] == "config.available"
         assert available["payload"]["required_config_revision"] == PUBLISHED_CONFIG_REVISION
@@ -240,26 +219,7 @@ def test_config_drift_stays_degraded_for_stale_report_and_clears_on_confirmation
             assert connected["type"] == "agent.state"
             assert connected["payload"]["degraded_reason"] is None
 
-            published = asyncio.run(
-                transport_manager.publish_config(
-                    DEV_ACCOUNT_ID,
-                    capture_policy={
-                        "observation_interval_seconds": 90,
-                        "rules": [
-                            {
-                                "resource": "chats",
-                                "url_pattern": "/api2/v2/chats",
-                                "enabled": True,
-                            }
-                        ],
-                    },
-                    command_policy={
-                        "allowed_actions": [],
-                        "max_text_length": 250,
-                        "require_idempotency": True,
-                    },
-                )
-            )
+            published = publish_a_change()
             drift = bridge.receive_json()
             assert drift["payload"]["required_config_revision"] == PUBLISHED_CONFIG_REVISION
             assert drift["payload"]["applied_config_revision"] == BOOTSTRAP_CONFIG_REVISION

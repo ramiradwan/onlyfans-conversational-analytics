@@ -495,21 +495,17 @@ def test_history_config_ack_is_reconciled_after_bind_and_on_heartbeat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     account_id = DEV_ACCOUNT_ID
-    settings_record = transport_manager.history.update_history_settings(
-        account_id,
-        expected_revision=0,
-        values={
-            "consent_policy_version": "history-consent-v1",
-            "consent_revision": "consent-1",
-            "authorized_platform_creator_id": settings.development_platform_creator_id,
-            "desired_state": "running",
-            "recent_window_days": 30,
-            "page_size": 100,
-            "pages_per_wake": 2,
-            "request_interval_ms": 500,
-            "retry_limit": 3,
-        },
-    )
+    running = {
+        "consent_policy_version": "history-consent-v1",
+        "consent_revision": "consent-1",
+        "authorized_platform_creator_id": settings.development_platform_creator_id,
+        "desired_state": "running",
+        "recent_window_days": 30,
+        "page_size": 100,
+        "pages_per_wake": 2,
+        "request_interval_ms": 500,
+        "retry_limit": 3,
+    }
     sent = asyncio.Event()
 
     async def signal(account: str) -> bool:
@@ -535,46 +531,19 @@ def test_history_config_ack_is_reconciled_after_bind_and_on_heartbeat(
         )
         transport_manager.active_agents[account_id] = lease
         try:
-            document = await transport_manager.publish_history_settings(
-                account_id, settings_record
+            effective = await transport_manager.change_history_settings(
+                account_id, expected_revision=0, choose=lambda _: running
             )
             assert sent.is_set()
-            assert document.config_revision == PUBLISHED_CONFIG_REVISION
-            effective = transport_manager.history.history_settings(account_id)
+            assert effective["required_config_revision"] == PUBLISHED_CONFIG_REVISION
             assert effective["effective_settings_revision"] == 1
 
-            transport_manager.history.update_history_settings(
-                account_id,
-                expected_revision=1,
-                values={
-                    **settings_record,
-                    "desired_state": "paused",
-                },
+            paused = await transport_manager.change_history_settings(
+                account_id, expected_revision=1, choose=lambda current: {**current, "desired_state": "paused"}
             )
-            current = transport_manager.required_config_document(account_id)
-            heartbeat_document = await transport_manager.publish_config(
-                account_id,
-                capture_policy=current.capture_policy.model_dump(mode="json"),
-                command_policy=current.command_policy.model_dump(mode="json"),
-                history_acquisition={
-                    "enabled": False,
-                    "consent_revision": "consent-1",
-                    "authorized_platform_creator_id": settings.development_platform_creator_id,
-                    "recent_window_days": 30,
-                    "page_size": 100,
-                    "pages_per_wake": 2,
-                    "request_interval_ms": 500,
-                    "retry_limit": 3,
-                },
-                signal_available=False,
-            )
-            transport_manager.history.bind_history_config(
-                account_id,
-                settings_revision=2,
-                config_revision=heartbeat_document.config_revision,
-            )
+            assert paused["effective_settings_revision"] == 1
             await transport_manager.heartbeat(
-                lease, heartbeat_document.config_revision, now=now
+                lease, paused["required_config_revision"], now=now
             )
             effective = transport_manager.history.history_settings(account_id)
             assert effective["effective_settings_revision"] == 2

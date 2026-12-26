@@ -99,6 +99,22 @@ def pytest_report_header(config):
     return None
 
 
+def pytest_collection_finish():
+    from tests import loop_writes
+
+    loop_writes.install()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown():
+    from tests import loop_writes
+
+    result = yield
+    found = loop_writes.take()
+    assert not found, f"{found}\nSee tests/loop_writes.py."
+    return result
+
+
 @pytest.fixture
 def _collect_test_resource_cycles():
     """Collect released resource owners before fixture setup."""

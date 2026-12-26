@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -55,22 +54,20 @@ def test_history_revocation_keeps_platform_pin_for_passive_capture() -> None:
     configured = authority(repository)
     current = configured.required_document(ACCOUNT_ID)
 
-    published = asyncio.run(
-        configured.publish(
-            ACCOUNT_ID,
-            capture_policy=current.capture_policy.model_dump(mode="json"),
-            command_policy=current.command_policy.model_dump(mode="json"),
-            history_acquisition={
-                "enabled": False,
-                "consent_revision": None,
-                "authorized_platform_creator_id": None,
-                "recent_window_days": 30,
-                "page_size": 100,
-                "pages_per_wake": 2,
-                "request_interval_ms": 500,
-                "retry_limit": 3,
-            },
-        )
+    published = configured.publish(
+        ACCOUNT_ID,
+        capture_policy=current.capture_policy.model_dump(mode="json"),
+        command_policy=current.command_policy.model_dump(mode="json"),
+        history_acquisition={
+            "enabled": False,
+            "consent_revision": None,
+            "authorized_platform_creator_id": None,
+            "recent_window_days": 30,
+            "page_size": 100,
+            "pages_per_wake": 2,
+            "request_interval_ms": 500,
+            "retry_limit": 3,
+        },
     )
 
     assert published.config_revision == "config-12"
@@ -88,22 +85,20 @@ def test_history_identity_must_match_durable_platform_binding() -> None:
         ValueError,
         match="History platform identity disagrees with durable account authorization",
     ):
-        asyncio.run(
-            configured.publish(
-                ACCOUNT_ID,
-                capture_policy=current.capture_policy.model_dump(mode="json"),
-                command_policy=current.command_policy.model_dump(mode="json"),
-                history_acquisition={
-                    "enabled": True,
-                    "consent_revision": "consent-a",
-                    "authorized_platform_creator_id": "platform-creator-b",
-                    "recent_window_days": 30,
-                    "page_size": 100,
-                    "pages_per_wake": 2,
-                    "request_interval_ms": 500,
-                    "retry_limit": 3,
-                },
-            )
+        configured.publish(
+            ACCOUNT_ID,
+            capture_policy=current.capture_policy.model_dump(mode="json"),
+            command_policy=current.command_policy.model_dump(mode="json"),
+            history_acquisition={
+                "enabled": True,
+                "consent_revision": "consent-a",
+                "authorized_platform_creator_id": "platform-creator-b",
+                "recent_window_days": 30,
+                "page_size": 100,
+                "pages_per_wake": 2,
+                "request_interval_ms": 500,
+                "retry_limit": 3,
+            },
         )
 
 

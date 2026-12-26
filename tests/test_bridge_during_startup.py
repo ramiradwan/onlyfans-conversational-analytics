@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from contextlib import ExitStack
 from functools import partial
+from itertools import dropwhile
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -324,8 +325,12 @@ def test_a_removal_that_nobody_reports_brings_its_state_and_one_list(inbox, remo
         frames = until(socket, lambda frame: frame["type"] == "state.snapshot") + the_rest(inbox.client, page, socket)
     assert frames[0]["type"] == "system.state"
     assert len(lists(frames)) == 1
-    # Each frame tells on its own which chat lost messages.
-    for item in states(frames) + lists(frames):
+    told = [item for frame in frames for item in states([frame]) + lists([frame])]
+    # The state of the analysis can change right before the removal, and that frame still tells the old count.
+    after = list(dropwhile(lambda item: item["removals"] == removals, told))
+    assert after[0] in states(frames) and lists(frames)[0] in after
+    # Each frame since then tells on its own which chat lost messages.
+    for item in after:
         assert (item["removals"], item["removed"][name], item["removed_since"] <= removals) == (removals + 1, removals + 1, True)
 
 

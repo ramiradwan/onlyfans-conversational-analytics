@@ -202,24 +202,11 @@ def get_creator_vault_status(
     return _status(policy.identity.creator_account_id)
 
 
-@router.post("/commands", response_model=VaultCommandResponse)
-async def apply_creator_vault_command(
-    request: Request,
-    command: VaultCommandRequest,
-    response: Response,
-    policy: RuntimePolicy = Depends(get_authenticated_runtime_policy),
-    csrf: str | None = Header(None, alias="X-CSRF-Token"),
-) -> VaultCommandResponse:
-    require_creator(policy)
-    verify_same_origin(request)
-    verify_csrf_token(policy, csrf)
-    assert policy.identity is not None
-    account_id = policy.identity.creator_account_id
+def _apply_command(account_id: str, command: VaultCommandRequest) -> tuple[int | None, str | None]:
+    """Store one command, and return its deletion revision and the operation that a full removal has opened."""
     retention = _retention()
-    operations = _deletions()
     deletion_revision: int | None = None
-    deletion_operation: ManagedDeletionOperation | None = None
-    unlink_treatment: UnlinkArchiveTreatment | None = None
+    operation_id: str | None = None
     action_ref = f"creator-control:{command.action}:{uuid4()}"
 
     try:
@@ -270,9 +257,6 @@ async def apply_creator_vault_command(
             deletion_revision = retention.delete_all(
                 account_id, provenance=f"creator_delete:{operation_id}"
             )
-            deletion_operation = await _finish_deletion(
-                account_id, operation_id, operations
-            )
         else:
             _reject_unexpected(command, allow_unlink_treatment=True)
             if command.unlink_archive_treatment is None:
@@ -280,25 +264,41 @@ async def apply_creator_vault_command(
                     status_code=422,
                     detail="unlink_archive_treatment is required for unlink",
                 )
-            unlink_treatment = command.unlink_archive_treatment
-            if unlink_treatment == "preserve":
+            if command.unlink_archive_treatment == "preserve":
                 retention.unlink(account_id, preserve_archive=True)
             else:
                 operation_id = str(uuid4())
                 deletion_revision = retention.delete_all(
                     account_id, provenance=f"unlink_delete:{operation_id}"
                 )
-                deletion_operation = await _finish_deletion(
-                    account_id, operation_id, operations
-                )
     except RetentionPolicyError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     finally:
         from app.analytics.runtime import invalidate_question_sources
         invalidate_question_sources(account_id)
+    return deletion_revision, operation_id
 
-    if command.action in {"delete_message", "delete_conversation", "delete_participant"}:
-        await _finish_deletion(account_id, None, operations)
+
+@router.post("/commands", response_model=VaultCommandResponse)
+async def apply_creator_vault_command(
+    request: Request,
+    command: VaultCommandRequest,
+    response: Response,
+    policy: RuntimePolicy = Depends(get_authenticated_runtime_policy),
+    csrf: str | None = Header(None, alias="X-CSRF-Token"),
+) -> VaultCommandResponse:
+    require_creator(policy)
+    verify_same_origin(request)
+    verify_csrf_token(policy, csrf)
+    assert policy.identity is not None
+    account_id = policy.identity.creator_account_id
+    writer = transport_manager.canonical_database.writer
+    deletion_operation: ManagedDeletionOperation | None = None
+    deletion_revision, operation_id = await writer.run(_apply_command, account_id, command)
+    if operation_id is not None:
+        deletion_operation = await _finish_deletion(account_id, operation_id, _deletions())
+    elif command.action in {"delete_message", "delete_conversation", "delete_participant"}:
+        await _finish_deletion(account_id, None, _deletions())
     elif command.action in {"enable_finite", "enable_indefinite", "disable"}:
         # A policy can remove messages, and it closes the inbox while an earlier removal waits for its replay.
         transport_manager.schedule_projection(account_id)
@@ -306,12 +306,12 @@ async def apply_creator_vault_command(
     response.headers["Cache-Control"] = "no-store"
     return VaultCommandResponse(
         action=command.action,
-        status=_status(account_id),
+        status=await writer.run(_status, account_id),
         deletion_revision=deletion_revision,
         deletion_operation=(
             None if deletion_operation is None else _operation_response(deletion_operation)
         ),
-        unlink_archive_treatment=unlink_treatment,
+        unlink_archive_treatment=command.unlink_archive_treatment,
     )
 
 
@@ -332,7 +332,7 @@ async def retry_creator_vault_deletion(
     assert policy.identity is not None
     account_id = policy.identity.creator_account_id
     operations = _deletions()
-    operation = operations.get(account_id, operation_id)
+    operation = await transport_manager.canonical_database.writer.run(operations.get, account_id, operation_id)
     if operation is None:
         raise HTTPException(status_code=404, detail="deletion_operation_not_found")
     if operation.status != "complete":

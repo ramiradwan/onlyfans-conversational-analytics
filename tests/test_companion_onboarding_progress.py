@@ -334,7 +334,9 @@ def test_fence_loss_in_configuration_transaction_rejects_proof(tmp_path, monkeyp
     validate = store._require_companion_session_current
     def invalidate(*args):
         result = validate(*args)
-        manager.active_agents.pop(binding.creator_account_id, None)
+        # The report is stored, and the milestone's transaction checks the session again.
+        if lease.applied_config_revision == document.config_revision:
+            manager.active_agents.pop(binding.creator_account_id, None)
         return result
     monkeypatch.setattr(store, "_require_companion_session_current", invalidate)
     asyncio.run(manager.record_config_applied(lease, _config_applied(lease, document.config_revision, document.digest)))
@@ -389,11 +391,10 @@ def test_echo_behind_the_required_revision_does_not_queue_readiness(
     applied = manager.required_config_document(binding.creator_account_id)
 
     async def reconnect():
-        required = await manager.publish_config(
+        required = manager.config_authority.publish(
             binding.creator_account_id,
             capture_policy=applied.capture_policy.model_dump(mode="json"),
             command_policy=applied.command_policy.model_dump(mode="json"),
-            signal_available=False,
         )
         lease = await _bind(manager, socket, binding, applied.config_revision)
         await manager.heartbeat(lease, applied.config_revision)

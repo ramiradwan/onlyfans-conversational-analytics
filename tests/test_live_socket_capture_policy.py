@@ -83,10 +83,10 @@ def seed_history_copy(repositories, monkeypatch, *, values=None):
         seed(repositories.configuration)
         manager = InMemoryTransportManager(repositories)
         manager.config_authority = authority(repositories.configuration)
-        row = repositories.history.update_history_settings(
-            ACCOUNT, expected_revision=0, values=history_values() if values is None else values,
-        )
-        document = asyncio.run(manager.publish_history_settings(ACCOUNT, row))
+        asyncio.run(manager.change_history_settings(
+            ACCOUNT, expected_revision=0, choose=lambda _: history_values() if values is None else values,
+        ))
+        document = manager.required_config_document(ACCOUNT)
     return document
 
 
@@ -226,11 +226,11 @@ def test_t4_effective_history_survives_upgrade(tmp_path, monkeypatch):
     })
     assert "configuration=aligned" in manager.system_state_payload(ACCOUNT)["detail"]
     manager.active_agents.clear()
-    row = history.update_history_settings(
+    asyncio.run(manager.change_history_settings(
         ACCOUNT, expected_revision=before["settings_revision"],
-        values={**history_values(), "desired_state": "paused"},
-    )
-    later = asyncio.run(manager.publish_history_settings(ACCOUNT, row))
+        choose=lambda _: {**history_values(), "desired_state": "paused"},
+    ))
+    later = manager.required_config_document(ACCOUNT)
     assert_paths(later)
     applied = history.mark_history_config_applied(ACCOUNT, later.config_revision)
     assert applied["effective_state"] == "paused"

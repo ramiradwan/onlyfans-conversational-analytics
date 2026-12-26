@@ -160,7 +160,7 @@ async def test_configuration_and_commands_survive_fresh_repository_connections(
     configuration = AgentConfigurationAuthority(first.configuration)
     installation_id = uuid4()
     configuration.bind_installation(ACCOUNT_ID, installation_id, BOOTSTRAP_CONFIG_REVISION)
-    published = await configuration.publish(
+    published = configuration.publish(
         ACCOUNT_ID,
         capture_policy=CAPTURE_POLICY,
         command_policy={

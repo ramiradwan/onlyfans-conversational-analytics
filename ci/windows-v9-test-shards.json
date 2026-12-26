@@ -314,6 +314,7 @@
     "tests/test_licensed_analytics_pipeline.py": 3,
     "tests/test_live_socket_capture_policy.py": 4,
     "tests/test_local_database_encryption.py": 8,
+    "tests/test_loop_writes.py": 7,
     "tests/test_lost_enrollment_evidence.py": 8,
     "tests/test_managed_recovery_publication.py": 2,
     "tests/test_message_analysis.py": 7,
@@ -487,6 +488,7 @@
     "tests/test_startup_maintenance.py": 8,
     "tests/test_startup_review_regressions.py": 5,
     "tests/test_startup_state.py": 7,
+    "tests/test_store_writer.py": 7,
     "tests/test_streamed_conversation_pending.py": 1,
     "tests/test_targeted_visibility_benchmark.py": 5,
     "tests/test_text_analysis_acquisition.py": 3,
@@ -689,21 +691,22 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "08d3fe2c23b173155afd4ee3e9a1e994156c9ff20116d420cc3f99a55c99d16b",
+    "inventory_sha256": "18a22f6342048c6ae5c303a23f409e98d178935f0532a6cb7101e83b9ba3ba60",
     "changes": {
       "full": {
         "added": [
-          "tests/test_startup_state.py"
+          "tests/test_loop_writes.py",
+          "tests/test_store_writer.py"
         ],
         "removed": [],
         "modeled_load": {
           "1": 1349,
           "2": 3046,
-          "3": 4537,
+          "3": 4542,
           "4": 2215,
           "5": 1304,
           "6": 1372,
-          "7": 966,
+          "7": 997,
           "8": 1376
         }
       },

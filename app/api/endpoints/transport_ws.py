@@ -46,7 +46,6 @@ from app.transport.manager import (
     BridgeBinding,
     InMemoryTransportManager,
     ProgressStream,
-    agent_authorization,
     frame_text,
     utc_now,
 )
@@ -214,30 +213,41 @@ async def _handle_agent_message(websocket: WebSocket, lease: AgentLease, message
         return False
 
     matches, detail = _identity_matches_agent(message, lease)
-    if not matches or not transport_manager.is_current_fence(lease):
-        stale_fence = "fenc" in detail or not transport_manager.is_current_fence(lease)
-        if message.type in {"ingest.snapshot", "ingest.delta"} and stale_fence:
-            await _invalid_ingest(
-                websocket,
-                lease,
-                {
-                    "message_id": str(message.message_id),
-                    "payload": message.payload.model_dump(mode="json"),
-                },
-                code="stale_fence",
-                detail="The Agent connection no longer owns the active fencing token",
-            )
-            return True
-        await _protocol_error(
+    if matches and transport_manager.is_current_fence(lease):
+        try:
+            return await _take_agent_message(websocket, lease, message)
+        except AuthorizationError:
+            # The lease ended while the message waited for its turn.
+            pass
+    if message.type in {"ingest.snapshot", "ingest.delta"} and (
+        "fenc" in detail or not transport_manager.is_current_fence(lease)
+    ):
+        await _invalid_ingest(
             websocket,
-            "agent",
-            code="identity_conflict",
-            related_message_id=message.message_id,
-            detail=detail or "The Agent connection has been superseded",
-            fatal=True,
+            lease,
+            {
+                "message_id": str(message.message_id),
+                "payload": message.payload.model_dump(mode="json"),
+            },
+            code="stale_fence",
+            detail="The Agent connection no longer owns the active fencing token",
         )
+        return True
+    if lease.connection_id not in transport_manager.agent_connections:
+        # The lease has expired. Without an error the extension connects again.
         return False
+    await _protocol_error(
+        websocket,
+        "agent",
+        code="identity_conflict",
+        related_message_id=message.message_id,
+        detail=detail or "The Agent connection has been superseded",
+        fatal=True,
+    )
+    return False
 
+
+async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: Any) -> bool:
     if message.type == "agent.heartbeat":
         await transport_manager.heartbeat(lease, message.payload.applied_config_revision)
         return True
@@ -261,11 +271,9 @@ async def _handle_agent_message(websocket: WebSocket, lease: AgentLease, message
         return True
 
     if message.type in {"ingest.snapshot", "ingest.delta"}:
+        ingest = transport_manager.ingest_snapshot if message.type == "ingest.snapshot" else transport_manager.ingest_delta
         try:
-            if message.type == "ingest.snapshot":
-                outcome = transport_manager.ingest_snapshot(lease, message.payload)
-            else:
-                outcome = transport_manager.ingest_delta(lease, message.payload)
+            outcome = await transport_manager.canonical_database.writer.run(ingest, lease, message.payload)
         except (InvariantViolation, sqlite3.IntegrityError, ValueError) as error:
             await _invalid_ingest(
                 websocket,
@@ -274,7 +282,7 @@ async def _handle_agent_message(websocket: WebSocket, lease: AgentLease, message
                     "message_id": str(message.message_id),
                     "payload": message.payload.model_dump(mode="json"),
                 },
-                code="invariant_failed",
+                code="stale_fence" if isinstance(error, AuthorizationError) else "invariant_failed",
                 detail=str(error) or "Canonical ingestion invariant failed",
             )
             return True
@@ -331,8 +339,8 @@ async def _handle_agent_message(websocket: WebSocket, lease: AgentLease, message
         return True
 
     if message.type == "command.result":
-        with agent_authorization(websocket):
-            recorded = transport_manager.commands.record_result(message.payload)
+        recorded = await transport_manager.canonical_database.writer.run(
+            transport_manager.record_command_result, lease, message.payload)
         await transport_manager.send_agent(
             websocket,
             "command.result.ack",
@@ -555,6 +563,8 @@ async def _agent_socket(websocket: WebSocket, *, authenticate=None) -> None:
     finally:
         if lease is not None:
             await transport_manager.disconnect_agent(lease.connection_id)
+            # A save that ends after its connection has no one to answer, and its repeat changes nothing.
+            transport_manager.schedule_projection(lease.creator_account_id)
 
 
 def _identity_matches_bridge(message: Any, binding: BridgeBinding) -> bool:

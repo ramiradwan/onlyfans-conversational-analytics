@@ -662,16 +662,14 @@ async def test_hard_expiry_does_not_retire_a_lease_refreshed_while_waiting() -> 
         seconds=lease.lease_timeout_seconds * 2
     )
 
-    await manager._agent_command_lock.acquire()
-    expiry = asyncio.create_task(manager.expire(expiry_time))
-    await asyncio.sleep(0)
-    await manager.heartbeat(
-        lease,
-        REQUIRED_CONFIG_REVISION,
-        now=expiry_time - timedelta(seconds=1),
-    )
-    manager._agent_command_lock.release()
-    await expiry
+    async with manager.canonical_database.writer.turn():
+        refresh = asyncio.create_task(
+            manager.heartbeat(lease, REQUIRED_CONFIG_REVISION, now=expiry_time - timedelta(seconds=1))
+        )
+        await asyncio.sleep(0)
+        expiry = asyncio.create_task(manager.expire(expiry_time))
+        await asyncio.sleep(0)
+    await asyncio.gather(refresh, expiry)
 
     assert manager.active_agents[DEV_ACCOUNT_ID] is lease
     assert manager.agent_connections[lease.connection_id] is lease
@@ -1979,6 +1977,7 @@ async def test_a_projected_record_reaches_the_page_as_one_snapshot(monkeypatch):
     from types import SimpleNamespace
     from app.api.endpoints import transport_ws
     from app.persistence.history import IngestResult
+    from app.persistence.store_writer import StoreWriter
 
     calls = []
 
@@ -1991,7 +1990,8 @@ async def test_a_projected_record_reaches_the_page_as_one_snapshot(monkeypatch):
     monkeypatch.setattr(transport_ws, "_schedule_analytics_rebuild", record("analytics"))
     monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(
         is_current_fence=lambda _: True, ingest_delta=lambda *_: outcomes.pop(0), send_agent=record("ack"),
-        schedule_projection=lambda _: calls.append("projection"), broadcast_catchup=record("freshness")))
+        schedule_projection=lambda _: calls.append("projection"), broadcast_catchup=record("freshness"),
+        canonical_database=SimpleNamespace(writer=StoreWriter())))
     lease = SimpleNamespace(connection_id=uuid4(), creator_account_id=DEV_ACCOUNT_ID, agent_stream_id=uuid4(),
         agent_installation_id=uuid4(), fencing_token=1, principal_id="agent")
     message = SimpleNamespace(type="ingest.delta", message_id=uuid4(), payload=lease)
