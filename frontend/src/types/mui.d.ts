@@ -14,6 +14,7 @@ type BridgeEffectStyles = CSSProperties & {
 
 declare module '@mui/material/styles' {
   interface TypeAction {
+    pressed: string;
     selectedForeground: string;
   }
 

@@ -8,6 +8,7 @@ import { chromium } from 'playwright';
 
 import { inspectTaskCopy } from './task-copy.mjs';
 import { assertStaticAccessibility } from './static-accessibility.mjs';
+import { assertInteractions } from './interaction-contracts.mjs';
 import { installSurfaceFixture } from '../../extension/qualification/surface-runtime-fixture.mjs';
 import { renderSurfaceState, SURFACE_STATES } from '../../extension/qualification/surface-fixtures.mjs';
 import { assertBackgroundTabLayout, backgroundTabLayoutCases, measureBackgroundTabLayout } from '../../extension/qualification/setup-background-tab-layout.mjs';
@@ -205,6 +206,7 @@ export async function captureStaticSurfaces(browser, outDir, recorder = null) {
   const fixtures = await staticFixtures();
   const entries = [], failures = [], checks = [];
   const cases = staticCases(fixtures);
+  const seenLooks = { light: new Set(), dark: new Set() };
   await runCaptureJobs(cases, async ({ mode, fixture, width }) => {
         const viewport = fixture.pairing ? { width: 400, height: 488 }
           : { width, height: width > 600 ? 900 : 844 };
@@ -282,8 +284,9 @@ export async function captureStaticSurfaces(browser, outDir, recorder = null) {
             observations.push(kind); files.push('static-surfaces/' + file);
             entries.push({ file: 'static-surfaces/' + file, surface: fixture.surface, state: fixture.name, mode, viewport, capture: kind });
           }
-          console.log('captured ' + name);
-          checks.push({ name, geometry: `${name}-geometry.json`, measurements, paint: { first: paint.first, firstNumeric: paint.firstNumeric, canvasDelta: delta, shifts } });
+          const interactions = await assertInteractions(page, seenLooks[mode]);
+          console.log(`captured ${name}, controls=${interactions.controls}, new looks=${interactions.looks}`);
+          checks.push({ name, interactions, geometry: `${name}-geometry.json`, measurements, paint: { first: paint.first, firstNumeric: paint.firstNumeric, canvasDelta: delta, shifts } });
         } catch (error) {
           caseFailed = true;
           failures.push(`${name}: ${error.message}`); console.error(failures.at(-1));

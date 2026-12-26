@@ -478,11 +478,12 @@ function main(): void {
       const consumerPath = path.join(repositoryRoot, consumer);
       writeIfChanged(consumerPath, replaceStaticTokenBlock(fs.readFileSync(consumerPath, 'utf8'), workspace, 'onboarding-layout'));
     }
+    const buttonStates = fs.readFileSync(path.join(themeDirectory, 'button-states.css'), 'utf8').replace(/\r\n/g, '\n');
     for (const consumer of staticTokenConsumers) {
       const consumerPath = path.join(repositoryRoot, consumer);
-      const updated = replaceStaticTokenBlock(
+      const updated = replaceStaticTokenBlock(replaceStaticTokenBlock(
         replaceStaticTokenBlock(fs.readFileSync(consumerPath, 'utf8'), css), fonts, 'static-fonts',
-      );
+      ), buttonStates, 'button-states');
       if (writeIfChanged(consumerPath, updated)) console.log('Updated design tokens in ' + consumer);
     }
     for (const [consumer, count] of [['extension/setup.html', 2], ['extension/options.html', 2]] as const) {

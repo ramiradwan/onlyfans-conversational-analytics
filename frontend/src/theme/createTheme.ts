@@ -1,5 +1,7 @@
 import type { AlertProps } from '@mui/material/Alert';
-import { createTheme, type PaletteOptions, type Theme } from '@mui/material/styles';
+import type { ButtonProps } from '@mui/material/Button';
+import type { ChipProps } from '@mui/material/Chip';
+import { createTheme, type CSSObject, type PaletteOptions, type Theme } from '@mui/material/styles';
 import type {} from '@mui/material/themeCssVarsAugmentation';
 
 import {
@@ -49,7 +51,8 @@ function buildPalette(scheme: SchemeTokens, contrastThreshold: number): PaletteO
     background: { default: scheme.surface.canvas, paper: scheme.surface.paper },
     text: scheme.text,
     divider: scheme.surface.divider,
-    action: scheme.action.state,
+    // The theme lays a tint over a fill. Without this, MUI would replace the fill with a colour of its own.
+    action: { ...scheme.action.state, hoverOpacity: 0 },
     placeholder: scheme.surface.placeholder,
     surface: {
       subtle: scheme.surface.subtle, glass: scheme.surface.glass,
@@ -104,9 +107,42 @@ function overlayEffect(theme: Theme) {
   };
 }
 
-const focusRing = (theme: Theme) => ({
-  outline: effectTokens.focus.width + ' solid ' + theme.vars.palette.primary.main,
-  outlineOffset: effectTokens.focus.offset,
+/**
+ * The look of a control that is pointed at. A touch screen has no pointer, and a tap would leave its target in this look.
+ * The label of a checkbox or a radio button is part of it.
+ */
+const pointed = (look: CSSObject, part = ''): CSSObject => ({
+  // eslint-disable-next-line no-restricted-syntax -- The one place for it.
+  '@media (hover: hover)': { [`&:hover${part}, :where(label:hover:not(.Mui-disabled)) &${part}`]: look },
+});
+
+/** Pointed at, focused from the keyboard and pressed. */
+export const interaction = (look: CSSObject, pressed = look, part = ''): CSSObject => ({
+  ...pointed(look, part),
+  [`&.Mui-focusVisible${part}`]: look,
+  [`&:active${part}`]: pressed,
+});
+
+/** For a scroll area whose controls stand at its edge: room for the ring, which the area would cut off. */
+export const ringRoom = { mx: `calc(-1 * (${effectTokens.focus.width} + ${effectTokens.focus.offset}))`, px: `calc(${effectTokens.focus.width} + ${effectTokens.focus.offset})` };
+
+/** The tints lie over the fill of an element, whatever that fill is. A surface that needs other tints sets the variables of these two colours. */
+const tints = ({ vars: { palette: { action } } }: Theme, part?: string) => {
+  const [look, pressed] = [action.hover, action.pressed].map((color) => ({ backgroundImage: `linear-gradient(${color}, ${color})` }));
+  return interaction(look, pressed, part);
+};
+const noTint = { '--bridge-palette-action-hover': 'transparent' };
+
+/** The step of an accent away from the page or the words on it: darker in light, lighter in dark. */
+const nextStep = (theme: Theme, color: ButtonProps['color'] | ChipProps['color'], paint: (step: string) => CSSObject) => {
+  if (!color || color === 'inherit' || color === 'default') return {};
+  return { ...paint(theme.vars.palette[color].dark), ...theme.applyStyles('dark', paint(theme.vars.palette[color].light)) };
+};
+
+/** A row of a list or a menu keeps its fill under the tint, chosen or not. */
+const rowFill = (theme: Theme) => ({
+  ...pointed({ backgroundColor: 'transparent' }),
+  '&&.Mui-selected': { backgroundColor: theme.vars.palette.action.selected },
 });
 
 /** Standard alert: a paper surface tinted by the feedback tone, with body text at full contrast. */
@@ -145,6 +181,8 @@ export const theme = createTheme({
   zIndex: layoutTokens.zIndex,
   shape,
   typography,
+  // MUI draws this ring on everything the keyboard reaches, and inside the element where a parent would clip it.
+  focusVisible: { outlineWidth: effectTokens.focus.width, outlineOffset: effectTokens.focus.offset, boxShadow: undefined },
   transitions: {
     duration: {
       shortest: milliseconds(duration.fast),
@@ -198,22 +236,40 @@ export const theme = createTheme({
         },
       },
     },
-    MuiButton: {
-      // The focus ring replaces MUI's animated grey keyboard ripple.
-      defaultProps: { disableElevation: true, disableFocusRipple: true },
+    MuiButtonBase: {
+      // The tints and the ring say what a ripple would, and keep the words readable.
+      defaultProps: { disableRipple: true },
       styleOverrides: {
         root: ({ theme }: { theme: Theme }) => ({
+          ...tints(theme),
+          // It keeps the focus while it waits, and does nothing. MUI does the same for its own disabled controls.
+          '&[aria-disabled="true"]': { ...noTint, '--bridge-palette-action-pressed': 'transparent', pointerEvents: 'none' },
+          // The link to the page or section that is open.
+          'a&[aria-current]': {
+            backgroundColor: theme.vars.palette.action.selected,
+            color: theme.vars.palette.action.selectedForeground,
+          },
+        }),
+      },
+    },
+    MuiButton: {
+      defaultProps: { disableElevation: true },
+      styleOverrides: {
+        root: ({ ownerState, theme }: { ownerState: ButtonProps; theme: Theme }) => [{
           borderRadius: `${componentTokens.MuiButton.borderRadius}px`,
           transition: transition(['background-color', 'border-color', 'color', 'transform']),
           '&:active': {
             transform: `scale(${componentTokens.MuiButton.activeScale})`,
           },
-          '&:focus-visible': focusRing(theme),
-        }),
+        }, interaction(nextStep(theme, ownerState.color, (step) => ({
+          '--variant-containedBg': step, '--variant-outlinedColor': step, '--variant-textColor': step,
+        })))],
+        // The step of a solid fill already shows the pointer.
+        contained: noTint,
         // Outlined buttons rest on the control border, and keyboard focus draws one line over it.
         outlined: ({ theme }: { theme: Theme }) => ({
           '--variant-outlinedBorder': theme.vars.palette.surface.controlBorder,
-          '&:focus-visible': { outlineOffset: '-' + effectTokens.borders.thin },
+          '&.Mui-focusVisible': { outlineOffset: '-' + effectTokens.borders.thin },
         }),
         sizeLarge: { minHeight: 48, paddingInline: 22 },
       },
@@ -228,15 +284,19 @@ export const theme = createTheme({
     },
     MuiChip: {
       styleOverrides: {
-        root: ({ theme }: { theme: Theme }) => ({
-          fontWeight: brandTypography.weights.medium,
-          '&:focus-visible': focusRing(theme),
+        // Pressing goes down, and MUI's shadow would lift it.
+        root: { fontWeight: brandTypography.weights.medium, '&:active': { boxShadow: 'none' } },
+        // MUI's own fill for a chip that is pointed at would stay after a tap, so both kinds say theirs with more weight.
+        filled: ({ ownerState: { color }, theme }: { ownerState: ChipProps; theme: Theme }) => color && color !== 'default' && ({
+          ...noTint,
+          '&&.MuiChip-clickable': { backgroundColor: theme.vars.palette[color].main, ...interaction(nextStep(theme, color, (step) => ({ backgroundColor: step }))) },
         }),
         // Clickable outlined chips rest on the control border, and keyboard focus draws one line over it.
         outlined: ({ theme }: { theme: Theme }) => ({
-          '&.MuiChip-clickable': {
+          '&&.MuiChip-clickable': {
+            backgroundColor: 'transparent',
             borderColor: theme.vars.palette.surface.controlBorder,
-            '&:focus-visible': { outlineOffset: '-' + effectTokens.borders.thin },
+            '&.Mui-focusVisible': { outlineOffset: '-' + effectTokens.borders.thin },
           },
         }),
       },
@@ -250,23 +310,25 @@ export const theme = createTheme({
       },
     },
     MuiIconButton: {
-      // The authored focus field and ring replace MUI's animated grey keyboard ripple.
-      defaultProps: { disableFocusRipple: true },
       styleOverrides: {
-        root: ({ theme }: { theme: Theme }) => ({
+        root: {
           borderRadius: `${componentTokens.MuiButton.borderRadius}px`,
           transition: transition(['background-color', 'color', 'transform']),
           '&:active': {
             transform: `scale(${pressScale})`,
           },
-          '&:focus-visible, &.Mui-focusVisible': { ...focusRing(theme), backgroundColor: theme.vars.palette.action.focus },
-        }),
+        },
       },
     },
     MuiLinearProgress: {
       styleOverrides: {
         root: { borderRadius: layoutTokens.radius.pill, height: 6 },
         bar: { borderRadius: layoutTokens.radius.pill },
+      },
+    },
+    MuiLink: {
+      styleOverrides: {
+        root: ({ theme }: { theme: Theme }) => ({ '&:active': nextStep(theme, 'primary', (color) => ({ color })) }),
       },
     },
     MuiListItemButton: {
@@ -277,27 +339,19 @@ export const theme = createTheme({
           '&:active': {
             transform: `scale(${componentTokens.MuiListItemButton.activeScale})`,
           },
-          '&:focus-visible, &.Mui-focusVisible': {
-            backgroundColor: theme.vars.palette.action.focus,
-            ...focusRing(theme),
-            outlineOffset: '-' + effectTokens.focus.offset,
-          },
+          ...rowFill(theme),
         }),
       },
     },
     MuiMenuItem: {
-      styleOverrides: {
-        // Keyboard focus draws the ring inside the item, so the menu's edge never clips it.
-        root: ({ theme }: { theme: Theme }) => ({
-          '&:focus-visible, &.Mui-focusVisible': { ...focusRing(theme), outlineOffset: '-' + effectTokens.focus.offset },
-        }),
-      },
+      styleOverrides: { root: ({ theme }: { theme: Theme }) => rowFill(theme) },
     },
     MuiOutlinedInput: {
       styleOverrides: {
         // Fields rest on the control border, and MUI's touch reset of the hover colour uses it too.
         root: ({ theme }: { theme: Theme }) => ({
           '@media (hover: none)': {
+            // eslint-disable-next-line no-restricted-syntax -- It takes a look away.
             '&:hover .MuiOutlinedInput-notchedOutline': { borderColor: theme.vars.palette.surface.controlBorder },
           },
         }),
@@ -339,8 +393,6 @@ export const theme = createTheme({
       },
     },
     MuiSwitch: {
-      // The focus ring on the track replaces MUI's ripple.
-      defaultProps: { disableRipple: true },
       styleOverrides: {
         root: {
           width: componentTokens.MuiSwitch.trackWidth,
@@ -353,20 +405,22 @@ export const theme = createTheme({
           padding: 0,
           margin: (componentTokens.MuiSwitch.trackHeight - componentTokens.MuiSwitch.thumbSize) / 2,
           transition: transition(['transform']),
-          '&:hover': { backgroundColor: 'transparent' },
+          // The track shows the tints, since the thumb covers the control itself.
+          '&&': { backgroundImage: 'none' },
+          ...tints(theme, ' + .MuiSwitch-track'),
           '& .MuiSwitch-thumb': { backgroundColor: theme.vars.palette.surface.controlBorder },
           '&.Mui-checked': {
             transform: `translateX(${componentTokens.MuiSwitch.trackWidth - componentTokens.MuiSwitch.trackHeight}px)`,
             '& .MuiSwitch-thumb': { backgroundColor: theme.vars.palette.primary.contrastText },
-            '& + .MuiSwitch-track': {
+            '& + .MuiSwitch-track, &.Mui-disabled + .MuiSwitch-track': {
               backgroundColor: theme.vars.palette.primary.main,
               borderColor: theme.vars.palette.primary.main,
-              opacity: 1,
+              ...noTint,
             },
+            ...interaction(nextStep(theme, 'primary', (step) => ({ backgroundColor: step, borderColor: step })), undefined, ' + .MuiSwitch-track'),
           },
           '&.Mui-disabled .MuiSwitch-thumb': { opacity: 0.6 },
-          '&.Mui-disabled + .MuiSwitch-track': { opacity: 0.38 },
-          '&.Mui-focusVisible + .MuiSwitch-track': focusRing(theme),
+          '&.Mui-disabled + .MuiSwitch-track': { backgroundColor: theme.vars.palette.surface.subtle, opacity: 0.38 },
         }),
         thumb: {
           width: componentTokens.MuiSwitch.thumbSize,
@@ -378,9 +432,13 @@ export const theme = createTheme({
           borderRadius: componentTokens.MuiSwitch.trackHeight / 2,
           border: `${effectTokens.borders.thin} solid ${theme.vars.palette.surface.controlBorder}`,
           backgroundColor: theme.vars.palette.surface.subtle,
-          opacity: 1,
           transition: transition(['background-color', 'border-color', 'opacity']),
         }),
+      },
+    },
+    MuiTab: {
+      styleOverrides: {
+        root: ({ theme }: { theme: Theme }) => ({ '&.Mui-selected': { color: theme.vars.palette.action.selectedForeground } }),
       },
     },
     MuiTableCell: {
@@ -404,22 +462,23 @@ export const theme = createTheme({
       },
     },
     MuiToggleButton: {
-      // The focus ring replaces MUI's animated grey keyboard ripple.
-      defaultProps: { disableFocusRipple: true },
       styleOverrides: {
         root: ({ theme }: { theme: Theme }) => ({
           ...theme.typography.caption,
           fontWeight: brandTypography.weights.medium,
           color: theme.vars.palette.text.secondary,
           textTransform: 'none',
-          '&:hover': { backgroundColor: theme.vars.palette.action.hover },
-          '&.Mui-selected, &.Mui-selected:hover': {
+          '&&.Mui-selected': {
             backgroundColor: theme.vars.palette.surface.segment.selected,
             color: theme.vars.palette.text.primary,
             boxShadow: theme.vars.palette.surface.segment.elevation,
             fontWeight: brandTypography.weights.semibold,
+            // Its fill sets it off from the track, and in light a tint would bring the two together.
+            ...noTint,
+            ...pointed({ color: theme.vars.palette.action.selectedForeground }),
           },
-          '&:focus-visible, &.Mui-focusVisible': { ...focusRing(theme), outlineOffset: '-2px' },
+          // Inside the segment, clear of the edge of the track.
+          '&.Mui-focusVisible': { outlineOffset: '-' + effectTokens.focus.offset },
           '&.Mui-disabled': { color: theme.vars.palette.text.disabled },
         }),
       },

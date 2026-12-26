@@ -1,0 +1,4 @@
+/* Pointed at or pressed, a button takes its accent one step and lays a tint over any other fill. The tint of a pressed one is stronger. */
+button, .button { --accent: var(--dipsy-color-primary); --pointed: var(--dipsy-color-hover); }
+:is(button, .button):is(:hover, :active):not(:disabled) { --accent: var(--dipsy-intent-action-state-selected-foreground); background-image: linear-gradient(var(--pointed) 0 0); }
+:is(button, .button):active:not(:disabled) { background-image: linear-gradient(var(--dipsy-intent-action-state-pressed) 0 0); }

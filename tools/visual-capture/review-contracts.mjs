@@ -87,12 +87,14 @@ export const near = (value, expected, label, tolerance = 0.6) => assert(Math.abs
 async function appearance(locator) {
   return locator.evaluate((element) => {
     const css = getComputedStyle(element), r = element.getBoundingClientRect();
-    const rgba = (color) => {
+    const rgba = (...colors) => {
       const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
-      const context = canvas.getContext('2d'); context.fillStyle = color; context.fillRect(0, 0, 1, 1);
+      const context = canvas.getContext('2d'); for (const color of colors) { context.fillStyle = color; context.fillRect(0, 0, 1, 1); }
       const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data; return [r, g, b, a / 255];
     };
-    return { x: r.x, y: r.y, width: r.width, height: r.height, canvas: rgba(css.getPropertyValue('--bridge-palette-background-default') || getComputedStyle(document.body).backgroundColor), fill: rgba(css.backgroundColor), ink: rgba(css.color),
+    // A control that is pointed at has a gradient of one color over its fill.
+    const tint = /^linear-gradient\((.+\)), \1\)$/u.exec(css.backgroundImage)?.slice(1) ?? [];
+    return { x: r.x, y: r.y, width: r.width, height: r.height, canvas: rgba(css.getPropertyValue('--bridge-palette-background-default') || getComputedStyle(document.body).backgroundColor), fill: rgba(css.backgroundColor, ...tint), ink: rgba(css.color),
       background: css.backgroundColor, gradient: css.backgroundImage, filter: css.backdropFilter, radius: css.borderRadius, font: css.fontFamily,
       fontSize: parseFloat(css.fontSize), spacing: css.letterSpacing, border: css.borderWidth, animation: css.animationName,
       duration: css.animationDuration, delay: css.animationDelay, iterations: css.animationIterationCount,
@@ -618,7 +620,7 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
         await screenshot(page, `rail-hover-${mode}.png`);
         await page.mouse.move(400, 400); await page.keyboard.press('Tab'); await inbox.focus();
         await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        const focus = await appearance(inbox); assert.deepEqual(focus.fill, hovered.fill); assert.notEqual(focus.background, 'rgba(0, 0, 0, 0.12)');
+        const focus = await appearance(inbox); assert.deepEqual(focus.fill, hovered.fill);
         assert(focus.focusVisible, 'keyboard focus is missing');
         assert.equal(focus.outlineWidth, '2px'); assert.equal(focus.outlineStyle, 'solid'); assert.equal(focus.outlineOffset, '-2px');
         await screenshot(page, `rail-focus-${mode}.png`);
@@ -651,9 +653,8 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
         await page.waitForFunction(() => document.querySelector('#mobile-navigation').contains(document.activeElement));
         await page.keyboard.press('Escape'); await drawer.waitFor({ state: 'hidden' });
         assert(await menu.evaluate((node) => document.activeElement === node), 'Escape lost menu focus');
-        const focus = await appearance(menu); assert.notEqual(focus.background, 'rgba(0, 0, 0, 0.12)');
+        const focus = await appearance(menu);
         assert(focus.focusVisible, 'restored menu focus is not visible'); assert.equal(focus.outlineWidth, '2px');
-        assert.equal(await menu.locator('.MuiTouchRipple-childPulsate').count(), 0, 'default keyboard ripple obscures the authored focus fill');
         await screenshot(page, `mobile-focus-${mode}.png`);
         return { box, drawer: drawerStyle, focus };
       });

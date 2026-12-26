@@ -16,7 +16,7 @@ npm run generate:theme --prefix frontend -- --color-report ../artifacts/visual-c
 
 ## Run one CI stage group
 
-CI runs `dynamic-a`, `dynamic-b` and `remaining` on separate runners. The two dynamic groups partition the existing complete dynamic-transition population by view. Remaining owns frontend fold/full captures and diagnostic images, freshness transitions, review checks and static surfaces. All keep the existing four-worker bound. The `all` group is the complete serial control.
+CI runs `dynamic-a`, `dynamic-b` and `remaining` on separate runners. The two dynamic groups partition the existing complete dynamic-transition population by view, and `dynamic-a` also runs the freshness transitions. Remaining owns frontend fold/full captures and diagnostic images, review checks and static surfaces. All keep the existing four-worker bound. The `all` group is the complete serial control.
 
 ```sh
 node tools/visual-capture/ci/inventory.mjs --output artifacts/visual-inventory.json
@@ -39,7 +39,9 @@ node tools/visual-capture/ci/sentinels.mjs
 
 The sentinel uses the actual pinned Playwright package with synthetic metadata and progress probes. It does not use application profiles or live data. Run it under the shared-workstation guard with the other browser-related checks.
 
-The manifest records the source revision, ordinary fold/full captures, diagnostic captures and failures. Existing viewport, overflow, clipping and interaction assertions remain active. Numeric checks require the bundled font to load, keep headings in Inter, preserve the dashboard scale break and align desktop number baselines. In the fan card, no words of the interface may stand twice, and every text and icon keeps a contrast of 4.5:1 under the pointer and while pressed.
+The manifest records the source revision, ordinary fold/full captures, diagnostic captures and failures. Existing viewport, overflow, clipping and interaction assertions remain active. Numeric checks require the bundled font to load, keep headings in Inter, preserve the dashboard scale break and align desktop number baselines. In the fan card, no words of the interface may stand twice.
+
+Each ordinary and static page ends with `interaction-contracts.mjs`. It finds everything that can be clicked by tag and role, so a new control needs no entry in a list. A control that is shown and enabled but covered or out of view is a failure, and one behind an open dialog is left out. Selects and comboboxes are left out, because their list opens on the press. The check points at, presses and focuses one of each look that no earlier page of the same theme had. The capture log says how many controls each page has. Pointing must change something that can be seen, move nothing and leave the sign of selection in place. Pressing must differ from pointing. A neighbour of a chosen control must not look more chosen than it while pointed at or pressed: its fill may not go as far from the ground in the same direction, unless the chosen fill has a hue of its own. Keyboard focus needs a ring of 3:1 on all four sides. Text keeps 4.5:1 and icons 3:1 in every state.
 
 Native onboarding uses the current three-stage desktop renderer. Its DOM contracts cover loading, disconnected recovery, uncertain operations, accepted account connection and automatic dashboard continuation without a recovery-package form. Browser setup capture retains the current extension renderer, including unavailable runtime, reauthorization and pairing states. The removed browser provisioning page is not a registered capture surface. Native authentication and operation recovery remain covered by the frontend onboarding client tests; these DOM contracts do not establish installed-product qualification.
 

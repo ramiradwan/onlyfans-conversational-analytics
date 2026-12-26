@@ -6,7 +6,7 @@ import { OnboardingAction, OnboardingStatus } from './ui/OnboardingCard';
 import { openPasskeySettings } from '../../shared-setup/passkey-window.js';
 import { expiredAccessDescription, expiredAccessTitle } from '../../shared-setup/saved-data-entry';
 import type { AccessState } from '../../shared-setup/webauthn';
-import { componentTokens, effectTokens } from '../theme';
+import { componentTokens } from '../theme';
 
 const accessCopy = {
   renewing: { title: 'Renewing access on this computer', body: 'This page updates when renewal finishes.', status: 'Renewal needs an internet connection.' },
@@ -100,7 +100,6 @@ export function OnboardingPasskeyTask({
             {enrolled === null && !nativeRequired && <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>First time on this computer?{' '}
               <Link component="button" type="button" disabled={busy || readingStatus} onClick={() => begin(true)} sx={{
                 font: 'inherit', verticalAlign: 'baseline', maxWidth: '100%', overflowWrap: 'anywhere',
-                '&:focus-visible': { outline: `${effectTokens.focus.width} solid`, outlineColor: 'primary.main', outlineOffset: effectTokens.focus.offset },
               }}>Set up a passkey</Link>
             </Typography>}
           </>}

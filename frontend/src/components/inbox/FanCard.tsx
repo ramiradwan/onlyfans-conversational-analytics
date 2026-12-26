@@ -27,40 +27,32 @@ const fillAt = (index: number): Fill => fills[index] ?? 'row';
 const count = new Intl.NumberFormat('en-GB');
 const clamp = (lines: number) => ({ display: '-webkit-box', overflow: 'hidden', WebkitBoxOrient: 'vertical', WebkitLineClamp: lines }) as const;
 
+/** Only a darker fill keeps the contrast of the white words, also in dark. */
+const darkerTints = { '--bridge-palette-action-hover': 'oklch(0% 0 0 / 0.1)', '--bridge-palette-action-pressed': 'oklch(0% 0 0 / 0.16)' };
 const colors = (name: Fill) => ({ vars: { palette } }: Theme) => {
   const { fill, ink, note } = name === 'row'
     ? { fill: palette.surface.subtle, ink: palette.text.primary, note: palette.text.secondary } : palette.surface.recency[name];
-  return { backgroundColor: fill, color: ink, '--note': note };
+  return { backgroundColor: fill, color: ink, '--note': note, ...(name === 'newest' && darkerTints) };
 };
 
-/** Under the pointer, a tile keeps its fill and gets a clear share of a colour over it. */
-const hover = (color: string, share: number) => {
-  const tint = `color-mix(in oklch, ${color} ${share}%, transparent)`;
-  return { '&:hover': { backgroundImage: `linear-gradient(${tint}, ${tint})` } };
-};
-/** Pressed, it shrinks a little. A ripple on top of that would hide the words, so nothing in the card has one. */
+/** Pressed, a tile shrinks a little. */
 const press = {
   transition: `transform ${duration.fast} ${easing.standard}`,
   '&:active': { transform: `scale(${componentTokens.MuiListItemButton.activeScale})` },
 } as const;
 
-const Target = styled(ButtonBase)(({ theme }) => [{
-  width: '100%',
-  fontFamily: 'inherit',
-  textAlign: 'start',
-  '&:focus-visible': { outline: `${effectTokens.focus.width} solid ${theme.vars.palette.primary.main}`, outlineOffset: effectTokens.focus.offset },
-}, press, hover(theme.vars.palette.text.primary, 6), theme.applyStyles('dark', hover(theme.vars.palette.text.primary, 12))]);
+const Target = styled(ButtonBase)({ width: '100%', fontFamily: 'inherit', textAlign: 'start', ...press });
 
 const QuietButton = styled(Button)({
   minHeight: 44, borderRadius: fanCard.rowRadius, fontSize: '0.8125rem', lineHeight: 18 / 13, fontWeight: 600,
 });
 
 /** In the top row, the focus ring stays inside the button, clear of the title and the edge of the tile, and has the ink of the tile. */
-const innerRing = { '&.Mui-focusVisible': { bgcolor: 'transparent', outlineColor: 'currentcolor', outlineOffset: '-6px' } } as const;
+const innerRing = { '&.Mui-focusVisible': { outlineColor: 'currentcolor', outlineOffset: '-6px' } } as const;
 
 /** The button that closes the card. */
 export function HideFanCard({ onClick, ref }: { onClick: () => void; ref: Ref<HTMLButtonElement> }) {
-  return <IconButton ref={ref} disableTouchRipple color="inherit" aria-label="Hide what you’ve talked about" onClick={onClick}
+  return <IconButton ref={ref} color="inherit" aria-label="Hide what you’ve talked about" onClick={onClick}
     sx={{ p: 1, border: '4px solid transparent', backgroundClip: 'padding-box', ...innerRing }}>
     <CloseRounded sx={{ fontSize: 20 }} />
   </IconButton>;
@@ -73,7 +65,7 @@ export function FanCard({ children, close, title = true, tile }: { children: Rea
     flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
     {title && <PaneHeader sx={{ flex: 'none', pr: 5.5 }}><Typography component="h2" variant="subtitle1">What you’ve talked about</Typography></PaneHeader>}
     {close && <Box sx={[{ position: 'absolute', zIndex: 2, right: 8, top: 10, color: 'text.secondary' },
-      !title && tile !== undefined && (theme => ({ color: colors(fillAt(tile))(theme).color }))]}>{close}</Box>}
+      !title && tile !== undefined && (theme => ({ ...colors(fillAt(tile))(theme), backgroundColor: 'transparent' }))]}>{close}</Box>}
     {children}
   </Paper>;
 }
@@ -154,15 +146,14 @@ export function SubjectList({ rows, now, atLeast, wordsOf, onOpen, ...first }: L
       const day = formatMessageDateHeading(row.last_seen, now);
       const small = index >= fills.length;
       return <Box component="li" key={name} data-subject={name} sx={{ '&:not(:last-child)': { mb: small ? 0 : 1 }, px: small || lead ? 0 : 0.5 }}>
-        <Target disableTouchRipple data-result-key={'subject ' + name} onClick={() => onOpen(name)} sx={small
+        <Target data-result-key={'subject ' + name} onClick={() => onOpen(name)} sx={small
           ? ({ vars }) => ({ minHeight: 44, px: 2.5, gap: 1.5, borderRadius: `${fanCard.rowRadius}px`, '--note': vars.palette.text.secondary })
           : [colors(fillAt(index)), { flexDirection: 'column', alignItems: 'stretch', borderRadius: `${fanCard.tileRadius}px` },
-            // Only a darker fill keeps the contrast of the white words.
-            lead ? ({ vars }) => ({ p: '14px 18px 18px', gap: 1.75, ...hover(vars.palette.common.black, 10) })
+            lead ? { p: '14px 18px 18px', gap: 1.75 }
               : { p: '12px 16px 11px', display: 'grid', gridTemplateColumns: '1fr auto', gap: '4px 12px' }]}>
           {small ? <>
             <Box component="span" sx={{ flex: 1, minWidth: 0, fontSize: '0.9375rem', lineHeight: 20 / 15, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'pre' }}>{subjectTitle(row.label)}</Box>
-            <Box component="span" sx={{ flex: 'none', fontSize: '0.8125rem', lineHeight: 18 / 13, color: 'text.muted' }}>{comma}{day}{comma}</Box>
+            <Box component="span" sx={{ flex: 'none', fontSize: '0.8125rem', lineHeight: 18 / 13, color: 'text.secondary' }}>{comma}{day}{comma}</Box>
             <RaisedTimes times={row.occurrences} atLeast={atLeast} />
           </> : lead ? <LeadTile {...first} row={row} now={now} atLeast={atLeast} wordsOf={drawn.wordsOf} /> : <>
             <Box component="span" sx={note}>{day}{comma}</Box>
@@ -179,7 +170,7 @@ export function SubjectList({ rows, now, atLeast, wordsOf, onOpen, ...first }: L
 export function OpenedSubject({ row, index, atLeast, back, onBack }: { row: FanSubject; index: number; atLeast: boolean; back: Ref<HTMLButtonElement>; onBack: () => void }) {
   return <Box sx={{ position: 'sticky', top: 0, zIndex: 1, bgcolor: 'background.paper', pt: 1.25 }}>
     <Stack sx={[colors(fillAt(index)), { borderRadius: `${fanCard.tileRadius}px`, p: '0 18px 18px', gap: 1 }]}>
-      <QuietButton ref={back} disableTouchRipple color="inherit" startIcon={<ArrowBackRounded />} onClick={onBack}
+      <QuietButton ref={back} color="inherit" startIcon={<ArrowBackRounded />} onClick={onBack}
         sx={{ alignSelf: 'flex-start', ml: -1.75, pl: 1, pr: 1.5, ...innerRing, '& .MuiButton-startIcon': { ml: 0, mr: 0.75 } }}>All subjects</QuietButton>
       <Stack sx={{ gap: 0.5 }}>
         <Box component="h2" sx={leadTitle}>{subjectTitle(row.label)}</Box>
@@ -218,7 +209,7 @@ export function SubjectMessages({ mentions, wordsOf, onShow }: Pick<FanSubject, 
       // With the scroll margin, a focused tile comes into view below the opened subject.
       return <Stack component="li" key={message_ref} data-mention={message_ref} sx={{ position: 'relative', gap: 1, p: '34px 8px 8px', transition: press.transition, '&:has(button:active)': press['&:active'] }}>
         <Box component="h3" sx={{ m: 0 }}>
-          <Target disableTouchRipple data-result-key={'show ' + message_ref} aria-label={`${day}, ${formatTimestamp(sent_at, new Date(sent_at))}, show in chat`} onClick={() => onShow(words)}
+          <Target data-result-key={'show ' + message_ref} aria-label={`${day}, ${formatTimestamp(sent_at, new Date(sent_at))}, show in chat`} onClick={() => onShow(words)}
             sx={{ ...dayLabel, scrollMarginTop: 144, position: 'absolute', inset: 0, alignItems: 'flex-start', justifyContent: 'flex-start', p: '12px 18px', borderRadius: `${fanCard.tileRadius}px`, bgcolor: 'background.default', '&:active': { transform: 'none' } }}>{day}</Target>
         </Box>
         <Bubble dir="auto" {...bubbleText(words)} />
@@ -233,7 +224,7 @@ export function SubjectMessages({ mentions, wordsOf, onShow }: Pick<FanSubject, 
 }
 
 export function MoreButton({ loading, onClick, children }: { loading: boolean; onClick: () => void; children: ReactNode }) {
-  return <QuietButton disableTouchRipple color="primary" aria-disabled={loading} onClick={loading ? undefined : onClick}
+  return <QuietButton color="primary" aria-disabled={loading} onClick={loading ? undefined : onClick}
     sx={{ display: 'flex', mx: 'auto', px: 1.5 }}>{loading ? 'Loading…' : children}</QuietButton>;
 }
 

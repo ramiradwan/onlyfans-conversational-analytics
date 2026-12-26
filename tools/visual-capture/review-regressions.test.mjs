@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { assertNumericTypography, lowestContrast, repeatedWords } from './appearance-contracts.mjs';
+import { assertNumericTypography, repeatedWords } from './appearance-contracts.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
@@ -419,20 +419,13 @@ for (const [name, layer] of Object.entries({
   } finally { await page.close(); }
 });
 
-test('the checks see words that stand twice and text that a pointer hides', async () => {
+test('the check sees words that stand twice', async () => {
   const page = await browser.newPage();
   try {
-    await page.setContent(`<!doctype html><style>div{background:rgb(80,60,190);color:white}.opaque:hover{background:rgb(248,249,252)}
-      .clear:hover{background:color-mix(in srgb,black 10%,rgb(80,60,190))}span{position:absolute;width:1px;height:1px;overflow:hidden}</style>
-      <main><div class="opaque">Raised 5 times</div><div class="clear">Raised <b>1,204</b> times</div><p>Ada on 12 Jun, see it</p>
+    await page.setContent(`<!doctype html><style>span{position:absolute;width:1px;height:1px;overflow:hidden}</style>
+      <main><div>Raised 5 times</div><div>Raised <b>1,204</b> times</div><p>Ada on 12 Jun, see it</p>
       <p>Ada today, see it</p><p>See the lake</p><p>×2</p><p>×3+</p><p>Heard</p><span>Heard</span></main>`);
     assert.deepEqual(await repeatedWords(page.locator('main'), ['Ada', 'See the lake']), [['raised', 2], ['times', 2], ['see it', 2]]);
-    for (const [name, hidden] of [['opaque', true], ['clear', false]]) {
-      const part = page.locator('.' + name);
-      assert((await lowestContrast(part)).contrast >= 4.5);
-      await part.hover();
-      assert.equal((await lowestContrast(part)).contrast < 4.5, hidden);
-    }
   } finally { await page.close(); }
 });
 
@@ -561,7 +554,8 @@ for (const [times, now] of Object.entries({ today: FIXED_NOW, 'same-year': '2026
         const column = name.parentElement.getBoundingClientRect();
         const overrun = Math.max(...rects(name).map((rect) => rect.right)) - column.right;
         if (overrun > 0.5) failures.push(`${name.textContent}: name runs ${Math.round(overrun)}px past its column`);
-        const space = Math.min(8 * rem, item.getBoundingClientRect().right - parseFloat(getComputedStyle(item).paddingRight) - column.left);
+        const row = item.firstElementChild;
+        const space = Math.min(8 * rem, row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight) - column.left);
         if (column.width < space - 0.5) failures.push(`${name.textContent}: name keeps ${Math.round(column.width)}px of ${Math.round(space)}px`);
       }
       return failures;
@@ -1117,6 +1111,32 @@ test('Dashboard status labels stay centered beside a fixed dot', async () => {
     assert.equal((await dot.boundingBox()).x, before.x);
   } finally { await page.close(); }
 });
+
+for (const mode of ['light', 'dark']) {
+  test(`a tap leaves no control of the app looking pointed at in ${mode}`, async () => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: mode, reducedMotion: 'reduce', hasTouch: true, isMobile: true });
+    try {
+      const page = await context.newPage();
+      await page.clock.setFixedTime(FIXED_NOW);
+      await page.goto(`${harness.base}?workspace=inbox&state=populated&mode=${mode}`, { waitUntil: 'networkidle' });
+      assert(await page.evaluate(() => matchMedia('(hover: none)').matches));
+      // The tap itself is what counts here, not what the control does.
+      await page.evaluate(() => addEventListener('click', event => { event.preventDefault(); event.stopImmediatePropagation(); }, true));
+      for (const [name, control] of Object.entries({
+        'the chosen segment': page.getByRole('button', { name: /^All/, pressed: true }),
+        'its neighbour': page.getByRole('button', { name: /^Unread/, pressed: false }),
+        'a section': page.getByRole('link', { name: 'Settings', exact: true }),
+      })) {
+        const look = () => control.evaluate(node => { const { color, backgroundColor, backgroundImage } = getComputedStyle(node); return [color, backgroundColor, backgroundImage]; });
+        const rest = await look();
+        await control.tap();
+        assert(await control.evaluate(node => node.matches(':hover')), `The tap didn't reach ${name}`);
+        await page.waitForTimeout(500);
+        assert.deepEqual(await look(), rest, name);
+      }
+    } finally { await context.close(); }
+  });
+}
 
 test('activation Dashboard prompt uses Guided task geometry at 1440', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });

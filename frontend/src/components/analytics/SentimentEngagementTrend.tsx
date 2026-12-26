@@ -112,7 +112,9 @@ const MarkButton = styled('button', {
       opacity: 0,
       transition: theme.transitions.create('opacity', { duration: theme.transitions.duration.shorter }),
     },
+    // eslint-disable-next-line no-restricted-syntax -- The mark for a day is hidden until then, and a tap shows it too.
     '&[data-emphasized="true"]::before, &:hover::before, &:focus-visible::before': reveal,
+    // eslint-disable-next-line no-restricted-syntax -- The same for its sign.
     '&[data-emphasized="true"] .chart-marker-symbol, &:hover .chart-marker-symbol, &:focus-visible .chart-marker-symbol': reveal,
     '&[data-endpoint="true"]::before': {
       backgroundColor: theme.vars.palette.measurement.main,
