@@ -21,22 +21,25 @@ export function useCommittedRead(source: object, read: Read, failed: () => void)
 
 type State = ReturnType<typeof bridgeTransportStore.getState>;
 export interface Checkpoints {
-  getState(): Pick<State, 'session' | 'connection' | 'bindingRevision'> & Partial<Pick<State, 'companion' | 'creatorAccountId' | 'reconnectGrace'>>;
+  getState(): Pick<State, 'session' | 'connection' | 'bindingRevision'> & Partial<Pick<State, 'companion' | 'creatorAccountId' | 'reconnectGrace' | 'storage'>>;
   subscribe(listener: () => void): () => void;
 }
 
+/** With `checkpoints`, this follows the state of text analysis, else the saved pairing. The message after a failure repeats the read. */
 export function createCommittedRead(read: Read, failed: () => void, checkpoints?: Checkpoints) {
   const transport = checkpoints ?? bridgeTransportStore;
+  const headOf = ({ storage, companion }: ReturnType<Checkpoints['getState']>) => checkpoints ? storage && { message: storage, revision: storage.text_analysis }
+    : companion && { message: companion, revision: companion.revision };
   let flight: AbortController | null = null;
   let dirty = false, blocked = false, mounted = false;
   let version = 0;
-  let applied: number | undefined;
-  let state = transport.getState();
+  let applied: number | string | undefined;
+  let state: ReturnType<Checkpoints['getState']> = transport.getState();
   const drain = async () => {
     if (!mounted || blocked || flight || !dirty) return;
     dirty = false;
     const request = flight = new AbortController();
-    const target = state.companion?.revision;
+    const target = headOf(state)?.revision;
     const generation = version;
     const cancel = limitPassiveRead(request, () => {
       flight = null;
@@ -69,13 +72,9 @@ export function createCommittedRead(read: Read, failed: () => void, checkpoints?
       if (state.session && (checkpoints ? state.session.binding && state.bindingRevision !== previous.bindingRevision : state.companion || interrupted)) refresh();
       return;
     }
-    const head = state.companion;
-    if (checkpoints && head && head !== previous.companion) {
-      if (flight && head.revision === previous.companion?.revision) dirty = true;
-      else refresh();
-    }
-    else if (head && head !== previous.companion && head.revision !== applied &&
-      (!flight || head.revision !== previous.companion?.revision)) refresh();
+    const head = headOf(state), last = headOf(previous);
+    if (head && head.message !== last?.message && head.revision !== applied &&
+      (!flight || head.revision !== last?.revision)) refresh();
   };
   return {
     refresh,

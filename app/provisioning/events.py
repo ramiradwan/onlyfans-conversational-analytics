@@ -11,6 +11,11 @@ from app.persistence.catchup_events import subscribe_authority_changes
 CAPABILITIES = "local-onboarding.v1,persistent-workspace.v1,first-enrollment-session.v1"
 
 
+def saved_event(entry) -> str:
+    """The answer of `POST /api/v1/saved-data/available`, for the streams of pages that offer saved data."""
+    return "event: saved\ndata: " + json.dumps(entry, separators=(",", ":")) + "\n\n"
+
+
 class OnboardingEvents:
     def __init__(self) -> None:
         self.epoch = str(uuid4())

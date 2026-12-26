@@ -39,15 +39,6 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   let page: ClientIntentCursor | undefined;
   let savedPage: string | undefined;
   let watcher: ReturnType<typeof followAnalysis> | undefined;
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let delay = 1000;
-  function stopWatching() {
-    clearTimeout(retryTimer);
-    delay = 1000;
-    watcher?.stop();
-    watcher = undefined;
-  }
-  let checkpoint: TextAnalysisContext['companion'];
   let controller: AbortController | null = null;
   const invalidate = () => { sequence += 1; controller?.abort(); controller = null; };
   function begin() {
@@ -71,7 +62,6 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   }
   async function refresh(afterIntent?: ClientIntentCursor, afterSaved?: string, passive = false) {
     if (!enabled || store.getState().busy) return;
-    clearTimeout(retryTimer);
     page = afterIntent;
     savedPage = afterSaved;
     const selected = passive && store.getState().saved;
@@ -81,17 +71,18 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
     else if (store.getState().readStatus) store.setState({ busy: true, readStatus: 'waiting' });
     const [intents, saved, selection] = await Promise.allSettled([client.restore(afterIntent, lifetime, pending, passive),
       client.api.savedList(afterSaved, lifetime.signal), selected && client.api.saved(selected.output.contribution_id, lifetime.signal)]);
-    if (!lifetime.active()) return;
+    if (!lifetime.active()) {
+      // Another action of this page ended the read, so what the program announced is still unread.
+      if (passive && lifetime.binding === key) watcher?.refresh();
+      return;
+    }
     const failures = [intents, saved].filter(result => result.status === 'rejected');
     const denied = failures.find(({ reason }) => reason instanceof TextAnalysisApiError && reason.kind === 'unauthorized');
     const readStatus = denied
       ? denied.reason.status === 403 ? 'creator' : 'signedOut'
       : failures.length ? 'waiting' : null;
-    if (readStatus === 'waiting') {
-      retryTimer = setTimeout(() => watcher?.refresh(), delay + Math.random() * 500);
-      delay = Math.min(delay * 2, 30_000);
-    } else delay = 1000;
     const items = intents.status === 'fulfilled' ? intents.value.items.filter((item) => item.locator.kind !== 'enrollment_command') : [];
+    watcher?.settled(...failures.map(({ reason }) => reason as unknown), ...items.flatMap(item => item.state === 'unknown' ? [item.error] : []));
     const observations = intents.status === 'fulfilled' ? mergeObservations(items) : store.getState().observations;
     const outcome = refreshedOutcome(items, pending);
     const valid = !selected || (selection.status === 'fulfilled' && saved.status === 'fulfilled'
@@ -138,20 +129,17 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   }
   function setContext(context: TextAnalysisContext, role: TextAnalysisRole, expectedAccount: string | null) {
     const next = textAnalysisScopeKey(context, role, expectedAccount); if (next === key) {
-      if (context.companion && context.companion !== checkpoint) {
-        checkpoint = context.companion;
-        watcher?.refresh();
-      }
+      watcher?.changed(context.storage?.text_analysis);
       return;
     }
-    stopWatching();
+    watcher?.stop();
     page = undefined;
     savedPage = undefined;
-    checkpoint = context.companion;
     invalidate(); key = next; account = expectedAccount; enabled = textAnalysisScopeReady(context, role, expectedAccount);
     store.setState({ ...initial, binding: key, readStatus: context.connection === 'connected' && role === 'operator' ? 'creator' : 'offline' });
     if (enabled) {
-      watcher = followAnalysis(() => refresh(page, savedPage, true), () => store.getState().busy || store.getState().sourceLoading);
+      watcher = followAnalysis(() => refresh(page, savedPage, true), () => store.getState().busy || store.getState().sourceLoading,
+        { getState: () => context });
       void refresh();
     }
   }
@@ -180,6 +168,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
       if (lifetime.active()) {
         store.setState({ busy: false });
         watcher?.notify();
+        if (store.getState().message) watcher?.later();
         if (store.getState().readStatus === 'waiting') await refresh(page, savedPage, true);
         else void watcher?.drain();
       }
@@ -217,7 +206,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
       if (!lifetime.active()) return;
       if (!output.output.summaries.every((summary) => summary.evidence.every((entry) => entry.reference.account_ref === expected))) throw new Error('Account changed');
       store.setState({ saved: output });
-    } catch { if (lifetime.active()) store.setState({ message: 'We couldn’t open this saved preview.' }); }
+    } catch { if (lifetime.active()) { store.setState({ message: 'We couldn’t open this saved preview.' }); watcher?.later(); } }
     finally { if (lifetime.active()) { store.setState({ busy: false }); void watcher?.drain(); } }
   }
   async function openSource(reference: QuestionEvidence, retried = false) {
@@ -249,7 +238,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
     store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
     void watcher?.drain();
   }
-  function dispose() { stopWatching(); invalidate(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
+  function dispose() { watcher?.stop(); invalidate(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, refresh, prepare, confirm, recover, retry, openSaved, openSource, closeSource, dispose } };
 }
 export type TextAnalysisPreviewStore = ReturnType<typeof createTextAnalysisPreviewStore>;

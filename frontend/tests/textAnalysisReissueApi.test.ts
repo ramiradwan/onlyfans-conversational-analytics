@@ -74,6 +74,6 @@ describe('Local licence recovery API', () => {
     await expect(createTextAnalysisReissueApi({ fetcher, csrf: () => null }).begin()).rejects.toMatchObject({ code: 'unauthorized' });
     expect(fetcher).not.toHaveBeenCalled();
     fetcher.mockResolvedValue(new Response('private provider material', { status: 503 }));
-    await expect(createTextAnalysisReissueApi({ fetcher }).status()).rejects.toMatchObject({ code: 'unavailable', message: 'Licence recovery could not be verified.' });
+    await expect(createTextAnalysisReissueApi({ fetcher }).status()).rejects.toMatchObject({ code: 'unavailable', status: 503, message: 'Licence recovery could not be verified.' });
   });
 });

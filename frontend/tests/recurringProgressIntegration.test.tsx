@@ -870,10 +870,15 @@ describe('recurring mentions workspace', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it('shares one access check, follows changes and repairs a missed withdrawal', async () => {
+  it('shares one access check and hears of changes, also of one while the connection was lost', async () => {
+    const connect = () => bridgeTransportStore.acceptSession({ creator_account_id: findingsAccount, connection_id: 'sample',
+      bridge_session_id: 'session', binding: 'workspace', negotiated_protocol_version: '2', server_version: 'example' });
+    const say = (text_analysis: string) => act(() => bridgeTransportStore.setSystem({ creator_account_id: findingsAccount,
+      processing_mode: 'realtime', readiness: 'ready', updated_at: new Date().toISOString(), detail: null,
+      storage: { history: 'one', vault: null, text_analysis } }));
     bridgeTransportStore.bindAccount(findingsAccount);
-    bridgeTransportStore.acceptSession({ creator_account_id: findingsAccount, connection_id: 'sample',
-      bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
+    connect();
+    say('one');
     useUserStore.getState().actions.setUserRole('creator-ceo');
     const capability = { schema_version: 'paid-insights-pilot.v1', profile_sha256: profile, can_process: true,
       can_preview: false, can_acquire_preview: false, can_purchase: false };
@@ -891,14 +896,21 @@ describe('recurring mentions workspace', () => {
     fireEvent.focus(window);
     await until(() => expect(screen.getAllByText('yes')).toHaveLength(2));
     expect(fetcher).toHaveBeenCalledTimes(2);
+    for (let n = 0; n < 3; n++) say('one');
+    await settle();
+    expect(fetcher).toHaveBeenCalledTimes(2);
     grant = false;
-    act(() => bridgeTransportStore.setCompanion({ creator_account_id: findingsAccount, revision: 1,
-      changed_at: new Date().toISOString() }));
+    say('two');
     await until(() => expect(screen.getAllByText('no')).toHaveLength(2));
     expect(fetcher).toHaveBeenCalledTimes(3);
+    act(() => bridgeTransportStore.markDisconnected(true));
+    grant = true;
+    act(connect);
+    await until(() => expect(screen.getAllByText('yes')).toHaveLength(2));
+    expect(fetcher).toHaveBeenCalledTimes(4);
     view.unmount();
     fireEvent.focus(window);
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
 
   it('reads report access again on return and stops listening on unmount', async () => {

@@ -284,6 +284,8 @@ class AccessEventResponse(StreamingResponse):
             events.unwatch(self)
 
     async def frames(self):
+        from app.provisioning.events import saved_event
+
         signal = self.listener[1]
         loop = asyncio.get_running_loop()
         repair = loop.time() + _KEEPALIVE_SECONDS
@@ -304,7 +306,8 @@ class AccessEventResponse(StreamingResponse):
                 if self.archive and value[0] == "available":
                     from hashlib import sha256
                     payload["revision"] = sha256(repr(value[1]).encode()).hexdigest()
-                yield "event: access\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n"
+                saved = "" if self.archive else saved_event(value[1])
+                yield "event: access\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n" + saved
                 if value[0] == "locked":
                     return
                 previous = value
@@ -327,22 +330,22 @@ async def session_state_events(
     store: SQLiteAuthenticationStore = Depends(authentication_store),
     authority_port: WebAuthnAuthorityPort = Depends(webauthn_authority_port),
 ) -> StreamingResponse:
-    """Push the access value that session-state reports, so pages never poll it."""
+    """Push the access value that session-state reports and the entry to saved data, so pages never poll them."""
 
     _require_same_origin_read(request)
     from app.provisioning.state import next_authority_expiry
 
     def read():
-        from app.api.endpoints.saved_data import available
+        from app.api.endpoints.saved_data import pushed_entry
 
-        entry = available(request, store)
+        entry = pushed_entry(request, store)
         current = policy()
         decision, access = _session_access(current, authority_port)
         if access is not None:
             return access.value, entry
         actor = decision.authority
         change = store.latest_session_change(actor.principal_id) if isinstance(actor, SessionAuthority) else None
-        return 'available', _session_fields(request, current, store, decision), actor, change, entry
+        return 'available', entry, _session_fields(request, current, store, decision), actor, change
 
     return AccessEventResponse(access_streams(request.app), read, store.database, lambda: next_authority_expiry(store))
 

@@ -154,7 +154,7 @@ def build_desktop_setup(*, store, stage, extension_id, hosted_origin, authentica
 
 
 def attach_desktop_setup(application, *, core, launcher_token,
-                         actor=lambda request, mutation: None, pairing=None):
+                         actor=lambda request, mutation: None, pairing=None, saved=None):
     admissions, tasks, ceremonies = core.admissions, core.tasks, core.ceremonies
     coordinator = core.coordinator
     application.state.desktop_setup_core = core
@@ -176,7 +176,7 @@ def attach_desktop_setup(application, *, core, launcher_token,
     protected_entry=consume_protected_entry if getattr(coordinator.owner,"resolve_browser_launch",None) is not None else None
     application.include_router(admission_router(admissions, launcher_token=launcher_token,protected_entry=protected_entry))
     warm = None if ceremonies is None else getattr(ceremonies.client.transport, "warm", None)
-    application.include_router(desktop_router(coordinator, actor=actor, next_expiry=expiry, notices=tasks.current_notices, warm=warm))
+    application.include_router(desktop_router(coordinator, actor=actor, next_expiry=expiry, notices=tasks.current_notices, warm=warm, saved=saved))
     application.include_router(browser_router(coordinator, tasks, ceremonies, pairing=pairing))
     application.include_router(setup_surface_router())
     return coordinator

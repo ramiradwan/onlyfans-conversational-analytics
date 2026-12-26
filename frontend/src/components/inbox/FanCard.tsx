@@ -75,7 +75,7 @@ export function FanNote({ title = 'We can’t show what you’ve talked about', 
   return <Stack sx={theme => ({ borderRadius: `${fanCard.tileRadius}px`, p: 2.25, gap: 0.5,
     ...colors(quiet ? 'earlier' : 'row')(theme), color: 'text.primary' })}>
     <Typography sx={{ fontSize: '1.25rem', lineHeight: 1.3, fontWeight: 700, letterSpacing: '-0.015em', textWrap: 'balance' }}>{title}</Typography>
-    <Typography variant="body2" sx={{ color: 'text.secondary', lineHeight: 20 / 14 }}>{children}</Typography>
+    {children && <Typography variant="body2" sx={{ color: 'text.secondary', lineHeight: 20 / 14 }}>{children}</Typography>}
   </Stack>;
 }
 

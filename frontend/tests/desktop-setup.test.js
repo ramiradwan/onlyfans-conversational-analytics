@@ -2789,23 +2789,17 @@ it('bounds the wait for setup stream headers', async () => {
   } finally { vi.useRealTimers(); }
 });
 
-it('withdraws saved entry on an equal native enrollment checkpoint', async () => {
+it('hears of a withdrawn entry to saved data from the setup stream', async () => {
   const { followSavedEntry } = await import('../shared-setup/saved-data-entry.js');
-  const receive = vi.fn(), refresh = vi.fn();
-  let push;
-  const api = { state: vi.fn(async () => ({ enrolled: true, authenticated: false })),
-    watch: async (_signal, listener) => { push = listener; } };
-  const enrollment = new DesktopEnrollment({ api, receive: vi.fn(), refresh });
-  let available = true;
-  vi.stubGlobal('fetch', vi.fn(async () => response({ available })));
+  const receive = vi.fn(), frames = vi.fn(), request = vi.fn(async () => response({ available: true }));
+  vi.stubGlobal('fetch', request);
   const stop = followSavedEntry(receive);
   try {
-    await enrollment.check();
     await vi.waitFor(() => expect(receive).toHaveBeenLastCalledWith('available'));
-    available = false;
-    push('available', true);
-    await vi.waitFor(() => expect(receive).toHaveBeenLastCalledWith('unavailable'));
-    expect(api.state).toHaveBeenCalledTimes(2);
-    expect(refresh).not.toHaveBeenCalled();
-  } finally { stop(); enrollment.stop(); vi.unstubAllGlobals(); }
+    const event = new TextEncoder().encode('event: saved\ndata: {"available":false}\n\n');
+    await expect(setupEvents(fragmentedEvent(event), {}, new AbortController().signal, frames)).rejects.toThrow('stream_unavailable');
+    expect(receive).toHaveBeenLastCalledWith('unavailable');
+    expect(frames).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+  } finally { stop(); vi.unstubAllGlobals(); }
 });

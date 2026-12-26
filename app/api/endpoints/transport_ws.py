@@ -46,6 +46,7 @@ from app.transport.manager import (
     BridgeBinding,
     InMemoryTransportManager,
     ProgressStream,
+    _authentication_store,
     frame_text,
     utc_now,
 )
@@ -660,13 +661,33 @@ def _guard_pairing_reader(websocket, binding):
                 except (HTTPException, sqlite3.Error):
                     return None
 
+            def read_text_analysis(db):
+                from app.persistence.text_analysis_heads import text_analysis_head
+                from app.services.text_analysis_execution import execution_service
+                from app.services.text_analysis_native_acquisition import native_text_analysis_acquisition
+                from app.services.text_analysis_preview import preview_service
+
+                return text_analysis_head(db, _authentication_store(str(settings.auth_database_path)),
+                    binding.creator_account_id, now=utc_now(),
+                    # These start after the page connects, without a commit.
+                    services=[service() is not None
+                              for service in (execution_service, preview_service, native_text_analysis_acquisition)],
+                    schedule=lambda delay: setattr(websocket.state, "storage_delay", delay))
+
             def read_storage(known=None):
                 from app.api.activation import require_activated_runtime
                 from app.api.security import get_authenticated_runtime_policy, require_creator
                 from app.persistence.retention import storage_heads
 
+                websocket.state.storage_delay = None
+
                 def sample(creator):
-                    return storage_heads(transport_manager.canonical_database, binding.creator_account_id, creator=creator)
+                    canonical = transport_manager.canonical_database
+                    with canonical.read_snapshot() as db:
+                        heads = storage_heads(canonical, binding.creator_account_id, creator=creator, connection=db)
+                        if "text_analysis.heads" in binding.capabilities:
+                            heads["text_analysis"] = read_text_analysis(db)
+                    return heads
 
                 if unchanged(lambda: sample(known["vault"] is not None), known):
                     return known

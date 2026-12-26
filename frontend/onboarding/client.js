@@ -1,4 +1,3 @@
-import { invalidateSavedEntry } from '../shared-setup/saved-data-entry.js';
 import { command, operation, setupFrame, UUID } from './contract.js';
 import { setupEvents } from './events.js';
 import { browserRecoveryTarget, openProtectedBrowser, presentationGuard } from './browser-task.js';
@@ -353,7 +352,6 @@ export class DesktopSetupClient {
         const frame = setupFrame(text, this.generation);
         const value = frame.snapshot;
         if (this.value && value.revision < this.value.revision) throw new Error('invalid_snapshot');
-        invalidateSavedEntry();
         this.browserNotices = currentBrowserNotices(value, frame.browser_notices);
         // A feedback-only update must not drive a launch or continuation.
         const projection = JSON.stringify(value);

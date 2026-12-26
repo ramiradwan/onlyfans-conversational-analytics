@@ -56,7 +56,7 @@ const bridgeCapability = literal(
   'message.page',
   'state.catchup_freshness',
   'companion.checkpoint',
-  'bridge.lifetime', 'startup.ready', 'inbox.search', 'inbox.window', 'analytics.heads', 'report.progress', 'model.progress', 'storage.heads',
+  'bridge.lifetime', 'startup.ready', 'inbox.search', 'inbox.window', 'analytics.heads', 'report.progress', 'model.progress', 'storage.heads', 'text_analysis.heads',
 );
 
 const healthSummary = object({
@@ -394,7 +394,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     readiness: literal('ready', 'degraded', 'unavailable'),
     updated_at: isoDateTime,
     detail: nullable(string),
-  }, { storage: object({ history: nonEmptyString, vault: nullable(nonEmptyString) }), publications: object({ findings: nonEmptyString }, {
+  }, { storage: object({ history: nonEmptyString, vault: nullable(nonEmptyString) }, { text_analysis: nonEmptyString }), publications: object({ findings: nonEmptyString }, {
     metrics: nonEmptyString,
     counting: object({ removals: integer(0), counted_from: nullable(isoDateTime), days: array(object({ date: isoDateTime, sentiment_score: score, message_count: integer(1) })) }),
     disk_full: literal(true),

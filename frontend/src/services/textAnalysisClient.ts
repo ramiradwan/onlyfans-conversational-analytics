@@ -98,6 +98,11 @@ async function observedResult(intent: ClientIntent, record: ClientIntentRecord, 
   return { ...retained, state: 'resolved', result };
 }
 
+const previewState = (value: TextAnalysisObservation) =>
+  value.state === 'resolved' && 'request' in value.result ? value.result.receipt.state : null;
+const unfinished = (value: TextAnalysisObservation) =>
+  value.state !== 'resolved' || ['prepared', 'pending', 'running'].includes(previewState(value) ?? '');
+
 export function createTextAnalysisClient(api: TextAnalysisApi): TextAnalysisClient {
   let receipts = new Map<string, TextAnalysisObservation>();
   let binding: string | undefined;
@@ -229,13 +234,13 @@ export function createTextAnalysisClient(api: TextAnalysisApi): TextAnalysisClie
           const record = await verifiedRecord(value, value, lifetime);
           observation = await domainRead(intentFor(record), record, lifetime);
           active(lifetime);
-          if (observation.state === 'resolved' && (!('request' in observation.result)
-            || !['prepared', 'pending', 'running'].includes(observation.result.receipt.state))) {
+          // A saved result can still be deleted.
+          if (!unfinished(observation) && previewState(observation) !== 'committed') {
             if (resolved.size >= 4096) resolved.delete(resolved.keys().next().value!);
             resolved.set(key, observation);
           }
         }
-        if (visible.has(id(value)) || !resolved.has(key) || original && id(original.locator) === id(value)) items.push(observation);
+        if (visible.has(id(value)) || unfinished(observation) || original && id(original.locator) === id(value)) items.push(observation);
       }
       active(lifetime);
       if (original && !items.some(({ locator }) => locator.kind === original.locator.kind && locator.key === original.locator.key)) {

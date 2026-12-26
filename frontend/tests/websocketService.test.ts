@@ -794,6 +794,7 @@ it('repairs a missed window replacement at the requested place without replaying
     const expected = { selected: 'outside', start: 'ff01' };
     const hello = JSON.parse(socket.sent[0]);
     expect(hello.payload.capabilities).toContain('inbox.window');
+    expect(hello.payload.capabilities).toContain('text_analysis.heads');
     expect(hello.payload.window).toEqual(expected);
     accept(socket);
     const data = fixture('state.snapshot');

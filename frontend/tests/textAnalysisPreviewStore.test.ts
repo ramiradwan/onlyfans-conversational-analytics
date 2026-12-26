@@ -7,7 +7,7 @@ import outcomeFixture from '../../shared/nlp/application/v1/fixtures/preview-out
 import savedFixture from '../../shared/nlp/application/v1/fixtures/preview-saved.json';
 import prepareRecord from '../../shared/nlp/application/v1/fixtures/client-prepare-intent.json';
 import { parseSavedPreview, textAnalysisDigest, verifyPreviewOutcome, type ClientIntentRecord, type PreviewOutcome } from '../src/analytics/textAnalysisContract';
-import { createTextAnalysisApi, type TextAnalysisApi } from '../src/services/textAnalysisApi';
+import { createTextAnalysisApi, TextAnalysisApiError, type TextAnalysisApi } from '../src/services/textAnalysisApi';
 import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
 import { createTextAnalysisPreviewStore, type TextAnalysisPreviewStore } from '../src/store/textAnalysisPreviewStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
@@ -193,6 +193,56 @@ it('follows a new local preview page on return and revalidates the selected outp
   await vi.waitFor(() => expect(store.getState().saved).toBeNull());
   expect(api.prepare).not.toHaveBeenCalled();
   expect(api.confirm).not.toHaveBeenCalled();
+});
+
+it('lists a preview that another window saved, also one from a lost connection, and asks for nothing without a change', async () => {
+  const { api, saved } = await fixture();
+  const items = [{ contribution_id: saved.output.contribution_id }];
+  const say = (text_analysis: string, more = {}) => store.actions.setContext({ ...context(),
+    storage: { history: 'one', vault: null, text_analysis }, ...more }, 'creator-ceo', 'example-account');
+  api.savedList.mockResolvedValue({ items: [], next_after: null });
+  say('one');
+  await vi.waitFor(() => expect(store.getState()).toMatchObject({ busy: false, savedIds: [] }));
+  api.savedList.mockClear().mockResolvedValue({ items, next_after: null });
+  for (let n = 0; n < 3; n++) say('one');
+  expect(api.savedList).not.toHaveBeenCalled();
+  say('two');
+  await vi.waitFor(() => expect(store.getState()).toMatchObject({ busy: false, savedIds: [items[0].contribution_id] }));
+  say('two', { session: null, connection: 'disconnected' });
+  api.savedList.mockResolvedValue({ items: [], next_after: null });
+  say('three');
+  await vi.waitFor(() => expect(store.getState()).toMatchObject({ busy: false, readStatus: null, savedIds: [] }));
+  expect(api.savedList).toHaveBeenCalledTimes(2);
+});
+
+it.each([[404, false], [409, false], [503, true], [null, true]])('after the failure %s asks again: %s', async (status, again) => {
+  const { api } = await fixture();
+  api.savedList.mockRejectedValue(new TextAnalysisApiError('unknown', status));
+  vi.useFakeTimers();
+  try {
+    await store.actions.refresh();
+    api.savedList.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.savedList.mock.calls.length > 0).toBe(again);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(['opens', 'closes'])('takes a removed preview off the page when a quote %s during the read that finds out', async change => {
+  const { api, saved } = await fixture();
+  const reference = saved.output.summaries[1].evidence[0].reference;
+  const removed = new TextAnalysisApiError('unknown', 404);
+  await store.actions.openSaved(saved.output.contribution_id);
+  if (change === 'closes') await store.actions.openSource(reference);
+  let answer!: () => void;
+  api.saved.mockImplementationOnce(() => new Promise((_resolve, reject) => { answer = () => reject(removed); })).mockRejectedValue(removed);
+  api.savedList.mockResolvedValue({ items: [], next_after: null });
+  store.actions.setContext({ ...context(), storage: { history: 'one', vault: null, text_analysis: 'removed' } }, 'creator-ceo', 'example-account');
+  await vi.waitFor(() => expect(answer).toBeTypeOf('function'));
+  if (change === 'closes') store.actions.closeSource();
+  else await store.actions.openSource(reference);
+  expect(store.getState().saved).toBe(saved);
+  answer();
+  await vi.waitFor(() => expect(store.getState()).toMatchObject({ busy: false, saved: null, savedIds: [], source: null }));
 });
 
 it('recovers the exact retained preview after a lost reply outside the first page', async () => {

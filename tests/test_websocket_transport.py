@@ -1088,6 +1088,38 @@ async def test_a_held_page_delays_no_other_and_then_gets_the_newest_frame_of_eac
 
 
 @pytest.mark.asyncio
+async def test_a_held_page_ends_with_the_newest_marker_of_each_kind():
+    """A state leaves out what isn't known, and the page keeps the part that it had."""
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    page = HeldWebSocket("page", [])
+    binding = await manager.bind_bridge(page, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+                                        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+    state = manager.system_state_payload(DEV_ACCOUNT_ID)
+
+    def storage(number):
+        return {"storage": {"history": "history", "vault": None, "text_analysis": f"text-{number}"}}
+
+    def publications(number):
+        return {"publications": {"findings": f"findings-{number}"}}
+
+    try:
+        await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
+        await asyncio.wait_for(page.entered.wait(), TEST_WAIT_SECONDS)
+        for parts in (storage(1) | publications(1), storage(2), storage(3) | publications(3), publications(4), {}):
+            await manager.send_bridge(page, "system.state", state | parts)
+        page.hold.set()
+        await wait_for_test_state(lambda: page.events and page.events[-1][2]["payload"].keys() == state.keys())
+        shown = {}
+        for _, _, frame in page.events:
+            shown.update(frame["payload"])
+        assert (shown["storage"], shown["publications"]) == (storage(3)["storage"], publications(4)["publications"])
+        assert len(page.events) == 5
+    finally:
+        page.hold.set()
+        await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
 async def test_a_new_list_leaves_a_waiting_pairing_change():
     """A page without the checkpoint hears of a pairing change only once."""
     manager = InMemoryTransportManager(create_canonical_repositories("memory"))

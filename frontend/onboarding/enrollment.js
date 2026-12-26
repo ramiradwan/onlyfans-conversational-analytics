@@ -1,4 +1,3 @@
-import { invalidateSavedEntry } from '../shared-setup/saved-data-entry.js';
 import { AccessFollower, createWebAuthnApi, EnrollmentOutcomeError, lapsedAccess, LoginOutcomeError, PASSKEY_STATUS_RETRY_DELAYS, WebAuthnStatusError } from '../shared-setup/webauthn.ts';
 
 
@@ -20,10 +19,7 @@ export class DesktopEnrollment {
   watch() {
     if (this.watcher || !this.api.watch) return;
     this.watcher = new AbortController();
-    void this.api.watch(this.watcher.signal, (access, checkpoint) => {
-      invalidateSavedEntry();
-      this.follower.push(access, checkpoint);
-    });
+    void this.api.watch(this.watcher.signal, (access, checkpoint) => this.follower.push(access, checkpoint));
   }
   // Each read or ceremony holds the follower until it ends. A newer one retires
   // it at once, so the comparison never waits for a retired request to settle.

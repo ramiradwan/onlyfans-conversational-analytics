@@ -110,7 +110,7 @@ export async function prepareFanCard(page, name, change = text => text) {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/conversation-subjects')) {
       if (state === 'opening') return undefined;
-      // A final answer shows the same note as twelve seconds of failed reads.
+      // A final answer shows the note at once. Failed reads show it after twelve seconds and say that the app keeps trying.
       return FAN_CARDS[state] ? route.fulfill({ json: report(FAN_CARDS[state], publication, url.searchParams) })
         : route.fulfill({ status: 422, json: {} });
     }
@@ -187,7 +187,7 @@ export const FAN_CARD_SCREENS = {
   few: words('Almost! I’ll post it on Sunday.'),
   'long-names': words('Coming up this week.'),
   nothing: words('Nothing raised yet'),
-  trouble: words('The app keeps trying.'),
+  trouble: words('We can’t show what you’ve talked about'),
   detail: page => showInChat(page).nth(2),
   'detail-quiet': page => showInChat(page).nth(2),
   message: page => page.getByRole('button', { name: 'Latest messages', exact: true }),

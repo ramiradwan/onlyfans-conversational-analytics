@@ -23,7 +23,7 @@ import type {
 import type { MessageApi } from '../src/services/messageApi';
 import { acceptList, acceptReadiness, connectionLost, recheck, startReadiness } from '../src/services/startupReadiness';
 import { startWith } from './programFixture';
-import { createBridgeTransportStore } from '../src/store/transportStore';
+import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import OperatorInboxView from '../src/views/OperatorInboxView';
 import { announcements, longGap, pass } from './renewal';
@@ -1052,9 +1052,14 @@ it.each([
     expect(subjects.textContent).not.toMatch(/Ping|The later message/);
     if (status !== 503) expect(fixture.refresh).toHaveBeenCalled();
     expect(within(subjects).getAllByRole('button')).toEqual([hideCard()]);
-    await pass(status === 403 ? 30_000 : 3000);
+    if (status === 403) act(() => {
+      bridgeTransportStore.bindAccount(ACCOUNT_ID);
+      bridgeTransportStore.acceptSession({ creator_account_id: ACCOUNT_ID, connection_id: 'next',
+        bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
+    });
+    await pass(3000);
     expect(Boolean(screen.queryByRole('button', named('Ping')))).toBe(Boolean(status));
-  } finally { vi.useRealTimers(); fixture.dispose(); }
+  } finally { vi.useRealTimers(); fixture.dispose(); bridgeTransportStore.reset(); }
 });
 
 it('reserves the subjects column and scrolling height across loading, empty and results', async () => {

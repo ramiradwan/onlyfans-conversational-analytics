@@ -14,6 +14,7 @@ import { keepsTrying, quitAndOpen } from '../../services/startupCopy';
 import { readiness as startupReadiness, resultVersion } from '../../services/startupReadiness';
 import { analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
 import { ResultRead } from '../../store/resultRead';
+import { bridgeTransportStore } from '../../store/transportStore';
 import { ResultSlot } from '../ui/ResultSlot';
 import { MessageShapes, SubjectShapes } from '../ui/Skeletons';
 import { WaitingWords } from '../ui/StartupStatus';
@@ -244,9 +245,15 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
   useEffect(() => () => repeats.reset(), [repeats]);
   useEffect(() => {
     if (failure !== 'final') return;
-    const timer = setTimeout(readAgain, 30_000);
-    return () => clearTimeout(timer);
-  }, [attempt, failure, readAgain]);
+    // Only another report or another connection can answer now. A new report starts its own read.
+    let { session } = bridgeTransportStore.getState();
+    return bridgeTransportStore.subscribe(() => {
+      const next = bridgeTransportStore.getState().session;
+      if (!next || next === session) return;
+      session = next;
+      readAgain();
+    });
+  }, [failure, readAgain]);
 
   useLayoutEffect(() => {
     const node = scroll.current;
@@ -328,13 +335,14 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
 
   const reading = total !== null && report ? { read: total - report.reading.unread, total } : null;
   const atLeast = report !== null && !isExact(report.reading, total);
-  const trouble = closed && !retrying ? quitAndOpen : (closed || failure) && keepsTrying;
+  const trouble = closed || failure !== null;
+  const advice = closed && !retrying ? quitAndOpen : (closed || failure === 'repeating') && keepsTrying;
   const unfinished = report?.unavailable_reason === 'assessment_incomplete' && report.reading.unread > 0;
   const paused = report !== null && report.reading.paused && report.reading.unread > 0;
   const shapes = !trouble && !subjects.length && !nothing && !unprepared && !paused && (!report?.unavailable_reason || unfinished);
   const messages = subject && { ...subject, mentions: subject.mentions.filter(({ reference }) => ready === opened && wordsOf(reference)) };
   // An opened subject also takes the place of the title, so its area is a new one and not the moved list.
-  return <FanCard close={close} title={opened === null || Boolean(trouble)} tile={messages && !renewing ? index : undefined}>
+  return <FanCard close={close} title={opened === null || trouble} tile={messages && !renewing ? index : undefined}>
     <Box key={String(opened === null)} ref={scroll} tabIndex={-1} data-reading-viewport aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
       onPointerEnter={() => { pointer.current = true; }} onPointerLeave={() => { pointer.current = false; if (!inside()) settle(); }}
       onBlur={event => { if (!pointer.current && !event.currentTarget.contains(event.relatedTarget)) settle(); }}
@@ -342,7 +350,7 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
       <WaitingWords renewing={renewing || shapes && !reading} sx={{ px: '18px', transform: 'translateY(14px)' }}>Finding subjects…</WaitingWords>
       <ResultSlot empty={renewing} placeholder={<Box sx={{ position: 'sticky', top: 0, pt: messages ? 1.25 : 0 }}><SubjectShapes /></Box>}>
         <Box role="status">
-          {trouble ? <FanNote>{trouble}</FanNote>
+          {trouble ? <FanNote>{advice}</FanNote>
             : nothing ? <FanNote quiet title="Nothing raised yet">Subjects show up here as this fan raises them.</FanNote>
               : unprepared ? <FanNote title="Nothing to show yet">What this fan raises shows up here once the app has checked their messages.</FanNote>
                 : paused && !subjects.length ? <FanNote title="Reading was paused">To continue, go to Settings.</FanNote>

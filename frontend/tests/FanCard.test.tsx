@@ -11,6 +11,7 @@ import { ConversationSubjectsPane } from '../src/components/inbox/ConversationSu
 import { inOrder, keepPlaces, subjectTitle, todayLabel, wantedWords, withoutMessages } from '../src/components/inbox/fanSubjects';
 import type { SavedWords } from '../src/components/inbox/useSavedWords';
 import { analyticsStoreActions } from '../src/store/analyticsStore';
+import { bridgeTransportStore } from '../src/store/transportStore';
 import { findingsBaselineFixture } from '../src/story-only/findingsFixtures';
 import { theme } from '../src/theme';
 import { pass } from './renewal';
@@ -284,6 +285,30 @@ describe('the list', () => {
     publish(answer(SIX));
     await pass(30_000);
     expect(order()).toHaveLength(6);
+  });
+
+  it('reads again after a refusal only with the next report or connection', async () => {
+    const connect = () => act(async () => bridgeTransportStore.acceptSession({ creator_account_id: ACCOUNT, connection_id: 'sample',
+      bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' }));
+    bridgeTransportStore.bindAccount(ACCOUNT);
+    await connect();
+    try {
+      const update = show(() => new Response(null, { status: 404 }));
+      await update();
+      await pass(600_000);
+      expect(reads).toHaveBeenCalledOnce();
+      expect(card().textContent).toBe('What you’ve talked aboutWe can’t show what you’ve talked about');
+      await update(answer(SIX));
+      expect(order()).toHaveLength(6);
+      await update(() => new Response(null, { status: 404 }));
+      expect(order()).toHaveLength(0);
+      act(() => bridgeTransportStore.markDisconnected());
+      publish(answer(SIX));
+      await connect();
+      await pass(0);
+      expect(order()).toHaveLength(6);
+      expect(reads).toHaveBeenCalledTimes(4);
+    } finally { bridgeTransportStore.reset(); }
   });
 
   it('keeps the first tile as it is after midnight until the next report', async () => {

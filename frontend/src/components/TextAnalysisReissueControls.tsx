@@ -64,8 +64,8 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
       const current = () => active() && !controller.signal.aborted && sequence.current === request;
       try {
         const next = await api.status(controller.signal);
-        if (current()) { setView(next); setReadFailed(false); setError(false); }
-      } catch { if (current()) setReadFailed(true); }
+        if (current()) { setView(next); setReadFailed(false); setError(false); watcher.settled(); }
+      } catch (reason) { if (current()) { setReadFailed(true); watcher.settled(reason); } }
       finally { if (current()) setBusy(false); }
     }, () => running.current !== null, transport);
     watcher.refresh();
@@ -88,7 +88,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
           && next.current.flow_id === current?.flow_id) next = await api.begin(signal);
         if (currentRequest()) { setView(next); setOpened(null); }
       }
-    } catch { if (currentRequest()) setError(true); }
+    } catch { if (currentRequest()) { setError(true); observer.current?.later(); } }
     finally {
       if (running.current === request) running.current = null;
       if (currentRequest()) {

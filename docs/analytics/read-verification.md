@@ -42,6 +42,8 @@ A raised deletion fence of the analysis, a storage failure or a closing schedule
 
 The state of the saved report is separate from both. It waits for the open store and for unfinished removals, never for a build or for these checks. The names in a state reach back over at most 64 removals and 100 conversations, and not beyond a removal whose conversations are unknown. When a state brings a new number and its names do not reach back to the number that the page knew, the page withdraws all results that can hold a removed message, also the Summary and open questions. The [report contract](../adr/0057-optional-local-nlp-contracts.md#2026-12-23-one-fans-subjects-during-removals) describes what a client may keep.
 
+A page that advertises `text_analysis.heads` also gets a marker in `storage.text_analysis`. It is a hash over what the text-analysis answers are read from: the account's mode, its saved requests and previews, the access they need, and how many of the known times at which one of them ends have passed. Every commit to one of these stores checks it, and one timer waits for the next known time. The page reads again when the marker differs from the one it knew, also after a lost connection. After a fault or without an answer it repeats the read with a delay growing to 30 seconds. A refusal isn't repeated, because it ends with a change of the marker or with a new connection.
+
 ## Bounded reply selection
 
 The reply query selects one message within the requested period and all messages tied at the latest retained timestamp through the analysis cutoff. It does not load every message in each selected conversation.

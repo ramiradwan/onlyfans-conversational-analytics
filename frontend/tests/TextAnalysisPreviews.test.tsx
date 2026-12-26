@@ -403,7 +403,6 @@ describe('preview list recovery', () => {
   const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
   it.each([
-    ['retainedList', 'conflict', 409], ['savedList', 'conflict', 409],
     ['retainedList', 'unavailable', 503], ['savedList', 'unavailable', 503],
     ['retainedList', 'unknown', 429], ['savedList', 'unknown', null],
   ] as const)('restores Prepare after %s returns %s (%s) with no interaction', async (read, kind, status) => {
@@ -423,10 +422,25 @@ describe('preview list recovery', () => {
     expect(x.api.retain).not.toHaveBeenCalled();
   });
 
-  it('keeps one waiting line through a second refusal and a delayed reply', async () => {
+  it.each(['retainedList', 'savedList'] as const)('restores Prepare after a refusal of %s when the program announces a change', async read => {
+    const x = fixture();
+    x.api[read].mockRejectedValueOnce(new TextAnalysisApiError('conflict', 409));
+    const { card, prepare } = await show(x);
+    await advance(60_000);
+    expect(x.api[read]).toHaveBeenCalledOnce();
+    expect(prepare.disabled).toBe(true);
+    await act(async () => x.transport.setSystem({ creator_account_id: ACCOUNT, processing_mode: 'realtime', readiness: 'ready',
+      updated_at: '2026-10-26T00:00:00Z', detail: null, storage: { history: 'one', vault: null, text_analysis: 'changed' } }));
+    await advance(0);
+    expect(x.api[read]).toHaveBeenCalledTimes(2);
+    expect(prepare.disabled).toBe(false);
+    expect(card.getByRole('status').textContent).toBe('');
+  });
+
+  it('keeps one waiting line through a second failure and a delayed reply', async () => {
     const x = fixture(), answer = deferred<Awaited<ReturnType<TextAnalysisApi['savedList']>>>();
-    const refused = new TextAnalysisApiError('conflict', 409);
-    x.api.savedList.mockRejectedValueOnce(refused).mockRejectedValueOnce(refused).mockReturnValueOnce(answer.promise);
+    const failed = new TextAnalysisApiError('unavailable', 503);
+    x.api.savedList.mockRejectedValueOnce(failed).mockRejectedValueOnce(failed).mockReturnValueOnce(answer.promise);
     const { card, prepare } = await show(x);
     const line = card.getByRole('status');
     expect(line.textContent).toBe('Waiting for previews…');

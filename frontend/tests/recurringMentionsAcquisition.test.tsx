@@ -1,5 +1,5 @@
 import { ThemeProvider } from '@mui/material/styles';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RecurringMentionsAcquisition } from '../src/components/analytics/RecurringMentionsAcquisition';
@@ -120,6 +120,17 @@ describe('Installed text analysis acquisition', () => {
     await expect(api.submit('paid', id, reviewId, new AbortController().signal)).rejects.toThrow();
     expect(fetcher).not.toHaveBeenCalled();
   });
+});
+
+it.each([[404, false], [409, false], [503, true]])('after the failure %s asks again: %s', async (status, again) => {
+  vi.useFakeTimers();
+  try {
+    const x = setup();
+    x.fetcher.mockImplementation(async () => new Response(null, { status }));
+    render(x.view());
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(x.paths().length > 1).toBe(again);
+  } finally { vi.useRealTimers(); }
 });
 
 it('observes only local acquisition status on a bound report return', async () => {

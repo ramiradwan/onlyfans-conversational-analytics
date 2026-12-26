@@ -15,6 +15,7 @@ vi.mock('../shared-setup/webauthn', async () => {
 });
 
 import { App } from '../src/App';
+import { receiveSavedEntry } from '../shared-setup/saved-data-entry';
 import { webauthnApi } from '../shared-setup/webauthn';
 import { BrowserExtensionControls } from '../src/components/BrowserExtensionControls';
 import { CommercialActivationControls } from '../src/components/CommercialActivationControls';
@@ -333,17 +334,12 @@ it('restores only a validated conversation on both returns', async () => {
   expect(returnPath(new URL('https://example.test/inbox?conversation=a&conversation=b'))).toBe('/inbox');
 });
 
-it('withdraws the archive link on a same-category access frame before repair', async () => {
+it('withdraws the archive link when the program announces it', async () => {
   injectUnauthenticatedConfig();
-  let available = true;
-  let wake!: () => void;
-  vi.spyOn(webauthnApi, 'watch').mockImplementationOnce(async (_signal, receive) => {
-    wake = () => receive('available', true);
-  });
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ available })));
+  vi.spyOn(webauthnApi, 'watch').mockResolvedValueOnce(undefined);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ available: true })));
   render(<App />);
   const link = await screen.findByRole('link', { name: 'Open saved data with your passkey' });
-  available = false;
-  wake();
-  await waitFor(() => expect(link.isConnected).toBe(false));
+  act(() => receiveSavedEntry('{"available":false}'));
+  expect(link.isConnected).toBe(false);
 });

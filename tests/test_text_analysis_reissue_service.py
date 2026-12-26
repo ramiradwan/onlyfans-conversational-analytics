@@ -80,6 +80,27 @@ def ready(b):
     return b.store.finalization(r, b.inner)
 
 
+def test_the_marker_changes_with_a_reissue_and_with_the_end_of_its_entry(basis, tmp_path):
+    from app.persistence.factory import create_canonical_repositories
+    from app.persistence.text_analysis_heads import text_analysis_head
+    canonical = create_canonical_repositories('sqlite', canonical_path=tmp_path/'canonical.db',
+                                              projection_path=tmp_path/'projection.db').database
+
+    def marker(now=NOW):
+        due = []
+        with canonical.read_snapshot() as db:
+            return text_analysis_head(db, basis.auth, 'account', now=now, schedule=due.append), due
+
+    before, due = marker()
+    assert marker() == (before, due) and not due
+    started = reserve(basis)
+    reserved, _ = marker()
+    basis.store.prepared(started, basis.prepared)
+    prepared, due = marker()
+    ended, _ = marker(NOW + timedelta(seconds=due[0]))
+    assert len({before, reserved, prepared, ended}) == 4
+
+
 class FixtureClient:
     def __init__(self, b):
         self.b = b

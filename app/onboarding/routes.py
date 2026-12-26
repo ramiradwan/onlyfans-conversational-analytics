@@ -13,7 +13,7 @@ from app.onboarding.admission import AdmissionRefused
 from app.onboarding.admission_routes import HEADERS, authorize
 from app.onboarding.contract import DOCUMENT_UTF8_BYTES, SETUP_FRAME_UTF8_BYTES
 from app.onboarding.coordinator import CommandRefused, DesktopOnboardingCoordinator
-from app.provisioning.events import events
+from app.provisioning.events import events, saved_event
 from app.security.account_passkey import AccountPasskeyRefused
 
 # A view offering one of these can start a sign-in from its next click.
@@ -62,10 +62,10 @@ def _refused(error):
 
 class DesktopEventResponse(StreamingResponse):
     """The response owns its subscription, even if no body is ever consumed."""
-    def __init__(self, coordinator, session, *, actor, active, deadline, notices=None, warm=None):
+    def __init__(self, coordinator, session, *, actor, active, deadline, notices=None, warm=None, saved=None):
         self.coordinator, self.session = coordinator, session
         self.actor, self.active, self.deadline = actor, active, deadline
-        self.notices, self.warm = notices, warm
+        self.notices, self.warm, self.saved = notices, warm, saved
         super().__init__(self.frames(), media_type="text/event-stream", headers=HEADERS | {"X-Accel-Buffering": "no"})
         self.listener = None
 
@@ -113,10 +113,11 @@ class DesktopEventResponse(StreamingResponse):
                 encoded = json.dumps(projection, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
                 if len(encoded.encode("utf-8")) > SETUP_FRAME_UTF8_BYTES:
                     return
-                if encoded != previous or loop.time() >= repair:
+                entry = await asyncio.to_thread(self.saved) if self.saved else None
+                if (encoded, entry) != previous or loop.time() >= repair:
                     repair = loop.time() + 15
-                    yield f"event: {SCOPED_SETUP_EVENT}\ndata: {encoded}\n\n"
-                    previous = encoded
+                    yield f"event: {SCOPED_SETUP_EVENT}\ndata: {encoded}\n\n" + (saved_event(entry) if entry else "")
+                    previous = encoded, entry
                 remaining = min(self.session.expires_at - self.coordinator.admissions._now(), self.deadline())
                 if remaining <= 0:
                     yield "event: setup-end\ndata: {}\n\n"
@@ -137,7 +138,7 @@ class DesktopEventResponse(StreamingResponse):
 
 
 def desktop_router(coordinator: DesktopOnboardingCoordinator, *, actor=lambda request, mutation: None,
-                   next_expiry=lambda: 1800.0, notices=None, warm=None) -> APIRouter:
+                   next_expiry=lambda: 1800.0, notices=None, warm=None, saved=None) -> APIRouter:
     router = APIRouter(prefix="/api/v1/desktop/setup")
     active_streams = set()
 
@@ -226,6 +227,7 @@ def desktop_router(coordinator: DesktopOnboardingCoordinator, *, actor=lambda re
         if profiles and profiles != [SCOPED_SETUP_EVENT]:
             raise HTTPException(400, "Invalid setup event profile")
         return DesktopEventResponse(coordinator, session, actor=lambda: actor(request, False),
-                                    active=active_streams, deadline=next_expiry, notices=notices, warm=warm)
+                                    active=active_streams, deadline=next_expiry, notices=notices, warm=warm,
+                                    saved=saved and (lambda: saved(request)))
 
     return router

@@ -607,12 +607,20 @@ def test_revoked_local_session_cannot_discover_or_resume_reissue(http):
     assert len(x.requests) == before and _count(x) == 1
 
 
-def test_unconfigured_provider_refuses_without_creating_key_intent_or_request(http):
+def test_unconfigured_provider_refuses_without_creating_key_intent_or_request(http, monkeypatch):
     x, client = http
+
+    def fault(*_):
+        raise OSError()
+
+    with monkeypatch.context() as patch:
+        # A fault of the service answers otherwise, because it can pass.
+        patch.setattr(type(reissue_service()), 'status', fault)
+        assert client.get(PATH).status_code == 503
     configure_reissue_service(None)
     before = x.client.key_authority.ensure_calls
-    assert client.get(PATH).status_code == 503
-    assert client.post(PATH, json={}).status_code == 503
+    assert client.get(PATH).status_code == 404
+    assert client.post(PATH, json={}).status_code == 404
     assert _count(x) == 0 and x.requests == [] and x.client.key_authority.ensure_calls == before
 
 

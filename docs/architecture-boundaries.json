@@ -424,6 +424,7 @@
         "app/persistence/text_analysis_reissue.py",
         "app/persistence/text_analysis_native_acquisition.py",
         "app/persistence/text_analysis_client.py",
+        "app/persistence/text_analysis_heads.py",
         "app/persistence/authoritative_pair.py"
       ],
       "role": "Authoritative canonical conversation storage, SQLite database lifecycle and SQLCipher runtime qualification, schema migrations, and irreversible deletion closure.",

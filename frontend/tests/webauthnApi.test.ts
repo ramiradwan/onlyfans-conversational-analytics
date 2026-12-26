@@ -513,6 +513,9 @@ it('distinguishes an unreadable saved entry from confirmed absence', async () =>
   const { savedDataEntry } = await import('../shared-setup/saved-data-entry');
   expect(await savedDataEntry(undefined, async () => new Response(null, { status: 503 }))).toBe('unknown');
   expect(await savedDataEntry(undefined, async () => json({ available: false }))).toBe('unavailable');
+  for (const status of [401, 403, 404, 409]) {
+    expect(await savedDataEntry(undefined, async () => new Response(null, { status }))).toBe('unavailable');
+  }
 });
 
 it('drains a same-category checkpoint after a held status read', () => {
@@ -548,7 +551,8 @@ it('coalesces saved entry notifications and ignores an expired read', async () =
       await vi.advanceTimersByTimeAsync(0);
       expect(receive).toHaveBeenCalledTimes(n + 1);
     }
-    await vi.advanceTimersByTimeAsync(8000);
+    invalidateSavedEntry();
+    await vi.advanceTimersByTimeAsync(8000 + 2000);
     expect(request).toHaveBeenCalledTimes(10);
     reads[9](json({ available: false }));
     await vi.advanceTimersByTimeAsync(0);
@@ -556,4 +560,75 @@ it('coalesces saved entry notifications and ignores an expired read', async () =
     await vi.advanceTimersByTimeAsync(0);
     expect(receive).toHaveBeenLastCalledWith('unavailable');
   } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
+
+it.each([[503, 0], [undefined, 8000]])('waits longer after each failed question about saved data: %s', async (status, limit) => {
+  const { followSavedEntry } = await import('../shared-setup/saved-data-entry');
+  vi.useFakeTimers();
+  const request = vi.fn(() => status ? Promise.resolve(new Response(null, { status })) : new Promise<Response>(() => {}));
+  vi.stubGlobal('fetch', request);
+  const stop = followSavedEntry(vi.fn());
+  try {
+    let asked = 1;
+    for (const wait of [2000, 4000, 8000, 16_000, 30_000, 30_000]) {
+      await vi.advanceTimersByTimeAsync(limit + wait - 1);
+      expect(request).toHaveBeenCalledTimes(asked);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(request).toHaveBeenCalledTimes(++asked);
+    }
+  } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
+
+it('asks about saved data once more after a refusal only when the page wakes up', async () => {
+  const { followSavedEntry } = await import('../shared-setup/saved-data-entry');
+  vi.useFakeTimers();
+  const receive = vi.fn(), request = vi.fn(async () => new Response(null, { status: 409 }));
+  vi.stubGlobal('fetch', request);
+  const stop = followSavedEntry(receive);
+  try {
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(request).toHaveBeenCalledOnce();
+    expect(receive).toHaveBeenLastCalledWith('unavailable');
+    window.dispatchEvent(new Event('focus'));
+    expect(request).toHaveBeenCalledTimes(2);
+  } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
+
+it('hears a changed entry to saved data from the stream, also after a lost connection, and asks for none', async () => {
+  const { followSavedEntry } = await import('../shared-setup/saved-data-entry');
+  vi.useFakeTimers();
+  const receive = vi.fn(), stop = new AbortController(), encoder = new TextEncoder();
+  let answer!: (value: Response) => void;
+  const asked = vi.fn(() => new Promise<Response>(resolve => { answer = resolve; }));
+  vi.stubGlobal('fetch', asked);
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const request = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start: opened => { stream = opened; } }),
+    { headers: { 'Content-Type': 'text/event-stream' } }));
+  const push = async (entry: object) => {
+    stream.enqueue(encoder.encode(`${frame('available')}event: saved\ndata: ${JSON.stringify(entry)}\n\n`));
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  const unfollow = followSavedEntry(receive);
+  try {
+    void createWebAuthnApi({ fetch: request as typeof fetch }).watch!(stop.signal, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    await push({ available: false });
+    // The answer to the first question is older than what the program has said since.
+    answer(json({ available: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(receive.mock.calls).toEqual([['unavailable']]);
+    for (let n = 0; n < 8; n++) { await vi.advanceTimersByTimeAsync(15_000); await push({ available: true }); }
+    expect(receive).toHaveBeenLastCalledWith('available');
+    expect(asked).toHaveBeenCalledOnce();
+
+    asked.mockRejectedValue(new TypeError('offline'));
+    stream.close();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(request).toHaveBeenCalledTimes(2);
+    await push({ available: true, authorization_expired: true });
+    expect(receive).toHaveBeenLastCalledWith('authorization-expired');
+    asked.mockClear();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(asked).not.toHaveBeenCalled();
+  } finally { unfollow(); stop.abort(); vi.useRealTimers(); vi.unstubAllGlobals(); }
 });

@@ -3,7 +3,6 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { DesktopState } from '../../onboarding/client.js';
 import { authorityRecoveryView, type RecoveryAction } from '../../shared-setup/authority-recovery.js';
 import { nativePasskeyPresentation, passkeyPermissionMessage, passkeyWindow } from '../../shared-setup/passkey-window.js';
-import { invalidateSavedEntry } from '../../shared-setup/saved-data-entry';
 import {
   AccessFollower, EnrollmentOutcomeError, lapsedAccess, LoginOutcomeError, PASSKEY_STATUS_RETRY_DELAYS, WebAuthnStatusError, webauthnApi,
   type AccessState, type PushedAccess, type WebAuthnApi,
@@ -101,10 +100,7 @@ export function WebAuthnAccessView({
     window.addEventListener('pagehide', retire);
     window.addEventListener('pageshow', resume);
     window.addEventListener('focus', resume);
-    void api.watch?.(controller.signal, (value, checkpoint) => {
-      invalidateSavedEntry();
-      follower.push(value, checkpoint);
-    });
+    void api.watch?.(controller.signal, (value, checkpoint) => follower.push(value, checkpoint));
     return () => {
       controller.abort();
       window.removeEventListener('blur', leave);
