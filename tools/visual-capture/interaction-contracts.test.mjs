@@ -114,6 +114,14 @@ test('the link in the footer of the extension setup is as wide as its words, and
     await page.goto(new URL('../../desktop/shell/unavailable.html', import.meta.url).href);
     await page.setContent(`<!doctype html>${product('extension/popup.css', 'extension/setup.css')}<body class="onboarding-workspace"><main></main>
       <footer class="onboarding-footer"><span>Independent software.</span><a href="#notice">Extension Privacy Notice</a></footer>`, { waitUntil: 'load' });
+    const targets = await page.locator('footer a').evaluate(link => {
+      const range = document.createRange();
+      range.selectNodeContents(link);
+      const { left, right, top, height } = range.getBoundingClientRect();
+      const hitsLink = x => document.elementFromPoint(x, top + height / 2) === link;
+      return { onText: hitsLink((left + right) / 2), besideText: hitsLink(right + 4) };
+    });
+    assert.deepEqual(targets, { onText: true, besideText: false });
     const { controls, faults } = await inspectInteractions(page);
     assert.deepEqual([controls, faults], [1, []]);
   } finally { await page.close(); }
