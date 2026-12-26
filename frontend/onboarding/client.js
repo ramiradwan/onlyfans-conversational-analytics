@@ -1,6 +1,6 @@
 import { command, operation, setupFrame, UUID } from './contract.js';
 import { setupEvents } from './events.js';
-import { browserRecoveryTarget, openProtectedBrowser, presentationGuard } from './browser-task.js';
+import { browserRecoveryTarget, missingBrowserReasons, openProtectedBrowser, presentationGuard } from './browser-task.js';
 
 // A helper tab reports why it ended. The desktop shows it where retry lives.
 const NOTICE_ERRORS = { extension_unavailable: 'extension_unavailable', profile_mismatch: 'profile_mismatch',
@@ -158,7 +158,7 @@ export class DesktopSetupClient {
       deadline: intent.deadline, returned: false,
     } : null;
     if (enrollment) this.passkeyReturn = enrollment;
-    // The native owner additionally requires Chrome or this window foreground.
+    // The native owner additionally requires a browser or this window foreground.
     // Window focus has no bearing on authentication or operation completion.
     const refused = () => { if (this.passkeyReturn === enrollment) this.passkeyReturn = null; };
     try {
@@ -374,7 +374,9 @@ export class DesktopSetupClient {
         this.retireCompletedFeedback();
         const preparingSelection = this.intent?.initialAuthentication === true
           && this.intent.operationId === this.pending && this.launchOperation === this.pending
-          && value.authentication?.state === 'selection-required' && value.authentication.authentication_attempt === null;
+          && value.authentication?.state === 'selection-required' && value.authentication.authentication_attempt === null
+          // The service refused the choice, and the same connection takes another one.
+          && !value.pending_operations.some(item => item.operation_id === this.pending && item.reason === 'operation_refused');
         if ((value.decision && value.decision.operation_id === this.pending)
           || (value.decision_status?.state === 'accepted' && value.decision_status.operation_id === this.pending)
           || (value.authentication?.operation_id === this.pending && value.authentication.actions.select && !preparingSelection)) {
@@ -462,11 +464,11 @@ export class DesktopSetupClient {
     try {
       // Check both outcomes before spending or reporting a one-use claim.
       const invoke = globalThis.__TAURI__?.core?.invoke;
-      const available = invoke && await invoke('desktop_chrome_available') === true;
+      const available = invoke && await invoke('desktop_browser_available') === true;
       if (!current() || this.value.authority_recovery_browser !== 'ready') return outcome('superseded', parent);
       if (!available) {
-        this.protectedLaunchError = 'chrome_unavailable';
-        return outcome('not-dispatched', parent, 'chrome_unavailable');
+        this.protectedLaunchError = 'browser_not_installed';
+        return outcome('not-dispatched', parent, 'browser_not_installed');
       }
       claimAttempted = true;
       const opened = await openProtectedBrowser(this);
@@ -664,7 +666,7 @@ export class DesktopSetupClient {
         : enrollPasskey && action === 'auth.select' ? authentication?.operation_id : null };
     this.remember(intent.operation_id);
     // An explicit protected sign-in continues through the default selection and
-    // the Chrome launch. Neither later step needs its own click.
+    // the browser launch. Neither later step needs its own click.
     this.recoverySignIn = intent.recover_authority && ['account.connect', 'auth.select'].includes(action)
       ? { epoch, parent: action === 'account.connect' ? intent.operation_id : authentication.operation_id,
           selected: action === 'auth.select', attempt: authentication?.authentication_attempt?.authentication_attempt_id ?? null,
@@ -851,7 +853,7 @@ export class DesktopSetupClient {
       if (!current()) return outcome('superseded', operationId);
       this.focusIntent = null;
       if (this.launchOperation === operationId) this.launchOperation = null;
-      const reason = error === 'chrome_unavailable' || error?.message === 'chrome_unavailable' ? 'chrome_unavailable' : 'browser_unavailable';
+      const reason = missingBrowserReasons.find(item => item === error || item === error?.message) ?? 'browser_unavailable';
       this.operationFeedback(operationId, this.value?.pending_operations.find(value => value.operation_id === operationId)?.action
         ?? (this.intent?.operationId === operationId ? this.intent.action : null), reason);
       this.notify();

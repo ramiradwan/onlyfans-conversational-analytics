@@ -286,8 +286,8 @@ class CompanionPairingService:
             return {**self._public(pin), "state": "cancelled"}
 
     @_boundary
-    def claim(self) -> CompanionPairingWindow:
-        return self.persistence.claim_request()
+    def claim(self, extension_id: str) -> CompanionPairingWindow:
+        return self.persistence.claim_request(extension_id)
 
     @_boundary
     def offer(self, window: CompanionPairingWindow, document: dict) -> dict:

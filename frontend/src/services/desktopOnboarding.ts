@@ -75,7 +75,8 @@ export function desktopInteractionFailure(outcome: DesktopInteractionOutcome): s
 
 const browserFeedbackMessages = new Map([
   ['browser_unavailable', 'The browser action could not be confirmed.'],
-  ['chrome_unavailable', 'The browser could not be opened.'],
+  ['browser_not_installed', 'Install Chrome or Edge to continue.'],
+  ['edge_not_installed', 'Install Edge to continue.'],
   ['extension_unavailable', 'The browser extension is not connected right now.'],
   ['profile_mismatch', 'Switch to the browser profile that has the extension.'],
   ['account_mismatch', 'Switch to the OnlyFans account you used for setup.'],
@@ -186,7 +187,7 @@ export const authorityRecoveryApi: AuthorityRecoveryApi = {
       const failure = desktopInteractionFailure(outcome);
       if (failure && client === current) throw Error(failure);
     } catch (error) {
-      if (client === current && !(error instanceof Error && error.message === 'chrome_unavailable') && current.session) {
+      if (client === current && !(error instanceof Error && error.message === 'browser_not_installed') && current.session) {
         void current.connect();
       }
       throw error;

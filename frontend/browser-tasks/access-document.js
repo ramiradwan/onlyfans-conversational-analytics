@@ -7,8 +7,8 @@ export function openAccessDocument(ticket, generation) {
     throw Error('entry_unavailable');
   }
   const socket = new WebSocket('ws://bridge.localhost:17871/api/v1/browser-tasks/access-document', 'ofca.browser-access.v1');
-  let payload, extension, closing = false, completed = false, reporting = false, missing = false;
-  const show = state => renderBrowserTask(document, { state, payload });
+  let payload, extensions, saved, extension, closing = false, completed = false, reporting = false, missing = false;
+  const show = state => renderBrowserTask(document, { state, payload, extensions });
   const deadline = setTimeout(stop, 10000);
   function stop() {
     clearTimeout(deadline);
@@ -21,8 +21,14 @@ export function openAccessDocument(ticket, generation) {
   function attach() {
     if (closing || reporting || !payload) return;
     extension?.close();
-    extension = connectExtension({ payload, receive(value) {
+    extension = connectExtension({ payload, extensions, saved, receive(value) {
       if (closing || reporting) return;
+      if (value.observation && extensions) {
+        // The extension that took the task keeps it when this page asks again.
+        const id = value.observation.extension_id;
+        payload = { ...payload, extension_id: id };
+        extensions = { [id]: extensions[id] };
+      }
       missing = ['unavailable', 'connection_lost'].includes(value.state);
       show(value.state);
       if (['ready', 'paused'].includes(value.state)) {
@@ -45,7 +51,7 @@ export function openAccessDocument(ticket, generation) {
   socket.addEventListener('error', stop, { once: true });
   socket.addEventListener('message', event => {
     try {
-      const value = JSON.parse(event.data);
+      const { extensions: possible, saved: known, ...value } = JSON.parse(event.data);
       if (reporting && exact(value, ['state']) && value.state === 'observed') {
         completed = true;
         show('reported');
@@ -56,6 +62,8 @@ export function openAccessDocument(ticket, generation) {
         || value.task.admission_generation !== generation || value.task.expires_at * 1000 <= Date.now()) throw Error('invalid_task');
       clearTimeout(deadline);
       payload = value;
+      extensions = possible;
+      saved = known;
       document.documentElement.dataset.accessDocument = 'true';
       attach();
     } catch { stop(); }

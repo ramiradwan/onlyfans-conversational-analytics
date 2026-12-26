@@ -146,7 +146,7 @@ def _admitted_companion(path, contract):
         brain_noise_public_key=b"b" * 32,
         wrapped_brain_noise_private_key=b"protected-test-noise-private-key",
     )
-    window = pairing.claim_request()
+    window = pairing.claim_request("a" * 32)
     window = pairing.offer_window(
         window.pairing_id,
         expected_version=window.version,

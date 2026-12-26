@@ -28,6 +28,7 @@ from app.api.security import (
     verify_same_origin,
 )
 from app.core.config import settings
+from app.core.trusted_extensions import trusted_extensions
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.security.companion_pairing import (
     CompanionPairingError,
@@ -468,20 +469,21 @@ async def browser_capture(request: Request):
         return _response({"detail": "pairing_storage_refused"}, 503)
 
 
-def _socket_origin(websocket: WebSocket) -> None:
+def _socket_origin(websocket: WebSocket) -> str:
+    """Admit a local socket of a trusted extension and return which one opened it."""
     expected_host = "127.0.0.1:17871"
     client = websocket.client
     try:
         loopback = client is not None and ipaddress.ip_address(client.host).is_loopback
     except ValueError:
         loopback = False
+    extension_id = websocket.headers.get("origin", "").removeprefix("chrome-extension://")
     if (
         not loopback
         or settings.websocket_bind_host not in {"127.0.0.1", "localhost", "::1"}
-        or not re.fullmatch(r"[a-p]{32}", settings.extension_id)
         or websocket.headers.get("host", "").lower() != expected_host
-        or websocket.headers.get("origin")
-        != f"chrome-extension://{settings.extension_id}"
+        or extension_id not in trusted_extensions()
+        or websocket.headers.get("origin") != f"chrome-extension://{extension_id}"
         or websocket.query_params
         or any(
             name in websocket.headers
@@ -490,6 +492,7 @@ def _socket_origin(websocket: WebSocket) -> None:
     ):
         raise _Refusal("pairing_account_refused", 403)
     require_activated_runtime()
+    return extension_id
 
 
 def _event_document(event: dict[str, Any]) -> dict[str, Any]:
@@ -649,7 +652,7 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
     complete = False
     incoming = None
     try:
-        _socket_origin(websocket)
+        extension_id = _socket_origin(websocket)
         await websocket.accept()
         incoming = _SocketInput(websocket)
         async with asyncio.timeout(WINDOW_TIMEOUT_SECONDS):
@@ -660,7 +663,7 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
                 raise _Refusal()
             service = await _work_step(incoming, companion_pairing_service)
             window = await _work_step(
-                incoming, service.claim, service=service, claim=True
+                incoming, lambda: service.claim(extension_id), service=service, claim=True
             )
             pairing_id = window.pairing_id
             offer = await _work_step(

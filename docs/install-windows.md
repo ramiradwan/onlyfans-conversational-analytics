@@ -7,23 +7,23 @@ Install the desktop app and browser extension from the same published package. Y
 ## Requirements
 
 - 64-bit Windows on a computer that supports hardware-backed device keys.
-- Google Chrome version 132 or later for setup and the browser extension.
+- Google Chrome or Microsoft Edge, version 132 or later, for setup and the browser extension.
 - Port `17871` available on your computer.
 
 ## Download and install
 
 1. Download the Windows installer and browser extension ZIP from the same published package. [Verify the files](verify-release.md) against the published checksums.
 2. Run `OnlyFans-Conversational-Analytics-Setup-<version>-x64.exe`. The app installs in your Windows user account and adds **Conversation Analytics** to the Start menu.
-3. Unpack the browser extension ZIP and add the unpacked folder through your browser's extensions page. The desktop installer does not add the extension for you.
+3. Unpack the browser extension ZIP and add the unpacked folder through your browser's extensions page. The desktop installer does not add the extension for you. The app treats the unpacked folder as the Chrome version of the extension, so add it to Chrome if you have both browsers.
 
-The installer checks for Microsoft Edge WebView2 Runtime and installs it if needed. Chrome is the browser used for setup tasks. You can install the app or the extension first.
+The installer checks for Microsoft Edge WebView2 Runtime and installs it if needed. Setup tasks open in Edge if the connected extension came from Edge's store, and in Chrome if it is the Chrome version. If Chrome isn't installed, they open in Edge. You can install the app or the extension first.
 
 ## Set up the desktop app
 
 1. Open **Conversation Analytics** from the installer or Start menu. Setup opens in the app.
-2. Select **Set up browser access**. In Chrome, use the profile containing the extension and your OnlyFans creator account. Review access and grant the requested site permission.
+2. Select **Set up browser access**. In the browser that opens, use the profile containing the extension and your OnlyFans creator account. Review access and grant the requested site permission.
 3. Return to the app and select **Sign in**. Complete the browser sign-in and any required account or computer approval.
-4. Set up a passkey on this computer, sign in, and connect Chrome when prompted. Open the dashboard when local setup is complete.
+4. Set up a passkey on this computer, sign in, and connect the browser when prompted. Open the dashboard when local setup is complete.
 
 Full analytics activation is available in Settings after local setup. It does not block opening the dashboard.
 

@@ -39,7 +39,7 @@ def test_browser_access_document_holds_admission_and_reports_once(tmp_path, monk
         admissions.consume(entry, role="browser_task")
     received = []
     documents = BrowserAccessDocuments(SimpleNamespace(admissions=admissions, _closed=False),
-        SimpleNamespace(extension_id="a" * 32, attachment=lambda task: {"entry_source": "desktop"}),
+        SimpleNamespace(extensions=lambda *_: ({"a" * 32: "chrome"}, None), attachment=lambda task: {"entry_source": "desktop"}),
         lambda session, value: received.append((session.task_id, value)))
     app = FastAPI()
 
@@ -65,7 +65,8 @@ def test_browser_access_document_holds_admission_and_reports_once(tmp_path, monk
         with client.websocket_connect(url, **options) as connection:
             connection.send_text(ticket)
             payload = connection.receive_json()
-            assert set(payload) == {"profile", "task", "extension_id", "ceremony", "entry_source"}
+            assert set(payload) == {"profile", "task", "extension_id", "extensions", "saved", "ceremony", "entry_source"}
+            assert payload["extensions"] == {payload["extension_id"]: "chrome"} and payload["saved"] is False
             assert payload["task"]["task_id"] == task
             connection.send_json({"state": "ready"})
             assert connection.receive_json() == {"state": "observed"}
@@ -89,11 +90,11 @@ async def test_access_socket_loss_wakes_only_its_original_owner(observed):
         async def send_json(self, value):
             if value.get("state") == "observed":
                 raise WebSocketDisconnect()
-    task = dict(purpose="browser.access", state="pending")
+    task = dict(operation_id="operation", purpose="browser.access", state="pending")
     admissions = SimpleNamespace(task=lambda *args, **kwargs: task, _now=lambda: 0)
     received = []
     docs = BrowserAccessDocuments(SimpleNamespace(admissions=admissions, _closed=False),
-        SimpleNamespace(extension_id="a" * 32, attachment=lambda _: {}), lambda *_: received.append(True))
+        SimpleNamespace(extensions=lambda *_: ({"a" * 32: "chrome"}, None), attachment=lambda _: {}), lambda *_: received.append(True))
     actor = SimpleNamespace(identifier="current", generation="current", expires_at=100, journey_id="selected")
     owner, other = events.subscribe("selected"), events.subscribe("other")
     try:

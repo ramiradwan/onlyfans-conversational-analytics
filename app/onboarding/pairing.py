@@ -170,6 +170,8 @@ class DesktopPairing:
                     await asyncio.wait_for(listener[1].wait(), timeout=max(0, deadline - loop.time()))
                 except TimeoutError:
                     raise AdmissionRefused("comparison_unconfirmed") from None
+            if window.extension_id not in self.browser_tasks.extensions(identifier, "browser.pairing-confirmation")[0]:
+                raise AdmissionRefused("browser_scope_changed")
             # Only the extension-port code enters this method. Brain's own code
             # is never part of the helper payload or response.
             self.service.confirm(policy, encode_pairing_id(saved["pairing_id"]), window.version,

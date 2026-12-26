@@ -521,6 +521,7 @@
     "tests/test_tied_insertion_reuse.py": 7,
     "tests/test_tied_insertion_scheduler.py": 8,
     "tests/test_transport_auth_v2.py": 1,
+    "tests/test_trusted_extensions.py": 7,
     "tests/test_upgrade_checkpoint.py": 8,
     "tests/test_upgrade_corrective.py": 8,
     "tests/test_upgrade_lifecycle.py": 8,
@@ -692,22 +693,22 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "0b7fd771100bab53a0a0d189198f32c71e1aff68ee946f1c02b64a7aae77dfb9",
+    "inventory_sha256": "66bd01250bab9b8192f8edab0c26b798ff8dfbdd8b7bcb4b8e31ac7d7e2182f9",
     "changes": {
       "full": {
         "added": [
-          "tests/test_removal_clean_up.py"
+          "tests/test_trusted_extensions.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 1349,
-          "2": 3046,
-          "3": 4542,
-          "4": 2215,
+          "1": 1352,
+          "2": 3051,
+          "3": 4553,
+          "4": 2219,
           "5": 1304,
-          "6": 1372,
-          "7": 1004,
-          "8": 1376
+          "6": 1378,
+          "7": 1026,
+          "8": 1379
         }
       },
       "platform": {
@@ -715,11 +716,11 @@
         "removed": [],
         "modeled_load": {
           "1": 417,
-          "2": 484,
-          "3": 539,
-          "4": 641,
-          "5": 629,
-          "6": 628
+          "2": 487,
+          "3": 544,
+          "4": 649,
+          "5": 637,
+          "6": 631
         }
       },
       "analytics": {
@@ -727,7 +728,7 @@
         "removed": [],
         "modeled_load": {
           "1": 442,
-          "2": 496
+          "2": 497
         }
       }
     },

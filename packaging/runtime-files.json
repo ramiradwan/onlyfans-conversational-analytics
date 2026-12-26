@@ -183,7 +183,8 @@
         "0059_text_analysis_native_acquisition.sql": "8ce29cdde1e959c01fc4cb4891631c81391a46a8cd1e4d424d373ef5017d652f",
         "0060_text_analysis_deliveries.sql": "ff98cdecae7d73e82d8027061dac52e08e69c4d17b0d9e672d14de0a43f73ec0",
         "0061_pairing_heads.sql": "b239cd6373fb3f045615836002b79e8c811e8ea7142a74ab04adf4e77769c058",
-        "0062_pairing_evidence.sql": "8fec48f80e17e0b5a82579c4443bdba8dff7a134e1712079b59528567e0ec1cb"
+        "0062_pairing_evidence.sql": "8fec48f80e17e0b5a82579c4443bdba8dff7a134e1712079b59528567e0ec1cb",
+        "0063_pairing_extension.sql": "49c102b64dbae7c38b6645f24f97ef0a1ae678145b53ed219b0a26b2b7b42634"
       }
     },
     {

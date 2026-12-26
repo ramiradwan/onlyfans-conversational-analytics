@@ -18,7 +18,6 @@ afterEach(() => {
 describe('FastAPI runtime config credential boundary', () => {
   it('exposes the Bridge ticket and drops any injected Agent ticket field', () => {
     injectConfig({
-      EXTENSION_ID: 'abcdefghijklmnopabcdefghijklmnop',
       FASTAPI_WS_URL: 'wss://brain.example/ws/bridge',
       API_BASE_URL: 'https://brain.example',
       VERSION: '2.0.0-beta.1',
@@ -33,7 +32,6 @@ describe('FastAPI runtime config credential boundary', () => {
 
     expect(config).toEqual({
       ACCOUNT_PASSKEY_ENABLED: false,
-      EXTENSION_ID: 'abcdefghijklmnopabcdefghijklmnop',
       FASTAPI_WS_URL: 'wss://brain.example/ws/bridge',
       API_BASE_URL: 'https://brain.example',
       VERSION: '2.0.0-beta.1',
@@ -53,6 +51,11 @@ describe('FastAPI runtime config credential boundary', () => {
     expect(config.BRIDGE_AUTH_TICKET).toBeUndefined();
     expect(config.ACCOUNT_PASSKEY_ENABLED).toBe(false);
     expect(config).not.toHaveProperty('AGENT_AUTH_TICKET');
+  });
+
+  it.each([['chrome', 'chrome'], ['edge', 'edge'], [null, undefined]])('exposes the paired browser %s', (injected, expected) => {
+    injectConfig({ PAIRED_BROWSER: injected });
+    expect(getConfig().PAIRED_BROWSER).toBe(expected);
   });
 
   it('exposes only the explicit HTTPS setup-transfer receiver', () => {

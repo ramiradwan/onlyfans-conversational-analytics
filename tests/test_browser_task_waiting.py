@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.bootstrap import transport_manager
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.onboarding import timing
 from app.onboarding.companion import WaitingWindows
 from app.provisioning.events import events
@@ -42,22 +43,30 @@ def waits(channel):
 
 
 class Operations:
-    """The coordinator surface the waiting windows read: closure and operation state."""
+    """The coordinator surface the waiting windows read: closure, operation state and the connected pairing's extension."""
 
-    def __init__(self):
+    def __init__(self, holder="a" * 32):
         self.states: dict[str, str] = {}
         self._closed = False
+        self.holder = holder
         self.store = SimpleNamespace(database=SimpleNamespace(read=self.read))
 
     @contextmanager
     def read(self):
-        states = self.states
+        states, holder = self.states, self.holder
 
         class Connection:
             def execute(self, sql, params):
+                if "FROM agent_pairings" in sql:
+                    return SimpleNamespace(fetchone=lambda: {"extension_id": holder})
                 state = states.get(params[0])
                 return SimpleNamespace(fetchone=lambda: None if state is None else {"state": state})
         yield Connection()
+
+    def windows(self, extension_id="a" * 32):
+        """Waiting windows of sign-ins that belong to this extension."""
+        tasks = SimpleNamespace(store=self.store, sign_in_extension=lambda _: extension_id)
+        return WaitingWindows(self, tasks, transport_manager)
 
 
 def operation(action="auth.select", *, verb="select", browser=True, account=ACCOUNT):
@@ -101,7 +110,7 @@ async def test_waiting_controls_reach_only_an_advertising_session_and_are_closed
 async def test_an_accepted_sign_in_opens_its_window_at_once_and_ends_it_when_refused():
     channel, _ = await opened()
     operations = Operations()
-    windows = WaitingWindows(operations, transport_manager)
+    windows = operations.windows()
     value = operation()
     operations.states[value["operation_id"]] = "accepted"
     windows.accepted(value)
@@ -117,7 +126,7 @@ async def test_an_accepted_sign_in_opens_its_window_at_once_and_ends_it_when_ref
 async def test_a_dispatched_sign_in_keeps_its_window_and_any_other_delivery_ends_it():
     channel, _ = await opened()
     operations = Operations()
-    windows = WaitingWindows(operations, transport_manager)
+    windows = operations.windows()
     kept, ended = operation(), operation("account.connect")
     for value in (kept, ended):
         operations.states[value["operation_id"]] = "waiting"
@@ -135,7 +144,7 @@ async def test_a_dispatched_sign_in_keeps_its_window_and_any_other_delivery_ends
 async def test_only_sign_in_selection_with_an_extension_and_a_paired_session_opens_a_window():
     channel, _ = await opened()
     operations = Operations()
-    windows = WaitingWindows(operations, transport_manager)
+    windows = operations.windows()
     for value in (operation("auth.cancel", verb="cancel"), operation("account.connect", verb=None),
                   operation(browser=False), operation(account=None), operation(account="another-creator"),
                   operation("browser.access", verb=None)):
@@ -147,3 +156,18 @@ async def test_only_sign_in_selection_with_an_extension_and_a_paired_session_ope
     windows.accepted(operation())
     assert not windows._holds
     assert waits(channel) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected,chosen", [tuple(STORE_EXTENSIONS), tuple(STORE_EXTENSIONS)[::-1]])
+async def test_the_window_opens_only_in_the_extension_that_the_sign_in_belongs_to(connected, chosen):
+    channel, _ = await opened()
+    operations = Operations(connected)
+    for extension_id, expected in ((chosen, []), (connected, ["browser.task.waiting"])):
+        windows, value = operations.windows(extension_id), operation()
+        operations.states[value["operation_id"]] = "accepted"
+        windows.accepted(value)
+        await wait_for_test_state(lambda: waits(channel) or not windows._holds)
+        assert [item["action"] for item in waits(channel)] == expected
+        windows.delivered(value["operation_id"], "dispatched")
+        await wait_for_test_state(lambda: not windows._holds)

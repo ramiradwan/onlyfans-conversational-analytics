@@ -1,4 +1,4 @@
-"""A single finite browser.access exchange owned by the admitted Chrome document."""
+"""A single finite browser.access exchange owned by the admitted browser document."""
 import asyncio
 import hashlib
 import json
@@ -102,8 +102,10 @@ class BrowserAccessDocuments:
                 if first:
                     first = False
                     attachment = await run_in_threadpool(self.tasks.attachment, task)
-                    await socket.send_json({"profile": "browser-task.v1", "task": task,
-                        "extension_id": self.tasks.extension_id, "ceremony": None, **attachment})
+                    extensions, saved = await run_in_threadpool(self.tasks.extensions, task["operation_id"], task["purpose"])
+                    await socket.send_json({"profile": "browser-task.v1", "task": task, "ceremony": None,
+                        "extension_id": next(iter(extensions), None), "extensions": extensions, "saved": saved is not None,
+                        **attachment})
                 wake = asyncio.create_task(signal.wait())
                 try:
                     done, _ = await asyncio.wait((wake, incoming), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)

@@ -21,6 +21,7 @@ from app.provisioning.progress import scoped_durable_provisioning_progress
 from app.provisioning.state import local_setup_facts
 from app.provisioning.setup_sources import SetupSourceLifecycle, PreparedSourceRecovery
 from app.security.browser_authentication import BrowserAuthenticationRefused
+from app.security.browser_ceremony import BrowserCeremonyRefused
 from app.security.hosted_grants import HostedGrantUnavailable
 from app.security.installation_key import InstallationKeyError
 
@@ -967,12 +968,15 @@ class ProvisioningSetupOwner:
             if selecting:
                 authentication = await self.ceremonies.authentication.ensure_initial(operation, authorize=guard,
                     read_guard=lambda: self._read_guard(operation), fresh=True)
-        except Exception:
+        except Exception as error:
             if deferred:
                 with timing.phase("source", "resume"):
                     source.resume(selected["source_journey_id"])
             if early:
                 self._withdraw_early_task(operation)
+            if saved is None and isinstance(error, BrowserCeremonyRefused) and error.reason == "authorization_denied":
+                # The service admits this customer or extension no sign-in, and preparing one changes nothing there.
+                return OperationResult("refused", "authority_unavailable")
             raise
         if selecting:
             # Store reads between the selection reply and the task run off the event loop.
@@ -991,12 +995,11 @@ class ProvisioningSetupOwner:
                 timing.entry_ready(operation["operation_id"])
                 await asyncio.to_thread(self.browser_tasks.prepare, operation, "browser.authentication",
                     deadline=datetime.fromisoformat(entry["expires_at"].replace("Z", "+00:00")).timestamp())
-            waiting = entry is not None or authentication is not None and authentication["state"] not in {"expired", "unavailable"}
-            if early and not waiting:
+            result = self._connection_result(entry, authentication, chosen=True)
+            if early and result != OperationResult("waiting"):
                 # A waiting selection can receive its ceremony on a later read, so its task stays.
                 self._withdraw_early_task(operation)
-            return OperationResult("waiting" if waiting else "outcome_unknown",
-                                   "none" if waiting else "operation_unconfirmed")
+            return result
         authentication = None
         if self.ceremonies.authentication is not None:
             authentication = await self.ceremonies.authentication.refresh(operation["operation_id"],
@@ -1014,9 +1017,16 @@ class ProvisioningSetupOwner:
         observed = self.observe(operation)
         if observed is not None:
             return observed
-        waiting = entry is not None or authentication is not None and authentication["state"] not in {"expired", "unavailable"}
-        return OperationResult("waiting" if waiting else "outcome_unknown",
-                               "none" if waiting else "operation_unconfirmed")
+        return self._connection_result(entry, authentication, chosen=operation.get("reason") == "operation_refused")
+
+    @staticmethod
+    def _connection_result(entry, authentication, *, chosen):
+        if entry is None and (authentication is None or authentication["state"] in {"expired", "unavailable"}):
+            return OperationResult("outcome_unknown", "operation_unconfirmed")
+        # The service refused the chosen provider. The same ceremony takes another choice, so the connection stays open.
+        refused = (chosen and authentication is not None and authentication["state"] == "selection-required"
+                   and authentication["authentication_attempt"] is None)
+        return OperationResult("waiting", "operation_refused" if refused else "none")
 
     def _withdraw_early_task(self, operation):
         # Only a task that never received a ceremony is withdrawn; failures leave it to expire.

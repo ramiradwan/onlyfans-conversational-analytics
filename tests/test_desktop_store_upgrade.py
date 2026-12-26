@@ -11,14 +11,21 @@ import sys
 import pytest
 
 from app.analytics.database import ProjectionsDatabase
+from app.core import packaged_extension_identity
 from app.core.first_run import VerifiedGrantBindings, initialize_production_configuration
 from app.core.startup_maintenance import StartupRefused, admit_retained_schemas, inspect_retained_state
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.persistence import upgrade_lifecycle as upgrade
+from app.persistence.auth import SQLiteAuthenticationStore
 from app.persistence.contributions import ContributionRepository
 from app.persistence.database import AuthSQLite, CanonicalSQLite, ProjectionsSQLite, open_encrypted_sqlite
 from app.persistence.migrations import MigrationRunner
 from app.persistence.private_files import apply_private_file_security
+from app.security.companion_session_authority import CompanionSessionAuthority
+from app.security.extension_storage import extension_storage_key
 from app.security.local_data_key import database_key
+from test_companion_pairing_proof import contract, grant_references
+from test_companion_pairing_service import _awaiting, local
 from tests.message_analysis_fixture import World, check_equal
 from tests.test_analysis_facts import pre_retirement_catalog, sealed_publications
 from tests.test_graph_logical_records import ACCOUNT, LONG, build_reference, source_rows
@@ -131,6 +138,33 @@ def test_oldest_stores_reach_the_newest_schema_of_their_owners(tmp_path, monkeyp
         assert used[desktop / store.filename] == used[owned / store.filename]
         assert version(desktop, store) == len(list(store.catalog.glob("*.sql")))
         assert contents(desktop, store, RANDOM) == contents(owned, store, RANDOM)
+
+
+def test_a_pairing_keeps_its_extension_and_storage_key(local, tmp_path, monkeypatch):
+    """A pairing without a recorded extension is the first one's, the only one the app then accepted."""
+    auth, first = STORES["auth.sqlite3"], next(iter(STORE_EXTENSIONS))
+    monkeypatch.setattr(packaged_extension_identity, "EXTENSION_ID", first)
+    identifier, view = _awaiting(local, first)
+    local.service.confirm(local.policy, view["pairing_id"], view["version"])
+    path = local.store.database.path
+    owner = dict(extension_id=first, creator_account_id=local.account)
+    key = extension_storage_key(path, **owner)
+    with local.store.database.transaction() as db:
+        for table in ("companion_pairing_windows", "agent_pairings"):
+            db.execute(f"DROP TRIGGER {table}_extension_guard")
+            db.execute(f"ALTER TABLE {table} DROP COLUMN extension_id")
+        db.execute("DELETE FROM schema_migrations WHERE version=63")
+        db.execute("PRAGMA user_version=62")
+    prior = tmp_path / "prior"
+    seed(prior, auth, 62, tmp_path)
+    assert contents(tmp_path, auth)[0] == contents(prior, auth)[0]
+    admit(install(tmp_path))
+    assert version(tmp_path, auth) == 63
+    authority = CompanionSessionAuthority(SQLiteAuthenticationStore(path, clock=lambda: local.clock.now))
+    snapshot = authority.prepare(identifier)
+    assert authority.authorize(snapshot) and snapshot.pin.extension_id == first
+    if extension_storage_key(path, **owner) != key:
+        pytest.fail("the update changed the storage key", pytrace=False)
 
 
 def test_saved_choice_is_adopted_before_its_migration(enrolled, tmp_path, monkeypatch):

@@ -68,6 +68,16 @@ function replaceCard(card, family) {
   return next;
 }
 
+const stores = { chrome: 'https://chromewebstore.google.com/detail/', edge: 'https://microsoftedge.microsoft.com/addons/detail/' };
+
+/** The store of this browser, or of the only extension that may take the task. */
+function storeLink(document, { payload, extensions }) {
+  const current = document.defaultView?.navigator.userAgent.includes('Edg/') ? 'edge' : 'chrome';
+  const choices = Object.entries(extensions ?? { [payload.extension_id]: 'chrome' });
+  const [id, browser] = choices.find(choice => choice[1] === current) ?? choices[0];
+  return stores[browser] + id;
+}
+
 export function renderBrowserTask(document, value) {
   const get = id => document.getElementById(id);
   const payload = value.payload;
@@ -112,7 +122,7 @@ export function renderBrowserTask(document, value) {
   get('extension-open').textContent = state === 'needs-account' ? 'Open creator account' : 'Open extension';
   const install = get('extension-install');
   const desktop = get('desktop-return');
-  if (actions['extension-install']) install.href = 'https://chromewebstore.google.com/detail/' + payload.extension_id;
+  if (actions['extension-install']) install.href = storeLink(document, value);
   else install.removeAttribute('href');
   if (actions['desktop-return']) desktop.href = 'ofca://onboarding/?journey=' + payload.task.journey_id;
   else desktop.removeAttribute('href');

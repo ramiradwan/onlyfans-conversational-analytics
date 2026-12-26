@@ -3,6 +3,7 @@ import { scoped } from './startupReadiness';
 
 import { readBoundedFindingsJson } from '../analytics/findingsClient';
 import { textAnalysisUuid } from '../analytics/textAnalysisContract';
+import { getConfig } from '../config/fastapiConfig';
 
 const acquisitionKind = z.enum(['preview', 'paid']);
 export type AcquisitionKind = z.infer<typeof acquisitionKind>;
@@ -34,7 +35,7 @@ function verify(view: AcquisitionFlow, kind: AcquisitionKind, id?: string) {
   return view;
 }
 type OpenEntry = (kind: AcquisitionKind, entryCode: string) => Promise<unknown>;
-type NativeCore = { invoke(command: string, args: { kind: AcquisitionKind; entryCode: string }): Promise<unknown> };
+type NativeCore = { invoke(command: string, args: { kind: AcquisitionKind; entryCode: string; browser?: string }): Promise<unknown> };
 const core = () => (globalThis as typeof globalThis & { __TAURI__?: { core?: NativeCore } }).__TAURI__?.core;
 export function createTextAnalysisAcquisitionApi(options: {
   fetcher?: typeof fetch; csrf?: () => string | null; openEntry?: OpenEntry;
@@ -81,7 +82,8 @@ export function createTextAnalysisAcquisitionApi(options: {
       if (options.openEntry) await options.openEntry(kind, entry.entry_code);
       else {
         const native = core(); check(native);
-        await native.invoke('desktop_text_analysis_acquisition', { kind, entryCode: entry.entry_code });
+        await native.invoke('desktop_text_analysis_acquisition',
+          { kind, entryCode: entry.entry_code, browser: getConfig().PAIRED_BROWSER });
       }
     },
   };

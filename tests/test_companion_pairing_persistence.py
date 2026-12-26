@@ -524,6 +524,29 @@ def test_database_rejects_non_cas_version_advance(
             )
 
 
+def test_an_offered_window_keeps_its_extension(
+    store: SQLiteAuthenticationStore,
+    pairing: CompanionPairingPersistence,
+    clock: MutableClock,
+) -> None:
+    grants = _record_pairing_grants(store, clock.value)
+    opened = _open(pairing, clock)
+    with store.database.transaction() as connection:
+        connection.execute(
+            "UPDATE companion_pairing_windows SET request_claimed_at = opened_at, "
+            "extension_id = ?, version = version + 1",
+            ("a" * 32,),
+        )
+    window = _offer(pairing, clock, pairing.window(opened.pairing_id), grants)
+    with pytest.raises(sqlite3.IntegrityError, match="extension is immutable"):
+        with store.database.transaction() as connection:
+            connection.execute(
+                "UPDATE companion_pairing_windows SET version = version + 1, extension_id = ?",
+                ("b" * 32,),
+            )
+    assert pairing.window(window.pairing_id).extension_id == "a" * 32
+
+
 def test_cancellation_beats_stale_confirmation(
     store: SQLiteAuthenticationStore,
     pairing: CompanionPairingPersistence,

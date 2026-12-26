@@ -8,7 +8,9 @@ from uuid import uuid4
 
 import pytest
 
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.onboarding.admission import AdmissionRefused, ScopedAdmissions
+from app.onboarding.browser_tasks import BrowserTasks
 from app.onboarding.contract import PROFILE
 from app.onboarding.coordinator import (
     FACTS, AcceptedContext, CommandRefused, DesktopOnboardingCoordinator, DomainView, OperationResult,
@@ -455,6 +457,30 @@ def authentication_operations(setup, parent_action="account.connect", action="au
     coordinator._settle(parent, OperationResult("waiting"))
     coordinator._settle(child, OperationResult("waiting"))
     return parent, child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first,second", [tuple(STORE_EXTENSIONS), tuple(STORE_EXTENSIONS)[::-1]])
+@pytest.mark.parametrize("action", ["auth.select", "auth.cancel", "auth.switch"])
+async def test_every_command_of_a_sign_in_keeps_the_extension_of_its_first(setup, monkeypatch, first, second, action):
+    coordinator, owner, _, _ = setup
+    # The other extension becomes the newest pairing between the two commands.
+    newest = iter((first, second, second))
+    monkeypatch.setattr("app.onboarding.browser_tasks.latest_paired_extension", lambda *_: next(newest))
+    owner.browser_tasks = tasks = BrowserTasks(coordinator.admissions, extension_id="a" * 32)
+    for operation in authentication_operations(setup, action=action):
+        assert tasks.sign_in_extension(operation["operation_id"]) == first
+
+
+@pytest.mark.parametrize("answered,newest", [tuple(STORE_EXTENSIONS), tuple(STORE_EXTENSIONS)[::-1]])
+def test_a_command_belongs_to_the_extension_that_answered_before_the_newest_pairing(setup, monkeypatch, answered, newest):
+    coordinator, owner, session, _ = setup
+    monkeypatch.setattr("app.onboarding.browser_tasks.latest_paired_extension", lambda *_: newest)
+    owner.browser_tasks = tasks = BrowserTasks(coordinator.admissions, extension_id="a" * 32)
+    owner.scope["browser"] = {"extension_id": answered}
+    operation, _ = coordinator._accept(session, command(coordinator.read(session)))
+    browser = STORE_EXTENSIONS[answered]
+    assert tasks.extensions(operation["operation_id"], "browser.access") == ({answered: browser}, browser)
 
 
 @pytest.mark.asyncio

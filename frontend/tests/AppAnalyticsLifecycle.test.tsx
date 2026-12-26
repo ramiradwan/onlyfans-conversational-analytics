@@ -20,7 +20,6 @@ vi.mock('../src/config/fastapiConfig', () => ({
     BRIDGE_AUTH_TICKET: 'bridge-ticket',
     BRIDGE_ROLE: 'creator',
     CREATOR_ID: 'requested-account',
-    EXTENSION_ID: 'dev-extension-id',
   }),
 }));
 vi.mock('../src/services/websocketService', () => ({ websocketService: lifecycle.websocket }));

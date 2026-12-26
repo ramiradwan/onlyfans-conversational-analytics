@@ -3,11 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import AccountView from '../src/views/AccountView';
 
-function renderAccount(enabled: boolean) {
+function renderAccount(enabled: boolean, browser: string | null = null) {
   const config = document.createElement('script');
   config.id = 'fastapi-config';
   config.type = 'application/json';
-  config.textContent = JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: enabled });
+  config.textContent = JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: enabled, PAIRED_BROWSER: browser });
   document.head.appendChild(config);
   return render(<AccountView />);
 }
@@ -30,14 +30,22 @@ describe('Account', () => {
   });
 
   it('opens the native management action only on request and offers a retry after a launch failure', async () => {
-    const invoke = vi.fn().mockRejectedValue(new Error('chrome_unavailable'));
+    const invoke = vi.fn().mockRejectedValue(new Error('browser_not_installed'));
     vi.stubGlobal('__TAURI__', { core: { invoke } });
     renderAccount(true);
     expect(invoke).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Manage passkeys' }));
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Couldn’t open Chrome'));
-    expect(invoke.mock.calls).toEqual([['desktop_account_passkeys']]);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Couldn’t open your browser'));
+    expect(invoke.mock.calls).toEqual([['desktop_account_passkeys', { browser: undefined }]]);
     expect(screen.queryByRole('link', { name: 'Manage passkeys' })).toBeNull();
+  });
+
+  it('opens passkey management in the paired browser', async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('__TAURI__', { core: { invoke } });
+    renderAccount(true, 'edge');
+    fireEvent.click(screen.getByRole('button', { name: 'Manage passkeys' }));
+    await waitFor(() => expect(invoke.mock.calls).toEqual([['desktop_account_passkeys', { browser: 'edge' }]]));
   });
 
   it('keeps account passkey controls out of a build without that profile', () => {

@@ -9,10 +9,10 @@ export default function AccountView() {
   const [locking, setLocking] = useState(false);
   const [error, setError] = useState('');
   const host = globalThis as typeof globalThis & {
-    __TAURI__?: { core?: { invoke(command: string): Promise<unknown> } };
+    __TAURI__?: { core?: { invoke(command: string, args: { browser?: string }): Promise<unknown> } };
   };
   const native = host.__TAURI__?.core;
-  const accountPasskeys = getConfig().ACCOUNT_PASSKEY_ENABLED;
+  const { ACCOUNT_PASSKEY_ENABLED: accountPasskeys, PAIRED_BROWSER: browser } = getConfig();
 
   async function lockDesktop() {
     if (locking) return;
@@ -38,9 +38,9 @@ export default function AccountView() {
     setOpening(true);
     setError('');
     try {
-      await native.invoke('desktop_account_passkeys');
+      await native.invoke('desktop_account_passkeys', { browser });
     } catch {
-      setError('Couldn’t open Chrome. Try again.');
+      setError('Couldn’t open your browser. Try again.');
     } finally {
       setOpening(false);
     }

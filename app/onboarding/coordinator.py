@@ -518,6 +518,10 @@ class DesktopOnboardingCoordinator:
                 "expected_previous_attempt_id": None if attempt is None else attempt["authentication_attempt_id"],
                 "provider": provider,
             }
+        tasks = getattr(self.owner, "browser_tasks", None)
+        if tasks is not None:
+            scope["extension_id"] = tasks.decide_extension(connection, snapshot["journey_id"], scope,
+                parent_id=authentication["operation_id"] if action.startswith("auth.") else None)
         accepted = self.owner.admit(connection, snapshot["journey_id"], action=action, scope=scope, actor=actor)
         journey = accepted.journey_id
         if snapshot["journey_id"] is not None and journey != snapshot["journey_id"]:

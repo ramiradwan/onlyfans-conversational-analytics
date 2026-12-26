@@ -189,8 +189,10 @@ pub fn desktop_window(
         WindowAction::StartDragging => window.start_dragging(),
         WindowAction::Focus => {
             if !window.is_focused().unwrap_or(false)
-                && !crate::browser::chrome_path()
-                    .is_ok_and(|path| crate::windows::foreground_matches(&path))
+                && !["chrome", "edge"].into_iter().any(|browser| {
+                    crate::browser::browser_path(Some(browser))
+                        .is_ok_and(|path| crate::windows::foreground_matches(&path))
+                })
             {
                 return Err("window_focus_deferred");
             }

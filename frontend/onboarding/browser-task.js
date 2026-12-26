@@ -2,7 +2,9 @@ import { exact, isTask, UUID } from '../../shared/browser-tasks/wire.mts';
 
 const browserActions = { 'browser-access': 'browser.access', 'finish-setup': 'browser.pair' };
 const authenticationActions = ['account.connect', 'auth.select', 'auth.switch'];
-const recoverableBrowserReasons = ['chrome_unavailable', 'browser_unavailable', 'browser_recheck_required', 'extension_unavailable', 'profile_mismatch',
+/** The launcher found no browser that this step can use. An extension from Edge's store runs in Edge only. */
+export const missingBrowserReasons = ['browser_not_installed', 'edge_not_installed'];
+const recoverableBrowserReasons = [...missingBrowserReasons, 'browser_unavailable', 'browser_recheck_required', 'extension_unavailable', 'profile_mismatch',
   'account_mismatch', 'browser_needs_account', 'browser_needs_consent', 'browser_needs_permission'];
 
 /** Select only the operation that owns the visible setup task. Never guess from pending order. */
@@ -49,9 +51,9 @@ export async function openSetupCode(client, invoke = code =>
   return true;
 }
 
-/** Brain chooses the route: the paired session, the live helper, then one Chrome tab with a fresh code. */
-export async function openBrowserTask(client, operationId, invoke = (code, presentation) =>
-  globalThis.__TAURI__.core.invoke('desktop_browser_task', { entryCode: code, presentation }), current = () => client.connected !== false) {
+/** Brain chooses the route: the paired session, the live helper, then one browser tab with a fresh code. */
+export async function openBrowserTask(client, operationId, invoke = (code, presentation, browser) =>
+  globalThis.__TAURI__.core.invoke('desktop_browser_task', { entryCode: code, presentation, browser }), current = () => client.connected !== false) {
   if (!current()) return false;
   const value = await client.json('/api/v1/desktop/browser-tasks');
   if (!current()) return false;
@@ -65,12 +67,11 @@ export async function openBrowserTask(client, operationId, invoke = (code, prese
   if (exact(result, ['state']) && ['dispatched', 'focused'].includes(result.state)) return true;
   if (exact(result, ['state']) && result.state === 'unavailable') return false;
   const access = matches[0].purpose === 'browser.access';
-  if (!exact(result, access ? ['state', 'entry_code', 'presentation'] : ['state', 'entry_code']) || result.state !== 'entry'
+  if (!exact(result, access ? ['state', 'entry_code', 'browser', 'presentation'] : ['state', 'entry_code', 'browser']) || result.state !== 'entry'
     || !/^[A-Za-z0-9_-]{43}$/u.test(result.entry_code) || access && !UUID.test(result.presentation)) {
     throw Error('browser_unavailable');
   }
-  if (access) await invoke(result.entry_code, result.presentation);
-  else await invoke(result.entry_code);
+  await invoke(result.entry_code, result.presentation, result.browser);
   return true;
 }
 

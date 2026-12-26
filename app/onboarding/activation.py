@@ -11,6 +11,7 @@ from app.persistence.auth import _new_uuid7
 from app.persistence.activation_reconciliation import ActivationReconciliationJournal, MAX_ATTEMPTS
 from app.persistence.installation_continuation import InstallationContinuationStore
 from app.provisioning.owner_effects import OwnerEffects
+from app.security.browser_ceremony import BrowserCeremonyRefused
 from app.security.capability_license_composition import CapabilityLicenseDeliveryReceipt
 from app.security.hosted_grants import HostedGrantUnavailable
 from app.security.activation_reconciliation import ActivationReconciliationRefused
@@ -275,8 +276,9 @@ class DesktopActivation:
                 or (key.installation_key_id, key.installation_key_jkt) != (
                     selected["key"]["installation_key_id"], selected["key"]["installation_key_jkt"])):
             raise HostedGrantUnavailable("Activation scope changed")
-        completion = ({"mode": "system-browser"} if self.browser_tasks.extension_id is None else
-            {"mode": "extension-auth-flow", "extension_id": self.browser_tasks.extension_id})
+        extension_id = self.browser_tasks.sign_in_extension(operation["operation_id"])
+        completion = ({"mode": "system-browser"} if extension_id is None else
+            {"mode": "extension-auth-flow", "extension_id": extension_id})
         return {"source": {"kind": "registered", "profile": request["profile"], "operation_id": row["operation_id"],
                 "request_digest": digest(request), "reference": row["reference"], "continuation_id": row["continuation_id"]},
             "purpose": "activate-complimentary", "activation_operation_id": source["activation_operation_id"],
@@ -350,7 +352,12 @@ class DesktopActivation:
                     return OperationResult("outcome_unknown", "authority_unavailable")
                 await self.registered.prepare(source["source_journey_id"], authorize=authorize)
                 authorize()
-                response = await self.ceremonies.prepare(operation["operation_id"], self._binding(operation, source), authorize=authorize)
+                try:
+                    response = await self.ceremonies.prepare(operation["operation_id"], self._binding(operation, source), authorize=authorize)
+                except BrowserCeremonyRefused as refusal:
+                    if refusal.reason != "authorization_denied" or selected.get("activation_replacement") is not None:
+                        raise
+                    return OperationResult("refused", "activation_unavailable")
             else:
                 if row["domain_status"] == "committed":
                     return await self._redeem(operation, None)

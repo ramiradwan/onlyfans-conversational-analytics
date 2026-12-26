@@ -36,7 +36,8 @@ describe('owner-scoped acquisition and saved history', () => {
   it('distinguishes unsupported signing from permission and saved coverage', () => {
     expect(presentHistory(settings, agent, coverage)).toEqual({ label: 'Needs attention', tone: 'warning',
       detail: 'The last history check could not read this site version.' });
-    expect(presentHistory(settings, { ...agent, browser: { ...agent.browser!, history_permission: 'missing' } }, coverage).label).toBe('Permission needed');
+    expect(presentHistory(settings, { ...agent, browser: { ...agent.browser!, history_permission: 'missing' } }, coverage)).toMatchObject({
+      label: 'Permission needed', detail: 'Allow your browser to read older messages for this app.' });
     expect(presentHistory(settings, agent, { ...coverage, status: 'complete', phase: 'complete',
       discovered_conversations: 11, complete_conversations: 11 })).toMatchObject({ label: 'Saved', tone: 'success' });
   });

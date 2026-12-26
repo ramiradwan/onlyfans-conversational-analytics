@@ -132,7 +132,7 @@ export const DESKTOP_ONBOARDING_STATES = Object.freeze({
   recovery_preparing: protectedRecovery('preparing'),
   recovery_browser_ready: protectedBrowser('ready'),
   recovery_browser_opening: protectedBrowser('ready', { acting: 'browser.open' }),
-  recovery_browser_unavailable: protectedBrowser('ready', { error: 'chrome_unavailable' }),
+  recovery_browser_unavailable: protectedBrowser('ready', { error: 'browser_not_installed' }),
   recovery_browser_claimed: protectedBrowser('launch-claimed'),
   recovery_browser_handed_off: protectedBrowser('handed-off'),
   recovery_canceling: protectedBrowser('handed-off', { acting: 'auth.cancel' }),
@@ -160,10 +160,10 @@ export const DESKTOP_ONBOARDING_STATES = Object.freeze({
   browser_access_reconnecting: desktopState({
     pending_operations: [pendingOp('browser.access', 'waiting')],
   }, { connected: false, error: 'status_unavailable' }),
-  browser_access_chrome_unavailable: desktopState({
+  browser_access_not_installed: desktopState({
     next_task: 'browser-access',
-    pending_operations: [pendingOp('browser.access', 'waiting', 'chrome_unavailable')],
-  }, { error: 'chrome_unavailable' }),
+    pending_operations: [pendingOp('browser.access', 'waiting', 'browser_not_installed')],
+  }, { error: 'browser_not_installed' }),
   browser_access_extension_unavailable: desktopState({
     next_task: 'browser-access',
     pending_operations: [pendingOp('browser.access', 'waiting', 'extension_unavailable')],

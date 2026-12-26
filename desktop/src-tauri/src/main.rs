@@ -94,12 +94,13 @@ fn desktop_state(
 
 #[cfg(windows)]
 #[tauri::command]
-fn desktop_chrome_available(
+fn desktop_browser_available(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, std::sync::Arc<host::Host>>,
+    browser: Option<String>,
 ) -> Result<bool, &'static str> {
     desktop_state(window, state)?;
-    Ok(browser::chrome_path().is_ok())
+    Ok(browser::browser_path(browser.as_deref()).is_ok())
 }
 
 #[cfg(windows)]
@@ -431,7 +432,7 @@ fn main() {
         .manage(frame::PasskeyOpen::default())
         .invoke_handler(tauri::generate_handler![
             desktop_state,
-            desktop_chrome_available,
+            desktop_browser_available,
             desktop_update_status,
             desktop_engine_acquisition_review,
             desktop_engine_acquisition_start,

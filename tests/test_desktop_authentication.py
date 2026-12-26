@@ -1153,6 +1153,64 @@ async def test_a_failed_fresh_preparation_withdraws_its_task_without_a_ceremony(
     assert task_states() == ["cancelled"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "ended"), [("authorization_denied", True), ("not_ready", False)])
+async def test_a_sign_in_that_the_service_does_not_admit_ends_with_its_reason(setup, monkeypatch, reason, ended):
+    from app.security.browser_ceremony import BrowserCeremonyRefused
+    from test_desktop_coordinator import _until
+
+    coordinator, ceremonies, *_ = setup
+    owner, operation, _, task_states = await _fresh_initial_connect(setup)
+
+    def refuse(*args, **kwargs):
+        # The service answers so for an extension identity that it doesn't list.
+        raise BrowserCeremonyRefused(reason)
+
+    monkeypatch.setattr(ceremonies.client, "prepare", refuse)
+    owner.execute = lambda current, **kwargs: owner._connect(current, reconcile=kwargs["reconcile"])
+    coordinator.owner = owner
+    coordinator._start(operation, reconcile=False, actor=None)
+    await _until(lambda: not coordinator._workers)
+    with coordinator.store.database.read() as connection:
+        state = tuple(connection.execute("SELECT state,reason FROM desktop_setup_operations WHERE operation_id=?",
+            (operation["operation_id"],)).fetchone())
+    assert state == (("refused", "authority_unavailable") if ended else ("outcome_unknown", "operation_unconfirmed"))
+    assert [row["operation_id"] for row in coordinator._pending()] == ([] if ended else [operation["operation_id"]])
+    assert task_states() == ["cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_first_choice_is_reported_until_another_choice_is_made(setup, monkeypatch):
+    from app.security.browser_authentication import BrowserAuthenticationRefused
+    from test_desktop_coordinator import _until
+
+    coordinator, *_ = setup
+    owner, operation, _, task_states = await _fresh_initial_connect(setup)
+    client = owner.ceremonies.authentication.client
+
+    def refuse(*args, **kwargs):
+        raise BrowserAuthenticationRefused("provider_unavailable")
+
+    monkeypatch.setattr(client, "execute", refuse)
+    owner.execute = lambda current, **kwargs: owner._connect(current, reconcile=kwargs["reconcile"])
+    coordinator.owner = owner
+
+    async def run(*, reconcile):
+        saved, = [row for row in coordinator._pending() if row["operation_id"] == operation["operation_id"]]
+        coordinator._start(saved, reconcile=reconcile, actor=None)
+        await _until(lambda: not coordinator._workers)
+        saved, = [row for row in coordinator._pending() if row["operation_id"] == operation["operation_id"]]
+        return saved["state"], saved["reason"]
+
+    assert await run(reconcile=False) == ("waiting", "operation_refused")
+    assert task_states() == ["cancelled"]
+    # The connection keeps its one ceremony, so the reason stays while that ceremony still asks for a choice.
+    assert await run(reconcile=True) == ("waiting", "operation_refused")
+    client.attempts["another"] = {"authentication_attempt_id": "another", "provider": "google", "mode": "sign-in", "state": "selected"}
+    client.current = "another"
+    assert await run(reconcile=True) == ("waiting", "none")
+
+
 @pytest.mark.parametrize(("case", "expected"), [
     ("signing-in", None), ("connected", "completed"), ("other-creator", None), ("installation-missing", None),
     ("grant-refused", None), ("journey-expired", None), ("journey-unavailable", None)])

@@ -14,6 +14,7 @@ from typing import Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from app.utils.logger import logger
 from app.core.config import settings
@@ -23,6 +24,9 @@ from app.core.customer_release import (
     load_customer_release_config,
 )
 from app.core.resource_paths import ResourcePathError, resource_path
+from app.core.trusted_extensions import trusted_extensions
+from app.persistence.auth import SQLiteAuthenticationStore
+from app.persistence.companion_pairing import latest_paired_extension
 from app.api.security import (
     bridge_binding,
     csrf_token,
@@ -46,6 +50,12 @@ def _presentation_release() -> CustomerReleaseConfig | None:
         return load_customer_release_config()
     except CustomerReleaseConfigurationError:
         return None
+
+
+def _paired_browser(creator_account_id: str) -> str | None:
+    """Return the browser that the desktop opens for this account's pages."""
+    with SQLiteAuthenticationStore(settings.auth_database_path).database.read() as connection:
+        return trusted_extensions().get(latest_paired_extension(connection, creator_account_id))
 
 
 @router.get("/account/manage-passkeys", include_in_schema=False)
@@ -181,8 +191,11 @@ async def serve_frontend(
 
     identity = None if request.query_params.get("view") == "saved-data" else policy.identity
     release = _presentation_release()
+    paired_browser = None if identity is None else await run_in_threadpool(
+        _paired_browser, identity.creator_account_id)
     config = {
         "EXTENSION_ID": settings.extension_id,
+        "PAIRED_BROWSER": paired_browser,
         "FASTAPI_WS_URL": ws_url,
         "API_BASE_URL": api_base_url,
         "VERSION": settings.version,

@@ -53,7 +53,6 @@ function injectConfig(role: unknown) {
   element.id = 'fastapi-config';
   element.type = 'application/json';
   element.textContent = JSON.stringify({
-    EXTENSION_ID: 'dev-extension-id',
     FASTAPI_WS_URL: 'ws://bridge.localhost:17871/ws/bridge',
     API_BASE_URL: 'http://bridge.localhost:17871',
     VERSION: '0.7.5',
@@ -69,7 +68,6 @@ function injectUnauthenticatedConfig() {
   element.id = 'fastapi-config';
   element.type = 'application/json';
   element.textContent = JSON.stringify({
-    EXTENSION_ID: 'dev-extension-id',
     FASTAPI_WS_URL: 'ws://bridge.localhost:17871/ws/bridge',
     API_BASE_URL: 'http://bridge.localhost:17871',
     VERSION: '0.7.5',
