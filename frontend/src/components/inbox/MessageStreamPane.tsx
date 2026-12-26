@@ -31,19 +31,23 @@ export const MAX_RENDERED_MESSAGES = 160;
 const WINDOW_SHIFT = 80;
 const NEAR_END = 48;
 const distanceFromEnd = (stream: HTMLElement) => stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+const messagesIn = (stream: HTMLElement) => [...stream.querySelectorAll<HTMLElement>('[data-message-id]')];
+const offsetIn = (stream: HTMLElement, message: HTMLElement) => message.getBoundingClientRect().top - stream.getBoundingClientRect().top;
 
+/** The header and the messages stand on the last two rows of the inbox, so the fan card can take the place of the messages. */
 const Pane = styled(Paper)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.default,
-  display: 'flex',
-  flexDirection: 'column',
-  height: '100%',
+  display: 'grid',
+  gridColumn: 'chat',
+  gridRow: '-3 / -1',
+  gridTemplateColumns: 'minmax(0, 1fr)',
+  gridTemplateRows: 'subgrid',
   minHeight: 0,
   overflow: 'hidden',
   ...theme.effects.cardBorder(theme),
 }));
 
 const Stream = styled(Box)(({ theme }) => ({
-  flex: 1,
   minHeight: 0,
   overflowY: 'auto',
   padding: theme.spacing(2),
@@ -102,7 +106,8 @@ const heldMessages = { ...heldText, '& :where([role=article])': { visibility: 'v
 
 interface MessageStreamPaneProps {
   fanControl?: ReactNode;
-  fanView?: ReactNode;
+  /** The fan card is shown in place of the messages. */
+  covered?: boolean;
   conversation: ConversationRecord | null;
   isLoading: boolean;
   isOnline: boolean;
@@ -122,7 +127,7 @@ interface PendingAnchor {
 
 export function MessageStreamPane({
   fanControl,
-  fanView,
+  covered = false,
   conversation,
   isLoading,
   isOnline,
@@ -139,6 +144,12 @@ export function MessageStreamPane({
   const pendingAnchor = useRef<PendingAnchor | null>(null);
   const restored = useRef<ConversationMessageState['reading']>(undefined);
   const nearBottom = useRef(true);
+  // Where the creator is: a message and its offset in the view, or without a message the distance from the end.
+  const place = useRef<PendingAnchor>({ messageId: null, pixelOffset: 0 });
+  // The width at the last change of size, and the scroll position it left until the creator scrolls.
+  const settled = useRef<{ width: number; scrollTop: number | null }>(null);
+  // From the first event of a scroll until the browser says that it has ended. Meanwhile, only the creator moves the chat.
+  const scrolling = useRef(false);
   const [away, setAway] = useState(false);
   const shown = useRef<{ conversationId: string | null; last: string | null; moving?: boolean }>({ conversationId: null, last: null });
   const loadOlderButton = useRef<HTMLButtonElement>(null);
@@ -168,9 +179,7 @@ export function MessageStreamPane({
       anchor.messageId === null
         ? -1
         : messages.findIndex(({ message_id }) => message_id === anchor.messageId);
-    const anchorElement = [...stream.querySelectorAll<HTMLElement>('[data-message-id]')].find(
-      (element) => element.dataset.messageId === anchor.messageId,
-    );
+    const anchorElement = messagesIn(stream).find((element) => element.dataset.messageId === anchor.messageId);
     if (anchor.messageId !== null && anchorElement === undefined && anchorIndex >= 0) {
       const nextStart = Math.max(0, anchorIndex - WINDOW_SHIFT);
       if (nextStart !== windowStart) setWindowStart(nextStart);
@@ -179,11 +188,12 @@ export function MessageStreamPane({
     if (anchorElement) {
       restored.current = reading;
       nearBottom.current = false;
-      const nextOffset = anchorElement.getBoundingClientRect().top - stream.getBoundingClientRect().top;
-      stream.scrollTop += nextOffset - anchor.pixelOffset;
+      place.current = anchor;
+      stream.scrollTop += offsetIn(stream, anchorElement) - anchor.pixelOffset;
       setAway(distanceFromEnd(stream) >= NEAR_END);
-      // On a narrow screen the button that led here is gone.
-      if (reading && anchor === reading && marked?.messageId === reading.messageId && document.activeElement === document.body) {
+      // Without a column for the card, the button that led here is hidden.
+      const { activeElement } = document;
+      if (reading && anchor === reading && marked?.messageId === reading.messageId && (activeElement === document.body || activeElement?.closest('[hidden]'))) {
         anchorElement.focus({ preventScroll: true });
       }
     }
@@ -192,31 +202,70 @@ export function MessageStreamPane({
 
   useLayoutEffect(() => {
     const last = isLoading ? null : messages.at(-1)?.message_id ?? null;
-    const place = messageState?.reading;
+    const saved = messageState?.reading;
     // A chat opens at its newest message unless it has a saved place, and goes there when the place it was moving to is gone.
-    const opened = last !== null && (shown.current.last === null || shown.current.conversationId !== conversationId || shown.current.moving && !place);
-    if (opened) nearBottom.current = !place;
+    const opened = last !== null && (shown.current.last === null || shown.current.conversationId !== conversationId || shown.current.moving && !saved);
+    if (opened) nearBottom.current = !saved;
     const target = endOfStream.current;
     if (last !== null && (opened || shown.current.last !== last) && pendingAnchor.current === null && nearBottom.current
-      && typeof target?.scrollIntoView === 'function') target.scrollIntoView({ block: 'end' });
-    shown.current = { conversationId, last, moving: Boolean(place && !messageState?.projection) };
+      && typeof target?.scrollIntoView === 'function') {
+      target.scrollIntoView({ block: 'end' });
+      place.current = { messageId: null, pixelOffset: streamRef.current ? distanceFromEnd(streamRef.current) : 0 };
+    }
+    shown.current = { conversationId, last, moving: Boolean(saved && !messageState?.projection) };
   }, [messages, conversationId, isLoading, messageState?.reading]);
+
+  // Text wraps anew when the chat gets another width, so a scroll position isn't a place. This is the one rule for every
+  // cause: the fan card, the window, and a chat that comes back in place of the card.
+  const settle = useCallback((stream: HTMLElement) => {
+    const width = stream.clientWidth;
+    // A hidden chat doesn't say that its scroll has ended.
+    if (width === 0) scrolling.current = false;
+    if (!scrolling.current) {
+      const { messageId, pixelOffset } = place.current;
+      const message = messageId === null ? undefined : messagesIn(stream).find((element) => element.dataset.messageId === messageId);
+      if (message) stream.scrollTop += offsetIn(stream, message) - pixelOffset;
+      else if (messageId === null) stream.scrollTop += distanceFromEnd(stream) - pixelOffset;
+    }
+    settled.current = { width, scrollTop: scrolling.current ? null : stream.scrollTop };
+    if (width === 0) return;
+    nearBottom.current = distanceFromEnd(stream) < NEAR_END;
+    setAway(!nearBottom.current);
+  }, []);
+
+  useLayoutEffect(() => {
+    const stream = streamRef.current;
+    if (stream === null || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => settle(stream));
+    observer.observe(stream);
+    return () => observer.disconnect();
+  }, [settle]);
+
+  // The observer runs at the end of the frame. When the page itself changes the width, no scroll of the creator comes in between.
+  useLayoutEffect(() => {
+    const stream = streamRef.current;
+    if (stream && settled.current && settled.current.width !== stream.clientWidth) settle(stream);
+  });
 
   const captureAnchor = useCallback((hold = true) => {
     const stream = streamRef.current;
-    const streamTop = stream?.getBoundingClientRect().top ?? 0;
-    const visible = stream
-      ? [...stream.querySelectorAll<HTMLElement>('[data-message-id]')].find(
-          (element) => element.getBoundingClientRect().bottom > streamTop,
-        )
-      : undefined;
+    const { top: streamTop, bottom: streamBottom } = stream?.getBoundingClientRect() ?? { top: 0, bottom: 0 };
+    const rendered = stream ? messagesIn(stream) : [];
+    // The first message that begins in the view. One that is cut at the top also changes its height above the view.
+    const visible = rendered.find((element) => {
+      const { top } = element.getBoundingClientRect();
+      return top >= streamTop && top < streamBottom;
+    }) ?? rendered.find((element) => element.getBoundingClientRect().bottom > streamTop);
+    const pixelOffset = visible ? visible.getBoundingClientRect().top - streamTop : 0;
     // A creator at the newest message follows it and has no place to restore.
     const following = nearBottom.current && windowEnd === messages.length && !messageState?.hasNewerUncachedItems;
     if (conversationId && following) onVisible?.(conversationId);
-    else if (conversationId && visible?.dataset.messageId) onVisible?.(conversationId, visible.dataset.messageId, visible.getBoundingClientRect().top - streamTop);
+    else if (conversationId && visible?.dataset.messageId) onVisible?.(conversationId, visible.dataset.messageId, pixelOffset);
+    if (following && stream) place.current = { messageId: null, pixelOffset: distanceFromEnd(stream) };
+    else if (visible?.dataset.messageId) place.current = { messageId: visible.dataset.messageId, pixelOffset };
     if (hold) pendingAnchor.current = {
       messageId: visible?.dataset.messageId ?? renderedMessages[0]?.message_id ?? null,
-      pixelOffset: visible ? visible.getBoundingClientRect().top - streamTop : 0,
+      pixelOffset,
     };
   }, [renderedMessages, conversationId, onVisible, windowEnd, messages.length, messageState?.hasNewerUncachedItems]);
 
@@ -231,23 +280,39 @@ export function MessageStreamPane({
     onLoadOlder();
   };
 
+  const takePlace = (stream: HTMLElement) => {
+    nearBottom.current = distanceFromEnd(stream) < NEAR_END;
+    setAway(!nearBottom.current);
+    captureAnchor(false);
+  };
+
   const handleScroll = () => {
     const stream = streamRef.current;
     if (stream === null) return;
+    // A change of size fires scroll events too, some before the observer has run. Unless a scroll runs, the creator moved only
+    // when the position is another one.
+    if (settled.current && !scrolling.current) {
+      if (settled.current.width !== stream.clientWidth || settled.current.scrollTop === stream.scrollTop) return;
+      settled.current.scrollTop = null;
+    }
+    scrolling.current = true;
     if (stream.scrollTop < 24 && windowStart > 0) {
       captureAnchor();
       setWindowStart(Math.max(0, windowStart - WINDOW_SHIFT));
       return;
     }
-    const distanceFromBottom = distanceFromEnd(stream);
-    nearBottom.current = distanceFromBottom < NEAR_END;
-    setAway(!nearBottom.current);
-    captureAnchor(false);
-    if (distanceFromBottom < 24 && windowEnd < messages.length) {
+    takePlace(stream);
+    if (distanceFromEnd(stream) < 24 && windowEnd < messages.length) {
       setWindowStart(
         Math.min(messages.length - MAX_RENDERED_MESSAGES, windowStart + WINDOW_SHIFT),
       );
     }
+  };
+
+  const handleScrollEnd = () => {
+    // The chat may have got another width after the last event.
+    if (scrolling.current && streamRef.current) takePlace(streamRef.current);
+    scrolling.current = false;
   };
 
   const newerUnloaded = messageState?.hasNewerUncachedItems || windowEnd < messages.length;
@@ -281,7 +346,7 @@ export function MessageStreamPane({
 
   return (
     <Pane data-reserved-region="message-stream" data-region-role="scroll" elevation={0} role="region" aria-labelledby="message-stream-title">
-      <PaneHeader sx={{ flexShrink: 0, flexWrap: { xs: 'wrap', md: 'nowrap' } }}>
+      <PaneHeader sx={{ flexWrap: { xs: 'wrap', md: 'nowrap' } }}>
         {/* The first title line is centered. Longer titles run into the lower padding and scroll. */}
         <Box data-reading-viewport sx={(theme) => ({ minWidth: 0, flex: '1 1 1ch', height: `calc(${componentTokens.inbox.paneTitleHeight} + ${theme.spacing(paneHeaderPaddingY)})`, mb: -paneHeaderPaddingY, overflowY: 'auto', overflowWrap: 'anywhere' })}>
           <Typography id="message-stream-title" component="h2" variant="subtitle1" sx={{ py: `calc((${componentTokens.inbox.paneTitleHeight} - 1lh) / 2)` }}>
@@ -308,9 +373,8 @@ export function MessageStreamPane({
           {fanControl}
         </Box>}
       </PaneHeader>
-      {fanView}
 
-      <LiveStatus hidden={Boolean(fanView)} aria-atomic="true" aria-live="polite" role="status">
+      <LiveStatus hidden={covered} aria-atomic="true" aria-live="polite" role="status">
         {loadingHistory
           ? 'Loading message history.'
           : messageState?.status === 'error'
@@ -319,7 +383,7 @@ export function MessageStreamPane({
               ? `Showing the message from ${formatMessageDateHeading(markedMessage.sent_at)}.`
               : ''}
       </LiveStatus>
-      <Stream hidden={Boolean(fanView)} data-reading-viewport data-region-content sx={{ scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll}>
+      <Stream hidden={covered} data-reading-viewport data-region-content sx={{ scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll} onScrollEnd={handleScrollEnd}>
         <WaitingWords renewing={outdated && messages.length > 0} sx={{ top: 8, textAlign: 'center' }}>
           <Box component="span" sx={{ bgcolor: 'background.paper', border: 1, borderColor: 'divider', borderRadius: 1, display: 'inline-block', px: 1.5, py: 0.5 }}>Loading messages…</Box>
         </WaitingWords>

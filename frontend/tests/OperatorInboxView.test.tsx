@@ -39,6 +39,12 @@ const findSubject = (name: string) => screen.findByRole('button', named(name));
 /** The closed card has a button in the chat header, and the open one closes itself. */
 const showCard = () => screen.queryByRole('button', { name: 'What you’ve talked about' });
 const hideCard = () => screen.queryByRole('button', { name: 'Hide what you’ve talked about' });
+const card = () => screen.queryByRole('region', { name: 'What you’ve talked about' });
+const listedConversation = () => within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button');
+const inboxGrid = () => document.querySelector('[data-reserved-region="chat-list"]')!.parentElement!;
+/** The names of the columns that have room, and the one the card stands in. */
+const columns = () => getComputedStyle(inboxGrid()).gridTemplateColumns.match(/\w+(?=\])/g);
+const cardStyle = () => getComputedStyle(document.querySelector('[data-reserved-region="inbox-insights"]')!);
 
 const PARTIAL_COVERAGE: ConversationCoverage = {
   status: 'partial',
@@ -1070,13 +1076,12 @@ it('reserves the subjects column and scrolling height across loading, empty and 
   }));
   try {
     const { container } = fixture.render();
-    const column = () => container.querySelector('[data-reserved-region="inbox-insights"]');
     const scroll = () => container.querySelector('[data-reserved-region="conversation-subjects-content"]');
-    const grid = column()?.parentElement;
-    expect(grid?.children.length).toBe(3);
-    const gridClass = grid?.className;
+    const gridClass = inboxGrid().className;
     const expectFixedArea = () => {
-      expect(column()?.parentElement?.className).toBe(gridClass);
+      expect(columns()).toEqual(['list', 'chat', 'card']);
+      expect(cardStyle().gridColumn).toBe('card');
+      expect(inboxGrid().className).toBe(gridClass);
       expect(getComputedStyle(scroll()!).height).not.toBe('18rem');
       expect(getComputedStyle(scroll()!).overflowY).toBe('auto');
     };
@@ -1150,8 +1155,8 @@ it.each([
   fixture.analyticsStore.setState({ publication: fixture.publication });
   try {
     const { container } = fixture.render(recurringWorkspace);
-    const stream = await screen.findByRole('region', { name: 'Alice' });
-    expect(stream.parentElement?.children).toHaveLength(2);
+    await screen.findByRole('region', { name: 'Alice' });
+    expect(columns()).toEqual(['list', 'chat']);
     expect(container.querySelector('[data-reserved-region="inbox-insights"]')).toBeNull();
     expect(screen.queryByRole('heading', { name: 'What you’ve talked about' })).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
@@ -1164,11 +1169,11 @@ it('shows unavailable readiness in the reserved report workspace without loading
   useUserStore.getState().actions.setUserRole('creator-ceo');
   fixture.analyticsStore.setState({ publication: null, publicationStatus: 'unavailable' });
   try {
-    const { container } = fixture.render(true);
+    fixture.render(true);
     const pane = await screen.findByRole('region', { name: 'What you’ve talked about' });
     expect(pane.querySelectorAll('.MuiSkeleton-root')).toHaveLength(0);
     expect(pane.textContent).toMatch(/^What you’ve talked aboutNothing to show yet/);
-    expect(container.querySelector('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
+    expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat', 'card'], 'card']);
   } finally { fixture.dispose(); }
 });
 
@@ -1254,7 +1259,7 @@ describe('inbox workspace hint', () => {
       const pane = column();
       expect(pane).not.toBeNull();
       expect(pane!.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
-      expect(pane?.closest('[data-reserved-region="inbox-insights"]')?.parentElement?.children).toHaveLength(3);
+      expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat', 'card'], 'card']);
       expect(fetcher).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/paid-insights'), expect.anything());
       expect([showCard(), hideCard()]).toEqual([null, null]);
       await act(async () => answer(true));
@@ -1532,10 +1537,150 @@ it.each([false, true])('keeps loaded fan pages and scroll when the publication c
   } finally { vi.restoreAllMocks(); f.dispose(); stop?.(); }
 });
 
-function narrowInbox() {
-  vi.stubGlobal('matchMedia', (media: string) => ({ matches: media.includes('max-width'), media,
-    addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn() }));
+/** Answers the media queries for a window of `width` px, also after the returned function changes it. */
+function windowOf(width: number) {
+  const changes = new Set<() => void>();
+  const matches = (media: string) => {
+    const [, limit, unit] = /max-width:\s*([\d.]+)(px|em)/.exec(media) ?? [];
+    return limit !== undefined && width <= Number(limit) * (unit === 'em' ? 16 : 1);
+  };
+  vi.stubGlobal('matchMedia', (media: string) => ({ get matches() { return matches(media); }, media, addListener: vi.fn(), removeListener: vi.fn(),
+    addEventListener: (_type: string, change: () => void) => changes.add(change), removeEventListener: (_type: string, change: () => void) => changes.delete(change) }));
+  return (next: number) => act(() => { width = next; changes.forEach(change => change()); });
 }
+function narrowInbox() { windowOf(390); }
+
+it('shows the card in place of the messages, beside the list, where three columns have no room', async () => {
+  const f = await openedFixture();
+  const resize = windowOf(1167);
+  try {
+    cleanup();
+    f.render();
+    const stream = document.querySelector('[data-message-scroll]')!;
+    expect(screen.getByRole('list', { name: 'Conversation list' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Back to conversations' })).toBeNull();
+    expect([card(), showCard(), hideCard()]).toEqual([null, null, null]);
+    fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
+    expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat'], 'chat']);
+    expect(card()).toBeTruthy();
+    expect(stream.closest('[hidden]')).toBeTruthy();
+    expect(screen.getByRole('list', { name: 'Conversation list' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Messages' }));
+    expect(card()).toBeNull();
+    resize(1168);
+    expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat', 'card'], 'card']);
+    expect(screen.queryByRole('group', { name: 'Conversation view' })).toBeNull();
+    expect(stream.closest('[hidden]')).toBeNull();
+    expect(document.querySelector('[data-message-scroll]')).toBe(stream);
+  } finally { f.dispose(); }
+});
+
+it('keeps the opened conversation, and the same chat, while the window gets narrow and wide', async () => {
+  const f = await reviewedSubjectsFixture();
+  const resize = windowOf(1440);
+  const list = () => screen.queryByRole('list', { name: 'Conversation list' });
+  const back = () => screen.queryByRole('button', { name: 'Back to conversations' });
+  try {
+    f.render();
+    fireEvent.click(within(list()!).getByRole('button'));
+    const stream = document.querySelector('[data-message-scroll]')!;
+    for (const width of [900, 899, 390, 899, 900, 1440]) {
+      resize(width);
+      expect(document.querySelector('[data-message-scroll]')).toBe(stream);
+      expect([Boolean(list()), Boolean(back())]).toEqual([width >= 900, width < 900]);
+    }
+    resize(390);
+    fireEvent.click(back()!);
+    expect([Boolean(list()), Boolean(back())]).toEqual([true, false]);
+  } finally { f.dispose(); }
+});
+
+it.each([[1440, 1167], [1440, 390], [1167, 1440], [1000, 899], [899, 1000], [390, 1440]])('keeps the card, its open subject and the focus from %i to %i px', async (from, to) => {
+  const f = await openedFixture();
+  const resize = windowOf(from);
+  const named = (name: string) => screen.getByRole('button', { name });
+  try {
+    cleanup();
+    f.render();
+    fireEvent.click(listedConversation());
+    if (from < 1168) fireEvent.click(named('Fan'));
+    await f.open();
+    expect(await screen.findByText('The later message.')).toBeTruthy();
+    const [way, opened, reads] = [f.back(), card(), [f.readSubjects.mock.calls.length, f.readWords.mock.calls.length]];
+    resize(to);
+    if (to >= 1168) expect(screen.queryByRole('group', { name: 'Conversation view' })).toBeNull();
+    else if (from >= 1168) {
+      // The switch comes back with the chat in view, and the focus stands on the way to the card.
+      expect([named('Messages').getAttribute('aria-pressed'), card()]).toEqual(['true', null]);
+      expect(document.querySelector('[data-message-scroll]')!.closest('[hidden]')).toBeNull();
+      expect(document.activeElement).toBe(named('Fan'));
+      fireEvent.click(named('Fan'));
+    }
+    expect([card() === opened, f.back() === way, screen.getByRole('heading', { level: 2, name: 'Ping' }).isConnected]).toEqual([true, true, true]);
+    if (from < 1168) expect(document.activeElement).toBe(way);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect([f.readSubjects.mock.calls.length, f.readWords.mock.calls.length]).toEqual(reads);
+    if (from < 1168 && to >= 1168) {
+      resize(from);
+      expect([named('Messages').getAttribute('aria-pressed'), card()]).toEqual(['true', null]);
+    }
+  } finally { f.dispose(); }
+});
+
+it('starts a new reading of the card after the way back to the list, and reads nothing for a card that was not shown', async () => {
+  const f = await openedFixture();
+  narrowInbox();
+  const fan = () => screen.getByRole('button', { name: 'Fan' });
+  try {
+    cleanup();
+    f.readSubjects.mockClear();
+    f.render();
+    fireEvent.click(listedConversation());
+    expect(f.readSubjects).not.toHaveBeenCalled();
+    fireEvent.click(fan());
+    await f.open();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to conversations' }));
+    expect(document.activeElement).toBe(listedConversation());
+    fireEvent.click(listedConversation());
+    expect(fan().getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(fan());
+    expect(await findSubject('Ping')).toBeTruthy();
+    expect(f.back()).toBeNull();
+  } finally { f.dispose(); }
+});
+
+it.each([
+  ['the way back', 390, 1000, 'Back to conversations', () => listedConversation()],
+  ['the conversation', 1000, 390, null, () => screen.getByRole('button', { name: 'Back to conversations' })],
+  ['the switch', 1167, 1440, 'Fan', () => hideCard()],
+  ['the button that opens the card', 1440, 1167, 'What you’ve talked about', () => screen.getByRole('button', { name: 'Fan' })],
+] as const)('hands on the focus of %s when a width takes it away', async (_control, from, to, name, next) => {
+  const f = await openedFixture();
+  const resize = windowOf(from);
+  try {
+    cleanup();
+    f.render();
+    fireEvent.click(listedConversation());
+    if (name === 'What you’ve talked about') fireEvent.click(hideCard()!);
+    (name === null ? listedConversation() : screen.getByRole('button', { name })).focus();
+    resize(to);
+    expect(next()).toBeTruthy();
+    expect(document.activeElement).toBe(next());
+  } finally { f.dispose(); }
+});
+
+it('leaves the focus alone when a width takes nothing away', async () => {
+  const f = await reviewedSubjectsFixture();
+  const resize = windowOf(1440);
+  try {
+    f.render();
+    fireEvent.click(listedConversation());
+    for (const width of [1167, 899, 390, 1000, 1440]) {
+      resize(width);
+      expect(document.activeElement).toBe(document.body);
+    }
+  } finally { f.dispose(); }
+});
 
 it('hides fan rows without moving focus from the back button while reopening', async () => {
   const f = await reviewedSubjectsFixture();
@@ -1566,16 +1711,18 @@ it('keeps the toggle above the scrolling fan pane', async () => {
     f.render();
     fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
     fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
-    const header = screen.getByRole('group', { name: 'Conversation view' }).parentElement!.parentElement!;
-    expect(getComputedStyle(header).flexShrink).toBe('0');
-    expect(getComputedStyle(screen.getByRole('region', { name: 'What you’ve talked about' })).flexGrow).toBe('1');
+    const detail = screen.getByRole('button', { name: 'Back to conversations' }).parentElement!;
+    expect(getComputedStyle(detail).gridTemplateRows).toBe('auto auto minmax(0, 1fr)');
+    expect(getComputedStyle(detail.querySelector('[data-reserved-region="message-stream"]')!).gridRow).toBe('-3/-1');
+    expect(cardStyle().gridRow).toBe('-2/-1');
+    expect(getComputedStyle(card()!).flexGrow).toBe('1');
   } finally { f.dispose(); }
 });
 
-it.each(['Messages', 'Fan', 'selected'])('returns keyboard focus to Back after a late no with %s', async focused => {
+it.each([['Messages', 390], ['Fan', 390], ['selected', 390], ['Messages', 1000], ['selected', 1000]] as const)('returns keyboard focus to the way back or the conversation after a late no with %s at %i px', async (focused, width) => {
   const selected = focused === 'selected';
   const f = await reviewedSubjectsFixture();
-  narrowInbox();
+  windowOf(width);
   const hint = workspaceHintKey(ACCOUNT_ID);
   localStorage.setItem(hint, 'true');
   const { answer } = pendingWorkspaceAccess();
@@ -1588,7 +1735,8 @@ it.each(['Messages', 'Fan', 'selected'])('returns keyboard focus to Back after a
     expect(fan.getAttribute('aria-pressed')).toBe(String(selected));
     await act(async () => answer(false));
     expect(screen.queryByRole('button', { name: 'Messages' })).toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Back to conversations' }));
+    expect(document.activeElement).toBe(width === 390 ? screen.getByRole('button', { name: 'Back to conversations' })
+      : within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
     expect(screen.queryByRole('button', { name: 'Fan' })).toBeNull();
     expect(document.querySelector('[data-message-scroll]')?.closest('[hidden]')).toBeNull();
   } finally { localStorage.removeItem(hint); f.dispose(); }

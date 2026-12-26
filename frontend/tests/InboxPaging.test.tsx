@@ -967,6 +967,171 @@ it('ends at the newest message after Latest messages', () => {
   expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'end' });
 });
 
+/** jsdom has no layout. In this one each of 50 messages is `row` px high in a view of 400 px, and a narrow chat has higher ones. */
+function laidOutChat() {
+  let row = 20, shown = true, top = 0;
+  const ids = Array.from({ length: 50 }, (_, n) => `m-${10 + n}`);
+  const sized = new Map<Element, () => void>();
+  vi.stubGlobal('ResizeObserver', class {
+    callback: () => void;
+    constructor(callback: () => void) { this.callback = callback; }
+    observe(node: Element) { sized.set(node, this.callback); }
+    disconnect() {}
+  });
+  const isStream = (node: Element) => node.hasAttribute('data-message-scroll');
+  const clamp = (value: number) => Math.min(Math.max(value, 0), shown ? ids.length * row - 400 : 0);
+  const define = (name: 'clientWidth' | 'clientHeight' | 'scrollHeight', value: () => number) =>
+    vi.spyOn(HTMLElement.prototype, name, 'get').mockImplementation(function (this: HTMLElement) { return shown && isStream(this) ? value() : 0; });
+  define('clientWidth', () => 12_000 / row);
+  define('clientHeight', () => 400);
+  define('scrollHeight', () => ids.length * row);
+  Object.defineProperty(HTMLElement.prototype, 'scrollTop', { configurable: true, get: () => top, set: (value: number) => { top = clamp(value); } });
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    const { messageId } = this.dataset;
+    return messageId ? new DOMRect(0, (Number(messageId.slice(2)) - 10) * row - top, 100, row) : new DOMRect(0, 0, 100, isStream(this) ? 400 : 0);
+  });
+  scrollIntoView.mockImplementation(() => { top = clamp(Infinity); });
+  const chat = loaded([...ids]);
+  const { rerender } = render(pane('conversation-1', chat));
+  const stream = document.querySelector<HTMLElement>('[data-message-scroll]')!;
+  const observe = () => act(() => sized.get(stream)!());
+  const scrollEnd = () => fireEvent(stream, new Event('scrollend'));
+  observe();
+  return {
+    top: () => top,
+    /** A step of a scroll that still runs. */
+    scrollOn: (value: number) => fireEvent.scroll(stream, { target: { scrollTop: value } }),
+    scrollTo: (value: number) => { fireEvent.scroll(stream, { target: { scrollTop: value } }); scrollEnd(); },
+    scrollEnd,
+    resizeOnly: (height: number, visible = true) => { row = height; shown = visible; top = clamp(top); observe(); },
+    /** The page changes the width itself, and the observer has yet to run. */
+    renderAt: (height: number) => { row = height; top = clamp(top); rerender(pane('conversation-1', loaded([...ids]))); },
+    observe,
+    receive: () => { ids.push('m-60'); rerender(pane('conversation-1', loaded([...ids]))); },
+    open: (conversationId: string, reading?: ConversationMessageState['reading']) => rerender(pane(conversationId, { ...chat, reading })),
+    /** The browser clamps or anchors the position and says so before the observer runs, and says it again afterwards. */
+    resize: (height: number, visible = true, browser = top) => {
+      row = height; shown = visible; top = clamp(browser);
+      fireEvent.scroll(stream);
+      observe();
+      fireEvent.scroll(stream);
+      scrollEnd();
+    },
+  };
+}
+
+describe('the place in a chat that gets another width', () => {
+  afterEach(() => {
+    cleanup();
+    scrollIntoView.mockReset();
+    Reflect.deleteProperty(HTMLElement.prototype, 'scrollTop');
+    vi.unstubAllGlobals();
+  });
+
+  it('stays at the newest message', () => {
+    const chat = laidOutChat();
+    expect(chat.top()).toBe(600);
+    chat.resize(40);
+    expect(chat.top()).toBe(1600);
+    chat.resize(25);
+    expect(chat.top()).toBe(850);
+    chat.scrollTo(840);
+    chat.resize(40);
+    expect(chat.top()).toBe(1590);
+    chat.scrollTo(100);
+    chat.open('other');
+    chat.resize(20);
+    expect(chat.top()).toBe(600);
+  });
+
+  it('keeps the message a conversation was opened at', () => {
+    const chat = laidOutChat();
+    chat.open('conversation-1', { messageId: 'm-30', pixelOffset: 96 });
+    expect(chat.top()).toBe(304);
+    chat.resize(40);
+    expect(chat.top()).toBe(704);
+  });
+
+  it('keeps the message a scrolled-up creator was reading, in both directions', () => {
+    const chat = laidOutChat();
+    // The first message that begins in the view is the 11th, 15 px below its top.
+    chat.scrollTo(205);
+    for (const [row, top] of [[40, 425], [25, 260], [40, 425], [20, 205]]) {
+      chat.resize(row, true, 330);
+      expect(chat.top()).toBe(top);
+    }
+    chat.scrollTo(110);
+    chat.resize(40);
+    expect(chat.top()).toBe(230);
+  });
+
+  it('returns to a message after a width at which the chat could not scroll far enough', () => {
+    const chat = laidOutChat();
+    chat.resize(40);
+    chat.scrollTo(5);
+    chat.resize(20);
+    expect(chat.top()).toBe(0);
+    chat.resize(40);
+    expect(chat.top()).toBe(5);
+  });
+
+  it('lets a running scroll go on at another width, and takes its end as the place', () => {
+    const chat = laidOutChat();
+    chat.scrollOn(500);
+    chat.resizeOnly(40);
+    expect(chat.top()).toBe(500);
+    chat.scrollOn(405);
+    chat.resizeOnly(25);
+    expect(chat.top()).toBe(405);
+    // The first message that begins in the view is the 18th, 20 px below its top.
+    chat.scrollEnd();
+    chat.resize(20);
+    expect(chat.top()).toBe(320);
+  });
+
+  it('takes a step in the frame of another width as the creator’s own', () => {
+    const chat = laidOutChat();
+    chat.scrollTo(205);
+    chat.renderAt(40);
+    expect(chat.top()).toBe(425);
+    chat.scrollTo(375);
+    chat.observe();
+    expect(chat.top()).toBe(375);
+    chat.resize(20);
+    expect(chat.top()).toBe(175);
+  });
+
+  it('keeps the message a creator had scrolled to when the chat is hidden during the scroll', () => {
+    const chat = laidOutChat();
+    chat.scrollOn(205);
+    chat.resizeOnly(20, false);
+    chat.resizeOnly(40);
+    expect(chat.top()).toBe(425);
+  });
+
+  it.each([true, false])('shows a new message at the end after another width, and moves nothing for a reader above it, at the end %s', atEnd => {
+    const chat = laidOutChat();
+    if (!atEnd) chat.scrollTo(205);
+    chat.resize(40);
+    expect(chat.top()).toBe(atEnd ? 1600 : 425);
+    scrollIntoView.mockClear();
+    chat.receive();
+    expect(scrollIntoView).toHaveBeenCalledTimes(atEnd ? 1 : 0);
+    expect(chat.top()).toBe(atEnd ? 1640 : 425);
+    chat.resize(20);
+    expect(chat.top()).toBe(atEnd ? 620 : 205);
+  });
+
+  it('keeps the message while something else is shown in place of the chat', () => {
+    const chat = laidOutChat();
+    chat.scrollTo(205);
+    chat.resize(20, false);
+    expect(chat.top()).toBe(0);
+    chat.resize(20);
+    expect(chat.top()).toBe(205);
+  });
+});
+
 it.each([true, false])('drops the reading place of a conversation that is no longer open, newest message loaded %s', newest => {
   const store = createBridgeTransportStore();
   store.bindAccount('creator-1');
