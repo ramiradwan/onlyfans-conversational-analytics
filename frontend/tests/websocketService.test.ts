@@ -454,17 +454,35 @@ describe('Bridge WebSocket lifecycle', () => {
     );
   });
 
-  it('opens one connection when it is asked to connect while a retry waits', () => {
+  it('owns the socket before telling the page it is connecting', () => {
+    const { service, sockets, store } = harness();
+    const stop = store.subscribe(() => {
+      stop();
+      service.connect();
+    });
+    service.connect();
+    expect(sockets).toHaveLength(1);
+    service.disconnect();
+  });
+
+  it.each(['waiting', 'opening'])('keeps one connection when asked to connect while a retry is %s', phase => {
     const { service, sockets } = harness();
     service.connect();
     sockets[0].open();
     completeHandshake(sockets[0]);
     sockets[0].drop();
+    if (phase === 'opening') {
+      vi.advanceTimersToNextTimer();
+      expect(sockets).toHaveLength(2);
+    }
     service.connect();
     expect(sockets).toHaveLength(2);
     vi.advanceTimersByTime(60_000);
     expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(sockets[1].sent).toHaveLength(1);
     service.disconnect();
+    expect(sockets[1].closeCode).toBe(1000);
   });
 
   it('honors fatal non-retryable protocol.error without a reconnect storm', () => {

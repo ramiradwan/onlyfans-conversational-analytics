@@ -150,9 +150,10 @@ export class BridgeWebSocketService {
     this.authTicket = authTicket;
     this.manuallyStopped = false;
     this.reconnectAllowed = true;
-    if (this.socket?.readyState === OPEN || this.store.getState().connection === 'connecting') return;
+    // A retry owns its socket from creation, even while the page still says it is reconnecting.
+    if (this.socket) return;
+    this.openSocket();
     this.store.bindAccount(creatorAccountId);
-    this.openSocket(false);
   }
 
   disconnect(): void {
@@ -250,9 +251,8 @@ export class BridgeWebSocketService {
     return true;
   }
 
-  private openSocket(reconnecting: boolean): void {
+  private openSocket(): void {
     this.clearReconnectTimer();
-    this.store.setConnection(reconnecting ? 'reconnecting' : 'connecting');
     const socket = this.webSocketFactory(this.url);
     this.socket = socket;
     socket.onopen = () => {
@@ -485,13 +485,13 @@ export class BridgeWebSocketService {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) return;
+    if (this.socket || this.reconnectTimer !== null) return;
     const exponential = this.reconnectBaseMs * 2 ** this.reconnectAttempt;
     const delay = Math.min(this.reconnectMaxMs, Math.round(exponential * (0.5 + this.random())));
     this.reconnectAttempt += 1;
     this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.manuallyStopped) this.openSocket(this.store.getState().connection === 'reconnecting');
+      if (!this.manuallyStopped) this.openSocket();
     }, delay);
   }
 
