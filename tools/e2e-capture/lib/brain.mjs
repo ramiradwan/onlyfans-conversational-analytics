@@ -5,8 +5,9 @@ import { request as httpRequest } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 
+import { readCatchupEvents } from './catchup-diagnostics.mjs';
 import { PRODUCT_ROOT, pythonExecutable } from './paths.mjs';
-import { createSessionFailureCollector } from './stable-connection-diagnostic.mjs';
+import { createOutputCollector, createSessionFailureCollector } from './stable-connection-diagnostic.mjs';
 import { createStartupObservations } from './startup-diagnostics.mjs';
 
 const BRAIN_HOST = '127.0.0.1';
@@ -14,6 +15,12 @@ export const BRAIN_PORT = 17_871;
 export const BRAIN_ORIGIN = `http://bridge.localhost:${BRAIN_PORT}`;
 export const BRAIN_LOOPBACK_URL = `http://${BRAIN_HOST}:${BRAIN_PORT}`;
 export const BRAIN_HTTP_URL = BRAIN_ORIGIN;
+
+// Only for tests that wait for a heartbeat or a lost connection. Every other test
+// runs with the program's own values, because a late heartbeat reopens the message gap.
+export const SHORT_AGENT_LEASE = Object.freeze({
+  AGENT_HEARTBEAT_INTERVAL_SECONDS: '1', AGENT_LEASE_TIMEOUT_SECONDS: '3',
+});
 
 // Node forwards intercepted requests outside the browser's resolver.
 export async function fetchBridgeRoute(route) {
@@ -323,6 +330,7 @@ export class BrainProcess {
     this.child = null;
     this.output = [];
     this.failureCollector = createSessionFailureCollector();
+    this.catchupCollector = createOutputCollector(readCatchupEvents, 40);
   }
 
   processEnvironment() {
@@ -343,8 +351,6 @@ export class BrainProcess {
       LOCAL_SESSION_BOOTSTRAP_TOKEN: this.localSessionBootstrapToken,
       LOCAL_PRINCIPAL_ID: this.localPrincipalId,
       LOCAL_BRIDGE_ROLE: 'creator',
-      AGENT_HEARTBEAT_INTERVAL_SECONDS: '1',
-      AGENT_LEASE_TIMEOUT_SECONDS: '3',
       ...(this.textAnalysisFixture === null ? {} : { IDENTITY_BINDING_SOURCE: 'verified_grants' }),
       ...this.environmentOverrides,
       ANALYTICS_PROJECTION_DATABASE_PATH: path.join(
@@ -469,11 +475,18 @@ export class BrainProcess {
   rememberOutput(chunk, sessionOutput = true) {
     this.output.push(String(chunk));
     if (this.output.length > 80) this.output.splice(0, this.output.length - 80);
-    if (sessionOutput) this.failureCollector.append(chunk);
+    if (sessionOutput) {
+      this.failureCollector.append(chunk);
+      this.catchupCollector.append(chunk);
+    }
   }
 
   sessionFailures() {
     return this.failureCollector.snapshot();
+  }
+
+  catchupEvents() {
+    return this.catchupCollector.snapshot();
   }
 
   async failureObservation(timeoutMs = 500, requestFactory = httpRequest) {

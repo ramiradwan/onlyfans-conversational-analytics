@@ -55,7 +55,9 @@ from app.main import app  # noqa: E402
 from app import main as application  # noqa: E402
 _startup_phase("main_imported")
 from app.persistence.auth import SQLiteAuthenticationStore  # noqa: E402
+from app.persistence.catchup import CatchupLedger  # noqa: E402
 from app.security.companion_pairing import CompanionPairingService  # noqa: E402
+from catchup_diagnostics import install_catchup_diagnostics  # noqa: E402
 from pairing_fixture import SyntheticPairingAuthority  # noqa: E402
 from session_diagnostics import install_session_diagnostics  # noqa: E402
 
@@ -74,6 +76,7 @@ def _e2e_pairing_service() -> CompanionPairingService:
 
 companion_pairing.companion_pairing_service = _e2e_pairing_service
 install_session_diagnostics(companion_session)
+install_catchup_diagnostics(CatchupLedger)
 if os.environ.get("E2E_HOLD_PROGRESS") == "1":
     from app.provisioning.progress_reporting import configured_runtime_onboarding_progress
     async def hold_progress():
