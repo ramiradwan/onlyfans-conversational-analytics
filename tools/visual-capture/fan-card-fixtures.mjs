@@ -160,11 +160,13 @@ async function openFanCard(page, name) {
     await window.fanCardPublication(publication);
     analyticsStore.setState({ publication, publicationStatus: 'available' });
   }, { conversationId: CONVERSATION, history, fan });
-  if (page.viewportSize().width < 900) {
-    await page.getByRole('list', { name: 'Conversation list' }).getByRole('button').first().click();
-    await page.getByRole('button', { name: 'Fan', exact: true }).click();
-  }
+  if (page.viewportSize().width < 900) await page.getByRole('list', { name: 'Conversation list' }).getByRole('button').first().click();
+  await fanSwitch(page).or(fanCard(page)).waitFor();
+  if (await fanSwitch(page).count()) await fanSwitch(page).click();
 }
+
+/** Only shown where the card takes the place of the messages. */
+const fanSwitch = page => page.getByRole('button', { name: 'Fan', exact: true });
 
 export const fanCard = page => page.getByRole('region', { name: 'What you’ve talked about', exact: true });
 const words = value => page => fanCard(page).getByText(value, { exact: true });
@@ -227,7 +229,7 @@ export async function assertFanCard(page, name) {
   if (name === 'message') {
     const marked = page.locator('mark').filter({ visible: true }).and(page.getByText('full set', { exact: true })).first();
     assert(await marked.isVisible(), 'The message from the card must be in view');
-    if (page.viewportSize().width < 900) return assert(await fanCard(page).isHidden(), 'A phone must show the messages');
+    if (await fanSwitch(page).count()) return assert(await fanCard(page).isHidden(), 'The messages must take the place of the card');
   }
   // The shapes appear after a delay, and a picture taken before that has none.
   await settled(fanCard(page));

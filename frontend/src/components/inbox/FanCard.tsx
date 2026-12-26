@@ -68,10 +68,9 @@ export function HideFanCard({ onClick, ref }: { onClick: () => void; ref: Ref<HT
 
 /** The close button is above the title or the opened subject at the place `tile`, so it stays where it is, with the focus, whatever the card shows. */
 export function FanCard({ children, close, title = true, tile }: { children: ReactNode; close?: ReactNode; title?: boolean; tile?: number }) {
-  // On a phone, the card is part of the message pane and has no edge of its own.
-  return <Paper component="section" aria-label="What you’ve talked about" square sx={theme => ({
-    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative',
-    [theme.breakpoints.up('md')]: theme.effects.cardBorder(theme) })}>
+  // The column beside the chat draws the edge. In the message pane, the card has none of its own.
+  return <Paper component="section" aria-label="What you’ve talked about" square sx={{
+    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
     {title && <PaneHeader sx={{ flex: 'none', pr: 5.5 }}><Typography component="h2" variant="subtitle1">What you’ve talked about</Typography></PaneHeader>}
     {close && <Box sx={[{ position: 'absolute', zIndex: 2, right: 8, top: 10, color: 'text.secondary' },
       !title && tile !== undefined && (theme => ({ color: colors(fillAt(tile))(theme).color }))]}>{close}</Box>}

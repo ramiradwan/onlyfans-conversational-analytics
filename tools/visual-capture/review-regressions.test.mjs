@@ -664,7 +664,123 @@ test('messages of one line take the places of their shapes in an opened subject'
   } finally { await page.close(); }
 });
 
-for (const width of [900, 1024, 1440]) test(`the card opens and closes by mouse and keyboard and leaves the name of the fan on one line at ${width}`, async () => {
+/** Opens the inbox at the newest message with the card closed, and with sixty earlier messages where the chat has to scroll. */
+async function openInbox(width, { long = false, height = 900 } = {}) {
+  const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+  await page.clock.setFixedTime(FIXED_NOW);
+  await prepareFanCard(page, 'list');
+  await page.goto(harness.base + '?workspace=inbox&state=populated&stability=subjects');
+  await showFanCard(page, 'list');
+  await FAN_CARD_SCREENS.list(page).waitFor();
+  if (long) await page.evaluate(() => {
+    const fixture = window.__workspaceFixture, conversation_id = 'story-fan-1-conversation';
+    const { creatorAccountId: creator_account_id, messagePages: { [conversation_id]: page } } = fixture.state();
+    const words = ['Good morning!', 'The light was so good today that I went out before breakfast with the camera and stayed at the harbour for two hours.'];
+    const earlier = Array.from({ length: 60 }, (_, index) => ({ ...page.items.at(-1), message_id: `earlier-${index}`, text: words[index % 2],
+      direction: index % 2 ? 'outbound' : 'inbound', sent_at: new Date(Date.UTC(2026, 4, 1, index)).toISOString() }));
+    fixture.messagePage({ ...page, creator_account_id, conversation_id, projection_generation: page.projectionGeneration, items: [...earlier, ...page.items] }, 'replace');
+  });
+  await page.evaluate(() => document.fonts.ready);
+  await turnCard(page, false);
+  await page.locator('[data-message-scroll]').evaluate((stream) => { stream.scrollTop = stream.scrollHeight; });
+  await settle(page);
+  return page;
+}
+
+/** Opens or closes the card, which is beside the chat or takes its place. */
+async function turnCard(page, open) {
+  const button = name => page.getByRole('button', { name, exact: true });
+  if (await button('Fan').count()) await button(open ? 'Fan' : 'Messages').click();
+  else await button(open ? 'What you’ve talked about' : 'Hide what you’ve talked about').click();
+  await settle(page);
+}
+
+/** How far below the view the newest message ends, and where a message is in it. Without an id, that is the first one that begins in the view. */
+const chatPlace = (page, id) => page.locator('[data-message-scroll]').evaluate((stream, id) => {
+  const { top, bottom } = stream.getBoundingClientRect();
+  const messages = [...stream.querySelectorAll('[data-message-id]')].map(node => ({ id: node.dataset.messageId, box: node.getBoundingClientRect() }));
+  const message = messages.find(item => id ? item.id === id : item.box.top >= top);
+  return { below: Math.max(0, Math.round(messages.at(-1).box.bottom - bottom)), id: message.id, offset: Math.round(message.box.top - top) };
+}, id);
+
+for (const width of [900, 1000, 1200, 1440]) test(`the card changes only the width of the chat at ${width}`, async () => {
+  const page = await openInbox(width, { long: true });
+  try {
+    const measure = () => page.evaluate(() => {
+      const box = (node) => { const { left, right } = node.getBoundingClientRect(); return { left, right }; };
+      const chat = document.querySelector('[data-reserved-region="message-stream"]'), card = document.querySelector('section[aria-label="What you’ve talked about"]');
+      const header = chat.firstElementChild, button = header.lastElementChild.querySelector('button');
+      const text = (node) => { const range = document.createRange(); range.selectNodeContents(node); return range; };
+      // The switch has an edge of its own. The button has none, so its words count.
+      const control = button && (button.closest('[role="group"]') ?? text(button.lastChild));
+      const lines = [...chat.querySelectorAll('[data-message-id] p')].filter(node => node.textContent.length > 80 && node.clientWidth).map(node => node.clientWidth);
+      return { shown: Boolean(card?.checkVisibility()), list: box(document.querySelector('[data-reserved-region="chat-list"]')), left: box(chat).left, right: Math.max(box(chat).right, card ? box(card).right : 0),
+        line: Math.min(...lines), title: text(document.getElementById('message-stream-title')).getClientRects().length, end: control && box(header).right - box(control).right };
+    });
+    const closed = await measure();
+    const faults = [];
+    for (const open of [true, false]) {
+      await turnCard(page, open);
+      const { shown, list, left, right, line, title, end } = await measure();
+      if (shown !== open) faults.push(`The card is ${shown ? 'in view after it was closed' : 'not in view after it was opened'}`);
+      for (const [what, place, before] of [['The list starts', list.left, closed.list.left], ['The list ends', list.right, closed.list.right],
+        ['The chat starts', left, closed.left], ['The page ends', right, closed.right]]) {
+        if (Math.abs(place - before) > 0.5) faults.push(`${what} at ${place} px and not at ${before} px`);
+      }
+      if (line < 240) faults.push(`A long message has only ${line} px for a line`);
+      if (title !== 1) faults.push('The name of the fan wraps');
+      if (end !== null && Math.abs(end - 16) > 0.5) faults.push(`The control for the card ends ${end} px from the edge of the header`);
+    }
+    assert.deepEqual([...new Set(faults)], []);
+  } finally { await page.close(); }
+});
+
+for (const width of [900, 1000, 1200, 1440]) test(`a chat stays where it was read while the card opens and closes at ${width}`, async () => {
+  for (const long of [false, true]) {
+    const page = await openInbox(width, { long });
+    try {
+      for (const open of [true, false, true, false]) {
+        await turnCard(page, open);
+        if (await page.locator('[data-message-scroll]').isVisible()) assert.equal((await chatPlace(page)).below, 0, 'The newest message leaves the view');
+      }
+      if (!long) continue;
+      await page.locator('[data-message-scroll]').evaluate((stream) => { stream.scrollTop = stream.scrollHeight / 2; });
+      await settle(page);
+      const read = await chatPlace(page);
+      assert(read.below > 1000, 'The chat is still at its end');
+      for (const open of [true, false, true, false]) {
+        await turnCard(page, open);
+        if (await page.locator('[data-message-scroll]').isVisible()) assert.equal((await chatPlace(page, read.id)).offset, read.offset, 'The message that was read moves');
+      }
+    } finally { await page.close(); }
+  }
+});
+
+test('a chat stays where it was read while the window gets narrow and wide', async () => {
+  for (const long of [false, true]) {
+    const page = await openInbox(1440, { long });
+    try {
+      // Only a conversation that was opened stays open on a narrow window.
+      await page.getByRole('list', { name: 'Conversation list' }).getByRole('button').first().click();
+      await settle(page);
+      if (long) {
+        await page.locator('[data-message-scroll]').evaluate((stream) => { stream.scrollTop = stream.scrollHeight / 2; });
+        await settle(page);
+      }
+      const read = await chatPlace(page);
+      for (const width of [1200, 1000, 700, 390, 700, 1000, 1200, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.waitForFunction((width) => window.innerWidth === width, width);
+        await settle(page);
+        const { below, offset } = await chatPlace(page, read.id);
+        if (long) assert.equal(offset, read.offset, `The message that was read moves at ${width}`);
+        else assert.equal(below, 0, `The newest message leaves the view at ${width}`);
+      }
+    } finally { await page.close(); }
+  }
+});
+
+for (const width of [1180, 1440]) test(`the card opens and closes by mouse and keyboard and leaves the name of the fan on one line at ${width}`, async () => {
   const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce', timezoneId: 'UTC' });
   try {
     await page.clock.setFixedTime(FIXED_NOW);
