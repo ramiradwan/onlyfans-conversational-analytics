@@ -339,7 +339,7 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
       onPointerEnter={() => { pointer.current = true; }} onPointerLeave={() => { pointer.current = false; if (!inside()) settle(); }}
       onBlur={event => { if (!pointer.current && !event.currentTarget.contains(event.relatedTarget)) settle(); }}
       sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pl: 1.25, pt: messages ? 0 : 1.25, '&:focus-visible': { outline: 'none' } }}>
-      <WaitingWords renewing={renewing || shapes && !reading} sx={{ transform: 'translate(18px, 14px)' }}>Finding subjects…</WaitingWords>
+      <WaitingWords renewing={renewing || shapes && !reading} sx={{ px: '18px', transform: 'translateY(14px)' }}>Finding subjects…</WaitingWords>
       <ResultSlot empty={renewing} placeholder={<Box sx={{ position: 'sticky', top: 0, pt: messages ? 1.25 : 0 }}><SubjectShapes /></Box>}>
         <Box role="status">
           {trouble ? <FanNote>{trouble}</FanNote>

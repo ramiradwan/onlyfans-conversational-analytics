@@ -172,7 +172,7 @@ const showInChat = page => fanCard(page).getByRole('button', { name: /, show in 
 
 /** Each picture of the card, with what is on screen when it is complete. */
 export const FAN_CARD_SCREENS = {
-  opening: page => fanCard(page).locator('.MuiSkeleton-root').last(),
+  opening: words('Finding subjects…'),
   'reading-start': words('4 of 48 messages checked'),
   'reading-found': words('Almost! I’ll post it on Sunday.'),
   list: words('Almost! I’ll post it on Sunday.'),
