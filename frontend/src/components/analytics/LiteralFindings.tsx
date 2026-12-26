@@ -1,4 +1,4 @@
-import { Alert, Box, Button, Popover, Stack, TableBody, TableCell, TableContainer, TableRow, Typography } from '@mui/material';
+import { Box, Button, Popover, Stack, TableBody, TableCell, TableContainer, TableRow, Typography } from '@mui/material';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { useStore } from 'zustand';
 
@@ -12,6 +12,7 @@ import { literalOffsetCeiling, subjectKey } from '../../analytics/literalsContra
 import { useFindingSource, useSavedResults } from '../../hooks/useStartupMessage';
 import { createLiteralsStore, literalsBinding, type LiteralsStore } from '../../store/literalsStore';
 import type { BridgeTransportStore } from '../../store/transportStore';
+import { useOpenUncovered } from '../ui/Covered';
 import { ResultSlot } from '../ui/ResultSlot';
 import { FindingsTableSkeleton } from '../ui/Skeletons';
 import { WaitingWords } from '../ui/StartupStatus';
@@ -38,6 +39,7 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
     || Boolean(result && result.publication.publication_id !== baseline?.publication_id));
   const showType = rows?.items.some(row => row.label_status === 'resolved');
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const detailsOpen = useOpenUncovered(Boolean(anchor));
   const title = useId();
   const coverage = result?.extraction;
   const groups = result?.normalization_coverage;
@@ -45,8 +47,8 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
   return <ChartPanel title="Phrases in messages" description="See which phrases come up most often. Quotes keep the original spelling.">
     <Stack spacing={1.5}><Box><WaitingWords renewing={loading} silent={renewing}>Loading saved phrases…</WaitingWords><ResultSlot empty={loading}><Stack spacing={1.5} sx={{ fontVariantNumeric: 'tabular-nums' }}>
       {state.status === 'loading' && !result && <FindingsTableSkeleton />}
-      {state.message && (state.status === 'error' ? <Alert severity="error">{state.message}</Alert>
-        : <Typography role="status">{state.message}</Typography>)}
+      {state.status === 'error' ? <Typography role="alert">Phrases couldn’t load.</Typography>
+        : state.message && <Typography role="status">{state.message}</Typography>}
       {(baseline || renewing) && !result && state.status !== 'loading' && <Stack direction="row">
         <Button size="small" variant="outlined" onClick={() => void store.actions.load()}>
           {state.status === 'idle' ? 'Show phrases' : 'Try again'}
@@ -97,7 +99,7 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
       {(coverage || loading) && <Stack direction="row">
         <Button size="small" aria-haspopup="dialog" aria-expanded={Boolean(anchor)}
           onClick={event => setAnchor(event.currentTarget)}>Report details</Button>
-        <Popover open={Boolean(anchor)} anchorEl={anchor} onClose={() => setAnchor(null)}
+        <Popover open={detailsOpen} anchorEl={anchor} onClose={() => setAnchor(null)}
           anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
           slotProps={{ paper: { role: 'dialog', 'aria-labelledby': title, sx: { p: 2, maxWidth: 'min(28rem, calc(100% - 32px))' } } }}>
           <Stack spacing={1} sx={{ fontVariantNumeric: 'tabular-nums' }}>

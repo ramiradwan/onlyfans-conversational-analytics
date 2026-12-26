@@ -33,4 +33,3 @@ export function createConnectionGrace() {
 }
 
 export const connectionGrace = createConnectionGrace();
-export const connectionNote = (phase: ConnectionPhase) => phase === 'grace' ? 'Reconnecting' : phase === 'interrupted' ? 'Connection interrupted' : null;

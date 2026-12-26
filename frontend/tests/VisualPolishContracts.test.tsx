@@ -55,23 +55,21 @@ describe('frontend visual polish contracts', () => {
     expect(screen.getByText(formatDecimal(31, 0))).toBeTruthy();
   });
 
-  it('gives a terminal analytics error one direct recovery action', () => {
+  it.each([
+    ['repeats', 'The app keeps trying.', 0],
+    ['none', 'This account can’t view these analytics.', 0],
+    ['retry', null, 1],
+  ] as const)('offers another try after an analytics error only where asking again helps: %s', (recovery, message, buttons) => {
     const onRetry = vi.fn();
-    const state: AnalyticsReadState = {
-      status: 'error',
-      data: null,
-      isRefreshing: false,
-      message: 'The analytics service did not respond.',
-      previousStatus: null,
-    };
+    const state: AnalyticsReadState = { status: 'error', data: null, isRefreshing: false, message, recovery, previousStatus: null };
 
-    const { container } = renderWithTheme(<AnalyticsStateFrame state={state} onRetry={onRetry} />);
+    renderWithTheme(<AnalyticsStateFrame state={state} onRetry={onRetry} />);
 
-    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe(`Analytics couldn’t load${message ?? ''}${buttons ? 'Try again' : ''}`);
     expect(screen.getByRole('heading', { name: 'Analytics couldn’t load' })).toBeTruthy();
-    expect(container.querySelector('[data-visual="analytics-empty-state"]')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(onRetry).toHaveBeenCalledTimes(1);
+    const offered = screen.queryAllByRole('button');
+    offered.forEach(button => fireEvent.click(button));
+    expect([offered.length, onRetry.mock.calls.length]).toEqual([buttons, buttons]);
   });
 
   it('uses the existing fast and standard motion steps for disclosures', () => {

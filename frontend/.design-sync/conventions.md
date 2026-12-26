@@ -30,11 +30,11 @@ Write for a creator who knows nothing about how the product works.
 
 - Lead with the one thing the viewer needs now: a summary, a current status, or a single next step. Give each surface one primary action.
 - Before asking for an action (connect, activate, allow history, delete), state its benefit or consequence in one sentence, so the answer is obviously yes or obviously no.
-- Setup is a short numbered list with the current step emphasized and finished steps receding (`SetupPrompt`). Show only the current step's details.
+- Setup is one card with the next step and what it brings (`SetupPrompt`). Show no list of steps.
 - Reveal detail through state, not stacked expanders. Open a multi-step task (activation, turning on the archive) in a focused dialog; put small details and filters in a popover; offer an alternate view such as a data table through a Chart/Table toggle. Do not use accordions or expandable sections.
 - A destructive action is a plain settings row with a quiet error-colored button that opens a confirmation dialog.
 - Hide sections that have nothing to show (`RecentConversations` renders nothing without conversations) instead of filling the page with placeholders.
-- Keep a problem that blocks new data visible as an in-page `Alert`; show calm states with a `StatusChip` only.
+- Say each state once. The app header names the connection and the freshness of the messages, so a page repeats neither. A page that can't show its content has one card in its place, with what failed and what happens next.
 
 ## Where controls live
 
@@ -56,7 +56,7 @@ This is a MUI v9 theme/prop system, not a utility-class library. Compose the bun
 - Text: use `text.primary`, `text.secondary`, and `text.disabled`. Keep normal-size text in `text.*` roles unless contrast is verified; use other intent colors only for their declared meaning.
 - Color roles: `primary` and `secondary` adapt action intents; use `measurement` for measured values and `sentiment` for polarity. Feedback keeps `success`, `warning`, `error`, and `info`. `accent` and `calm` are compatibility names, not choices for new components.
 - Status: use `StatusChip` with a `tone`; the colored dot carries the tone so the label stays short. Success is deliberately quiet.
-- Settings: build each card from `SectionHeader` (title, one-line summary, status chip) and `SettingRow` (label, short description, action at the end), separated by dividers.
+- Settings: build each card from `SectionHeader` (title, one-line summary, status as text with a dot) and `SettingRow` (label, short description, action at the end), separated by dividers.
 - Numbers: use the `kpi` typography variant for the single headline number and `metric` for secondary numbers, with tabular numerals. `DashboardOverview` shows one dominant total, the message volume, and its received/sent split.
 - Conversation UI: use `theme.vars.palette.communication.incomingSurface`, `incomingBorder`, `outgoingSurface`, and `outgoingBorder`, and `communication.mark` behind the words a quote is about.
 - Recency: use `theme.vars.palette.surface.recency.newest`, `recent`, `earlier`, and `older`, each with `fill`, `ink`, and `note`, for tiles that fade with their age.

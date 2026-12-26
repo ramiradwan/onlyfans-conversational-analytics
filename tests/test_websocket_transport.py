@@ -314,7 +314,7 @@ def test_agent_and_bridge_complete_role_specific_handshakes() -> None:
             assert initial[0]["payload"]["conversations"] == []
             assert initial[1]["payload"]["freshness"] == "unknown"
             assert initial[2]["payload"]["status"] == "disconnected"
-            assert initial[3]["payload"]["readiness"] == "unavailable"
+            assert initial[3]["payload"]["readiness"] == "degraded"
 
 
 def test_bridge_binds_an_account_that_holds_no_agent_configuration(

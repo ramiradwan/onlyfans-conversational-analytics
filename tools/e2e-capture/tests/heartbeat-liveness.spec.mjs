@@ -226,19 +226,21 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     await expect(freshness).toBeVisible();
     await expect(freshness).not.toHaveText(/Reconnecting|Catching up/);
     const settled = await freshness.innerText();
-    const band = view.getByText('Connection interrupted', { exact: true });
+    const status = freshness.locator('[data-tone]');
+    const tone = await status.getAttribute('data-tone');
+    const alarm = freshness.locator('[data-tone="attention"]');
     for (const [seconds, name] of [[2, 'Inbox'], [4, 'Settings']]) {
       held = true;
       const previous = link;
       await previous.close();
       await view.getByRole('link', { name, exact: true }).click();
       await sleep(2000);
-      await expect(band).toBeHidden();
+      await expect(alarm).toBeHidden();
       await expect(view.getByText('Up to date', { exact: true }).first()).toBeHidden();
       if (seconds === 4) {
         await sleep(2000);
-        await expect(band).toBeVisible();
-        await expect(view.getByRole('status').filter({ hasText: 'Connection interrupted' })).toHaveCount(1);
+        await expect(alarm).toBeVisible();
+        await expect(freshness).toHaveText('Reconnecting…');
       }
       await expect.poll(() => queued.filter(([socket]) => socket !== previous && socket === link)
         .map(([, frame]) => JSON.parse(frame).type), { message: 'Reconnect before releasing ' + name }).toContain('agent.state');
@@ -246,7 +248,10 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
       for (const [socket, frame] of queued.splice(0)) if (socket === link) socket.send(frame);
       await expect(freshness).toBeVisible();
       await expect(freshness).toHaveText(settled);
-      await expect(band).toBeHidden();
+      await expect(status).toHaveAttribute('data-tone', tone);
+      // The account is connected and has no messages, which is no failure.
+      if (name === 'Inbox') await expect(view.locator('[data-reserved-region="inbox-content"]').getByRole('heading'))
+        .toHaveText('Waiting for messages');
     }
     const binding = () => view.evaluate(() => JSON.parse(document.getElementById('fastapi-config').textContent).BRIDGE_BINDING);
     const workspaces = [view];

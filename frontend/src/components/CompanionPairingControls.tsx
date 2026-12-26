@@ -53,8 +53,9 @@ interface PairingListFeedback {
   busy: boolean;
 }
 
-function PairingAttemptControls({ api, browserApi, onboarding, connection, creatorAccountId, embedded }: {
+function PairingAttemptControls({ api, appConnected, browserApi, onboarding, connection, creatorAccountId, embedded }: {
   api: CompanionPairingApi;
+  appConnected: boolean;
   browserApi: BrowserControlApi;
   onboarding: DesktopOnboardingApi;
   connection: ExtensionConnection;
@@ -231,10 +232,11 @@ function PairingAttemptControls({ api, browserApi, onboarding, connection, creat
     return () => clearInterval(timer);
   }, [active, openingWindow, status?.pairing_id, status?.expires_at]);
 
-  // The chip names the most important current fact: a link problem, then what
+  // The status names the most important current fact: a link problem, then what
   // the extension itself reports, then a healthy link. A running attempt reads
-  // as connecting rather than as not connected.
-  const sectionStatus: SectionStatus<(typeof BROWSER_STATUS_LABELS)[number]> | null = starting
+  // as connecting rather than as not connected. While the app itself has no
+  // connection, nothing is known about the extension, and the header says why.
+  const sectionStatus: SectionStatus<(typeof BROWSER_STATUS_LABELS)[number]> | null = !appConnected ? null : starting
     ? { label: 'Connecting', tone: 'info' }
     : connected
       ? { label: browserSummary(connection, browser, currentMessages), tone: connection === 'unknown' || connection === 'applying_settings' ? 'default'
@@ -528,6 +530,7 @@ export function CompanionPairingControls({ api = companionPairingApi, browserApi
         <PairingAttemptControls
           key={creatorAccountId}
           api={api}
+          appConnected={connection === 'connected'}
           browserApi={browserApi}
           onboarding={onboarding}
           connection={extensionConnection(connection === 'connected' && agent?.creator_account_id === creatorAccountId ? agent : null)}

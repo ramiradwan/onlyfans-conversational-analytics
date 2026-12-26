@@ -1502,6 +1502,48 @@ it('keeps the count dialog open while clearing the old counts', async () => {
   } finally { cleanup(); stop(); }
 });
 
+it.each([
+  ['the count', 'How this is counted'],
+  ['all topics', 'See all topics'],
+])('takes the dialog with %s away under a failure and brings it back after it', async (_, name) => {
+  const stop = startWith();
+  try {
+    await act(async () => {});
+    setup();
+    const opener = await screen.findByRole('button', { name });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole('dialog');
+    const counts = dialog.textContent;
+    act(() => recheck('findings', 'starting'));
+    act(() => recheck('findings', 'unavailable'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(opener.closest('[inert]')).toBeTruthy();
+    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    act(() => recheck('findings', 'starting'));
+    act(() => stop.push());
+    await waitFor(() => expect(screen.getByRole('dialog').textContent).toBe(counts));
+    await waitFor(() => expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true));
+  } finally { cleanup(); stop(); }
+});
+
+it('puts the focus back on the topic that had it before a failure', async () => {
+  const stop = startWith();
+  try {
+    await act(async () => {});
+    setup();
+    const topic = await screen.findByRole('button', { name: /^Example topic/ });
+    const name = topic.textContent;
+    topic.focus();
+    act(() => recheck('findings', 'starting'));
+    act(() => recheck('findings', 'unavailable'));
+    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    act(() => recheck('findings', 'starting'));
+    act(() => stop.push());
+    await waitFor(() => expect([document.activeElement!.tagName, document.activeElement!.textContent]).toEqual(['BUTTON', name]));
+  } finally { cleanup(); stop(); }
+});
+
 it.each(['topics', 'phrases'])('keeps an open %s quote through a publication', async kind => {
   const x = setup();
   const phrases = kind === 'phrases';

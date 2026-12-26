@@ -12,8 +12,8 @@ import { TaskFindings } from '../components/analytics/TaskFindings';
 import { TextAnalysisPreviews } from '../components/analytics/TextAnalysisPreviews';
 import { ModelDownloadControls } from '../components/NlpDependencyControls';
 import { TextAnalysisExecutionControls } from '../components/TextAnalysisExecutionControls';
-import { Panel, SectionHeader } from '../components/ui';
-import { StartupStatus } from '../components/ui/StartupStatus';
+import { VisuallyHidden } from '../components/ui';
+import { StartupState } from '../components/ui/StateCard';
 import { useFindingsScope, useRecurringAccess } from '../hooks/useRecurringReport';
 import { useReportReset, useStartupMessage, useStartupState } from '../hooks/useStartupMessage';
 import type { ReportModelProgress } from '../services/nlpDependenciesApi';
@@ -52,19 +52,18 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
     return () => clearTimeout(timer);
   }, [show]);
   const [enrollment, setEnrollment] = useState(0);
+  const introduction = <header><VisuallyHidden as="h2">Recurring mentions</VisuallyHidden>
+    <Typography variant="body2" color="text.secondary">Exact phrases that two or more fans used in messages to you.</Typography></header>;
   // Status lines set their content visible, which shows through a hidden parent.
   return (
     <Stack spacing={2} sx={shown || opening ? undefined : { visibility: 'hidden', '& [data-region-content]': { visibility: 'hidden' } }}>
       {access.can_process ? <Stack spacing={2} sx={{ maxWidth: 840, alignSelf: 'center',
         width: 'calc(100% + var(--recurring-report-gutter, 0px) + var(--recurring-report-gutter, 0px))' }}>
-        <header><Typography variant="h6" component="h2">Recurring mentions</Typography>
-          <Typography variant="body2" color="text.secondary">Exact phrases that two or more fans used in messages to you.</Typography></header>
+        {introduction}
         <PaidRecurringReport account={account} scope={scope} profile={access.profile_sha256}
           client={client} files={files} uncertain={uncertain} checkAccess={checkAccess} onReady={show} wake={enrollment} />
-      </Stack> : <Panel component="section" aria-label="Recurring mentions">
-        <SectionHeader title="Recurring mentions" summary="Exact phrases that two or more fans used in messages to you." />
-      </Panel>}
-      <AfterAnalyticsOpen fallback={!access.can_process && opening && <StartupStatus message={opening} />}>
+      </Stack> : introduction}
+      <AfterAnalyticsOpen fallback={!access.can_process && opening && <StartupState message={opening} />}>
         {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refreshFindings} />}
         {uncertain ? <CheckingAccess /> : <>
         <ModelDownloadControls key={access.profile_sha256} account={account} preferredProfile={access.profile_sha256} onReportProgress={setFiles} />

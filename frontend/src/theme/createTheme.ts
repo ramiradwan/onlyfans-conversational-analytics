@@ -65,7 +65,7 @@ function buildPalette(scheme: SchemeTokens, contrastThreshold: number): PaletteO
       trust: scheme.surface.trust,
       segment: scheme.surface.segment,
       recency: scheme.surface.recency,
-      error: scheme.surface.error, metric: scheme.surface.metric,
+      error: scheme.surface.error, feedback: scheme.surface.feedback, metric: scheme.surface.metric,
     },
     communication: scheme.communication,
     chart: scheme.chart,
@@ -246,7 +246,7 @@ export const theme = createTheme({
           '&[aria-disabled="true"]': { ...noTint, '--bridge-palette-action-pressed': 'transparent', pointerEvents: 'none' },
           // The link to the page or section that is open.
           'a&[aria-current]': {
-            backgroundColor: theme.vars.palette.action.selected,
+            backgroundColor: theme.vars.palette.action.current,
             color: theme.vars.palette.action.selectedForeground,
           },
         }),
@@ -496,7 +496,7 @@ export const theme = createTheme({
     },
     MuiTypography: {
       defaultProps: {
-        variantMapping: { kpi: 'p', metric: 'p', insight: 'span', metricUnit: 'span', numericCaption: 'span', numericBody: 'span', detailLabel: 'span', tableHeading: 'span', passkeyTitle: 'h1' },
+        variantMapping: { kpi: 'p', metric: 'p', metricUnit: 'span', numericCaption: 'span', numericBody: 'span', detailLabel: 'span', tableHeading: 'span', passkeyTitle: 'h1' },
       },
     },
     MuiCssBaseline: {
@@ -519,7 +519,7 @@ export const theme = createTheme({
             animationDuration: '0.01ms !important',
             animationIterationCount: '1 !important',
             scrollBehavior: 'auto !important',
-            transitionDuration: '0.01ms !important',
+            transition: 'none !important',
           },
         },
       },

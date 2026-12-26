@@ -3,7 +3,6 @@ import { createStore, type StoreApi, useStore } from 'zustand';
 import { bridgeTransportStore, type BridgeTransportState, type BridgeTransportStore } from './transportStore';
 import {
   AnalyticsClientError,
-  AnalyticsContractError,
   adaptAnalyticsReadModel,
   allTime,
   classifyAnalyticsModel,
@@ -15,6 +14,7 @@ import {
   type AnalyticsFrameStatus,
   type AnalyticsReadModel,
   type AnalyticsReadState,
+  type AnalyticsRecovery,
 } from '../analytics';
 import { ResultRead } from './resultRead';
 import { FindingsClientError } from '../analytics/findingsClient';
@@ -189,8 +189,7 @@ export function createAnalyticsStore(
       } catch (error) {
         if (!current()) return;
         const client = error instanceof AnalyticsClientError ? error : null;
-        const message = error instanceof AnalyticsContractError ? 'We couldn’t open these results. Try again.'
-          : client?.message ?? keepsTrying;
+        const message = client?.message ?? keepsTrying;
         // Results of other dates don't stay under the chosen ones.
         const kept = priorData?.range === range ? priorData : null;
         if (client?.availability === 'building') {
@@ -207,12 +206,16 @@ export function createAnalyticsStore(
           return;
         }
         const denied = client?.status === 401 || client?.status === 403;
-        const show = (text = message) => set({ state: { status: 'error', data: denied ? null : kept,
-          previousStatus: denied || !kept ? null : priorStatus, isRefreshing: false, message: text } });
+        const show = (recovery: AnalyticsRecovery, text: string | null) => set({ state: { status: 'error', data: denied ? null : kept,
+          previousStatus: denied || !kept ? null : priorStatus, isRefreshing: false, message: text, recovery } });
         if (client?.status === 404) {
           metrics.reset();
           set({ state: { status: 'unavailable', data: null, isRefreshing: false, message } });
-        } else if (!metrics.failed(error, refresh, () => show(kept ? keepsTrying : message))) show();
+        } else if (!metrics.failed(error, refresh, () => show('repeats', kept ? keepsTrying : message))) {
+          // A refusal stays the same, but an answer that couldn't be read may be a better one the next time.
+          if (client) show('none', message);
+          else show('retry', null);
+        }
         else if (get().state.isRefreshing) set({ state: kept && priorStatus
           ? { status: priorStatus, data: kept, isRefreshing: false, message: state.message } : loadingState() });
       } finally {
@@ -430,6 +433,7 @@ export function createAnalyticsStore(
               data: frameData(current),
               isRefreshing: false,
               message: 'The start date must not be after the end date.',
+              recovery: 'none',
               previousStatus: frameStatus(current),
             },
           });

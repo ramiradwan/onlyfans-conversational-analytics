@@ -62,10 +62,14 @@ export function HideFanCard({ onClick, ref }: { onClick: () => void; ref: Ref<HT
 export function FanCard({ children, close, title = true, tile }: { children: ReactNode; close?: ReactNode; title?: boolean; tile?: number }) {
   // The column beside the chat draws the edge. In the message pane, the card has none of its own.
   return <Paper component="section" aria-label="What you’ve talked about" square sx={{
-    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
+    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative', containerType: 'size' }}>
     {title && <PaneHeader sx={{ flex: 'none', pr: 5.5 }}><Typography component="h2" variant="subtitle1">What you’ve talked about</Typography></PaneHeader>}
     {close && <Box sx={[{ position: 'absolute', zIndex: 2, right: 8, top: 10, color: 'text.secondary' },
-      !title && tile !== undefined && (theme => ({ ...colors(fillAt(tile))(theme), backgroundColor: 'transparent' }))]}>{close}</Box>}
+      // The disc keeps the button readable where the tile has scrolled away from below it.
+      !title && tile !== undefined && (theme => {
+        const { backgroundColor, ...ink } = colors(fillAt(tile))(theme);
+        return { ...ink, '&::before': { content: '""', position: 'absolute', zIndex: -1, inset: 4, borderRadius: '50%', backgroundColor } };
+      })]}>{close}</Box>}
     {children}
   </Paper>;
 }
@@ -135,25 +139,28 @@ function LeadTile({ row, report, now, atLeast, fan, wordsOf }: Omit<ListProps, '
   </>;
 }
 
+const smallColumns = { display: 'grid', gridTemplateColumns: 'subgrid' } as const;
+
 /** Every subject keeps its button while it moves down the list. Words that come later wait for other rows, so nothing below them moves. */
 export function SubjectList({ rows, now, atLeast, wordsOf, onOpen, ...first }: ListProps) {
   const [drawn, setDrawn] = useState({ rows, wordsOf });
   if (drawn.rows !== rows) setDrawn({ rows, wordsOf });
-  return <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0, pb: 1 }}>
+  // The day and the count of every small row stand in the same columns. The name wraps, because it is what a row is about.
+  return <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0, pb: 1, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', columnGap: 1.5 }}>
     {rows.map((row, index) => {
       const name = subjectName(row);
       const lead = index === 0;
       const day = formatMessageDateHeading(row.last_seen, now);
       const small = index >= fills.length;
-      return <Box component="li" key={name} data-subject={name} sx={{ '&:not(:last-child)': { mb: small ? 0 : 1 }, px: small || lead ? 0 : 0.5 }}>
+      return <Box component="li" key={name} data-subject={name} sx={{ '&:not(:last-child)': { mb: small ? 0 : 1 }, gridColumn: '1 / -1', minWidth: 0, ...(small && smallColumns) }}>
         <Target data-result-key={'subject ' + name} onClick={() => onOpen(name)} sx={small
-          ? ({ vars }) => ({ minHeight: 44, px: 2.5, gap: 1.5, borderRadius: `${fanCard.rowRadius}px`, '--note': vars.palette.text.secondary })
+          ? ({ vars }) => ({ ...smallColumns, gridColumn: '1 / -1', alignItems: 'center', minHeight: 44, px: 2.25, py: 1, borderRadius: `${fanCard.rowRadius}px`, '--note': vars.palette.text.secondary })
           : [colors(fillAt(index)), { flexDirection: 'column', alignItems: 'stretch', borderRadius: `${fanCard.tileRadius}px` },
             lead ? { p: '14px 18px 18px', gap: 1.75 }
-              : { p: '12px 16px 11px', display: 'grid', gridTemplateColumns: '1fr auto', gap: '4px 12px' }]}>
+              : { p: '12px 18px 11px', display: 'grid', gridTemplateColumns: '1fr auto', gap: '4px 12px' }]}>
           {small ? <>
-            <Box component="span" sx={{ flex: 1, minWidth: 0, fontSize: '0.9375rem', lineHeight: 20 / 15, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'pre' }}>{subjectTitle(row.label)}</Box>
-            <Box component="span" sx={{ flex: 'none', fontSize: '0.8125rem', lineHeight: 18 / 13, color: 'text.secondary' }}>{comma}{day}{comma}</Box>
+            <Box component="span" sx={{ minWidth: 0, fontSize: '0.9375rem', lineHeight: 20 / 15, fontWeight: 500, whiteSpace: 'pre-wrap', overflowWrap: 'break-word', ...clamp(3) }}>{subjectTitle(row.label)}{comma}</Box>
+            <Box component="span" sx={{ fontSize: '0.8125rem', lineHeight: 18 / 13, color: 'text.secondary' }}>{day}{comma}</Box>
             <RaisedTimes times={row.occurrences} atLeast={atLeast} />
           </> : lead ? <LeadTile {...first} row={row} now={now} atLeast={atLeast} wordsOf={drawn.wordsOf} /> : <>
             <Box component="span" sx={note}>{day}{comma}</Box>
@@ -166,9 +173,14 @@ export function SubjectList({ rows, now, atLeast, wordsOf, onOpen, ...first }: L
   </Box>;
 }
 
-/** The subject that takes the place of the list. It stays above its messages. */
+/** The opened subject at its tallest: its paddings, gaps and button, three lines of title and the count. */
+const openedTallest = `calc(84px + 3 * ${1.75 * leadTitle.lineHeight}rem + 1.125rem)`;
+/** A card that is high enough for the opened subject with a readable message and the foot below it. */
+const highCard = `@container (min-height: calc(${openedTallest} + 12rem))`;
+
+/** The subject that takes the place of the list. It stays above its messages, and in a low card it scrolls away with them. */
 export function OpenedSubject({ row, index, atLeast, back, onBack }: { row: FanSubject; index: number; atLeast: boolean; back: Ref<HTMLButtonElement>; onBack: () => void }) {
-  return <Box sx={{ position: 'sticky', top: 0, zIndex: 1, bgcolor: 'background.paper', pt: 1.25 }}>
+  return <Box data-visual="opened-subject" sx={{ bgcolor: 'background.paper', pt: 1.25, [highCard]: { position: 'sticky', top: 0, zIndex: 1 } }}>
     <Stack sx={[colors(fillAt(index)), { borderRadius: `${fanCard.tileRadius}px`, p: '0 18px 18px', gap: 1 }]}>
       <QuietButton ref={back} color="inherit" startIcon={<ArrowBackRounded />} onClick={onBack}
         sx={{ alignSelf: 'flex-start', ml: -1.75, pl: 1, pr: 1.5, ...innerRing, '& .MuiButton-startIcon': { ml: 0, mr: 0.75 } }}>All subjects</QuietButton>
@@ -210,7 +222,7 @@ export function SubjectMessages({ mentions, wordsOf, onShow }: Pick<FanSubject, 
       return <Stack component="li" key={message_ref} data-mention={message_ref} sx={{ position: 'relative', gap: 1, p: '34px 8px 8px', transition: press.transition, '&:has(button:active)': press['&:active'] }}>
         <Box component="h3" sx={{ m: 0 }}>
           <Target data-result-key={'show ' + message_ref} aria-label={`${day}, ${formatTimestamp(sent_at, new Date(sent_at))}, show in chat`} onClick={() => onShow(words)}
-            sx={{ ...dayLabel, scrollMarginTop: 144, position: 'absolute', inset: 0, alignItems: 'flex-start', justifyContent: 'flex-start', p: '12px 18px', borderRadius: `${fanCard.tileRadius}px`, bgcolor: 'background.default', '&:active': { transform: 'none' } }}>{day}</Target>
+            sx={{ ...dayLabel, [highCard]: { scrollMarginTop: openedTallest }, position: 'absolute', inset: 0, alignItems: 'flex-start', justifyContent: 'flex-start', p: '12px 18px', borderRadius: `${fanCard.tileRadius}px`, bgcolor: 'background.default', '&:active': { transform: 'none' } }}>{day}</Target>
         </Box>
         <Bubble dir="auto" {...bubbleText(words)} />
         {after && <>

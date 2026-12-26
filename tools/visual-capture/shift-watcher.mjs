@@ -322,6 +322,7 @@ export function observeRegions({ requiredRegions = [], taskTransitions = false, 
           : document.querySelector('.provisioning-stage .step[aria-current="step"]')?.dataset.step ?? null
         : taskTransitions === 'passkey'
           ? document.querySelector('[data-passkey-task]')?.dataset.passkeyTask ?? null
+          : taskTransitions === 'inbox' ? inboxTask()
           : taskTransitions === 'dashboard'
             ? (() => {
               const dashboard = document.querySelector('[data-dashboard-task]');
@@ -338,6 +339,17 @@ export function observeRegions({ requiredRegions = [], taskTransitions = false, 
         state.signature = signature;
       }
     }
+  }
+  // In a narrow window, an open chat takes the place of the list and of the page title. That is another task
+  // only when someone opens or leaves the chat. When the app takes the chat away, nothing may move.
+  let openTask = null, stepped = false;
+  if (taskTransitions === 'inbox') addEventListener('click', ({ target }) => {
+    stepped ||= Boolean(target.closest?.('button[aria-label="Back to conversations"], [aria-label^="Conversation with"]'));
+  }, true);
+  function inboxTask() {
+    if (openTask === null || stepped) openTask = document.querySelector('main button[aria-label="Back to conversations"]') ? 'chat' : 'list';
+    stepped = false;
+    return openTask;
   }
   let stopped = false, frameHandle;
   const scheduleFrame = nativeTimeline ? nativeFrame : callback => requestAnimationFrame(callback);

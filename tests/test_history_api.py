@@ -554,9 +554,9 @@ def test_history_config_ack_is_reconciled_after_bind_and_on_heartbeat(
     asyncio.run(exercise())
 
 
-def test_unavailable_projection_metrics_are_null_and_legacy_sample_routes_are_absent() -> None:
+def test_metrics_without_records_are_null_and_legacy_sample_routes_are_absent() -> None:
     snapshot = transport_manager.projection.window_snapshot(DEV_ACCOUNT_ID)
-    assert snapshot["projection"]["status"] == "unavailable"
+    assert snapshot["projection"]["status"] == "current"
     assert all(metric["value"] is None for metric in snapshot["analytics"].values())
     with TestClient(app) as client:
         assert client.get("/api/v1/insights/sentiment").status_code == 404

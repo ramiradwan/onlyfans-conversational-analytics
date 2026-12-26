@@ -22,16 +22,19 @@ import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countBasis, c
 import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount, formatMessageTime } from '../../analytics/formatAnalytics';
 import { evidenceKey } from '../../analytics/questionContract';
+import { usePageStatus } from '../../hooks/usePageStatus';
 import { useFindingSource, useLongGap, useResultLayout, useSavedResults, useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
+import { isFailure } from '../../services/startupCopy';
 import { createFindingsStore, findingsBinding, type createFindingsPresentation, type FindingsState, type FindingsStore } from '../../store/findingsStore';
 import type { LiteralsStore } from '../../store/literalsStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
 import { effectTokens } from '../../theme';
+import { Covered, useOpenUncovered } from '../ui/Covered';
 import { OnboardingSpot, OnboardingStatus } from '../ui/OnboardingCard';
 import { Panel } from '../ui/Panel';
 import { ResultSlot } from '../ui/ResultSlot';
 import { LoadingCaption } from '../ui/Skeletons';
-import { StartupStatus } from '../ui/StartupStatus';
+import { StartupCard } from '../ui/StateCard';
 
 const initialDirection: FindingsDirection = 'inbound';
 const findingBarArrival = keyframes(effectTokens.motion.keyframes.barArrival);
@@ -68,6 +71,7 @@ function Switch<T extends string>({ label, value, options, change, chips = false
 function CountingLine({ result, task, id, focus }: { result: FindingsResponse | null; task: FindingsTask | null; id?: string; focus?: boolean }) {
   const titleId = useId();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const open = useOpenUncovered(Boolean(anchor));
   const line = result && task ? countingLine(result, task) : null;
   const Icon = line?.icon === 'pause' ? PauseCircleOutline : line?.icon === 'clock' ? Schedule : PieChartOutline;
   const dates = result && dateLine(result);
@@ -110,7 +114,7 @@ function CountingLine({ result, task, id, focus }: { result: FindingsResponse | 
         {line?.status && <Box component="span" sx={visuallyHidden}>{line.status}</Box>}
       </Box>}
     </Typography>
-    <Popover anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)}
+    <Popover anchorEl={anchor} open={open} onClose={() => setAnchor(null)}
       anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
       slotProps={{ paper: { role: 'dialog', 'aria-labelledby': titleId, sx: { width: '24rem', p: 2.5, overflowWrap: 'anywhere' } } }}>
       <Stack spacing={1.5}>
@@ -175,6 +179,7 @@ function TopicRow({ result, task, row, index, first, selected, choose }: Scope &
 }
 
 function AllTopicsDialog({ result, task: initial, selected, choose, close }: { result: FindingsResponse | null; task: Scope['task'] | null } & Choices & { close: () => void }) {
+  const open = useOpenUncovered(true);
   const title = useId();
   const basis = useId();
   const [view, setView] = useState(initial?.task ?? 'message_topics');
@@ -192,15 +197,16 @@ function AllTopicsDialog({ result, task: initial, selected, choose, close }: { r
   const matches = (row: Topic) => !active || active.member_ids.includes(row.category_id);
   const rows = task ? rankRows(task).filter(matches) : [];
   const missing = task ? notFound(task).filter(matches) : [];
-  return <Dialog open disableRestoreFocus onClose={close} fullWidth maxWidth="sm" aria-labelledby={title} aria-describedby={basis}
+  return <Dialog open={open} disableRestoreFocus onClose={close} fullWidth maxWidth="sm" aria-labelledby={title} aria-describedby={basis}
     slotProps={{ transition: { onEnter: node => node.querySelector<HTMLElement>('[data-dialog-first]')?.focus() },
       paper: { sx: { m: '16px', width: 'calc(100% - 32px)', maxHeight: 'calc(100% - 32px)', overflowWrap: 'anywhere' } } }}>
-    <DialogTitle id={title}>{words.all}</DialogTitle>
+    {/* With a choice, the chosen one says what the list shows. */}
+    <DialogTitle id={title} sx={tabs.length > 1 ? visuallyHidden : null}>{words.all}</DialogTitle>
+    {tabs.length > 1 && <Box sx={{ px: { xs: 2, sm: 3 }, py: 2 }}><Switch label={labels.show} value={task?.task ?? view} focus
+      options={tabs.map(id => ({ id, text: taskWords[id].title }))}
+      change={next => { setView(next); setGroup(''); }} /></Box>}
     <DialogContent dividers sx={{ px: { xs: 2, sm: 3 } }}>
       <Stack spacing={2}>
-        {tabs.length > 1 && <Switch label={labels.show} value={task?.task ?? view} focus
-          options={tabs.map(id => ({ id, text: taskWords[id].title }))}
-          change={next => { setView(next); setGroup(''); }} />}
         <CountingLine task={task} result={result} id={basis} focus={tabs.length === 1} />
         <ResultSlot empty={!result}>{result && task && <Stack spacing={2}>
         {groups.length > 0 && <Switch label={labels.groups} chips value={active?.group_id ?? ''} change={setGroup}
@@ -232,9 +238,9 @@ function CardLabel({ text, short }: { text: string; short: string }) {
 
 const twoColumns = { '@container (min-width: 798px)': { gridTemplateColumns: 'minmax(0,1fr) minmax(0,1.15fr)', gap: '40px' } };
 
-// Without a message the shapes only hold their space, so an error in place of the results keeps the size of the card.
-function CardShapes({ message }: { message?: string }) {
-  return <Box aria-hidden={!message || undefined} sx={{ ...grid, ...cell, gap: '20px', ...twoColumns, visibility: message ? undefined : 'hidden' }}>
+// Hidden shapes only hold their space, so an error in place of the results keeps the size of the card. Without a message, the header says what goes on.
+function CardShapes({ message, hidden = false }: { message: string | null; hidden?: boolean }) {
+  return <Box aria-hidden={hidden || !message || undefined} sx={{ ...grid, ...cell, gap: '20px', ...twoColumns, visibility: hidden ? 'hidden' : undefined }}>
     <Box sx={{ minWidth: 0 }}>
       <Box className="onboarding-surface-head" aria-hidden="true">
         <Skeleton animation={false} variant="rounded" width={40} height={40} sx={{ flexShrink: 0 }} />
@@ -244,7 +250,7 @@ function CardShapes({ message }: { message?: string }) {
         <Skeleton animation={false} variant="rounded" className="onboarding-surface-title" width="92%" height="1em" />
         <Skeleton animation={false} variant="rounded" width="58%" height="1.5rem" />
         <Skeleton animation={false} variant="rounded" width="85%" height="1rem" />
-        <Box role="status" aria-live="polite"><LoadingCaption variant="caption">{message ?? '\u00a0'}</LoadingCaption></Box>
+        <Box role="status" aria-live="polite" sx={{ visibility: message ? undefined : 'hidden' }}><LoadingCaption variant="caption">{message ?? '\u00a0'}</LoadingCaption></Box>
       </Stack>
     </Box>
     <Stack spacing={1}>
@@ -254,8 +260,8 @@ function CardShapes({ message }: { message?: string }) {
   </Box>;
 }
 
-function FindingsCard({ title, first = false, busy = false, updating, 'data-journey-state': journeyState, children, rows }: {
-  title: string; first?: boolean; busy?: boolean; updating?: boolean; 'data-journey-state'?: 'findings.unavailable'; children?: ReactNode; rows?: ReactNode;
+function FindingsCard({ title, first = false, busy = false, silent = false, updating, 'data-journey-state': journeyState, children, rows }: {
+  title: string; first?: boolean; busy?: boolean; silent?: boolean; updating?: boolean; 'data-journey-state'?: 'findings.unavailable'; children?: ReactNode; rows?: ReactNode;
 }) {
   const titleId = useId();
   return <Box component="section" className="onboarding-surface" data-composition="first-value"
@@ -264,7 +270,7 @@ function FindingsCard({ title, first = false, busy = false, updating, 'data-jour
     sx={theme => ({ width: '100%', maxWidth: '68rem', fontFamily: theme.typography.fontFamily, containerType: 'inline-size',
       '&.onboarding-surface': { py: '20px', px: { xs: '24px', md: '40px' }, ...(first && theme.effects.ambientGlow(theme)) } })}>
     <Box sx={grid}>
-      {(busy || journeyState) && <CardShapes message={busy ? labels.checking : undefined} />}
+      {(busy || journeyState) && <CardShapes message={busy && !silent ? labels.checking : null} hidden={!busy} />}
       {!busy && <Box sx={{ ...grid, ...cell, gap: '20px', ...(rows && twoColumns) }}>
         <Box sx={{ minWidth: 0, ...(journeyState && { display: 'flex', flexDirection: 'column' }) }}>
           <Box className="onboarding-surface-head" sx={{ containerType: 'inline-size' }}>
@@ -420,7 +426,7 @@ export function TaskFindings(props: Props) {
 function FindingsSession({ publicationFailed, publicationPending, baseline, controller, literalsController, presentation, transport = bridgeTransportStore, onRefreshBaseline }: Props) {
   const store = useMemo(() => controller ?? createFindingsStore(undefined, { presentation }), [controller, presentation]);
   const state = useStore(store);
-  const { version, renewing, blocked, startup: analytics } = useSavedResults('analytics', Boolean(state.result || state.retained),
+  const { version, renewing, blocked, startup: analytics, shownBefore } = useSavedResults('analytics', Boolean(state.result || state.retained),
     Boolean(publicationPending || state.status === 'loading' || baseline && !state.result && !state.retained && state.status === 'unavailable'), 'findings');
   const [direction, setDirection] = useState<FindingsDirection>(initialDirection);
   const [category, setCategory] = useState<Selection | null>(null);
@@ -473,6 +479,9 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
   // The store sets publicationFailed only while it repeats the lookup of the saved analysis by itself.
   const repeating = !failed && (state.retrying || Boolean(publicationFailed));
   const startup = failed ? null : analytics ?? inbox;
+  const failure = startup !== null && isFailure(startup) ? startup : null;
+  const opening = startup !== null && !failure;
+  usePageStatus(opening ? { label: startup, sentence: 'The page fills in by itself.', waiting: true } : null);
   const results = useRef<HTMLDivElement>(null);
   const directions = useRef<HTMLDivElement>(null);
   const failedDirection = state.failedDirection;
@@ -485,20 +494,17 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
       directions.current.querySelector<HTMLButtonElement>(`[value="${restored}"]`)?.focus({ preventScroll: true });
     }
   }, [baseline, restored, state.binding]);
-  useLayoutEffect(() => {
-    const status = results.current?.previousElementSibling;
-    if (startup && results.current?.contains(document.activeElement) && status instanceof HTMLElement) {
-      status.focus({ preventScroll: true });
-    }
-  }, [startup]);
   const pending = !failed && (checking || connection === 'waiting' || publicationPending
     || (baseline && state.binding !== binding) || state.status === 'loading');
   const result = failed ? null : state.result ?? state.retained;
   const changing = Boolean(result && result.direction !== direction);
   const dialog = useFindingSource(state, store.actions, renewing || state.replacing && !changing);
+  // The empty places of earlier results also stay under the card of a failure, so a dialog and the focus can come back to them.
+  const emptied = renewing || (failure !== null && shownBefore && !result);
+  const shown = result !== null || emptied;
   const task = result && shownTask(result);
   const waitingForTopics = task?.availability === 'pending' && !task.complete_messages && !rankRows(task).length;
-  const firstInsight = (result !== null || renewing) && state.firstInsight;
+  const firstInsight = shown && state.firstInsight;
   const insightTitle = firstInsight ? labels.first : labels.seen;
   const choose = (next: Selection) => {
     focusCategory.current = true;
@@ -576,8 +582,9 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
       if (!queued) run.finish();
     }
   }
-  return <Stack component="section" spacing={2} aria-label={labels.tab} data-journey-state="findings.controls"
+  return <Box component="section" aria-label={labels.tab} data-journey-state="findings.controls"
     sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+    <Covered cover={failure && <StartupCard message={failure} />}><Stack spacing={2}>
     <Stack ref={directions} data-reserved-region="findings-intro">
       <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5,
         '& [role="radio"]': { width: '3.5rem' } }}>
@@ -595,18 +602,17 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
         </>}
       </Stack>
     </Stack>
-    <Box sx={grid}>
-      <StartupStatus tabIndex={-1} message={startup} sx={{ ...cell, alignSelf: 'start', position: 'sticky', top: '5rem' }} />
-      <Stack ref={results} spacing={2} sx={{ ...cell, ...(startup && { visibility: 'hidden', '& *': { visibility: 'hidden' } }) }}>
+    <Covered cover={startup !== null && shown && <FindingsCard title={insightTitle} busy silent />}>
+      <Stack ref={results} spacing={2}>
         <>
-          {result || renewing ? <Stack spacing={2} data-journey-state="findings.results">
+          {shown ? <Stack spacing={2} data-journey-state="findings.results">
             <FindingsSummary key={changing && result?.publication.publication_id !== baseline?.publication_id ? 'stale' : 'current'}
-              result={result} title={insightTitle} first={firstInsight} updating={!renewing && state.status === 'loading'} changing={changing}
+              result={result} title={insightTitle} first={firstInsight} updating={!emptied && state.status === 'loading'} changing={changing}
               selected={category?.filter} choose={choose} />
-            {category && <TopicMessages renewing={renewing} category={category} heading={categoryHeading} state={state} changing={changing}
+            {category && <TopicMessages renewing={emptied} category={category} heading={categoryHeading} state={state} changing={changing}
               actions={{ ...store.actions, openSource: dialog.actions.openSource }} close={close} />}
           </Stack>
-            : pending || startup ? <FindingsCard title={insightTitle} busy />
+            : pending || startup ? <FindingsCard title={insightTitle} busy silent={startup !== null} />
               : <FindingsCard title={insightTitle} data-journey-state="findings.unavailable">
                 {!failed && state.status === 'building' ? <OnboardingStatus tone="neutral">{labels.waiting}</OnboardingStatus> : <>
                   <OnboardingStatus tone="attention">{repeating ? labels.unavailable + ' ' + labels.keepsTrying : labels.unavailable}</OnboardingStatus>
@@ -615,10 +621,10 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
                 </>}
               </FindingsCard>}
         </>
-        {((baseline && result && !waitingForTopics) || renewing) && <LiteralFindings renewing={renewing} baseline={baseline} direction={direction}
+        {((baseline && result && !waitingForTopics) || emptied) && <LiteralFindings renewing={emptied} baseline={baseline} direction={direction}
           conversation={null} category={category?.filter} controller={literalsController} transport={transport} />}
       </Stack>
-    </Box>
+    </Covered></Stack></Covered>
     <MentionEvidenceDialog {...dialog} />
-  </Stack>;
+  </Box>;
 }

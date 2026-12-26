@@ -88,7 +88,7 @@ export async function repeatedWords(part, data) {
 /** Browser checks for local font loading, numeric hierarchy and text containment. */
 export async function assertNumericTypography(page, viewport) {
   await page.evaluate((width) => {
-    const metrics = [...document.querySelectorAll('.MuiTypography-kpi, .MuiTypography-metric, .MuiTypography-insight, [data-visual="reply-metric-value"]')];
+    const metrics = [...document.querySelectorAll('.MuiTypography-kpi, .MuiTypography-metric, [data-visual="reply-metric-value"]')];
     if (metrics.length === 0) return;
     const loaded = [...document.fonts].some((face) => face.family.includes('Space Grotesk Variable') && face.status === 'loaded');
     if (!loaded) throw new Error('The bundled numeric font did not load');

@@ -152,16 +152,9 @@ export function AnalyticsPresentation({
         sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%',
           paddingInline: 'var(--recurring-report-gutter, 0px)' }}
       >
-        <Box>
-          <Typography component="h1" variant="h4">
-            Analytics
-          </Typography>
-          <Typography component="p" variant="body1" sx={{ color: 'text.secondary', mt: 0.5 }}>
-            Message tone, your replies, and what conversations are about.
-          </Typography>
-        </Box>
+        <Typography component="h1" variant="h4">Analytics</Typography>
 
-        <ControlBar inert={unavailable} sx={{ opacity: unavailable ? 0.5 : 1 }}>
+        <ControlBar>
           {hasTabs ? (
             <Tabs
               value={activeTab}
@@ -185,7 +178,7 @@ export function AnalyticsPresentation({
           )}
 
           {showDateFilter && (
-            <Box sx={{ pb: { xs: 1.5, md: 1 }, flexShrink: 0 }}>
+            <Box inert={unavailable} sx={{ pb: { xs: 1.5, md: 1 }, flexShrink: 0, opacity: unavailable ? 0.5 : 1 }}>
               <AnalyticsFilterRow
                 value={range}
                 onApply={onDateRangeChange}
@@ -212,14 +205,13 @@ export function AnalyticsPresentation({
                 <ChartPanel
                   emphasis="dominant"
                   title="Message tone over time"
-                  description="Estimated average tone each day, from −1 (negative) to +1 (positive)."
+                  description="Estimated average tone each day."
                   busy={!values}
                 >
                   <SentimentEngagementTrend days={days} none={none} />
                 </ChartPanel>
                 <ChartPanel
                   title="Your replies"
-                  description="How often and how quickly you reply."
                   busy={!values}
                 >
                   <ResponseOverview metrics={values?.response ?? null} />

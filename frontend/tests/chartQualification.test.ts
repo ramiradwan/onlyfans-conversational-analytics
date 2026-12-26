@@ -18,7 +18,7 @@ describe('analytical color qualification', () => {
     expect(generateColorReport(source)).toBe(report);
     const result = JSON.parse(report);
     expect(result.schema).toBe('bridge-color-qualification/v1');
-    expect(result.pairs).toHaveLength(162);
+    expect(result.pairs).toHaveLength(174);
     for (const mode of ['light', 'dark']) {
       expect(result.pairs).toContainEqual(expect.objectContaining({
         mode, foreground: 'offerPrice.ink', background: 'offerPrice.fill', minimum: 11,

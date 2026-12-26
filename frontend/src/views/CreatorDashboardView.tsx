@@ -17,10 +17,10 @@ import { ReportOverviewRow } from '../components/dashboard/ReportOverviewRow';
 import { MessageHistoryControls } from '../components/MessageHistoryControls';
 import { DashboardConnection, OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
-import { ConnectionLine } from '../components/ui/ConnectionLine';
 import { OnboardingAction, OnboardingCard, OnboardingSpot, OnboardingStatus } from '../components/ui/OnboardingCard';
 import { RecentConversationsSkeleton } from '../components/ui/Skeletons';
 import { StartupStatus } from '../components/ui/StartupStatus';
+import { StartupCard } from '../components/ui/StateCard';
 import { usePermissions } from '../hooks/usePermissions';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import type { AnalyticsMetric, HistoricalCoverage } from '../protocol';
@@ -31,6 +31,7 @@ import {
 } from '../services/capabilityLicenseApi';
 import { desktopOnboardingApi, selectAnalysisReadiness, selectCollectionContinuation, selectFullPresentationIntent, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import type { HistorySettingsApi } from '../services/historySettingsApi';
+import { isFailure } from '../services/startupCopy';
 import { InboxCommandRefused } from '../services/startupReadiness';
 import {
   bridgeTransportStore,
@@ -41,6 +42,7 @@ import { ringRoom } from '../theme';
 import { componentTokens } from '../theme/generated/tokens';
 import { surfaceArrival } from '../theme/presentationMotion';
 import {
+  collectionOn,
   coverageProgressLabel,
   coverageProgressPercent,
   formatAdditiveMetric,
@@ -202,7 +204,7 @@ function formatLocal(date: string | null, format: Intl.DateTimeFormat): string |
 }
 
 function historyProgress(coverage: HistoricalCoverage): OverviewProgress | null {
-  if (coverage.status === 'complete') return { label: coverageProgressLabel(coverage), percent: 100, complete: true };
+  if (coverage.status === 'complete') return null;
   if (coverage.phase === 'not_started') return null;
   if (coverage.phase === 'paused' || coverage.phase === 'blocked') return null;
   return { label: coverageProgressLabel(coverage), percent: coverageProgressPercent(coverage) };
@@ -407,7 +409,7 @@ export default function CreatorDashboardView({
   const connection = extensionConnection(state.connection === 'connected' && agent?.creator_account_id === state.creatorAccountId ? agent : null);
   const browser = connection === 'connected' && state.connection === 'connected'
     && agent?.creator_account_id === state.creatorAccountId ? agent?.browser ?? null : null;
-  const collectionOn = browser?.capture === 'active' && browser.site_access === 'granted' && !browser.legal_review_required;
+  const collecting = collectionOn(browser);
   // The current browser owner can admit collection before commercial activation.
   // A reported off state is not Full intent or consent; review remains explicit.
   const collection = selectCollectionContinuation(desktop, state.creatorAccountId, browser, canManageHistorySync);
@@ -439,7 +441,7 @@ export default function CreatorDashboardView({
     && (connection !== 'connected' && connection !== 'unknown' || fullAnalyticsReady !== true);
 
   const historyScope = fullAnalyticsReady === true && analysis.availability === 'current'
-    && canManageHistorySync && state.creatorAccountId && collectionOn
+    && canManageHistorySync && state.creatorAccountId && collecting
     && desktop.snapshot?.journey_id && desktop.snapshot.generation
     ? JSON.stringify([state.creatorAccountId, desktop.snapshot.journey_id]) : null;
   const historyEligible = historyScope !== null && !collectionReview && !hasActivity
@@ -454,7 +456,7 @@ export default function CreatorDashboardView({
   const allZero = !hasActivity && visibleMetrics.length === metrics.length && visibleMetrics.every(metric => metric?.value === 0);
   const issue = getIssue(state, hasSnapshot && !allZero && visibleMetrics.length > 0,
     browser?.history_error_code === 'software_update_required');
-  const currentEmpty = hasSnapshot && !hasActivity && issue === null && collectionOn
+  const currentEmpty = hasSnapshot && !hasActivity && issue === null && collecting
     && fullAnalyticsReady === true && analysis.availability === 'current' && state.readModelState === 'realtime';
   const emptySample = hasSnapshot && allZero && state.coverage.status === 'complete' && fullAnalyticsReady === true && split?.sample?.count === 0
     && metrics.every(metric => metric?.basis === 'complete' && metric.sample_size === 0 && metric.as_of === split.sample?.asOf);
@@ -473,12 +475,13 @@ export default function CreatorDashboardView({
     {!compact && collectionReview}
     {showActivation && <CommercialActivationControls api={activationApi} onboarding={onboardingApi} creatorAccountId={state.creatorAccountId}
       presentationIntent={fullIntent} dashboard />}
-  </Stack> : historyPrompt ?? (hasActivity ? null : showSetup ? <SetupPrompt title="Set up your browser to see your message counts" compact />
-    : completeEmpty || unverifiedEmpty || waitingForMessages ? <OnboardingEmptyActivity unverified={unverifiedEmpty} waitingForMessages={waitingForMessages} collectionOn={collectionOn} />
+  </Stack> : historyPrompt ?? (hasActivity ? null : showSetup ? <SetupPrompt title="Set up your browser to see your message counts" />
+    : completeEmpty || unverifiedEmpty || waitingForMessages ? <OnboardingEmptyActivity unverified={unverifiedEmpty} waitingForMessages={waitingForMessages} collectionOn={collecting} />
       : hasSnapshot && fullAnalyticsReady === true ? connectionSummary : null);
   const opening = !startup && !state.creatorAccountId && !hasSnapshot && issue === null;
   const updatesStopped = Boolean(collection.current && collection.paused || issue?.updatesStopped || state.connection === 'disconnected');
   const obscured = startup && hasSnapshot ? { visibility: 'hidden', '& *': { visibility: 'hidden' } } : undefined;
+  const startupPlace = { pt: 2, position: hasSnapshot ? 'absolute' : 'static', insetInline: 0 } as const;
   const showOverview = (!startup || hasSnapshot) && !opening && !hideEmptyOverview;
   const showBasis = !overviewLoading && !hideEmptyOverview && evidence !== null;
   const showRecent = hasSnapshot && state.conversations.length > 0;
@@ -491,12 +494,13 @@ export default function CreatorDashboardView({
     <Box data-scroll-container sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 3, ...ringRoom }}>
       <Stack data-dashboard-task sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}>
         <Typography component="h1" variant="h4" data-dashboard-heading>Dashboard</Typography>
-        <ConnectionLine />
-        <Box data-reserved-region="dashboard-connection" sx={obscured} data-dashboard-section={String(hasActivity)}>
-          {hasActivity && connectionSummary}
+        <Box data-reserved-region="dashboard-connection" sx={{ position: 'relative' }} data-dashboard-section={`${hasActivity}:${Boolean(startup)}`}>
+          {startup && (isFailure(startup)
+            ? <Box sx={startupPlace}><StartupCard message={startup} /></Box>
+            : <StartupStatus message={startup} sx={startupPlace} />)}
+          {hasActivity && <Box sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>{connectionSummary}</Box>}
         </Box>
-        <Box data-reserved-region="dashboard-overview" sx={{ position: 'relative' }} data-dashboard-section={`${showOverview}:${Boolean(progress)}`}>
-          {startup && <StartupStatus message={startup} sx={{ pt: 2, position: hasSnapshot ? 'absolute' : 'static', insetInline: 0 }} />}
+        <Box data-reserved-region="dashboard-overview" data-dashboard-section={`${showOverview}:${overviewLoading}:${Boolean(progress)}`}>
           {showOverview && <Box data-region-content sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>
             <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
               messages={format(analytics?.total_messages)} progress={progress} received={format(analytics?.inbound_messages)}

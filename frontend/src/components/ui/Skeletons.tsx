@@ -327,7 +327,6 @@ export function SubjectShapes() {
           sx={(theme) => ({
             bgcolor: theme.vars.palette.surface.recency.older.fill,
             borderRadius: `${fanCard.tileRadius}px`,
-            mx: index ? 0.5 : 0,
             opacity,
           })}
         />

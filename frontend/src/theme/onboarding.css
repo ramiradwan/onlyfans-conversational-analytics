@@ -176,32 +176,6 @@
   background: currentColor;
   mask: var(--onboarding-icon) center / contain no-repeat;
 }
-.onboarding-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-inline-size: 100%;
-  color: var(--bridge-palette-text-primary, var(--dipsy-color-text));
-  padding: 3px 10px;
-  border-radius: var(--dipsy-radius-pill, 999px);
-  background: var(--bridge-palette-surface-subtle, var(--dipsy-intent-surface-subtle));
-  font-size: var(--dipsy-static-caption-size, .75rem);
-  font-weight: var(--dipsy-font-weight-medium, 500);
-  line-height: 1.5;
-}
-.onboarding-tone-dot {
-  flex: none;
-  inline-size: 6px;
-  block-size: 6px;
-  border-radius: 50%;
-  background: var(--bridge-palette-text-secondary, var(--dipsy-color-text-secondary));
-}
-.onboarding-pill[data-tone="progress"] > .onboarding-tone-dot {
-  background: var(--bridge-palette-primary-main, var(--dipsy-color-primary));
-}
-.onboarding-pill[data-tone="error"] > .onboarding-tone-dot {
-  background: var(--bridge-palette-error-main, var(--dipsy-color-error));
-}
 .onboarding-action-content:not(:empty) {
   display: flex;
   align-items: center;

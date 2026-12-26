@@ -13,7 +13,6 @@ const indeterminateBar = keyframes({
 });
 
 export interface OverviewProgress {
-  complete?: boolean;
   label: string;
   /** Percent complete, or null when the total is not known yet. */
   percent: number | null;
@@ -95,6 +94,10 @@ export function DashboardOverview({
 }: DashboardOverviewProps) {
   const total = split ? split.received + split.sent : 0;
   const receivedShare = total > 0 && split ? (split.received / total) * 100 : null;
+  // Progress that ends while the page is open keeps its place, so the numbers below it don't move.
+  const [progressShown, setProgressShown] = useState(false);
+  if (progress && !progressShown) setProgressShown(true);
+  const shown = progress ?? (progressShown ? { label: '', percent: 100 } : null);
   return (
     <Panel
       emphasis="dominant"
@@ -110,13 +113,13 @@ export function DashboardOverview({
     >
       <Stat label="Conversations">
         <Typography variant="kpi" data-reserved-region="metric-conversations" sx={headlineCount} data-visual="conversation-total"><CountValue value={isLoading ? undefined : conversations} step={0} /></Typography>
-        {isLoading && progress === null ? <LoadingCaption>Loading overview…</LoadingCaption> : progress && (
+        {isLoading && progress === null ? <LoadingCaption>Loading overview…</LoadingCaption> : shown && (
           // The bar and caption repeat the split bar's geometry so both columns end on one baseline.
-          <Stack spacing={1.5} useFlexGap sx={{ maxWidth: 280, alignSelf: 'start' }}>
+          <Stack spacing={1.5} useFlexGap sx={{ maxWidth: 280, alignSelf: 'start', visibility: progress ? undefined : 'hidden' }}>
             <LinearProgress
               data-journey-state="desktop.history_syncing"
-              sx={{ visibility: progress.complete ? 'hidden' : 'visible', mt: 1, height: 8, borderRadius: 999,
-                ...(progress.percent === null ? {
+              sx={{ mt: 1, height: 8, borderRadius: 999,
+                ...(shown.percent === null ? {
                   '& .MuiLinearProgress-bar1': {
                     left: 0, right: 0, width: '100%', transformOrigin: 'left center',
                     animation: `${indeterminateBar} 1.8s ease-in-out infinite`,
@@ -124,14 +127,14 @@ export function DashboardOverview({
                   '& .MuiLinearProgress-bar2': { display: 'none' },
                   '@media (prefers-reduced-motion: reduce)': { '& .MuiLinearProgress-bar': { display: 'none', animation: 'none' } },
                 } : {
-                  '& .MuiLinearProgress-bar': { animation: 'none', transform: 'none !important', clipPath: `inset(0 ${100 - progress.percent}% 0 0)` },
+                  '& .MuiLinearProgress-bar': { animation: 'none', transform: 'none !important', clipPath: `inset(0 ${100 - shown.percent}% 0 0)` },
                   '& .MuiLinearProgress-bar2': { display: 'none' },
                 }) }}
-              aria-label={progress.label}
-              variant={progress.percent === null ? 'indeterminate' : 'determinate'}
-              value={progress.percent ?? undefined}
+              aria-label={shown.label}
+              variant={shown.percent === null ? 'indeterminate' : 'determinate'}
+              value={shown.percent ?? undefined}
             />
-            <Typography variant="caption" sx={{ color: 'text.secondary', minBlockSize: '2lh' }}>{progress.label}</Typography>
+            <Typography variant="caption" sx={{ color: 'text.secondary', minBlockSize: '2lh' }}>{shown.label}</Typography>
           </Stack>
         )}
       </Stat>

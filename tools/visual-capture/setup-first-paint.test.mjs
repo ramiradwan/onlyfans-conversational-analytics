@@ -518,12 +518,10 @@ test('native onboarding primitives render under the shell CSP', async () => {
     <div class="onboarding-surface-head"><span class="onboarding-spot">${icon('passkey')}</span>Device setup</div>
     <h1 class="onboarding-surface-title">Prepare this computer</h1>
     <div class="onboarding-surface-body">Follow the setup instructions.</div>
-    <span class="onboarding-pill" data-tone="error"><span class="onboarding-tone-dot" aria-hidden="true"></span>Stopped</span>
-    <span class="onboarding-pill" data-tone="neutral"><span class="onboarding-tone-dot" aria-hidden="true"></span>Ready</span>
     <div class="onboarding-status" data-tone="attention">${icon('attention')}<span>The status stays readable when the message wraps onto another line.</span></div>
     <div class="onboarding-status" data-tone="neutral">${icon('info')}<span>Setup is ready.</span></div>
     </section><div aria-hidden="true">${icons.map(icon).join('')}</div>
-    <span class="reference-secondary"></span><span class="reference-primary"></span><span class="reference-error"></span>
+    <span class="reference-secondary"></span><span class="reference-primary"></span>
     </body></html>`;
   const origin = 'http://native-onboarding.test';
   const types = { '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' };
@@ -547,7 +545,6 @@ test('native onboarding primitives render under the shell CSP', async () => {
             [data-large="true"] { font-size: 200%; }
             .reference-secondary { color: var(--dipsy-color-text-secondary); }
             .reference-primary { color: var(--dipsy-color-text); }
-            .reference-error { color: var(--dipsy-color-error); }
             body > [aria-hidden] { position: absolute; inset-inline-start: 0; }
             body > [aria-hidden] > .onboarding-icon { inline-size: 1px; block-size: 1px; }
           ` });
@@ -568,12 +565,8 @@ test('native onboarding primitives render under the shell CSP', async () => {
           const markRect = mark.getBoundingClientRect();
           return {
             head: ['fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'textTransform'].map(key => style('.onboarding-surface-head')[key]),
-            pill: ['fontSize', 'fontWeight', 'lineHeight', 'color'].map(key => style('.onboarding-pill')[key]),
-            dot: style('.onboarding-tone-dot').backgroundColor,
-            neutralDot: style('.onboarding-pill[data-tone="neutral"] .onboarding-tone-dot').backgroundColor,
             secondary: style('.reference-secondary').color,
             primary: style('.reference-primary').color,
-            error: style('.reference-error').color,
             copy: getComputedStyle(text).color,
             secondaryInk: ['.onboarding-surface-head', '.onboarding-surface-body', '.onboarding-spot',
               '.onboarding-status .onboarding-icon', '.onboarding-status[data-tone="neutral"]'].map(selector => style(selector).color),
@@ -585,9 +578,6 @@ test('native onboarding primitives render under the shell CSP', async () => {
         const small = width === 320 ? 24 : 12;
         assert.deepEqual(sizes.head, [small + 'px', '600', width === 320 ? '33.6px' : '16.8px',
           width === 320 ? '1.92px' : '0.96px', 'uppercase']);
-        assert.deepEqual(sizes.pill, [small + 'px', '500', (small * 1.5) + 'px', sizes.primary]);
-        assert.equal(sizes.dot, sizes.error);
-        assert.equal(sizes.neutralDot, sizes.secondary);
         assert.deepEqual(sizes.secondaryInk, Array(5).fill(sizes.secondary));
         assert.equal(sizes.copy, sizes.primary);
         assert.ok(Math.abs(sizes.firstLineDelta) < 0.1);

@@ -1001,7 +1001,7 @@ describe('recurring mentions workspace', () => {
     const saved = screen.getByRole('region', { name: 'Saved recurring mentions' });
     expect(saved.compareDocumentPosition(controls()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Check report access' })).toBeNull();
-    expect(screen.getByRole('region', { name: 'Recurring mentions' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Recurring mentions' })).toBeTruthy();
     expect(getComputedStyle(x.root()).visibility).toBe('visible');
   });
 

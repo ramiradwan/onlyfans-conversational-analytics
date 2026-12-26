@@ -55,7 +55,7 @@ export function useSavedResults(surface: 'analytics' | 'report', shown: boolean,
   if (!blocked && shown && last !== version) setLast(version);
   const renewing = state !== 'unavailable' && last !== null && (blocked || (pending && last !== version));
   const startup = !blocked || renewing ? null : state === 'unavailable' ? failure : step ?? startupCopy[surface].starting;
-  return { version, blocked, renewing, startup };
+  return { version, blocked, renewing, startup, shownBefore: last !== null };
 }
 
 // A short gap stays silent. The words come after 2 seconds.

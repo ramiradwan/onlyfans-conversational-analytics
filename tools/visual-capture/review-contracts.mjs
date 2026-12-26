@@ -407,13 +407,15 @@ export async function measureDashboardOnboarding(page, open) {
     const count = page.locator('[data-visual="message-total"] [data-region-content]');
     assert.equal((await appearance(count)).animation, 'none');
 
-    const connectionPill = page.getByRole('region', { name: 'Connection', exact: true })
-      .locator('.onboarding-pill').filter({ hasText: /^Connected$/u }).first();
-    const pillStyle = await appearance(connectionPill);
-    const dotStyle = await appearance(connectionPill.locator('.onboarding-tone-dot'));
-    near(dotStyle.width, 6, 'Connection status dot');
-    assert.equal(await connectionPill.getAttribute('data-tone'), 'progress');
-    assert.equal(pillStyle.fontSize, 12 * scale);
+    const extension = page.getByRole('region', { name: 'Browser extension', exact: true });
+    const titleBox = await dashboard.boundingBox();
+    assert((await extension.boundingBox()).y - titleBox.y - titleBox.height >= 12, 'The first card needs room below the title');
+    const extensionStatus = await extension.getByText('Connected', { exact: true }).evaluate((node) => {
+      const { backgroundColor, borderWidth, fontSize } = getComputedStyle(node), dot = getComputedStyle(node, '::before');
+      return { backgroundColor, borderWidth, fontSize: parseFloat(fontSize), dot: [dot.width, dot.height, dot.backgroundColor] };
+    });
+    assert.deepEqual({ ...extensionStatus, dot: extensionStatus.dot.slice(0, 2) },
+      { backgroundColor: 'rgba(0, 0, 0, 0)', borderWidth: '0px', fontSize: 14 * scale, dot: ['6px', '6px'] }, 'A status that only tells must be text with a dot');
 
     const details = page.getByRole('button', { name: 'Details', exact: true });
     const basisBox = await basis.boundingBox();
@@ -438,11 +440,10 @@ export async function measureDashboardOnboarding(page, open) {
     const overview = page.getByRole('region', { name: 'Overview', exact: true });
     const beforePause = await appearance(overview);
     await page.evaluate(() => window.__workspaceFixture.browser({ capture: 'paused' }));
-    const pause = page.getByRole('region', { name: 'Paused by you', exact: true });
-    await pause.waitFor();
+    await extension.getByText('Paused', { exact: true }).waitFor();
     near((await appearance(overview)).y, beforePause.y, 'Overview y after pushed pause');
-    near((await appearance(pause)).x, beforePause.x, 'Pause card left edge');
-    assert((await appearance(pause)).width <= 760, 'Pause card exceeds its guided width');
+    near((await appearance(extension)).x, beforePause.x, 'Extension card left edge');
+    assert((await appearance(extension)).width <= 560, 'Extension card exceeds its width');
     assert.match(await basis.innerText(), / Last updated .+\.$/u);
     assert.equal(await page.getByRole('button', { name: 'Review in browser', exact: true }).count(), 1);
     const basisLines = await textLines(basis);
@@ -472,28 +473,26 @@ export async function measureDashboardOnboarding(page, open) {
         if (width === 1440) assert.equal((await textLines(label)).count, 1);
         if (tone === 'pending') assert.equal(mark.animation, 'none');
       };
-      const band = page.locator('[data-reserved-region="issue-band"]');
-      const bandBefore = await appearance(band);
+      const header = page.getByRole('button', { name: /^Status: Reconnecting/ });
+      const row = await appearance(extension);
       const saved = await count.innerText();
       await page.evaluate(() => { window.__workspaceFixture.disconnected(); window.__workspaceFixture.connection('reconnecting'); });
-      await page.getByRole('button', { name: /^Status: Reconnecting/ }).waitFor();
-      assert.equal(await band.innerText(), '');
+      await header.waitFor();
+      assert.notEqual(await header.getAttribute('data-tone'), 'attention', 'A short loss must not alarm');
       assert.equal(await count.innerText(), saved);
       await page.evaluate(() => window.__workspaceFixture.connection('disconnected'));
-      await band.getByText('Connection interrupted', { exact: true }).waitFor();
-      near((await appearance(band)).height, bandBefore.height, 'Reserved interruption line');
+      await header.and(page.locator('[data-tone="attention"]')).waitFor();
+      assert.doesNotMatch(await page.getByRole('main').innerText(), /connect/iu, 'Only the header names a lost connection');
+      near((await appearance(extension)).height, row.height, 'Browser extension row without a status');
       near((await appearance(overview)).y, beforePause.y, 'Overview y during interruption');
       assert.equal(await status.count(), 0);
       assert.equal(await count.innerText(), saved);
       assert.match(await basis.innerText(), / Last updated .+\.$/u);
       await page.evaluate(() => window.__workspaceFixture.connection('connected'));
-      await band.getByText('Connection interrupted').waitFor({ state: 'hidden' });
-      assert.equal(await band.innerText(), '');
+      await header.waitFor({ state: 'hidden' });
       near((await appearance(overview)).y, beforePause.y, 'Overview y while rechecking');
       await verifyStatus('Couldn’t check the latest update. Showing your saved counts.', 'attention');
       await publishCounts(page);
-      await band.getByText('Connection interrupted').waitFor({ state: 'hidden' });
-      assert.equal(await band.innerText(), '');
       await page.evaluate(() => window.__workspaceFixture.browser({ history_error_code: 'software_update_required' }));
       await verifyStatus('Update Conversation Analytics to continue.', 'attention');
     }
@@ -540,7 +539,7 @@ export async function measureDashboardOnboarding(page, open) {
       fixture.resolve('onboarding.readiness', { schema: 'ofca-analysis-readiness/v1',
         commercial_authority: 'active', analysis_admission: 'admitted' });
     });
-    await page.getByRole('region', { name: 'Connection', exact: true }).waitFor();
+    await page.getByRole('region', { name: 'Browser extension', exact: true }).waitFor();
     near((await appearance(overview)).y, populatedOverview.y, 'Overview y after readiness');
     const loadedConnection = await appearance(connection);
     near((await appearance(overview)).y, loadingOverview.y + loadedConnection.height - loadingConnection.height,
@@ -661,8 +660,8 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
       for (const width of [1440, 820, 390]) {
         await record(`${mode}: analytics typography and tracks at ${width}px`, async () => {
           await page.setViewportSize({ width, height: 900 }); await open('analytics', 'model');
-          const numeral = await appearance(page.locator('.MuiTypography-insight'));
-          near(numeral.fontSize, 46, 'latest tone size'); near(parseFloat(numeral.spacing), -1.38, 'latest tone tracking');
+          const tone = await appearance(page.locator('[data-visual="average-tone"] > p').first());
+          near(tone.fontSize, 32, 'average tone size');
           const units = await page.locator('[data-metric-unit]').evaluateAll((nodes) => nodes.map((n) => ({ text: n.textContent, size: parseFloat(getComputedStyle(n).fontSize) })));
           assert(units.some((unit) => unit.text === 'min')); assert(units.some((unit) => unit.text === '%'));
           units.forEach((unit) => near(unit.size, 20, 'unit size'));
@@ -682,7 +681,7 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
           await page.keyboard.press('Escape');
           await page.getByRole('button', { name: 'Table', exact: true }).click();
           assert(await page.getByRole('table', { name: 'Message tone over time data' }).isVisible());
-          return { numeral, units, coverage, fill, tracks, toggle };
+          return { tone, units, coverage, fill, tracks, toggle };
         });
       }
       await record(`${mode}: recent rows, status and passkey`, async () => {
@@ -690,7 +689,7 @@ export async function captureReviewChecks(browser, base, outDir, recorder = null
         const avatar = await appearance(page.locator('.MuiAvatar-root').first()); near(avatar.width, 34, 'avatar width');
         assert.equal(avatar.radius, '11px'); near(avatar.fontSize, 13, 'avatar label');
         const timestamp = await appearance(page.locator('time').first()); assert(timestamp.font.includes('Space Grotesk')); near(timestamp.fontSize, 12, 'timestamp size');
-        const status = await appearance(page.getByRole('button', { name: /^Status:/ }));
+        const status = await appearance(page.locator('[data-reserved-region="freshness-status"]:visible'));
         near(status.width, 280, 'status width'); near(status.height, 24, 'status height'); near(status.fontSize, 14, 'status size');
         const current = page.getByRole('button', { name: 'Status: Up to date. Show details' });
         assert.equal((await appearance(current.locator('[data-freshness-glyph="dot"]'))).animation, 'none');

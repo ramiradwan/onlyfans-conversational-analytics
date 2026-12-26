@@ -14,7 +14,7 @@ MUI adapts action intents to `primary` and `secondary`, and feedback intents to 
 
 Components use `theme.vars.palette` or semantic `sx` paths. Static surfaces receive `--dipsy-intent-*` variables. Existing `--dipsy-color-*` variable names remain compatible and resolve through the active intents.
 
-The reserved color family stays outside runtime tokens and generated styles. The generator rejects aliases and reuse of its reserved field color. The chart opportunity role and the opportunity metric icon both use measurement jade. The fourth categorical slot uses slate. Chart marks retain their 3:1 qualification.
+The reserved color family stays outside runtime tokens and generated styles. The generator rejects aliases and reuse of its reserved field color. The chart opportunity role and the opportunity metric icon both use measurement jade. The fourth categorical slot uses slate. Chart marks retain their 3:1 qualification. The tone chart has no color for tone as such. A mark has the color of its word, so a score close to zero is neutral. The line is neutral, and the area is the positive color above zero and the negative one below, both at `toneAreaOpacity`. The marks, the line and the zero line are qualified on paper and on both areas over paper.
 
 ## Color validation
 
@@ -44,7 +44,7 @@ The generator checks token-reference provenance, policy shape, gamut, required c
 
 Warm neutrals and jade now carry surfaces, measurements and primary actions. Light and dark values are authored independently. The `brand` intent preserves the existing violet mark separately from actions.
 
-Space Grotesk is bundled locally for tabular KPI numbers, codes and finding values. Existing numeric variants include `kpi`, `metric`, `insight` and the numeric captions. Inter covers prose, titles, finding headlines and labels. Design previews load both local font packages.
+Space Grotesk is bundled locally for tabular KPI numbers, codes and finding values. Existing numeric variants include `kpi`, `metric` and the numeric captions. Inter covers prose, titles, finding headlines and labels. Design previews load both local font packages.
 
 Use `Panel` emphasis to distinguish the one dominant surface from secondary content and quiet rows. Status styling preserves labels, feedback meanings and live announcements. This phase adds no revenue display, first-insights ceremony or readiness transition.
 
@@ -54,7 +54,7 @@ The historical appearance fixture is unchanged. Compatibility checks retain its 
 
 The desktop rail uses opaque paper. Its item width derives from the rail width and the difference between surface and control radii. Tooltip colors and both brand tiles use shared intents.
 
-One rule in `createTheme.ts` covers everything that can be clicked. The hover and pressed colors are transparent tints of the text color, laid as a background image over whatever fill an element has, so selection stays visible under them. Solid accent fills take the next step of their color instead. Keyboard focus has the hover tint and the ring of `theme.focusVisible`. A component adds no hover, pressed or focus colors of its own, and lint refuses `:hover` outside this rule, because a tap would leave its color on a touch screen. `button-states.css` says the same for the buttons of the setup and extension pages, under a key as well as under the pointer. A surface where the tints don't work sets `--bridge-palette-action-hover` and `--bridge-palette-action-pressed` on itself. The fill of a chosen segment lies further from its track than a neighbor does when it is pressed. Generation requires 4.5:1 for secondary and selected text under both tints, and `tools/visual-capture/interaction-contracts.mjs` measures the rendered result.
+One rule in `createTheme.ts` covers everything that can be clicked. The hover and pressed colors are transparent tints of the text color, laid as a background image over whatever fill an element has, so selection stays visible under them. Solid accent fills take the next step of their color instead. Keyboard focus has the hover tint and the ring of `theme.focusVisible`. A component adds no hover, pressed or focus colors of its own, and lint refuses `:hover` outside this rule, because a tap would leave its color on a touch screen. `button-states.css` says the same for the buttons of the setup and extension pages, under a key as well as under the pointer. A surface where the tints don't work sets `--bridge-palette-action-hover` and `--bridge-palette-action-pressed` on itself. The fill of a chosen segment lies further from its track than a neighbor does when it is pressed. The link to the open page or section has a deeper fill of its own, `action.current`, and generation requires a visible distance from the canvas and from paper. Generation requires 4.5:1 for secondary and selected text under both tints on the canvas, on paper and on the subtle and selected fills, and for selected text under the pressed tint on a chosen segment and on `action.current`. `tools/visual-capture/interaction-contracts.mjs` measures the rendered result.
 
 Motion keyframes live in the token source and run through `presentationMotion.ts`. Arrivals use transform and opacity only, last at most the spatial duration including delay, and stop under reduced motion. The healthy app status settles once; shared section statuses do not animate by default.
 
@@ -82,6 +82,6 @@ Operational copy names the current task once. Setup feedback appears beside the 
 
 Keep the 1440 px copy budget at one title line, two body lines and one status line. At narrow widths and increased text size, allow natural wrapping. Give system-driven replacements the same occupied size or a separate surface. The action swap key restarts the opacity animation while the outer action stays mounted.
 
-Neutral surfaces carry spots and pills. Jade marks progress and actions. Use error ink for the error state icon, the error pill dot, and the destructive confirmation action. Apply the surface glow in the first-finding consumer.
+Neutral surfaces carry spots. The statuses in Settings and on the Dashboard are plain text with a dot (`StatusText`), so they don't look like controls. Jade marks progress and actions. Use warning ink for the icon of a `StateCard` that says what failed, and error ink for the icon of an `OnboardingStatus` that reports an error and for the destructive confirmation action. Apply the surface glow in the first-finding consumer.
 
 Arrival and status changes use 200 ms, control swaps use 180 ms, and value bars use 240 ms. The pending arc rotates in one second. Reduced motion shows the final pose of each primitive and a static arc.

@@ -46,7 +46,7 @@ describe('Pleasure Pass foundations', () => {
     expect(typography.metric.fontFamily).toContain('Space Grotesk Variable');
     expect(typography.fontFamily).not.toContain('Space Grotesk');
     for (const [role, definition] of Object.entries(typography)) {
-      if (!['kpi', 'metric', 'insight', 'numericCaption', 'numericBody', 'passkeyTitle'].includes(role)) expect(JSON.stringify(definition)).not.toContain('Space Grotesk');
+      if (!['kpi', 'metric', 'numericCaption', 'numericBody', 'passkeyTitle'].includes(role)) expect(JSON.stringify(definition)).not.toContain('Space Grotesk');
     }
     expect(css).not.toMatch(/@import\s+.*https?:/);
     expect(effectTokens.motion.duration).toEqual({ fast: '120ms', standard: '200ms', spatial: '320ms' });

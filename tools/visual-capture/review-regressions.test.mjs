@@ -467,11 +467,11 @@ for (const width of [390, 1440]) for (const fontScale of [1, 1.25]) test(`activa
     await push('connection', 'connected');
     for (const key of await push('pending')) await push('release', key, 'populated');
     const section = page.locator('[data-reserved-region="settings-activation"]');
-    const chip = section.locator('[aria-live="polite"] .MuiChip-outlined');
-    await chip.waitFor();
+    const shown = section.locator('[data-settings-status] > span:last-child');
+    await shown.waitFor();
     await page.evaluate(() => document.fonts.ready);
     await settle(page);
-    let initial, initialChip;
+    let initial, initialShown;
     for (const [commercial_authority, analysis_admission, label] of [
       ['active', 'admitted', 'On'], ['active', 'blocked', 'Needs attention'], ['required', 'blocked', 'Off'],
       ['unavailable', 'blocked', null], ['active', 'admitted', 'On'],
@@ -492,14 +492,14 @@ for (const width of [390, 1440]) for (const fontScale of [1, 1.25]) test(`activa
         assert(summary.y >= bounds.y && summary.y + summary.height <= bounds.y + bounds.height, 'Content escapes the section');
       }
       if (label) {
-        assert.equal(await chip.innerText(), label);
-        const { x, y, width, height } = await chip.boundingBox();
-        assert(x >= bounds.x && x + width <= bounds.x + bounds.width, 'The pill escapes the section');
-        assert(Math.abs(bounds.x + bounds.width - x - width - 24) < 1, 'The pill must align to the card inset');
-        assert(y < geometry.y + geometry.height && y + height > geometry.y, 'The pill must share the heading row');
-        initialChip ??= { y, height };
-        assert.deepEqual({ y, height }, initialChip, 'Status pills change vertical geometry');
-      } else assert.equal(await chip.count(), 0);
+        assert.equal(await shown.innerText(), label);
+        const { x, y, width, height } = await shown.boundingBox();
+        assert(x >= bounds.x && x + width <= bounds.x + bounds.width, 'The status escapes the section');
+        assert(Math.abs(bounds.x + bounds.width - x - width - 24) < 1, 'The status must align to the card inset');
+        assert(y < geometry.y + geometry.height && y + height > geometry.y, 'The status must share the heading row');
+        initialShown ??= { y, height };
+        assert.deepEqual({ y, height }, initialShown, 'Statuses change vertical geometry');
+      } else assert.equal(await shown.count(), 0);
     }
   } finally { await page.close(); }
 });
@@ -633,6 +633,78 @@ test('a message in an opened subject leads to the chat from everywhere in its ti
   } finally { await page.close(); }
 });
 
+for (const [name, width, height, stays] of [['high', 1440, 900, true], ['low', 390, 844, false], ['very low', 1000, 600, false]]) {
+  test(`in a ${name} card, an opened subject ${stays ? 'stays above' : 'scrolls away with'} its messages`, async () => {
+    const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+    try {
+      await page.clock.setFixedTime(FIXED_NOW);
+      await prepareFanCard(page, 'detail');
+      await page.goto(harness.base + '?workspace=inbox&state=populated&stability=subjects');
+      await showFanCard(page, 'detail');
+      await FAN_CARD_SCREENS.detail(page).waitFor();
+      const count = fanCard(page).getByText('Raised 5 times', { exact: true }), last = fanCard(page).getByRole('listitem').last();
+      assert(await count.isVisible());
+      await last.evaluate(node => node.scrollIntoView({ block: 'end' }));
+      await settle(page);
+      const seen = await fanCard(page).locator('[data-reading-viewport]').evaluate((area, names) => {
+        const { top, bottom } = area.getBoundingClientRect();
+        const heading = [...area.querySelectorAll('span, p, div, h2')].findLast(node => node.textContent === names).getBoundingClientRect();
+        return { heading: heading.bottom > top, free: bottom - Math.max(top, heading.bottom) };
+      }, 'Raised 5 times');
+      assert.equal(seen.heading, stays);
+      assert(seen.free >= 180, `Only ${seen.free}px are left for the messages`);
+    } finally { await page.close(); }
+  });
+}
+
+test('in a narrow window, only someone opening or leaving a chat may move the inbox', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+  try {
+    await page.clock.setFixedTime(FIXED_NOW);
+    await installWatcher(page, { requiredRegions: ['inbox-content'], taskTransitions: 'inbox' });
+    await page.goto(harness.base + '?workspace=inbox&state=populated');
+    const chat = page.getByRole('button', { name: /^Conversation with/ }).first(), back = page.getByRole('button', { name: 'Back to conversations' });
+    const tasks = [];
+    const step = async (act) => { await act(); await settle(page); tasks.push((await readWatcher(page)).frames.at(-1).task); };
+    await step(() => chat.click());
+    await step(() => back.click());
+    await step(() => chat.click());
+    // The app takes the chat away by itself.
+    await step(() => page.evaluate(() => window.__workspaceFixture.protocolError({ code: 'internal_error', message: 'fixture', fatal: true })));
+    assert.equal(await back.count(), 0);
+    assert.deepEqual(tasks, ['chat', 'list', 'chat', 'chat']);
+    assert.deepEqual((await readWatcher(page)).failures, []);
+  } finally { await page.close(); }
+});
+
+for (const reducedMotion of ['reduce', 'no-preference']) {
+  test(`after a failed start, the focus is back on the conversation that had it (motion: ${reducedMotion})`, async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion, timezoneId: 'UTC' });
+    try {
+      await page.clock.setFixedTime(FIXED_NOW);
+      await page.goto(harness.base + '?workspace=inbox&state=populated');
+      const start = async (inbox) => {
+        await page.evaluate(async (inbox) => {
+          const { acceptReadiness, startReadiness } = await import('/src/services/startupReadiness.ts');
+          startReadiness(() => {}, 'fixture');
+          acceptReadiness({ binding: 'fixture', inbox, findings: 'ready', analytics: 'ready' });
+        }, inbox);
+        await settle(page);
+      };
+      const chat = page.getByRole('button', { name: /^Conversation with/ }).nth(1);
+      const name = await chat.getAttribute('aria-label');
+      const focused = () => page.evaluate(() => document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent.trim());
+      await start('ready');
+      await chat.focus();
+      await start('unavailable');
+      assert.match(await focused(), /^We couldn’t open your inbox\./);
+      await start('starting');
+      await start('ready');
+      assert.equal(await focused(), name);
+    } finally { await page.close(); }
+  });
+}
+
 test('messages of one line take the places of their shapes in an opened subject', async () => {
   const page = await browser.newPage({ viewport: { width: 1920, height: 900 }, reducedMotion: 'reduce', timezoneId: 'UTC' });
   try {
@@ -681,11 +753,9 @@ async function openInbox(width, { long = false, height = 900 } = {}) {
   return page;
 }
 
-/** Opens or closes the card, which is beside the chat or takes its place. */
+/** Opens or closes the card, which is beside the chat or below it. */
 async function turnCard(page, open) {
-  const button = name => page.getByRole('button', { name, exact: true });
-  if (await button('Fan').count()) await button(open ? 'Fan' : 'Messages').click();
-  else await button(open ? 'What you’ve talked about' : 'Hide what you’ve talked about').click();
+  await page.getByRole('button', { name: open ? 'What you’ve talked about' : 'Hide what you’ve talked about', exact: true }).click();
   await settle(page);
 }
 
@@ -705,8 +775,8 @@ for (const width of [900, 1000, 1200, 1440]) test(`the card changes only the wid
       const chat = document.querySelector('[data-reserved-region="message-stream"]'), card = document.querySelector('section[aria-label="What you’ve talked about"]');
       const header = chat.firstElementChild, button = header.lastElementChild.querySelector('button');
       const text = (node) => { const range = document.createRange(); range.selectNodeContents(node); return range; };
-      // The switch has an edge of its own. The button has none, so its words count.
-      const control = button && (button.closest('[role="group"]') ?? text(button.lastChild));
+      // The button has no edge of its own, so its words count.
+      const control = button && text(button.lastChild);
       const lines = [...chat.querySelectorAll('[data-message-id] p')].filter(node => node.textContent.length > 80 && node.clientWidth).map(node => node.clientWidth);
       return { shown: Boolean(card?.checkVisibility()), list: box(document.querySelector('[data-reserved-region="chat-list"]')), left: box(chat).left, right: Math.max(box(chat).right, card ? box(card).right : 0),
         line: Math.min(...lines), title: text(document.getElementById('message-stream-title')).getClientRects().length, end: control && box(header).right - box(control).right };
@@ -735,7 +805,7 @@ for (const width of [900, 1000, 1200, 1440]) test(`a chat stays where it was rea
     try {
       for (const open of [true, false, true, false]) {
         await turnCard(page, open);
-        if (await page.locator('[data-message-scroll]').isVisible()) assert.equal((await chatPlace(page)).below, 0, 'The newest message leaves the view');
+        assert.equal((await chatPlace(page)).below, 0, 'The newest message leaves the view');
       }
       if (!long) continue;
       await page.locator('[data-message-scroll]').evaluate((stream) => { stream.scrollTop = stream.scrollHeight / 2; });
@@ -744,7 +814,7 @@ for (const width of [900, 1000, 1200, 1440]) test(`a chat stays where it was rea
       assert(read.below > 1000, 'The chat is still at its end');
       for (const open of [true, false, true, false]) {
         await turnCard(page, open);
-        if (await page.locator('[data-message-scroll]').isVisible()) assert.equal((await chatPlace(page, read.id)).offset, read.offset, 'The message that was read moves');
+        assert.equal((await chatPlace(page, read.id)).offset, read.offset, 'The message that was read moves');
       }
     } finally { await page.close(); }
   }
@@ -1088,27 +1158,21 @@ for (const mode of ['light', 'dark']) for (const [width, scale] of [[1440, 1], [
   });
 }
 
-test('Dashboard status labels stay centered beside a fixed dot', async () => {
+test('a new status in the Dashboard rows moves nothing beside it', async () => {
   const page = await browser.newPage({ reducedMotion: 'reduce' });
   try {
     await page.goto(harness.base + '?workspace=home&state=populated');
-    const pill = page.locator('.onboarding-pill').last();
-    const dot = pill.locator('.onboarding-tone-dot');
-    await dot.waitFor();
+    const row = page.getByRole('region', { name: 'Browser extension', exact: true });
+    await row.getByText('Catching up', { exact: true }).waitFor();
     await page.evaluate(() => document.fonts.ready);
-    const before = await dot.boundingBox();
-    await page.evaluate(() => window.__workspaceFixture.browser({ capture: 'off' }));
-    const label = pill.getByText('Off', { exact: true });
-    await label.waitFor();
-    const offset = await label.evaluate(node => {
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const text = range.getBoundingClientRect();
-      const column = node.parentElement.firstElementChild.getBoundingClientRect();
-      return (text.left + text.right - column.left - column.right) / 2;
-    });
-    assert(Math.abs(offset) <= 0.5, 'Off must be centered in the label column');
-    assert.equal((await dot.boundingBox()).x, before.x);
+    const places = () => row.evaluate(node => [node, ...node.querySelectorAll('p, a, button')].map(element => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return [x, y, width, height];
+    }));
+    const before = await places();
+    await page.evaluate(() => window.__workspaceFixture.disconnected());
+    await row.getByText('Catching up', { exact: true }).waitFor({ state: 'detached' });
+    assert.deepEqual(await places(), before);
   } finally { await page.close(); }
 });
 
@@ -1558,7 +1622,7 @@ for (const workspace of ['home', 'inbox', 'settings']) {
 }
 
 for (const workspace of ['inbox', 'settings', 'home']) {
-  for (const width of [390, 1200]) test('inline interruption on ' + workspace + ' at ' + width, async () => {
+  for (const width of [390, 1200]) test('only the header names a lost connection on ' + workspace + ' at ' + width, async () => {
     const page = await browser.newPage({ viewport: { width, height: 844 } });
     try {
       await page.goto(harness.base + '?workspace=' + workspace + '&state=populated');
@@ -1572,9 +1636,10 @@ for (const workspace of ['inbox', 'settings', 'home']) {
       await page.evaluate(() => window.__workspaceFixture.disconnected());
       await page.clock.fastForward(3100);
       await settle(page);
-      const note = await page.getByText('Connection interrupted', { exact: true }).boundingBox();
-      const title = await page.locator('main h1').boundingBox();
-      assert(note.y >= title.y + title.height - 1 && note.y + note.height <= start.y + 1);
+      const status = page.locator('[data-reserved-region="freshness-status"]:visible button');
+      assert.equal(await status.getAttribute('data-tone'), 'attention');
+      assert.match(await status.getAttribute('aria-label'), /^Status: Reconnecting/);
+      assert.equal(await page.locator('main').getByText(/reconnecting|interrupted/i).count(), 0);
       assert.deepEqual(await next.boundingBox(), start);
     } finally { await page.close(); }
   });

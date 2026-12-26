@@ -365,7 +365,7 @@ for (const scale of [1, 2]) test(`processing feedback stays stable through disco
       const { bridgeTransportStore } = await import('/src/store/transportStore.ts');
       bridgeTransportStore.markDisconnected();
     });
-    await page.locator('[data-journey-state="desktop.extension_pairing"]').getByText('Checking…', { exact: true }).waitFor();
+    await page.locator('[data-journey-state="desktop.extension_pairing"] [data-settings-status]').waitFor({ state: 'detached' });
     await settleNativeWatcher(page);
     const report = await passiveReport(page);
     const containmentIds = new Set(await page.locator('#text-analysis [data-reserved-region], [data-reserved-region="settings-vault"], [data-reserved-region="settings-vault"] [data-reserved-region]')

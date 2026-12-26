@@ -86,7 +86,7 @@ describe('theme token generation', () => {
     expect(typography.passkeyTitle.fontFamily).toBe(brandTypography.fontFamily);
     expect(typography.passkeyTitle).not.toHaveProperty('fontVariantNumeric');
     expect(typography.passkeyTitle.lineHeight).toBe(1.25);
-    for (const role of ['kpi', 'metric', 'insight', 'numericCaption', 'numericBody'] as const) {
+    for (const role of ['kpi', 'metric', 'numericCaption', 'numericBody'] as const) {
       expect(typography[role].fontFamily).toBe(brandTypography.displayNumeric);
       expect(typography[role].fontVariantNumeric).toBe('tabular-nums');
     }

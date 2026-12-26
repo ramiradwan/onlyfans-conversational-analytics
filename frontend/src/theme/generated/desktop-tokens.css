@@ -88,6 +88,7 @@
   --dipsy-intent-action-secondary-dark: oklch(21.9569% 0.00360 164.71);
   --dipsy-intent-action-secondary-light: oklch(96.1577% 0.00574 84.57);
   --dipsy-intent-action-secondary-main: oklch(49.1619% 0.00685 153.64);
+  --dipsy-intent-action-state-current: oklch(90.2158% 0.02295 183.13);
   --dipsy-intent-action-state-disabled: oklch(21.9569% 0.00360 164.71 / 0.30);
   --dipsy-intent-action-state-focus: oklch(21.9569% 0.00360 164.71 / 0.06);
   --dipsy-intent-action-state-hover: oklch(21.9569% 0.00360 164.71 / 0.06);
@@ -98,7 +99,6 @@
   --dipsy-intent-brand-dark: oklch(46.7674% 0.20489 275.95);
   --dipsy-intent-brand-light: oklch(68.2072% 0.17271 282.31);
   --dipsy-intent-brand-main: oklch(55.5912% 0.22480 277.32);
-  --dipsy-intent-chart-area: oklch(95.0072% 0.01094 182.87);
   --dipsy-intent-chart-baseline: oklch(52.9987% 0.00786 145.46);
   --dipsy-intent-chart-categorical1: oklch(61.1455% 0.10629 211.41);
   --dipsy-intent-chart-categorical2: oklch(52.8516% 0.17984 142.50);
@@ -113,7 +113,6 @@
   --dipsy-intent-chart-neutral: oklch(55.1753% 0.01609 155.30);
   --dipsy-intent-chart-opportunity: oklch(52.3257% 0.08827 186.65);
   --dipsy-intent-chart-positive: oklch(52.8516% 0.17984 142.50);
-  --dipsy-intent-chart-sentiment: oklch(52.3257% 0.08827 186.65);
   --dipsy-intent-chart-unknown: oklch(40.9284% 0.18096 265.79);
   --dipsy-intent-chart-volume: oklch(52.3257% 0.08827 186.65);
   --dipsy-intent-communication-incoming-border: oklch(86.8321% 0.01343 82.40);
@@ -234,6 +233,7 @@
   --dipsy-intent-action-secondary-dark: oklch(71.2460% 0.01862 158.93);
   --dipsy-intent-action-secondary-light: oklch(96.7794% 0.00449 134.85);
   --dipsy-intent-action-secondary-main: oklch(81.7817% 0.01289 156.94);
+  --dipsy-intent-action-state-current: oklch(30.4536% 0.03004 181.98);
   --dipsy-intent-action-state-disabled: oklch(100.0000% 0.00000 0.00 / 0.30);
   --dipsy-intent-action-state-focus: oklch(96.7794% 0.00449 134.85 / 0.07);
   --dipsy-intent-action-state-hover: oklch(96.7794% 0.00449 134.85 / 0.07);
@@ -244,7 +244,6 @@
   --dipsy-intent-brand-dark: oklch(55.5912% 0.22480 277.32);
   --dipsy-intent-brand-light: oklch(74.5658% 0.13200 282.31);
   --dipsy-intent-brand-main: oklch(68.2072% 0.17271 282.31);
-  --dipsy-intent-chart-area: oklch(30.4536% 0.03004 181.98);
   --dipsy-intent-chart-baseline: oklch(71.2460% 0.01862 158.93);
   --dipsy-intent-chart-categorical1: oklch(67.9613% 0.11788 210.83);
   --dipsy-intent-chart-categorical2: oklch(52.8516% 0.17984 142.50);
@@ -259,7 +258,6 @@
   --dipsy-intent-chart-neutral: oklch(75.7108% 0.01924 155.69);
   --dipsy-intent-chart-opportunity: oklch(75.5245% 0.06228 181.42);
   --dipsy-intent-chart-positive: oklch(63.7937% 0.10617 147.12);
-  --dipsy-intent-chart-sentiment: oklch(75.5245% 0.06228 181.42);
   --dipsy-intent-chart-unknown: oklch(65.0568% 0.16930 280.23);
   --dipsy-intent-chart-volume: oklch(75.5245% 0.06228 181.42);
   --dipsy-intent-communication-incoming-border: oklch(47.9449% 0.02524 157.88);
@@ -381,6 +379,7 @@
     --dipsy-intent-action-secondary-dark: oklch(71.2460% 0.01862 158.93);
     --dipsy-intent-action-secondary-light: oklch(96.7794% 0.00449 134.85);
     --dipsy-intent-action-secondary-main: oklch(81.7817% 0.01289 156.94);
+    --dipsy-intent-action-state-current: oklch(30.4536% 0.03004 181.98);
     --dipsy-intent-action-state-disabled: oklch(100.0000% 0.00000 0.00 / 0.30);
     --dipsy-intent-action-state-focus: oklch(96.7794% 0.00449 134.85 / 0.07);
     --dipsy-intent-action-state-hover: oklch(96.7794% 0.00449 134.85 / 0.07);
@@ -391,7 +390,6 @@
     --dipsy-intent-brand-dark: oklch(55.5912% 0.22480 277.32);
     --dipsy-intent-brand-light: oklch(74.5658% 0.13200 282.31);
     --dipsy-intent-brand-main: oklch(68.2072% 0.17271 282.31);
-    --dipsy-intent-chart-area: oklch(30.4536% 0.03004 181.98);
     --dipsy-intent-chart-baseline: oklch(71.2460% 0.01862 158.93);
     --dipsy-intent-chart-categorical1: oklch(67.9613% 0.11788 210.83);
     --dipsy-intent-chart-categorical2: oklch(52.8516% 0.17984 142.50);
@@ -406,7 +404,6 @@
     --dipsy-intent-chart-neutral: oklch(75.7108% 0.01924 155.69);
     --dipsy-intent-chart-opportunity: oklch(75.5245% 0.06228 181.42);
     --dipsy-intent-chart-positive: oklch(63.7937% 0.10617 147.12);
-    --dipsy-intent-chart-sentiment: oklch(75.5245% 0.06228 181.42);
     --dipsy-intent-chart-unknown: oklch(65.0568% 0.16930 280.23);
     --dipsy-intent-chart-volume: oklch(75.5245% 0.06228 181.42);
     --dipsy-intent-communication-incoming-border: oklch(47.9449% 0.02524 157.88);

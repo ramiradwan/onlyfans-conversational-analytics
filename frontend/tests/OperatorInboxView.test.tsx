@@ -12,6 +12,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
+  AgentStatePayload,
   AnalyticsMetric,
   ConversationCoverage,
   ConversationSummary,
@@ -20,6 +21,7 @@ import type {
   Removals,
   StateSnapshotPayload,
 } from '../src/protocol';
+import { getStatusPresentation } from '../src/layouts/AppAppBar';
 import type { MessageApi } from '../src/services/messageApi';
 import { acceptList, acceptReadiness, connectionLost, recheck, startReadiness } from '../src/services/startupReadiness';
 import { startWith } from './programFixture';
@@ -45,6 +47,12 @@ const inboxGrid = () => document.querySelector('[data-reserved-region="chat-list
 /** The names of the columns that have room, and the one the card stands in. */
 const columns = () => getComputedStyle(inboxGrid()).gridTemplateColumns.match(/\w+(?=\])/g);
 const cardStyle = () => getComputedStyle(document.querySelector('[data-reserved-region="inbox-insights"]')!);
+/** How many rows share the height: the messages alone, or the messages and the card. */
+const rowsIn = (grid: Element) => getComputedStyle(grid).gridTemplateRows.match(/1fr/g)?.length;
+const rows = () => {
+  const { parentElement: detail } = document.querySelector('[data-reserved-region="message-stream"]')!;
+  return rowsIn(getComputedStyle(detail!).display === 'contents' ? detail!.parentElement! : detail!);
+};
 
 const PARTIAL_COVERAGE: ConversationCoverage = {
   status: 'partial',
@@ -216,17 +224,17 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('OperatorInboxView summary and REST-page integration', () => {
-  it('shows only the connection issue when the initial inbox read fails', () => {
+  it('shows one card with what is missing and what happens when the initial inbox read fails', () => {
     const store = createBridgeTransportStore();
     store.bindAccount(ACCOUNT_ID);
     store.setConnection('error');
     renderInbox(store, apiFor({}));
-    expect(screen.getByRole('alert').textContent).toContain('Conversations didn’t load.');
+    expect(screen.getByRole('alert').textContent).toContain('The app tries to reconnect automatically.');
+    expect(screen.getAllByText('Conversations didn’t load.')).toEqual([within(screen.getByRole('alert')).getByRole('heading')]);
     expect(screen.queryByRole('status', { name: 'Loading conversations' })).toBeNull();
     expect(screen.queryByText('Loading messages…')).toBeNull();
     expect(screen.queryByText('No conversations to show')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /Inbox details/i }));
-    expect(screen.getByRole('dialog').textContent).toContain('connection');
+    expect(screen.queryByRole('button')).toBeNull();
   });
 
   it.each(['resync', 'empty', 'setup', 'terminal'])('prioritizes an unavailable inbox over %s', mode => {
@@ -420,13 +428,77 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     act(() => store.markDisconnected());
 
     expect(screen.queryByText('Updates paused')).toBeNull();
-    expect(screen.queryByText('Connection interrupted')).toBeNull();
     expect(screen.getByText('Still visible')).toBeTruthy();
     await waitFor(() => expect(store.getState().liveFreshness.status).toBe('delayed'));
   });
 });
 
+describe('OperatorInboxView of an account without conversations', () => {
+  const collecting = { capture: 'active' as const, site_access: 'granted' as const, history_permission: 'missing' as const,
+    legal_review_required: false, reported_at: AS_OF };
+
+  function show({ projection = {}, agent = {} }: {
+    projection?: Partial<StateSnapshotPayload['projection']>;
+    agent?: Partial<AgentStatePayload> | null;
+  } = {}) {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.setConnection('connected');
+    store.applySnapshot({ ...snapshot([], 0),
+      coverage: { ...snapshot([]).coverage, status: 'unknown', phase: 'not_started', generation_id: null, reason: null },
+      projection: { status: 'current', canonical_revision: 0, projected_revision: 0, projected_at: null, reason: null, ...projection } });
+    if (agent) store.setAgent({ creator_account_id: ACCOUNT_ID, status: 'connected', agent_installation_id: 'installation',
+      connection_id: 'connection', required_config_revision: 'config-1', applied_config_revision: 'config-1',
+      required_history_settings_revision: 0, applied_history_settings_revision: 0, last_heartbeat_at: AS_OF, degraded_reason: null,
+      browser: collecting, ...agent });
+    renderInbox(store, apiFor({}));
+    expect(screen.queryByRole('alert')).toBeNull();
+    return screen.queryAllByRole('heading').map(({ textContent }) => textContent);
+  }
+
+  it('waits for messages once the extension collects them', () => {
+    expect(show()).toEqual(['Inbox', 'Waiting for messages']);
+    expect(screen.getByText('Conversations will appear when the app receives messages.')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it('leaves the reason to the header while collection needs consent', () => {
+    expect(show({ agent: { browser: { ...collecting, legal_review_required: true } } })).toEqual(['Inbox', 'No messages to show yet']);
+    expect(screen.queryByText(/will appear when/)).toBeNull();
+  });
+
+  it('leads to the browser extension while none is connected', () => {
+    expect(show({ agent: { status: 'disconnected', connection_id: null, browser: null } }))
+      .toEqual(['Inbox', 'Set up your browser to see your conversations']);
+    expect(screen.getByRole('link', { name: 'Continue in browser' }).getAttribute('href')).toBe('/settings#browser-extension');
+  });
+
+  it('claims nothing about an extension it has not heard of', () => {
+    expect(show({ agent: null })).toEqual(['Inbox']);
+  });
+
+  it('loads while the first records are being prepared', () => {
+    show({ projection: { status: 'pending', canonical_revision: 3, reason: 'projection_missing' } });
+    expect(screen.getByRole('status', { name: 'Loading conversations' })).toBeTruthy();
+    expect(screen.queryByText(/Waiting for messages|No messages to show yet/)).toBeNull();
+  });
+});
+
 describe('OperatorInboxView projection reason presentation', () => {
+  /** An extension and a check that leave only the projection to say whether the messages are current. */
+  function observed(store: ReturnType<typeof createBridgeTransportStore>, from: StateSnapshotPayload): StateSnapshotPayload {
+    store.setConnection('connected');
+    store.setAgent({ creator_account_id: ACCOUNT_ID, status: 'connected', agent_installation_id: 'installation', connection_id: 'connection',
+      required_config_revision: 'config-8', applied_config_revision: 'config-8',
+      required_history_settings_revision: 12, applied_history_settings_revision: 12, last_heartbeat_at: AS_OF, degraded_reason: null,
+      browser: { capture: 'active', site_access: 'granted', history_permission: 'granted', legal_review_required: false } });
+    return { ...from,
+      live_freshness: { ...from.live_freshness, expires_at: new Date(Date.now() + 60_000).toISOString() },
+      catchup_freshness: { status: 'current', gap_epoch: 1, check_id: null, evaluated_at: AS_OF, reason: null, uncertain_since: null,
+        last_closed_at: AS_OF, observing_since: AS_OF } };
+  }
+  const catchingUp = { label: 'Catching up', detail: 'New messages appear here as the app catches up.' };
+
   it.each([
     'projection_missing',
     'projection_activation_pending',
@@ -511,28 +583,29 @@ describe('OperatorInboxView projection reason presentation', () => {
     (status) => {
       const store = createBridgeTransportStore();
       store.bindAccount(ACCOUNT_ID);
-      const ready = snapshot([]);
+      const ready = observed(store, snapshot([]));
+      ready.coverage = { ...ready.coverage, status: 'complete', phase: 'complete' };
+      store.applySnapshot(ready);
+      expect(getStatusPresentation(store.getState()).label).toBe('Up to date');
       store.applySnapshot({
         ...ready,
-        coverage: { ...ready.coverage, status: 'complete', phase: 'complete' },
         projection: { ...ready.projection, status, projected_revision: 6, reason: 'projection_lag' },
       });
       renderInbox(store, apiFor({}));
 
-      expect(screen.getByText('Catching up').closest('[role="status"]')?.textContent).toBe(
-        'Catching up',
-      );
+      expect(getStatusPresentation(store.getState())).toMatchObject(catchingUp);
       expect(screen.getByText('No conversations to show')).toBeTruthy();
+      expect(screen.queryByText(/Catching up|Showing your last/)).toBeNull();
     },
   );
 
   it.each(['pending', 'degraded'] as const)(
-    'describes the actual retained conversation for a %s projection without claiming an update is running',
+    'keeps the retained conversation for a %s projection, and only the header says that the app catches up',
     async (status) => {
       const store = createBridgeTransportStore();
       store.bindAccount(ACCOUNT_ID);
       const preview = message('pending-preview', 'Pending preview', AS_OF);
-      const ready = snapshot([conversation('pending', 'Pending Fan', AS_OF, preview)]);
+      const ready = observed(store, snapshot([conversation('pending', 'Pending Fan', AS_OF, preview)]));
       ready.coverage = {
         ...ready.coverage, status: 'complete', phase: 'complete', complete_conversations: 1,
         complete_as_of: AS_OF, reason: null,
@@ -543,15 +616,14 @@ describe('OperatorInboxView projection reason presentation', () => {
       });
       renderInbox(store, messageApi);
       expect(await screen.findByText('Retained conversation body')).toBeTruthy();
+      expect(getStatusPresentation(store.getState()).label).toBe('Up to date');
 
       act(() => store.applySnapshot({
         ...ready,
         projection: { ...ready.projection, status, canonical_revision: 8, reason: 'projection_lag' },
       }));
-      const alert = screen.getByText('Catching up').closest('[role="status"]')!;
-      expect(alert.textContent).toContain('Catching up');
-      expect(alert.textContent).toContain('Showing your last conversations.');
-      expect(alert.textContent).not.toMatch(/being added|updating|will/iu);
+      expect(getStatusPresentation(store.getState())).toMatchObject(catchingUp);
+      expect(screen.queryByText(/Catching up|Showing your last/)).toBeNull();
       expect(screen.getByText('Retained conversation body')).toBeTruthy();
       expect(messageApi.getPage).toHaveBeenCalledTimes(1);
     },
@@ -1428,24 +1500,23 @@ it('has one button for the card where it acts, and hands the focus over', async 
   } finally { f.dispose(); }
 });
 
-it('switches between Messages and Fan on narrow screens without stacking them', async () => {
+it('opens the card below the messages on narrow screens, and hands the focus over', async () => {
   const fixture = await reviewedSubjectsFixture();
   narrowInbox();
   const { answer } = pendingWorkspaceAccess();
   try {
     fixture.renderCheckingAccess();
     fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
-    expect(screen.queryByRole('group', { name: 'Conversation view' })).toBeNull();
+    expect(showCard()).toBeNull();
     await act(async () => answer(true));
-    const fan = screen.getByRole('button', { name: 'Fan' });
-    expect(screen.getByRole('button', { name: 'Messages' }).getAttribute('aria-pressed')).toBe('true');
-    expect(screen.queryByRole('heading', { name: 'What you’ve talked about' })).toBeNull();
-    fireEvent.click(fan);
-    expect(screen.getByRole('heading', { name: 'What you’ve talked about' })).toBeTruthy();
-    expect(document.querySelector('[data-message-scroll]')?.closest('[hidden]')).toBeTruthy();
-    expect([showCard(), hideCard()]).toEqual([null, null]);
-    fireEvent.click(screen.getByRole('button', { name: 'Messages' }));
-    expect(screen.queryByRole('heading', { name: 'What you’ve talked about' })).toBeNull();
+    expect([card(), rows()]).toEqual([null, 1]);
+    fireEvent.click(showCard()!);
+    expect([card() && rows(), cardStyle().gridRow, showCard()]).toEqual([2, '2', null]);
+    expect(document.querySelector('[data-message-scroll]')!.closest('[hidden]')).toBeNull();
+    expect(document.activeElement).toBe(hideCard());
+    fireEvent.click(hideCard()!);
+    expect([card(), rows()]).toEqual([null, 1]);
+    expect(document.activeElement).toBe(showCard());
   } finally { fixture.dispose(); }
 });
 
@@ -1457,7 +1528,7 @@ it.each([false, true])('shows an opened message in its conversation and leads ba
     act(() => { f.store.applyMessagePage(page('alice', items)); });
     if (narrow) {
       fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
-      fireEvent.click(await screen.findByRole('button', { name: 'Fan' }));
+      fireEvent.click(showCard()!);
     }
     await f.open();
     await waitFor(() => expect(f.messages()).toHaveLength(2));
@@ -1467,15 +1538,15 @@ it.each([false, true])('shows an opened message in its conversation and leads ba
     const marks = () => [...document.querySelectorAll('[data-message-scroll] mark')].map(item => item.textContent);
     expect(marks()).toEqual(['Ping']);
     if (narrow) {
-      expect(screen.getByRole('button', { name: 'Messages' }).getAttribute('aria-pressed')).toBe('true');
-      expect(row.closest('[hidden]')).toBeNull();
+      // The chat has the room to itself again.
+      expect([card(), rows()]).toEqual([null, 1]);
       expect(document.activeElement).toBe(row);
     } else expect(f.messages()).toHaveLength(2);
     fireEvent.click(screen.getByRole('button', { name: 'Latest messages' }));
     expect(marks()).toEqual([]);
     if (narrow) {
-      // The subject is still open on the other side.
-      fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
+      // The subject is still open in the card.
+      fireEvent.click(showCard()!);
       expect(await screen.findByRole('button', { name: 'All subjects' })).toBeTruthy();
     }
   } finally { vi.restoreAllMocks(); f.dispose(); }
@@ -1555,7 +1626,7 @@ function windowOf(width: number) {
 }
 function narrowInbox() { windowOf(390); }
 
-it('shows the card in place of the messages, beside the list, where three columns have no room', async () => {
+it('shows the card below the messages, beside the list, where three columns have no room', async () => {
   const f = await openedFixture();
   const resize = windowOf(1167);
   try {
@@ -1564,17 +1635,16 @@ it('shows the card in place of the messages, beside the list, where three column
     const stream = document.querySelector('[data-message-scroll]')!;
     expect(screen.getByRole('list', { name: 'Conversation list' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Back to conversations' })).toBeNull();
-    expect([card(), showCard(), hideCard()]).toEqual([null, null, null]);
-    fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
-    expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat'], 'chat']);
+    expect([card(), rowsIn(inboxGrid())]).toEqual([null, 1]);
+    fireEvent.click(showCard()!);
+    expect([columns(), cardStyle().gridColumn, cardStyle().gridRow, rowsIn(inboxGrid())]).toEqual([['list', 'chat'], 'chat', '2', 2]);
     expect(card()).toBeTruthy();
-    expect(stream.closest('[hidden]')).toBeTruthy();
+    expect(stream.closest('[hidden]')).toBeNull();
     expect(screen.getByRole('list', { name: 'Conversation list' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Messages' }));
+    fireEvent.click(hideCard()!);
     expect(card()).toBeNull();
     resize(1168);
-    expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat', 'card'], 'card']);
-    expect(screen.queryByRole('group', { name: 'Conversation view' })).toBeNull();
+    expect([columns(), cardStyle().gridColumn, rowsIn(inboxGrid())]).toEqual([['list', 'chat', 'card'], 'card', 1]);
     expect(stream.closest('[hidden]')).toBeNull();
     expect(document.querySelector('[data-message-scroll]')).toBe(stream);
   } finally { f.dispose(); }
@@ -1603,23 +1673,20 @@ it('keeps the opened conversation, and the same chat, while the window gets narr
 it.each([[1440, 1167], [1440, 390], [1167, 1440], [1000, 899], [899, 1000], [390, 1440]])('keeps the card, its open subject and the focus from %i to %i px', async (from, to) => {
   const f = await openedFixture();
   const resize = windowOf(from);
-  const named = (name: string) => screen.getByRole('button', { name });
   try {
     cleanup();
     f.render();
     fireEvent.click(listedConversation());
-    if (from < 1168) fireEvent.click(named('Fan'));
+    if (from < 1168) fireEvent.click(showCard()!);
     await f.open();
     expect(await screen.findByText('The later message.')).toBeTruthy();
     const [way, opened, reads] = [f.back(), card(), [f.readSubjects.mock.calls.length, f.readWords.mock.calls.length]];
     resize(to);
-    if (to >= 1168) expect(screen.queryByRole('group', { name: 'Conversation view' })).toBeNull();
-    else if (from >= 1168) {
-      // The switch comes back with the chat in view, and the focus stands on the way to the card.
-      expect([named('Messages').getAttribute('aria-pressed'), card()]).toEqual(['true', null]);
-      expect(document.querySelector('[data-message-scroll]')!.closest('[hidden]')).toBeNull();
-      expect(document.activeElement).toBe(named('Fan'));
-      fireEvent.click(named('Fan'));
+    if (from >= 1168) {
+      // The messages start with the whole height, and the focus stands on the button that opens the card.
+      expect(card()).toBeNull();
+      expect(document.activeElement).toBe(showCard());
+      fireEvent.click(showCard()!);
     }
     expect([card() === opened, f.back() === way, screen.getByRole('heading', { level: 2, name: 'Ping' }).isConnected]).toEqual([true, true, true]);
     if (from < 1168) expect(document.activeElement).toBe(way);
@@ -1627,7 +1694,8 @@ it.each([[1440, 1167], [1440, 390], [1167, 1440], [1000, 899], [899, 1000], [390
     expect([f.readSubjects.mock.calls.length, f.readWords.mock.calls.length]).toEqual(reads);
     if (from < 1168 && to >= 1168) {
       resize(from);
-      expect([named('Messages').getAttribute('aria-pressed'), card()]).toEqual(['true', null]);
+      expect(card()).toBeNull();
+      expect(document.activeElement).toBe(showCard());
     }
   } finally { f.dispose(); }
 });
@@ -1635,20 +1703,19 @@ it.each([[1440, 1167], [1440, 390], [1167, 1440], [1000, 899], [899, 1000], [390
 it('starts a new reading of the card after the way back to the list, and reads nothing for a card that was not shown', async () => {
   const f = await openedFixture();
   narrowInbox();
-  const fan = () => screen.getByRole('button', { name: 'Fan' });
   try {
     cleanup();
     f.readSubjects.mockClear();
     f.render();
     fireEvent.click(listedConversation());
     expect(f.readSubjects).not.toHaveBeenCalled();
-    fireEvent.click(fan());
+    fireEvent.click(showCard()!);
     await f.open();
     fireEvent.click(screen.getByRole('button', { name: 'Back to conversations' }));
     expect(document.activeElement).toBe(listedConversation());
     fireEvent.click(listedConversation());
-    expect(fan().getAttribute('aria-pressed')).toBe('false');
-    fireEvent.click(fan());
+    expect(card()).toBeNull();
+    fireEvent.click(showCard()!);
     expect(await findSubject('Ping')).toBeTruthy();
     expect(f.back()).toBeNull();
   } finally { f.dispose(); }
@@ -1657,16 +1724,17 @@ it('starts a new reading of the card after the way back to the list, and reads n
 it.each([
   ['the way back', 390, 1000, 'Back to conversations', () => listedConversation()],
   ['the conversation', 1000, 390, null, () => screen.getByRole('button', { name: 'Back to conversations' })],
-  ['the switch', 1167, 1440, 'Fan', () => hideCard()],
-  ['the button that opens the card', 1440, 1167, 'What you’ve talked about', () => screen.getByRole('button', { name: 'Fan' })],
-] as const)('hands on the focus of %s when a width takes it away', async (_control, from, to, name, next) => {
+  ['the button that opens the card', 1167, 1440, 'What you’ve talked about', () => hideCard()],
+  ['the button that closes the card', 1440, 1167, 'Hide what you’ve talked about', () => showCard()],
+  ['the button of a closed card', 1440, 1167, 'What you’ve talked about', () => showCard()],
+] as const)('hands on the focus of %s when a width takes it away', async (control, from, to, name, next) => {
   const f = await openedFixture();
   const resize = windowOf(from);
   try {
     cleanup();
     f.render();
     fireEvent.click(listedConversation());
-    if (name === 'What you’ve talked about') fireEvent.click(hideCard()!);
+    if (control === 'the button of a closed card') fireEvent.click(hideCard()!);
     (name === null ? listedConversation() : screen.getByRole('button', { name })).focus();
     resize(to);
     expect(next()).toBeTruthy();
@@ -1696,7 +1764,7 @@ it('hides fan rows without moving focus from the back button while reopening', a
     f.analyticsStore.setState({ publication: f.publication });
     f.render();
     fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
-    fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
+    fireEvent.click(showCard()!);
     const pane = (await findSubject('Ping')).closest('[data-reserved-region="conversation-subjects-content"]')!;
     const back = screen.getByRole('button', { name: 'Back to conversations' });
     back.focus();
@@ -1709,23 +1777,24 @@ it('hides fan rows without moving focus from the back button while reopening', a
   } finally { stop(); f.dispose(); }
 });
 
-it('keeps the toggle above the scrolling fan pane', async () => {
+it('gives the messages and the card below them half the height each', async () => {
   const f = await reviewedSubjectsFixture();
   narrowInbox();
   try {
     f.render();
     fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
-    fireEvent.click(screen.getByRole('button', { name: 'Fan' }));
-    const detail = screen.getByRole('button', { name: 'Back to conversations' }).parentElement!;
-    expect(getComputedStyle(detail).gridTemplateRows).toBe('auto auto minmax(0, 1fr)');
-    expect(getComputedStyle(detail.querySelector('[data-reserved-region="message-stream"]')!).gridRow).toBe('-3/-1');
-    expect(cardStyle().gridRow).toBe('-2/-1');
+    const chat = document.querySelector('[data-reserved-region="message-stream"]')!;
+    // The header of the chat leads back, and the page keeps its name for the ear.
+    expect(chat.contains(screen.getByRole('button', { name: 'Back to conversations' }))).toBe(true);
+    expect(screen.getByRole('heading', { level: 1, name: 'Inbox' })).toBeTruthy();
+    fireEvent.click(showCard()!);
+    expect(getComputedStyle(chat.parentElement!).gridTemplateRows).toBe('minmax(0, 1fr) minmax(0, 1fr)');
+    expect([getComputedStyle(chat).gridRow, cardStyle().gridRow]).toEqual(['1', '2']);
     expect(getComputedStyle(card()!).flexGrow).toBe('1');
   } finally { f.dispose(); }
 });
 
-it.each([['Messages', 390], ['Fan', 390], ['selected', 390], ['Messages', 1000], ['selected', 1000]] as const)('returns keyboard focus to the way back or the conversation after a late no with %s at %i px', async (focused, width) => {
-  const selected = focused === 'selected';
+it.each([['closed', 390], ['open', 390], ['closed', 1000], ['open', 1000]] as const)('returns keyboard focus to the way back or the conversation after a late no with a card that is %s at %i px', async (state, width) => {
   const f = await reviewedSubjectsFixture();
   windowOf(width);
   const hint = workspaceHintKey(ACCOUNT_ID);
@@ -1734,16 +1803,13 @@ it.each([['Messages', 390], ['Fan', 390], ['selected', 390], ['Messages', 1000],
   try {
     f.renderCheckingAccess();
     fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
-    const fan = screen.getByRole('button', { name: 'Fan' });
-    (focused === 'Messages' ? screen.getByRole('button', { name: 'Messages' }) : fan).focus();
-    if (selected) fireEvent.click(fan);
-    expect(fan.getAttribute('aria-pressed')).toBe(String(selected));
+    showCard()!.focus();
+    if (state === 'open') fireEvent.click(showCard()!);
+    expect(document.activeElement).toBe(state === 'open' ? hideCard() : showCard());
     await act(async () => answer(false));
-    expect(screen.queryByRole('button', { name: 'Messages' })).toBeNull();
     expect(document.activeElement).toBe(width === 390 ? screen.getByRole('button', { name: 'Back to conversations' })
       : within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
-    expect(screen.queryByRole('button', { name: 'Fan' })).toBeNull();
-    expect(document.querySelector('[data-message-scroll]')?.closest('[hidden]')).toBeNull();
+    expect([card(), showCard(), rows()]).toEqual([null, null, 1]);
   } finally { localStorage.removeItem(hint); f.dispose(); }
 });
 
@@ -1846,10 +1912,33 @@ it.each(['fatal', 'unavailable'])('prioritizes %s over startup and moves focus o
     });
     expect(row.isConnected).toBe(false);
     expect(screen.queryByText('Opening your inbox…')).toBeNull();
-    const details = screen.getByRole('button', { name: 'Inbox details' });
-    expect(document.activeElement).toBe(details);
-    fireEvent.click(details);
-    expect((await screen.findByRole('dialog')).textContent).not.toContain('Conversations didn’t load.');
+    expect(document.activeElement).toBe(screen.getByRole('alert'));
+    expect(screen.getByRole('alert').textContent).toContain(mode === 'fatal' ? 'The connection stopped.' : 'Conversations didn’t load.');
+  } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
+});
+
+it('keeps the open chat under a failed start and returns to its place and focus', async () => {
+  const stop = startWith();
+  try {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.applySnapshot(snapshot([conversation('sample', 'Example', AS_OF, null, 3)]));
+    renderInbox(store, apiFor({ sample: page('sample', [message('one', 'Kept message', AS_OF)]) }), false);
+    const row = await screen.findByRole('button', { name: /Conversation with Example/ });
+    await screen.findByText('Kept message');
+    const reading = document.querySelector<HTMLElement>('[data-reading-viewport]')!;
+    reading.scrollTop = 42;
+    row.focus();
+    act(() => recheck('inbox', 'unavailable'));
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByRole('alert').textContent).toContain('We couldn’t open your inbox');
+    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    expect(screen.queryByRole('button', { name: /Conversation with Example/ })).toBeNull();
+    act(() => stop.push());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(document.activeElement).toBe(row);
+    expect(document.querySelector('[data-reading-viewport]')).toBe(reading);
+    expect(reading.scrollTop).toBe(42);
   } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
 });
 

@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
 
-import { AnalyticsClientError, formatDateLabel, formatDay, lastMonth, rangeDates, type AnalyticsDateRange } from '../src/analytics';
+import { AnalyticsClientError, AnalyticsContractError, fetchAnalyticsUpdate, formatDateLabel, lastMonth, rangeDates, type AnalyticsDateRange } from '../src/analytics';
 import { AnalyticsPresentation } from '../src/components/analytics';
 import type { SystemStatePayload } from '../src/protocol/types';
 import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
@@ -11,7 +11,7 @@ import { createAnalyticsStore } from '../src/store/analyticsStore';
 import { createBridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import { analyticsUpdateFixture } from './analyticsFixture';
-import { PageHeader, pageStatus } from './pageHeader';
+import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
 import { announcements, pass } from './renewal';
 
 const TODAY = '2026-06-30';
@@ -82,7 +82,7 @@ function service(messages: string[]) {
 function Page() {
   const state = useStore(store);
   return <><PageHeader /><AnalyticsPresentation state={state.state} dateRange={state.dateRange} diskFull={state.diskFull}
-    onDateRangeChange={(range) => void state.actions.setDateRange(range)} /></>;
+    onDateRangeChange={(range) => void state.actions.setDateRange(range)} onRetry={() => void state.actions.refresh()} /></>;
 }
 
 async function open(world: Service) {
@@ -115,8 +115,8 @@ const coming = ['', '', ''];
 const finished = (days: number) => [expect.stringContaining(String(days)), expect.stringContaining('50'), String(days)];
 const topics = () => screen.queryAllByRole('list', { name: 'Topics' }).map((list) => list.textContent);
 const range = () => screen.getByText('Date range').nextElementSibling!.textContent;
-/** What stands in the place of the newest day's tone. */
-const tone = () => region('Message tone over time').querySelector('.MuiTypography-insight')!.textContent;
+/** What stands in the place of the average tone. */
+const tone = () => region('Message tone over time').querySelector('[data-visual="average-tone"] > p')?.textContent ?? '';
 const marks = () => new Map([...region('Message tone over time').querySelectorAll<HTMLElement>('[data-hit-target]')]
   .map((mark) => [mark.getAttribute('aria-label')!, mark.getAttribute('style')]));
 const extent = () => [...region('Message tone over time').querySelectorAll('[aria-hidden="true"] > .MuiTypography-caption')].map((label) => label.textContent);
@@ -132,7 +132,7 @@ const values = () => new Map<string, unknown>([
   ...marks(), ['first and last day', extent().join()],
   ...replies().flatMap((value, index) => value ? [[`reply ${index}`, value] as const] : []),
   ...topics().map((text) => ['topics', text] as const),
-  ...[...document.querySelectorAll('[data-visual="latest-tone"]')].map((tone) => ['tone', tone.textContent] as const),
+  ...[tone()].filter(Boolean).map((text) => ['tone', text] as const),
 ]);
 
 beforeEach(() => {
@@ -263,7 +263,8 @@ it('opens on all messages when the last 30 days have none, and decides that once
   const newest = formatDateLabel(back(40), 'UTC');
   expect(newest).toContain('21');
   expect(extent()).toEqual([formatDateLabel(back(50), 'UTC'), newest]);
-  expect(region('Message tone over time').querySelector('[data-visual="latest-tone"]')!.textContent).toContain(`${formatDay(back(40))}: Positive`);
+  // The average waits for every day, so it doesn't change with each one that is counted.
+  expect(tone()).toBe('');
   expect([...marks().keys()]).toEqual([expect.stringContaining(newest)]);
   fireEvent.click(screen.getByRole('button', { name: 'Table' }));
   expect(within(screen.getByRole('table', { name: 'Message tone over time data' })).getAllByRole('cell')[0].textContent).toBe(newest);
@@ -479,7 +480,8 @@ it('keeps no results of the earlier dates when the chosen ones can’t be read',
   await choose('Last 90 days');
   expect([marks().size, replies(), topics()]).toEqual([0, coming, []]);
   await pass(13_000);
-  expect([pageStatus().label, replies()]).toEqual(['Analytics unavailable', []]);
+  expect([pageStatus(), replies()]).toEqual([emptyHeader, []]);
+  expect(screen.getByRole('alert').textContent).toBe('Analytics couldn’t loadThe app keeps trying.');
 });
 
 it('doesn’t promise another try when there is none', async () => {
@@ -493,6 +495,33 @@ it('doesn’t promise another try when there is none', async () => {
   const reads = world.read.mock.calls.length;
   await pass(120_000);
   expect(world.read).toHaveBeenCalledTimes(reads);
+});
+
+it.each([
+  ['a refusal', 403, 'This account can’t view these analytics.'],
+  ['a service that can’t answer', 503, 'The app keeps trying.'],
+])('offers no button for %s', async (_, status, sentence) => {
+  const world = service(daysBack(40));
+  world.read.mockImplementation(() => fetchAnalyticsUpdate({ fetcher: async () => new Response(null, { status }) }));
+  await open(world);
+  await pass(13_000);
+  expect(screen.getByRole('alert').textContent).toBe('Analytics couldn’t load' + sentence);
+});
+
+it('offers another try when an answer couldn’t be read', async () => {
+  const world = service(daysBack(40));
+  const answer = world.read.getMockImplementation()!;
+  world.read.mockRejectedValue(new AnalyticsContractError());
+  await open(world);
+  expect(screen.getByRole('alert').textContent).toBe('Analytics couldn’t loadTry again');
+  const reads = world.read.mock.calls.length;
+  await pass(60_000);
+  expect(world.read).toHaveBeenCalledTimes(reads);
+  world.read.mockImplementation(answer);
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  await pass(0);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(world.read.mock.calls.length).toBeGreaterThan(reads);
 });
 
 it('decides the opening dates again for another account', async () => {

@@ -315,6 +315,20 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('heading', { name: 'No messages to show yet' })).toBeNull();
   });
 
+  it('waits for messages of a connected account that has none', async () => {
+    const payload = { ...snapshot({ viewRevision: 0, analyticsView: analytics([null, null, null, null], 'synced_subset', 0),
+      coverage: { ...COMPLETE_COVERAGE, status: 'unknown', phase: 'not_started', complete_as_of: null } }), conversations: [],
+    projection: { status: 'current' as const, canonical_revision: 0, projected_revision: 0, projected_at: null, reason: null } };
+    const store = readyStore(payload);
+    store.setAgent({ ...store.getState().agent!, browser: COLLECTION_ON });
+    store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'realtime', readiness: 'degraded', updated_at: AS_OF, detail: null });
+    useUserStore.getState().actions.setUserRole(null);
+    await renderDashboard(store);
+    expect(screen.getByRole('heading', { name: 'Waiting for messages' })).toBeTruthy();
+    expect(screen.queryByText(/Numbers unavailable|Waiting for numbers/)).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
+  });
+
   it('does not use complete empty counts when live freshness is delayed', async () => {
     const payload = snapshot({ analyticsView: analytics([0, 0, 0, 0]) });
     const store = readyStore({ ...payload, conversations: [], live_freshness: { ...payload.live_freshness, status: 'delayed' } });
@@ -355,7 +369,8 @@ describe('CreatorDashboardView', () => {
     await act(async () => { fireEvent.click(review); fireEvent.click(review); });
     expect(api.open).toHaveBeenCalledExactlyOnceWith('setup', expect.any(AbortSignal));
     expect(api.setCapture).not.toHaveBeenCalled();
-    expect(screen.getByRole('heading', { name: 'Paused by you' })).toBeTruthy();
+    // The header says who paused it.
+    expect(within(screen.getByRole('region', { name: 'Browser extension' })).getByText('Paused')).toBeTruthy();
   });
 
   it('reports a browser launch failure only after an undelivered review action', async () => {
@@ -835,11 +850,24 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByText('History 100% synced')).toBeNull();
   });
 
-  it('shows the saved chat count after history completes', async () => {
+  it('says the number of chats once when all of them are saved', async () => {
     await renderDashboard(readyStore());
-    expect(overview().getByText('History saved for 1 chat')).toBeTruthy();
+    expect(overview().queryByText(/History saved/)).toBeNull();
     expect(overview().queryByRole('progressbar')).toBeNull();
   });
+
+  it('keeps the place of the progress when the last chat is saved', async () => {
+    const coverage: HistoricalCoverage = { ...COMPLETE_COVERAGE, status: 'partial', phase: 'backfilling',
+      discovered_conversations: 4, complete_conversations: 2, complete_as_of: null };
+    const store = readyStore(snapshot({ analyticsView: analytics([1, 1, 1, 0], 'synced_subset'), coverage }));
+    await renderDashboard(store);
+    const place = overview().getByRole('progressbar').parentElement!;
+    await act(async () => store.applySnapshot(snapshot({ coverage: COMPLETE_COVERAGE, viewRevision: 2 })));
+    expect(place.isConnected).toBe(true);
+    expect(getComputedStyle(place).visibility).toBe('hidden');
+    expect(place.textContent).toBe('');
+  });
+
   it('shows available metrics while setup readiness remains unknown', () => {
     const api = readinessSource(null);
     mountDashboard(readyStore(), api);

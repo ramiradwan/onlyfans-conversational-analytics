@@ -12,7 +12,7 @@ import { useQuietReturn, useRenewedSource, useReportReset, useResultLayout } fro
 import type { ReportModelProgress } from '../../services/nlpDependenciesApi';
 import { quoteFailure } from '../../services/questionApi';
 import { analyticsStoreActions } from '../../store/analyticsStore';
-import { StartupStatus } from '../ui/StartupStatus';
+import { StartupState } from '../ui/StateCard';
 
 type Props = { account: string; scope: string; profile: string; files: ReportModelProgress;
   client: RecurringMentionsClient; checkAccess: () => void;
@@ -90,7 +90,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
   const live = useQuietReturn(renewing, status);
 
   return <Box id="recurring-report" ref={focus} tabIndex={-1} sx={{ width: '100%', maxWidth: 840, mx: 'auto', minWidth: 0, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
-    {startup && !showReport && !showSaved && <StartupStatus message={startup} sx={{ gridArea: '1 / 1' }} />}
+    {startup && !showReport && !showSaved && <Box sx={{ gridArea: '1 / 1' }}><StartupState message={startup} /></Box>}
     {showReport ? <Stack spacing={1}>
       <Stack direction="row" sx={{ visibility: startup ? 'hidden' : undefined, alignItems: 'center', justifyContent: 'space-between', gap: 1, minHeight: 64 }}>
         <Typography role="status" aria-live={live}>{renewing ? null : status}</Typography>

@@ -183,7 +183,7 @@ describe('AppBar freshness authority', () => {
     expect(screen.queryByRole('dialog', { name: 'Status details' })).toBeNull();
     expect(screen.queryByRole('button', { name: /Status/ })).toBeNull();
     expect([...document.querySelectorAll('[data-reserved-region="freshness-status"]')]).toEqual(places);
-    expect(places.map(place => getComputedStyle(place).visibility)).toEqual(['hidden', 'hidden']);
+    expect(places.map(place => getComputedStyle(place.firstElementChild!).visibility)).toEqual(['hidden', 'hidden']);
   });
 
   it('reports fatal protocol errors without exposing internal details', () => {

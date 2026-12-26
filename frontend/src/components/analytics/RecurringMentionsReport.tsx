@@ -15,7 +15,8 @@ import { useAnalyticsStore } from '../../store/analyticsStore';
 import { Panel, SectionHeader } from '../ui';
 import { ReservedNotice } from '../ui/ReservedRegion';
 import { ResultSlot } from '../ui/ResultSlot';
-import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
+import { WaitingWords } from '../ui/StartupStatus';
+import { StartupState } from '../ui/StateCard';
 
 const pageSize = 20;
 const number = new Intl.NumberFormat();
@@ -214,9 +215,9 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     finally { if (exportController.current === controller) exportController.current = null; }
   }
   return <Panel component="section" aria-label="Saved recurring mentions">
-    <SectionHeader title="Saved report" summary="Phrases at least two fans used." />
+    <SectionHeader title="Saved report" />
     <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
-      {startup && <StartupStatus message={startup} sx={{ gridArea: '1 / 1' }} />}
+      {startup && <Box sx={{ gridArea: '1 / 1' }}><StartupState message={startup} /></Box>}
       <Box sx={{ gridArea: '1 / 1', visibility: startup ? 'hidden' : undefined }}>
       <WaitingWords renewing={renewing}>Finding phrases…</WaitingWords>
       <ResultSlot empty={renewing}><Stack spacing={2} sx={{ fontVariantNumeric: 'tabular-nums' }}>

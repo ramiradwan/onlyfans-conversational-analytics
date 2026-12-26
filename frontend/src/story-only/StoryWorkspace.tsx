@@ -84,13 +84,13 @@ export const dashboardContinuationOptions: readonly { key: DashboardContinuation
 const ACCOUNT = 'story-only-account';
 const AS_OF = '2026-06-30T12:00:00.000Z';
 
-function metric(value: number, partial: boolean): AnalyticsMetric {
+function metric(value: number | null, partial: boolean): AnalyticsMetric {
   return {
     value,
     basis: partial ? 'synced_subset' : 'complete',
     observed_range: { start: '2026-01-04T09:00:00.000Z', end: AS_OF },
     complete_range: partial ? null : { start: '2026-01-04T09:00:00.000Z', end: AS_OF },
-    sample_size: value,
+    sample_size: value ?? 0,
     as_of: AS_OF,
     projection_revision: 42,
   };
@@ -213,12 +213,14 @@ function continuationSnapshot(state: DashboardContinuationState): StateSnapshotP
     inbound_messages: metric(0, true),
     outbound_messages: metric(0, true),
   };
+  const none = metric(null, true);
   switch (state) {
     case 'waiting-for-messages':
       return {
         ...base,
         conversations: [],
-        analytics: zeroPartial,
+        analytics: { total_conversations: none, total_messages: none, inbound_messages: none, outbound_messages: none },
+        projection: { status: 'current', canonical_revision: 0, projected_revision: 0, projected_at: null, reason: null },
         coverage: {
           status: 'unknown',
           phase: 'not_started',
@@ -808,12 +810,15 @@ export function StoryWorkspace({
   const [revision, setRevision] = useState(0);
   const [settingsRevision, setSettingsRevision] = useState(0);
   const [driver] = useState(() => {
-    if (workspace === 'dashboard-continuation') {
+    if (continuation || workspace === 'dashboard-continuation') {
       const target = continuation ?? 'waiting-for-messages';
       seedContinuationStores(target);
       return createDriver(journey, target);
     }
     seedStores(workspace === 'analytics' ? 'populated' : journey);
+    if (workspace === 'inbox' && journey === 'fresh') {
+      bridgeTransportStore.setAgent({ ...connectedAgent, status: 'disconnected', connection_id: null, browser: null });
+    }
     return createDriver(journey, undefined, workspace);
   });
   useEffect(() => {

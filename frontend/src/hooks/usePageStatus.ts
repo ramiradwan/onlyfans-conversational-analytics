@@ -11,19 +11,22 @@ export interface PageStatus {
   waiting: boolean;
 }
 
+/** Leaves the header without a status, because the page itself says what is wrong. */
+export const quiet: PageStatus = { label: '', sentence: '', waiting: true };
+
 const open = createStore<FreshnessPresentation | null>(() => null);
-const nothing: PageStatus = { label: '', sentence: '', waiting: false };
 
 /** The status of the page that is open. The header shows it before the status of the messages. */
 export const useShownPageStatus = () => useStore(open);
 
-/** Shows a status of this page in the header until the page closes. */
+/** Shows a status of this page in the header until the page closes. Null leaves the status of the messages there. */
 export function usePageStatus(status: PageStatus | null) {
-  const { label, sentence, waiting } = status ?? nothing;
+  const { label, sentence, waiting } = status ?? quiet;
+  const shown = status !== null;
   useLayoutEffect(() => {
-    if (!label) return;
+    if (!shown) return;
     open.setState({ label, title: label.replace('…', ''), sentence,
       icon: waiting ? 'ring' : 'dot', tone: waiting ? 'unknown' : 'attention' }, true);
     return () => open.setState(null, true);
-  }, [label, sentence, waiting]);
+  }, [shown, label, sentence, waiting]);
 }

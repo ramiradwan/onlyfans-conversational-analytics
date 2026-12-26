@@ -17,7 +17,6 @@ import StorageOutlined from '@mui/icons-material/StorageOutlined';
 import SyncOutlined from '@mui/icons-material/SyncOutlined';
 import SystemUpdateAltOutlined from '@mui/icons-material/SystemUpdateAltOutlined';
 import WebAssetOutlined from '@mui/icons-material/WebAssetOutlined';
-import Box from '@mui/material/Box';
 import SvgIcon from '@mui/material/SvgIcon';
 import Typography from '@mui/material/Typography';
 import { useId, type ReactNode } from 'react';
@@ -47,29 +46,6 @@ const spotIcons = {
 export function OnboardingSpot({ icon }: { icon: keyof typeof spotIcons }) {
   const Icon = spotIcons[icon];
   return <span className="onboarding-spot" aria-hidden="true"><Icon focusable="false" /></span>;
-}
-
-export function OnboardingPill({
-  children, tone = 'neutral', labels,
-}: {
-  children: ReactNode;
-  tone?: 'neutral' | 'progress' | 'error';
-  /** Every label the pill can show. It keeps the width of the widest, so a new label never rewraps its row. */
-  labels?: readonly string[];
-}) {
-  if (!labels?.length) return <span className="onboarding-pill" data-tone={tone}>
-    <span className="onboarding-tone-dot" aria-hidden="true" />
-    <span>{children}</span>
-  </span>;
-  return <span className="onboarding-pill" data-tone={tone}
-    style={{ display: 'inline-grid', gridTemplateColumns: 'auto 1fr' }}>
-    {labels.map((text) => <Box aria-hidden component="span" key={text} sx={{
-      gridArea: '1 / 2', visibility: 'hidden',
-      '&::before': { content: `${JSON.stringify(text)} / ""` },
-    }} />)}
-    <span className="onboarding-tone-dot" aria-hidden="true" style={{ gridArea: '1 / 1' }} />
-    <span key={typeof children === 'string' ? children : undefined} style={{ gridArea: '1 / 2', textAlign: 'center' }}>{children}</span>
-  </span>;
 }
 
 export function OnboardingAction({ children, swap }: { children: ReactNode; swap?: string }) {

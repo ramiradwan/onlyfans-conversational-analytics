@@ -1683,11 +1683,6 @@
           "action": "continue-setup"
         },
         {
-          "to": "desktop.full_analytics_activation",
-          "by": "user",
-          "action": "continue-setup"
-        },
-        {
           "to": "desktop.numbers_ready",
           "by": "system"
         },
@@ -1710,8 +1705,8 @@
         },
         {
           "kind": "unit",
-          "file": "frontend/tests/setupGuidance.test.tsx",
-          "name": "skips the completed connection and keeps history out of required setup"
+          "file": "frontend/tests/OperatorInboxView.test.tsx",
+          "name": "leads to the browser extension while none is connected"
         },
         {
           "kind": "visual",
@@ -2431,7 +2426,7 @@
         {
           "kind": "unit",
           "file": "frontend/tests/ConversationQuestions.test.tsx",
-          "name": "shows presets, dates and disabled pricing without bypassing availability"
+          "name": "shows dates and only the questions that can be asked"
         }
       ]
     },

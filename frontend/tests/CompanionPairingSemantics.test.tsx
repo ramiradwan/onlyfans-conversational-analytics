@@ -7,6 +7,7 @@ import type { CompanionPairingApi, CompanionPairingStatus } from '../src/service
 import { bridgeTransportStore } from '../src/store/transportStore';
 import { useUserStore } from '../src/store/userStore';
 import { theme } from '../src/theme';
+import { EXTENSION_LABELS } from '../src/utils/statusCopy';
 
 const pin: CompanionPairingStatus = {
   pairing_id: 'A'.repeat(43),
@@ -41,7 +42,7 @@ afterEach(() => {
 });
 
 describe('CompanionPairingControls connection semantics', () => {
-  it('separates a durable linked extension from unknown liveness', async () => {
+  it('keeps a linked extension without a status while the app has no connection', async () => {
     render(
       <ThemeProvider theme={theme} defaultMode="light">
         <CompanionPairingControls api={api} />
@@ -49,10 +50,8 @@ describe('CompanionPairingControls connection semantics', () => {
     );
 
     expect(await screen.findByRole('button', { name: 'Browser extension options' })).toBeTruthy();
-    expect(screen.queryByText('Connection interrupted')).toBeNull();
-    expect(screen.queryByText('Connected to this app')).toBeNull();
-    expect(screen.queryByText('Not connected')).toBeNull();
-    expect(screen.getByText('Checking…')).toBeTruthy();
+    expect(document.querySelector('[data-settings-status]')).toBeNull();
+    for (const label of EXTENSION_LABELS) expect(screen.queryByText(label)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Browser extension options' }));
     expect(screen.getByRole('menuitem', { name: 'Disconnect browser extension' })).toBeTruthy();
   });
