@@ -28,6 +28,7 @@ AgentHelloMessage = _message("AgentHelloMessage", "agent.hello", AgentHelloPaylo
 AgentSessionMessage = _message("AgentSessionMessage", "agent.session", AgentSessionPayload)
 BridgeHelloMessage = _message("BridgeHelloMessage", "bridge.hello", BridgeHelloPayload)
 BridgeSessionMessage = _message("BridgeSessionMessage", "bridge.session", BridgeSessionPayload)
+BridgeHeartbeatMessage = _message("BridgeHeartbeatMessage", "bridge.heartbeat", BridgeHeartbeatPayload)
 AgentHeartbeatMessage = _message("AgentHeartbeatMessage", "agent.heartbeat", AgentHeartbeatPayload)
 SyncRequiredMessage = _message("SyncRequiredMessage", "sync.required", SyncRequiredPayload)
 IngestSnapshotMessage = _message("IngestSnapshotMessage", "ingest.snapshot", IngestSnapshotPayload)
@@ -65,7 +66,7 @@ BrainToAgentMessage: TypeAlias = Annotated[Union[
 ], Field(discriminator="type")]
 BridgeToBrainMessage: TypeAlias = Annotated[Union[BridgeHelloMessage, StateResyncMessage, InboxSearchMessage, ReportWatchMessage, ModelWatchMessage], Field(discriminator="type")]
 BrainToBridgeMessage: TypeAlias = Annotated[Union[
-    BridgeSessionMessage, ModelProgressMessage, ReportProgressMessage, InboxResultMessage, StateSnapshotMessage, StateDeltaMessage, PresenceStateMessage,
+    BridgeSessionMessage, BridgeHeartbeatMessage, ModelProgressMessage, ReportProgressMessage, InboxResultMessage, StateSnapshotMessage, StateDeltaMessage, PresenceStateMessage,
     AgentStateMessage, SystemStateMessage, CompanionStateMessage, ProtocolErrorMessage,
 ], Field(discriminator="type")]
 

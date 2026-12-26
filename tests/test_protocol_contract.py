@@ -40,6 +40,7 @@ BRAIN_TO_AGENT = {
 BRIDGE_TO_BRAIN = {"bridge.hello", "state.resync"}
 BRAIN_TO_BRIDGE = {
     "bridge.session",
+    "bridge.heartbeat",
     "state.snapshot",
     "state.delta",
     "presence.state",
@@ -72,7 +73,7 @@ VALID_FIXTURES = sorted(path for path in FIXTURE_ROOT.glob("*.json"))
 
 @pytest.mark.parametrize("fixture", VALID_FIXTURES, ids=lambda path: path.stem)
 def test_every_operation_has_a_valid_golden_fixture(fixture: Path) -> None:
-    assert len(VALID_FIXTURES) == 26
+    assert len(VALID_FIXTURES) == 27
     assert parse_valid_fixture(fixture) is not None
 
 

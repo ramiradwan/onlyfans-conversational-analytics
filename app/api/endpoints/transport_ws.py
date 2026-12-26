@@ -65,13 +65,16 @@ AGENT_TYPES = {
     "config.applied",
     "command.result",
 }
-# A page takes a connection for lost after ten seconds without a message.
+# While the inbox is closed, the session is checked and the state repeated at this interval.
 STATE_REPEAT_SECONDS = 5
+# A page that asks for them gets a sign of life at this interval, and derives from it how long a silence may last.
+BRIDGE_HEARTBEAT_SECONDS = 5
 BRIDGE_TYPES = {"bridge.hello", "state.resync", "inbox.search", "report.watch"}
 KNOWN_SERVER_TYPES = {
     "inbox.result", "report.progress",
     "agent.session",
     "bridge.session",
+    "bridge.heartbeat",
     "sync.required",
     "ingest.ack",
     "ingest.rejected",
@@ -125,6 +128,14 @@ def _classify_validation_error(
 async def _tell_page(websocket: WebSocket, message_type: str, payload: dict[str, Any], correlation_id=None) -> None:
     """Send a frame that needs no open store."""
     await websocket.send_text(frame_text(BRAIN_TO_BRIDGE_ADAPTER, message_type, payload, correlation_id))
+
+
+async def _beat(websocket: WebSocket) -> None:
+    """Show the page that its connection lives. Only the connection itself can hold a beat back."""
+    with suppress(RuntimeError, OSError, WebSocketDisconnect):
+        while True:
+            await asyncio.sleep(BRIDGE_HEARTBEAT_SECONDS)
+            await _tell_page(websocket, "bridge.heartbeat", {})
 
 
 async def _protocol_error(
@@ -776,7 +787,7 @@ async def _await_inbox(websocket: WebSocket, account_id: str, marker: str | None
 async def _bridge_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     binding: BridgeBinding | None = None
-    search = latest = worker = None
+    search = latest = worker = beat = None
     wake = asyncio.Event()
 
     def resume():
@@ -822,7 +833,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                     latest = None
                     wake.clear()
         except Exception as error:
-            await transport_manager.end_desktop_session(binding, 1013, "search", error)
+            await transport_manager.disconnect_bridge(binding.connection_id, "search", error)
         finally:
             search.close()
 
@@ -895,6 +906,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 await websocket.close(code=1008)
                 return
             connection_id = uuid4()
+            beats = "bridge.heartbeat" in hello.payload.capabilities
             await _tell_page(websocket, "bridge.session", {
                 "connection_id": str(connection_id),
                 **({"binding": marker} if marker else {}),
@@ -902,7 +914,10 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 "creator_account_id": account_id,
                 "negotiated_protocol_version": "2",
                 "server_version": settings.version,
+                **({"heartbeat_interval_seconds": BRIDGE_HEARTBEAT_SECONDS} if beats else {}),
             }, hello.message_id)
+            if beats:
+                beat = asyncio.create_task(_beat(websocket))
             await _await_inbox(websocket, account_id, marker if "startup.ready" in hello.payload.capabilities else None,
                                admitted)
         except (AuthenticationError, HTTPException):
@@ -1031,6 +1046,8 @@ async def _bridge_socket(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
+        if beat:
+            beat.cancel()
         if worker:
             latest = None
             wake.set()

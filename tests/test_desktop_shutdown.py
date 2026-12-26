@@ -1,6 +1,7 @@
 """Real HTTP event streams must finish before the owned application drains."""
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import socket
 import threading
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 import uvicorn
+import websockets
 
 from app.onboarding.admission_routes import COOKIE_NAMES, CSRF, GENERATION, ORIGIN, csrf_token
 from app.onboarding.coordinator import CommandRefused
@@ -20,6 +22,7 @@ from app.packaged_transition import SetupRuntimeTransition
 from app.core.bootstrap_status import BootstrapStatus
 from test_desktop_coordinator import command, setup as coordinator_setup
 
+from tests.test_websocket_transport import fixture
 from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat, pytest.mark.serial]
@@ -192,6 +195,49 @@ async def test_real_server_closes_presentation_before_draining_accepted_work(tmp
         server.force_exit = True  # Failure cleanup for this owned test only.
         await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
         await coordinator.stop()
+        listener.close()
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_stops_ends_the_connection_of_every_page():
+    from app import main
+    from app.bootstrap import bridge_store, transport_manager
+
+    transport_manager.reset()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    server = supervised_server(uvicorn.Config(
+        main.app, access_log=False, log_level="critical", lifespan="on"), SimpleNamespace(state=SimpleNamespace()))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    bridge_store.storage_state = lambda: "ready"
+    pages = []
+    try:
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            while not server.started:
+                if serving.done():
+                    await serving
+                await asyncio.sleep(.01)
+            for _ in range(3):
+                pages.append(await websockets.connect(f"ws://127.0.0.1:{port}/ws/bridge", proxy=None))
+                await pages[-1].send(json.dumps(fixture("bridge.hello")))
+                while json.loads(await pages[-1].recv())["type"] != "companion.state":
+                    pass
+            assert len(transport_manager.bridges) == 3
+            server.should_exit = True
+            for page in pages:
+                with pytest.raises(websockets.ConnectionClosed):
+                    while True:
+                        await page.recv()
+            await serving
+        # The page empties itself at this code, which only the server sends.
+        assert [page.close_code for page in pages] == [1012] * 3
+        assert not transport_manager.bridges
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, TEST_WAIT_SECONDS)
+        bridge_store.storage_state = None
+        transport_manager.reset()
         listener.close()
 
 

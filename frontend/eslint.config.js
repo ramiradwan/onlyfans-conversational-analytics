@@ -14,7 +14,7 @@ import importPlugin from "eslint-plugin-import";
 const repeatedTimers = {
   "watchEngine.ts schedule": "The desktop shell runs this download, and it cannot tell the page.",
   "websocketService.ts scheduleReconnect": "Connects again after the connection was lost.",
-  "websocketService.ts arm": "Ends a connection that went silent.",
+  "websocketService.ts heard": "Ends a connection that went silent.",
   "analyticsStore.ts scheduleRefresh": "Collects the changes of a second into one read.",
   "OperatorInboxView.tsx loadPage": "Reads messages again after a failure or a change during the read.",
   "questionStore.ts answer": "Ends the wait for the next result when no change arrives.",

@@ -250,7 +250,7 @@ export interface BridgeHelloPayload {
   auth_ticket: string;
   bridge_session_id: UUID;
   requested_creator_account_id: string;
-  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.lifetime' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads')[];
+  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.heartbeat' | 'bridge.lifetime' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads')[];
   client_version: string;
   last_view_revision: number | null;
 }
@@ -262,6 +262,7 @@ export interface BridgeSessionPayload {
   creator_account_id: string;
   negotiated_protocol_version: ProtocolVersion;
   server_version: string;
+  heartbeat_interval_seconds?: number;
 }
 
 export interface AgentHeartbeatPayload {
@@ -586,6 +587,7 @@ export type AgentHelloMessage = Envelope<'agent.hello', AgentHelloPayload>;
 export type AgentSessionMessage = Envelope<'agent.session', AgentSessionPayload>;
 export type BridgeHelloMessage = Envelope<'bridge.hello', BridgeHelloPayload>;
 export type BridgeSessionMessage = Envelope<'bridge.session', BridgeSessionPayload>;
+export type BridgeHeartbeatMessage = Envelope<'bridge.heartbeat', Record<string, never>>;
 export type AgentHeartbeatMessage = Envelope<'agent.heartbeat', AgentHeartbeatPayload>;
 export type SyncRequiredMessage = Envelope<'sync.required', SyncRequiredPayload>;
 export type IngestSnapshotMessage = Envelope<'ingest.snapshot', IngestSnapshotPayload>;
@@ -621,7 +623,7 @@ export type BridgeToBrainMessage = BridgeHelloMessage | StateResyncMessage |
   Envelope<'report.watch' | 'model.watch', Pick<StateResyncPayload, 'connection_id' | 'bridge_session_id' | 'creator_account_id'> & { active: boolean }> |
   Envelope<'inbox.search',
   Pick<StateResyncPayload, 'connection_id' | 'bridge_session_id' | 'creator_account_id'> & { query: string | null; unread: boolean; after: string | null }>;
-export type BrainToBridgeMessage<Catchup extends boolean = false> = Envelope<'report.progress' | 'model.progress', ReportSample> | Envelope<'inbox.result', InboxResult> | BridgeSessionMessage | StateSnapshotMessage | StateDeltaMessage<Catchup> | PresenceStateMessage | AgentStateMessage | SystemStateMessage | CompanionStateMessage | ProtocolErrorMessage;
+export type BrainToBridgeMessage<Catchup extends boolean = false> = Envelope<'report.progress' | 'model.progress', ReportSample> | Envelope<'inbox.result', InboxResult> | BridgeSessionMessage | BridgeHeartbeatMessage | StateSnapshotMessage | StateDeltaMessage<Catchup> | PresenceStateMessage | AgentStateMessage | SystemStateMessage | CompanionStateMessage | ProtocolErrorMessage;
 
 export interface AgentConfigGetRequest {
   operation: 'agent.config.get';
