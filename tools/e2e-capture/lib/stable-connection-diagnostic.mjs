@@ -74,7 +74,8 @@ export function readSessionFailures(output) {
   return results;
 }
 
-export function createSessionFailureCollector() {
+// Keep the last reports that `read` recognizes in output arriving in arbitrary chunks.
+export function createOutputCollector(read, limit) {
   const reports = [];
   let pending = '', discarding = false;
   return {
@@ -85,8 +86,8 @@ export function createSessionFailureCollector() {
           if (pending.length > 16_384) { pending = ''; discarding = true; }
         }
         if (part.endsWith('\n')) {
-          if (!discarding) reports.push(...readSessionFailures(pending));
-          if (reports.length > 24) reports.splice(0, reports.length - 24);
+          if (!discarding) reports.push(...read(pending));
+          if (reports.length > limit) reports.splice(0, reports.length - limit);
           pending = ''; discarding = false;
         }
       }
@@ -94,6 +95,8 @@ export function createSessionFailureCollector() {
     snapshot() { return structuredClone(reports); },
   };
 }
+
+export const createSessionFailureCollector = () => createOutputCollector(readSessionFailures, 24);
 
 export function buildWorkerRecoveryDiagnostic(extension) {
   const state = extension ?? {};

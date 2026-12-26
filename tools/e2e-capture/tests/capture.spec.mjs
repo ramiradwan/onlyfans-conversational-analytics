@@ -11,7 +11,7 @@ import {
   PROVISIONING_IDENTITY_STORAGE_SCHEMA,
 } from '../../../extension/transport/provisioning-identity.mts';
 import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs';
-import { BOOTSTRAP_CONFIG_REVISION, BRAIN_ORIGIN, BrainProcess, fetchBridgeRoute } from '../lib/brain.mjs';
+import { BOOTSTRAP_CONFIG_REVISION, BRAIN_ORIGIN, BrainProcess, SHORT_AGENT_LEASE, fetchBridgeRoute } from '../lib/brain.mjs';
 import {
   establishBrowserWebAuthnSession,
   readBrainSummary,
@@ -323,6 +323,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
         authDatabasePath,
         ...databasePaths,
         extensionId: actualExtensionId,
+        environmentOverrides: SHORT_AGENT_LEASE,
       });
       await brain.start();
 

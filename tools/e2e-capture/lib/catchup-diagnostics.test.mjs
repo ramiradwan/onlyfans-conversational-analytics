@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { readCatchupMessageIds, withCatchupDiagnostics } from './catchup-diagnostics.mjs';
+import { readCatchupEvents, readCatchupMessageIds, withCatchupDiagnostics } from './catchup-diagnostics.mjs';
 
 const response = (status, body) => ({ status, ok: status === 200, json: async () => body });
 const conflict = () => response(409, { detail: { code: 'cursor_stale' } });
@@ -164,6 +164,26 @@ test('hostile diagnostic values cannot introduce text, paths or extra fields', a
   assert.equal(statusReads, 1); assert.equal(exitReads, 1);
   assert.deepEqual(changing.brain, { child: { state: 'exit_observed', exit_code: 4, signal: null },
     health: { outcome: 'non_2xx', status: 503 } });
+});
+
+test('failed checkpoints list the granted checks and what kept the gap open', async () => {
+  const at = '2026-09-29T00:00:00+00:00';
+  const events = [
+    { event: 'granted', at, check: 1, epoch: 2, kind: 'catch_up', blind: false },
+    { event: 'gap', at, check: 1, epoch: 3, causes: ['worker_replaced', 'capture_dropped'], since: at },
+    { event: 'completed', at, check: 1, epoch: 3, gapOpen: true },
+  ];
+  const output = events.map(value => `e2e-catchup: ${JSON.stringify(value)}\n`).join('');
+  const fields = await failedCheckpoint({ catchupEvents: () => readCatchupEvents(output) });
+  assert.deepEqual(fields.checks, events);
+});
+
+test('check events keep only known names, counts and times', () => {
+  assert.deepEqual(readCatchupEvents([
+    'private line', 'e2e-catchup: private', 'e2e-catchup: null', 'e2e-catchup: {"event":"private"}',
+    `e2e-catchup: ${JSON.stringify({ event: 'gap', at: 'private', causes: ['private'], since: 'private', check: 'private', epoch: 4, id: 'private' })}`,
+    `e2e-catchup: ${JSON.stringify({ event: 'granted', padding: 'x'.repeat(1_024) })}`,
+  ].join('\n')), [{ event: 'gap', epoch: 4, causes: [] }]);
 });
 
 test('a reporting failure still rethrows the original assertion error', async () => {

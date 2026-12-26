@@ -148,6 +148,27 @@ const timestamp = value => typeof value === 'string'
   && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
   && Number.isFinite(Date.parse(value)) ? value : null;
 
+// The harness entry prints a line for each grant, check ending and gap trigger it observes.
+const CAUSES = ['heartbeat_lost', 'report_expired', 'not_observing', 'worker_replaced',
+  'capture_dropped', 'program_restarted', 'authorization_changed', 'canary_mismatch', 'other'];
+export function readCatchupEvents(output) {
+  const events = [];
+  for (const line of String(output).split('\n')) {
+    if (!line.startsWith('e2e-catchup: ') || line.length > 1_024) continue;
+    let value;
+    try { value = JSON.parse(line.slice('e2e-catchup: '.length)); } catch { continue; }
+    const fields = {
+      event: enumValue(value?.event, ['granted', 'gap', 'completed', 'abandoned']), at: timestamp(value?.at),
+      check: count(value?.check), epoch: count(value?.epoch),
+      kind: enumValue(value?.kind, ['catch_up', 'canary']), blind: boolean(value?.blind),
+      causes: Array.isArray(value?.causes) ? CAUSES.filter(cause => value.causes.includes(cause)) : null,
+      since: timestamp(value?.since), gapOpen: boolean(value?.gapOpen),
+    };
+    if (fields.event !== null) events.push(Object.fromEntries(Object.entries(fields).filter(([, field]) => field !== null)));
+  }
+  return events;
+}
+
 export function catchupDiagnosticFields(summary, requestCounts, worker) {
   const coverage = summary?.coverage;
   const status = worker?.status;
@@ -259,6 +280,7 @@ export async function withCatchupDiagnostics(assertion, { summary, platform, con
       observation = currentBrain;
       fields = catchupDiagnosticFields(lastSummary, platform.requestCounts, worker);
       fields.brainSessionFailures = brain?.sessionFailures?.() ?? readSessionFailures(brain?.recentOutput?.() ?? '');
+      fields.checks = brain?.catchupEvents?.() ?? [];
     } catch { fields = catchupDiagnosticFields(null, null, null); }
     if (failed) fields.brain = safeBrainFailureObservation(observation);
     try { log(`${prefix} ${JSON.stringify(fields)}`); } catch {}

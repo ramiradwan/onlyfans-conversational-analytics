@@ -105,8 +105,8 @@ export function coordinateAcquisition(history: HistoryAcquisitionCoordinator, ca
       void history.cancelCurrent?.('Capture state changed');
       return catchup.reportCaptureState();
     },
-    requestCaptureStateReport() {
-      return catchup.requestCaptureStateReport?.() ?? Promise.resolve();
+    requestCaptureStateReport(options?: { periodic?: boolean }) {
+      return catchup.requestCaptureStateReport?.(options) ?? Promise.resolve();
     },
     onIngestAcknowledged() {
       const resume = () => catchup.onIngestAcknowledged?.();
@@ -135,6 +135,8 @@ export class CatchupCoordinator {
   reporting: Promise<void> | null = null;
   notificationReporting: Promise<void> | null = null;
   notificationReportPending = false;
+  // An unchanged state is sent once now and once after each alarm.
+  periodicReportDue = true;
   reportLock: Promise<void> | null = null;
   controller = new AbortController();
   pendingTriggers: WakeTrigger[] = [];
@@ -219,8 +221,10 @@ export class CatchupCoordinator {
     return this.reporting.then(() => this.#ensureRunning());
   }
 
-  requestCaptureStateReport() {
-    if (!this.#enabled()) return Promise.resolve();
+  // The program stops trusting an old report, so the alarm sends an unchanged state too.
+  requestCaptureStateReport({ periodic = false } = {}) {
+    if (periodic) this.periodicReportDue = true;
+    if (!this.#enabled() || (periodic && this.signer.paused)) return Promise.resolve();
     if (this.notificationReporting) {
       this.notificationReportPending = true;
       return this.notificationReporting;
@@ -229,6 +233,11 @@ export class CatchupCoordinator {
     this.notificationReporting = (async () => {
       if (this.running) await this.running;
       if (this.reporting) await this.reporting;
+      if (this.stopped) return;
+      // A check that reached its time limit leaves an aborted controller behind.
+      if (!this.running && !this.signer.paused && this.controller.signal.aborted) {
+        this.controller = new AbortController();
+      }
       do {
         this.notificationReportPending = false;
         await this.#report(await this.captureState());
@@ -300,8 +309,7 @@ export class CatchupCoordinator {
   }
 
   async #reportOnce(state: CaptureState) {
-    const now = this.clock();
-    const day = new Date(now).toISOString().slice(0, 10);
+    const day = new Date(this.clock()).toISOString().slice(0, 10);
     const summary = { observing: state.observing === true, reason: state.reason,
       tabs: state.tabs, page_socket_open: state.page_socket_open === true };
     const control = await this.allowance.update(saved => {
@@ -334,7 +342,7 @@ export class CatchupCoordinator {
       const fingerprint = JSON.stringify([summary, saved.drop_total,
         Object.fromEntries(Object.entries(saved.days).map(([day, entry]) => [day, entry.requests]))]);
       if (saved.report_worker === this.workerInstanceId && saved.report_signature === fingerprint
-        && saved.report_at !== undefined && now - saved.report_at < 60_000) return;
+        && !this.periodicReportDue) return;
       if (saved.report_worker !== this.workerInstanceId) { saved.report_seq = 0; saved.report_worker = this.workerInstanceId; }
       const days = saved.days;
       const reportDay = Object.keys(days).sort().find(date => {
@@ -354,6 +362,7 @@ export class CatchupCoordinator {
       saved.pending_totals = { requests: structuredClone(daily.requests), drops: structuredClone(saved.drop_total), signature: fingerprint };
     });
     if (!control.pending_report || !this.session()) return null;
+    this.periodicReportDue = false;
     await this.#rpc('capture.state.report', control.pending_report);
     await this.allowance.update(saved => {
       if (!saved.pending_report || !saved.pending_totals || !saved.days) throw failure('report_missing');
@@ -362,7 +371,6 @@ export class CatchupCoordinator {
       daily.acked = saved.pending_totals.requests;
       saved.drop_acked = saved.pending_totals.drops;
       saved.report_signature = saved.pending_totals.signature;
-      saved.report_at = this.clock();
       saved.pending_report = null;
       saved.pending_totals = null;
       for (const [old, entry] of Object.entries(saved.days)) {

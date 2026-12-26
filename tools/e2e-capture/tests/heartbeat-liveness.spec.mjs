@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { expect, test } from '@playwright/test';
 
-import { BRAIN_ORIGIN, BrainProcess, fetchBridgeRoute } from '../lib/brain.mjs';
+import { BRAIN_ORIGIN, BrainProcess, SHORT_AGENT_LEASE, fetchBridgeRoute } from '../lib/brain.mjs';
 import {
   establishBrowserWebAuthnSession,
   readBrainSummary,
@@ -60,7 +60,7 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
       canonicalDatabasePath,
       projectionDatabasePath,
       extensionId: actualExtensionId,
-      environmentOverrides: { E2E_HOLD_PROGRESS: '1' },
+      environmentOverrides: { E2E_HOLD_PROGRESS: '1', ...SHORT_AGENT_LEASE },
     });
     await brain.start();
 

@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ import pytest
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
+from app.persistence.catchup import CatchupLedger
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import InvariantViolation
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
@@ -69,6 +71,23 @@ def _make_rig(tmp_path, monkeypatch, start):
                  supported=True, now=clock.now)
     ledger.report(ACCOUNT_ID, report(clock.now), now=clock.now)
     return SimpleNamespace(h=h, l=ledger, key=key, clock=clock, repos=repos)
+
+
+@pytest.fixture
+def install_diagnostics(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools" / "e2e-capture" / "helpers"))
+    from catchup_diagnostics import install_catchup_diagnostics
+    return install_catchup_diagnostics
+
+
+@pytest.fixture
+def observed(monkeypatch, install_diagnostics):
+    """The lines the browser harness prints about checks and gaps."""
+    for name in ("_trigger", "begin", "apply_evidence"):
+        monkeypatch.setattr(CatchupLedger, name, getattr(CatchupLedger, name))
+    lines = []
+    install_diagnostics(CatchupLedger, emit=lines.append)
+    return lambda: [json.loads(line.removeprefix("e2e-catchup: ")) for line in lines]
 
 
 def state(r):
@@ -149,8 +168,12 @@ def test_admission_never_closes_seeded_gap(rig):
     current(r)
 
 
-@pytest.mark.parametrize("trigger", ["worker", "not_observing", "drops", "restart", "account", "authorization", "consent", "stale", "lost"])
-def test_every_trigger_preserves_boundary(rig, trigger):
+@pytest.mark.parametrize("trigger,cause", [
+    ("worker", "worker_replaced"), ("not_observing", "not_observing"), ("drops", "capture_dropped"),
+    ("restart", "program_restarted"), ("account", "authorization_changed"), ("authorization", "authorization_changed"),
+    ("consent", "authorization_changed"), ("stale", "heartbeat_lost"), ("lost", "heartbeat_lost"), ("unreported", "report_expired"),
+])
+def test_every_trigger_preserves_boundary(rig, observed, trigger, cause):
     r = rig
     current(r)
     r.clock.now += timedelta(seconds=20)
@@ -166,6 +189,10 @@ def test_every_trigger_preserves_boundary(rig, trigger):
     elif trigger in {"account", "authorization", "consent"}:
         expected = r.clock.now
         r.l.epoch_changed(ACCOUNT_ID, now=r.clock.now)
+    elif trigger == "unreported":
+        for seconds in (50, 91):
+            r.clock.now = START + timedelta(seconds=seconds)
+            r.l.heartbeat(ACCOUNT_ID, now=r.clock.now)
     else:
         if trigger == "lost":
             r.l.disconnect(ACCOUNT_ID, now=START)
@@ -173,6 +200,55 @@ def test_every_trigger_preserves_boundary(rig, trigger):
         r.l.expire(now=r.clock.now)
     assert row(r)["gap_open"] == 1
     assert row(r)["uncertain_since"] == expected.isoformat()
+    assert [(event["causes"], event["since"]) for event in observed() if event["event"] == "gap"] == [([cause], expected.isoformat())]
+
+
+def test_a_replaced_worker_that_reports_drops_names_both_causes(rig, observed):
+    r = rig
+    current(r)
+    r.clock.now += timedelta(seconds=20)
+    r.l.report(ACCOUNT_ID, report(r.clock.now, worker_instance_id=str(uuid4()), drops_since_last=dict(expired=1, rejected=0)),
+               now=r.clock.now)
+    assert row(r)["gap_open"] == 1
+    assert [event["causes"] for event in observed() if event["event"] == "gap"] == [["worker_replaced", "capture_dropped"]] * 2
+
+
+@pytest.mark.parametrize("call", [
+    lambda ledger: ledger._trigger(None, {}, None), lambda ledger: ledger.begin(None, None, now=None),
+    lambda ledger: ledger.apply_evidence(None, None, None, None),
+], ids=["trigger", "begin", "evidence"])
+def test_a_failing_observation_changes_nothing_in_the_ledger(install_diagnostics, call):
+    class Ledger:
+        def _trigger(self, c, r, boundary):
+            return "kept"
+
+        def begin(self, account, value, *, now):
+            return "kept"
+
+        def apply_evidence(self, c, account, evidence, now):
+            return "kept"
+
+    lines = []
+    install_diagnostics(Ledger, emit=lines.append)
+    assert call(Ledger()) == "kept"
+    assert lines == []
+
+
+def test_heartbeat_lost_during_a_check_is_named_before_the_second_check(rig, observed):
+    r = rig
+    epoch = row(r)["gap_epoch"]
+    first = grant(r)
+    advance(r, r.l.policy.agent_lease_timeout_seconds + 1)
+    finish(r, first)
+    for seq in range(3, 13):
+        advance(r, 60, seq)
+    finish(r, grant(r))
+    assert state(r)["status"] == "current"
+    steps = [(event["event"], event["check"], event["epoch"], event.get("causes", event.get("gapOpen"))) for event in observed()]
+    assert steps == [
+        ("granted", 1, epoch, None), ("gap", 1, epoch + 1, ["heartbeat_lost"]), ("completed", 1, epoch + 1, True),
+        ("granted", 2, epoch + 1, None), ("completed", 2, epoch + 1, False),
+    ]
 
 
 def test_epoch_during_check_stays_open_at_pending_boundary(rig):

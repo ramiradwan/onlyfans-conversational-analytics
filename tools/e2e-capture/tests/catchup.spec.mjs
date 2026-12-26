@@ -194,7 +194,9 @@ for (const enabled of [true, false]) {
         // A stale page may need another replacement before the first article appears.
         expect(reads).toBeGreaterThan(3);
       }
-      const before = structuredClone(platform.requestCounts);
+      const grants = () => brain.catchupEvents().filter(({ event }) => event === 'granted').length;
+      const before = { ...structuredClone(platform.requestCounts), grants: grants(),
+        connectionToken: (await summary()).connectionToken };
       await page.close();
       await terminateExtensionWorker(context, worker);
       const now = new Date().toISOString();
@@ -230,8 +232,11 @@ for (const enabled of [true, false]) {
           const checking = states.indexOf('checking', behind + 1);
           return behind >= 0 && checking > behind && states.indexOf('current', checking + 1) > checking;
         }, true);
-        expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(Math.max(1, Math.ceil((3 - 1) / 99)));
-        expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(3);
+        await withCatchupDiagnostics(() => {
+          expect(grants() - before.grants).toBe(1);
+          expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(Math.max(1, Math.ceil((3 - 1) / 99)));
+          expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(3);
+        }, { summary, platform, context, brain });
         // Discovery of the third conversation supersedes the first history inventory.
         await poll(async () => {
           const state = await summary();
@@ -246,12 +251,18 @@ for (const enabled of [true, false]) {
           expect(ids).toContain('missing' + chat);
         }
       } else {
-        await poll(async () => (await summary()).agentStatus, 'connected', 90_000);
+        await poll(async () => {
+          const { agentStatus, connectionToken } = await summary();
+          return agentStatus === 'connected' && connectionToken !== null && connectionToken !== before.connectionToken;
+        }, true, 90_000);
         await page.waitForTimeout(70_000);
-        expect((await summary()).messageCount).toBe(2);
-        expect((await summary()).catchupFreshness.status).not.toBe('current');
-        expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(0);
-        expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(0);
+        await withCatchupDiagnostics(async () => {
+          expect((await summary()).messageCount).toBe(2);
+          expect((await summary()).catchupFreshness.status).not.toBe('current');
+          expect(grants() - before.grants).toBe(0);
+          expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(0);
+          expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(0);
+        }, { summary, platform, context, brain });
       }
       await paging.close();
       expect(page.url()).toBe('https://onlyfans.com/');
