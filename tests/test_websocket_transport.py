@@ -305,6 +305,8 @@ def test_agent_and_bridge_complete_role_specific_handshakes() -> None:
                 "lease_timeout_seconds": LEASE_TIMEOUT_SECONDS,
             }
 
+        # The socket's end doesn't wait for the change that retires its agent.
+        client.portal.call(transport_manager.canonical_database.writer.run, lambda: None)
         with client.websocket_connect("/ws/bridge") as bridge:
             _, bridge_session, initial = bridge_handshake(bridge)
             assert (
@@ -572,15 +574,15 @@ def test_lease_and_presence_expiry_derive_stale_disconnected_and_unknown(monkeyp
             # Keep the sweeper and the explicit expiry on the same simulated clock.
             instant = lease.last_heartbeat_at + timedelta(seconds=60)
             monkeypatch.setattr("app.transport.manager.utc_now", lambda: instant)
-            asyncio.run(transport_manager.expire(instant))
+            client.portal.call(transport_manager.expire, instant)
             assert transport_manager.agent_state_payload(DEV_ACCOUNT_ID)["status"] == "stale"
             instant = lease.last_heartbeat_at + timedelta(seconds=120)
-            asyncio.run(transport_manager.expire(instant))
+            client.portal.call(transport_manager.expire, instant)
             assert transport_manager.agent_state_payload(DEV_ACCOUNT_ID)["status"] == "disconnected"
             assert DEV_ACCOUNT_ID not in transport_manager.active_agents
             assert lease.connection_id not in transport_manager.agent_connections
 
-            asyncio.run(transport_manager.expire(record.expires_at))
+            client.portal.call(transport_manager.expire, record.expires_at)
             presence = transport_manager.presence_state_payload(DEV_ACCOUNT_ID)
             assert presence["freshness"] == "unknown"
             assert presence["online_platform_user_ids"] == []
