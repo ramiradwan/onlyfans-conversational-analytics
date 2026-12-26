@@ -27,6 +27,11 @@ class AuthContext:
     session_id: str | None = None
     session_expires_at: int | None = None
 
+    def same_operator(self, other: AuthContext) -> bool:
+        """Whether both name the same principal in the same account and role."""
+        return (self.principal_id, self.creator_account_id, self.role) == (
+            other.principal_id, other.creator_account_id, other.role)
+
 
 @dataclass(frozen=True, slots=True, order=True)
 class AuthorizationEpoch:

@@ -105,6 +105,24 @@ def get_runtime_policy(request: Request) -> RuntimePolicy:
     return policy
 
 
+def _durable_policy(identity: AuthContext, read) -> RuntimePolicy | None:
+    """Return the policy of the stored session when it belongs to the identity in the token."""
+    active = read(settings.auth_database_path, identity.session_id.removeprefix(_DURABLE_WEBAUTHN_SESSION_PREFIX))
+    stored = active and active.policy.identity
+    return active.policy if stored and stored.same_operator(identity) else None
+
+
+def held_runtime_policy(request: HTTPConnection) -> RuntimePolicy | None:
+    """Return the policy of a live session from memory. None means that `connection_runtime_policy` has to answer."""
+    try:
+        identity, _ = verify_local_session_token(request.cookies.get(settings.bridge_session_cookie_name, ""))
+    except LocalSessionError:
+        return None
+    if not (identity.session_id or "").startswith(_DURABLE_WEBAUTHN_SESSION_PREFIX):
+        return None
+    return _durable_policy(identity, SQLiteAuthenticationStore.held_bridge_session)
+
+
 def connection_runtime_policy(request: HTTPConnection) -> RuntimePolicy:
     """Build one policy from current durable state and an optional session identity."""
 
@@ -125,30 +143,9 @@ def connection_runtime_policy(request: HTTPConnection) -> RuntimePolicy:
         identity, digest = verify_local_session_token(token)
     except LocalSessionError as error:
         return _invalid_session_policy(request, str(error))
-    session_reference = identity.session_id
-    if session_reference is not None and session_reference.startswith(
-        _DURABLE_WEBAUTHN_SESSION_PREFIX
-    ):
-        session_value = session_reference.removeprefix(
-            _DURABLE_WEBAUTHN_SESSION_PREFIX
-        )
-        active = SQLiteAuthenticationStore.read_current_bridge_session(
-            settings.auth_database_path, session_value
-        )
-        if active is None or active.policy.identity is None:
-            return _invalid_session_policy(request, "Authenticated session is invalid")
-        durable_identity = active.policy.identity
-        if (
-            identity.principal_id,
-            identity.creator_account_id,
-            identity.role,
-        ) != (
-            durable_identity.principal_id,
-            durable_identity.creator_account_id,
-            durable_identity.role,
-        ):
-            return _invalid_session_policy(request, "Authenticated session is invalid")
-        return active.policy
+    if (identity.session_id or "").startswith(_DURABLE_WEBAUTHN_SESSION_PREFIX):
+        policy = _durable_policy(identity, SQLiteAuthenticationStore.read_current_bridge_session)
+        return policy or _invalid_session_policy(request, "Authenticated session is invalid")
     return build_runtime_policy(identity, signed_object_digests=(digest,))
 
 

@@ -424,7 +424,7 @@ class MigrationRunner:
               naming_damaged_pages(connection, self.should_cancel) if rebuildable else nullcontext()):
             yield connection
 
-    def run(self, *, validate_current: Callable[[sqlite3.Connection], bool] | None = None) -> list[int]:
+    def run(self) -> list[int]:
         self._check_cancellation()
         with process_migration_mutex(self.lock_path), InstallationMigrationLock(
             self.lock_path, timeout_seconds=self.lock_timeout_seconds
@@ -436,8 +436,7 @@ class MigrationRunner:
                 if not validated:
                     connection.execute("BEGIN")
                     try:
-                        if completed or validate_current is None or not validate_current(connection):
-                            self._validate_database(connection)
+                        self._validate_database(connection)
                     finally:
                         connection.rollback()
                 mark_sound(self.database.path)

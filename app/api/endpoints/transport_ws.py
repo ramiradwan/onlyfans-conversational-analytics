@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from app.bootstrap import bridge_store, transport_manager
 from app.api.activation import admit_companion_socket
-from app.api.security import bridge_binding, connection_runtime_policy
+from app.api.security import bridge_binding, connection_runtime_policy, held_runtime_policy
 from app.core.config import settings
 from app.persistence import sqlite_api as sqlite3
 from app.protocol import (
@@ -48,6 +48,7 @@ from app.transport.manager import (
     ProgressStream,
     _authentication_store,
     frame_text,
+    session_allows,
     utc_now,
 )
 
@@ -590,9 +591,8 @@ def _identity_matches_bridge(message: Any, binding: BridgeBinding) -> bool:
 
 def _guard_pairing_reader(websocket, binding):
     if settings.bridge_session_cookie_name in websocket.cookies or binding.marker:
-        def matched_policy():
-            policy = connection_runtime_policy(websocket)
-            identity = policy.identity
+        def matched(policy):
+            identity = policy and policy.identity
             if (identity is not None and identity.role in ("creator", "operator")
                     and identity.creator_account_id == binding.creator_account_id
                     and identity.principal_id == binding.principal_id
@@ -600,9 +600,13 @@ def _guard_pairing_reader(websocket, binding):
                 return policy
             return None
 
+        def matched_policy():
+            return matched(connection_runtime_policy(websocket))
+
         def current():
             return matched_policy() is not None
 
+        current.held = lambda: matched(held_runtime_policy(websocket)) is not None
         websocket.state.pairing_reader = current
         if binding.marker and "analytics.heads" in binding.capabilities:
             def unchanged(sample, known):
@@ -830,7 +834,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                     if p.query is None:
                         search.close()
                         continue
-                    if mark is not None and not await asyncio.to_thread(websocket.state.pairing_reader):
+                    if mark is not None and not await session_allows(websocket.state.pairing_reader):
                         await transport_manager.end_desktop_session(binding)
                         return
                     result = mark is not None and await asyncio.to_thread(

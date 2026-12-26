@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
-from threading import Event, RLock, current_thread, get_ident, local
+from threading import Event, Lock, RLock, current_thread, get_ident, local
 from time import monotonic
 from typing import Any, Callable, Iterator, NamedTuple, TypeVar
 from weakref import ref
@@ -284,11 +284,51 @@ def mark_sound(path: Path) -> None:
 
 def mark_damaged(path: Path) -> None:
     _SOUND.discard(path)
+    held_answers(path).clear()
 
 
 def sound_and_closed(path: Path) -> bool:
     with _CONNECTION_COUNTS_LOCK:
         return path in _SOUND and not _CONNECTION_COUNTS.get(path)
+
+
+class HeldAnswers:
+    """What this process worked out from one store. Every commit to it ends the answers, so no writer has to."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._commits = 0
+        self.clear()
+
+    def clear(self) -> None:
+        """Also forget which file passed the full check."""
+        self.checked = None
+        self._answers = {}
+
+    def current(self) -> dict:
+        """Return the answers one check may use and add to. A commit leaves this dictionary to the checks before it."""
+        with self._lock:
+            return {} if self._commits else self._answers
+
+    @contextmanager
+    def commit(self) -> Iterator[None]:
+        with self._lock:
+            self._commits += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._commits -= 1
+                self._answers = {}
+
+
+_HELD: dict[Path, HeldAnswers] = {}
+
+
+def held_answers(path: Path) -> HeldAnswers:
+    """Share the answers between all owners of one store."""
+    with _CONNECTION_COUNTS_LOCK:
+        return _HELD.setdefault(path, HeldAnswers())
 
 
 # SQLITE_IOERR, SQLITE_CORRUPT and SQLITE_NOTADB primary result codes.
@@ -412,6 +452,7 @@ def _nothing_kept(path: Path) -> Iterator[None]:
         _close_kept(path)
         yield
     finally:
+        held_answers(path).clear()
         with _CONNECTION_COUNTS_LOCK:
             _EXCEPTIONAL[path] -= 1
 
@@ -1226,7 +1267,8 @@ class LocalSQLite:
                 self.finalize_evidence(connection)
             changed = ((self.store_name in ("auth", "canonical") or self.key_scope == "analytics-projection")
                        and connection.total_changes != before)
-            connection.commit()
+            with held_answers(self.path).commit() if changed else nullcontext():
+                connection.commit()
             if changed:
                 self.wake_observers()
             from app.core.lifecycle_receipts import committed

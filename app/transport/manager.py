@@ -243,6 +243,11 @@ class AuthorizationError(ValueError):
     """Raised when an authenticated development principal cannot access an account."""
 
 
+async def session_allows(guard) -> bool:
+    """Ask a page's session check. An answer in memory needs no thread."""
+    return guard is None or getattr(guard, "held", bool)() or await asyncio.to_thread(guard)
+
+
 class InMemoryTransportManager:
     """Account-partitioned sessions, leases, presence, and ingestion cursors."""
 
@@ -925,7 +930,7 @@ class InMemoryTransportManager:
             while True:
                 await binding.queued.wait()
                 guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
-                if guard and not await asyncio.to_thread(guard):
+                if not await session_allows(guard):
                     raise AuthorizationError("Session changed")
                 # One session check covers the frames queued while it ran.
                 frames, binding.waiting = binding.waiting, {}
@@ -2035,7 +2040,7 @@ class InMemoryTransportManager:
 
     async def _send_pairing_head(self, binding, revision, view=None, frames=(), *, checkpoint=False, head=None):
         guard = getattr(getattr(binding.websocket, "state", None), "pairing_reader", None)
-        if guard and not await asyncio.to_thread(guard):
+        if not await session_allows(guard):
             raise AuthorizationError("The pairing session has ended")
         if (self.bridges.get(binding.connection_id) is not binding
                 or binding.pairing_revision is not None and revision < binding.pairing_revision):

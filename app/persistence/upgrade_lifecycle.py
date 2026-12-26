@@ -21,7 +21,7 @@ from typing import Callable
 from uuid import uuid4
 
 from app.persistence.database import (AuthSQLite, CanonicalSQLite, ProjectionsSQLite, canonical_validation_cache,
-                                      open_encrypted_sqlite, sound_and_closed)
+                                      held_answers, open_encrypted_sqlite, sound_and_closed)
 from app.persistence.managed_recovery import (migration_backups_dir, prune_unfinished_migration_backups,
                                               remove_set_aside_stores)
 from app.persistence.migrations import (MigrationError, MigrationRunner, SchemaInspection, SchemaCompatibilityError,
@@ -227,19 +227,15 @@ def _defer_history_checks(root, stores, inspections, should_cancel, checks, clos
         # An unchanged file without a journal is the file the recorded session closed.
         # The entry counts for one inspection. A repeat after an error checks the whole file.
         lineage_only = lineage_only or [list(before[0]), before[1]] == [closed.pop(store.filename, None), None]
-        authentication = store.filename == "auth.sqlite3" and os.name == "nt"
-        if authentication:
-            from app.persistence.auth import remember_auth_validation, auth_snapshot_identity
-            auth = auth_snapshot_identity(path, store.catalog)
         observed = inspect_existing_stores(
             root, (store,), should_cancel=should_cancel, retained_start=True, lineage_only=lineage_only,
         )
+        identity = private_file_identity(path, repair_permissions=False)
         if observed.get(store.filename) != inspections[store.filename] or before != retained_files(path):
             raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
-        if authentication:
-            if auth is None or auth != auth_snapshot_identity(path, store.catalog):
-                raise UpgradeRecoveryRequired("upgrade_retained_state_changed")
-            remember_auth_validation(auth)
+        if store.filename == "auth.sqlite3":
+            # The owners that open this file next need no second check.
+            held_answers(path).checked = identity, observed[store.filename].current_version, store.catalog.resolve()
         return before
 
     for store in stores:

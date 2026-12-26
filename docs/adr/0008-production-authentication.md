@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Proposed amendment, 23 November 2026. Qualify local access to saved Creator Vault data under OFF-04.
+- Proposed amendment, 26 December 2026. Define when a session check reads `auth.sqlite3`.
 
 ## Context and problem statement
 
@@ -139,6 +140,8 @@ Credentials, tickets, challenges, proofs, cookies, and grants are redacted from 
 ### Revocation and failure behavior
 
 Local logout and credential or Agent-pairing revocation take effect immediately. Brain records the revocation atomically, invalidates dependent objects, and closes affected sockets.
+
+Brain keeps the answer for a live session in memory, under a digest of the session secret, until the session or the first of its grants expires. Every commit to `auth.sqlite3` discards all of these answers, so a check that starts after a revocation reads the store. A refusal or a failed read is never kept. Brain checks the whole file at startup, after a migration and at the first read after another file takes its place, and SQLCipher authenticates every page that is read. A change that another program makes inside the open file does not end an answer in memory. It is found when a read meets a damaged page, or at the next start.
 
 Hosted authorization changes take effect after an authenticated refresh response or at the applicable signed-grant boundary. There is no hosted push channel into Brain. On authorization loss, Bridge clears account-scoped transient state and requires local reauthentication or recovery. Agent stops affected capture, configuration fetch, command execution, and outbound ingestion while preserving its partitioned durable outbox for authorized recovery.
 

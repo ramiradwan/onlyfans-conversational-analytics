@@ -463,9 +463,7 @@ def test_one_physical_validation_per_retained_store(tmp_path, monkeypatch, maint
                 _gate(tmp_path, store)
                 assert statements == _pair(path)
             _owner(store)(path)
-            # POSIX authentication opens cannot reuse a raw file digest under SQLite locks.
-            rechecked = maintenance and store.key_scope == "auth" and os.name != "nt"
-            assert statements == _pair(path) * (2 if rechecked else 1)
+            assert statements == _pair(path)
             statements.clear()
 
 
@@ -514,8 +512,7 @@ def test_packaged_checks_overlap_application_import_and_finish_before_open(tmp_p
                     app.state.retained_history_checks[path.name]()
                 assert path in completed
                 _owner(store)(path)
-                pairs = 2 if path == paths[0] and os.name != "nt" else 1
-                assert [event for event in statements if event[0] == path] == _pair(path) * pairs
+                assert [event for event in statements if event[0] == path] == _pair(path)
 
     monkeypatch.setattr(migrations.MigrationRunner, "_validate_database", staticmethod(observe))
     monkeypatch.setattr(packaged_entry, "select_brain_application", select)
@@ -715,8 +712,9 @@ def test_retained_inbox_scan_error_does_not_replace_file(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name != "nt", reason="Uses Windows file identity and WAL handling")
 @pytest.mark.parametrize("maintenance", [False, True])
 @pytest.mark.parametrize("live", [False, True], ids=["interrupted", "live"])
-def test_auth_wal_validated_once_until_changed(tmp_path, monkeypatch, live, maintenance):
+def test_auth_wal_validated_once_for_each_start(tmp_path, monkeypatch, live, maintenance):
     from app.persistence.auth import SQLiteAuthenticationStore
+    from app.persistence.database import held_answers
     from app.persistence.migrations import MigrationIntegrityError
 
     store = _retained_stores()[0]
@@ -739,6 +737,9 @@ def test_auth_wal_validated_once_until_changed(tmp_path, monkeypatch, live, main
             connection.execute("PRAGMA foreign_keys=OFF")
             connection.execute("CREATE TABLE child(id INTEGER REFERENCES wal_test)")
             connection.execute("INSERT INTO child VALUES (1)")
+        SQLiteAuthenticationStore(path)
+        assert statements == _pair(path)
+        held_answers(path).clear()  # As a new process has it.
         with pytest.raises(MigrationIntegrityError):
             SQLiteAuthenticationStore(path)
         assert statements == _pair(path) * 2
@@ -991,11 +992,6 @@ def _start(root, stores, paths, release="synthetic", close=False):
             record_normal_close(root)
 
 
-def _sign_in_checks(path):
-    # POSIX authentication opens cannot reuse a raw file digest under SQLite locks.
-    return _pair(path) * (1 if os.name == "nt" else 2)
-
-
 def _write(path, store, *statements):
     from contextlib import closing
     from app.persistence.database import LocalSQLite
@@ -1009,7 +1005,6 @@ _ORPHAN = ("PRAGMA foreign_keys=OFF", "CREATE TABLE probe_parent(id INTEGER PRIM
            "CREATE TABLE probe_child(id INTEGER REFERENCES probe_parent)", "INSERT INTO probe_child VALUES(1)")
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Authentication reuses one validation on Windows only")
 def test_start_after_normal_close_skips_history_checks(tmp_path, monkeypatch):
     from app.persistence.upgrade_lifecycle import NORMAL_CLOSE_FILENAME
 
@@ -1094,7 +1089,7 @@ def test_start_checks_a_history_store_that_is_not_as_recorded(tmp_path, monkeypa
     statements = _trace_checks(monkeypatch)
     # Another release with the same schemas is an update without a migration.
     _start(tmp_path, stores, paths, release="another release" if change == "update" else "synthetic")
-    assert sorted(statements) == sorted(_sign_in_checks(paths[0]) + [pair for path in changed for pair in _pair(path)])
+    assert sorted(statements) == sorted(_pair(paths[0]) + [pair for path in changed for pair in _pair(path)])
 
 
 @pytest.mark.parametrize("index", [1, 2, 3], ids=["canonical", "inbox", "analytics"])
@@ -1325,7 +1320,7 @@ def test_record_is_protected_and_never_admits_the_sign_in_store(tmp_path, monkey
     upgrade_lifecycle._atomic_protected(record, value)
     statements = _trace_checks(monkeypatch)
     _start(tmp_path, stores, paths)
-    assert statements == _sign_in_checks(paths[0])
+    assert statements == _pair(paths[0])
 
 
 def test_error_in_a_skipped_inspection_makes_the_repeat_check_the_whole_file(tmp_path, monkeypatch):
@@ -1374,7 +1369,7 @@ def test_start_fails_before_any_inspection_when_the_session_cannot_be_synced(tmp
     # The record of the earlier close no longer names the session in the lock file.
     statements = _trace_checks(monkeypatch)
     _start(tmp_path, stores, paths)
-    assert sorted(statements) == sorted(_sign_in_checks(paths[0]) + [pair for path in paths[1:] for pair in _pair(path)])
+    assert sorted(statements) == sorted(_pair(paths[0]) + [pair for path in paths[1:] for pair in _pair(path)])
 
 
 def test_session_is_durable_before_the_first_store_is_inspected(tmp_path, monkeypatch):
@@ -1478,6 +1473,7 @@ def test_whole_file_check_refuses_an_older_authentic_page(tmp_path, index):
 
 @pytest.mark.parametrize("index", range(4), ids=["auth", "canonical", "inbox", "analytics"])
 def test_read_only_inspection_does_not_evaluate_check_constraints(tmp_path, index):
+    from app.persistence.database import held_answers
     from app.persistence.migrations import MigrationIntegrityError, startup_migration_supervision
 
     store = _retained_stores()[index]
@@ -1485,12 +1481,12 @@ def test_read_only_inspection_does_not_evaluate_check_constraints(tmp_path, inde
     _owner(store)(path)
     _write(path, store, "CREATE TABLE probe(value INTEGER CHECK (value > 0))",
            "PRAGMA ignore_check_constraints=ON", "INSERT INTO probe VALUES (0)")
+    held_answers(path).clear()  # As a new process has it.
     with pytest.raises(MigrationIntegrityError, match="integrity"):
         _owner(store)(path)
     with startup_migration_supervision(lambda: False, retained_history=(path,) if index else ()):
         _gate(tmp_path, store)
-        if index or os.name == "nt":  # A POSIX sign-in open checks the file again.
-            _owner(store)(path)
+        _owner(store)(path)
     _write(path, store, "DELETE FROM probe", *_ORPHAN)
     with pytest.raises(MigrationIntegrityError, match="foreign-key"):
         _gate(tmp_path, store)

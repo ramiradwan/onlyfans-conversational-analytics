@@ -1,198 +1,220 @@
-import os
+"""Session checks answer from memory until a commit to the sign-in store or the end of what they rest on."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from shutil import copy2, copytree
+from shutil import copy2, copyfile, copytree
+from types import SimpleNamespace
 
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import security
+from app.api.endpoints import transport_ws
 from app.persistence import auth
+from app.persistence.auth import AuthContext, RevocationKey, RevocationScopeType, SQLiteAuthenticationStore
+from app.persistence.database import held_answers
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
+from app.transport import manager
 from tests.kept_connections import connections_kept
 from tests.test_auth_store import issue_session
 
 
-pytestmark = [
-    pytest.mark.ci_tier("integration"),
-    pytest.mark.windows_compat,
-    pytest.mark.skipif(os.name != "nt", reason="Uses Windows file identity and WAL handling"),
-]
+pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
+LIVE = 200, True, True
+ENDED = 401, False, False
+
+
+@pytest.fixture(scope="module")
+def signed_in(tmp_path_factory, auth_schema):
+    path = copyfile(auth_schema, tmp_path_factory.mktemp("signed-in") / "auth.sqlite3")
+    instant = datetime.now(timezone.utc)
+    return path, instant, issue_session(SQLiteAuthenticationStore(path, clock=lambda: instant), instant)
 
 
 @pytest.fixture
-def request_store(tmp_path, monkeypatch):
-    catalog = copytree(Path(auth.__file__).with_name("auth_sql"), tmp_path / "auth_sql")
-    monkeypatch.setattr(auth, "__file__", str(tmp_path / "auth.py"))
-    location = tmp_path / "auth.sqlite3"
-    monkeypatch.setattr(security.settings, "auth_database_path", location)
-    store = auth.SQLiteAuthenticationStore(location)
-    backup = copy2(location, tmp_path / "backup.sqlite3")
-    session = issue_session(store, datetime.now(timezone.utc))
-    checks = []
-    validate = MigrationRunner._validate_database
-
-    def counted(connection):
-        checks.append(True)
-        validate(connection)
-
-    monkeypatch.setattr(MigrationRunner, "_validate_database", staticmethod(counted))
+def page(tmp_path, signed_in, monkeypatch):
+    """One page with a session, the full checks of its store, and what a request, a send and the desktop check say."""
+    source, instant, session = signed_in
+    path = copyfile(source, tmp_path / "auth.sqlite3")
+    monkeypatch.setattr(security.settings, "auth_database_path", path)
+    checks, validate = [], MigrationRunner._validate_database
+    monkeypatch.setattr(MigrationRunner, "_validate_database",
+                        staticmethod(lambda connection: checks.append(True) or validate(connection)))
+    now = SimpleNamespace(value=instant)
+    store = SQLiteAuthenticationStore(path, clock=lambda: now.value)
+    monkeypatch.setitem(auth._session_stores, path, store)
+    identity = session.policy.identity
+    name = security.settings.bridge_session_cookie_name
+    cookies = {name: security.webauthn_session_token(identity, session.session_value)}
+    socket = SimpleNamespace(cookies=cookies, state=SimpleNamespace(), url=SimpleNamespace(path="/ws/bridge"), scope={})
+    transport_ws._guard_pairing_reader(socket, SimpleNamespace(
+        marker=None, capabilities=(), creator_account_id=identity.creator_account_id, principal_id=identity.principal_id))
+    guard = socket.state.pairing_reader
     app = FastAPI()
 
     @app.get("/protected")
     def protected(policy=Depends(security.get_authenticated_runtime_policy)):
         return {"role": policy.identity.role}
 
-    with TestClient(app) as client:
-        client.cookies.set(security.settings.bridge_session_cookie_name,
-                           security.webauthn_session_token(session.policy.identity, session.session_value))
-        yield client, store.database, catalog / "0001_local_authentication.sql", backup, checks
+    def sent():
+        try:
+            return asyncio.run(manager.session_allows(guard))
+        except security.HTTPException:
+            return False
+
+    def answers():
+        return client.get("/protected").status_code, sent(), store.desktop_session_is_open(session.session_id)
+
+    with TestClient(app, cookies=cookies) as client:
+        assert answers() == LIVE
+        yield SimpleNamespace(path=path, store=store, now=now, session=session, cookies=cookies, client=client,
+                              checks=checks, guard=guard, answers=answers)
 
 
-def test_unchanged_auth_is_validated_once(request_store):
-    client, _, _, _, checks = request_store
-    assert client.get("/protected").status_code == 200
-    assert client.get("/protected").status_code == 200
-    assert len(checks) == 1
+def test_held_answer_needs_no_thread_and_no_file(page, monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("A held answer was looked up elsewhere")
+
+    with monkeypatch.context() as patch:
+        for name in ("connect", "read", "read_snapshot", "transaction"):
+            patch.setattr(auth.AuthSQLite, name, unexpected)
+        patch.setattr(Path, "stat", unexpected)
+        patch.setattr(manager, "asyncio", SimpleNamespace(to_thread=unexpected))
+        assert asyncio.run(manager.session_allows(page.guard))
+        assert page.store.desktop_session_is_open(page.session.session_id)
+        assert page.guard()
 
 
-def test_auth_owner_and_session_share_only_unchanged_validation(request_store):
-    client, database, _, _, checks = request_store
-    auth.SQLiteAuthenticationStore(database.path)
-    assert client.get("/protected").status_code == 200
-    auth.SQLiteAuthenticationStore(database.path)
-    assert len(checks) == 1
-    with database.transaction() as connection:
-        connection.execute("UPDATE bridge_sessions SET revoked_at=?", (datetime.now(timezone.utc).isoformat(),))
-    auth.SQLiteAuthenticationStore(database.path)
-    assert client.get("/protected").status_code == 401
-    assert len(checks) == 2
+@pytest.mark.parametrize("scope, value", [
+    (RevocationScopeType.BRIDGE_SESSION, None),
+    (RevocationScopeType.WEBAUTHN_CREDENTIAL, "credential-1"),
+    (RevocationScopeType.PRINCIPAL, "principal-1"),
+    (RevocationScopeType.CREATOR_ACCOUNT, "creator-1"),
+    (RevocationScopeType.INSTALLATION, "brain-installation-1"),
+    (RevocationScopeType.VERIFIED_GRANT, "membership-grant-1"),
+])
+def test_revocation_ends_held_answers_on_every_path(page, scope, value):
+    # Another owner of the same file writes it.
+    SQLiteAuthenticationStore(page.path).revoke(RevocationKey(scope, value or page.session.session_id))
+    assert page.answers() == ENDED
 
 
-def test_live_wal_session_reuses_only_verified_frames(request_store):
-    client, database, _, _, checks = request_store
-    with database.read() as writer:
-        writer.execute("CREATE TABLE wal_test (id INTEGER PRIMARY KEY)")
-        for _ in range(2):
-            assert client.get("/protected").status_code == 200
-            auth.SQLiteAuthenticationStore(database.path)
-        assert len(checks) == 1
-        writer.execute("UPDATE bridge_sessions SET revoked_at=?", (datetime.now(timezone.utc).isoformat(),))
-        assert client.get("/protected").status_code == 401
-        assert len(checks) == 2
+def test_a_commit_that_ends_no_session_only_repeats_the_read(page):
+    page.store.revoke(RevocationKey(RevocationScopeType.AGENT_PAIRING, "pairing-1"))
+    assert not page.guard.held()
+    assert page.answers() == LIVE
+    assert page.guard.held()
 
 
-def test_auth_revocation_committed_during_validation_read_is_observed(request_store, monkeypatch):
-    client, database, _, _, _ = request_store
-    assert client.get("/protected").status_code == 200
-    read = auth.SQLiteAuthenticationStore._read_bridge_session
-    revoked = False
+@pytest.mark.parametrize("ends", ["session", "grant"])
+def test_held_answer_ends_with_the_session_and_each_grant(page, ends):
+    start = page.now.value
+    end = page.session.policy.expires_at
+    if ends == "grant":
+        end = start + timedelta(minutes=5)
+        with page.store.database.transaction() as connection:
+            connection.execute("UPDATE verified_grant_references SET expires_at=? "
+                               "WHERE reference_id='membership-grant-1'", (auth._time_text(end),))
+        assert page.answers() == LIVE
+    page.now.value = end - timedelta(microseconds=1)
+    assert page.guard.held() and page.answers() == LIVE
+    page.now.value = end
+    # The desktop check covers the session and the lock, not the grants.
+    assert page.answers() == (401, False, ends == "grant")
+    page.now.value = start - timedelta(minutes=1)
+    assert not page.guard.held()
 
-    def revoke_before_read(store, connection, session_value, **kwargs):
-        nonlocal revoked
-        if not revoked:
-            revoked = True
-            with database.transaction() as writer:
-                writer.execute("UPDATE bridge_sessions SET revoked_at=?",
-                               (datetime.now(timezone.utc).isoformat(),))
-        return read(store, connection, session_value, **kwargs)
 
-    monkeypatch.setattr(auth.SQLiteAuthenticationStore, "_read_bridge_session", revoke_before_read)
-    assert client.get("/protected").status_code == 401
+@pytest.mark.parametrize("account, suffix", [("creator-1", "x"), ("creator-2", "")], ids=["session", "account"])
+def test_held_answer_serves_no_other_session_or_account(page, account, suffix):
+    name = security.settings.bridge_session_cookie_name
+    page.cookies[name] = security.webauthn_session_token(
+        AuthContext("principal-1", account, "creator"), page.session.session_value + suffix)
+    page.client.cookies.clear()
+    page.client.cookies.set(name, page.cookies[name])
+    assert not page.guard.held()
+    assert page.answers() == (401, False, True)
 
 
-@pytest.mark.parametrize("warm", [False, True], ids=["before_start", "during_run"])
-def test_auth_catalog_edit_requires_revalidation(request_store, warm):
-    client, _, migration, _, _ = request_store
-    if warm:
-        assert client.get("/protected").status_code == 200
-    before = migration.stat()
-    current = migration.read_bytes()
-    migration.write_bytes(current.replace(b"CREATE", b"create", 1))
-    os.utime(migration, ns=(before.st_atime_ns, before.st_mtime_ns))
+def test_a_check_from_before_a_commit_leaves_no_answer(page, monkeypatch):
+    read, sign_out = SQLiteAuthenticationStore._read_bridge_session, [page.session.session_id]
+
+    def signed_out_after_reading(*args, **kwargs):
+        session = read(*args, **kwargs)
+        if sign_out:
+            page.store.revoke(RevocationKey(RevocationScopeType.BRIDGE_SESSION, sign_out.pop()))
+        return session
+
+    page.store.revoke(RevocationKey(RevocationScopeType.AGENT_PAIRING, "pairing-1"))
+    monkeypatch.setattr(SQLiteAuthenticationStore, "_read_bridge_session", signed_out_after_reading)
+    assert page.guard()
+    assert not sign_out and page.answers() == ENDED
+
+
+def test_no_answer_is_held_during_a_commit(page):
+    with held_answers(page.path).commit():
+        assert not page.guard.held()
+        assert page.guard()
+        assert not page.guard.held()
+    assert not page.guard.held()
+
+
+def test_a_failed_read_leaves_no_answer(page, monkeypatch):
+    held_answers(page.path).clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteAuthenticationStore, "_session_end", lambda *args: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            page.guard()
+        assert not page.guard.held()
+    assert page.answers() == LIVE
+
+
+def test_the_owners_of_a_file_share_its_full_check(page):
+    with page.store.database.transaction() as connection:
+        connection.execute("UPDATE bridge_sessions SET csrf_digest=csrf_digest")
+    SQLiteAuthenticationStore(page.path).reconcile_onboarding_progress(observed_at=page.now.value)
+    assert page.answers() == LIVE
+    assert len(page.checks) == 1
+
+
+def test_another_file_is_checked_at_the_next_read(page, tmp_path):
+    replacement = copy2(page.path, tmp_path / "replacement.sqlite3")
+    replacement.replace(page.path)
+    for _ in range(2):
+        SQLiteAuthenticationStore(page.path)
+        assert page.answers() == LIVE
+        assert len(page.checks) == 2
+
+
+def test_a_replacement_by_this_process_ends_held_answers(page, auth_schema):
+    with auth.AuthSQLite.exclusive_lifecycle(page.path) as path:
+        path.write_bytes(auth_schema.read_bytes())
+    assert page.answers() == ENDED
+    assert len(page.checks) == 2
+
+
+def test_an_edited_catalog_refuses_the_first_read(tmp_path, auth_schema):
+    path = copyfile(auth_schema, tmp_path / "auth.sqlite3")
+    catalog = copytree(Path(auth.__file__).with_name("auth_sql"), tmp_path / "auth_sql")
+    migration = catalog / "0001_local_authentication.sql"
+    migration.write_bytes(migration.read_bytes().replace(b"CREATE", b"create", 1))
     with pytest.raises(MigrationChecksumError):
-        client.get("/protected")
+        SQLiteAuthenticationStore(path, migrations_dir=catalog)
 
 
-def test_auth_pending_catalog_migration_uses_forward_runner(request_store):
-    client, database, migration, _, _ = request_store
-    assert client.get("/protected").status_code == 200
-    version = len(list(migration.parent.glob("*.sql"))) + 1
-    migration.with_name(f"{version:04d}_fixture_extension.sql").write_bytes(
-        b"CREATE TABLE fixture_extension(value INTEGER);\n"
-    )
-    assert client.get("/protected").status_code == 200
-    with database.read() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == version
-
-
-def test_auth_identical_file_replacement_requires_revalidation(request_store, tmp_path):
-    client, database, _, _, checks = request_store
-    assert client.get("/protected").status_code == 200
-    replacement = copy2(database.path, tmp_path / "replacement.sqlite3")
-    replacement.replace(database.path)
-    assert client.get("/protected").status_code == 200
-    assert len(checks) == 2
-    assert client.get("/protected").status_code == 200
-    assert len(checks) == 2
-
-
-@pytest.mark.parametrize("retain_wal", [False, True], ids=["checkpointed", "wal"])
-def test_auth_ledger_edit_requires_revalidation(request_store, retain_wal):
-    client, database, _, _, _ = request_store
-    assert client.get("/protected").status_code == 200
-
-    def change_ledger():
-        with database.transaction() as connection:
-            connection.execute("UPDATE schema_migrations SET checksum=? WHERE version=1", ("0" * 64,))
-
-    if retain_wal:
-        with database.read():
-            change_ledger()
-            assert database.path.with_suffix(".sqlite3-wal").stat().st_size > 0
-            with pytest.raises(MigrationChecksumError):
-                client.get("/protected")
-    else:
-        change_ledger()
-        with pytest.raises(MigrationChecksumError):
-            client.get("/protected")
-
-
-def test_auth_in_place_restore_requires_revalidation(request_store):
-    client, database, _, backup, checks = request_store
-    assert client.get("/protected").status_code == 200
-    identity = database.path.stat().st_ino
-    database.path.write_bytes(backup.read_bytes())
-    assert database.path.stat().st_ino == identity
-    assert client.get("/protected").status_code == 401
-    assert len(checks) == 2
-    assert client.get("/protected").status_code == 401
-    assert len(checks) == 2
-
-@pytest.mark.parametrize("concurrent_write", [False, True])
-def test_runtime_authentication_uses_current_schema_without_the_migration_lock(request_store, monkeypatch, concurrent_write):
+def test_runtime_authentication_needs_no_migration_lock(page):
     from app.api.endpoints.webauthn import authentication_store
     from app.persistence.migrations import InstallationMigrationLock
 
-    client, database, _, _, _ = request_store
-    if concurrent_write:
-        monkeypatch.setattr(auth.SQLiteAuthenticationStore, "_finish_validation", lambda *args: False)
-    with InstallationMigrationLock(database.path.parent / ".auth-migration.lock"):
-        assert authentication_store().database.path == database.path
-        assert client.get("/protected").status_code == 200
-
-def test_idle_progress_reconciliation_preserves_startup_validation(request_store):
-    client, database, _, _, checks = request_store
-    store = auth.SQLiteAuthenticationStore(database.path)
-    for _ in range(2):
-        store.reconcile_onboarding_progress(observed_at=datetime.now(timezone.utc))
-        assert client.get("/protected").status_code == 200
-    assert len(checks) == 1
+    held_answers(page.path).clear()
+    with InstallationMigrationLock(page.path.parent / ".auth-migration.lock"):
+        assert authentication_store().database.path == page.path
+        assert page.answers() == LIVE
 
 
-def test_pairing_probe_reuses_admission_connection(request_store, monkeypatch):
-    _, database, _, _, _ = request_store
+def test_pairing_probe_reuses_admission_connection(page, monkeypatch):
+    held_answers(page.path).clear()
     connections = []
     connect = auth.AuthSQLite.connect
 
@@ -201,25 +223,23 @@ def test_pairing_probe_reuses_admission_connection(request_store, monkeypatch):
         return connect(self, **kwargs)
 
     monkeypatch.setattr(auth.AuthSQLite, "connect", counted)
-    auth.SQLiteAuthenticationStore(database.path)
+    auth.SQLiteAuthenticationStore(page.path)
     assert len(connections) == 1
 
 
 @pytest.mark.parametrize("ending", ["revoked", "principal revoked", "expired"])
-def test_an_ended_session_is_refused_at_the_next_request_while_connections_stay_open(request_store, monkeypatch, ending):
-    client, database, _, _, _ = request_store
+def test_an_ended_session_is_refused_at_the_next_request_while_connections_stay_open(page, ending):
     with connections_kept():
-        store = auth.SQLiteAuthenticationStore(database.path)
+        store = auth.SQLiteAuthenticationStore(page.path)
         for _ in range(2):
-            assert client.get("/protected").status_code == 200
+            assert page.answers() == LIVE
         with store.database.read() as connection:
             session, principal = connection.execute("SELECT session_id, principal_id FROM bridge_sessions").fetchone()
-        assert database.open_connection_count(database.path)
+        assert store.database.open_connection_count(page.path)
         if ending == "revoked":
             store.revoke(auth.RevocationKey(auth.RevocationScopeType.BRIDGE_SESSION, session))
         elif ending == "principal revoked":
             store.revoke(auth.RevocationKey(auth.RevocationScopeType.PRINCIPAL, principal))
         else:
-            later = datetime.now(timezone.utc) + timedelta(hours=1, seconds=1)
-            monkeypatch.setattr(auth.SQLiteAuthenticationStore, "_now", lambda self: later)
-        assert client.get("/protected").status_code == 401
+            page.now.value = page.session.policy.expires_at
+        assert page.answers() == ENDED

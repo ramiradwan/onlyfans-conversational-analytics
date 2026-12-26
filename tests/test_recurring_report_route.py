@@ -16,6 +16,8 @@ from app.api import security
 from app.api.endpoints.insights import router
 from app.api.security import webauthn_session_token
 from app.core.config import settings
+from app.persistence import auth as auth_persistence
+from app.persistence.auth import SQLiteAuthenticationStore
 from app.security.activation_gate import reset_activation
 from app.services import insights_service
 from tests.continuous_analytics_fixture import ACCOUNT
@@ -40,15 +42,14 @@ def report_client(x, path, monkeypatch, *, organization=None, navigation=None, s
                 scope['organization_id'] = organization
             identity = make_identity_fixture(path, creator_account_id=ACCOUNT, now=x.f.clock.now, scope=scope)
         else:
-            from app.persistence.auth import SQLiteAuthenticationStore
-
             assert organization is None
             now = x.f.clock.now
             auth = SQLiteAuthenticationStore(path, clock=lambda: now)
             identity = SimpleNamespace(auth=auth, session=session, policy=auth.read_bridge_session(session.session_value).policy)
         patch.setattr(settings, 'auth_database_path', identity.auth.database.path)
-        patch.setattr(security, 'SQLiteAuthenticationStore', Mock(return_value=identity.auth,
-            read_current_bridge_session=lambda _, value: identity.auth.read_bridge_session(value)))
+        patch.setattr(security, 'SQLiteAuthenticationStore',
+                      Mock(wraps=SQLiteAuthenticationStore, return_value=identity.auth))
+        patch.setitem(auth_persistence._session_stores, identity.auth.database.path, identity.auth)
         patch.setattr(licensed_pipeline, '_auth_store', lambda _: identity.auth)
         scheduled = []
         resources = QuestionResources(x.f.source, x.f.pipeline, clock=lambda: x.f.clock.now,

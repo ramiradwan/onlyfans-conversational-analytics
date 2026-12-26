@@ -13,6 +13,7 @@ from app.api import security
 from app.api.endpoints import saved_data, transport_ws, webauthn
 from app.api.security import csrf_token, webauthn_session_token
 from app.core.config import settings
+from app.persistence import auth
 from app.persistence.auth import (
     AuthenticationStateError, AuthorizedAccountBinding, BridgeSessionIssue, SQLiteAuthenticationStore,
     TicketBinding, TicketIssue, TicketPurpose,
@@ -70,8 +71,9 @@ def test_lock_ends_open_sessions_and_tickets_and_preserves_the_installed_credent
     opened = StartupState(inbox="ready", findings="ready", analytics="ready", retrying=None, steps=None)
     app.state.startup_states = Mock(listen=lambda account, wake: nullcontext(lambda again: opened))
     app.dependency_overrides[webauthn.require_activated_runtime] = lambda: None
-    monkeypatch.setattr(security, "SQLiteAuthenticationStore", Mock(
-        return_value=store, read_current_bridge_session=lambda _, value: store.read_bridge_session(value)))
+    monkeypatch.setattr(settings, "auth_database_path", path)
+    monkeypatch.setattr(security, "SQLiteAuthenticationStore", Mock(wraps=SQLiteAuthenticationStore, return_value=store))
+    monkeypatch.setitem(auth._session_stores, path, store)
     monkeypatch.setattr(saved_data, "_sessions", archives)
     transport = manager()
     monkeypatch.setattr(transport_ws, "transport_manager", transport)
@@ -96,6 +98,7 @@ def test_lock_ends_open_sessions_and_tickets_and_preserves_the_installed_credent
                 "state.snapshot", "presence.state", "agent.state", "system.state", "companion.state",
             ]
             sockets.append(socket)
+            assert SQLiteAuthenticationStore.held_bridge_session(path, session.session_value)
         response = client.post(
             "/api/v1/webauthn/lock",
             headers={**headers, "Origin": ORIGIN, "X-CSRF-Token": csrf_token(second.policy)},
@@ -109,6 +112,10 @@ def test_lock_ends_open_sessions_and_tickets_and_preserves_the_installed_credent
                 socket.receive_json()
             assert disconnected.value.code == 1008
         assert not transport.bridges
+    for session in (first, second):
+        assert not store.desktop_session_is_open(session.session_id)
+        assert SQLiteAuthenticationStore.held_bridge_session(path, session.session_value) is None
+        assert SQLiteAuthenticationStore.read_current_bridge_session(path, session.session_value) is None
     assert not archives.is_open(token)
     assert store.read_bridge_session(first.session_value) is None
     assert store.read_bridge_session(second.session_value) is None
