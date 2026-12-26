@@ -270,6 +270,7 @@
     "tests/test_activation_read_scope.py": 4,
     "tests/test_activation_reconciliation_owner.py": 1,
     "tests/test_activation_review_replacement_owner.py": 3,
+    "tests/test_analysis_admission_from_store.py": 3,
     "tests/test_analysis_authorization.py": 2,
     "tests/test_analysis_facts.py": 1,
     "tests/test_analysis_restart_offline.py": 4,

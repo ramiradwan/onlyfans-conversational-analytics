@@ -62,7 +62,7 @@ After a successful capabilities call, Agent calls `agent.browser-task.waiting`. 
 
 While consent is paused from Full, Agent keeps a control-only session. It runs `agent.challenge`, `agent.authenticate`, and `agent.surface.report`, and never `agent.storage.unseal` or `agent.hello`.
 
-`agent.analysis.readiness` returns exactly `schema`, `commercial_authority`, and `analysis_admission`. It does not return CapabilityLicense bytes, license/issuance/seat/reference identifiers, grants, packages, tickets, or signing material, and evaluating readiness does not create or cache an analysis admission.
+`agent.analysis.readiness` returns exactly `schema`, `commercial_authority`, and `analysis_admission`. It does not return CapabilityLicense bytes, license/issuance/seat/reference identifiers, grants, packages, tickets, or signing material, and evaluating readiness admits no analysis. Each new analysis evaluates the same stored authority for itself.
 
 After authentication and storage unlock, Agent sends the unchanged protocol v2 `agent.hello` inside the encrypted stream. Tickets cannot authorize another session or a plaintext route. The configuration credential becomes reusable only within the handle that consumed it, with authorization rechecked on every use. Agent retains session credentials and unlocked keys in memory; durable Full data remains encrypted.
 

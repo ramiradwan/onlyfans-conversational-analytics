@@ -16,10 +16,7 @@ from app.persistence.auth import (
     VerifiedGrantReference,
 )
 from app.security import local_sessions
-from app.security.analysis_authorization import (
-    clear_analysis_policies,
-    require_cached_analysis_run,
-)
+from app.security.analysis_authorization import require_stored_analysis_run
 from app.security.capability_license_verifier import (
     CapabilityLicenseAuthorityService,
     CapabilityLicenseVerificationContext,
@@ -162,20 +159,19 @@ def test_restart_offline_reconstructs_analysis_policy_from_durable_authority(
     auth_path = tmp_path / "auth.sqlite3"
     _seed_durable_authority(auth_path)
 
-    # Simulate full Brain process loss: both process-local policy caches and
-    # cached auth-store handles disappear. No hosted transport/control-plane
-    # object is available during the restarted path.
-    clear_analysis_policies()
+    # Simulate full Brain process loss: cached auth-store handles disappear. No
+    # hosted transport/control-plane object is available during the restarted path,
+    # and analysis asks before any Agent session does.
     local_sessions._store.cache_clear()
     _auth_store.cache_clear()
     monkeypatch.setattr(settings, "auth_database_path", auth_path)
 
-    identity = AuthContext(PRINCIPAL, ACCOUNT, "agent")
-    policy = local_sessions.build_runtime_policy(identity)
-    recovered = require_cached_analysis_run(
+    recovered = require_stored_analysis_run(
         SQLiteAuthenticationStore(auth_path),
         ACCOUNT,
     )
+    identity = AuthContext(PRINCIPAL, ACCOUNT, "agent")
+    policy = local_sessions.build_runtime_policy(identity)
 
     assert policy.commercial_authority is not None
     assert recovered.commercial_authority is not None
@@ -204,27 +200,21 @@ def test_unrelated_session_change_revalidates_existing_analysis_admission(tmp_pa
     store = SQLiteAuthenticationStore(auth_path)
     from app.security.analysis_authorization import build_current_analysis_policy
 
-    clear_analysis_policies()
-    try:
-        admitted = build_current_analysis_policy(store, AuthContext(PRINCIPAL, ACCOUNT, "agent"))
-        store.close_companion_session("unrelated-session")
-        assert not store.runtime_policy_is_current(admitted)
-        refreshed = require_cached_analysis_run(store, ACCOUNT)
-        assert refreshed.authorization_epoch != admitted.authorization_epoch
-        assert refreshed.identity_authority == admitted.identity_authority
-        assert refreshed.commercial_authority == admitted.commercial_authority
-        assert store.runtime_policy_is_current(refreshed)
+    admitted = build_current_analysis_policy(store, AuthContext(PRINCIPAL, ACCOUNT, "agent"))
+    store.close_companion_session("unrelated-session")
+    assert not store.runtime_policy_is_current(admitted)
+    refreshed = require_stored_analysis_run(store, ACCOUNT)
+    assert refreshed.authorization_epoch != admitted.authorization_epoch
+    assert refreshed.identity_authority == admitted.identity_authority
+    assert refreshed.commercial_authority == admitted.commercial_authority
+    assert store.runtime_policy_is_current(refreshed)
 
-        store.revoke_authorized_account_binding(ACCOUNT)
-        with pytest.raises(RuntimeAuthorizationDenied):
-            require_cached_analysis_run(store, ACCOUNT)
-        with pytest.raises(RuntimeAuthorizationDenied, match="admission is required"):
-            require_cached_analysis_run(store, ACCOUNT)
-    finally:
-        clear_analysis_policies()
+    store.revoke_authorized_account_binding(ACCOUNT)
+    with pytest.raises(RuntimeAuthorizationDenied):
+        require_stored_analysis_run(store, ACCOUNT)
 
 
-def test_a_policy_composes_on_one_connection_and_notices_a_change_meanwhile(tmp_path, monkeypatch):
+def test_a_policy_composes_on_one_connection_and_a_change_meanwhile_counts_from_the_next(tmp_path, monkeypatch):
     from app.security.analysis_authorization import build_current_analysis_policy
 
     auth_path = tmp_path / "auth.sqlite3"
@@ -232,20 +222,17 @@ def test_a_policy_composes_on_one_connection_and_notices_a_change_meanwhile(tmp_
     store = SQLiteAuthenticationStore(auth_path)
     identity = AuthContext(PRINCIPAL, ACCOUNT, "agent")
     connect, opened = store.database.connect, []
-    monkeypatch.setattr(store.database, "connect", lambda: opened.append(1) or connect())
-    clear_analysis_policies()
-    try:
-        assert build_current_analysis_policy(store, identity).commercial_authority is not None
-        assert len(opened) == 1
-        build = store.build_runtime_policy_with_capability
+    monkeypatch.setattr(store.database, "connect", lambda **options: opened.append(1) or connect(**options))
+    assert build_current_analysis_policy(store, identity).commercial_authority is not None
+    assert len(opened) == 1
+    build = store.build_runtime_policy_with_capability
 
-        def revoked_meanwhile(*args):
-            policy = build(*args)
-            SQLiteAuthenticationStore(auth_path).revoke_authorized_account_binding(ACCOUNT)
-            return policy
+    def revoked_meanwhile(*args, **kwargs):
+        policy = build(*args, **kwargs)
+        SQLiteAuthenticationStore(auth_path).revoke_authorized_account_binding(ACCOUNT)
+        return policy
 
-        monkeypatch.setattr(store, "build_runtime_policy_with_capability", revoked_meanwhile)
-        with pytest.raises(RuntimeAuthorizationDenied, match="changed during composition"):
-            build_current_analysis_policy(store, identity)
-    finally:
-        clear_analysis_policies()
+    monkeypatch.setattr(store, "build_runtime_policy_with_capability", revoked_meanwhile)
+    assert build_current_analysis_policy(store, identity).commercial_authority is not None
+    with pytest.raises(RuntimeAuthorizationDenied, match="identity/account authority"):
+        build_current_analysis_policy(store, identity)

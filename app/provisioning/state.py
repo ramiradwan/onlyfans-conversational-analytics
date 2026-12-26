@@ -56,7 +56,7 @@ def local_setup_facts(store: SQLiteAuthenticationStore, *, journey: dict | None 
         facts["installation"] = "missing"
     if identity is not None:
         # The readiness owner evaluates the analysis agent's account. This is a
-        # read-only projection, not agent authentication or cached run admission.
+        # read-only projection, not agent authentication or a run admission.
         if readiness is None:
             readiness = current_analysis_readiness(store, AuthContext(
                 identity.principal_id, identity.creator_account_id, "agent"))

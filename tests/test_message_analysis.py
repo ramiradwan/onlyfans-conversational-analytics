@@ -972,7 +972,7 @@ def test_the_app_analyzes_only_with_an_admitted_policy(world, runtime, monkeypat
         if account == "first" and answers:
             raise answers[0]
 
-    monkeypatch.setattr(analysis_authorization, "require_cached_analysis_run", require)
+    monkeypatch.setattr(analysis_authorization, "require_stored_analysis_run", require)
     monkeypatch.setattr(licensed_pipeline, "_auth_store", lambda path: None)
     monkeypatch.setattr(settings, "identity_binding_source", "verified_grants")
     first, second = world.accounts

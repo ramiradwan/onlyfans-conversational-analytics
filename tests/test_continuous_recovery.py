@@ -1132,7 +1132,7 @@ async def test_reconciliation_does_not_bypass_analysis_authorization(ready, monk
     def denied(*args):
         raise RuntimeAuthorizationDenied('Analysis is not authorized')
     monkeypatch.setattr(licensed, '_auth_store', lambda path: object())
-    monkeypatch.setattr(licensed, 'require_cached_analysis_run', denied)
+    monkeypatch.setattr(licensed, 'require_stored_analysis_run', denied)
     pipeline = licensed.LicensedAnalyticsPipeline(ready.source, projections=ready.stores.projections,
         enrichment=ready.pipeline.enrichment, clock=lambda: NOW)
     scheduler = InProcessProjectionScheduler(pipeline)
@@ -1146,11 +1146,9 @@ async def test_reconciliation_does_not_bypass_analysis_authorization(ready, monk
 
 
 @pytest.mark.asyncio
-async def test_licensed_reconciliation_survives_unrelated_session_epoch(ready, tmp_path, monkeypatch):
+async def test_licensed_analysis_starts_without_a_message_and_while_another_session_closes(ready, tmp_path, monkeypatch):
     import app.analytics.licensed_pipeline as licensed
     from app.persistence.auth import SQLiteAuthenticationStore
-    from app.security.analysis_authorization import build_current_analysis_policy, clear_analysis_policies
-    from app.security.runtime_policy import AuthContext
     from tests import test_analysis_restart_offline as authority_fixture
 
     monkeypatch.setattr(authority_fixture, "ACCOUNT", ACCOUNT)
@@ -1158,8 +1156,16 @@ async def test_licensed_reconciliation_survives_unrelated_session_epoch(ready, t
     authority_fixture._seed_durable_authority(auth_path)
     store = SQLiteAuthenticationStore(auth_path)
     monkeypatch.setattr(licensed, "_auth_store", lambda path: store)
-    clear_analysis_policies()
-    build_current_analysis_policy(store, AuthContext(authority_fixture.PRINCIPAL, ACCOUNT, "agent"))
+    compose, closing = store.build_runtime_policy_with_capability, []
+
+    def closed_meanwhile(*args, **kwargs):
+        policy = compose(*args, **kwargs)
+        if closing == ["due"]:
+            closing.append("done")
+            SQLiteAuthenticationStore(auth_path).close_companion_session("another-session")
+        return policy
+
+    monkeypatch.setattr(store, "build_runtime_policy_with_capability", closed_meanwhile)
     pipeline = licensed.LicensedAnalyticsPipeline(ready.source, projections=ready.stores.projections,
         enrichment=ready.pipeline.enrichment, clock=lambda: NOW)
     scheduler = InProcessProjectionScheduler(pipeline)
@@ -1167,12 +1173,13 @@ async def test_licensed_reconciliation_survives_unrelated_session_epoch(ready, t
         await scheduler.start()
         assert (await scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
         assert len(pipeline.projections.get(ACCOUNT).message_enrichments) == 9
-        store.close_companion_session("unrelated-session")
+        closing.append("due")
         with ready.repositories.database.transaction() as db:
             insert_message(db, "chat-1", "older-history", NOW-timedelta(days=40), 4)
             advance(db)
         await scheduler.reconcile_once()
         assert (await scheduler.wait(ACCOUNT)).availability == AvailabilityStatus.AVAILABLE
+        assert closing == ["due", "done"]
         assert len(pipeline.projections.get(ACCOUNT).message_enrichments) == 10
         cold_equal(ready, pipeline.projections.get_artifact(ACCOUNT))
 
@@ -1186,7 +1193,6 @@ async def test_licensed_reconciliation_survives_unrelated_session_epoch(ready, t
         assert [analyzer.calls for analyzer in ready.analyzers] == calls
     finally:
         assert await scheduler.close(timeout=10)
-        clear_analysis_policies()
 
 
 @pytest.mark.asyncio

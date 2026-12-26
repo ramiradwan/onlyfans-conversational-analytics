@@ -20,7 +20,7 @@ POST accepts uncompressed `application/json` bodies of at most 16 KiB. Duplicate
 
 The question response contains opaque source references, not message text. Evidence responses contain the exact source text and native conversation/message identifiers for local navigation. Render that text as text, not HTML. The frontend must discard displayed results when the account or source revision changes.
 
-Rebuild accepts an empty JSON object and no query parameters. It revalidates current analysis authority before admitting bounded scheduler work and returns `202` with `{"availability":"building"}`. Repeated requests coalesce. A forced build recomputes even an unchanged source revision, while ordinary recovery can reuse a current publication. The worker rechecks analysis admission before building.
+Rebuild accepts an empty JSON object and no query parameters. It requires a live creator session with the account's current grants, revalidates current analysis authority before admitting bounded scheduler work and returns `202` with `{"availability":"building"}`. Repeated requests coalesce. A forced build recomputes even an unchanged source revision, while ordinary recovery can reuse a current publication. The worker rechecks analysis admission before building.
 
 ## Available source information
 
