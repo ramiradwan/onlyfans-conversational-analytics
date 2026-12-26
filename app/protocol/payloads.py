@@ -25,7 +25,7 @@ AgentCapability = Literal[
 AgentCapabilityToken = Annotated[
     str, Field(strict=True, max_length=64, pattern=r"^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$")
 ]
-BridgeCapability = Literal["state.snapshot", "state.delta", "presence.state", "message.page", "state.catchup_freshness", "companion.checkpoint", "bridge.lifetime", "startup.ready", "inbox.search", "inbox.window", "analytics.heads", "report.progress", "model.progress", "storage.heads"]
+BridgeCapability = Literal["state.snapshot", "state.delta", "presence.state", "message.page", "state.catchup_freshness", "companion.checkpoint", "bridge.heartbeat", "bridge.lifetime", "startup.ready", "inbox.search", "inbox.window", "analytics.heads", "report.progress", "model.progress", "storage.heads"]
 
 
 class AgentHelloPayload(StrictModel):
@@ -95,6 +95,12 @@ class BridgeSessionPayload(StrictModel):
     creator_account_id: NonEmptyString
     negotiated_protocol_version: Literal["2"]
     server_version: NonEmptyString
+    heartbeat_interval_seconds: Annotated[int, Field(gt=0, le=300)] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+
+
+class BridgeHeartbeatPayload(StrictModel):
+    """The frame itself says that the connection lives."""
 
 
 class AgentHeartbeatPayload(StrictModel):

@@ -29,7 +29,7 @@ from app.transport.manager import InMemoryTransportManager
 from tests.test_projection_v2 import (
     ACCOUNT, STREAM, chat, commit_message_delta, commit_seed, envelope, identity, raw_message,
 )
-from tests.wait_support import TEST_WAIT_SECONDS
+from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
 
 pytestmark = pytest.mark.ci_tier("integration")
 START = datetime(2026, 8, 1, 12, tzinfo=timezone.utc)
@@ -418,6 +418,86 @@ def test_an_expiry_keeps_the_inbox_open_and_a_deletion_beside_it_closes_it(three
     assert database.projection_deletion_mark(ACCOUNT) == mark + 1
     assert [answer() for answer in answers]
     assert "other" not in json.dumps(shown(three.pages("other")))
+
+
+class HeldPage:
+    """A connection that takes no frame before `release` is set."""
+
+    def __init__(self):
+        self.frames, self.entered, self.release = [], asyncio.Event(), asyncio.Event()
+
+    async def send_text(self, raw):
+        self.entered.set()
+        await self.release.wait()
+        self.frames.append(json.loads(raw))
+
+    async def close(self, code, reason):
+        self.release.set()
+
+    def told(self):
+        return [frame for frame in self.frames if frame["type"] != "system.state"]
+
+
+@pytest.mark.asyncio
+async def test_an_expiry_withholds_the_list_and_the_answer_that_wait_for_a_page(three):
+    manager, database, page = InMemoryTransportManager(three.stores), three.stores.database, HeldPage()
+    binding = await manager.bind_bridge(page, principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+    three.now = START
+    try:
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            await manager.broadcast_agent_state(ACCOUNT)
+            await page.entered.wait()
+            answer = three.search("new", "text due", False)
+            assert answer["total"] == 1
+            await manager.send_bridge(page, "inbox.result", answer, correlation_id=uuid4())
+            await manager.send_snapshot(binding)
+            assert binding.listed == database.deletion_count(ACCOUNT)
+            three.now = LATER
+            assert three.retention.enforce(ACCOUNT) == ["due"]
+            page.release.set()
+            await wait_for_test_state(lambda: page.told() and page.told()[-1]["type"] == "state.snapshot")
+        # The connection stays, and brings a list from after the expiry in place of what waited.
+        assert [frame["type"] for frame in page.told()] == ["agent.state", "state.snapshot"]
+        assert page.told()[-1]["payload"]["removals"] == database.deletion_count(ACCOUNT)
+        assert "Text due" not in json.dumps(page.frames) and binding.connection_id in manager.bridges
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+async def test_lists_go_out_while_an_expiry_runs_during_each_of_their_reads(creator, monkeypatch):
+    """Such a list tells the count from before its read, and the page hides what was removed since."""
+    monkeypatch.setattr(module, "EXPIRY_GROUP_SIZE", 1)
+    database, page = creator.stores.database, HeldPage()
+    database.track_deletion_fences(frozenset())
+    names = ["first", "second", "third"]
+    creator.seed([chat(name) for name in names], [
+        dict(raw_message(name, name), sent_at=(START - timedelta(days=20, seconds=-place)).isoformat())
+        for place, name in enumerate(names)])
+    creator.replay()
+    creator.now = LATER
+    manager = InMemoryTransportManager(creator.stores)
+    read, removed = manager.projection.window_snapshot, []
+
+    def overtaken(*args, **options):
+        payload = read(*args, **options)
+        removed.extend(creator.retention.enforce_within(ACCOUNT, 0)[0])
+        return payload
+
+    monkeypatch.setattr(manager.projection, "window_snapshot", overtaken)
+    page.release.set()
+    binding = await manager.bind_bridge(page, principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+    try:
+        before = database.deletion_count(ACCOUNT)
+        for number in range(1, len(names) + 1):
+            await manager.send_snapshot(binding)
+            await wait_for_test_state(lambda: len(page.frames) == number)
+        assert removed == names
+        assert [frame["payload"]["removals"] - before for frame in page.frames] == [0, 1, 2]
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
 
 
 @pytest.mark.parametrize("policy,days", [("finite", 90), ("indefinite_until_delete", None)])

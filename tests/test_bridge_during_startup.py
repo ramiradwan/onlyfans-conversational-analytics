@@ -25,6 +25,7 @@ from app.api.dependencies import require_analytics_account
 from app.api.endpoints import saved_data, transport_ws
 from app.bootstrap import StartupStore, bridge_store, transport_manager
 from app.core.readiness import startup_owner, startup_step
+from app.persistence.companion_pairing import CompanionPairingPersistence
 from app.persistence.history import ProjectionCursorStale
 from app.persistence.retention import CreatorVaultRetention
 from app.protocol import BRIDGE_TO_BRAIN_ADAPTER
@@ -50,12 +51,15 @@ def bounded_frames(monkeypatch):
     monkeypatch.setattr(WebSocketTestSession, "receive", lambda socket: socket.portal.call(frame, socket))
 
 
-def connect(socket):
+def connect(socket, *more):
     hello = fixture("bridge.hello")
-    hello["payload"]["capabilities"].extend(CAPABILITIES)
+    hello["payload"]["capabilities"].extend([*CAPABILITIES, *more])
     socket.send_json(hello)
     session = socket.receive_json()
     assert session["type"] == "bridge.session"
+    # A page that does not ask for heartbeats refuses a field that it does not know.
+    assert session["payload"].get("heartbeat_interval_seconds", "none") == (
+        transport_ws.BRIDGE_HEARTBEAT_SECONDS if more else "none")
     return dict(connection_id=session["payload"]["connection_id"], creator_account_id=DEV_ACCOUNT_ID,
                 bridge_session_id=hello["payload"]["bridge_session_id"])
 
@@ -68,7 +72,7 @@ def startup(socket):
 
 @pytest.fixture
 def inbox(monkeypatch):
-    """The program with an inbox whose state the test sets. The state is not repeated."""
+    """The program with an inbox whose state and a clock whose time the test sets. The state is not repeated."""
     transport_manager.reset()
     monkeypatch.setattr(transport_ws, "STATE_REPEAT_SECONDS", 3600)
     with TestClient(main.app) as client:
@@ -77,9 +81,14 @@ def inbox(monkeypatch):
         def become(state):
             bridge_store.storage_state = lambda: state
 
+        async def forward(seconds):
+            loop = asyncio.get_running_loop()
+            now = loop.time
+            monkeypatch.setattr(loop, "time", lambda: now() + seconds)
+
         become("starting")
         try:
-            yield SimpleNamespace(client=client, become=become)
+            yield SimpleNamespace(client=client, become=become, forward=partial(client.portal.call, forward))
         finally:
             bridge_store.storage_state = None
             transport_manager.reset()
@@ -114,7 +123,8 @@ def the_rest(client, page, socket):
     client.portal.call(binding.queue_system_repair)
     client.portal.call(wait_for_test_state, lambda: binding.startup is not told)
     client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
-    client.portal.call(binding.queue.put, ('{"type": "end"}', None))
+    binding.waiting["end"] = '{"type": "end"}', None
+    client.portal.call(binding.queued.set)
     return until(socket, lambda frame: frame["type"] == "end")[:-1]
 
 
@@ -215,9 +225,16 @@ def test_no_message_is_carried_out_before_the_inbox_opens(inbox, monkeypatch, ki
 
 # Where the inbox opens while a page connects. A closed one opens again for the page.
 @pytest.mark.parametrize("moment", ["before", "while the state is sent", "after", "closes before the binding",
-                                    "closes during the list", "a projection pass lists it"])
+                                    "closes during the list", "a projection pass lists it", "the read fails once"])
 def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, question, moment):
     calls, tell, snapshot, bind = [], transport_ws._tell_page, transport_manager.send_snapshot, transport_manager.bind_bridge
+    window = transport_manager.projection.window_snapshot
+
+    def read(*args, **options):
+        if moment == "the read fails once" and not calls:
+            calls.append("failed")
+            raise LookupError
+        return window(*args, **options)
 
     async def told(websocket, kind, payload, *args):
         await tell(websocket, kind, payload, *args)
@@ -245,6 +262,7 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
     monkeypatch.setattr(transport_ws, "_tell_page", told)
     monkeypatch.setattr(transport_manager, "bind_bridge", bound)
     monkeypatch.setattr(transport_manager, "send_snapshot", listed)
+    monkeypatch.setattr(transport_manager.projection, "window_snapshot", read)
     if moment not in ("while the state is sent", "after"):
         inbox.become("ready")
     with inbox.client.websocket_connect("/ws/bridge") as socket:
@@ -388,7 +406,7 @@ def test_removals_are_told_while_the_list_is_still_being_read(inbox, monkeypatch
     assert lists(frames)[-1]["removed"].items() >= dict(zip(names, counts)).items()
 
 
-@pytest.mark.parametrize("cause,refusals", [("removal", 1), ("removal", 2), ("removal", 5), ("question", 2)])
+@pytest.mark.parametrize("cause,refusals", [("removal", 1), ("removal", 2), ("removal", 5), ("question", 2), ("failure", 2)])
 def test_a_refused_list_comes_later(inbox, monkeypatch, cause, refusals):
     seed()
     read, refused = transport_manager.projection.window_snapshot, []
@@ -396,7 +414,7 @@ def test_a_refused_list_comes_later(inbox, monkeypatch, cause, refusals):
     def refuse(*args, **options):
         if len(refused) < refusals:
             refused.append(None)
-            raise ProjectionCursorStale("cursor_stale")
+            raise LookupError if cause == "failure" else ProjectionCursorStale("cursor_stale")
         return read(*args, **options)
 
     inbox.become("ready")
@@ -412,11 +430,96 @@ def test_a_refused_list_comes_later(inbox, monkeypatch, cause, refusals):
                                   payload=dict(page, last_applied_view_revision=0, reason="revision_gap")))
         inbox.client.portal.call(wait_for_test_state, lambda: refused)
         removals, frames = transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID), []
-        # The program repeats the state every five seconds, and each repeat asks for the list that is missing.
-        for _ in range(refusals):
-            frames += the_rest(inbox.client, page, socket)
+        # Each checkpoint asks for the list while it is missing.
+        end = time.monotonic() + TEST_WAIT_SECONDS
+        while not lists(frames):
+            assert time.monotonic() < end, len(refused)
+            inbox.forward(5)
+            frames += until_companion(socket)
+        frames += the_rest(inbox.client, page, socket)
     assert len(refused) == refusals
     assert [item["removals"] for item in lists(frames)] == [removals]
+
+
+@pytest.mark.parametrize("held", ["the inbox", "the first list", "the session check"])
+def test_a_page_hears_that_its_connection_lives_whatever_holds_its_frames(inbox, monkeypatch, held):
+    guard, read = transport_ws._guard_pairing_reader, transport_manager.projection.window_snapshot
+    entered, release = Event(), Event()
+
+    def hold(answer):
+        entered.set()
+        assert release.wait(TEST_WAIT_SECONDS)
+        return answer()
+
+    def guarded(websocket, binding):
+        guard(websocket, binding)
+        websocket.state.pairing_reader = partial(hold, websocket.state.pairing_reader)
+
+    if held == "the first list":
+        monkeypatch.setattr(transport_manager.projection, "window_snapshot",
+                            lambda *args, **options: hold(partial(read, *args, **options)))
+    elif held == "the session check":
+        monkeypatch.setattr(transport_ws, "_guard_pairing_reader", guarded)
+    if held != "the inbox":
+        inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        connect(socket, "bridge.heartbeat")
+        startup(socket)
+        assert held == "the inbox" or entered.wait(TEST_WAIT_SECONDS)
+        try:
+            for _ in range(30 // transport_ws.BRIDGE_HEARTBEAT_SECONDS):
+                inbox.forward(transport_ws.BRIDGE_HEARTBEAT_SECONDS)
+                heard = socket.receive_json()
+                assert (heard["type"], heard["payload"]) == ("bridge.heartbeat", {})
+        finally:
+            release.set()
+            inbox.become("ready")
+        assert len(lists(until(socket, lambda frame: frame["type"] == "state.snapshot"))) == 1
+
+
+def test_an_older_page_gets_no_heartbeat(inbox):
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        connect(socket)
+        startup(socket)
+        inbox.forward(transport_ws.BRIDGE_HEARTBEAT_SECONDS)
+        inbox.become("unavailable")
+        assert startup(socket)["inbox"] == "unavailable"
+
+
+@pytest.mark.parametrize("fails", ["a send", "the pairing read"])
+def test_a_page_that_the_program_drops_hears_of_it_and_gets_a_list_again(inbox, monkeypatch, fails):
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket)
+        until_companion(socket)
+        the_rest(inbox.client, page, socket)
+        with monkeypatch.context() as patched:
+            patched.setattr(transport_manager, "send_bridge" if fails == "a send" else "_send_pairing_head",
+                            AsyncMock(side_effect=LookupError))
+            if fails == "a send":
+                inbox.client.portal.call(transport_manager.broadcast_agent_state, DEV_ACCOUNT_ID)
+            else:
+                inbox.forward(5)
+            with pytest.raises(WebSocketDisconnect) as ended:
+                socket.receive_json()
+        assert ended.value.code == 1013 and not transport_manager.bridges
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        connect(socket)
+        assert len(lists(until_companion(socket))) == 1
+
+
+def test_the_checkpoint_goes_out_while_the_pairing_revision_cannot_be_read(inbox, monkeypatch):
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket)
+        revision = until_companion(socket)[-1]["payload"]["revision"]
+        the_rest(inbox.client, page, socket)
+        monkeypatch.setattr(CompanionPairingPersistence, "head", Mock(side_effect=LookupError))
+        for _ in range(3):
+            inbox.forward(5)
+            checkpoint = until_companion(socket)[-1]["payload"]
+            # The page compares its list with this revision, and asks for a list that it misses.
+            assert checkpoint["revision"] == revision and "view_revision" in checkpoint
 
 
 def test_every_page_of_the_account_hears_of_a_removal_and_no_page_of_another(inbox):

@@ -173,13 +173,14 @@ class BridgeBinding:
     window: dict = field(default_factory=dict)
     shown: str | None = None
     parent_session_id: str | None = None
-    ended: bool = False
     pairing_revision: int | None = None
     marker: str | None = None
-    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=16))
+    # The frames that wait to be sent, only the newest of each kind.
+    waiting: dict = field(default_factory=dict)
+    queued: asyncio.Event = field(default_factory=asyncio.Event)
     sender: asyncio.Task | None = None
     startup: Any = None
-    # The number of removals before the last list that was sent. None asks for a list.
+    # Removals covered by the list handed to the sender. None asks for a list.
     listed: int | None = None
     queue_system_repair: Any = None
     report: ProgressStream | None = None
@@ -695,8 +696,7 @@ class InMemoryTransportManager:
             self.schedule_projection(account_id)
 
     async def stop(self) -> None:
-        for connection_id in tuple(self.bridges):
-            await self.disconnect_bridge(connection_id)
+        await asyncio.gather(*map(self.disconnect_bridge, tuple(self.bridges)))
         for watcher in self._companion_tasks:
             watcher.cancel()
         await asyncio.gather(*self._companion_tasks, return_exceptions=True)
@@ -923,23 +923,30 @@ class InMemoryTransportManager:
         socket = binding.websocket
         try:
             while True:
-                frames = [await binding.queue.get()]
-                async with asyncio.timeout(3):
-                    guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
-                    if guard and not await asyncio.to_thread(guard):
-                        raise AuthorizationError("Session changed")
-                    # One session check covers the frames queued while it ran.
-                    frames += [binding.queue.get_nowait() for _ in range(binding.queue.qsize())]
-                    for frame, cut in frames:
-                        if callable(cut):
-                            if not await asyncio.to_thread(cut):
-                                continue
-                        elif cut and (cut[0] is None or cut[0] != self.canonical_database.projection_deletion_mark(
-                                binding.creator_account_id)):
-                            return await self.end_desktop_session(binding, 1012)
-                        await socket.send_text(frame)
+                await binding.queued.wait()
+                guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
+                if guard and not await asyncio.to_thread(guard):
+                    raise AuthorizationError("Session changed")
+                # One session check covers the frames queued while it ran.
+                frames, binding.waiting = binding.waiting, {}
+                binding.queued.clear()
+                for frame, cut in frames.values():
+                    if callable(cut):
+                        if not await asyncio.to_thread(cut):
+                            continue
+                    elif cut and (cut[0] is None or cut != self._removals(binding)):
+                        # A removal overtook the frame. The page gets another list, and asks for a search again.
+                        binding.listed = None
+                        self.schedule_projection(binding.creator_account_id)
+                        continue
+                    await socket.send_text(frame)
         except Exception as error:
-            await self.end_desktop_session(binding, 1013, "frames", error)
+            await self.disconnect_bridge(binding.connection_id, "frames", error)
+
+    def _removals(self, binding):
+        """Return the count of the deletions that close the inbox, None while one is pending, and that of all removals."""
+        database, account = self.canonical_database, binding.creator_account_id
+        return database.projection_deletion_mark(account), database.deletion_count(account)
 
     def _retire_agent(self, connection_id: UUID) -> AgentLease | None:
         lease = self.agent_connections.pop(connection_id, None)
@@ -955,13 +962,33 @@ class InMemoryTransportManager:
             await self.broadcast_agent_state(lease.creator_account_id)
             await self.broadcast_catchup(lease.creator_account_id)
 
-    async def end_desktop_session(self, binding: BridgeBinding, code: int = 1008, place="", error=None) -> None:
-        if binding.ended:
+    async def end_desktop_session(self, binding: BridgeBinding) -> None:
+        await self.disconnect_bridge(binding.connection_id, code=1008)
+
+    def open_conversations(self, creator_account_id: str) -> tuple[str, ...]:
+        """Return the conversations that connected browsers show for this account."""
+        return tuple(sorted({
+            binding.shown for binding in tuple(self.bridges.values())
+            if binding.creator_account_id == creator_account_id and binding.shown
+        }))
+
+    async def disconnect_bridge(self, connection_id: UUID, place="", error=None, *, code: int = 1013) -> None:
+        """Take a page off the list and close its connection. Only a page that hears of the end connects again."""
+        binding = self.bridges.pop(connection_id, None)
+        if binding is None:
             return
-        binding.ended = True
         if error:
             logger.warning("bridge_closed_for_another_attempt place=%s error=%s", place, type(error).__name__)
-        await self.disconnect_bridge(binding.connection_id)
+        if binding.watching and binding.watching is not asyncio.current_task():
+            binding.watching.cancel()
+        if binding.sender and binding.sender is not asyncio.current_task():
+            binding.sender.cancel()
+        has_account_bridge = any(
+            candidate.creator_account_id == binding.creator_account_id
+            for candidate in self.bridges.values()
+        )
+        if not has_account_bridge:
+            self._pairing_wake.set()
         try:
             async with asyncio.timeout(2):
                 if code != 1008:
@@ -973,30 +1000,9 @@ class InMemoryTransportManager:
                     })
                 finally:
                     await binding.websocket.close(code=1008, reason="unauthorized")
-        except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
+        except Exception:
+            # The connection had already ended, or its end took too long. The page is off the list in both cases.
             pass
-
-    def open_conversations(self, creator_account_id: str) -> tuple[str, ...]:
-        """Return the conversations that connected browsers show for this account."""
-        return tuple(sorted({
-            binding.shown for binding in tuple(self.bridges.values())
-            if binding.creator_account_id == creator_account_id and binding.shown
-        }))
-
-    async def disconnect_bridge(self, connection_id: UUID) -> None:
-        binding = self.bridges.pop(connection_id, None)
-        if binding is None:
-            return
-        if binding.watching and binding.watching is not asyncio.current_task():
-            binding.watching.cancel()
-        if binding.sender and binding.sender is not asyncio.current_task():
-            binding.sender.cancel()
-        has_account_bridge = any(
-            candidate.creator_account_id == binding.creator_account_id
-            for candidate in self.bridges.values()
-        )
-        if not has_account_bridge:
-            self._pairing_wake.set()
 
     def is_current_fence(self, lease: AgentLease) -> bool:
         return self.active_agents.get(lease.creator_account_id) is lease and lease.status != "disconnected"
@@ -1049,22 +1055,25 @@ class InMemoryTransportManager:
                 except AuthorizationError:
                     await self.end_desktop_session(binding)
                 except Exception as error:
-                    await self.end_desktop_session(binding, 1013, "list", error)
+                    await self.disconnect_bridge(binding.connection_id, "list", error)
             if changed:
                 await self.broadcast_system_state(account_id)
             if activation is None and account_id not in self._projection_pending_accounts:
                 return latest
 
     def _behind(self, binding):
-        """Say whether a page with an open inbox has no list from after the last removal."""
-        return ((binding.startup or {}).get("inbox") == "ready"
+        """Say whether a page with an open inbox has no list from after the last removal.
+
+        A page that hears no startup states is only served while the inbox is open.
+        """
+        return ((not binding.startup or binding.startup.get("inbox") == "ready")
                 and binding.listed != self.canonical_database.deletion_count(binding.creator_account_id))
 
     async def send_snapshot(self, binding, correlation_id=None, *, again=True):
         """Send the list with the removals before its read. Without `again`, a page does not get the same list twice.
 
-        A removal can overtake the read, and a read can be refused. Then the page is behind, and
-        its watcher asks for another list at the next change or repeat of the state.
+        A removal can overtake the read, and a read can be refused or fail. Then the page is behind,
+        and its watcher asks for another list at the next change or repeat of the state.
         """
         account = binding.creator_account_id
         position = binding.window
@@ -1074,6 +1083,9 @@ class InMemoryTransportManager:
             payload = await asyncio.to_thread(self.projection.window_snapshot, account, **position)
         except (ProjectionCursorStale, ProjectionReplayPending):
             payload = None
+        except Exception as error:
+            logger.warning("bridge_list_read_failed error=%s", type(error).__name__)
+            payload = None
         if mark is None or payload is None:
             binding.listed = None
             return
@@ -1082,9 +1094,8 @@ class InMemoryTransportManager:
         known = not again and binding.listed == removals["removals"]
         if binding.data_revision is not None and payload["view_revision"] < binding.data_revision + known:
             return
-        if await self.send_bridge(binding.websocket, "state.snapshot", dict(payload, **removals),
-                                  correlation_id=correlation_id, mark=mark):
-            binding.listed = removals["removals"]
+        await self.send_bridge(binding.websocket, "state.snapshot", dict(payload, **removals),
+                               correlation_id=correlation_id, mark=mark)
 
     def schedule_projection(
         self, account_id: str
@@ -1581,6 +1592,11 @@ class InMemoryTransportManager:
             payload.pop("catchup_freshness", None)
             if negotiated:
                 payload["catchup_freshness"] = self.catchup.state(binding.creator_account_id, now=utc_now())
+            if binding is not None:
+                # The initial read and a repair can overlap. Record both parts before a direct send
+                # can yield, even for a page that uses the original revision on the wire.
+                binding.data_revision = payload["view_revision"]
+                binding.listed = payload.get("removals")
         elif message_type == "state.delta":
             payload["changes"] = [change for change in payload["changes"]
                 if negotiated or change["type"] != "catchup_freshness.replace"]
@@ -1588,8 +1604,6 @@ class InMemoryTransportManager:
                 return {}
         if (binding is not None and message_type in {"state.snapshot", "state.delta"}
                 and (binding.marker or negotiated or self.catchup.supported(binding.creator_account_id))):
-            if message_type == "state.snapshot":
-                binding.data_revision = payload["view_revision"]
             if binding.view_revision is not None:
                 payload["view_revision"] = max(payload["view_revision"], binding.view_revision + 1)
             binding.view_revision = payload["view_revision"]
@@ -1611,18 +1625,24 @@ class InMemoryTransportManager:
     ) -> dict[str, Any]:
         serialized = frame_text(adapter, message_type, payload, correlation_id)
         if binding and binding.sender and message_type != "protocol.error":
-            try:
-                cut = None
-                if message_type in {"state.snapshot", "state.delta", "inbox.result"}:
-                    if mark is None:
-                        mark = self.canonical_database.projection_deletion_mark(binding.creator_account_id)
-                    cut = (mark,)
-                if message_type in ("report.progress", "model.progress"):
-                    cut = getattr(websocket.state, message_type.split(".")[0] + "_current")
-                binding.queue.put_nowait((serialized, cut))
-            except asyncio.QueueFull as error:
-                await self.disconnect_bridge(binding.connection_id)
-                binding.sender = asyncio.create_task(self.end_desktop_session(binding, 1013, "queue", error))
+            cut = None
+            if message_type in {"state.snapshot", "state.delta", "inbox.result"}:
+                # An expiry can run during every read of a list, so only a removal while the frame waits counts.
+                # A deletion that closes the inbox also counts from the caller's `mark`, which is from before the read.
+                current, count = self._removals(binding)
+                cut = current if mark is None else mark, count
+            if message_type in ("report.progress", "model.progress"):
+                cut = getattr(websocket.state, message_type.split(".")[0] + "_current")
+            if message_type == "state.snapshot":
+                # The page gets the newest list, and no change of an earlier one.
+                binding.waiting = {key: frame for key, frame in binding.waiting.items()
+                                   if key[0] not in {"state.snapshot", "state.delta"}}
+            # A frame replaces the waiting one with the same parts, because the page keeps a part that a newer
+            # state leaves out. Of its searches the page takes only the answer to the last one.
+            key = (message_type, *payload)
+            binding.waiting.pop(key, None)
+            binding.waiting[key] = serialized, cut
+            binding.queued.set()
         else:
             await websocket.send_text(serialized)
         return json.loads(serialized)
@@ -1986,7 +2006,7 @@ class InMemoryTransportManager:
                             # Only a page without a list hears of an open inbox before the analysis is known.
                             wait = await publish(state, new)
             except Exception as error:
-                await self.end_desktop_session(binding, 1013, "startup state", error)
+                await self.disconnect_bridge(binding.connection_id, "startup state", error)
 
         binding.queue_system_repair = queue_repair if reader else None
         binding.watching = asyncio.create_task(watch())
@@ -2069,11 +2089,12 @@ class InMemoryTransportManager:
                         deadline = due
                     head = None
                     for binding in tuple(self.bridges.values()):
-                        if (binding.creator_account_id != account or binding.pairing_revision is None
-                                or revision is None):
+                        if binding.creator_account_id != account or binding.pairing_revision is None:
                             continue
+                        # The checkpoint also repairs the list, so it goes out while the revision can't be read.
+                        known = binding.pairing_revision if revision is None else revision
                         check = repair and "companion.checkpoint" in binding.capabilities
-                        if not check and (not changed or binding.pairing_revision >= revision):
+                        if not check and (not changed or binding.pairing_revision >= known):
                             continue
                         try:
                             view, frames = None, ()
@@ -2081,12 +2102,12 @@ class InMemoryTransportManager:
                                 if head is None:
                                     head = getattr(self.history, "account_revision", lambda _: (0, 0))(account)[1]
                                 view, frames = binding.view_revision, self._side_frames(account)
-                            await self._send_pairing_head(binding, revision, view, frames, checkpoint=check,
+                            await self._send_pairing_head(binding, known, view, frames, checkpoint=check,
                                                           head=head if check else None)
                         except AuthorizationError:
                             await self.end_desktop_session(binding)
-                        except Exception:
-                            await self.disconnect_bridge(binding.connection_id)
+                        except Exception as error:
+                            await self.disconnect_bridge(binding.connection_id, "checkpoint", error)
                 expiry = loop.time() + (deadline - utc_now()).total_seconds() if deadline else float("inf")
 
     async def broadcast_presence_state(self, account_id: str) -> None:
@@ -2105,7 +2126,7 @@ class InMemoryTransportManager:
         message_type: str,
         payload: dict[str, Any],
     ) -> None:
-        stale: list[UUID] = []
+        stale: list[tuple[UUID, Exception]] = []
         for connection_id, binding in list(self.bridges.items()):
             if binding.creator_account_id != account_id:
                 continue
@@ -2113,10 +2134,10 @@ class InMemoryTransportManager:
                 await self.send_bridge(binding.websocket, message_type, payload)
             except AuthorizationError:
                 await self.end_desktop_session(binding)
-            except Exception:
-                stale.append(connection_id)
-        for connection_id in stale:
-            await self.disconnect_bridge(connection_id)
+            except Exception as error:
+                stale.append((connection_id, error))
+        for connection_id, error in stale:
+            await self.disconnect_bridge(connection_id, "send", error)
 
     @_guard_agent_write
     def _record_config_applied(self, lease: AgentLease, payload: Any):

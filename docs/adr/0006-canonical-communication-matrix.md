@@ -4,7 +4,9 @@
 
 Agent transport amendment: [ADR 0024](0024-authenticated-companion-sessions.md) moves Agent configuration, authentication and storage operations into the authenticated companion session. References below to Agent HTTP transport are superseded by the [session transport contract](../companion-session-transport.md).
 
-Startup amendment: Brain accepts a Bridge connection before its inbox is open. Until then it sends only `bridge.session` and `system.state`, and answers every other message with a retryable `protocol.error`. The initial `state.snapshot` follows the `system.state` that reports the open inbox. See [source verification](../analytics/read-verification.md#source-changes).
+Startup amendment: Brain accepts a Bridge connection before its inbox is open. Until then it sends `bridge.session`, `system.state` and, if Bridge offers the capability for it, `bridge.heartbeat`. It answers every message that follows `bridge.hello` with a retryable `protocol.error`. The initial `state.snapshot` follows the `system.state` that reports the open inbox. See [source verification](../analytics/read-verification.md#source-changes).
+
+Bridge heartbeat amendment: Bridge can offer the capability `bridge.heartbeat`. Brain then names an interval in `bridge.session` and sends `bridge.heartbeat` at that interval until the connection closes, also before the inbox is open. A Bridge without the capability gets neither.
 
 ## Context and problem statement
 
@@ -59,7 +61,8 @@ Choose **role-and-direction-specific discriminated unions governed by the matrix
 | `agent.hello` | WebSocket | Agent | Brain | Protocol/capabilities, `agent_installation_id`, requested `creator_account_id`, source stream/checkpoint, applied config revision | Must be first. Brain rejects unauthenticated, unauthorized, incompatible, or incomplete hello and closes; no ingest is accepted. |
 | `agent.session` | WebSocket | Brain | Agent | Accepted `connection_id`, fencing token, bound account, durable checkpoint/resume action, required config revision, lease parameters | Without it Agent sends no domain messages. Loss causes reconnect and a new connection/fencing identity. |
 | `bridge.hello` | WebSocket | Bridge | Brain | Protocol/capabilities, `bridge_session_id`, requested account, optional last view revision | Must be first. Brain rejects invalid identity/version and closes; Bridge clears account-scoped state. |
-| `bridge.session` | WebSocket | Brain | Bridge | Accepted `connection_id`, bound account, protocol/server versions | Without it Bridge does not render account state. Loss causes reconnect and a new initial snapshot. |
+| `bridge.session` | WebSocket | Brain | Bridge | Accepted `connection_id`, bound account, protocol/server versions, optional heartbeat interval | Without it Bridge does not render account state. Loss causes reconnect and a new initial snapshot. |
+| `bridge.heartbeat` | WebSocket | Brain | Bridge | Nothing. The message itself shows that the connection lives | Best effort and not replayed. Any message counts as one. After three intervals without a message Bridge marks its state degraded and reconnects. |
 | `agent.heartbeat` | WebSocket | Agent | Brain | Connection/fencing identity, current applied config revision, health summary | Best effort and not replayed. Missed lease transitions `agent.state` to stale/disconnected; it does not itself change platform-user presence or ingestion progress. |
 | `sync.required` | WebSocket | Brain | Agent | Reason, expected source state, snapshot requirements | Agent pauses later deltas, builds/sends a consistent snapshot, and retries after reconnect if the notice is lost. |
 | `ingest.snapshot` | WebSocket | Agent | Brain | `snapshot_id`, source stream, `through_seq`, complete account-scoped chats/messages | Brain validates and atomically replaces only the fenced stream/account. No ack means safe resend. Invalid non-retryable content gets `ingest.rejected`; transient failure leaves checkpoint unchanged. |

@@ -1254,7 +1254,7 @@ def test_restore_applies_latest_upstream_deletion(tmp_path, monkeypatch, kind, s
     _check_removal(repo, kind)
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["delete", "replayed", "search", "append"])
+@pytest.mark.parametrize("change", ["delete", "replayed", "search", "delta", "append"])
 async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkeypatch, change):
     import asyncio
     from app.transport.manager import InMemoryTransportManager
@@ -1264,19 +1264,19 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
     repo.database.track_deletion_fences(frozenset())
     manager.projection.catch_up(ACCOUNT)
     entered, release, finished = (asyncio.Event() for _ in range(3))
-    frames = []
+    frames, closed = [], []
 
     class Socket:
         async def send_text(self, raw):
             if not entered.is_set():
                 entered.set()
                 await release.wait()
-            frames.append(json.loads(raw)["type"])
-            if len(frames) > 1:
+            frames.append(json.loads(raw))
+            if frames[-1]["type"] == "state.snapshot":
                 finished.set()
 
         async def close(self, code, reason):
-            assert code == 1012
+            closed.append(code)
             finished.set()
 
     def remove():
@@ -1301,6 +1301,12 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
                 await manager.send_bridge(socket, "inbox.result", result, correlation_id=uuid4())
             finally:
                 search.close()
+        elif change == "delta":
+            await manager.send_bridge(socket, "state.delta", {
+                "creator_account_id": ACCOUNT, "view_revision": 1, "committed_at": NOW.isoformat(),
+                "changes": [{"type": "live_freshness.replace",
+                             "live_freshness": manager.history.live_freshness(ACCOUNT)}],
+            })
         else:
             await manager.send_snapshot(binding)
         if change == "append":
@@ -1310,12 +1316,54 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
             remove()
         release.set()
         await asyncio.wait_for(finished.wait(), TEST_WAIT_SECONDS)
-        delivered = change == "append"
-        assert frames == ["agent.state", "state.snapshot"][:1 + delivered]
-        assert (binding.connection_id in manager.bridges) is delivered
+        # The connection stays, and brings a list from after the deletion in place of what waited.
+        assert not closed and binding.connection_id in manager.bridges
+        told = [frame for frame in frames if frame["type"] != "system.state"]
+        assert [frame["type"] for frame in told] == ["agent.state", "state.snapshot"]
+        listed = told[1]["payload"]
+        assert listed["removals"] == binding.listed == repo.database.deletion_count(ACCOUNT)
+        assert ("chat-1" in json.dumps(listed["conversations"])) is (change == "append")
     finally:
         release.set()
         await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+async def test_initial_list_and_projection_repair_share_one_snapshot(tmp_path):
+    import asyncio
+    from app.transport.manager import InMemoryTransportManager
+
+    repo = _open(tmp_path)
+    commit_seed(repo, messages=[raw_message("initial")])
+    manager = InMemoryTransportManager(repo)
+    manager.projection.catch_up(ACCOUNT)
+    sending, release = asyncio.Event(), asyncio.Event()
+    revisions = []
+
+    class Socket:
+        async def send_text(self, raw):
+            revisions.append(json.loads(raw)["payload"]["view_revision"])
+            if len(revisions) == 1:
+                sending.set()
+                await release.wait()
+
+    # A page without the optional capabilities gets its frames directly.
+    binding = await manager.bind_bridge(Socket(), principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=["state.snapshot"])
+    first = asyncio.create_task(manager.send_snapshot(binding, again=False))
+    try:
+        await asyncio.wait_for(sending.wait(), TEST_WAIT_SECONDS)
+        # An account worker can also have read the initial list while this page was opening.
+        await manager.send_snapshot(binding, again=False)
+    finally:
+        release.set()
+        await first
+    assert len(revisions) == 1
+    await manager.send_snapshot(binding, again=False)
+    assert len(revisions) == 1
+    # An explicit request for the same list still gets an answer.
+    await manager.send_snapshot(binding)
+    assert revisions == [revisions[0], revisions[0]]
 
 
 @pytest.mark.asyncio

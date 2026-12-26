@@ -3,6 +3,7 @@ import {
   parseBrainToBridgeMessage,
   parseBridgeToBrainMessage,
   type BrainToBridgeMessage,
+  type BridgeHeartbeatMessage,
   type BridgeSessionMessage,
   type BridgeSessionPayload,
   type CompanionStatePayload,
@@ -19,6 +20,8 @@ import {
 
 
 const OPEN = 1;
+// The program closes a connection with this code only when it stops.
+const PROGRAM_STOPS = 1012;
 const DEFAULT_URL = 'ws://bridge.localhost:17871/ws/bridge';
 
 interface MessageEventLike {
@@ -76,15 +79,18 @@ export class BridgeWebSocketService {
   private socket: WebSocketLike | null = null;
   // The session of a connection whose inbox is not open yet. Until then it only brings the state of the start.
   private opening: BridgeSessionPayload | null = null;
-  private arm(socket: WebSocketLike | null, delay = 3000) {
+  /** Any frame shows that the connection lives. After three heartbeats without one the page tries a new connection. */
+  private heard(socket: WebSocketLike) {
+    const interval = (this.opening ?? this.store.getState().session)?.heartbeat_interval_seconds;
+    if (this.socket !== socket || !interval) return;
     this.clearReconnectTimer();
-    if (socket) this.reconnectTimer = this.scheduler.setTimeout(() => {
-      if (this.socket !== socket) return;
+    this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.handleClose(socket);
-      socket.close(4000, 'Reconnecting');
-    }, delay);
+      socket.close(4000, 'Silent');
+    }, 3000 * interval);
   }
 
+  // Ends the silence of the open connection, or the wait for the next one.
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
   private url: string;
@@ -144,9 +150,10 @@ export class BridgeWebSocketService {
     this.authTicket = authTicket;
     this.manuallyStopped = false;
     this.reconnectAllowed = true;
-    if (this.socket?.readyState === OPEN || this.store.getState().connection === 'connecting') return;
+    // A retry owns its socket from creation, even while the page still says it is reconnecting.
+    if (this.socket) return;
+    this.openSocket();
     this.store.bindAccount(creatorAccountId);
-    this.openSocket(false);
   }
 
   disconnect(): void {
@@ -244,15 +251,12 @@ export class BridgeWebSocketService {
     return true;
   }
 
-  private openSocket(reconnecting: boolean): void {
-    this.store.setConnection(reconnecting ? 'reconnecting' : 'connecting');
+  private openSocket(): void {
+    this.clearReconnectTimer();
     const socket = this.webSocketFactory(this.url);
     this.socket = socket;
-    // The browser itself can hold an attempt back for five seconds after some that failed.
-    this.arm(socket, 10000);
     socket.onopen = () => {
       if (this.socket !== socket) return;
-      this.arm(socket);
       this.store.setConnection('handshaking');
       this.openingPosition = this.position;
       const hello: BridgeToBrainMessage = {
@@ -263,7 +267,7 @@ export class BridgeWebSocketService {
           auth_ticket: this.authTicket,
           bridge_session_id: this.bridgeSessionId,
           requested_creator_account_id: this.creatorAccountId,
-          capabilities: ['state.snapshot', 'state.delta', 'presence.state', 'message.page', 'state.catchup_freshness', 'companion.checkpoint',
+          capabilities: ['state.snapshot', 'state.delta', 'presence.state', 'message.page', 'state.catchup_freshness', 'companion.checkpoint', 'bridge.heartbeat',
             ...(currentBinding() ? ['bridge.lifetime' as const, 'startup.ready' as const, 'inbox.search' as const, 'inbox.window' as const, 'analytics.heads' as const, 'report.progress' as const, 'model.progress' as const, 'storage.heads' as const] : [])],
           ...(currentBinding() && { window: this.position }),
           client_version: this.clientVersion,
@@ -272,7 +276,7 @@ export class BridgeWebSocketService {
       };
       socket.send(JSON.stringify(parseBridgeToBrainMessage(hello)));
     };
-    socket.onmessage = (event) => this.handleRawMessage(socket, event.data);
+    socket.onmessage = (event) => { this.handleRawMessage(socket, event.data); this.heard(socket); };
     socket.onerror = () => {
       // Browsers report a refused upgrade as an opaque error followed by close.
       if (this.socket === socket && !readiness()) this.store.setConnection('error');
@@ -328,6 +332,7 @@ export class BridgeWebSocketService {
       socket.close(4002, 'Duplicate bridge.session');
       return;
     }
+    if (message.type === 'bridge.heartbeat') return;
     if (message.payload.creator_account_id !== session.creator_account_id) {
       this.rejectIdentity(socket);
       return;
@@ -354,7 +359,6 @@ export class BridgeWebSocketService {
       this.store.setProtocolError({ code: 'unauthorized', fatal: true, retryable: false, detail: '', related_message_id: null });
       return;
     }
-    this.arm(payload.binding ? this.socket : null);
     if (payload.binding) this.opening = payload;
     else this.begin(payload);
   }
@@ -370,18 +374,13 @@ export class BridgeWebSocketService {
   }
 
   private dispatchBoundMessage(
-    message: Exclude<BrainToBridgeMessage<true>, BridgeSessionMessage | ProtocolErrorMessage>,
+    message: Exclude<BrainToBridgeMessage<true>, BridgeSessionMessage | BridgeHeartbeatMessage | ProtocolErrorMessage>,
   ): void {
     switch (message.type) {
       case 'state.snapshot':
         // The removals count even when the page cannot use the list.
         acceptList(message.payload);
-        if (!this.store.applySnapshot(message.payload)) {
-          this.requestResync('invalid_delta');
-          return;
-        }
-        // The first list can come later than the other first frames, and well before a checkpoint.
-        if (this.store.getState().session?.binding) this.arm(this.socket, 10000);
+        if (!this.store.applySnapshot(message.payload)) this.requestResync('invalid_delta');
         return;
       case 'state.delta':
         this.handleDelta(message);
@@ -395,13 +394,9 @@ export class BridgeWebSocketService {
       case 'system.state': {
         const { startup, publications } = message.payload;
         const { opening } = this;
-        if (startup && acceptReadiness(startup, publications, opening !== null)
-          && startup.inbox !== 'ready') this.arm(this.socket, 10000);
+        if (startup) acceptReadiness(startup, publications, opening !== null);
         if (!opening) this.store.setSystem(message.payload);
-        else if (startup?.inbox === 'ready') {
-          this.arm(this.socket);
-          this.begin(opening);
-        }
+        else if (startup?.inbox === 'ready') this.begin(opening);
         return;
       }
       case 'report.progress':
@@ -422,10 +417,6 @@ export class BridgeWebSocketService {
         return;
       case 'companion.state': {
         if (this.pending && this.socket?.readyState === OPEN) this.socket.send(this.pending.frame);
-        const previous = this.store.getState().companion;
-        if (message.payload.view_revision !== undefined || previous && message.payload.revision > previous.revision) {
-          this.arm(this.socket, 10000);
-        }
         if (message.payload.view_revision !== undefined) {
           void verifyBinding();
           const state = this.store.getState();
@@ -473,7 +464,7 @@ export class BridgeWebSocketService {
   private handleClose(socket: WebSocketLike, code?: number): void {
     if (this.socket !== socket) return;
     this.clearReconnectTimer();
-    if (code === 1012) { this.store.reset(); this.store.bindAccount(this.creatorAccountId); }
+    if (code === PROGRAM_STOPS) { this.store.reset(); this.store.bindAccount(this.creatorAccountId); }
     this.socket = this.opening = null;
     this.pending = undefined;
     const state = this.store.getState();
@@ -494,13 +485,13 @@ export class BridgeWebSocketService {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) return;
+    if (this.socket || this.reconnectTimer !== null) return;
     const exponential = this.reconnectBaseMs * 2 ** this.reconnectAttempt;
     const delay = Math.min(this.reconnectMaxMs, Math.round(exponential * (0.5 + this.random())));
     this.reconnectAttempt += 1;
     this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.manuallyStopped) this.openSocket(this.store.getState().connection === 'reconnecting');
+      if (!this.manuallyStopped) this.openSocket();
     }, delay);
   }
 

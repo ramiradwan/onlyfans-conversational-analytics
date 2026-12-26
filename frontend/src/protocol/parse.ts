@@ -52,6 +52,7 @@ const bridgeCapability = literal(
   'state.snapshot',
   'state.delta',
   'presence.state',
+  'bridge.heartbeat',
   'message.page',
   'state.catchup_freshness',
   'companion.checkpoint',
@@ -208,7 +209,8 @@ const messagePayloadValidators: Record<string, Validator> = {
     creator_account_id: nonEmptyString,
     negotiated_protocol_version: literal('2'),
     server_version: nonEmptyString,
-  }, { binding: nonEmptyString }),
+  }, { binding: nonEmptyString, heartbeat_interval_seconds: integer(1, 300) }),
+  'bridge.heartbeat': object({}),
   'agent.heartbeat': object({
     connection_id: uuid,
     fencing_token: nonEmptyString,
@@ -485,6 +487,7 @@ const brainToAgentTypes = new Set([
 const bridgeToBrainTypes = new Set(['bridge.hello', 'state.resync', 'inbox.search', 'report.watch', 'model.watch']);
 const brainToBridgeTypes = new Set(['inbox.result', 'report.progress', 'model.progress',
   'bridge.session',
+  'bridge.heartbeat',
   'state.snapshot',
   'state.delta',
   'presence.state',

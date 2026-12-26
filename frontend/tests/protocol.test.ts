@@ -36,6 +36,7 @@ const brainToAgent = new Set([
 const bridgeToBrain = new Set(['bridge.hello', 'state.resync']);
 const brainToBridge = new Set([
   'bridge.session',
+  'bridge.heartbeat',
   'state.snapshot',
   'state.delta',
   'presence.state',
@@ -62,7 +63,7 @@ describe('protocol v2 golden fixtures', () => {
   const validFixtures = readdirSync(fixtureRoot).filter((name) => name.endsWith('.json')).sort();
 
   it('contains and validates one fixture for every matrix operation', () => {
-    expect(validFixtures).toHaveLength(26);
+    expect(validFixtures).toHaveLength(27);
     for (const fixture of validFixtures) {
       const operation = fixture.slice(0, -'.json'.length);
       expect(validatesOperation(operation, readJson(`${fixtureRoot}/${fixture}`)), fixture).toBe(true);

@@ -1025,19 +1025,24 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
         await manager.disconnect_bridge(binding.connection_id)
 
 
+class HeldWebSocket(RecordingWebSocket):
+    """A page that takes no frame before `hold` is set."""
+
+    def __init__(self, name, events):
+        super().__init__(name, events)
+        self.entered, self.hold = asyncio.Event(), asyncio.Event()
+
+    async def send_text(self, text):
+        self.entered.set()
+        await self.hold.wait()
+        await super().send_text(text)
+
+
 @pytest.mark.asyncio
-async def test_slow_bridge_cannot_delay_another_and_overflow_closes_it():
+async def test_a_held_page_delays_no_other_and_then_gets_the_newest_frame_of_each_kind():
     manager = InMemoryTransportManager(create_canonical_repositories("memory"))
     events = []
-    hold = asyncio.Event()
-    entered = asyncio.Event()
-
-    class Held(RecordingWebSocket):
-        async def send_text(self, text):
-            entered.set()
-            await hold.wait()
-
-    slow = Held("slow", events)
+    slow = HeldWebSocket("slow", events)
     fast = RecordingWebSocket("fast", events)
     bindings = [await manager.bind_bridge(
         socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
@@ -1047,23 +1052,88 @@ async def test_slow_bridge_cannot_delay_another_and_overflow_closes_it():
     try:
         async with asyncio.timeout(TEST_WAIT_SECONDS):
             await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
-            await entered.wait()
+            await slow.entered.wait()
             await wait_for_test_state(lambda: events)
             assert events[0][:2] == ("fast", "send")
-            for _ in range(40):
-                if bindings[0].connection_id not in manager.bridges:
-                    break
-                await manager.send_bridge(slow, "agent.state", sample)
-            await wait_for_test_state(lambda: any(e[:2] == ("slow", "close") for e in events))
-            assert list(manager.bridges) == [bindings[1].connection_id]
+            events.clear()
+
+            def waits(name, revision):
+                payload = fixture(name)["payload"]
+                return manager.send_bridge(slow, name, dict(payload, view_revision=revision))
+
+            answers = [uuid4(), uuid4()]
+            await waits("state.delta", 42)
+            await waits("state.snapshot", 43)
+            for answer in answers:
+                await manager.send_bridge(slow, "inbox.result", dict(
+                    creator_account_id=DEV_ACCOUNT_ID, items=[], total=0, more=False), correlation_id=answer)
+            for revision in range(44, 64):
+                await waits("state.delta", revision)
+                await manager.send_bridge(slow, "agent.state", dict(sample, required_history_settings_revision=revision))
+            assert not events and len(manager.bridges) == 2
+            slow.hold.set()
+            await wait_for_test_state(lambda: events and events[-1][2]["type"] == "agent.state" and len(events) > 1)
+            sent = [document for _, _, document in events][1:]
+            assert [frame["type"] for frame in sent] == ["state.snapshot", "inbox.result", "state.delta", "agent.state"]
+            listed, found, change, state = sent
+            # The page takes only the answer to its last search.
+            assert found["correlation_id"] == str(answers[-1])
+            # The changes before the last one are missing, so the page asks for a list.
+            assert [listed["payload"]["view_revision"], change["payload"]["view_revision"]] == [43, 63]
+            assert state["payload"]["required_history_settings_revision"] == 63
     finally:
-        hold.set()
+        slow.hold.set()
         for binding in bindings:
             await manager.disconnect_bridge(binding.connection_id)
 
 
 @pytest.mark.asyncio
-async def test_one_session_check_covers_the_frames_queued_while_it_runs():
+async def test_a_new_list_leaves_a_waiting_pairing_change():
+    """A page without the checkpoint hears of a pairing change only once."""
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    page = HeldWebSocket("page", [])
+    binding = await manager.bind_bridge(page, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+                                        bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+    binding.marker = "boot.scope"
+    listed = fixture("state.snapshot")["payload"]
+    try:
+        await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
+        await asyncio.wait_for(page.entered.wait(), TEST_WAIT_SECONDS)
+        await manager.send_bridge(page, "state.snapshot", listed)
+        await manager._send_pairing_head(binding, 3, binding.view_revision)
+        await manager.send_bridge(page, "state.snapshot", listed)
+        page.hold.set()
+        await wait_for_test_state(lambda: page.events and page.events[-1][2]["type"] == "state.snapshot")
+        sent = [document for _, _, document in page.events]
+        # Only the newer list goes out.
+        assert [frame["type"] for frame in sent] == ["agent.state", "companion.state", "state.snapshot"]
+        assert sent[1]["payload"]["revision"] == binding.pairing_revision == 3
+        assert sent[2]["payload"]["view_revision"] == binding.view_revision
+    finally:
+        page.hold.set()
+        await manager.disconnect_bridge(binding.connection_id)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_closes_all_pages_at_once():
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    events, together = [], asyncio.Barrier(3)
+
+    class Page(RecordingWebSocket):
+        async def close(self, code, reason):
+            await together.wait()
+            await super().close(code, reason)
+
+    for name in ("first", "second", "third"):
+        await manager.bind_bridge(Page(name, events), principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+                                  bridge_session_id=uuid4(), capabilities=["bridge.lifetime"])
+    await manager.stop()
+    assert sorted(name for name, kind, *_ in events if kind == "close") == ["first", "second", "third"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["the check refuses", "the session ends"])
+async def test_one_session_check_of_any_length_covers_the_frames_queued_while_it_runs(monkeypatch, end):
     from threading import Event
     from types import SimpleNamespace
 
@@ -1083,23 +1153,37 @@ async def test_one_session_check_covers_the_frames_queued_while_it_runs():
         socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
         bridge_session_id=uuid4(), capabilities=["bridge.lifetime"]
     )
-    sample = manager.agent_state_payload(DEV_ACCOUNT_ID)
+
+    async def queue_during_a_check(seconds):
+        """Queue three frames while a check runs that takes this long on the clock of the program."""
+        started.clear(), answer.clear()
+        await manager.send_bridge(socket, "agent.state", manager.agent_state_payload(DEV_ACCOUNT_ID))
+        await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
+        for name in ("system.state", "presence.state"):
+            await manager.send_bridge(socket, name, getattr(manager, name.replace(".", "_") + "_payload")(DEV_ACCOUNT_ID))
+        loop = asyncio.get_running_loop()
+        now = loop.time
+        monkeypatch.setattr(loop, "time", lambda: now() + seconds)
+        await asyncio.sleep(.05)
+
     try:
-        async with asyncio.timeout(5):
-            await manager.send_bridge(socket, "agent.state", sample)
-            await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-            for _ in range(15):
-                await manager.send_bridge(socket, "agent.state", sample)
-            assert not events
-            answer.set()
-            while len(events) < 16:
-                await asyncio.sleep(.001)
-            assert checks == [0]
+        await queue_during_a_check(4)
+        assert not events
+        answer.set()
+        await wait_for_test_state(lambda: len(events) == 3)
+        assert [document["type"] for _, _, document in events] == ["agent.state", "system.state", "presence.state"]
+        assert checks == [0]
+        await queue_during_a_check(30)
+        if end == "the check refuses":
             allowed = False
-            await manager.send_bridge(socket, "agent.state", sample)
-            while events[-1][1] != "close":
-                await asyncio.sleep(.001)
-            assert checks == [0, 16] and len(events) == 17
+        else:
+            await manager.end_desktop_session(binding)
+        answer.set()
+        await wait_for_test_state(lambda: events[-1][1] == "close")
+        await asyncio.sleep(.05)
+        assert checks == [0, 3]
+        assert [(kind, what if kind == "close" else what["type"]) for _, kind, what, *_ in events[3:]] == (
+            [("close", 1013)] if end == "the check refuses" else [("send", "protocol.error"), ("close", 1008)])
     finally:
         answer.set()
         await manager.disconnect_bridge(binding.connection_id)
@@ -1290,11 +1374,14 @@ def test_companion_checkpoint_samples_committed_state_after_lost_wake(tmp_path, 
     asyncio.run(exercise())
 
 @pytest.mark.asyncio
-async def test_overflow_detaches_before_slow_close():
+async def test_a_failed_send_detaches_before_a_slow_close():
     manager = InMemoryTransportManager(create_canonical_repositories("memory"))
     entered, release, delivered = (asyncio.Event() for _ in range(3))
 
     class Slow(RecordingWebSocket):
+        async def send_text(self, text):
+            raise OSError
+
         async def close(self, code, reason):
             entered.set()
             await release.wait()
@@ -1308,13 +1395,10 @@ async def test_overflow_detaches_before_slow_close():
                 for socket in (Slow("slow", []), Fast("fast", []))]
     slow = bindings[0]
     try:
-        for _ in range(slow.queue.maxsize):
-            slow.queue.put_nowait(("{}", None))
         async with asyncio.timeout(TEST_WAIT_SECONDS):
             await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
             await entered.wait()
             assert slow.connection_id not in manager.bridges
-            assert slow.ended
             await delivered.wait()
     finally:
         release.set()
@@ -1323,7 +1407,7 @@ async def test_overflow_detaches_before_slow_close():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("place", ["frames", "list", "queue", "startup state"])
+@pytest.mark.parametrize("place", ["frames", "list", "startup state", "send"])
 async def test_a_connection_that_ends_for_another_attempt_logs_the_reason(tmp_path, monkeypatch, caplog, place):
     from types import SimpleNamespace
     manager, events = InMemoryTransportManager(create_canonical_repositories("memory")), []
@@ -1340,17 +1424,21 @@ async def test_a_connection_that_ends_for_another_attempt_logs_the_reason(tmp_pa
         await manager.watch_startup(binding, unchanging(inbox="ready", findings="ready", analytics="ready"))
     elif place == "list":
         binding.startup = {"inbox": "ready"}
-        monkeypatch.setattr(manager.projection, "window_snapshot", fail)
+        monkeypatch.setattr(manager, "send_snapshot", fail)
         await manager.schedule_projection(DEV_ACCOUNT_ID)
     else:
-        if place == "queue":
-            for _ in range(binding.queue.maxsize):
-                binding.queue.put_nowait(("{}", None))
+        if place == "send":
+            monkeypatch.setattr(manager, "send_bridge", fail)
         await manager.broadcast_agent_state(DEV_ACCOUNT_ID)
     await wait_for_test_state(lambda: ("bridge", "close", 1013, "Rebind") in events)
-    error = "QueueFull" if place == "queue" else "LookupError"
     assert [record.getMessage() for record in caplog.records] == [
-        f"bridge_closed_for_another_attempt place={place} error={error}"]
+        f"bridge_closed_for_another_attempt place={place} error=LookupError"]
+
+
+def test_only_a_program_that_stops_closes_with_1012():
+    """The page empties itself at this code, which the server sends when it stops."""
+    sources = [path.read_text(encoding="utf-8") for path in (Path(__file__).parents[1] / "app").rglob("*.py")]
+    assert len(sources) > 100 and not [source for source in sources if "1012" in source]
 
 
 def test_one_queue_per_bridge():
