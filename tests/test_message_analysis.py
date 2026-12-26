@@ -10,6 +10,7 @@ from math import inf
 from pathlib import Path
 import re
 from shutil import copyfile
+import sqlite3
 import subprocess
 import sys
 from threading import Event, current_thread
@@ -235,15 +236,15 @@ def test_an_older_copy_of_a_file_is_noticed(world, exchanged):
         for _ in range(4):
             world.add_message(first, chat, world.now)
     if exchanged == "both":
-        assert message_analysis_follows(world.rows, world.messages, "first")
+        assert message_analysis_follows(world.rows, world.messages, "first", inf)
     else:
         assert reason(world, first) == "behind"
-        assert message_analysis_follows(world.rows, world.messages, "first") is (exchanged == "empty_rows")
+        assert message_analysis_follows(world.rows, world.messages, "first", inf) is (exchanged == "empty_rows")
     with world.opened():
         while world.follow(1):
             check_nothing_removed_is_shown(world)
     check_equal(world)
-    assert message_analysis_follows(world.rows, world.messages, "first")
+    assert message_analysis_follows(world.rows, world.messages, "first", inf)
 
 
 def test_an_import_in_another_copy_is_analyzed_again(world):
@@ -454,7 +455,7 @@ def test_without_a_licence_rows_are_only_removed(world):
     world.retention.delete_message("first", removed["message_id"])
     before = len(stored_rows(world, first))
     world.follow()
-    assert message_analysis_follows(world.rows, world.messages, "first")
+    assert message_analysis_follows(world.rows, world.messages, "first", inf)
     rows = stored_rows(world, first)
     assert place not in rows and len(rows) == before - 1
     with world.read(first) as values:
@@ -546,11 +547,11 @@ def test_one_account_is_removed_while_another_is_filled(world, small_groups, how
         with world.messages.transaction() as db:
             for table in ("account_messages", "account_chats", "account_heads"):
                 db.execute(f"DELETE FROM {table} WHERE creator_account_id='first'")
-    assert not message_analysis_follows(world.rows, world.messages, "first")
+    assert not message_analysis_follows(world.rows, world.messages, "first", inf)
     world.worker.step()
     assert reason(world, world.accounts[0]) == ("behind" if how == "everything_deleted" else "absent")
     world.follow()
-    assert message_analysis_follows(world.rows, world.messages, "first")
+    assert message_analysis_follows(world.rows, world.messages, "first", inf)
     assert not stored_rows(world, world.accounts[0])
     world.accounts = world.accounts[1:]
     check_equal(world)
@@ -565,7 +566,7 @@ def test_a_change_is_followed_before_the_rows_of_an_absent_account_are_removed(w
             db.execute(f"DELETE FROM {table} WHERE creator_account_id='first'")
     world.retention.delete_message("second", world.pick(world.accounts[1])["message_id"])
     world.worker.step()
-    assert message_analysis_follows(world.rows, world.messages, "second")
+    assert message_analysis_follows(world.rows, world.messages, "second", inf)
     assert len(stored_rows(world, world.accounts[0])) > 16
     world.follow()
     assert not stored_rows(world, world.accounts[0])
@@ -582,7 +583,7 @@ def test_an_account_without_rows_costs_one_look(world, monkeypatch):
 
     for database in (world.messages, world.rows):
         monkeypatch.setattr(database, "read_snapshot", watched(database))
-    assert message_analysis_follows(world.rows, world.messages, "first") and looks == [world.rows]
+    assert message_analysis_follows(world.rows, world.messages, "first", inf) and looks == [world.rows]
 
 
 @pytest.mark.parametrize("change", [
@@ -643,7 +644,7 @@ def test_the_thread_follows_each_commit_fills_a_replaced_file_and_ends(world):
             message = world.pick(first)
             world.retention.delete_message("first", message["message_id"])
             world.add_message(first, message["chat_id"], world.now)
-            wait_until(lambda: message_analysis_follows(world.rows, world.messages, "first"))
+            wait_until(lambda: message_analysis_follows(world.rows, world.messages, "first", inf))
             check_nothing_removed_is_shown(world)
         wait_until(lambda: filled(world))
         check_equal(world)
@@ -667,7 +668,7 @@ def test_analysis_begins_at_once_when_it_is_allowed(world, monkeypatch):
     thread.start(analyze=False)
     try:
         wait_until(lambda: 3600 in pauses)
-        assert thread.follows("first", 0) and place_of(world, first, new) not in stored_rows(world)
+        assert thread.follows("first", 1, 0) and place_of(world, first, new) not in stored_rows(world)
         thread.start()
         wait_until(lambda: place_of(world, first, new) in stored_rows(world))
     finally:
@@ -735,9 +736,102 @@ def test_closing_does_not_wait_for_another_writer(world, monkeypatch):
         thread.start()
         assert tried.wait(120)
         assert thread.close(20)
-    assert not message_analysis_follows(world.rows, world.messages, "first")
+    assert not message_analysis_follows(world.rows, world.messages, "first", inf)
     world.follow()
     check_equal(world)
+
+
+def test_a_wait_for_the_rows_ends_while_saves_keep_the_head_ahead_of_them(world, monkeypatch):
+    """Also after several waits that ended without it. The erasure worker is told once for each removal."""
+    first, told = world.accounts[0], []
+    chat, thread = world.pick(first)["chat_id"], follower(world)
+
+    def save():
+        world.add_message(first, chat, world.now)
+
+    def follow_and_save(seconds=None):
+        world.follow()
+        save()
+
+    monkeypatch.setattr(thread_module, "erasure_due", SimpleNamespace(tell=lambda: told.append(True)))
+    monkeypatch.setattr(thread._stopped, "wait", follow_and_save)
+    save()
+    assert thread.follows("first", 1, 10) and len(told) == 1
+    for _ in range(3):
+        save()
+        assert not thread.follows("first", 2, 0)
+    follow_and_save()
+    for _ in range(2):
+        assert thread.follows("first", 2, 0) and len(told) == 2
+        save()
+
+
+def test_a_wait_for_the_rows_does_not_end_within_the_changes(world, monkeypatch):
+    """The number of the removed message is used again, so its row stays until the last change."""
+    first, thread = world.accounts[0], follower(world)
+    chat = world.pick(first)["chat_id"]
+    place = place_of(world, first, world.add_message(first, chat, world.now, message_id="gone"))
+    world.follow()
+    world.retention.delete_message("first", "gone")
+    assert not thread.follows("first", 1, 0)
+    goal = thread._goals["first"].revision
+    with world.messages.transaction() as db:
+        db.execute("UPDATE account_messages SET text=text||' and the video' WHERE creator_account_id='first'")
+    assert place_of(world, first, world.add_message(first, chat, world.now, message_id="next")) == place
+    monkeypatch.setattr(follow, "CHANGES", 4)
+    world.worker.step()
+    assert value(world, "SELECT applied FROM message_analysis_accounts WHERE account_no=1") == goal
+    assert stored_rows(world, first)[place].message_id == "gone" and not thread.follows("first", 1, 0)
+    world.follow()
+    assert stored_rows(world, first)[place].message_id == "next" and thread.follows("first", 1, 0)
+
+
+def test_the_pause_after_a_failure_starts_again_after_a_success(world, monkeypatch):
+    """A commit can end the second part of the pause, but nothing of the pause after a full disk."""
+    script, pauses = iter(["fail"] * 3 + ["work"] + ["fail"] * 2 + ["full"] * 2 + ["fail"]), []
+
+    def step(worker):
+        outcome = next(script, "end")
+        if outcome == "end":
+            thread._stopped.set()
+        if outcome != "work":
+            error = ValueError("no answer")
+            error.sqlite_errorcode = sqlite3.SQLITE_FULL if outcome == "full" else None
+            raise error
+
+    monkeypatch.setattr(follow.MessageAnalysisWorker, "step", step)
+    thread = follower(world)
+    monkeypatch.setattr(thread._stopped, "wait", lambda seconds: pauses.append(("whole", seconds)))
+    thread._pause = lambda seconds: pauses.append(("until a commit", seconds))
+    thread.start()
+    thread._thread.join(120)
+
+    def failed(*seconds):
+        return [pause for each in seconds for pause in (("whole", 1), ("until a commit", each - 1))]
+
+    assert pauses == failed(1, 2, 4) + [("until a commit", 30)] + failed(1, 2) + [("whole", 5)] * 2 + failed(4)
+
+
+def test_a_commit_ends_the_pause_after_a_failure(world, monkeypatch, caplog):
+    first = world.accounts[0]
+    monkeypatch.setattr(thread_module, "FAILED_SECONDS", 0.01)
+    step, failures = follow.MessageAnalysisWorker.step, [ValueError("no answer")]
+
+    def fail_once(worker):
+        if failures:
+            raise failures.pop()
+        return step(worker)
+
+    monkeypatch.setattr(follow.MessageAnalysisWorker, "step", fail_once)
+    thread = follower(world)
+    thread._delay = 3600
+    thread.start()
+    try:
+        wait_until(lambda: "message_analysis_interrupted" in caplog.text)
+        new = world.add_message(first, world.pick(first)["chat_id"], world.now)
+        wait_until(lambda: place_of(world, first, new) in stored_rows(world))
+    finally:
+        assert thread.close(20)
 
 
 def test_a_damaged_analytics_file_stops_only_the_analysis(world, caplog):
@@ -892,7 +986,7 @@ def test_the_app_analyzes_only_with_an_admitted_policy(world, runtime, monkeypat
     monkeypatch.setattr(thread_module, "UNADMITTED_SECONDS", 0.05)
     thread.start()
     try:
-        wait_until(lambda: thread.follows("first", 0) and thread.follows("second", 0))
+        wait_until(lambda: thread.follows("first", 1, 0) and thread.follows("second", 1, 0))
         rows = stored_rows(world)
         assert place not in rows and place_of(world, first, new[0]) not in rows and place_of(world, second, new[1]) in rows
         answers.clear()

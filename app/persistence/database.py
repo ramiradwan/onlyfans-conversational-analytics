@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import RLock, current_thread, get_ident, local
 from typing import Callable, Iterator, TypeVar
 
-from app.core.readiness import then_look_again
+from app.core.readiness import erasure_due, then_look_again
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -1281,6 +1281,10 @@ class CanonicalSQLite(LocalSQLite):
 
     @contextmanager
     def deletion_transaction(self, account: str) -> Iterator[sqlite3.Connection]:
+        """Commit what can remove something, and tell the erasure worker if it did and derived clean-up is left.
+
+        What was left before is not told, because each pass of the worker commits here and would wake it again.
+        """
         fences = self._deletion_fences
         projection_fences = self._projection_deletion_fences
         if fences is None or projection_fences is None:
@@ -1330,6 +1334,8 @@ class CanonicalSQLite(LocalSQLite):
                     self._count_deletion(account, removed, closing=pending[1])
             finally:
                 self.committing_deletion = None
+                if deleted and pending[0]:
+                    erasure_due.tell()
             for (tracked, _), blocked in zip(checks, pending):
                 if not blocked:
                     tracked.discard(account)

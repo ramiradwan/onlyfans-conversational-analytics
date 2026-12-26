@@ -1,0 +1,171 @@
+"""A removed message leaves every answer, and the answers come back as soon as its clean-up is done."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app import bootstrap
+from app.analytics import nlp_erasure
+from app.analytics.message_analysis.thread import MessageAnalysisFollower
+from app.api.endpoints import creator_vault
+from app.api.security import get_runtime_policy
+from app.persistence.deletion_operations import ManagedDeletionOperations
+from app.services import retention_maintenance
+from app.services.derived_deletion import DerivedDeletionService
+from tests.message_analysis_fixture import World, stored_rows
+from tests.test_analytics_evidence import policy
+from tests.test_message_analysis import runtime, wait_until  # noqa: F401
+from tests.test_message_analysis_reads import client, composed, full  # noqa: F401
+
+pytestmark = pytest.mark.ci_tier("integration")
+
+COMMANDS = "/api/v1/settings/creator-vault/commands"
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory):
+    """An account without an archive. Its oldest message is the only one of its day, and expires in ten minutes."""
+    world = World(tmp_path_factory.mktemp("template"), now=datetime.now(timezone.utc).replace(microsecond=0))
+    first, world.oldest = world.accounts[0], world.now - timedelta(days=30) + timedelta(minutes=10)
+    world.fill(first, 40, 5, days=20)
+    world.add_message(first, world.pick(first)["chat_id"], world.oldest, message_id="oldest")
+    world.follow()
+    return world
+
+
+@pytest.fixture
+def world(template, tmp_path):
+    return template.copy(tmp_path / "world")
+
+
+@pytest.fixture
+def maintained(world, client, monkeypatch):  # noqa: F811
+    """The app's sweep and erasure worker, with a periodic pass that comes too late to help and no time to wait for the rows.
+
+    Return for each pass whether it finished what it found, and whether it moved an erasure forward. After one that did
+    neither, the worker takes its full pause.
+    """
+    world.messages.track_deletion_fences(frozenset())
+    follows = MessageAnalysisFollower.follows
+
+    def follows_already(rows, account, removal, timeout):
+        if not follows(rows, account, removal, 0):
+            raise ValueError("nlp_findings_deadline")
+        return True
+
+    monkeypatch.setattr(MessageAnalysisFollower, "follows", follows_already)
+    transport = SimpleNamespace(canonical_database=world.messages, project_committed_state=AsyncMock(),
+                                schedule_projection=lambda account: None)
+    for module in (bootstrap, creator_vault):
+        monkeypatch.setattr(module, "transport_manager", transport)
+    for store, opened in ((bootstrap.canonical_store, world.history), (bootstrap.analytics_source, world.history),
+                          (bootstrap.bridge_store, None)):
+        for name, value in dict(value=opened, failed=False, storage_state=None, account_fenced=None).items():
+            monkeypatch.setattr(store, name, value)
+    monkeypatch.setattr(creator_vault, "_retention", lambda: world.retention)
+    monkeypatch.setattr(retention_maintenance, "utc_now", lambda: world.now)
+    monkeypatch.setattr(retention_maintenance, "_default_recovery_roots", lambda: ())
+    monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", 3600)
+    client.app.include_router(creator_vault.router)
+    client.app.dependency_overrides[get_runtime_policy] = lambda: policy("first")
+    run_pending, moved_forward, ended, moved = DerivedDeletionService.run_pending, nlp_erasure.moved_forward, [], []
+
+    async def recorded_pass(service, **options):
+        finished = await run_pending(service, **options)
+        ended.append(finished)
+        return finished
+
+    def recorded_move(before, after):
+        moved.append((ended[-1], moved_forward(before, after)))
+        return moved[-1][1]
+
+    monkeypatch.setattr(DerivedDeletionService, "run_pending", recorded_pass)
+    monkeypatch.setattr(nlp_erasure, "moved_forward", recorded_move)
+    client.portal.call(partial(retention_maintenance.start_default_retention_maintenance, startup_cancel=lambda: False))
+    try:
+        wait_until(lambda: len(ended) == retention_maintenance.STARTUP_DELETION_PASSES)
+        yield moved
+    finally:
+        assert client.portal.call(retention_maintenance.shutdown_default_retention_maintenance)
+
+
+def remove_oldest(world, client, way):  # noqa: F811
+    if way == "command":
+        assert client.post(COMMANDS, json=dict(action="delete_message", target_id="oldest")).status_code == 200
+    else:
+        # The first sweep waits until the inbox is open, or can't be opened.
+        world.now += timedelta(minutes=11)
+        bootstrap.bridge_store.failed = True
+
+
+def is_stored(world) -> bool:
+    with world.messages.read() as db:
+        return db.execute("SELECT 1 FROM account_messages WHERE message_id='oldest'").fetchone() is not None
+
+
+def has_row(world) -> bool:
+    return any(row.message_id == "oldest" for row in stored_rows(world, world.accounts[0]).values())
+
+
+def counts_oldest(world, answer) -> bool:
+    days = {datetime.fromisoformat(point["date"]).date() for point in answer["sentiment_trend"]["trend"]}
+    return world.oldest.date() in days
+
+
+@pytest.mark.parametrize(("way", "enabled"), [("command", False), ("sweep", True)])
+def test_the_clean_up_goes_on_when_the_rows_have_followed(world, runtime, client, maintained, way, enabled):  # noqa: F811
+    """The rows are held back until the worker takes its full pause."""
+    rows, operations = composed(runtime, enabled).message_analysis, ManagedDeletionOperations(world.messages)
+    assert not enabled or counts_oldest(world, full(client)[1])
+    remove_oldest(world, client, way)
+    wait_until(lambda: (False, False) in maintained)
+    assert not is_stored(world) and has_row(world) and operations.fenced_accounts() == {"first"}
+    assert full(client)[1]["detail"]["code"] == "analytics_projection_building"
+    rows.start()
+    wait_until(lambda: not operations.fenced_accounts())
+    assert not has_row(world)
+    if enabled:
+        answers = []
+        wait_until(lambda: answers.append(full(client)) or answers[-1][0] == 200)
+        assert not counts_oldest(world, answers[-1][1])
+
+
+def test_the_clean_up_goes_on_when_the_analytics_file_can_be_opened(world, runtime, client, maintained, monkeypatch):  # noqa: F811
+    projections = runtime(True).pipeline.projections
+    with monkeypatch.context() as held:
+        held.setattr(projections, "_open_store", lambda: 1 / 0)
+        remove_oldest(world, client, "command")
+        wait_until(lambda: (False, False) in maintained)
+    passes = len(maintained)
+    projections.ensure_ready()
+    wait_until(lambda: len(maintained) > passes)
+
+
+def test_no_answer_counts_a_removed_message_while_saves_arrive(world, runtime, client, maintained):  # noqa: F811
+    composed(runtime, True).message_analysis.start()
+    first, given = world.accounts[0], []
+    chat = world.pick(first)["chat_id"]
+
+    def answered() -> bool:
+        """Save a message and ask once. An answer that was asked for after the removal must not count the removed one."""
+        world.add_message(first, chat, world.now)
+        stored = is_stored(world)
+        status, answer = full(client)
+        if status != 200:
+            return False
+        given.append((stored, counts_oldest(world, answer)))
+        assert stored or not given[-1][1]
+        return not stored
+
+    with ThreadPoolExecutor(1) as pool:
+        wait_until(lambda: answered() or given)
+        removal = pool.submit(remove_oldest, world, client, "command")
+        wait_until(answered)
+        removal.result()
+    assert given[0] == (True, True) and given[-1] == (False, False)

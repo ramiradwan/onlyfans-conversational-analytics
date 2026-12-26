@@ -1153,10 +1153,8 @@ def test_scoped_deletion_retries_projection_after_findings_complete(monkeypatch)
     projection = _seed_message_page_for_deletion()
     database = transport_manager.canonical_database
     operations = ManagedDeletionOperations(database)
-    attempts = []
 
     def fail_replay(account):
-        attempts.append(account)
         raise RuntimeError("replay interrupted")
 
     def reconcile(account, revision, **kwargs):
@@ -1165,19 +1163,19 @@ def test_scoped_deletion_retries_projection_after_findings_complete(monkeypatch)
 
     with TestClient(app) as client:
         monkeypatch.setattr(runtime, "reconcile_findings_erasure", reconcile)
-        with monkeypatch.context() as immediate_replay:
-            immediate_replay.setattr(projection, "catch_up", fail_replay)
-            response = _delete_newest(client)
-        assert attempts == [DEV_ACCOUNT_ID]
-        with database.read() as connection:
-            assert not database.deletion_pending_in(connection, DEV_ACCOUNT_ID)
-            assert database.projection_deletion_pending_in(connection, DEV_ACCOUNT_ID)
-        assert response.status_code == 200
-        assert response.json()["deletion_revision"] == 1
-        assert response.json()["deletion_operation"] is None
         path = "/api/v1/conversations/chat-1/messages"
-        assert client.get(path).status_code == 503
-        assert DEV_ACCOUNT_ID in operations.pending_accounts()
+        # The erasure worker tries it too, beside the request.
+        with monkeypatch.context() as interruption:
+            interruption.setattr(projection, "catch_up", fail_replay)
+            response = _delete_newest(client)
+            with database.read() as connection:
+                assert not database.deletion_pending_in(connection, DEV_ACCOUNT_ID)
+                assert database.projection_deletion_pending_in(connection, DEV_ACCOUNT_ID)
+            assert response.status_code == 200
+            assert response.json()["deletion_revision"] == 1
+            assert response.json()["deletion_operation"] is None
+            assert client.get(path).status_code == 503
+            assert DEV_ACCOUNT_ID in operations.pending_accounts()
 
         worker = DerivedDeletionService(
             operations, project_committed=transport_manager.project_committed_state, reconcile_findings=reconcile,

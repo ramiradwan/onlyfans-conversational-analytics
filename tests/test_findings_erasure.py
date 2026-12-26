@@ -77,7 +77,7 @@ def delete_all(f):
 
 async def drain(service, operation=None):
     for _ in range(40):
-        result = await service.finish(ACCOUNT, operation)
+        result = (await service.finish(ACCOUNT, operation)).operation
         if operation and result.status == "complete":
             return result
         target = service.operations.target(ACCOUNT)
@@ -109,7 +109,7 @@ async def test_account_erasure_requires_both_receipts_and_preserves_baseline(fix
     fixture.repositories.projection.catch_up(ACCOUNT)
     assert operations.get(ACCOUNT, operation).status != "complete"
     first = await service.finish(ACCOUNT, operation)
-    assert first.status == "incomplete"
+    assert not first.finished and first.operation.status == "incomplete"
     assert r.findings.claim(ACCOUNT) is None
     with pytest.raises(ValueError, match="nlp_erasure_pending"):
         r.findings.select(ACCOUNT, profile)
@@ -143,7 +143,7 @@ async def test_account_erasure_requires_both_receipts_and_preserves_baseline(fix
         )
     r.findings.select(ACCOUNT, profile)
     assert r.findings.state(ACCOUNT)["selection_epoch"] > 1
-    assert (await service.finish(ACCOUNT, operation)).status == "complete"
+    assert (await service.finish(ACCOUNT, operation)).operation.status == "complete"
 
 
 @pytest.mark.asyncio
@@ -256,8 +256,8 @@ async def test_cleanup_replays_durable_receipt_after_canonical_ack_failure(
         )
     monkeypatch.setattr(operations, "acknowledge", original)
     _, fresh_operations, restarted = resources(fixture)
-    assert (await restarted.finish(ACCOUNT, operation)).status == "complete"
-    assert (await restarted.finish(ACCOUNT, operation)).status == "complete"
+    assert (await restarted.finish(ACCOUNT, operation)).operation.status == "complete"
+    assert (await restarted.finish(ACCOUNT, operation)).operation.status == "complete"
     with fixture.repositories.database.read() as db:
         assert (
             db.execute(
@@ -454,7 +454,40 @@ async def test_tiny_account_erasure_completes_in_one_bounded_service_pass(fixtur
     _, operations, service = resources(fixture)
     operation = delete_all(fixture)
     result = await service.finish(ACCOUNT, operation)
-    assert result.status == "complete"
+    assert result.finished and result.operation.status == "complete"
+
+
+@pytest.mark.parametrize("beside", ["finishes", "finishes as time runs out", "removes more", "closes the store"])
+@pytest.mark.asyncio
+async def test_a_request_answers_what_the_store_says_after_its_steps(fixture, monkeypatch, beside):
+    """The erasure worker has its whole pass between two steps of the request, or something happens after the last one."""
+    _, operations, worker = resources(fixture)
+    _, unread, request = resources(fixture)
+    operation, reconcile = delete_all(fixture), request.reconcile
+
+    def step(account, revision, **kwargs):
+        assert worker.reconcile(ACCOUNT)
+        if beside == "finishes as time runs out":
+            raise ValueError("nlp_findings_deadline")
+
+    def then_remove_more(account, **options):
+        assert reconcile(account, **options)
+        CreatorVaultRetention(fixture.repositories.database, clock=lambda: fixture.clock.now).delete_message(ACCOUNT, "another")
+
+    def then_close(account, **options):
+        assert reconcile(account, **options)
+        monkeypatch.setattr(unread, "target", lambda *args, **options: 1 / 0)
+
+    if beside == "removes more":
+        request.reconcile = then_remove_more
+    elif beside == "closes the store":
+        request.reconcile = then_close
+    else:
+        request.reconcile_findings = step
+    result = await request.finish(ACCOUNT, operation)
+    done = beside.startswith("finishes")
+    assert result.finished is done and result.operation.status == ("complete" if done else "incomplete")
+    assert (operations.target(ACCOUNT, pending_only=True) is not None) is (beside == "removes more")
 
 
 @pytest.mark.asyncio
@@ -469,12 +502,12 @@ async def test_bridge_failure_does_not_lose_completed_analytics_receipt(fixture)
 
     service.project_committed = unavailable
     result = await service.finish(ACCOUNT, operation)
-    assert result.status == "incomplete"
+    assert not result.finished and result.operation.status == "incomplete"
     with fixture.stores.database.read() as db:
         receipt = db.execute("SELECT receipt FROM nlp_erasure_state").fetchone()[0]
     assert receipt
     service.project_committed = bridge
-    assert (await service.finish(ACCOUNT, operation)).status == "complete"
+    assert (await service.finish(ACCOUNT, operation)).operation.status == "complete"
     with fixture.stores.database.read() as db:
         assert (
             db.execute("SELECT receipt FROM nlp_erasure_state").fetchone()[0] == receipt
@@ -657,7 +690,7 @@ async def test_corrupt_ownership_cannot_satisfy_deletion_acknowledgement(fixture
         db.execute("DROP TRIGGER generation_content_nlp_erasure_update")
     _, operations, service = resources(fixture)
     operation = delete_all(fixture)
-    assert (await service.finish(ACCOUNT, operation)).status == "incomplete"
+    assert (await service.finish(ACCOUNT, operation)).operation.status == "incomplete"
     assert operations.get(ACCOUNT, operation).status != "complete"
     with fixture.repositories.database.read() as db:
         assert not db.execute(

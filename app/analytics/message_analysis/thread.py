@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime
 from functools import cached_property
 import logging
@@ -13,12 +14,13 @@ from typing import Any, TypeVar
 
 from app.analytics.graph_analysis_versions import remove_left_versions
 from app.analytics.message_analysis.follow import MessageAnalysisWorker
-from app.analytics.message_analysis.position import RESULT_RETENTION
+from app.analytics.message_analysis.position import RESULT_RETENTION, read_heads
 from app.analytics.message_analysis.read import (
     MessageAnalysis, MessageAnalysisUnavailable, message_analysis_follows, read_message_analysis,
 )
 from app.analytics.message_analysis.rows import MessageAnalyzer, message_day, microseconds
 from app.analytics.source_tokens import publication_cut
+from app.core.readiness import erasure_due
 from app.persistence.database import CanonicalSQLite, LocalSQLite
 
 logger = logging.getLogger(__name__)
@@ -35,8 +37,20 @@ FOLLOWS_SECONDS = 0.05
 READ_SECONDS = 1.0
 # How soon the work goes on after someone has freed space on a full disk.
 FULL_SECONDS = 5.0
+# The pause after another failure. It doubles until something has succeeded.
+FAILED_SECONDS = 1.0
+LONGEST_FAILED_SECONDS = 60.0
 
 Answer = TypeVar("Answer")
+
+
+@dataclass
+class Goal:
+    """Where the rows of an account have to be for its removals up to this one."""
+
+    removal: int
+    revision: int
+    reached: bool = False
 
 
 class MessageAnalysisFollower:
@@ -48,6 +62,8 @@ class MessageAnalysisFollower:
         self._wake, self._stopped, self._refused, self._analyze = Event(), Event(), False, False
         self._thread: Thread | None = None
         self._disk_full = False
+        self._delay = FAILED_SECONDS
+        self._goals: dict[str, Goal] = {}
 
     def start(self, *, analyze: bool = True) -> None:
         """Follow the messages. Rows are only removed until ``analyze`` is given."""
@@ -65,15 +81,28 @@ class MessageAnalysisFollower:
             self._thread.join(timeout)
         return self._thread is None or not self._thread.is_alive()
 
-    def follows(self, account: str, timeout: float) -> bool:
-        """Whether what is committed now has reached the rows. Wait for it, but not longer than this."""
-        until = monotonic() + timeout
-        while True:
-            rows = self._projections.database
-            if rows is not None and message_analysis_follows(rows, self._messages, account):
-                return True
+    def follows(self, account: str, removal: int, timeout: float) -> bool:
+        """Whether the rows have been complete at the revision of the first call for this removal, or at a later one.
+
+        Wait for it, but not longer than this. The erasure worker is told when it happens.
+        """
+        until, goal = monotonic() + timeout, self._goals.get(account)
+        if goal is None or goal.removal != removal:
+            with self._messages.read_snapshot() as source:
+                head = read_heads(source, account).get(account)
+            goal = self._goals[account] = Goal(removal, head.revision if head else 0)
+        while not self._reached(account, goal):
             if monotonic() + FOLLOWS_SECONDS > until or self._stopped.wait(FOLLOWS_SECONDS):
                 return False
+        return True
+
+    def _reached(self, account: str, goal: Goal) -> bool:
+        # Later saves put the rows behind again, so the goal remembers that they were there.
+        rows = self._projections.database
+        if not goal.reached and rows is not None and message_analysis_follows(rows, self._messages, account, goal.revision):
+            goal.reached = True
+            erasure_due.tell()
+        return goal.reached
 
     @property
     def opened(self) -> bool:
@@ -140,7 +169,6 @@ class MessageAnalysisFollower:
         return admitted
 
     def _run(self) -> None:
-        delay = 1.0
         with self._messages.observe_commits(self._wake.set):
             while not self._stopped.is_set():
                 rows = self._projections.database
@@ -152,14 +180,18 @@ class MessageAnalysisFollower:
                     with self._messages.update_connections(), rows.update_connections():
                         if self._work(rows):
                             return
-                    delay = 1.0
                 except Exception as error:
                     if self._stopped.is_set():
                         continue
                     self._tell_disk_full(rows, (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF == sqlite3.SQLITE_FULL)
                     logger.warning("message_analysis_interrupted error=%s", type(error).__name__)
-                    self._stopped.wait(FULL_SECONDS if self._disk_full else delay)
-                    delay = min(delay * 2, 60.0)
+                    if self._disk_full:
+                        self._stopped.wait(FULL_SECONDS)
+                        continue
+                    pause, self._delay = self._delay, min(self._delay * 2, LONGEST_FAILED_SECONDS)
+                    # A commit ends the pause, but commits that follow each other don't make the attempts more frequent.
+                    self._stopped.wait(FAILED_SECONDS)
+                    self._pause(pause - FAILED_SECONDS)
 
     def _tell_disk_full(self, rows: LocalSQLite, full: bool) -> None:
         if full != self._disk_full:
@@ -192,6 +224,9 @@ class MessageAnalysisFollower:
                 self._stopped.wait(REFUSED_SECONDS)
                 continue
             self._tell_disk_full(rows, False)
+            for account, goal in tuple(self._goals.items()):
+                self._reached(account, goal)
+            self._delay = FAILED_SECONDS
             groups += group is not None
             if groups and (group is None or groups >= CHECKPOINT_GROUPS):
                 with rows.read() as db:

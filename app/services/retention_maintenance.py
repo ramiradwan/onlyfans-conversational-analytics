@@ -12,7 +12,7 @@ from threading import Event
 from typing import Callable, Iterable, Literal
 
 from app.core.config import settings
-from app.core.readiness import look_again
+from app.core.readiness import erasure_due, look_again
 from app.persistence.database import CanonicalSQLite
 from app.persistence.managed_recovery import (
     migration_backups_dir,
@@ -240,28 +240,35 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
             raise RuntimeError("retention_maintenance_sweep_incomplete")
         await _owned(deletions.run_pending())
 
-    expired, first_sweep = asyncio.Event(), first_sweep or FirstSweep()
+    due, first_sweep = asyncio.Event(), first_sweep or FirstSweep()
 
     async def run_deletions() -> None:
+        # From the beginning, because the passes of the start can miss what happens beside them.
+        with erasure_due.listen(due.set):
+            await follow_deletions()
+
+    async def follow_deletions() -> None:
         if deletion_ready is not None:
             while not deletion_ready():
                 await asyncio.sleep(.05)
+        finished = False
         if startup_cancel is not None:
             for _ in range(STARTUP_DELETION_PASSES):
                 try:
-                    await _owned(deletions.run_pending(startup_cancel=startup_cancel))
+                    finished = await _owned(deletions.run_pending(startup_cancel=startup_cancel))
                 except WriterClosed:
                     return
                 except Exception:
+                    finished = False
                     LOGGER.exception("retention_maintenance_event reason_code=startup_erasure_failed")
-        rest = DEFAULT_MAINTENANCE_INTERVAL_SECONDS
+        rest = DEFAULT_MAINTENANCE_INTERVAL_SECONDS if finished else MINIMUM_ERASURE_REST_SECONDS
         while True:
-            # A sweep that expired something starts the erasure at once.
+            # Erasure that can go on starts at once.
             try:
-                await asyncio.wait_for(expired.wait(), rest)
+                await asyncio.wait_for(due.wait(), rest)
             except asyncio.TimeoutError:
                 pass
-            expired.clear()
+            due.clear()
             rest, started = DEFAULT_MAINTENANCE_INTERVAL_SECONDS, loop.time()
             try:
                 before = await _owned(asyncio.to_thread(erasure_places))
@@ -287,8 +294,6 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
                 complete = False
                 try:
                     result = await _owned(asyncio.to_thread(maintenance.run_once))
-                    if result.expired_message_count:
-                        expired.set()
                     complete = not result.failed_account_count
                 except asyncio.CancelledError:
                     raise

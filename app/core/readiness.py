@@ -30,6 +30,9 @@ class Listeners:
 startup_owner = Listeners()
 look_again = startup_owner.tell
 
+# Told when a transaction has removed something, and when what an erasure waited for has happened. Its worker listens.
+erasure_due = Listeners()
+
 STORES = ("inbox", "findings", "analytics")
 # The startup work each store waits for, latest last. A named step is an observation and admits nothing.
 _steps: dict[str, list[str]] = {store: [] for store in STORES}

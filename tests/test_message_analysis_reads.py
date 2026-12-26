@@ -326,7 +326,7 @@ def test_no_way_in_builds_a_generation_while_the_rows_answer(world, runtime, mon
             await insights_service.rebuild_projection(policy("first"))
 
     async def read():
-        assert await asyncio.to_thread(configured.message_analysis.follows, "first", TEST_WAIT_SECONDS)
+        assert await asyncio.to_thread(configured.message_analysis.follows, "first", 1, TEST_WAIT_SECONDS)
         with pytest.raises(insights_service.ProjectionUnavailable):
             await insights_service.answer_question(policy("first"), dict(
                 question="no_later_creator_reply.v1", timezone="UTC", start=(world.now - timedelta(days=1)).isoformat(),

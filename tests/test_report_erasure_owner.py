@@ -384,12 +384,12 @@ def test_enrolled_account_without_queued_sources_finishes_in_one_step(env, proje
 
 
 @asynccontextmanager
-async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, hold_rest=False):
+async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, hold_rest=False, swept=True):
     """The runtime's sweep and deletion workers over a store whose one message expires in the first sweep.
 
     No wait runs on real time. The sweep starts when the deletion worker has ended its startup passes and waits.
-    A rest of the deletion worker ends at once, and its full pause ends only with the sweep's signal. The 30 s
-    limits only end a run that hangs.
+    A rest of the deletion worker ends at once, and its full pause ends only with a signal. The 30 s limits only end
+    a run that hangs.
     """
     from app import bootstrap
     from app.analytics import runtime
@@ -397,6 +397,7 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
     from app.services import retention_maintenance
 
     database = open_canonical_history(tmp_path / 'canonical.sqlite3').database
+    database.track_deletion_fences(frozenset())
     now = datetime.now(timezone.utc)
     stamp = now.isoformat()
     with database.transaction() as db:
@@ -424,7 +425,9 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
     if places is not None:
         monkeypatch.setattr(runtime, 'findings_erasure_places', places)
     monkeypatch.setattr(runtime, 'invalidate_question_sources', lambda account: None)
-    monkeypatch.setattr(bootstrap.bridge_store, 'failed', True)
+    # The sweep waits for the inbox, so without one that has failed it never comes.
+    monkeypatch.setattr(bootstrap.bridge_store, 'value', None)
+    monkeypatch.setattr(bootstrap.bridge_store, 'failed', swept)
     sleep, wait_for = asyncio.sleep, asyncio.wait_for
     waits, ended, changed, sweeps = [], [], asyncio.Event(), []
 
@@ -470,7 +473,7 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
     stopped = asyncio.Event()
     await retention_maintenance.start_default_retention_maintenance(startup_cancel=stopped.is_set)
     try:
-        yield SimpleNamespace(acknowledged=acknowledged, waiting=waiting, waits=waits, ended=ended)
+        yield SimpleNamespace(acknowledged=acknowledged, waiting=waiting, waits=waits, ended=ended, operations=operations)
     finally:
         stopped.set()
         assert await retention_maintenance.shutdown_default_retention_maintenance()
@@ -512,6 +515,70 @@ async def test_scan_over_several_passes_goes_on_without_the_full_pause(monkeypat
     # The sweep's signal ends the first pause. Each pass that moved forward is followed by a rest.
     assert scan.steps == 40 and waits[0] == waits[-1] == 60 and len(waits) == 5
     assert all(.25 <= rest < 60 for rest in waits[1:-1])
+
+
+@pytest.mark.asyncio
+async def test_removal_without_a_request_that_cleans_up_is_erased_at_once(monkeypatch, tmp_path):
+    from app.persistence.retention import CreatorVaultRetention
+
+    at = 0
+
+    def erase(receipt, account_id, revision, **kwargs):
+        nonlocal at
+        at += 1
+        if at < 3:
+            raise ValueError('nlp_findings_deadline')
+        return receipt(account_id, revision)
+
+    def places(accounts):
+        return {account: (1, 1, 0, 1, 0, f'{at:06d}') for account in accounts}
+
+    async with _deletion_worker(monkeypatch, tmp_path, erase, places, swept=False) as worker:
+        await worker.waiting(1)
+        CreatorVaultRetention(worker.operations.database).delete_message(ACCOUNT, 'another')
+        await worker.waiting(5)
+        # The transaction ended the full pause. Two passes ran out of time and the third was the last, each with a rest.
+        assert at == 3 and not worker.operations.fenced_accounts()
+        assert worker.ended == ['signal'] + ['rest'] * 3 and [wait == 60 for wait in worker.waits] == [True] + [False] * 3 + [True]
+
+
+@pytest.mark.asyncio
+async def test_refused_acknowledgement_does_not_wake_the_worker_again(monkeypatch, tmp_path):
+    def erase(receipt, account_id, revision, **kwargs):
+        return receipt(account_id, revision) | dict(deletion_evidence='another history')
+
+    async with _deletion_worker(monkeypatch, tmp_path, erase) as worker:
+        await worker.waiting(2)
+        # A signal of the pass itself would have ended this pause before it began.
+        assert worker.ended == ['signal'] and worker.waits == [60, 60] and not worker.acknowledged()
+
+
+@pytest.mark.parametrize('last_pass', ['raises', 'leaves work', 'ends before a removal'])
+@pytest.mark.asyncio
+async def test_work_that_the_startup_passes_missed_goes_on_at_once(monkeypatch, tmp_path, last_pass):
+    from app.persistence.retention import CreatorVaultRetention
+    from app.services.derived_deletion import DerivedDeletionService
+    from app.services.retention_maintenance import STARTUP_DELETION_PASSES
+
+    run_pending, passes = DerivedDeletionService.run_pending, []
+
+    async def observed(service, *, startup_cancel=None):
+        passes.append(startup_cancel is not None)
+        if len(passes) != STARTUP_DELETION_PASSES:
+            return await run_pending(service, startup_cancel=startup_cancel)
+        finished = await run_pending(service, startup_cancel=startup_cancel)
+        CreatorVaultRetention(service.operations.database).delete_message(ACCOUNT, 'another')
+        if last_pass == 'raises':
+            raise RuntimeError('synthetic')
+        return finished and last_pass != 'leaves work'
+
+    monkeypatch.setattr(DerivedDeletionService, 'run_pending', observed)
+    async with _deletion_worker(monkeypatch, tmp_path, swept=False) as worker:
+        await worker.waiting(2)
+        assert not worker.operations.fenced_accounts() and passes[:STARTUP_DELETION_PASSES + 1] == [
+            True] * STARTUP_DELETION_PASSES + [False]
+        # Without a signal, only work that is known to be left makes the pause short.
+        assert worker.ended[0] == ('signal' if last_pass == 'ends before a removal' else 'rest')
 
 
 @pytest.mark.parametrize('place', ['unchanged', 'started again', 'not readable after the pass'])

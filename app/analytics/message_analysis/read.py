@@ -66,16 +66,19 @@ def read_message_analysis(rows: LocalSQLite, messages: LocalSQLite, account: str
         yield state
 
 
-def message_analysis_follows(rows: LocalSQLite, messages: LocalSQLite, account: str) -> bool:
-    """Whether every change that was committed before this call has reached the rows of this account."""
+def message_analysis_follows(rows: LocalSQLite, messages: LocalSQLite, account: str, revision: int) -> bool:
+    """Whether the rows of this account are complete at this revision of the messages or a later one.
+
+    A change is listed at its last revision, so rows that have only some of the changes can keep one that was removed before.
+    """
     with rows.read_snapshot() as db:
         position = read_position(db, account)
     if position is None:
         return True
     with messages.read_snapshot() as source:
         head = read_heads(source, account).get(account)
-        return (head is not None and position["compared"] is None and position["applied"] >= head.revision
-                and continues(source, position, head))
+        return (head is not None and position["compared"] is None and continues(source, position, head)
+                and position["applied"] == position["revision"] >= min(revision, head.revision))
 
 
 class MessageAnalysis:

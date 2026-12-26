@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.core.readiness import look_again, then_look_again
+from app.core.readiness import erasure_due, look_again, then_look_again
 from app.core.lifecycle_receipts import startup_timed, startup_span
 
 import os
@@ -303,6 +303,8 @@ class LazySQLiteAnalyticsProjectionStore:
                     pass
             raise
         self._open_failed = self._failure_notified = False
+        # An erasure that found no usable store can go on.
+        erasure_due.tell()
         return store, file_identity, store_identity
 
     def generation_references_supported(self) -> bool:

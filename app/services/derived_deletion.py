@@ -4,8 +4,19 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import suppress
+from typing import NamedTuple
+
+from app.persistence.deletion_operations import ManagedDeletionOperation
 
 LOGGER = logging.getLogger(__name__)
+
+
+class CleanUp(NamedTuple):
+    """How far the clean-up of an account's removals has come. Only the removal of everything has an operation."""
+
+    finished: bool
+    operation: ManagedDeletionOperation | None
 
 
 class DerivedDeletionService:
@@ -31,6 +42,7 @@ class DerivedDeletionService:
         )
 
     def reconcile(self, account_id, *, startup_cancel=None):
+        """Do the steps of one pass. Return whether this pass acknowledged the removals. Another one may have."""
         target = self.operations.target(account_id, pending_only=True)
         if target is None:
             return True
@@ -97,7 +109,8 @@ class DerivedDeletionService:
             json.dumps(receipt, sort_keys=True, separators=(",", ":")),
         )
 
-    async def finish(self, account_id, operation_id=None, *, startup_cancel=None, background=False):
+    async def finish(self, account_id, operation_id=None, *, startup_cancel=None, background=False) -> CleanUp:
+        """Do one pass, and answer from the store, because a request and the erasure worker can clean up beside each other."""
         # Saves go on between the steps.
         write = self.operations.database.writer.run
         failed = False
@@ -111,34 +124,33 @@ class DerivedDeletionService:
         try:
             from app.services.retention_maintenance import _owned
 
-            complete = await _owned(asyncio.to_thread(self.reconcile, account_id, startup_cancel=startup_cancel))
+            await _owned(asyncio.to_thread(self.reconcile, account_id, startup_cancel=startup_cancel))
         except Exception:
-            complete = False
             LOGGER.warning(
                 "derived_deletion_event status=incomplete reason_code=findings_cleanup_failed"
             )
+        finished = False
+        with suppress(Exception):
+            finished = not failed and await asyncio.to_thread(self.operations.target, account_id, pending_only=True) is None
+        reason = "dependent_state_cleanup_failed" if failed else "derived_cleanup_pending"
+        if not finished:
+            LOGGER.info("derived_deletion_event status=unfinished reason_code=%s", reason)
         if operation_id is None:
             operation = await write(self.operations.outstanding, account_id)
             operation_id = operation.operation_id if operation else None
         if operation_id is None:
-            return None
-        if failed or not complete:
-            return await write(
-                self.operations.mark_incomplete,
-                account_id,
-                operation_id,
-                (
-                    "dependent_state_cleanup_failed"
-                    if failed
-                    else "derived_cleanup_pending"
-                ),
-            )
-        return await write(self.operations.get, account_id, operation_id)
+            return CleanUp(finished, None)
+        if finished:
+            return CleanUp(True, await write(self.operations.get, account_id, operation_id))
+        return CleanUp(False, await write(self.operations.mark_incomplete, account_id, operation_id, reason))
 
-    async def run_pending(self, *, startup_cancel=None):
+    async def run_pending(self, *, startup_cancel=None) -> bool:
+        """Do one pass for the accounts that have waited longest. Return whether it finished them all."""
         limit = 4 if startup_cancel is None else -1
         accounts = await asyncio.to_thread(self.operations.pending_accounts, limit=limit)
+        finished = True
         for account_id in accounts:
             if startup_cancel is not None and startup_cancel():
-                return
-            await self.finish(account_id, startup_cancel=startup_cancel, background=True)
+                return False
+            finished &= (await self.finish(account_id, startup_cancel=startup_cancel, background=True)).finished
+        return finished
