@@ -478,14 +478,15 @@ it('opens the dashboard after current readiness supersedes an old action refusal
   expect(replace).toHaveBeenCalledExactlyOnceWith('/');
 });
 
-it('checks for a missing browser again without another click', async () => {
+it.each([['browser_not_installed', null], ['edge_not_installed', 'edge']])('checks again without another click for the browser that %s names', async (error, browser) => {
   vi.useFakeTimers();
   try {
     const invoke = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
     vi.stubGlobal('__TAURI__', { core: { invoke } });
-    publish({ ...ready(), reason: 'chrome_unavailable', local_ready: false, next_task: 'browser-access' });
+    publish({ ...ready(), local_ready: false, next_task: 'browser-access' }, { error });
     await vi.advanceTimersByTimeAsync(15001);
-    expect(invoke.mock.calls.filter(([name]) => name === 'desktop_chrome_available')).toHaveLength(2);
+    expect(invoke.mock.calls.filter(([name]) => name === 'desktop_browser_available'))
+      .toEqual([['desktop_browser_available', { browser }], ['desktop_browser_available', { browser }]]);
     expect(owners.client.launchBrowser).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); }
 });

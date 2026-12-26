@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
 
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.onboarding.admission import csrf_token
 from app.onboarding.admission_routes import COOKIE_NAMES, CSRF, GENERATION, ORIGIN
 from app.onboarding.browser_routes import browser_router
@@ -23,6 +24,14 @@ VALIDATOR = Draft202012Validator(SCHEMA, format_checker=FormatChecker())
 def headers(session):
     return {"Cookie": f"{COOKIE_NAMES[session.role]}={session.identifier}", GENERATION: session.generation,
         CSRF: csrf_token(session.identifier), "Origin": ORIGIN}
+
+
+def extension_payload(response):
+    """Return the document for the extension. Its helper page keeps the choice of extension."""
+    value = response.json()
+    assert next(iter(value.pop("extensions"))) == value["extension_id"] and value.pop("saved") in {True, False}
+    VALIDATOR.validate(value)
+    return value
 
 
 def test_popup_timing_is_local_closed_and_cannot_reconcile(tmp_path, caplog):
@@ -50,6 +59,9 @@ def test_popup_timing_is_local_closed_and_cannot_reconcile(tmp_path, caplog):
             assert ended.value.code == 1008
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(path, headers={**socket_headers, "Origin": "chrome-extension://" + "b" * 32}):
+                pass
+        for identity in STORE_EXTENSIONS:
+            with client.websocket_connect(path, headers={**socket_headers, "Origin": "chrome-extension://" + identity}):
                 pass
     assert caplog.messages == ["event=sign_in_phase operation=extension phase=popup-remove status=ok elapsed_ms=7"]
     with coordinator.store.database.read() as connection:
@@ -120,8 +132,15 @@ def test_browser_payload_and_observation_are_closed_and_role_scoped(tmp_path):
         assert client.get(path, headers=headers(native)).status_code == 401
         response = client.get(path, headers=headers(browser))
         assert response.status_code == 200
-        VALIDATOR.validate(response.json())
-        assert response.json()["task"]["task_id"] == task["task_id"] and response.json()["ceremony"] is None
+        value = extension_payload(response)
+        assert value["task"]["task_id"] == task["task_id"] and value["ceremony"] is None
+        assert response.json()["extensions"] == {"a" * 32: "chrome", **STORE_EXTENSIONS}
+        assert response.json()["saved"] is False
+        for extension_id, name in STORE_EXTENSIONS.items():
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(tasks, "extensions", lambda *_: ({extension_id: name}, name))
+                answer = client.get(path, headers=headers(browser)).json()
+            assert (answer["extension_id"], answer["saved"]) == (extension_id, True)
         assert client.get("/api/v1/desktop/browser-tasks", headers=headers(native)).json()["tasks"][0]["task_id"] == task["task_id"]
         value = observation(browser)
         VALIDATOR.validate(value)
@@ -152,7 +171,7 @@ def test_browser_notification_only_reconciles_its_original_saved_ceremony(tmp_pa
         assert not coordinator.owner.calls
         response = client.post("/api/v1/browser-tasks/notification", json=value, headers=headers(browser))
         assert response.status_code == 202 and response.json() == {"state": "checking"}
-        VALIDATOR.validate(client.get("/api/v1/browser-tasks/payload", headers=headers(browser)).json())
+        extension_payload(client.get("/api/v1/browser-tasks/payload", headers=headers(browser)))
     assert coordinator.owner.calls
     assert all(row["operation_id"] == operation["operation_id"] and recover for row, recover in coordinator.owner.calls)
     assert coordinator.receipt(native, operation["operation_id"])["state"] == "waiting"
@@ -175,8 +194,7 @@ def test_completed_authentication_payload_withdraws_launch_authority(tmp_path, m
         monkeypatch.setattr(ceremonies, "browser_entry", lambda _: pytest.fail("Completed task cannot read launch authority"))
         response = client.get("/api/v1/browser-tasks/payload", headers=headers(browser))
         assert response.status_code == 200
-        value = response.json()
-        VALIDATOR.validate(value)
+        value = extension_payload(response)
         assert value["ceremony"] is None and value["task"]["state"] == "completed"
         assert {key: item for key, item in value["task"].items() if key != "state"} == {
             key: item for key, item in before["task"].items() if key != "state"}
@@ -194,8 +212,10 @@ def test_sign_in_payload_without_a_ceremony_waits_only_while_its_operation_prepa
     with TestClient(app, base_url=ORIGIN) as client:
         response = client.get("/api/v1/browser-tasks/payload", headers=headers(browser))
         assert response.status_code == 200
-        VALIDATOR.validate(response.json())
-        assert response.json()["ceremony"] is None and response.json()["task"]["state"] == "pending"
+        value = extension_payload(response)
+        assert value["ceremony"] is None and value["task"]["state"] == "pending"
+        # A sign-in names its extension before it opens, so it has no second choice.
+        assert response.json()["extensions"] == {"a" * 32: "chrome"} and response.json()["saved"] is False
         with coordinator.store.database.transaction() as connection:
             connection.execute("UPDATE desktop_setup_operations SET state='outcome_unknown' WHERE operation_id=?",
                 (operation["operation_id"],))

@@ -13,6 +13,11 @@ platform-refresh reservations remain inside the encrypted account partition's
 credentials store and survive session loss and worker/browser restart. Existing
 local-data deletion clears both records.
 
+Extension amendment (2026-12-26): the exact configured extension origin below is
+the origin of the extension recorded with the pairing, one of the two that
+[ADR 0050](0050-desktop-onboarding-and-browser-tasks.md) accepts. The storage
+key stays derived from that extension's identity.
+
 ## Decision
 
 Encrypt every account-scoped IndexedDB value written by Full mode with

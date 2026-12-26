@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Final, Literal
 
+from app.core.trusted_extensions import paired_extension
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.auth import (
     AuthenticationStateError,
@@ -116,6 +117,7 @@ class CompanionPairingWindow:
     request_claimed_at: datetime | None = None
     opening_principal_id: str | None = None
     opening_session_id: str | None = None
+    extension_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +146,7 @@ class CompanionPin:
     opened_at: datetime
     expires_at: datetime
     confirmation_method: str | None
+    extension_id: str
     first_configuration_at: datetime | None = field(default=None, compare=False)
 
 
@@ -467,9 +470,9 @@ class CompanionPairingPersistence:
             return self._window_in_transaction(connection, pairing_id)
 
     def claim_request(
-        self, installation_id: str | None = None
+        self, extension_id: str, installation_id: str | None = None
     ) -> CompanionPairingWindow:
-        """Claim once; a competing request commits cancellation before refusing."""
+        """Claim once for one extension; its competing request commits cancellation before refusing."""
         conflict = False
         with self.database.transaction() as connection:
             now = self.authentication._now()
@@ -488,6 +491,8 @@ class CompanionPairingPersistence:
                 self._terminate_row(connection, row, CompanionPairingState.EXPIRED, now)
                 conflict = True
             elif row["request_claimed_at"] is not None or row["state"] != "open":
+                if paired_extension(row["extension_id"]) != extension_id:
+                    raise CompanionPairingConflict("Another extension claimed this pairing")
                 self._terminate_row(
                     connection, row, CompanionPairingState.CANCELLED, now
                 )
@@ -495,9 +500,9 @@ class CompanionPairingPersistence:
             else:
                 self._require_frozen_pairing_grants(connection, row, now)
                 connection.execute(
-                    "UPDATE companion_pairing_windows SET request_claimed_at = ?, "
+                    "UPDATE companion_pairing_windows SET request_claimed_at = ?, extension_id = ?, "
                     "version = version + 1 WHERE pairing_id = ? AND version = ?",
-                    (_time_text(now), row["pairing_id"], row["version"]),
+                    (_time_text(now), extension_id, row["pairing_id"], row["version"]),
                 )
             window = self._window_in_transaction(connection, bytes(row["pairing_id"]))
         if conflict:
@@ -836,10 +841,12 @@ class CompanionPairingPersistence:
                     "Companion pairing Agent identity is revoked"
                 ) from None
             old = connection.execute(
-                "SELECT pairing_id FROM agent_pairings WHERE agent_installation_id = ? "
+                "SELECT pairing_id, extension_id FROM agent_pairings WHERE agent_installation_id = ? "
                 "AND creator_account_id = ? AND revoked_at IS NULL",
                 (row["agent_installation_id"], row["creator_account_id"]),
             ).fetchall()
+            if any(paired_extension(pin["extension_id"]) != paired_extension(row["extension_id"]) for pin in old):
+                raise CompanionPairingConflict("Another extension holds this pairing")
             for previous in old:
                 self.authentication._revoke_in_transaction(
                     connection,
@@ -864,8 +871,8 @@ class CompanionPairingPersistence:
                     companion_organization_id, companion_installation_key_id,
                     companion_installation_key_jkt, companion_grant_digest,
                     companion_window_version, companion_window_expires_at,
-                    companion_confirmation_method
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    companion_confirmation_method, extension_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     identifier,
                     identifier,
@@ -893,6 +900,7 @@ class CompanionPairingPersistence:
                     expected_version + 1,
                     row["expires_at"],
                     confirmation_method,
+                    row["extension_id"],
                 ),
             )
             connection.executemany(
@@ -1435,6 +1443,7 @@ class CompanionPairingPersistence:
             opened_at=_parse_time(str(row["created_at"])),
             expires_at=_parse_time(str(row["companion_window_expires_at"])),
             confirmation_method=row["companion_confirmation_method"],
+            extension_id=paired_extension(row["extension_id"]),
             first_configuration_at=_parse_time(row["first_configuration_at"]) if row["first_configuration_at"] else None,
         )
 
@@ -1669,6 +1678,24 @@ class CompanionPairingPersistence:
         return _window(row)
 
 
+def latest_paired_extension(connection: sqlite3.Connection, creator_account_id: str | None) -> str | None:
+    """Return the extension of the account's newest pairing. None without one."""
+    row = connection.execute(
+        "SELECT extension_id FROM agent_pairings WHERE creator_account_id = ? AND revoked_at IS NULL "
+        "AND pairing_generation IS NOT NULL ORDER BY pairing_generation DESC LIMIT 1",
+        (creator_account_id,),
+    ).fetchone()
+    return None if row is None else paired_extension(row["extension_id"])
+
+
+def extension_of_pairing(connection: sqlite3.Connection, pairing_id: str | None) -> str | None:
+    """Return the extension that holds this active pairing. None without it."""
+    row = connection.execute(
+        "SELECT extension_id FROM agent_pairings WHERE pairing_id = ? AND revoked_at IS NULL", (pairing_id,)
+    ).fetchone()
+    return None if row is None else paired_extension(row["extension_id"])
+
+
 def _window(row: sqlite3.Row) -> CompanionPairingWindow:
     return CompanionPairingWindow(
         pairing_id=bytes(row["pairing_id"]),
@@ -1707,6 +1734,9 @@ def _window(row: sqlite3.Row) -> CompanionPairingWindow:
         request_claimed_at=_optional_time(row["request_claimed_at"]),
         opening_principal_id=_optional_text(row["opening_principal_id"]),
         opening_session_id=_optional_text(row["opening_session_id"]),
+        extension_id=None
+        if row["state"] == "open" and row["request_claimed_at"] is None
+        else paired_extension(row["extension_id"]),
     )
 
 

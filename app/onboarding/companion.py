@@ -14,12 +14,21 @@ from app.onboarding.admission_routes import HEADERS, authorize
 from app.onboarding.routes import body
 from app.onboarding.task_ends import BrowserTaskEnds
 from app.onboarding.task_reports import AdmittedAuthenticationTask, AuthenticationTaskReports
+from app.persistence.companion_pairing import extension_of_pairing
 from app.persistence.onboarding import require_journey
 from app.provisioning.events import events
 from app.security.hosted_grants import HostedGrantUnavailable
 
 WAITING_SECONDS = 60
 WAITING_LIMIT = 8
+
+
+def paired_session(tasks, manager, operation_id, account):
+    """Return the account's paired session if its extension is the one this sign-in belongs to."""
+    target = manager.browser_task_target(account)
+    with tasks.store.database.read() as connection:
+        holder = extension_of_pairing(connection, manager.browser_task_pairing(account, target))
+    return target if holder is not None and holder == tasks.sign_in_extension(operation_id) else None
 
 
 class WaitingWindows:
@@ -29,8 +38,8 @@ class WaitingWindows:
     task was dispatched to the extension, which then shows the ceremony in it.
     """
 
-    def __init__(self, coordinator, manager):
-        self.coordinator, self.manager = coordinator, manager
+    def __init__(self, coordinator, tasks, manager):
+        self.coordinator, self.tasks, self.manager = coordinator, tasks, manager
         self._holds: dict[str, asyncio.Task] = {}
         self._deliveries: dict[str, str] = {}
         self._wakes: dict[str, asyncio.Event] = {}
@@ -68,7 +77,7 @@ class WaitingWindows:
                 self._wakes[operation_id].set()
 
     async def _hold(self, operation_id, account):
-        target = self.manager.browser_task_target(account)
+        target = paired_session(self.tasks, self.manager, operation_id, account)
         if target is None:
             return
         started = time.monotonic()
@@ -106,7 +115,7 @@ class WaitingWindows:
 def companion_task_router(coordinator, tasks, ceremonies, *, manager, actor):
     router = APIRouter()
     reports = AuthenticationTaskReports(coordinator, ceremonies)
-    waiting = WaitingWindows(coordinator, manager)
+    waiting = WaitingWindows(coordinator, tasks, manager)
     delivered = waiting.delivered
     def current(session, task_id, operator):
         with coordinator.store.database.read() as connection:
@@ -132,7 +141,7 @@ def companion_task_router(coordinator, tasks, ceremonies, *, manager, actor):
         try:
             task, account = current(session, task_id, operator)
             operation_id = task["operation_id"]
-            target = manager.browser_task_target(account)
+            target = paired_session(tasks, manager, operation_id, account)
             if target is None:
                 delivered(task["operation_id"], "unreachable")
                 return "unreachable"
@@ -143,7 +152,8 @@ def companion_task_router(coordinator, tasks, ceremonies, *, manager, actor):
                 return "preparing"
             coordinator.admissions.rebind_paired_task(session.identifier, generation=session.generation, task_id=task_id)
             task, _ = current(session, task_id, operator)
-            payload = {"profile": "browser-task.v1", "task": tasks.public(task), "extension_id": tasks.extension_id,
+            payload = {"profile": "browser-task.v1", "task": tasks.public(task),
+                "extension_id": tasks.sign_in_extension(operation_id),
                 "ceremony": ceremonies.browser_entry(task["operation_id"]), **tasks.attachment(task)}
             if payload["ceremony"] is None or payload["ceremony"]["completion"]["mode"] != "extension-auth-flow":
                 raise AdmissionRefused("browser_task_unavailable")

@@ -5,9 +5,11 @@ import asyncio
 import json
 import re
 
+from app.core.trusted_extensions import trusted_extensions
 from app.onboarding import timing
 from app.onboarding.admission import AdmissionRefused, ScopedAdmissions
 from app.onboarding.contract import canonical
+from app.persistence.companion_pairing import latest_paired_extension
 from app.persistence.onboarding import require_journey
 from app.provisioning.events import events
 
@@ -239,6 +241,44 @@ class BrowserTasks:
         return {"entry_source": root["entry_source"], "participant": participant,
             "creator_account_id": scope.get("creator_account_id")}
 
+    @staticmethod
+    def _extension(scope):
+        # A command older than the saved answer has only its recorded browser.
+        return scope["extension_id"] if "extension_id" in scope else (scope.get("browser") or {}).get("extension_id")
+
+    def decide_extension(self, connection, journey_id, scope, *, parent_id=None):
+        """Decide which extension a new command belongs to. Its owner scope keeps the answer for every later step."""
+        if parent_id is not None:
+            # A sign-in has one return address, so all its commands share one extension.
+            parent = connection.execute("SELECT owner_scope_json FROM desktop_setup_operations WHERE operation_id=?",
+                (parent_id,)).fetchone()
+            return None if parent is None else self._extension(json.loads(parent["owner_scope_json"]))
+        return (self._extension(scope) or latest_paired_extension(connection, scope.get("creator_account_id"))
+            or (self.progress(journey_id) or {}).get("extension_id"))
+
+    def extensions(self, operation_id, purpose="browser.authentication"):
+        """Read the extensions that may take a task, each with its browser, and the saved one's browser.
+
+        A sign-in names one before it opens. So does a command whose browser has
+        already answered. Any other task starts with the saved one and may move on.
+        """
+        trusted = {} if self.extension_id is None else trusted_extensions(self.extension_id)
+        with self.store.database.read() as connection:
+            operation = connection.execute("SELECT journey_id,owner_scope_json FROM desktop_setup_operations WHERE operation_id=?",
+                (operation_id,)).fetchone()
+        scope = json.loads(operation["owner_scope_json"])
+        known = self._extension(scope)
+        if known is None and purpose != "browser.authentication":
+            # The first command of a setup has no answer yet. Its own task brings it.
+            known = (self.progress(operation["journey_id"]) or {}).get("extension_id")
+        first = known or next(iter(trusted), None)
+        choices = [first] if scope.get("browser") or purpose == "browser.authentication" else [first, *trusted]
+        return {choice: trusted[choice] for choice in choices if choice in trusted}, trusted.get(known)
+
+    def sign_in_extension(self, operation_id):
+        """Return the one extension that the return address, the waiting window and the task of a sign-in name."""
+        return next(iter(self.extensions(operation_id)[0]), None)
+
     def observe(self, session, observation):
         """Receive permitted extension observations from this task's browser helper.
 
@@ -250,7 +290,7 @@ class BrowserTasks:
             _, task = self.admissions._require(connection, session.identifier, role="browser_task", generation=session.generation)
             if (task["purpose"] not in {"browser.access", "browser.identity"}
                     or any(value[name] != task[name] for name in ("task_id", "journey_id", "admission_generation"))
-                    or value["extension_id"] != self.extension_id):
+                    or value["extension_id"] not in self.extensions(task["operation_id"], task["purpose"])[0]):
                 raise AdmissionRefused("browser_scope_changed")
             if task["purpose"] == "browser.access":
                 operation = connection.execute("SELECT owner_scope_json FROM desktop_setup_operations WHERE operation_id=?",
@@ -283,7 +323,7 @@ class BrowserTasks:
         if (key is None or scope["key"] != {"installation_key_id": key.installation_key_id,
                 "installation_key_jkt": key.installation_key_jkt}
                 or value["state"] not in {"ready", "paused"} or value["creator_account_id"] != scope["creator_account_id"]
-                or any(value[name] != previous[name] for name in ("journey_id", "instance_id", "disclosure_bundle_id"))):
+                or any(value[name] != previous[name] for name in ("journey_id", "extension_id", "instance_id", "disclosure_bundle_id"))):
             raise AdmissionRefused("browser_scope_changed")
         connection.execute("UPDATE desktop_browser_tasks SET state='cancelled' "
             "WHERE task_id=? AND admission_generation=? AND journey_id=? AND purpose IN ('browser.access','browser.identity') "
@@ -337,7 +377,8 @@ class BrowserTasks:
                 return None
             value = live[0]["observation_json"] if live else row["observation_json"]
             observed = validate_observation(json.loads(value))
-            return observed if observed["extension_id"] == self.extension_id else None
+            known = self.extension_id is not None and observed["extension_id"] in trusted_extensions(self.extension_id)
+            return observed if known else None
 
     def _remember_progress(self, connection, operation_id):
         rows = connection.execute("SELECT o.observation_json FROM desktop_browser_observations o "

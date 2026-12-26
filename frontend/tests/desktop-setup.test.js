@@ -373,13 +373,13 @@ describe('desktop setup projection', () => {
       authentication_attempt: { authentication_attempt_id: '0199b234-5678-7000-8000-000000000002', provider: 'default', mode: 'sign-in' },
       actions: { select: false, cancel: true, open_browser: true, switch_account: false } };
     const value = { ...initial(), authentication, pending_operations: [{ ...record, action: 'auth.select', state: 'waiting' }] };
-    const receive = vi.fn(), openBrowser = vi.fn().mockRejectedValueOnce(Error('browser_unavailable')).mockResolvedValue(true);
+    const receive = vi.fn(), openBrowser = vi.fn().mockRejectedValueOnce('edge_not_installed').mockResolvedValue(true);
     const client = new DesktopSetupClient({ generation, request: async () => response(session), openBrowser, receive, storage: storage(),
       stream: async (_request, _headers, _signal, listener) => { publish = next => listener(frameText(next)); publish(value); } });
     await client.connect(); client.remember(operationId); client.launchOperation = operationId; await client.launchBrowser();
     publish({ ...value, revision: 1 });
-    expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ error: 'browser_unavailable',
-      operationError: expect.objectContaining({ operationId, action: 'auth.select', reason: 'browser_unavailable' }) }));
+    expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ error: 'edge_not_installed',
+      operationError: expect.objectContaining({ operationId, action: 'auth.select', reason: 'edge_not_installed' }) }));
     expect(openBrowser).toHaveBeenCalledOnce();
     await client.launchBrowser(true, operationId);
     expect(receive).toHaveBeenLastCalledWith(expect.objectContaining({ error: null }));
@@ -460,6 +460,42 @@ describe('desktop setup projection', () => {
     publish({ ...client.value, revision: 3 });
     expect(openBrowser).toHaveBeenCalledTimes(calls);
     expect(request.mock.calls.filter(([path]) => path.endsWith('/commands'))).toHaveLength(1);
+    client.stop();
+  });
+  it('shows a refused first sign-in choice and takes another one', async () => {
+    document.documentElement.innerHTML = markup;
+    let publish;
+    const ids = [operationId, '33333333-3333-4333-8333-333333333333'], openBrowser = vi.fn();
+    const authentication = { operation_id: operationId, browser_operation_id: null, state: 'selection-required', authentication_attempt: null,
+      choices: { google: true, 'microsoft-personal': true, telegram: false, tiktok: false, default: true },
+      actions: { select: true, cancel: false, open_browser: false, switch_account: false } };
+    const value = { ...initial(), next_task: 'account-connection', allowed_actions: ['account.connect'],
+      authentication: { ...authentication, operation_id: null } };
+    const connecting = { ...record, action: 'account.connect', state: 'waiting' };
+    const request = vi.fn(async (path, options) => path.endsWith('/session') ? response(session)
+      : response(path.endsWith('/commands') && JSON.parse(options.body).action === 'auth.select'
+        ? { ...record, operation_id: ids.at(-1), action: 'auth.select' } : connecting));
+    let state;
+    const client = new DesktopSetupClient({ generation, request, storage: storage(), uuid: () => ids[request.mock.calls
+      .filter(([path]) => path.endsWith('/commands')).length], openBrowser, receive: next => { state = next; },
+    stream: async (_request, _headers, _signal, receive) => { publish = next => receive(frameText(next)); publish(value); } });
+    await client.connect();
+    await client.act('account.connect', { provider: 'google' });
+    const refused = { ...value, revision: 1, authentication, allowed_actions: ['auth.select'],
+      pending_operations: [{ ...connecting, reason: 'operation_refused' }] };
+    publish(refused);
+    expect([client.pending, client.launchOperation]).toEqual([null, null]);
+    renderSetup(document, state);
+    expect(document.getElementById('task-status').textContent).toBe('The action was refused.');
+    expect(document.getElementById('sign-in-options').hidden).toBe(false);
+    openBrowser.mockClear();
+    await client.act('auth.select', { provider: 'default' });
+    expect(client.pending).toBe(ids[1]);
+    renderSetup(document, state);
+    expect(document.getElementById('task-status').textContent).not.toBe('The action was refused.');
+    expect(request.mock.calls.filter(([path]) => path.endsWith('/commands')).map(([, options]) => JSON.parse(options.body).action))
+      .toEqual(['account.connect', 'auth.select']);
+    expect(openBrowser.mock.calls.every(([, selected]) => selected === ids[1])).toBe(true);
     client.stop();
   });
   it.each(['stop', 'reconnect', 'unknown', 'refused'])('discards native launch intent after %s', async reason => {
@@ -1087,16 +1123,19 @@ describe('desktop setup presentation', () => {
   });
 
   it('does not suggest opening an unavailable browser and reserves the warning line', () => {
-    mount();
-    renderSetup(document, { snapshot: { ...initial(), pending_operations: [record], allowed_actions: [] },
-      connected: true, error: 'chrome_unavailable' });
-    expect(document.getElementById('browser-reopen').hidden).toBe(true);
-    expect(document.getElementById('task-status').dataset.tone).toBe('warning');
-    expect(document.getElementById('task-status').dataset.reservedRegion).toBe('desktop-task-status');
-    renderSetup(document, { snapshot: { ...initial(), pending_operations: [record], allowed_actions: [] },
-      connected: true, error: 'chrome_unavailable', chromeAvailable: true });
-    expect(document.getElementById('browser-reopen').hidden).toBe(false);
-    expect(document.getElementById('task-status').textContent).not.toContain('Install Chrome');
+    for (const [error, message] of [['browser_not_installed', 'Install Chrome or Edge to continue setup.'],
+      ['edge_not_installed', 'Install Edge to continue setup.']]) {
+      mount();
+      renderSetup(document, { snapshot: { ...initial(), pending_operations: [record], allowed_actions: [] }, connected: true, error });
+      expect(document.getElementById('browser-reopen').hidden).toBe(true);
+      expect(document.getElementById('task-status').dataset.tone).toBe('warning');
+      expect(document.getElementById('task-status').dataset.reservedRegion).toBe('desktop-task-status');
+      expect(document.getElementById('task-status').textContent).toBe(message);
+      renderSetup(document, { snapshot: { ...initial(), pending_operations: [record], allowed_actions: [] },
+        connected: true, error, browserAvailable: true });
+      expect(document.getElementById('browser-reopen').hidden).toBe(false);
+      expect(document.getElementById('task-status').textContent).not.toContain('Install');
+    }
   });
 
   it('renders only configured provider choices with the governed initial action', () => {
@@ -1695,7 +1734,7 @@ it('rechecks a changed draft from Open browser before launching one fresh sign-i
   expect(states.at(-1).error).toBe('browser_recheck_required');
   document.documentElement.innerHTML = markup;
   renderSetup(document, states.at(-1));
-  expect(document.getElementById('task-status').textContent).toBe('Browser setup changed. Open Chrome to continue.');
+  expect(document.getElementById('task-status').textContent).toBe('Browser setup changed. Open your browser to continue.');
   expect(document.getElementById('browser-reopen').hidden).toBe(false);
   const first = subject.launchBrowser(true, operationId);
   await subject.launchBrowser(true, operationId);
@@ -2032,9 +2071,9 @@ it('renders the protected recovery sequence as one task and never exposes ordina
   expect(primary.dataset.action).toBe('browser.open');
   expect(cancel.hidden).toBe(false);
   expect(cancel.classList.contains('secondary')).toBe(true);
-  render({ ...selected, authority_recovery_browser: 'ready', allowed_actions: ['auth.cancel'] }, { error: 'chrome_unavailable' });
+  render({ ...selected, authority_recovery_browser: 'ready', allowed_actions: ['auth.cancel'] }, { error: 'browser_not_installed' });
   expect(document.getElementById('task-description').textContent).toBe('Sign in using your browser.');
-  expect(document.getElementById('task-status').textContent).toBe('Install the required browser to continue.');
+  expect(document.getElementById('task-status').textContent).toBe('Install Chrome or Edge to continue.');
   render({ ...selected, authority_recovery_browser: 'launch-claimed', allowed_actions: ['auth.cancel'] });
   expect(primary.hidden).toBe(true);
   expect(document.getElementById('task-pending').textContent).toBe('Waiting for browser\u2026');
@@ -2081,7 +2120,7 @@ it('protected recovery never enables stale controls during a command or disconne
   expect(authorityRecoveryView({ snapshot: value, connected: true }, 'auth.cancel').action).toBeNull();
   expect(authorityRecoveryView({ snapshot: value, connected: true, pending: 'new', pendingAction: 'auth.cancel' }).cancel).toBe(false);
   expect(authorityRecoveryView({ snapshot: value, connected: true, browserLaunchPending: true }).action).toBeNull();
-  expect(authorityRecoveryView({ snapshot: value, connected: true, error: 'chrome_unavailable' }).status).toBe('Install the required browser to continue.');
+  expect(authorityRecoveryView({ snapshot: value, connected: true, error: 'browser_not_installed' }).status).toBe('Install Chrome or Edge to continue.');
 });
 
 it('shows blocked recovery when the original account connection is still pending', () => {
@@ -2102,7 +2141,7 @@ it('shows blocked recovery when the original account connection is still pending
   expect(document.getElementById('protected-cancel').hidden).toBe(true);
 });
 
-it('preflights Chrome before spending a protected launch and never auto-opens a replacement', async () => {
+it('preflights the browser before spending a protected launch and never auto-opens a replacement', async () => {
   const request = vi.fn(async () => response({ entry_code: 'A'.repeat(43) }));
   const invoke = vi.fn(async () => false);
   vi.stubGlobal('__TAURI__', { core: { invoke } });
@@ -2110,15 +2149,15 @@ it('preflights Chrome before spending a protected launch and never auto-opens a 
     const subject = new DesktopSetupClient({ generation, storage: storage(), receive() {}, request, stream: () => () => {} });
     subject.value = { ...protectedSelected(), authority_recovery_browser: 'ready' };
     subject.connected = true; subject.session = session;
-    await expect(subject.launchProtectedBrowser()).resolves.toMatchObject({ state: 'not-dispatched', reason: 'chrome_unavailable' });
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('desktop_chrome_available');
+    await expect(subject.launchProtectedBrowser()).resolves.toMatchObject({ state: 'not-dispatched', reason: 'browser_not_installed' });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('desktop_browser_available');
     expect(request).not.toHaveBeenCalled();
     subject.stop();
   } finally { vi.unstubAllGlobals(); }
 });
 
 it('opens the protected native entry once from the current explicit gesture', async () => {
-  const invoke = vi.fn(async name => name === 'desktop_chrome_available' ? true : undefined);
+  const invoke = vi.fn(async name => name === 'desktop_browser_available' ? true : undefined);
   vi.stubGlobal('__TAURI__', { core: { invoke } });
   try {
     let subject;
@@ -2133,7 +2172,7 @@ it('opens the protected native entry once from the current explicit gesture', as
     subject.value = { ...protectedSelected(), authority_recovery_browser: 'ready' };
     subject.connected = true; subject.session = session;
     await subject.launchProtectedBrowser();
-    expect(invoke.mock.calls).toEqual([['desktop_chrome_available'], ['desktop_browser_task', { entryCode: 'A'.repeat(43) }]]);
+    expect(invoke.mock.calls).toEqual([['desktop_browser_available'], ['desktop_browser_task', { entryCode: 'A'.repeat(43) }]]);
     expect(request).toHaveBeenCalledOnce();
     await expect(subject.launchProtectedBrowser()).resolves.toMatchObject({ state: 'not-dispatched', reason: 'browser_unavailable' });
     expect(request).toHaveBeenCalledOnce();
@@ -2176,8 +2215,8 @@ describe('one explicit protected sign-in', () => {
     return { subject, commands, opens, states, publish: next => publish(next) };
   };
 
-  it('continues through the default selection to one Chrome launch and never past a retired attempt', async () => {
-    const invoke = vi.fn(async name => name === 'desktop_chrome_available' ? true : undefined);
+  it('continues through the default selection to one browser launch and never past a retired attempt', async () => {
+    const invoke = vi.fn(async name => name === 'desktop_browser_available' ? true : undefined);
     vi.stubGlobal('__TAURI__', { core: { invoke } });
     try {
       const { subject, commands, opens, states, publish } = start();
@@ -2599,7 +2638,7 @@ describe('correlated desktop interaction outcomes', () => {
     try {
       await client.connect();
       const oldLaunch = client.launchProtectedBrowser().catch(error => error.message);
-      expect(invoke).toHaveBeenCalledExactlyOnceWith('desktop_chrome_available');
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('desktop_browser_available');
       publish({ ...first, revision: 1, authentication: { ...first.authentication,
         authentication_attempt: { ...first.authentication.authentication_attempt,
           authentication_attempt_id: '0198a1b2-c3d4-7300-8000-000000000064' } } });

@@ -360,7 +360,7 @@ export function CommercialActivationControls({
     ? activationOutcome.operation_id : null;
   const browserFeedback = currentAuthority && activationRequired && !accepted && !decision
     ? selectBrowserFeedback(desktop, signInBrowserId ?? reviewBrowserId) : null;
-  const browserLaunchFailed = browserFeedback?.reason === 'browser_unavailable' || browserFeedback?.reason === 'chrome_unavailable';
+  const browserLaunchFailed = ['browser_unavailable', 'browser_not_installed', 'edge_not_installed'].includes(browserFeedback?.reason ?? '');
   const reviewRefused = currentAuthority && activationRequired && !accepted && !decision && !authentication
     && operationError?.action === 'activation.review' && operationError.reason === 'activation_unavailable'
     && (!reviewOperationId || operationError.operationId === reviewOperationId)

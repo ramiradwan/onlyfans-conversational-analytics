@@ -59,11 +59,31 @@ def test_completion_binding_uses_release_extension_without_a_live_helper(setup, 
     activation, _, operation, _, _ = setup
     source = activation._reserve(operation, authorized)
     activation.registered = SimpleNamespace(_request=lambda _: {"profile": "synthetic"})
-    activation.browser_tasks = SimpleNamespace(extension_id=extension_id,
+    activation.browser_tasks = SimpleNamespace(sign_in_extension=lambda _: extension_id,
         read=lambda _: pytest.fail("A paired ceremony does not require an old browser observation"))
     binding = activation._binding(operation, source)
     assert binding["completion"] == ({"mode": "system-browser"} if extension_id is None
         else {"mode": "extension-auth-flow", "extension_id": extension_id})
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_the_service_does_not_admit_ends_with_its_reason(setup):
+    from app.security.browser_ceremony import BrowserCeremonyRefused
+    activation, _, operation, _, _ = setup
+
+    async def prepared(*args, **kwargs):
+        pass
+
+    async def refuse(*args, **kwargs):
+        raise BrowserCeremonyRefused("authorization_denied")
+
+    activation.registered = SimpleNamespace(prepare=prepared, _request=lambda _: {"profile": "synthetic"})
+    activation.browser_tasks = SimpleNamespace(sign_in_extension=lambda _: "a" * 32)
+    activation.ceremonies = SimpleNamespace(row=lambda _: None, prepare=refuse)
+    await asyncio.to_thread(activation._reserve, operation, authorized)
+    result = await activation.execute(operation, authorize=authorized, can_prepare=True)
+    # The page shows its message for this reason word only.
+    assert (result.state, result.reason) == ("refused", "activation_unavailable")
 
 
 def test_source_is_reserved_once_and_never_replaced_after_a_lost_response(setup):

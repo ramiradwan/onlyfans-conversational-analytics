@@ -172,7 +172,7 @@ class SessionRPC:
 
     def _bootstrap(self, ticket, kind):
         return seal_extension_storage_bootstrap(
-            extension_id=settings.extension_id,
+            extension_id=self.pin.extension_id,
             creator_account_id=self.pin.creator_account_id,
             credential_kind=kind,
             auth_ticket=ticket,
@@ -258,14 +258,14 @@ class SessionRPC:
         if method == "agent.storage.unseal":
             _exact(params, ("storage_bootstrap",))
             current = open_extension_storage_bootstrap(
-                params["storage_bootstrap"], expected_extension_id=settings.extension_id
+                params["storage_bootstrap"], expected_extension_id=self.pin.extension_id
             )
             if current.creator_account_id != self.pin.creator_account_id:
                 raise CompanionRecordError()
             with self.authority.operation():
                 key = extension_storage_key_base64(
                     settings.auth_database_path,
-                    extension_id=settings.extension_id,
+                    extension_id=self.pin.extension_id,
                     creator_account_id=self.pin.creator_account_id,
                 )
             return {
@@ -299,7 +299,7 @@ class SessionRPC:
                 params["agent_installation_id"],
             )
             current = open_extension_storage_bootstrap(
-                params["storage_bootstrap"], expected_extension_id=settings.extension_id
+                params["storage_bootstrap"], expected_extension_id=self.pin.extension_id
             )
             if current.creator_account_id != self.pin.creator_account_id:
                 raise CompanionRecordError()
@@ -578,7 +578,7 @@ async def _serve(channel, pin, *, signing_startup=None):
 async def companion_session_socket(websocket: WebSocket):
     noise = authority = channel = None
     try:
-        _socket_origin(websocket)
+        extension_id = _socket_origin(websocket)
         await websocket.accept()
         deadline = asyncio.get_running_loop().time() + 2
         async with asyncio.timeout_at(deadline):
@@ -587,6 +587,8 @@ async def companion_session_socket(websocket: WebSocket):
                 raise CompanionRecordError()
             provider = await asyncio.to_thread(session_authority)
             snapshot = await asyncio.to_thread(provider.prepare, first[:32])
+            if snapshot.pin.extension_id != extension_id:
+                raise CompanionRecordError()
             noise = await _owned(lambda: create_noise_responder(snapshot.pin))
             noise.consume_first_handshake(first[32:])
             await websocket.send_bytes(noise.produce_responder_handshake())

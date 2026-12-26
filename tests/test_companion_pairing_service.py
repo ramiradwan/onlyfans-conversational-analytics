@@ -155,9 +155,9 @@ def _agent_confirmation(local, window):
     }
 
 
-def _awaiting(local):
+def _awaiting(local, extension_id="a" * 32):
     opened = local.service.open(local.policy, local.account)
-    claimed = local.service.claim()
+    claimed = local.service.claim(extension_id)
     local.service.offer(claimed, local.request)
     offered = local.service.persistence.window(claimed.pairing_id)
     local.service.confirm_agent(claimed.pairing_id, _agent_confirmation(local, offered))
@@ -166,7 +166,7 @@ def _awaiting(local):
 
 def test_real_pairing_requires_both_proofs_and_local_confirmation(local, caplog):
     opened = local.service.open(local.policy, local.account)
-    claimed = local.service.claim()
+    claimed = local.service.claim("a" * 32)
     assert local.service.outcome(claimed.pairing_id) is None
     offer = local.service.offer(claimed, local.request)
     row = local.service.persistence.window(claimed.pairing_id)
@@ -208,9 +208,9 @@ def test_real_pairing_requires_both_proofs_and_local_confirmation(local, caplog)
 
 def test_second_request_cancels_the_first_before_offer(local):
     local.service.open(local.policy, local.account)
-    first = local.service.claim()
+    first = local.service.claim("a" * 32)
     with pytest.raises(CompanionPairingError):
-        local.service.claim()
+        local.service.claim("a" * 32)
     with pytest.raises(CompanionPairingError):
         local.service.offer(first, local.request)
     assert local.service.outcome(first.pairing_id) == "cancelled"
@@ -221,7 +221,7 @@ def test_signing_completion_cannot_bypass_commit_fence(
     local, monkeypatch, interruption
 ):
     local.service.open(local.policy, local.account)
-    claimed = local.service.claim()
+    claimed = local.service.claim("a" * 32)
     sign = local.authority.sign_challenge
 
     def late_signature(message):
@@ -272,7 +272,7 @@ def test_decline_cannot_be_replayed_as_confirmation(local):
 
 def test_wrong_agent_proof_never_enables_comparison_or_confirmation(local):
     opened = local.service.open(local.policy, local.account)
-    claimed = local.service.claim()
+    claimed = local.service.claim("a" * 32)
     local.service.offer(claimed, local.request)
     with pytest.raises(CompanionPairingError):
         local.service.confirm_agent(
@@ -294,7 +294,7 @@ def test_wrong_agent_proof_never_enables_comparison_or_confirmation(local):
 )
 def test_malformed_request_is_refused(local, mutation):
     local.service.open(local.policy, local.account)
-    claimed = local.service.claim()
+    claimed = local.service.claim("a" * 32)
     request = dict(local.request)
     if mutation == "extra":
         request["unexpected"] = "value"

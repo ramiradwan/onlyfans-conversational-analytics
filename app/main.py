@@ -46,6 +46,7 @@ from app.core.config import settings
 from app.core.customer_release import resolve_hosted_api_origin
 from app.core.readiness import STORES, startup_step
 from app.core.resource_paths import resource_path
+from app.core.trusted_extensions import trusted_extensions
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
 from app.persistence.history import ProjectionReplayPending
 from app.persistence.store_writer import WriterClosed
@@ -290,9 +291,7 @@ if settings.websocket_auth_mode == "development_stub":
         ]
     )
 
-# Add extension origin if extension_id is set
-if settings.extension_id:
-    allowed_origins.append(f"chrome-extension://{settings.extension_id}")
+allowed_origins.extend(f"chrome-extension://{identity}" for identity in trusted_extensions())
 
 app.add_middleware(
     CORSMiddleware,

@@ -1,4 +1,5 @@
 import { scoped } from './startupReadiness';
+import { getConfig } from '../config/fastapiConfig';
 export type ReissueState = 'prepared' | 'awaiting_authorization' | 'authorized' | 'adopted' | 'expired';
 export interface ReissueStatus { flow_id: string; state: ReissueState; navigation_available: boolean }
 export interface ReissueStatusView { current: ReissueStatus | null }
@@ -51,9 +52,9 @@ async function readDocument(response: Response): Promise<unknown> {
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); } catch { return fail(); }
 }
 async function openNativeEntry(entryCode: string) {
-  const host = globalThis as typeof globalThis & { __TAURI__?: { core?: { invoke(command: string, args: { entryCode: string }): Promise<unknown> } } };
+  const host = globalThis as typeof globalThis & { __TAURI__?: { core?: { invoke(command: string, args: { entryCode: string; browser?: string }): Promise<unknown> } } };
   if (!host.__TAURI__?.core) throw new TextAnalysisReissueApiError('unavailable');
-  await host.__TAURI__.core.invoke('desktop_text_analysis_reissue', { entryCode });
+  await host.__TAURI__.core.invoke('desktop_text_analysis_reissue', { entryCode, browser: getConfig().PAIRED_BROWSER });
 }
 export function createTextAnalysisReissueApi(options: {
   fetcher?: typeof fetch; csrf?: () => string | null | Promise<string | null>; openEntry?: (entryCode: string) => Promise<void>;

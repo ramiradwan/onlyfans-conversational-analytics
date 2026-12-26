@@ -63,7 +63,8 @@ export class BrowserTaskClient {
     this.pollBase = this.pollDelay = 2000;
     this.nativeLaunch = nativeLaunch === true;
     this.lastLink = null; this.ending = null; this.extensionSeen = false; this.reattached = false;
-    this.receive = value => {
+    this.receive = state => {
+      const value = { ...state, extensions: this.extensions };
       if (!['service_unavailable', 'status_reconnecting'].includes(value.state)) this.lastPresentation = value;
       receive(value);
       if (ENDINGS.includes(value.state) && !this.ending) this.ending = this.end(value.state).catch(() => undefined);
@@ -89,8 +90,9 @@ export class BrowserTaskClient {
     const payload = this.payload ?? (type === 'close' ? this.declared : null);
     if (this.reattached || !payload) return false;
     this.reattached = true;
+    const task = { ...payload, extension_id: this.lastLink?.extensionId ?? payload.extension_id };
     for (let attempt = 1; ; attempt++) {
-      const done = await this.reattach({ payload, type }).catch(() => false);
+      const done = await this.reattach({ payload: task, type }).catch(() => false);
       if (done || type !== 'close' || attempt === CLOSE_ATTEMPTS) return done;
       await new Promise(resolve => { setTimeout(resolve, CLOSE_RETRY_MS); });
     }
@@ -119,8 +121,12 @@ export class BrowserTaskClient {
       ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }) });
     if (!response.ok) throw requestFailure(response.status);
     const text = await response.text();
-    try { return parseOnboardingJson(text); }
-    catch {
+    try {
+      // The extension accepts only the task payload itself, so its possible receivers stay apart.
+      const { extensions, saved, ...value } = parseOnboardingJson(text);
+      if (extensions) Object.assign(this, { extensions, saved });
+      return value;
+    } catch {
       // An invalid response is never a transient connection failure.
       throw new BrowserTaskReadError('invalid_response');
     }
@@ -242,7 +248,7 @@ export class BrowserTaskClient {
       this.preparedLink = null;
       const portEpoch = ++this.portEpoch;
       const attach = receive => (typeof early?.attach === 'function' && early.attach(payload, receive) ? early
-        : (early?.close?.(), this.connect({ payload, receive })));
+        : (early?.close?.(), this.connect({ payload, extensions: this.extensions, saved: this.saved, receive })));
       const attaching = attach(value => {
         if (run !== this.run || portEpoch !== this.portEpoch) return;
         // The ceremony has taken over the waiting window, or this sign-in will not open it.

@@ -1,5 +1,5 @@
 import { focusTransition, recoveryTone, setStatus } from '../shared-setup/presentation.js';
-import { browserRecoveryTarget } from './browser-task.js';
+import { browserRecoveryTarget, missingBrowserReasons } from './browser-task.js';
 import { pickerLabel } from '../shared-setup/picker-label.js';
 import { authorityRecoveryView } from '../shared-setup/authority-recovery.js';
 import { desktopRecovery, passkeyRecovery, recoveryClass } from '../shared-setup/recovery.js';
@@ -15,7 +15,7 @@ const tasks = {
 };
 const actions = { 'browser.access': 'Continue in browser', 'account.connect': 'Sign in', 'account.confirm': 'Connect account', 'browser.pair': 'Connect extension' };
 const namedProviders = new Map([['google', 'Google'], ['microsoft-personal', 'Microsoft'], ['telegram', 'Telegram'], ['tiktok', 'TikTok']]);
-const chromeInstruction = 'Finish setup in your browser. This window updates by itself.';
+const browserInstruction = 'Finish setup in your browser. This window updates by itself.';
 const chooseSignIn = 'Choose how to sign in. You’ll confirm the connection here next.';
 const finishSignIn = 'Finish signing in in your browser. This window continues by itself.';
 const pairingDescription = 'New messages show up in your analytics once it’s connected.';
@@ -28,8 +28,9 @@ const errors = {
   operation_refused: 'The action was refused.',
   authority_unavailable: 'Account authorization is unavailable.',
   browser_unavailable: 'The browser connection is unavailable.',
-  browser_recheck_required: 'Browser setup changed. Open Chrome to continue.',
-  chrome_unavailable: 'Install the required browser to continue setup.',
+  browser_recheck_required: 'Browser setup changed. Open your browser to continue.',
+  browser_not_installed: 'Install Chrome or Edge to continue setup.',
+  edge_not_installed: 'Install Edge to continue setup.',
   browser_preparing: 'The browser task is being prepared.',
   extension_unavailable: 'Install or turn on the extension in your browser to continue setup.',
   profile_mismatch: 'Switch to the browser profile that has the extension.',
@@ -148,9 +149,12 @@ export function renderSetup(document, state) {
   }
   const relevant = action => !actionTasks[action] || actionTasks[action] === value?.next_task;
   const error = relevant(state.failedAction) ? state.error : null;
-  const operationReason = value?.pending_operations.find(item => relevant(item.action) && item.reason !== 'none')?.reason;
+  // A new choice replaces the refusal of the one before it.
+  const operationReason = value?.pending_operations.find(item => relevant(item.action) && item.reason !== 'none'
+    && !(item.reason === 'operation_refused' && state.pending))?.reason;
   const reportedReason = error || (value?.reason === 'none' ? null : value?.reason) || operationReason;
-  const reason = reportedReason === 'chrome_unavailable' && state.chromeAvailable === true ? 'browser_unavailable' : reportedReason;
+  const reason = missingBrowserReasons.includes(reportedReason) && state.browserAvailable === true ? 'browser_unavailable' : reportedReason;
+  const missingBrowser = missingBrowserReasons.includes(reason);
   const reasonClass = recoveryClass(desktopRecovery, reason);
   const unavailable = reasonClass === 'invariant_failed' || reason === 'connection_unavailable';
   const authentication = state.authentication;
@@ -242,10 +246,10 @@ export function renderSetup(document, state) {
   const pairingAvailable = task === 'finish-setup' && state.connected && localAccessReady && (!error || pairingRetry)
     && allowed.includes('browser.pair') && !pairingPending;
   const browserWork = task === 'browser-access' && value.pending_operations.some(item => item.action === 'browser.access');
-  const startingChrome = task === 'browser-access' && state.acting === 'browser.access';
-  const inChrome = task === 'browser-access' && (browserWork || startingChrome || state.pendingAction === 'browser.access'
+  const startingBrowser = task === 'browser-access' && state.acting === 'browser.access';
+  const inBrowser = task === 'browser-access' && (browserWork || startingBrowser || state.pendingAction === 'browser.access'
     || !allowed.includes('browser.access'));
-  const recoveryTarget = reason === 'chrome_unavailable' ? null : browserRecoveryTarget(value, reason ?? null);
+  const recoveryTarget = missingBrowser ? null : browserRecoveryTarget(value, reason ?? null);
   const terminal = reasonClass === 'invariant_failed';
   const [title, stepLabel, journeyState] = tasks[task] || (loading
     ? ['Loading setup', '', 'setup_loading'] : ['Setup unavailable', 'Desktop setup', 'setup_unavailable']);
@@ -279,7 +283,7 @@ export function renderSetup(document, state) {
     taskTitle = connecting ? 'Connecting the extension' : 'Connect the extension to this app';
     taskDescription = pairingDescription;
   } else if (task === 'browser-access') {
-    if (inChrome) taskDescription = chromeInstruction;
+    if (inBrowser) taskDescription = browserInstruction;
     else if (!reason || reason === 'status_unavailable') {
       taskDescription = 'The browser opens next so the extension can read activity from your creator account. You’ll review what it collects first.';
     }
@@ -309,7 +313,7 @@ export function renderSetup(document, state) {
   get('header-account-handle').hidden = !get('header-account-handle').textContent;
   get('task-step').textContent = task && task !== 'complete' ? `Step ${Object.keys(tasks).indexOf(task) + 1} of 3 · ${stepLabel}`
     : stepLabel || (terminal ? 'Desktop setup' : '');
-  const pending = Boolean(state.pending || value?.pending_operations.length || startingChrome);
+  const pending = Boolean(state.pending || value?.pending_operations.length || startingBrowser);
   get('setup-code-open').hidden = !value || pending || opening || value.facts.installation === 'verified' || Boolean(authentication);
   get('setup-code-open').disabled = !state.connected || pending || opening;
   const reasonMessage = reasonClass === 'invariant_failed' ? ''
@@ -320,9 +324,9 @@ export function renderSetup(document, state) {
       ? 'Can’t connect right now. Your setup progress is saved.'
       : reason === 'account_mismatch' && snapshotLive && value.facts.account === 'verified'
         ? 'Switch to the OnlyFans account you used for setup.'
-        : reportedReason === 'browser_unavailable' && inChrome && recoveryTarget
+        : reportedReason === 'browser_unavailable' && inBrowser && recoveryTarget
           ? 'The browser closed or lost its connection.' : reasonClass ? errors[reason] : null;
-  if (unavailable || reason === 'chrome_unavailable') get('setup-code-open').hidden = true;
+  if (unavailable || missingBrowser) get('setup-code-open').hidden = true;
   const signInMessage = { selected: finishSignIn, expired: 'Sign in to continue.',
     'replacement-required': 'Sign-in ended.',
     retired: 'Continue when you’re ready.', unavailable: 'The sign-in request could not be confirmed.' }[signIn?.state];
@@ -403,8 +407,8 @@ export function renderSetup(document, state) {
   get('account-passkey-status').textContent = passkeySetup ? passkeyMessage || '' : '';
   get('account-passkey-status').hidden = !passkeySetup || !passkeyMessage;
   const submittingPair = state.acting === 'browser.pair' || state.pendingAction === 'browser.pair';
-  taskAction.hidden = unavailable || reason === 'chrome_unavailable' || !action || showingProviders || accepted || !localAccessReady
-    || startingChrome || confirmingUnknown || paused || action === 'account.confirm' && (offerPasskey || passkeyBusy)
+  taskAction.hidden = unavailable || missingBrowser || !action || showingProviders || accepted || !localAccessReady
+    || startingBrowser || confirmingUnknown || paused || action === 'account.confirm' && (offerPasskey || passkeyBusy)
     || action === 'browser.pair' && (!pairingAvailable || pending && !submittingPair);
   taskAction.disabled = controlsDisabled || replacing || action === 'browser.pair' && submittingPair
     || (!canReplaceFallback && (decision ? Boolean(state.pending) : pending));
@@ -418,9 +422,9 @@ export function renderSetup(document, state) {
   browserReopen.disabled = controlsDisabled;
   browserReopen.dataset.operation = browserReopen.hidden ? '' : recoveryTarget;
   browserReopen.textContent = 'Open browser';
-  const reconnectingChrome = inChrome && reason === 'status_unavailable';
-  const preparingChrome = inChrome && browserReopen.hidden && (startingChrome || state.browserLaunchPending || reason === 'browser_preparing');
-  const pendingMessage = terminal ? '' : reconnectingChrome ? 'Reconnecting…' : preparingChrome ? 'Getting the browser ready…'
+  const reconnectingBrowser = inBrowser && reason === 'status_unavailable';
+  const preparingBrowser = inBrowser && browserReopen.hidden && (startingBrowser || state.browserLaunchPending || reason === 'browser_preparing');
+  const pendingMessage = terminal ? '' : reconnectingBrowser ? 'Reconnecting…' : preparingBrowser ? 'Getting the browser ready…'
     : confirmingUnknown ? 'Checking whether your setup finished…'
       : finalizing && !reason ? 'Preparing this computer…'
         : accepted && task === 'account-connection' && (!reason || reason === 'operation_unconfirmed')
@@ -429,7 +433,7 @@ export function renderSetup(document, state) {
   updateStatus(get('task-pending'), pendingMessage, 'progress');
   get('task-pending').hidden = !pendingMessage;
   const status = terminal ? '' : lapsed ? reason !== 'authority_unavailable' && reasonMessage
-    : reconnectingChrome || preparingChrome && reason === 'browser_preparing'
+    : reconnectingBrowser || preparingBrowser && reason === 'browser_preparing'
       || confirmingUnknown && (!reason || reason === 'operation_unconfirmed')
       || accepted && task === 'account-connection' && reason === 'operation_unconfirmed' ? ''
       : replacing ? progress : endedPrompt ? signInMessage : unfinished ? 'Sign-in did not finish.'

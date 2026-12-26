@@ -3,7 +3,7 @@ import '../shared-setup/providers.css';
 import { applyTheme } from '../shared-setup/presentation.js';
 import { DesktopSetupClient } from './client.js';
 import { canCancelOrdinarySignIn, renderSetup } from './view.js';
-import { openBrowserTask, openSetupCode, presentationGuard } from './browser-task.js';
+import { missingBrowserReasons, openBrowserTask, openSetupCode, presentationGuard } from './browser-task.js';
 import { DesktopEnrollment } from './enrollment.js';
 import { followSavedEntry, savedDataLinkText, savedDataUrl } from '../shared-setup/saved-data-entry.js';
 import { authorityRecoveryView, authorityRecoveryOptions } from '../shared-setup/authority-recovery.js';
@@ -33,7 +33,7 @@ try {
   let provider = null;
   let finished = false;
   let setupGeneration = null;
-  let chromeAvailable = false, chromeScope = null, chromeCheck = 0;
+  let browserAvailable = false, browserScope = null, browserCheck = 0;
   const actionScope = state => {
     const value = state.snapshot;
     return state.connected && value ? JSON.stringify([value.generation, value.journey_id, value.next_task,
@@ -52,33 +52,33 @@ try {
     if (activeAction !== owner) return;
     activeAction = null; acting = null; replacingCeremony = false; render();
   };
-  const missingChrome = () => current.error === 'chrome_unavailable'
-    || current.snapshot?.reason === 'chrome_unavailable'
-    || current.snapshot?.pending_operations.some(item => item.reason === 'chrome_unavailable');
-  const scope = () => current.connected && missingChrome() && current.snapshot
-    ? JSON.stringify([actionScope(current), current.pending, current.snapshot.pending_operations.map(item => item.operation_id)]) : null;
+  const missingBrowser = () => [current.error, current.snapshot?.reason,
+    ...current.snapshot?.pending_operations.map(item => item.reason) ?? []].find(reason => missingBrowserReasons.includes(reason));
+  const scope = () => current.connected && missingBrowser() && current.snapshot
+    ? JSON.stringify([missingBrowser(), actionScope(current), current.pending, current.snapshot.pending_operations.map(item => item.operation_id)]) : null;
   let browserRepair;
-  const checkChrome = async () => {
+  const checkBrowser = async () => {
     clearTimeout(browserRepair);
     const owner = scope();
     if (finished || !owner) return;
-    const generation = ++chromeCheck;
+    const generation = ++browserCheck;
     try {
-      const available = await globalThis.__TAURI__.core.invoke('desktop_chrome_available');
-      if (!finished && generation === chromeCheck && scope() === owner) {
-        chromeAvailable = available === true;
+      const available = await globalThis.__TAURI__.core.invoke('desktop_browser_available',
+        { browser: missingBrowser() === 'edge_not_installed' ? 'edge' : null });
+      if (!finished && generation === browserCheck && scope() === owner) {
+        browserAvailable = available === true;
         render();
       }
     } catch { /* A failed read cannot admit a browser launch. */ }
-    if (!finished && generation === chromeCheck && scope() === owner && !chromeAvailable) {
-      browserRepair = setTimeout(checkChrome, 15000);
+    if (!finished && generation === browserCheck && scope() === owner && !browserAvailable) {
+      browserRepair = setTimeout(checkBrowser, 15000);
     }
   };
   const render = () => {
     const owner = scope();
-    if (chromeScope !== owner) {
-      chromeCheck++; chromeAvailable = false; chromeScope = owner;
-      if (owner) void checkChrome();
+    if (browserScope !== owner) {
+      browserCheck++; browserAvailable = false; browserScope = owner;
+      if (owner) void checkBrowser();
     }
     const authentication = client?.session?.stage === 'runtime' ? enrollment.state : null;
     const sessionFailure = ['session_unavailable', 'authorization_unavailable', 'status_unavailable', 'connection_unavailable'].includes(current.error);
@@ -89,7 +89,7 @@ try {
     const passkey = current.connected && passkeyFeedback?.generation === current.snapshot?.generation
       && passkeyFeedback?.operation === (current.snapshot?.decision?.operation_id ?? null)
       ? passkeyFeedback : null;
-    renderSetup(document, { ...current, choosingAccount, acting, provider, authentication, continuing, chromeAvailable, replacingCeremony,
+    renderSetup(document, { ...current, choosingAccount, acting, provider, authentication, continuing, browserAvailable, replacingCeremony,
       savedAuthorizationExpired: entry === 'authorization-expired',
       explainsPasskey: explainsPasskey(), passkeyMessage: passkey?.message, passkeySupportRef: passkey?.supportRef,
       nativePasskey: nativePasskeyPresentation(), passkeyPermission: passkey?.outcome === 'permission_required' });
@@ -238,7 +238,7 @@ try {
     try { await openSetupCode(client); }
     catch (error) {
       if (!finished && activeAction === owner && presented()) {
-        client.notify(error === 'chrome_unavailable' ? 'chrome_unavailable' : 'browser_unavailable');
+        client.notify(error === 'browser_not_installed' ? 'browser_not_installed' : 'browser_unavailable');
       }
     } finally { endAction(owner); }
   });
@@ -335,7 +335,7 @@ try {
   const onWake = () => {
     if (finished) return;
     if (client.session?.stage === 'runtime' && enrollment.state.checked) void enrollment.check({ quiet: true });
-    void checkChrome();
+    void checkBrowser();
     client.wake?.();
   };
   const onVisibility = () => { if (!document.hidden) onWake(); };
@@ -346,7 +346,7 @@ try {
     finished = true;
     clearTimeout(browserRepair);
     stopEntry();
-    chromeCheck++;
+    browserCheck++;
     window.removeEventListener('focus', onWake);
     document.removeEventListener('visibilitychange', onVisibility);
     client.stop();

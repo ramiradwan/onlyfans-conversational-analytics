@@ -19,19 +19,21 @@ from fastapi.testclient import TestClient
 from noise.connection import Keypair, NoiseConnection
 from starlette.websockets import WebSocketDisconnect
 
-from app.api.endpoints import companion_pairing, companion_session, transport_ws
+from app.api.endpoints import companion_pairing, companion_session, frontend, transport_ws
 from app.api.security import csrf_token
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.persistence.auth import RevocationKey, RevocationScopeType
 from app.persistence.factory import create_canonical_repositories
 from app.security.companion_pairing_proof import session_prologue
 from app.security.companion_session_authority import CompanionSessionAuthority
 from app.security.companion_session_authority import CompanionSessionError
+from app.security.extension_storage import extension_storage_key_base64
 from app.transport import companion_channel
 from app.transport.companion_records import Assembly, CompanionRecordError, document, fragments
 from app.transport.manager import InMemoryTransportManager
 from app.protocol.payloads import AgentCapability
 from test_companion_session_authority import admitted, _sign
-from test_companion_pairing_service import local
+from test_companion_pairing_service import local, _awaiting
 from test_companion_pairing_proof import contract, grant_references
 
 from tests.wait_support import TEST_WAIT_SECONDS
@@ -616,13 +618,43 @@ def test_idle_protected_socket_closes_when_authority_ends(route, expiry):
             socket.receive_bytes()
 
 
-def test_plain_origin_is_refused_before_noise(route):
+def test_untrusted_origin_is_refused_before_noise(route):
     with _client(route) as client:
-        with pytest.raises(WebSocketDisconnect):
+        for origin in ("http://127.0.0.1:17871", "chrome-extension://" + "b" * 32):
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect(
+                    "/ws/agent", headers={"Host": "127.0.0.1:17871", "Origin": origin}
+                ):
+                    pytest.fail(f"untrusted origin {origin} admitted")
+
+
+def test_only_the_extension_of_a_pairing_opens_its_session(route):
+    with _client(route) as client:
+        for paired, other in (tuple(STORE_EXTENSIONS), tuple(STORE_EXTENSIONS)[::-1]):
+            # Each extension is an installation of its own.
+            route.local.request = {**route.local.request, "agent_installation_id": STORE_EXTENSIONS[paired]}
+            identifier, view = _awaiting(route.local, paired)
+            route.local.service.confirm(route.local.policy, view["pairing_id"], view["version"])
+            route.snapshot = route.authority.prepare(identifier)
             with client.websocket_connect(
-                "/ws/agent", headers={"Origin": "http://127.0.0.1:17871"}
-            ):
-                pytest.fail("untrusted web origin admitted")
+                "/ws/agent", headers={"Host": "127.0.0.1:17871", "Origin": f"chrome-extension://{other}"}
+            ) as socket:
+                socket.send_bytes(identifier + bytes(_oracle(route).write_message(b"")))
+                with pytest.raises(WebSocketDisconnect) as refused:
+                    socket.receive_bytes()
+                assert refused.value.code == 1008
+            with client.websocket_connect(
+                "/ws/agent", headers={"Host": "127.0.0.1:17871", "Origin": f"chrome-extension://{paired}"}
+            ) as socket:
+                oracle = _establish(socket, route)
+                bootstrap = _prove(socket, oracle, route)["storage_bootstrap"]
+                unlocked = _rpc(socket, oracle, "agent.storage.unseal", {"storage_bootstrap": bootstrap})
+            expected = extension_storage_key_base64(
+                route.local.store.database.path, extension_id=paired, creator_account_id=route.local.account
+            )
+            if unlocked["storage_key_base64"] != expected:
+                pytest.fail("the storage key is not the paired extension's", pytrace=False)
+            assert frontend._paired_browser(route.local.account) == STORE_EXTENSIONS[paired]
 
 
 @pytest.mark.asyncio

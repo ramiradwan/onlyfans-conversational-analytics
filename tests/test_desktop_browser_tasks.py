@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.onboarding.admission import AdmissionRefused, ScopedAdmissions
 from app.onboarding.browser_tasks import BrowserTasks, validate_observation
 from app.onboarding.coordinator import CommandRefused, DesktopOnboardingCoordinator
@@ -224,7 +225,8 @@ async def test_desktop_browser_retry_requires_a_fresh_observation_before_reselec
         refreshed = {**observed, "task_id": fresh.task_id, "admission_generation": fresh.generation,
             "draft_scope_id": str(uuid4()), "revision": observed["revision"] + 1}
         for change in ({"instance_id": str(uuid4())}, {"disclosure_bundle_id": "b" * 64},
-                       {"creator_account_id": "another-creator"}, {"journey_id": str(uuid4())}):
+                       {"creator_account_id": "another-creator"}, {"journey_id": str(uuid4())},
+                       *({"extension_id": other} for other in STORE_EXTENSIONS)):
             result = await http.post("/api/v1/browser-tasks/observation", json={**refreshed, **change}, headers=headers(fresh))
             assert result.status_code == 409
         assert coordinator.receipt(native, retry["operation_id"])["state"] == "waiting"

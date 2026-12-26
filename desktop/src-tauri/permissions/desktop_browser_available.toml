@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop-browser-available"
+description = "Allows the admitted local desktop window to check if Chrome or Edge is installed without launching it."
+commands.allow = ["desktop_browser_available"]

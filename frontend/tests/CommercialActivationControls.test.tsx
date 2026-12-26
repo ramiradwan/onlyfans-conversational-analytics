@@ -7,7 +7,8 @@ import { CommercialActivationControls } from '../src/components/CommercialActiva
 import { CapabilityLicenseApiError, type CapabilityLicenseApi, type CapabilityLicenseReadiness } from '../src/services/capabilityLicenseApi';
 import { theme } from '../src/theme';
 import { desktopFixture } from './desktopOnboardingFixture';
-import type { DesktopAuthentication, DesktopDecision } from '../onboarding/client.js';
+import { DesktopSetupClient, type DesktopAuthentication, type DesktopDecision } from '../onboarding/client.js';
+import { SCOPED_SETUP_EVENT } from '../onboarding/events';
 import type { DesktopOnboardingApi } from '../src/services/desktopOnboarding';
 
 const required: CapabilityLicenseReadiness = { schema: 'ofca-analysis-readiness/v1', commercial_authority: 'required', analysis_admission: 'blocked' };
@@ -219,6 +220,38 @@ it('shows a refused activation result after its operation leaves the pending lis
   expect(fixture.api.begin).not.toHaveBeenCalled();
 });
 
+it('shows an activation that the service refuses after the app accepted it', async () => {
+  const fixture = desktopFixture();
+  const { generation, journey_id } = fixture.api.getState().snapshot!;
+  let review = { operation_id: '', action: 'activation.review', state: 'waiting', reason: 'none' };
+  const facts = Object.fromEntries(['browser_access', 'installation', 'account', 'configuration', 'enrollment', 'pairing', 'activation', 'analysis']
+    .map(name => [name, ['activation', 'analysis'].includes(name) ? 'missing' : 'verified']));
+  const snapshot = { profile: 'desktop-onboarding.v2', kind: 'snapshot', journey_id, generation, revision: 1, facts,
+    scope_digest: 'a'.repeat(64), expires_at: 2000000000, next_task: 'complete', local_ready: true, full_ready: false, reason: 'none',
+    analysis_readiness: fixture.api.getState().snapshot!.analysis_readiness, pending_operations: [], allowed_actions: ['activation.review'] };
+  let stream!: ReadableStreamDefaultController;
+  const send = (value: object) => stream.enqueue(new TextEncoder().encode(
+    `event: ${SCOPED_SETUP_EVENT}\ndata: ${JSON.stringify({ snapshot: value, browser_notices: [] })}\n\n`));
+  const client = new DesktopSetupClient({ generation, receive: fixture.publish, request: (async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/session')) return Response.json({ role: 'desktop', stage: 'runtime', generation, csrf_token: 'A'.repeat(43) });
+    if (path.endsWith('/events')) return new Response(new ReadableStream({ start(value) { stream = value; send(snapshot); } }),
+      { headers: { 'Content-Type': 'text/event-stream' } });
+    if (path.endsWith('/commands')) review = { ...review, operation_id: JSON.parse(String(init!.body)).operation_id };
+    return Response.json(review);
+  }) as typeof fetch });
+  void client.connect();
+  try {
+    await waitFor(() => expect(fixture.api.getState().connected).toBe(true));
+    mount(makeApi(), fixture.api);
+    await act(async () => { expect((await client.act('activation.review')).state).toBe('accepted'); });
+    await act(async () => send({ ...snapshot, revision: 2, pending_operations: [review], allowed_actions: [] }));
+    expect(screen.queryByText('Full analytics activation could not be prepared.')).toBeNull();
+    review = { ...review, state: 'refused', reason: 'activation_unavailable' };
+    await act(async () => send({ ...snapshot, revision: 3 }));
+    expect(await screen.findByText('Full analytics activation could not be prepared.')).toBeTruthy();
+  } finally { client.stop(); }
+});
+
 it('observes an unavailable offer on the same operation and presents a later decision without another begin', async () => {
   const fixture = desktopFixture();
   const pending = { operation_id: decision.operation_id, action: 'activation.review', state: 'waiting', reason: 'activation_unavailable' };
@@ -371,10 +404,10 @@ describe('native commercial activation', () => {
     expect(screen.getByText('Finish signing in in your browser.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Open browser' })).toBeNull();
 
-    await act(async () => fixture.publish({ error: 'chrome_unavailable', operationError: {
-      operationId: '44444444-4444-4444-8444-444444444444', action: child.action, reason: 'chrome_unavailable',
+    await act(async () => fixture.publish({ error: 'browser_not_installed', operationError: {
+      operationId: '44444444-4444-4444-8444-444444444444', action: child.action, reason: 'browser_not_installed',
     } }));
-    expect(screen.queryByText('The browser could not be opened.')).toBeNull();
+    expect(screen.queryByText('Install Chrome or Edge to continue.')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Open browser' })).toBeNull();
     await act(async () => fixture.publish({ snapshot: { ...snapshot, pending_operations: [child] },
       pending: pairing.operation_id, pendingAction: pairing.action, error: 'operation_unconfirmed', operationError: null }));
@@ -405,7 +438,8 @@ describe('native commercial activation', () => {
     expect(fixture.api.begin).not.toHaveBeenCalled();
   });
 
-  it.each(['browser_unavailable', 'chrome_unavailable'])('shows an asynchronous %s launch failure and retries the same browser operation', async error => {
+  it.each([['browser_unavailable', 'The browser action could not be confirmed.'],
+    ['browser_not_installed', 'Install Chrome or Edge to continue.'], ['edge_not_installed', 'Install Edge to continue.']])('shows an asynchronous %s launch failure and retries the same browser operation', async (error, message) => {
     const fixture = desktopFixture();
     const child = { operation_id: authentication.browser_operation_id!, action: 'auth.select', state: 'waiting', reason: 'none' };
     fixture.publish({ snapshot: { ...fixture.api.getState().snapshot!, authentication: { ...authentication, state: 'selected',
@@ -413,6 +447,7 @@ describe('native commercial activation', () => {
     mount(makeApi(), fixture.api);
     expect(await screen.findByText('Finish signing in in your browser.')).toBeTruthy();
     await act(async () => fixture.publish({ operationError: { operationId: child.operation_id, action: child.action, reason: error } }));
+    expect(screen.getByText(message)).toBeTruthy();
     expect(screen.queryByText('Finish signing in in your browser.')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Open browser' }));
     await waitFor(() => expect(fixture.api.openBrowser).toHaveBeenCalledExactlyOnceWith(authentication.browser_operation_id));

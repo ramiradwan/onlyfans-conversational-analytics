@@ -26,14 +26,14 @@ export function presentHistory(settings: HistorySettings, agent: AgentStatePaylo
     label: 'Not connected', detail: 'History collection is waiting for the browser extension to connect.', tone: 'warning',
   };
   if (agent.browser?.history_permission === 'missing') return {
-    label: 'Permission needed', detail: 'Allow Chrome to read older messages for this app.', tone: 'warning',
+    label: 'Permission needed', detail: 'Allow your browser to read older messages for this app.', tone: 'warning',
   };
   if (settings.desired_state !== settings.effective_state) return {
     label: 'Starting', detail: 'Waiting for the extension to apply message history settings.', tone: 'info',
   };
   const ownerFailure = recoveryClass(historyOwnerRecovery, agent.browser?.history_error_code);
   if (ownerFailure === 'account_mismatch') return {
-    label: 'Account needed', detail: 'Open your creator account in Chrome.', tone: 'warning',
+    label: 'Account needed', detail: 'Open your creator account in your browser.', tone: 'warning',
   };
   if (ownerFailure === 'owner_unavailable' || ownerFailure === 'invariant_failed') return {
     label: 'Needs attention', detail: 'Message history is unavailable right now.', tone: 'warning',

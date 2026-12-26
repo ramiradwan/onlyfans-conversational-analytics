@@ -12,13 +12,14 @@ from fastapi import FastAPI
 
 from app.api.endpoints.companion_session import ProtectedSocket
 from app.core.config import settings
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.onboarding.admission import AdmissionRefused, ScopedAdmissions, csrf_token
 from app.onboarding.browser_routes import browser_router
 from app.onboarding.browser_tasks import BrowserTasks
 from app.onboarding.coordinator import DesktopOnboardingCoordinator
 from app.onboarding.pairing import DesktopPairing
 from app.onboarding.runtime import RuntimeActor, RuntimeSetupOwner
-from app.persistence import auth
+from app.persistence import auth, sqlite_api as sqlite3
 from app.persistence.auth import RevocationKey, RevocationScopeType
 from app.persistence.factory import create_canonical_repositories
 from app.provisioning.events import events
@@ -33,6 +34,7 @@ from test_companion_session_authority import _hello
 from test_desktop_coordinator import command
 
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
+CHROME, EDGE = STORE_EXTENSIONS
 
 
 @pytest.fixture
@@ -63,9 +65,9 @@ async def begin(setup):
     return operation, helper
 
 
-def awaiting(setup):
+def awaiting(setup, extension_id="a" * 32):
     service = setup.local.service
-    claimed = service.claim()
+    claimed = service.claim(extension_id)
     service.offer(claimed, setup.local.request)
     window = service.persistence.window(claimed.pairing_id)
     service.confirm_agent(claimed.pairing_id, _agent_confirmation(setup.local, window))
@@ -124,6 +126,29 @@ async def test_real_pairing_commits_only_the_independent_code_for_this_operator_
     with setup.local.store.database.read() as connection:
         row = connection.execute("SELECT companion_confirmation_method FROM agent_pairings WHERE pairing_id=?", (encode_pairing_id(pairing_id),)).fetchone()
         assert row["companion_confirmation_method"] == "browser_verified"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded,offered", [(CHROME, EDGE), (EDGE, CHROME), (EDGE, EDGE)])
+async def test_setup_pairs_only_the_extension_it_recorded(setup, monkeypatch, recorded, offered):
+    from test_desktop_browser_tasks import observation
+
+    browser = SimpleNamespace(task_id=str(uuid4()), journey_id=str(uuid4()), generation=str(uuid4()))
+    observed = {**observation(browser), "extension_id": recorded, "creator_account_id": setup.local.account}
+    monkeypatch.setattr(setup.tasks, "read", lambda *_: observed)
+    operation, helper = await begin(setup)
+    pairing_id, code = awaiting(setup, offered)
+    persistence = setup.local.service.persistence
+    if offered != recorded:
+        with pytest.raises(AdmissionRefused, match="browser_scope_changed"):
+            await setup.pairing.compare(helper, operation, code)
+        assert persistence.companion_pin(pairing_id) is None
+        return
+    await setup.pairing.compare(helper, operation, code)
+    assert persistence.companion_pin(pairing_id).extension_id == recorded
+    with pytest.raises(sqlite3.IntegrityError, match="extension is immutable"):
+        with setup.local.store.database.transaction() as connection:
+            connection.execute("UPDATE agent_pairings SET extension_id=?", ("a" * 32,))
 
 
 @pytest.mark.asyncio
@@ -255,7 +280,7 @@ async def test_replacement_fences_the_comparison_inside_its_mutation_transaction
 async def test_early_port_code_waits_for_the_agent_proof_commit_and_stops_on_shutdown(setup, stop):
     operation, helper = await begin(setup)
     service = setup.local.service
-    claimed = service.claim()
+    claimed = service.claim("a" * 32)
     service.offer(claimed, setup.local.request)
     offered = service.persistence.window(claimed.pairing_id)
     value = {"comparison_code": comparison_code(offered.pairing_digest)}

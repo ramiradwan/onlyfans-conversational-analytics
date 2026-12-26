@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.auth import (
     AgentChallengeBinding,
@@ -40,6 +41,7 @@ from app.persistence.companion_pairing import (
 from app.provisioning.progress_reporting import OnboardingProgressCoordinator
 
 pytestmark = [pytest.mark.ci_tier('fast')]
+CHROME, EDGE = STORE_EXTENSIONS
 
 
 @dataclass
@@ -167,10 +169,10 @@ def _open(context, label="first", session_id=None):
     )
 
 
-def _await(context, label="first"):
+def _await(context, label="first", extension_id=CHROME):
     _, pairing, clock, _ = context
     _open(context, label)
-    window = pairing.claim_request()
+    window = pairing.claim_request(extension_id)
     window = pairing.offer_window(
         window.pairing_id,
         expected_version=window.version,
@@ -487,14 +489,57 @@ def test_second_claim_cancels_before_offer_and_erases_key(context):
     _approve(context)
     _, pairing, _, _ = context
     opened = _open(context)
-    claimed = pairing.claim_request()
+    claimed = pairing.claim_request(CHROME)
     assert claimed.version == opened.version + 1
     assert claimed.request_claimed_at is not None
     with pytest.raises(CompanionPairingConflict):
-        pairing.claim_request()
+        pairing.claim_request(CHROME)
     cancelled = pairing.window(opened.pairing_id)
     assert cancelled.state is CompanionPairingState.CANCELLED
     assert cancelled.wrapped_brain_noise_private_key is None
+
+
+@pytest.mark.parametrize("first,other", [(CHROME, EDGE), (EDGE, CHROME)])
+def test_the_other_extension_cannot_end_a_claimed_window(context, first, other):
+    _approve(context)
+    _, pairing, _, _ = context
+    opened = _open(context)
+    assert opened.extension_id is None
+    claimed = pairing.claim_request(first)
+    assert claimed.extension_id == first
+    with pytest.raises(CompanionPairingConflict):
+        pairing.claim_request(other)
+    assert pairing.window(opened.pairing_id) == claimed
+    assert claimed.state is CompanionPairingState.OPEN and claimed.wrapped_brain_noise_private_key is not None
+
+
+def test_a_claim_from_before_the_record_is_chromes(context):
+    _approve(context)
+    store, pairing, _, _ = context
+    opened = _open(context)
+    with store.database.transaction() as connection:
+        connection.execute("UPDATE companion_pairing_windows SET request_claimed_at=opened_at, version=version+1")
+    unrecorded = pairing.window(opened.pairing_id)
+    assert unrecorded.extension_id == CHROME
+    with pytest.raises(CompanionPairingConflict):
+        pairing.claim_request(EDGE)
+    assert pairing.window(opened.pairing_id) == unrecorded
+
+
+@pytest.mark.parametrize("paired,other", [(CHROME, EDGE), (EDGE, CHROME)])
+def test_a_confirmation_never_replaces_the_pairing_of_the_other_extension(context, paired, other):
+    _approve(context)
+    store, pairing, _, _ = context
+    pin = _confirm(context, _await(context, extension_id=paired))
+    awaiting = _await(context, "other", other)
+    with pytest.raises(CompanionPairingConflict):
+        _confirm(context, awaiting)
+    assert pairing.companion_pin(pin.pairing_id) == pin
+    assert pairing.window(awaiting.pairing_id) == awaiting
+    with store.database.read() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM agent_pairings").fetchone()[0] == 1
+    pairing.revoke_companion_pin(pin.pairing_id, session_id=context[3].session_id, expected_version=pin.version)
+    assert _confirm(context, awaiting).extension_id == other
 
 
 def test_concurrent_claims_commit_exactly_one_claim_and_cancellation(context):
@@ -504,7 +549,7 @@ def test_concurrent_claims_commit_exactly_one_claim_and_cancellation(context):
 
     def claim():
         try:
-            pairing.claim_request()
+            pairing.claim_request(CHROME)
             return "claimed"
         except CompanionPairingConflict:
             return "cancelled"
@@ -669,7 +714,7 @@ def test_pairing_head_grants_and_installed_catalog(context):
     initial = pairing.head("creator")[0]
     _open(context)
     opened = pairing.head("creator")[0]
-    pairing.claim_request()
+    pairing.claim_request(CHROME)
     claimed = pairing.head("creator")[0]
     assert claimed > opened > initial
     with store.database.transaction() as db:
@@ -769,7 +814,7 @@ def test_expiry_fences_confirmation_and_first_claim(context):
     with pytest.raises(CompanionPairingStateError):
         _confirm(context, awaiting)
     with pytest.raises(CompanionPairingConflict):
-        pairing.claim_request()
+        pairing.claim_request(CHROME)
     assert pairing.window(awaiting.pairing_id).state is CompanionPairingState.EXPIRED
 
 
@@ -903,7 +948,7 @@ def test_offer_cannot_replace_frozen_grants(context):
     _approve(context)
     store, pairing, clock, _ = context
     _open(context)
-    window = pairing.claim_request()
+    window = pairing.claim_request(CHROME)
     replacement = _grant(clock, "creator_account_binding", "-another")
     store.record_verified_grant(replacement)
     with pytest.raises(CompanionPairingGrantUnavailable):
@@ -952,7 +997,7 @@ def test_opening_session_expiry_fences_offer_even_with_live_window(context):
     window = _open(context, session_id=short_session.session_id)
     clock.at += timedelta(seconds=2)
     with pytest.raises(CompanionPairingStateError):
-        pairing.claim_request()
+        pairing.claim_request(CHROME)
     assert pairing.window(window.pairing_id).version == window.version
 
 
@@ -970,7 +1015,7 @@ def test_session_expiry_during_signing_fences_offer_commit(context):
         )
     )
     _open(context, session_id=short_session.session_id)
-    window = pairing.claim_request()
+    window = pairing.claim_request(CHROME)
     clock.at += timedelta(seconds=2)
     with pytest.raises(CompanionPairingStateError):
         pairing.offer_window(

@@ -226,7 +226,8 @@ async def test_desktop_review_replacement_explicit_command_prepares_exact_succes
     scope.update(source_journey_id=None)
     # Actual runtime authorization and admission; the fixture supplies the
     # local authority projection (its account binding is synthetic).
-    runtime = RuntimeSetupOwner(case.store, browser_tasks=SimpleNamespace(read=lambda *_: None), activation=activation)
+    tasks = SimpleNamespace(read=lambda *_: None, decide_extension=lambda *_, **__: None)
+    runtime = RuntimeSetupOwner(case.store, browser_tasks=tasks, activation=activation)
     identity = AuthContext(**scope["actor"])
     actor = RuntimeActor(lambda: case.store.build_runtime_policy(identity=identity))
     local = SimpleNamespace(**scope["actor"], grant_reference_ids=())
@@ -284,7 +285,7 @@ async def test_desktop_review_replacement_explicit_command_prepares_exact_succes
     activation.ceremonies.decisions = SimpleNamespace(refresh=refresh)
     activation.ceremonies.decisions.presentation = lambda *_, **__: None
     activation.ceremonies.decisions.status = lambda *_, **__: None
-    activation.browser_tasks = SimpleNamespace(extension_id=None, complete=lambda *_: None, prepare=case.forbid)
+    activation.browser_tasks = SimpleNamespace(sign_in_extension=lambda _: None, complete=lambda *_: None, prepare=case.forbid)
     activation.redemption.prepare_activation = lambda **kw: delivery_ids.append(kw["activation_operation_id"]) or True
     result = await runtime.execute(accepted, reconcile=False, actor=actor)
     assert result.state == "waiting"

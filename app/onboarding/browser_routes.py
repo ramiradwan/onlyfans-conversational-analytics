@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
+from app.core.trusted_extensions import trusted_extensions
 from app.onboarding import timing
 from app.onboarding.admission import AdmissionRefused
 from app.onboarding.admission_routes import HEADERS, authorize
@@ -80,7 +81,9 @@ def browser_router(coordinator, tasks, ceremonies, *, pairing=None):
 
     @router.websocket("/api/v1/browser-tasks/timing")
     async def popup_observation(socket: WebSocket):
-        if (tasks.extension_id is None or socket.headers.getlist("origin") != ["chrome-extension://" + tasks.extension_id]
+        origins = [] if tasks.extension_id is None else ["chrome-extension://" + identity
+            for identity in trusted_extensions(tasks.extension_id)]
+        if (len(socket.headers.getlist("origin")) != 1 or socket.headers["origin"] not in origins
                 or socket.headers.getlist("host") != ["127.0.0.1:17871"] or socket.url.query):
             await socket.close(code=1008)
             return
@@ -160,8 +163,9 @@ def browser_router(coordinator, tasks, ceremonies, *, pairing=None):
         if entry is not None:
             timing.entry_served(task["operation_id"])
             served.append(task)
-        return JSONResponse({"profile": "browser-task.v1", "task": task,
-            "extension_id": tasks.extension_id, "ceremony": entry, **tasks.attachment(task)}, headers=HEADERS)
+        extensions, saved = tasks.extensions(task["operation_id"], task["purpose"])
+        return JSONResponse({"profile": "browser-task.v1", "task": task, "extension_id": next(iter(extensions), None),
+            "extensions": extensions, "saved": saved is not None, "ceremony": entry, **tasks.attachment(task)}, headers=HEADERS)
 
     def record_observation(session, value):
         if coordinator._closed:
@@ -304,7 +308,7 @@ def browser_router(coordinator, tasks, ceremonies, *, pairing=None):
 
     @router.post("/api/v1/desktop/browser-tasks/{task_id}/open")
     async def open_task(request: Request, task_id: str):
-        """Choose one transport for an existing task: the paired session, the live helper, then Chrome."""
+        """Choose one transport for an existing task: the paired session, the live helper, then a new browser page."""
         session = authorize(coordinator.admissions, request, role="desktop", mutation=True)
         await body(request, empty=True)
         if coordinator._closed:
@@ -335,6 +339,7 @@ def browser_router(coordinator, tasks, ceremonies, *, pairing=None):
                          and not entry_open(task))
             if not preparing and await tasks.helpers.focus(task_id, task["admission_generation"]):
                 return JSONResponse({"state": "focused"}, headers=HEADERS)
+            browser = (await run_in_threadpool(tasks.extensions, task["operation_id"], task["purpose"]))[1]
             try:
                 # Reissue fences any helper that did not confirm focus.
                 navigation = {}
@@ -348,7 +353,7 @@ def browser_router(coordinator, tasks, ceremonies, *, pairing=None):
             except (AdmissionRefused, ValueError):
                 return JSONResponse({"state": "unavailable"}, headers=HEADERS)
             events.publish()
-            return JSONResponse({"state": "entry", "entry_code": code, **navigation}, headers=HEADERS)
+            return JSONResponse({"state": "entry", "entry_code": code, "browser": browser, **navigation}, headers=HEADERS)
         finally:
             opening.discard(task_id)
             if task is not None:

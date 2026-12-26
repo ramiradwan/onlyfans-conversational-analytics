@@ -10,7 +10,7 @@ export function authorityRecoveryView(state, acting = null) {
     ({ title, description, status, tone, action, label, cancel, disabled });
   const title = 'Sign in to open your analytics';
   const sameSignIn = 'Use the same sign-in as before.';
-  const finishInChrome = 'Finish signing in in your browser.';
+  const finishInBrowser = 'Finish signing in in your browser.';
   const preparing = () => card(title, sameSignIn, 'Preparing sign-in…', 'progress', null, 'Sign in');
   const checking = () => card(title, sameSignIn, 'Checking sign-in…', 'progress');
   const canceling = () => card(title, sameSignIn, 'Canceling sign-in…', 'progress', null, 'Cancel sign-in');
@@ -35,7 +35,7 @@ export function authorityRecoveryView(state, acting = null) {
   if (acting === 'auth.cancel') return canceling();
   if (acting === 'browser.open' || state.browserLaunchPending || continuing && auth?.state === 'selected'
       && value.authority_recovery_browser === 'ready' && auth.actions.open_browser) return card(title,
-    finishInChrome, 'Opening browser…', 'progress', null, 'Open browser');
+    finishInBrowser, 'Opening browser…', 'progress', null, 'Open browser');
   if (recovery === 'available') return card(title, sameSignIn, '', 'neutral',
     permitted('account.connect') ? 'account.connect' : null, 'Sign in');
   if (recovery === 'preparing') return preparing();
@@ -49,10 +49,10 @@ export function authorityRecoveryView(state, acting = null) {
     auth.state === 'retired' ? 'Sign-in didn’t finish.' : '', 'neutral', select ? 'auth.select' : null, 'Sign in');
   if (auth.state === 'selected') {
     const phase = value.authority_recovery_browser;
-    const chromeUnavailable = state.error === 'chrome_unavailable';
+    const notInstalled = state.error === 'browser_not_installed';
     if (phase === 'ready' && auth.actions.open_browser) return card(title,
-      chromeUnavailable ? 'Sign in using your browser.' : finishInChrome, chromeUnavailable ? 'Install the required browser to continue.' : '',
-      chromeUnavailable ? 'warning' : 'neutral', 'browser.open', 'Open browser', cancel);
+      notInstalled ? 'Sign in using your browser.' : finishInBrowser, notInstalled ? 'Install Chrome or Edge to continue.' : '',
+      notInstalled ? 'warning' : 'neutral', 'browser.open', 'Open browser', cancel);
     if (phase === 'launch-claimed') return card(title,
       'Finish signing in in your browser when it opens.', 'Waiting for browser…', 'progress', null, null, cancel);
     if (phase === 'handed-off') return card(title,

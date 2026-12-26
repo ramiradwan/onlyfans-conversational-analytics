@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { createTextAnalysisAcquisitionApi } from '../src/services/textAnalysisAcquisitionApi';
 import { createTextAnalysisReissueApi, parseReissueStatus } from '../src/services/textAnalysisReissueApi';
 
 const FLOW = '10000000-0000-4000-8000-000000000001';
@@ -29,6 +30,21 @@ describe('Local licence recovery API', () => {
     expect(fetcher.mock.calls[0][0]).toBe(`/api/v1/nlp/license-reissue/${FLOW}/browser-entry`);
     expect(openEntry).toHaveBeenCalledExactlyOnceWith('A'.repeat(43));
     expect(JSON.stringify(fetcher.mock.calls)).not.toContain('entry_reference');
+  });
+
+  it.each([['edge', 'edge'], [null, undefined]])('names the paired browser %s to each native command', async (paired, browser) => {
+    const invoke = vi.fn(async () => undefined), config = document.createElement('script');
+    config.id = 'fastapi-config'; config.type = 'application/json';
+    config.textContent = JSON.stringify({ PAIRED_BROWSER: paired }); document.head.append(config);
+    vi.stubGlobal('__TAURI__', { core: { invoke } });
+    try {
+      const fetcher = vi.fn<typeof fetch>(async () => json({ entry_code: 'A'.repeat(43) }));
+      const options = { fetcher, csrf: () => 'local-csrf' }, entry = { entryCode: 'A'.repeat(43), browser };
+      await createTextAnalysisReissueApi(options).openBrowser(FLOW);
+      await createTextAnalysisAcquisitionApi(options).openBrowser('preview', FLOW, new AbortController().signal, () => true);
+      expect(invoke.mock.calls).toEqual([['desktop_text_analysis_reissue', entry],
+        ['desktop_text_analysis_acquisition', { kind: 'preview', ...entry }]]);
+    } finally { config.remove(); vi.unstubAllGlobals(); }
   });
 
   it('does not open a browser after the calling session is abandoned', async () => {

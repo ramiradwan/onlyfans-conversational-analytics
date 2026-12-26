@@ -1,11 +1,16 @@
 import { PORT, exact, isObservation, isAuthentication, isPairingComparison, isSavedPairing, isPairingCompleted, sameTask } from '../../shared/browser-tasks/wire.mts';
 
-/** Only the real Chrome helper imports runtime.connect. Discovery is not absence. */
+/** Only the real browser helper imports runtime.connect. Discovery is not absence. */
 export const FOCUS_TIMEOUT_MS = 2000;
-/** With `prepare`, the port only reads ahead for a sign-in still being prepared. It is silent until `attach`. */
-export function connectExtension({ payload, receive, runtime = globalThis.chrome?.runtime, timeout = 5000, prepare = false }) {
+/** The answers of an extension that can't take a task yet, from one that doesn't know the task to one set up for another account. */
+const ANSWERS = ['task_changed', 'unavailable', 'needs-consent', 'needs-permission', 'needs-account', 'profile_mismatch', 'account_mismatch'];
+/** With `prepare`, the port only reads ahead for a sign-in still being prepared. It is silent until `attach`.
+ * A `saved` extension that knows the task keeps it. Otherwise each of `extensions` is asked in turn until one
+ * is set up. Without one, the task goes to the first of those that are furthest along. It then stays there. */
+export function connectExtension({ payload, extensions, saved = false, receive, runtime = globalThis.chrome?.runtime, timeout = 5000, prepare = false }) {
   let port, timer, heartbeat, closed = false, last = null, finishing = false, finishResolve = null;
-  let focusResolve = null, focusTimer = null, refused = false, preparing = prepare;
+  let focusResolve = null, focusTimer = null, refused = false, preparing = prepare, decided = false, best = null;
+  const others = Object.keys(extensions ?? {}).filter(id => id !== payload.extension_id);
   const own = value => exact(value, ['type', 'task_id', 'admission_generation'])
     && value.task_id === payload.task.task_id && value.admission_generation === payload.task.admission_generation;
   const close = () => {
@@ -15,19 +20,38 @@ export function connectExtension({ payload, receive, runtime = globalThis.chrome
     clearTimeout(focusTimer); focusResolve?.(false); focusResolve = null;
     try { port?.disconnect(); } catch { /* disconnected */ }
   };
+  /** Asks the next extension and returns true, unless this answer decides which one takes the task. */
+  const asksNext = answer => {
+    const rank = ANSWERS.indexOf(answer);
+    if (decided || last || answer && (saved ? answer !== 'task_changed' : rank < 0)) return false;
+    if (answer && !(best?.rank >= rank)) best = { id: payload.extension_id, rank };
+    decided = others.length === 0;
+    const id = decided ? best?.id : others.shift();
+    if (!id || id === payload.extension_id) return false;
+    const abandoned = port;
+    clearTimeout(timer); port = null;
+    try { abandoned?.disconnect(); } catch { /* disconnected */ }
+    payload = { ...payload, extension_id: id };
+    begin();
+    return true;
+  };
   // A port lost while it only read ahead reports nothing. The helper attaches on a fresh port instead.
   const unavailable = (state = last ? 'connection_lost' : 'unavailable') => {
-    if (closed) return;
+    if (closed || state === 'unavailable' && asksNext()) return;
     close();
     if (!finishing && !preparing) receive({ state });
   };
-  if (!preparing) timer = setTimeout(unavailable, timeout);
-  try {
+  const begin = () => {
+    if (!preparing) timer = setTimeout(unavailable, timeout);
+    try { open(); } catch { queueMicrotask(unavailable); }
+  };
+  function open() {
     if (!runtime?.connect) throw new Error('unavailable');
-    port = runtime.connect(payload.extension_id, { name: PORT });
-    port.onDisconnect.addListener(() => { void runtime.lastError; refused = false; unavailable(); });
+    const current = port = runtime.connect(payload.extension_id, { name: PORT });
+    // An abandoned port has no say in the attempt after it.
+    port.onDisconnect.addListener(() => { void runtime.lastError; if (port === current) { refused = false; unavailable(); } });
     port.onMessage.addListener(value => {
-      if (closed || preparing) return;
+      if (closed || preparing || port !== current) return;
       if (finishing) {
         if (!['finished', 'refused'].includes(value?.type)) return;
         const exactFinish = exact(value, ['type', 'task_id', 'admission_generation']) && value.type === 'finished'
@@ -36,6 +60,7 @@ export function connectExtension({ payload, receive, runtime = globalThis.chrome
       }
       if (exact(value, ['type', 'reason']) && value.type === 'refused'
         && ['profile_mismatch', 'account_mismatch', 'task_expired', 'task_changed', 'unavailable'].includes(value.reason)) {
+        if (asksNext(value.reason)) return;
         // The extension keeps a refused port briefly so this helper can ask to be closed.
         const kept = port;
         refused = true; closed = true; clearTimeout(timer); clearInterval(heartbeat);
@@ -69,6 +94,7 @@ export function connectExtension({ payload, receive, runtime = globalThis.chrome
         || observation.revision < last.revision || (observation.revision === last.revision && JSON.stringify(last) !== JSON.stringify(observation)))) {
         unavailable('invalid_response'); return;
       }
+      if (asksNext(observation.state)) return;
       clearTimeout(timer); last = observation;
       // An idle MV3 worker closes its ports. Keep only this finite admitted task
       // live; these acknowledgements neither read account data nor renew expiry.
@@ -80,13 +106,14 @@ export function connectExtension({ payload, receive, runtime = globalThis.chrome
       receive({ state: observation.state, observation });
     });
     port.postMessage({ type: preparing ? 'prepare' : 'attach', payload });
-  } catch { queueMicrotask(unavailable); }
+  }
+  begin();
   function send(type) {
     if (closed || !last) return false;
     try { port.postMessage({ type, task_id: payload.task.task_id, admission_generation: payload.task.admission_generation }); return true; }
     catch { unavailable(); return false; }
   }
-  return { attach(ready, handler) {
+  return { get extensionId() { return payload.extension_id; }, attach(ready, handler) {
     // The same port attaches the task once its ceremony exists. A lost port returns false.
     if (!preparing || closed) return false;
     try { port.postMessage({ type: 'attach', payload: ready }); } catch { close(); return false; }

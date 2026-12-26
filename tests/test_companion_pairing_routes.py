@@ -15,6 +15,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.api.endpoints import companion_pairing as routes
 from app.api.security import csrf_token
+from app.core import packaged_extension_identity
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.security.companion_pairing import CompanionPairingError
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, RuntimePolicy
 from app.security import companion_pairing_proof as proof
@@ -89,7 +91,8 @@ class FakeService:
         self.calls.append(("cancel", policy, pairing_id, version, decline))
         return self.public()
 
-    def claim(self):
+    def claim(self, extension_id):
+        assert extension_id == EXTENSION
         self.claim_entered.set()
         if self.claim_release is not None:
             self.claim_release.wait(TEST_WAIT_SECONDS)
@@ -405,11 +408,29 @@ def test_websocket_refuses_untrusted_origins_and_ambient_credentials(
         monkeypatch.setattr(routes.settings, "websocket_bind_host", "0.0.0.0")
     else:
         monkeypatch.setattr(routes.settings, "extension_id", "development")
+        headers["Origin"] = "chrome-extension://development"
     with TestClient(app, base_url=ORIGIN, client=client_address) as client:
         with pytest.raises(WebSocketDisconnect) as caught:
             with client.websocket_connect(path, headers=headers):
                 pytest.fail("untrusted pairing socket was accepted")
     assert caught.value.code == 1008
+    assert caught.value.reason == "pairing_account_refused"
+    assert service.claims == 0
+
+
+def test_a_packaged_app_admits_the_store_extensions_and_none_from_a_setting(application, monkeypatch):
+    app, service = application
+    monkeypatch.setattr(packaged_extension_identity, "EXTENSION_ID", next(iter(STORE_EXTENSIONS)))
+    with client_for(app) as client:
+        for identity in STORE_EXTENSIONS:
+            with client.websocket_connect(
+                "/ws/agent/pairing", headers=socket_headers(Origin=f"chrome-extension://{identity}")
+            ):
+                pass
+        assert routes.settings.extension_id == EXTENSION
+        with pytest.raises(WebSocketDisconnect) as caught:
+            with client.websocket_connect("/ws/agent/pairing", headers=socket_headers()):
+                pytest.fail("an extension named by a setting was accepted")
     assert caught.value.reason == "pairing_account_refused"
     assert service.claims == 0
 
@@ -707,8 +728,9 @@ def test_whole_window_deadline_bounds_operator_wait(application, monkeypatch):
         assert service.aborted.wait(TEST_WAIT_SECONDS)
 
 
+@pytest.mark.parametrize("identity", STORE_EXTENSIONS)
 def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmation(
-    local, application, monkeypatch
+    local, application, monkeypatch, identity
 ):
     app, _ = application
     monkeypatch.setattr(routes, "companion_pairing_service", lambda: local.service)
@@ -732,7 +754,7 @@ def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmatio
         public_id = opened.json()["pairing_id"]
         raw_id = base64.urlsafe_b64decode(public_id + "=")
         with client.websocket_connect(
-            "/ws/agent/pairing", headers=socket_headers()
+            "/ws/agent/pairing", headers=socket_headers(Origin=f"chrome-extension://{identity}")
         ) as websocket:
             websocket.send_json(local.request)
             offer = websocket.receive_json()
@@ -768,7 +790,7 @@ def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmatio
             with pytest.raises(WebSocketDisconnect) as closed:
                 websocket.receive_json()
             assert closed.value.code == 1000
-        assert local.service.persistence.companion_pin(raw_id) is not None
+        assert local.service.persistence.companion_pin(raw_id).extension_id == identity
         assert local.service.persistence.window(raw_id) is None
         rendered = opened.text + status.text + admitted.text
         for grant in local.grants.values():
@@ -836,7 +858,7 @@ async def test_disconnect_during_result_delivery_aborts_pending_pin(monkeypatch)
             self.closed.append(kwargs)
 
     socket = Socket()
-    monkeypatch.setattr(routes, "_socket_origin", lambda websocket: None)
+    monkeypatch.setattr(routes, "_socket_origin", lambda websocket: EXTENSION)
     monkeypatch.setattr(routes, "companion_pairing_service", lambda: service)
     monkeypatch.setattr(
         service, "confirm_agent", lambda *args: setattr(service, "state", "confirmed")

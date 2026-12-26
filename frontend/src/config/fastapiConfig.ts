@@ -12,7 +12,6 @@ export function getConfig(): FastAPIConfig {
   if (!el) {
     console.warn('[CONFIG] fastapi-config element not found');
     return {
-      EXTENSION_ID: 'dev-extension-id',
       FASTAPI_WS_URL: 'ws://bridge.localhost:17871/ws/bridge',
       API_BASE_URL: 'http://bridge.localhost:17871',
       VERSION: 'dev',
@@ -28,12 +27,12 @@ export function getConfig(): FastAPIConfig {
   try {
     const injected = JSON.parse(el.textContent || '{}') as Partial<FastAPIConfig>;
     return {
-      EXTENSION_ID: injected.EXTENSION_ID ?? 'dev-extension-id',
       FASTAPI_WS_URL:
         injected.FASTAPI_WS_URL ?? 'ws://bridge.localhost:17871/ws/bridge',
       API_BASE_URL: injected.API_BASE_URL ?? 'http://bridge.localhost:17871',
       VERSION: injected.VERSION ?? 'dev',
       ACCOUNT_PASSKEY_ENABLED: injected.ACCOUNT_PASSKEY_ENABLED === true,
+      PAIRED_BROWSER: injected.PAIRED_BROWSER ?? undefined,
       BRIDGE_ROLE:
         injected.BRIDGE_ROLE === 'creator' || injected.BRIDGE_ROLE === 'operator'
           ? injected.BRIDGE_ROLE

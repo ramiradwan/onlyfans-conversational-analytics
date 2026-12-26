@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { payload, observation, id } from '../../extension/test-fixtures/browser-task.mjs';
 import { connectExtension } from '../browser-tasks/extension.js';
+import { openAccessDocument } from '../browser-tasks/access-document.js';
 import { BrowserTaskClient } from '../browser-tasks/client.js';
 import { consumeLaunchIntent } from '../browser-tasks/launch-intent.js';
 import { openBrowserTask } from '../onboarding/browser-task.js';
@@ -276,7 +277,7 @@ describe('scoped browser helper', () => {
     let release;
     const json = vi.fn(async path => {
       if (stage === 'tasks' && path.endsWith('/browser-tasks') || path.endsWith('/' + stage)) await new Promise(resolve => { release = resolve; });
-      return path.endsWith('/open') ? { state: 'entry', entry_code: 'A'.repeat(43) } : { tasks: [value.task] };
+      return path.endsWith('/open') ? { state: 'entry', entry_code: 'A'.repeat(43), browser: null } : { tasks: [value.task] };
     });
     const client = new DesktopSetupClient({ generation: id(4), receive: vi.fn(), storage: {},
       openBrowser: (owner, operation, _invoke, current) => openBrowserTask(owner, operation, invoke, current) });
@@ -477,6 +478,146 @@ describe('scoped browser helper', () => {
       link.close();
     }
   });
+  it('tries each possible extension once and keeps the task with the one that answers', async () => {
+    vi.useFakeTimers();
+    const value = payload(), other = 'b'.repeat(32), receive = vi.fn(), ports = [];
+    const runtime = { connect: vi.fn(() => {
+      ports.push({ onMessage: event(), onDisconnect: event(), postMessage: vi.fn(), disconnect: vi.fn() });
+      return ports.at(-1);
+    }) };
+    const extensions = { [value.extension_id]: 'chrome', [other]: 'edge' };
+    try {
+      for (const missing of ['not installed', 'silent']) {
+        const link = connectExtension({ payload: value, extensions, runtime, receive });
+        if (missing === 'silent') await vi.advanceTimersByTimeAsync(5000); else ports.at(-1).onDisconnect.emit();
+        expect(runtime.connect.mock.calls.map(([identity]) => identity)).toEqual([value.extension_id, other]);
+        expect(receive).not.toHaveBeenCalled();
+        const port = ports.at(-1);
+        expect(port.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'attach', payload: { ...value, extension_id: other } });
+        port.onMessage.emit({ type: 'state', observation: { ...observation(value.task), extension_id: other } });
+        expect(receive.mock.calls.at(-1)[0].state).toBe('needs-consent');
+        expect(link.extensionId).toBe(other);
+        port.onDisconnect.emit();
+        expect(receive.mock.calls.at(-1)[0].state).toBe('connection_lost');
+        expect(runtime.connect).toHaveBeenCalledTimes(2);
+        runtime.connect.mockClear(); receive.mockClear();
+      }
+      const link = connectExtension({ payload: value, extensions, runtime, receive });
+      ports.at(-1).onDisconnect.emit(); ports.at(-1).onDisconnect.emit();
+      expect(receive).toHaveBeenCalledExactlyOnceWith({ state: 'unavailable' });
+      expect(runtime.connect).toHaveBeenCalledTimes(2);
+      link.close();
+    } finally { vi.useRealTimers(); }
+  });
+  // One page reaches both extensions only in a browser that has both installed. `null` is not installed.
+  it.each([
+    ['doesn’t know the start', 'task_changed', 'ready', false, ['a', 'b'], 'ready'],
+    ['is set up for another account', 'account_mismatch', 'ready', false, ['a', 'b'], 'ready'],
+    ['isn’t set up', 'needs-consent', 'ready', false, ['a', 'b'], 'ready'],
+    ['is set up', 'ready', 'ready', false, ['a'], 'ready'],
+    ['is as far as the second', 'needs-consent', 'needs-consent', false, ['a', 'b', 'a'], 'needs-consent'],
+    ['is further than the second', 'needs-account', 'needs-consent', false, ['a', 'b', 'a'], 'needs-account'],
+    ['is less far than the second', 'needs-consent', 'needs-account', false, ['a', 'b'], 'needs-account'],
+    ['refuses and is alone', 'account_mismatch', null, false, ['a', 'b', 'a'], 'account_mismatch'],
+    ['reports the end of the task', 'task_expired', 'ready', false, ['a'], 'task_expired'],
+    ['is saved and isn’t set up', 'needs-account', 'ready', true, ['a'], 'needs-account'],
+    ['is saved and refuses', 'account_mismatch', 'ready', true, ['a'], 'account_mismatch'],
+    ['is saved and doesn’t know the start', 'task_changed', 'needs-consent', true, ['a', 'b'], 'needs-consent'],
+    ['is saved and isn’t installed', null, 'needs-consent', true, ['a', 'b'], 'needs-consent'],
+  ])('finds the extension that takes the task when the first %s', async (_, first, second, saved, asked, outcome) => {
+    const value = payload(), receive = vi.fn(), answers = { a: first, b: second }, ports = [];
+    const runtime = { connect: vi.fn(identity => {
+      const port = { onMessage: event(), onDisconnect: event(), postMessage: vi.fn(), disconnect: vi.fn() };
+      const answer = answers[identity[0]];
+      ports.push(port);
+      queueMicrotask(() => answer === null ? port.onDisconnect.emit() : port.onMessage.emit(
+        answer === 'ready' || answer.startsWith('needs-') ? { type: 'state', observation: { ...observation(value.task),
+          extension_id: identity, state: answer, creator_account_id: answer === 'ready' ? 'synthetic-creator' : null } }
+          : { type: 'refused', reason: answer }));
+      return port;
+    }) };
+    const link = connectExtension({ payload: value, extensions: { ['a'.repeat(32)]: 'chrome', ['b'.repeat(32)]: 'edge' },
+      saved, runtime, receive });
+    await vi.waitFor(() => expect(receive).toHaveBeenCalled());
+    expect(runtime.connect.mock.calls.map(([identity]) => identity[0])).toEqual(asked);
+    expect(link.extensionId[0]).toBe(asked.at(-1));
+    // An abandoned port reports its end late. The attempt after it goes on.
+    for (const port of ports.slice(0, -1)) {
+      port.onDisconnect.emit(); port.onMessage.emit({ type: 'refused', reason: 'task_expired' });
+    }
+    expect(receive).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ state: outcome }));
+    link.end(); link.close();
+  });
+  it('ignores an abandoned port while the next extension is asked', async () => {
+    const value = payload(), receive = vi.fn(), ports = [];
+    const runtime = { connect: vi.fn(() => {
+      ports.push({ onMessage: event(), onDisconnect: event(), postMessage: vi.fn(), disconnect: vi.fn() });
+      return ports.at(-1);
+    }) };
+    const link = connectExtension({ payload: value, extensions: { ['a'.repeat(32)]: 'chrome', ['b'.repeat(32)]: 'edge' }, runtime, receive });
+    ports[0].onMessage.emit({ type: 'refused', reason: 'task_changed' });
+    ports[0].onDisconnect.emit();
+    ports[0].onMessage.emit({ type: 'refused', reason: 'task_expired' });
+    expect(receive).not.toHaveBeenCalled();
+    ports[1].onMessage.emit({ type: 'state', observation: { ...observation(value.task), extension_id: 'b'.repeat(32) } });
+    // The first one is asked again only if it was further along. It was not.
+    expect(receive).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ state: 'needs-consent' }));
+    expect(runtime.connect).toHaveBeenCalledTimes(2);
+    link.close();
+  });
+  it('keeps the extension that took the task when the setup page asks again', () => {
+    document.documentElement.innerHTML = browserTaskHtml;
+    const value = payload(), ports = [], socket = { listeners: {}, send: vi.fn(), close: vi.fn(),
+      addEventListener(name, listener) { this.listeners[name] = listener; } };
+    vi.stubGlobal('WebSocket', function () { return socket; });
+    const connect = vi.fn(() => {
+      ports.push({ onMessage: event(), onDisconnect: event(), postMessage: vi.fn(), disconnect: vi.fn() });
+      return ports.at(-1);
+    });
+    vi.stubGlobal('chrome', { runtime: { connect } });
+    try {
+      openAccessDocument('A'.repeat(43), id(4));
+      socket.listeners.message({ data: JSON.stringify({ ...value, saved: false,
+        extensions: { ['a'.repeat(32)]: 'chrome', ['b'.repeat(32)]: 'edge' } }) });
+      ports[0].onDisconnect.emit();
+      ports[1].onMessage.emit({ type: 'state', observation: { ...observation(value.task), extension_id: 'b'.repeat(32) } });
+      expect(document.querySelector('main').dataset.journeyState).toBe('browser.needs_consent');
+      window.dispatchEvent(new Event('ofca-access-extension-installed'));
+      expect(ports[2].postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'attach', payload: { ...value, extension_id: 'b'.repeat(32) } });
+      ports[2].onDisconnect.emit();
+      expect(document.querySelector('main').dataset.journeyState).toBe('browser.unavailable');
+      expect(connect.mock.calls.map(([identity]) => identity[0])).toEqual(['a', 'b', 'b']);
+    } finally {
+      window.dispatchEvent(new Event('pagehide'));
+      vi.unstubAllGlobals();
+    }
+  });
+  it('gives the task payload to the extension without the list it chooses from', async () => {
+    const value = payload(), extensions = { [value.extension_id]: 'chrome', ['b'.repeat(32)]: 'edge' };
+    const h = reconnectingHelper(value, { respond: path => path.endsWith('/payload')
+      && { ok: true, text: async () => JSON.stringify({ ...value, extensions, saved: true }) } });
+    await h.client.start();
+    expect(h.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ payload: value, extensions, saved: true }));
+    h.ports[0].receive({ state: 'unavailable' });
+    await h.client.serial;
+    expect(h.received.at(-1)).toMatchObject({ state: 'unavailable', extensions });
+    h.client.stop();
+  });
+  it.each([['Edg/140.0.0.0', 'https://microsoftedge.microsoft.com/addons/detail/' + 'b'.repeat(32)],
+    ['Chrome/140.0.0.0', 'https://chromewebstore.google.com/detail/' + payload().extension_id]])(
+    'links to the store of the browser in use: %s', (agent, link) => {
+      document.documentElement.innerHTML = browserTaskHtml;
+      const value = payload(), install = document.getElementById('extension-install');
+      const reads = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 ' + agent);
+      try {
+        renderBrowserTask(document, { state: 'unavailable', payload: value,
+          extensions: { [value.extension_id]: 'chrome', ['b'.repeat(32)]: 'edge' } });
+        expect(install.href).toBe(link);
+        // A sign-in belongs to one extension, whichever browser shows this page.
+        renderBrowserTask(document, { state: 'unavailable', payload: value, extensions: { [value.extension_id]: 'chrome' } });
+        expect(install.href).toBe('https://chromewebstore.google.com/detail/' + value.extension_id);
+      } finally { reads.mockRestore(); }
+    });
   it('routes to the pinned extension and refuses wrong task, instance and revision messages', () => {
     const value = payload(), receive = vi.fn();
     const port = { onMessage: event(), onDisconnect: event(), postMessage: vi.fn(), disconnect: vi.fn() };
@@ -512,9 +653,9 @@ describe('scoped browser helper', () => {
   });
   it('opens one prepared access review with its fresh native entry and public generation', async () => {
     const value = payload(), invoke = vi.fn();
-    const client = { json: vi.fn(async path => path.endsWith('/open') ? { state: 'entry', entry_code: 'A'.repeat(43), presentation: id(9) } : { tasks: [value.task] }) };
+    const client = { json: vi.fn(async path => path.endsWith('/open') ? { state: 'entry', entry_code: 'A'.repeat(43), browser: null, presentation: id(9) } : { tasks: [value.task] }) };
     expect(await openBrowserTask(client, value.task.operation_id, invoke)).toBe(true);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('A'.repeat(43), id(9));
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('A'.repeat(43), id(9), null);
     client.json.mockResolvedValue({ tasks: [value.task, value.task] });
     await expect(openBrowserTask(client, value.task.operation_id, invoke)).rejects.toThrow();
     expect(invoke).toHaveBeenCalledOnce();
@@ -697,17 +838,17 @@ describe('scoped browser helper', () => {
       expect(isPayloadProjection({ ...value, ceremony: null })).toBe(false);
     });
   it.each([['setup', 'dispatched'], ['runtime', 'dispatched'], ['setup', 'focused'], ['setup', 'entry'], ['runtime', 'unavailable'], ['setup', 'malformed']])(
-    'lets Brain choose the route in the %s stage and opens Chrome only for an entry: %s', async (stage, state) => {
+    'lets Brain choose the route in the %s stage and opens a browser only for an entry: %s', async (stage, state) => {
       const value = authenticationPayload(), invoke = vi.fn();
-      const result = state === 'entry' ? { state, entry_code: 'A'.repeat(43) } : state === 'malformed' ? { state: 'entry' } : { state };
+      const result = state === 'entry' ? { state, entry_code: 'A'.repeat(43), browser: 'edge' } : state === 'malformed' ? { state: 'entry' } : { state };
       const client = { session: { stage }, json: vi.fn(async path => path.endsWith('/open') ? result : { tasks: [value.task] }) };
       if (state === 'malformed') await expect(openBrowserTask(client, value.task.operation_id, invoke)).rejects.toThrow('browser_unavailable');
       else expect(await openBrowserTask(client, value.task.operation_id, invoke)).toBe(state !== 'unavailable');
       expect(client.json.mock.calls.map(([path]) => path.split('/').at(-1))).toEqual(['browser-tasks', 'open']);
       expect(invoke).toHaveBeenCalledTimes(state === 'entry' ? 1 : 0);
-      if (state === 'entry') expect(invoke).toHaveBeenCalledWith('A'.repeat(43));
+      if (state === 'entry') expect(invoke).toHaveBeenCalledWith('A'.repeat(43), undefined, 'edge');
     });
-  it('renders focused authentication and ordinary Chrome recovery without declaring success', () => {
+  it('renders focused authentication and ordinary browser recovery without declaring success', () => {
     document.documentElement.innerHTML = readFileSync('browser-tasks/index.html', 'utf8');
     const value = authenticationPayload();
     for (const state of ['auth_idle', 'auth_opening', 'auth_checking', 'auth_unconfirmed', 'auth_access_required', 'unavailable']) {

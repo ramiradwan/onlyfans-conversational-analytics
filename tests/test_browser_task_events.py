@@ -9,13 +9,14 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.onboarding import helper_events
 from app.onboarding.admission_routes import ORIGIN
 from app.onboarding.browser_routes import browser_router
 from app.onboarding.helper_events import BrowserTaskEventResponse
 from app.onboarding.routes import SCOPED_SETUP_EVENT, SETUP_EVENT_PROFILE, DesktopEventResponse, desktop_router
 from test_desktop_browser_routes import headers
-from test_desktop_browser_tasks import browser_access, setup as browser_setup
+from test_desktop_browser_tasks import browser_access, observation, setup as browser_setup
 
 from tests.wait_support import TEST_WAIT_SECONDS
 
@@ -138,7 +139,8 @@ def test_open_mints_an_entry_only_without_a_session_or_live_helper(tmp_path, mon
         assert not launched.is_set()
         response = client.post(path, json={}, headers=headers(native))
         assert response.status_code == 200
-        assert set(response.json()) == {"state", "entry_code", "presentation"} and response.json()["state"] == "entry"
+        assert set(response.json()) == {"state", "entry_code", "presentation", "browser"} and response.json()["state"] == "entry"
+        assert response.json()["browser"] is None
         assert response.json()["presentation"] != browser.generation
         # The returned route lets the click's deferred key preparation start.
         assert launched.is_set()
@@ -146,6 +148,24 @@ def test_open_mints_an_entry_only_without_a_session_or_live_helper(tmp_path, mon
         assert client.get("/api/v1/browser-tasks/payload", headers=headers(browser)).status_code == 401
         tasks.complete(task["operation_id"])
         assert client.post(path, json={}, headers=headers(native)).json() == {"state": "unavailable"}
+
+
+def test_open_names_the_browser_whose_extension_answered(tmp_path):
+    identity, name = tuple(STORE_EXTENSIONS.items())[-1]
+    setup = browser_setup.__wrapped__(tmp_path)
+    coordinator, tasks, native, _ = setup
+    _, task, browser = asyncio.run(browser_access(setup))
+    app = FastAPI()
+    app.include_router(browser_router(coordinator, tasks, None))
+    assert tasks.extensions(task["operation_id"], task["purpose"])[1] is None
+    tasks.observe(browser, {**observation(browser), "extension_id": identity})
+    choices, known = tasks.extensions(task["operation_id"], task["purpose"])
+    assert next(iter(choices)) == identity and known == name
+    # An answer that comes later never moves the return address of a sign-in.
+    assert tasks.sign_in_extension(task["operation_id"]) == "a" * 32
+    with TestClient(app, base_url=ORIGIN) as client:
+        response = client.post("/api/v1/desktop/browser-tasks/" + task["task_id"] + "/open", json={}, headers=headers(native))
+    assert response.json()["state"] == "entry" and response.json()["browser"] == name
 
 
 def test_open_prefers_the_paired_session_and_mints_no_entry(tmp_path):

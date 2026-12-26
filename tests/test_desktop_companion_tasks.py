@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.onboarding.admission import AdmissionRefused, ScopedAdmissions, csrf_token
 from app.onboarding.admission_routes import COOKIE_NAMES, ORIGIN
 from app.onboarding.browser_tasks import BrowserTasks
@@ -21,8 +22,20 @@ from test_desktop_coordinator import Owner, command
 pytestmark = [pytest.mark.ci_tier("fast"), pytest.mark.windows_compat]
 
 
+def pair(store, extension_id, generation):
+    """Add a pairing of the account. The highest generation is the newest."""
+    label = f"pairing-{generation}"
+    with store.database.transaction() as connection:
+        connection.execute("INSERT INTO agent_pairings (pairing_id,key_id,principal_id,creator_account_id,agent_installation_id,"
+            "external_issuer,external_subject,installation_id,public_key,key_fingerprint,created_at,pairing_generation,extension_id) "
+            "VALUES (?,?,'agent','creator-test',?,'issuer','subject','install',?,'fingerprint','2026-01-01T00:00:00+00:00',?,?)",
+            (label, label, label, b"key", generation, extension_id))
+    return label
+
+
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, request):
+    chosen = getattr(request, "param", "a" * 32)
     now = [datetime.now(timezone.utc)]
     store = SQLiteAuthenticationStore(tmp_path / "auth.sqlite3", clock=lambda: now[0])
     admissions = ScopedAdmissions(store, stage="runtime")
@@ -39,11 +52,12 @@ def setup(tmp_path):
         return policy
 
     owner.authorize = Mock(side_effect=authorize)
+    owner.browser_tasks = tasks = BrowserTasks(admissions, extension_id="a" * 32)
+    pairing = pair(store, chosen, 1)
     coordinator = DesktopOnboardingCoordinator(admissions, owner)
     operation, _ = coordinator._accept(native, command(coordinator.read(native), "activation.review"))
     # Binding the first operation associates the already-admitted presentation.
     native = admissions.require(native.identifier, role="desktop", generation=native.generation)
-    tasks = BrowserTasks(admissions, extension_id="a" * 32)
     task_id = tasks.prepare(operation, "browser.authentication")
     entry = admissions.reissue_task_entry(native.identifier, generation=native.generation, task_id=task_id)
     helper = admissions.consume(entry, role="browser_task")
@@ -59,7 +73,7 @@ def setup(tmp_path):
         return "dispatched"
 
     manager = SimpleNamespace(browser_task_target=Mock(return_value=17), send_browser_task=send,
-                              browser_task_pairing=Mock(return_value=None))
+                              browser_task_pairing=Mock(return_value=pairing))
 
     def actor(request, mutation):
         assert mutation
@@ -78,7 +92,7 @@ def setup(tmp_path):
         "X-CSRF-Token": "operator-csrf"}
     return SimpleNamespace(client=client, headers=headers, path=f"/api/v1/desktop/browser-tasks/{task_id}/dispatch",
         coordinator=coordinator, manager=manager, tasks=tasks, native=native, helper=helper, policy=policy,
-        operation=operation, delivered=delivered, now=now, task_id=task_id, ceremonies=ceremonies)
+        operation=operation, delivered=delivered, now=now, task_id=task_id, ceremonies=ceremonies, chosen=chosen)
 
 
 def test_dispatch_fences_helper_without_changing_the_operation_or_issuing_a_browser_credential(setup):
@@ -123,6 +137,19 @@ def test_dispatch_refuses_stale_or_unscoped_requests(setup, fault):
         path = path.replace(h.task_id, str(uuid4()))
     assert h.client.post(path, json=body, headers=headers).status_code in {400, 401, 403, 409}
     assert not h.delivered
+
+
+@pytest.mark.parametrize("setup", STORE_EXTENSIONS, indirect=True)
+def test_a_pairing_made_later_does_not_move_a_sign_in_to_its_extension(setup):
+    h, (other,) = setup, STORE_EXTENSIONS.keys() - {setup.chosen}
+    holder = h.manager.browser_task_pairing.return_value
+    h.manager.browser_task_pairing.return_value = pair(h.coordinator.store, other, 2)
+    assert h.tasks.sign_in_extension(h.operation["operation_id"]) == h.chosen
+    assert h.client.post(h.path, json={}, headers=h.headers).json() == {"state": "unreachable"}
+    assert not h.delivered
+    h.manager.browser_task_pairing.return_value = holder
+    assert h.client.post(h.path, json={}, headers=h.headers).json() == {"state": "dispatched"}
+    assert h.delivered[0][2]["extension_id"] == h.chosen
 
 
 def test_unreachable_browser_preserves_the_current_helper_and_task(setup):
