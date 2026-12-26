@@ -1329,6 +1329,44 @@ async def test_queued_content_is_withheld_only_after_a_deletion(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_initial_list_and_projection_repair_share_one_snapshot(tmp_path):
+    import asyncio
+    from app.transport.manager import InMemoryTransportManager
+
+    repo = _open(tmp_path)
+    commit_seed(repo, messages=[raw_message("initial")])
+    manager = InMemoryTransportManager(repo)
+    manager.projection.catch_up(ACCOUNT)
+    sending, release = asyncio.Event(), asyncio.Event()
+    revisions = []
+
+    class Socket:
+        async def send_text(self, raw):
+            revisions.append(json.loads(raw)["payload"]["view_revision"])
+            if len(revisions) == 1:
+                sending.set()
+                await release.wait()
+
+    # A page without the optional capabilities gets its frames directly.
+    binding = await manager.bind_bridge(Socket(), principal_id="reader", creator_account_id=ACCOUNT,
+                                        bridge_session_id=uuid4(), capabilities=["state.snapshot"])
+    first = asyncio.create_task(manager.send_snapshot(binding, again=False))
+    try:
+        await asyncio.wait_for(sending.wait(), TEST_WAIT_SECONDS)
+        # An account worker can also have read the initial list while this page was opening.
+        await manager.send_snapshot(binding, again=False)
+    finally:
+        release.set()
+        await first
+    assert len(revisions) == 1
+    await manager.send_snapshot(binding, again=False)
+    assert len(revisions) == 1
+    # An explicit request for the same list still gets an answer.
+    await manager.send_snapshot(binding)
+    assert revisions == [revisions[0], revisions[0]]
+
+
+@pytest.mark.asyncio
 async def test_overlapping_reads_of_a_paged_window_end_with_the_newer_one(tmp_path, monkeypatch):
     import asyncio
     from threading import Event

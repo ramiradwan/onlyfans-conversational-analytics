@@ -180,7 +180,7 @@ class BridgeBinding:
     queued: asyncio.Event = field(default_factory=asyncio.Event)
     sender: asyncio.Task | None = None
     startup: Any = None
-    # The number of removals before the last list that was sent. None asks for a list.
+    # Removals covered by the list handed to the sender. None asks for a list.
     listed: int | None = None
     queue_system_repair: Any = None
     report: ProgressStream | None = None
@@ -1094,9 +1094,8 @@ class InMemoryTransportManager:
         known = not again and binding.listed == removals["removals"]
         if binding.data_revision is not None and payload["view_revision"] < binding.data_revision + known:
             return
-        if await self.send_bridge(binding.websocket, "state.snapshot", dict(payload, **removals),
-                                  correlation_id=correlation_id, mark=mark):
-            binding.listed = removals["removals"]
+        await self.send_bridge(binding.websocket, "state.snapshot", dict(payload, **removals),
+                               correlation_id=correlation_id, mark=mark)
 
     def schedule_projection(
         self, account_id: str
@@ -1593,6 +1592,11 @@ class InMemoryTransportManager:
             payload.pop("catchup_freshness", None)
             if negotiated:
                 payload["catchup_freshness"] = self.catchup.state(binding.creator_account_id, now=utc_now())
+            if binding is not None:
+                # The initial read and a repair can overlap. Record both parts before a direct send
+                # can yield, even for a page that uses the original revision on the wire.
+                binding.data_revision = payload["view_revision"]
+                binding.listed = payload.get("removals")
         elif message_type == "state.delta":
             payload["changes"] = [change for change in payload["changes"]
                 if negotiated or change["type"] != "catchup_freshness.replace"]
@@ -1600,8 +1604,6 @@ class InMemoryTransportManager:
                 return {}
         if (binding is not None and message_type in {"state.snapshot", "state.delta"}
                 and (binding.marker or negotiated or self.catchup.supported(binding.creator_account_id))):
-            if message_type == "state.snapshot":
-                binding.data_revision = payload["view_revision"]
             if binding.view_revision is not None:
                 payload["view_revision"] = max(payload["view_revision"], binding.view_revision + 1)
             binding.view_revision = payload["view_revision"]
