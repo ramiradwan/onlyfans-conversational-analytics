@@ -833,43 +833,83 @@ def test_conversation_subjects_keyset_pins(env, tmp_path, monkeypatch):
         assert client.get(CONVERSATION_SUBJECTS, params=dict(more, conversation_id='chat-b')).status_code == 422
 
 
-@pytest.mark.parametrize(('position', 'expected'), [(6, 'found'), (20, 'found'), (21, 'not_within'), (None, 'none_yet')])
+@pytest.mark.parametrize(('position', 'expected'), [
+    (6, 'found'), (20, 'found'), (21, 'not_within'), (None, 'none_yet'), (5, 'unreadable'),
+])
 def test_conversation_subjects_next_message_bound(env, tmp_path, monkeypatch, position, expected):
     from app.analytics import recurring_mentions
     from app.analytics.canonical_source import EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+    from app.analytics.evidence_contracts import EvidenceLocation, MAX_EVIDENCE_TEXT_CHARS
+    from app.persistence import sqlite_api
 
     messages = [('chat-a', 'anchor', 'fan-1', 'ping', 60, 'inbound', False)]
     for index in range(1, 38 if position else 8):
-        creator = index == position
-        messages.append(('chat-a', f'm-{index}', ACCOUNT if creator else 'fan-1', 'synthetic',
-                         60 - index, 'outbound' if creator or index == 2 else 'inbound', False))
+        creator = index == position or index in (1, 3, 22) or position in (5, 6) and index == 7
+        text = 'x' * (MAX_EVIDENCE_TEXT_CHARS + 1) if index in (2, 5) else 'synthetic'
+        direction = 'outbound' if index != 3 and (creator or index == 2) else 'inbound'
+        messages.append(('chat-a', f'm-{index}', ACCOUNT if creator else 'fan-1', text,
+                         60 - index, direction, index == 1))
+    messages.append(('chat-a', 'removed', ACCOUNT, 'synthetic', 56, 'outbound', False))
     x = env(messages=messages)
+    with x.repository.database.transaction() as db:
+        db.execute("UPDATE account_messages SET is_deleted=1 WHERE creator_account_id=? AND message_id='removed'",
+                   (ACCOUNT,))
     drain(x)
     maintained(x, x.cut)
 
-    observed = []
+    full_reads = []
     context = x.f.source.evidence_context_locations
+    search = recurring_mentions.first_creator_evidence_location
+    read = recurring_mentions.read_transaction_evidence
+    read_mention = recurring_mentions._mention
+    after_context = None
 
     def track_context(db, account, location, before, after, budget, **kwargs):
+        nonlocal after_context
         assert (before, after) == (0, 20)
         start = budget.records_examined
-        result = context(db, account, location, before, after, budget, **kwargs)
+        locations, anchor, earlier, later = context(db, account, location, before, after, budget, **kwargs)
         assert budget.records_examined - start <= EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
+        after_context = budget.records_examined
+        # A selected location still takes its place if its message cannot be read.
+        removed = EvidenceLocation(conversation_id='chat-a', message_id='removed')
+        return tuple(removed if item.message_id == 'm-4' else item for item in locations), anchor, earlier, later
+
+    def track_search(db, *args):
+        columns = set()
+
+        def authorize(action, table, column, *_):
+            if action == sqlite_api.SQLITE_READ and table == 'account_messages':
+                columns.add(column)
+            return sqlite_api.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        try:
+            return search(db, *args)
+        finally:
+            db.set_authorizer(None)
+            assert 'event_kind_json' in columns and 'text' not in columns
+
+    def track_read(db, account, location, *args, **kwargs):
+        full_reads.append(location.message_id)
+        return read(db, account, location, *args, **kwargs)
+
+    def track_mention(db, source, account, fan, state, hit, now, budget, bindings, **kwargs):
+        result = read_mention(db, source, account, fan, state, hit, now, budget, bindings, **kwargs)
+        examined = min(position, 20) if position else 7
+        assert budget.records_examined - after_context == 2 * (1 + examined)
         return result
 
-    read = recurring_mentions.read_transaction_evidence
-
-    def track_full(*args, **kwargs):
-        observed.append(args[2])
-        return read(*args, **kwargs)
-
     monkeypatch.setattr(x.f.source, 'evidence_context_locations', track_context)
-    monkeypatch.setattr(recurring_mentions, 'read_transaction_evidence', track_full)
+    monkeypatch.setattr(recurring_mentions, 'first_creator_evidence_location', track_search)
+    monkeypatch.setattr(recurring_mentions, 'read_transaction_evidence', track_read)
+    monkeypatch.setattr(recurring_mentions, '_mention', track_mention)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
-        report = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a')).json()
-        mention, = report['row_page']['items'][0]['mentions']
+        response = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a'))
+        assert response.status_code == 200
+        mention, = response.json()['row_page']['items'][0]['mentions']
         assert mention['next']['state'] == expected
-        assert len(observed) == (position + 1 if position is not None and position < 21 else 21 if position else 8)
+        assert full_reads == ['anchor'] + ([f'm-{position}'] if expected in ('found', 'unreadable') else [])
 
 
 @pytest.mark.parametrize('expires', [False, True])

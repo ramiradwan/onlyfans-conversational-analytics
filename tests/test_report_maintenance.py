@@ -3527,7 +3527,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
             assert report['reading'] == {'complete': True, 'unread': 0, 'messages': None, 'paused': False}
             assert len(vm_steps) == 6
             page_steps[size] = sum(vm_steps)
-            assert len(full_reads) == 3 * 21
+            assert len(full_reads) == 3
             assert len(timestamp_work) == 3 and max(timestamp_work) <= 128
         assert len(mentions) == 3 and all(mention['next']['state'] == 'not_within' for mention in mentions)
         with projection.read() as db:
