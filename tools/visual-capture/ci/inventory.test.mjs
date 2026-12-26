@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
-import { DYNAMIC_GROUPS_V2, generateInventory, inventoryBytes, validateDynamicPartition } from './inventory.mjs';
+import { DYNAMIC_GROUPS_V2, FRESHNESS_GROUP_V2, generateInventory, inventoryBytes, validateDynamicPartition } from './inventory.mjs';
 import { DYNAMIC_VIEWS, dynamicCases } from '../dynamic-matrix.mjs';
 import { assertSafeCaptureOutput, CaptureRecorder, parseCaptureOptions, sourceIdentity } from './recording.mjs';
 
@@ -26,16 +26,19 @@ test('output safety admits a separate Windows drive while refusing repository an
   }
 });
 
-test('independent inventory keeps whole page sequences and covers both groups without overlap', () => {
+test('independent inventory keeps whole page sequences and covers all groups without overlap', () => {
   const dynamic = inventory.cases.filter(value => value.kind === 'dynamic');
   const remaining = inventory.cases.filter(value => value.group === 'remaining');
-  assert.equal(new Set([...dynamic, ...remaining].map(value => value.id)).size, inventory.cases.length);
+  const freshnessCases = inventory.cases.filter(value => value.kind === 'freshness');
+  assert.equal(dynamic.length + freshnessCases.length + remaining.length, inventory.cases.length);
+  assert.equal(new Set(inventory.cases.map(value => value.id)).size, inventory.cases.length);
   assert.deepEqual(new Set(dynamic.map(value => value.kind)), new Set(['dynamic']));
-  assert.deepEqual(new Set(remaining.map(value => value.kind)), new Set(['ordinary', 'freshness', 'review', 'static']));
+  assert.deepEqual(new Set(remaining.map(value => value.kind)), new Set(['ordinary', 'review', 'static']));
   const home = dynamic.find(value => value.configuration.view === 'home' && value.configuration.width === 390);
   assert.equal(home.observations.filter(value => value === 'snapshot:fresh').length, 2);
   assert(home.observations.includes('protocol:unauthorized:false'));
-  const freshness = remaining.find(value => value.kind === 'freshness');
+  assert.equal(freshnessCases.length, 16); assert(freshnessCases.every(value => value.group === FRESHNESS_GROUP_V2));
+  const [freshness] = freshnessCases;
   const edges = freshness.observations.filter(value => value.startsWith('edge:'));
   const overlays = freshness.observations.filter(value => value.startsWith('overlay:'));
   assert.equal(new Set(edges).size, 342); assert.equal(new Set(overlays).size, 26);
@@ -128,15 +131,16 @@ test('candidate v2 preserves all existing case identities, observations and file
   const { cases: previous, shared_files: previousShared, ...previousMetadata } = generateInventory({ layout: 'visual-v1' });
   assert.deepEqual(metadata, previousMetadata);
   assert.deepEqual(cases.map(({ group, ...value }) => value), previous.map(({ group, ...value }) => value));
-  assert.deepEqual(cases.filter(value => value.group === 'remaining'), previous.filter(value => value.group === 'remaining'));
-  assert.deepEqual(shared_files.remaining, previousShared.remaining);
+  assert.deepEqual(cases.filter(value => value.group === 'remaining'),
+    previous.filter(value => value.group === 'remaining' && value.kind !== 'freshness'));
+  assert.deepEqual(shared_files.remaining, ['manifest.json']);
   for (const [group, views] of Object.entries(DYNAMIC_GROUPS_V2)) {
-    assert.deepEqual(shared_files[group], previousShared.dynamic);
-    const actual = cases.filter(value => value.group === group);
+    assert.deepEqual(shared_files[group], [...previousShared.dynamic, ...(group === FRESHNESS_GROUP_V2 ? ['freshness-transitions.json'] : [])]);
+    const actual = cases.filter(value => value.group === group && value.kind !== 'freshness');
     assert.deepEqual(actual.map(value => value.configuration), dynamicCases(DYNAMIC_VIEWS.filter(view => views.includes(view))));
     assert(actual.every(value => value.kind === 'dynamic'));
   }
-  assert.equal(cases.filter(value => value.group === 'dynamic-a').length, 72);
+  assert.equal(cases.filter(value => value.group === 'dynamic-a').length, 88);
   assert.equal(cases.filter(value => value.group === 'dynamic-b').length, 112);
   assert.equal(inventoryBytes(), inventoryBytes({ layout: 'visual-v2' }));
   assert.throws(() => generateInventory({ layout: 'unknown' }), /invalid_inventory_layout/);

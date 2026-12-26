@@ -1,5 +1,6 @@
 @import '../src/theme/generated/desktop-tokens.css';
 @import '../src/theme/generated/static-fonts.css';
+@import '../src/theme/button-states.css';
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -76,10 +77,9 @@ p { max-width: 58ch; margin: 0 0 20px; }
 textarea.setup-field { min-height: 7rem; resize: vertical; }
 .setup-field:disabled { border-color: var(--dipsy-color-divider); background: var(--dipsy-color-surface-subtle); color: var(--dipsy-color-text-secondary); }
 .setup-form .setup-actions { margin-top: calc(2.5 * var(--dipsy-space-unit)); }
-button, .button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 20px; border: 1px solid transparent; border-radius: var(--dipsy-radius-control); font: 600 .9375rem/1.4 var(--dipsy-font-family-ui); text-decoration: none; background: var(--dipsy-color-primary); color: var(--dipsy-color-on-primary); cursor: pointer; }
-button:hover, .button:hover { background: var(--dipsy-intent-action-primary-dark); }
-button.secondary, .button.secondary { color: var(--dipsy-color-text); background: var(--dipsy-color-paper); border-color: var(--dipsy-intent-surface-control-border); }
-button.secondary:hover, .button.secondary:hover { background: var(--dipsy-color-surface-subtle); }
+/* The step of a solid accent already shows the pointer. */
+button, .button { --pointed: transparent; display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 20px; border: 1px solid transparent; border-radius: var(--dipsy-radius-control); font: 600 .9375rem/1.4 var(--dipsy-font-family-ui); text-decoration: none; background-color: var(--accent); color: var(--dipsy-color-on-primary); cursor: pointer; }
+button.secondary, .button.secondary { --pointed: var(--dipsy-color-hover); color: var(--dipsy-color-text); background-color: var(--dipsy-color-paper); border-color: var(--dipsy-intent-surface-control-border); }
 button.secondary:disabled { border-color: var(--dipsy-color-divider); }
 button:disabled { color: var(--dipsy-color-text-secondary); background: var(--dipsy-color-surface-subtle); cursor: default; }
 :focus-visible { outline: 2px solid var(--dipsy-color-primary); outline-offset: 4px; }
@@ -140,8 +140,7 @@ h1:focus { outline: none; }
 .desktop-setup #decision-provider { color: var(--dipsy-color-text-secondary); font-size: .875rem; }
 .desktop-sign-in { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-block-start: 8px; }
 .desktop-sign-in #decision-provider:has(+ #sign-in-switch:not([hidden]))::after { content: "\00a0·" / ""; }
-.desktop-sign-in button.secondary { border: 0; padding-inline: 0; background: transparent; text-decoration: underline; text-underline-offset: 3px; }
-.desktop-sign-in button.secondary:hover:not(:disabled) { background: var(--dipsy-color-surface-subtle); }
+.desktop-sign-in button.secondary { border: 0; padding-inline: 0; background-color: transparent; text-decoration: underline; text-underline-offset: 3px; }
 .desktop-sign-in button.secondary:disabled { color: var(--dipsy-color-text-secondary); }
 .desktop-sign-in button.secondary:focus-visible { outline-offset: 2px; }
 .desktop-setup button { min-inline-size: 0; overflow-wrap: anywhere; }
@@ -174,8 +173,7 @@ h1:focus { outline: none; }
   flex: 1 1 14rem; min-inline-size: 0;
   padding-block: max(0px, calc((var(--dipsy-static-large-control-height) - 1lh) / 2));
 }
-.desktop-setup #protected-cancel.secondary { border-color: transparent; background: transparent; }
-.desktop-setup #protected-cancel.secondary:hover:not(:disabled) { background: var(--dipsy-color-surface-subtle); }
+.desktop-setup #protected-cancel.secondary { border-color: transparent; background-color: transparent; }
 .desktop-setup .desktop-sr-only { position: absolute; inset-block-start: 0; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; margin: 0; }
 
 .desktop-loading-copy, .desktop-loading-action { display: none; }

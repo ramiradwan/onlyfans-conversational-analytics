@@ -1,3 +1,4 @@
+import { Button, ButtonBase } from '@mui/material';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { useQuietReturn } from '../../hooks/useStartupMessage';
@@ -181,7 +182,7 @@ function EarlyFindings({ findings, totalFindings, findingSummary, onOpenPhrase, 
         const finding = known.get(id)!;
         const supporters = `${number.format(finding.supporters)} ${finding.supporters === 1 ? 'fan' : 'fans'}`;
         return <li key={id} data-finding-id={id} className="recurring-progress__finding">
-          <button type="button" data-result-key={finding.phrase} className="recurring-progress__finding-link" onClick={() => onOpenPhrase(id)}>
+          <ButtonBase data-result-key={finding.phrase} className="recurring-progress__finding-link" onClick={() => onOpenPhrase(id)}>
             <span className="recurring-progress__phrase" title={finding.phrase}>“{finding.phrase}”</span>
             <span className="recurring-progress__finding-bar" aria-hidden="true">
               <span style={{ width: `${finding.supporters / maximum * 100}%` }} />
@@ -192,14 +193,14 @@ function EarlyFindings({ findings, totalFindings, findingSummary, onOpenPhrase, 
                 <path d="m4 2 4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.5" />
               </svg>
             </span>
-          </button>
+          </ButtonBase>
         </li>;
       })}
     </ol> : null}
     {onShowAll && shown.length > 0 && <div className="recurring-progress__more">
-      <button className="recurring-progress__action" type="button" onClick={onShowAll}>
+      <Button className="recurring-progress__action" onClick={onShowAll}>
         {count === 1 ? 'Open report so far' : `Show all ${number.format(count)} so far`}
-      </button>
+      </Button>
     </div>}
   </section>;
 }
@@ -254,7 +255,7 @@ export function RecurringReportProgressCard({ renewing = false, scope, liveStatu
       </div>
       <div>
         <p>{footer?.title !== '' && 'You can use the rest of the app meanwhile'}</p>
-        {recovery && <button className="recurring-progress__action" type="button" onClick={recovery.run}>{recovery.label}</button>}
+        {recovery && <Button className="recurring-progress__action" onClick={recovery.run}>{recovery.label}</Button>}
       </div>
     </footer></ResultSlot>
   </section>;

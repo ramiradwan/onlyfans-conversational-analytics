@@ -18,6 +18,8 @@
 }
 .provider-choices[hidden], .provider-button[hidden] { display: none; }
 .provider-choices .provider-button {
+  /* Its outline shows the pointer, so the setup page lays no tint over it. */
+  --pointed: transparent;
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -50,8 +52,9 @@
   font: inherit;
   font-size: .875rem;
 }
-.provider-choices .provider-button[data-provider='default']:hover { box-shadow: none; text-decoration-thickness: 2px; }
-.provider-choices .provider-button:hover { box-shadow: inset 0 0 0 1px var(--provider-border); }
+.provider-choices .provider-button[data-provider='default']:is(:hover, :active):not(:disabled) { box-shadow: none; background-color: color-mix(in oklch, currentcolor 7%, transparent); }
+.provider-choices .provider-button:is(:hover, :active):not(:disabled) { box-shadow: inset 0 0 0 1px var(--provider-border); }
+.provider-choices .provider-button:active:not(:disabled) { background-image: linear-gradient(color-mix(in oklch, currentcolor 9%, transparent) 0 0); }
 .provider-choices .provider-button:focus-visible { outline: 2px solid var(--provider-text); outline-offset: 3px; }
 .provider-choices .provider-button:disabled { opacity: .6; cursor: default; }
 .provider-choices .provider-button[aria-busy='true'] { opacity: 1; cursor: progress; box-shadow: inset 0 0 0 1px var(--provider-border); }

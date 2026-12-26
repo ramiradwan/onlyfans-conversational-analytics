@@ -19,9 +19,10 @@ import { captureDynamicTransitions, REQUIRED_REGIONS } from './dynamic-transitio
 
 import { captureReviewChecks } from './review-contracts.mjs';
 import { assertNumericTypography } from './appearance-contracts.mjs';
+import { assertInteractions } from './interaction-contracts.mjs';
 import { collectObserverDiagnostics } from './observer-diagnostics.mjs';
 import { captureVisionDiagnostics } from './vision-diagnostics.mjs';
-import { DYNAMIC_GROUPS_V2, ordinaryCases, ordinaryName } from './ci/inventory.mjs';
+import { DYNAMIC_GROUPS_V2, FRESHNESS_GROUP_V2, ordinaryCases, ordinaryName } from './ci/inventory.mjs';
 import { assertSafeCaptureOutput, CaptureRecorder, parseCaptureOptions, sourceIdentity } from './ci/recording.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -182,6 +183,7 @@ async function screenshot(page, file, fullPage) {
 export async function captureOrdinaryScreens(browser, base, outDir, selectedScreens = SCREENS, recorder = null) {
   const entries = [], diagnostics = [], failures = [];
   const cases = ordinaryCases(selectedScreens);
+  const seenLooks = { light: new Set(), dark: new Set() };
   await runCaptureJobs(cases, async ({ viewport, mode, screen }) => {
     const name = ordinaryName({ viewport, mode, screen });
     const finish = recorder?.begin(`ordinary-${name}`, { workspace: screen.workspace, state: screen.state, variant: screen.variant ?? null, mode, viewport: viewport.name, width: viewport.width, height: viewport.height });
@@ -293,7 +295,8 @@ export async function captureOrdinaryScreens(browser, base, outDir, selectedScre
         diagnostics.push(...captures.map((item) => ({ ...item, mode, viewport: viewport.name })));
       }
       if (errors.length) throw new Error(errors.join('\n'));
-      console.log(`captured ${name} fold + full`);
+      const { controls, looks } = await assertInteractions(page, seenLooks[mode]);
+      console.log(`captured ${name} fold + full, controls=${controls}, new looks=${looks}`);
     } catch (error) {
       caseFailed = true;
       await page.screenshot({ path: join(outDir, `${name}-failure.png`) });
@@ -361,10 +364,12 @@ export async function capture(argv = process.argv.slice(2)) {
       dynamic = await captureDynamicTransitions(browser, base, outDir, DYNAMIC_GROUPS_V2[options.group], false, recorder);
       failures.push(...dynamic.flatMap(report => report.failures.map(failure => `${report.file}: ${failure}`)));
     }
-    if (remaining) {
+    if (['all', FRESHNESS_GROUP_V2].includes(options.group)) {
       nextPhase('freshness');
       freshness = await captureFreshnessTransitions(browser, base, outDir, recorder);
       failures.push(...freshness.flatMap(report => report.failures.map(failure => `${report.file}: ${failure}`)));
+    }
+    if (remaining) {
       nextPhase('review');
       review = await captureReviewChecks(browser, base, outDir, recorder);
       failures.push(...review.failures);

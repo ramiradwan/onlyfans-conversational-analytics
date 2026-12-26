@@ -38,7 +38,7 @@ def inventory():
          "observations": ["fold", "full", "vision:protanopia", "vision:deuteranopia"], "report": "home-fresh-light-desktop-geometry.json",
          "files": ["home-fresh-light-desktop-geometry.json", "home/home-fresh-light-desktop-fold.png", "home/home-fresh-light-desktop-full.png",
                    "diagnostics/vision/home-fresh-light-desktop-protanopia.png", "diagnostics/vision/home-fresh-light-desktop-deuteranopia.png"]},
-        {"id": "freshness-390-light-1-reduce", "kind": "freshness", "group": "remaining",
+        {"id": "freshness-390-light-1-reduce", "kind": "freshness", "group": "dynamic-a",
          "configuration": {"width": 390, "mode": "light", "fontScale": 1, "motion": "reduce"},
          "observations": ["edge:freshness-0:freshness-1", "edge:freshness-1:freshness-0", "overlay:freshness-0", "overlay:freshness-1"],
          "report": "freshness.json", "files": ["freshness.json"]},
@@ -52,9 +52,9 @@ def inventory():
                    "static-surfaces/setup-full_ready-light-390-fold.png", "static-surfaces/setup-full_ready-light-390-full.png"]},
     ]
     value = {"schema": "visual-ci-inventory/v1", "workers": 4, "fixed_now": NOW, "cases": cases,
-        "shared_files": {"dynamic-a": ["manifest.json", "transitions/manifest.json"],
+        "shared_files": {"dynamic-a": ["manifest.json", "transitions/manifest.json", "freshness-transitions.json"],
                          "dynamic-b": ["manifest.json", "transitions/manifest.json"],
-                         "remaining": ["manifest.json", "freshness-transitions.json"]}}
+                         "remaining": ["manifest.json"]}}
     return gate.validate_inventory((json.dumps(value) + "\n").encode())
 
 
@@ -119,7 +119,7 @@ def _make(root, inventory_pair, group, *, attempt=1):
     _write(path / "manifest.json", manifest)
     if group in {"dynamic-a", "dynamic-b", "all"}:
         _write(path / "transitions/manifest.json", manifest["dynamic"])
-    if group in {"remaining", "all"}:
+    if group in {"dynamic-a", "all"}:
         _write(path / "freshness-transitions.json", manifest["freshness"])
     receipt = {"schema": "visual-ci-receipt/v1", "source_commit": SOURCE, "workflow_run_id": "42", "run_attempt": attempt,
         "logical_job": gate.JOBS[group], "group": group, "platform": "Linux", "workers": 4, "inventory_sha256": digest,
@@ -446,7 +446,7 @@ def test_assembly_preserves_approved_files_and_finalize_binds_color(tmp_path, in
     proof = gate.assemble(chosen, output, inventory[0], proof)
     _write(proof_path, proof)
     assert (output / "transitions/home.json").read_bytes() == (chosen["dynamic-b"] / "transitions/home.json").read_bytes()
-    assert (output / "freshness.json").read_bytes() == (chosen["remaining"] / "freshness.json").read_bytes()
+    assert (output / "freshness.json").read_bytes() == (chosen["dynamic-a"] / "freshness.json").read_bytes()
     assert not (output / "capture-ci.json").exists()
     for key, value in {"PRODUCT_SHA": SOURCE, "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1"}.items():
         monkeypatch.setenv(key, value)

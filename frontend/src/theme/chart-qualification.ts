@@ -101,6 +101,18 @@ export function qualifyThemeColors(root: JsonObject) {
       for (const text of ['ink', 'note']) requirePair(`surface.recency.${step}.${text}`, `surface.recency.${step}.fill`, 4.5);
     }
     requirePair('action.state.selectedForeground', 'action.state.selected', 4.5);
+    function requireOverlay(foreground: string, overlay: string, backdrop: string): void {
+      const ratio = contrastRatioOnComposite(color(intents, foreground), color(intents, overlay), color(intents, backdrop));
+      pairs.push({ mode, foreground, background: overlay + ' over ' + backdrop, minimum: 4.5, ratio });
+      if (ratio < 4.5) throw new Error(`${mode}.${foreground} on ${overlay} over ${backdrop} has ${ratio}:1 contrast; requires 4.5:1`);
+    }
+    for (const tint of ['action.state.hover', 'action.state.pressed']) {
+      for (const backdrop of ['surface.canvas', 'surface.paper', 'surface.subtle', 'action.state.selected']) {
+        for (const words of ['text.secondary', 'action.state.selectedForeground']) requireOverlay(words, tint, backdrop);
+      }
+      for (const step of ['recent', 'earlier', 'older']) requireOverlay(`surface.recency.${step}.note`, tint, `surface.recency.${step}.fill`);
+    }
+    requireOverlay('action.state.selectedForeground', 'action.state.pressed', 'surface.segment.selected');
     for (const backdrop of ['surface.paper', 'surface.canvas']) {
       const ratio = contrastRatioOnComposite(color(intents, 'surface.tooltip.text'), color(intents, 'surface.tooltip.fill'), color(intents, backdrop));
       pairs.push({ mode, foreground: 'surface.tooltip.text', background: 'surface.tooltip.fill over ' + backdrop, minimum: 4.5, ratio });

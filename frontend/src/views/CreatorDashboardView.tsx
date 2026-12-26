@@ -37,7 +37,8 @@ import {
   type BridgeTransportState,
   type BridgeTransportStore,
 } from '../store/transportStore';
-import { componentTokens, effectTokens } from '../theme/generated/tokens';
+import { ringRoom } from '../theme';
+import { componentTokens } from '../theme/generated/tokens';
 import { surfaceArrival } from '../theme/presentationMotion';
 import {
   coverageProgressLabel,
@@ -67,7 +68,6 @@ const DETAILS_BUTTON_SX = {
   justifyContent: 'flex-start',
   minWidth: 0,
   px: 0,
-  '&:focus-visible': { outlineOffset: '-' + effectTokens.focus.width },
 } as const;
 const ISSUE_TONE = { info: 'pending', warning: 'attention', error: 'error' } as const;
 
@@ -488,7 +488,7 @@ export default function CreatorDashboardView({
     Boolean(historyPrompt), Boolean(continuation)].join(':');
 
   return (
-    <Box data-scroll-container sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 3 }}>
+    <Box data-scroll-container sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 3, ...ringRoom }}>
       <Stack data-dashboard-task sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}>
         <Typography component="h1" variant="h4" data-dashboard-heading>Dashboard</Typography>
         <ConnectionLine />

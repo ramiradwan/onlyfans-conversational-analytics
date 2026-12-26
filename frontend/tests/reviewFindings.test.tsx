@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { Button, Checkbox, IconButton, Radio, Switch, Tab, Tabs, ToggleButton } from '@mui/material';
 import { ThemeProvider } from '@mui/material/styles';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { formatRatioPercentParts, formatMinutesParts, formatDecimal, formatRatioPercent } from '../src/analytics';
@@ -17,28 +18,35 @@ afterEach(cleanup);
 const fresh = () => JSON.parse(fs.readFileSync('src/theme/tokens.json', 'utf8'));
 
 describe('reviewed chrome contracts', () => {
-  it.each(['light', 'dark'] as const)('orders %s selection, hover and rest by actual contrast', (mode) => {
+  it.each(['light', 'dark'] as const)('orders %s selection, pressed, hover and rest by actual contrast', (mode) => {
     const { action, surface, text } = semanticIntents[mode];
+    const tinted = (tint: string, fill: string) => contrastRatioOnComposite(fill, tint, fill);
     expect(action.state.focus).toBe(action.state.hover);
-    expect(contrastRatio(action.state.selected, surface.paper)).toBeGreaterThan(contrastRatio(action.state.hover, surface.paper));
+    for (const fill of [surface.canvas, surface.paper, surface.subtle, action.state.selected]) {
+      expect(tinted(action.state.hover, fill)).toBeGreaterThan(1.1);
+      expect(tinted(action.state.pressed, fill)).toBeGreaterThan(tinted(action.state.hover, fill) + 0.05);
+    }
+    expect(contrastRatio(action.state.selected, surface.paper)).toBeGreaterThan(tinted(action.state.hover, surface.paper));
     expect(contrastRatio(action.state.selectedForeground, surface.paper)).toBeGreaterThan(contrastRatio(text.secondary, surface.paper));
     expect(contrastRatio(text.secondary, surface.paper)).toBeGreaterThan(contrastRatio(text.muted, surface.paper));
     expect(contrastRatioOnComposite(surface.tooltip.text, surface.tooltip.fill, surface.canvas)).toBeGreaterThanOrEqual(4.5);
   });
-  it.each(['MuiButton', 'MuiIconButton', 'MuiToggleButton'] as const)('rings keyboard focus on %s without the default pulsating ripple', (name) => {
-    const { defaultProps, styleOverrides } = theme.components![name]!;
-    expect(defaultProps?.disableFocusRipple).toBe(true);
-    expect(defaultProps?.disableRipple).not.toBe(true);
-    const root = styleOverrides?.root;
-    const rules = Object.entries((typeof root === 'function' ? root({ theme } as never) : root) as Record<string, unknown>);
-    expect(rules.find(([selector]) => selector.startsWith('&:focus-visible'))?.[1]).toMatchObject({
-      outline: `${effectTokens.focus.width} solid ${theme.vars.palette.primary.main}` });
-  });
-  it('rings keyboard focus on menu items inside the menu edge', () => {
-    const root = theme.components?.MuiMenuItem?.styleOverrides?.root;
-    const rules = (typeof root === 'function' ? root({ theme } as never) : root) as Record<string, Record<string, unknown>>;
-    expect(rules['&:focus-visible, &.Mui-focusVisible']).toMatchObject({
-      outline: `${effectTokens.focus.width} solid ${theme.vars.palette.primary.main}`, outlineOffset: '-' + effectTokens.focus.offset });
+  it('rings keyboard focus on everything that can be clicked, without a ripple', async () => {
+    render(<ThemeProvider theme={theme}><Button>Button</Button><IconButton aria-label="Icon" /><ToggleButton value="one">Segment</ToggleButton>
+      <Tabs value={0}><Tab label="Tab" /></Tabs><Checkbox /><Radio /><Switch /></ThemeProvider>);
+    const ring = (node: Element) => { const { outlineWidth, outlineStyle } = getComputedStyle(node); return [outlineWidth, outlineStyle].join(' '); };
+    const controls = document.querySelectorAll('button, input');
+    expect(controls).toHaveLength(7);
+    for (const control of controls) {
+      const root = control.closest('.MuiButtonBase-root')!;
+      const drawn = root.classList.contains('MuiSwitch-switchBase') ? root.nextElementSibling! : control instanceof HTMLInputElement ? root.querySelector('svg')! : root;
+      expect(ring(drawn)).not.toContain('solid');
+      fireEvent.keyDown(document.body, { key: 'Tab' });
+      act(() => (control as HTMLElement).focus());
+      await waitFor(() => expect(ring(drawn)).toBe(effectTokens.focus.width + ' solid'));
+      act(() => (control as HTMLElement).blur());
+    }
+    expect(document.querySelector('.MuiTouchRipple-root')).toBeNull();
   });
   it('derives the concentric rail dimensions from the existing radii', () => {
     const inset = componentTokens.MuiPaper.borderRadius - componentTokens.MuiListItemButton.borderRadius;

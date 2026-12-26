@@ -1,4 +1,4 @@
-export { colorSchemeProps, theme } from './createTheme';
+export { colorSchemeProps, interaction, ringRoom, theme } from './createTheme';
 export {
   brandPalette,
   brandTypography,

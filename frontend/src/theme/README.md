@@ -52,7 +52,9 @@ The historical appearance fixture is unchanged. Compatibility checks retain its 
 
 ## Review contracts
 
-The desktop rail uses opaque paper. Its item width derives from the rail width and the difference between surface and control radii. Hover is weaker than selection; keyboard focus uses the authored hover fill and a visible ring. Buttons, icon buttons and segments keep pointer feedback but omit the default animated keyboard ripple, because they have the ring. Tabs, checkboxes and radio buttons have no ring and keep it. Tooltip colors and both brand tiles use shared intents.
+The desktop rail uses opaque paper. Its item width derives from the rail width and the difference between surface and control radii. Tooltip colors and both brand tiles use shared intents.
+
+One rule in `createTheme.ts` covers everything that can be clicked. The hover and pressed colors are transparent tints of the text color, laid as a background image over whatever fill an element has, so selection stays visible under them. Solid accent fills take the next step of their color instead. Keyboard focus has the hover tint and the ring of `theme.focusVisible`. A component adds no hover, pressed or focus colors of its own, and lint refuses `:hover` outside this rule, because a tap would leave its color on a touch screen. `button-states.css` says the same for the buttons of the setup and extension pages, under a key as well as under the pointer. A surface where the tints don't work sets `--bridge-palette-action-hover` and `--bridge-palette-action-pressed` on itself. The fill of a chosen segment lies further from its track than a neighbor does when it is pressed. Generation requires 4.5:1 for secondary and selected text under both tints, and `tools/visual-capture/interaction-contracts.mjs` measures the rendered result.
 
 Motion keyframes live in the token source and run through `presentationMotion.ts`. Arrivals use transform and opacity only, last at most the spatial duration including delay, and stop under reduced motion. The healthy app status settles once; shared section statuses do not animate by default.
 

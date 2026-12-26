@@ -47,7 +47,6 @@
 }
 .onboarding-workspace .onboarding-actions > button:not(:first-of-type),
 .onboarding-workspace .onboarding-actions > a:not(:first-of-type) { color:var(--dipsy-color-primary); background:transparent; border:0; padding-inline:8px; }
-.onboarding-workspace .onboarding-facts > section button { color:var(--dipsy-color-on-primary); background:var(--dipsy-color-primary); border:var(--dipsy-border-thin) solid transparent; }
 .onboarding-workspace button:focus-visible, .onboarding-workspace a:focus-visible, .onboarding-workspace input:focus-visible {
   outline: var(--dipsy-focus-width) solid var(--dipsy-color-primary); outline-offset: var(--dipsy-focus-offset);
 }

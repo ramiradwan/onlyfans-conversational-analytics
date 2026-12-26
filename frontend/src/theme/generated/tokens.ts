@@ -244,8 +244,9 @@ export const semanticIntents = {
       },
       "state": {
         "disabled": "oklch(100.0000% 0.00000 0.00 / 0.30)",
-        "focus": "oklch(27.5% 0.010 183)",
-        "hover": "oklch(27.5% 0.010 183)",
+        "focus": "oklch(96.7794% 0.00449 134.85 / 0.07)",
+        "hover": "oklch(96.7794% 0.00449 134.85 / 0.07)",
+        "pressed": "oklch(96.7794% 0.00449 134.85 / 0.12)",
         "selected": "oklch(30.4536% 0.03004 181.98)",
         "selectedForeground": "oklch(84.5666% 0.04732 182.84)"
       }
@@ -416,7 +417,7 @@ export const semanticIntents = {
       "scrollbarThumb": "oklch(71.2460% 0.01862 158.93)",
       "segment": {
         "elevation": "0 1px 2px oklch(0.0000% 0.00000 0.00 / 0.40)",
-        "selected": "oklch(24.1875% 0.00825 169.61)",
+        "selected": "oklch(36.0000% 0.01000 166.00)",
         "track": "oklch(20.3962% 0.00728 164.17)"
       },
       "subtle": "oklch(28.2061% 0.01007 164.17)",
@@ -453,8 +454,9 @@ export const semanticIntents = {
       },
       "state": {
         "disabled": "oklch(21.9569% 0.00360 164.71 / 0.30)",
-        "focus": "oklch(97.5% 0.005 183)",
-        "hover": "oklch(97.5% 0.005 183)",
+        "focus": "oklch(21.9569% 0.00360 164.71 / 0.06)",
+        "hover": "oklch(21.9569% 0.00360 164.71 / 0.06)",
+        "pressed": "oklch(21.9569% 0.00360 164.71 / 0.09)",
         "selected": "oklch(95.0072% 0.01094 182.87)",
         "selectedForeground": "oklch(42.9123% 0.07160 186.90)"
       }
@@ -613,7 +615,7 @@ export const semanticIntents = {
         "older": {
           "fill": "oklch(94.4020% 0.00743 80.72)",
           "ink": "oklch(31.6089% 0.00764 153.46)",
-          "note": "oklch(49.1619% 0.00685 153.64)"
+          "note": "oklch(48.0000% 0.00685 153.64)"
         },
         "recent": {
           "fill": "oklch(90.2158% 0.02295 183.13)",
@@ -658,8 +660,9 @@ export const semanticColorSchemes = {
     },
     "action": {
       "disabled": "oklch(100.0000% 0.00000 0.00 / 0.30)",
-      "focus": "oklch(27.5% 0.010 183)",
-      "hover": "oklch(27.5% 0.010 183)",
+      "focus": "oklch(96.7794% 0.00449 134.85 / 0.07)",
+      "hover": "oklch(96.7794% 0.00449 134.85 / 0.07)",
+      "pressed": "oklch(96.7794% 0.00449 134.85 / 0.12)",
       "selected": "oklch(30.4536% 0.03004 181.98)",
       "selectedForeground": "oklch(84.5666% 0.04732 182.84)"
     },
@@ -797,7 +800,7 @@ export const semanticColorSchemes = {
       "rim": "linear-gradient(180deg, oklch(100.0000% 0.00000 0.00 / 0.09), oklch(100.0000% 0.00000 0.00 / 0.02) 48%, oklch(100.0000% 0.00000 0.00 / 0.00))",
       "segment": {
         "elevation": "0 1px 2px oklch(0.0000% 0.00000 0.00 / 0.40)",
-        "selected": "oklch(24.1875% 0.00825 169.61)",
+        "selected": "oklch(36.0000% 0.01000 166.00)",
         "track": "oklch(20.3962% 0.00728 164.17)"
       },
       "subtle": "oklch(28.2061% 0.01007 164.17)",
@@ -833,8 +836,9 @@ export const semanticColorSchemes = {
     },
     "action": {
       "disabled": "oklch(21.9569% 0.00360 164.71 / 0.30)",
-      "focus": "oklch(97.5% 0.005 183)",
-      "hover": "oklch(97.5% 0.005 183)",
+      "focus": "oklch(21.9569% 0.00360 164.71 / 0.06)",
+      "hover": "oklch(21.9569% 0.00360 164.71 / 0.06)",
+      "pressed": "oklch(21.9569% 0.00360 164.71 / 0.09)",
       "selected": "oklch(95.0072% 0.01094 182.87)",
       "selectedForeground": "oklch(42.9123% 0.07160 186.90)"
     },
@@ -961,7 +965,7 @@ export const semanticColorSchemes = {
         "older": {
           "fill": "oklch(94.4020% 0.00743 80.72)",
           "ink": "oklch(31.6089% 0.00764 153.46)",
-          "note": "oklch(49.1619% 0.00685 153.64)"
+          "note": "oklch(48.0000% 0.00685 153.64)"
         },
         "recent": {
           "fill": "oklch(90.2158% 0.02295 183.13)",

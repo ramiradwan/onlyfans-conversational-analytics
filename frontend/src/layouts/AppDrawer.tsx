@@ -23,7 +23,7 @@ import {
 import { useId, useSyncExternalStore, type ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
 
-import { componentTokens, effectTokens } from '@/theme';
+import { componentTokens, interaction } from '@/theme';
 import { usePermissions } from '@hooks/usePermissions';
 import { useStartupMessage } from '@hooks/useStartupMessage';
 import { bridgeTransportStore } from '@store/transportStore';
@@ -86,16 +86,8 @@ function DrawerNavItem({
         mx: labelled ? 1.5 : 'auto',
         px: labelled ? 1.5 : 0,
         width: labelled ? 'auto' : RAIL_ITEM_SIZE,
-        transition: `background-color ${effectTokens.motion.duration.fast} ${effectTokens.motion.easing.standard}`,
-        // Hover sits between rest and selected, so the current page stays the strongest item.
-        '&:hover, &.Mui-focusVisible': {
-          bgcolor: theme.vars.palette.action.hover,
-          color: theme.vars.palette.text.secondary,
-        },
-        '&.active, &.active:hover, &.active.Mui-focusVisible': {
-          bgcolor: theme.vars.palette.action.selected,
-          color: theme.vars.palette.action.selectedForeground,
-        },
+        // The quiet ink is too light for the tints.
+        ...interaction({ color: theme.vars.palette.text.secondary }),
         '&.active::before': {
           backgroundColor: theme.vars.palette.primary.main,
           borderRadius: '0 3px 3px 0',
@@ -108,11 +100,6 @@ function DrawerNavItem({
         '&.active .MuiListItemText-primary': { fontWeight: theme.typography.fontWeightMedium },
         '& [data-active-icon], &.active [data-resting-icon]': { display: 'none' },
         '&.active [data-active-icon]': { display: 'inline-flex' },
-        '&:focus-visible': {
-          outline: `2px solid ${theme.vars.palette.primary.main}`,
-          outlineOffset: -2,
-        },
-        '@media (prefers-reduced-motion: reduce)': { transition: 'none' },
       })}
     >
       <ListItemIcon

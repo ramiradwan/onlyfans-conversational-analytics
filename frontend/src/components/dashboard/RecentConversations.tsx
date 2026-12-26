@@ -31,6 +31,8 @@ import { BoundedSummary } from '../ui/ReservedRegion';
 const row = componentTokens.RecentConversations;
 // Narrow rows put the time under the name so the name keeps its width.
 const stacked = `@container (max-width: ${row.stackedRowMaxWidth})`;
+/** The padding is the link's own, so the whole width of the card is clickable and shows it. */
+const rowLayout = { columnGap: 2, px: { xs: 2.5, md: 3 }, py: 1.5 };
 
 export interface RecentConversationsProps {
   conversations: readonly ConversationSummary[];
@@ -137,7 +139,7 @@ export function RecentConversations({
                         component="time"
                         dateTime={lastActivity}
                         variant="numericCaption"
-                        sx={{ color: 'text.muted', gridArea: 'stamp', textAlign: 'end', '& > span': { whiteSpace: 'nowrap' }, [stacked]: { textAlign: 'start' } }}
+                        sx={{ color: 'text.secondary', gridArea: 'stamp', textAlign: 'end', '& > span': { whiteSpace: 'nowrap' }, [stacked]: { textAlign: 'start' } }}
                       >
                         {split < 0 ? stamp : <><span>{stamp.slice(0, split + 1)}</span> <span>{stamp.slice(split + 2)}</span></>}
                       </Typography>
@@ -177,22 +179,19 @@ export function RecentConversations({
           return (
             <ListItem
               key={conversation.conversation_id}
-              sx={{ borderTop: index > 0 ? '1px solid' : 'none', borderColor: 'divider', px: { xs: 2.5, md: 3 }, py: 0 }}
+              disablePadding
+              sx={{ borderTop: index > 0 ? '1px solid' : 'none', borderColor: 'divider' }}
             >
               {showInboxLink ? (
                 <ListItemButton
                   component={RouterLink}
                   to={`/inbox?conversation=${encodeURIComponent(conversation.conversation_id)}`}
-                  sx={{
-                    columnGap: 2, px: 0, py: 1.5, borderRadius: 0, position: 'static',
-                    '&::before': { content: '""', position: 'absolute', inset: 0 },
-                    ...held,
-                  }}
+                  sx={{ ...rowLayout, borderRadius: 0, ...held }}
                 >
                   {rowContent}
                 </ListItemButton>
               ) : (
-                <Box sx={{ display: 'flex', alignItems: 'center', width: '100%', columnGap: 2, py: 1.5, ...held }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', width: '100%', ...rowLayout, ...held }}>
                   {rowContent}
                 </Box>
               )}

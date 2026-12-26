@@ -45,6 +45,8 @@ export const DYNAMIC_GROUPS_V2 = Object.freeze({
   'dynamic-a': Object.freeze(['settings', 'production-boot', 'options', 'graph']),
   'dynamic-b': Object.freeze(['setup', 'inbox', 'home', 'analytics', 'passkey']),
 });
+// The shorter dynamic group also runs the freshness cases, because the remaining group takes longest.
+export const FRESHNESS_GROUP_V2 = 'dynamic-a';
 
 export function validateDynamicPartition(groups, views = DYNAMIC_VIEWS) {
   const names = Object.keys(groups).sort();
@@ -62,6 +64,7 @@ export function validateDynamicPartition(groups, views = DYNAMIC_VIEWS) {
 export function generateInventory({ layout = 'visual-v2' } = {}) {
   if (!['visual-v1', 'visual-v2'].includes(layout)) throw new Error('visual_ci_invalid_inventory_layout');
   const partition = layout === 'visual-v2' ? validateDynamicPartition(DYNAMIC_GROUPS_V2) : null;
+  const freshnessGroup = partition ? FRESHNESS_GROUP_V2 : 'remaining';
   const cases = [];
   for (const value of ordinaryCases()) {
     const { screen, mode, viewport } = value; const name = ordinaryName(value);
@@ -80,7 +83,7 @@ export function generateInventory({ layout = 'visual-v2' } = {}) {
   }
   for (const value of freshnessCases()) {
     const report = `${freshnessName(value)}.json`;
-    cases.push({ id: freshnessName(value), group: 'remaining', kind: 'freshness', configuration: value,
+    cases.push({ id: freshnessName(value), group: freshnessGroup, kind: 'freshness', configuration: value,
       observations: [...FRESHNESS_TRANSITIONS.map(({ from, to }) => `edge:${from.id}:${to.id}`), ...FRESHNESS_VERTICES.map(frame => `overlay:${frame.id}`)],
       report, files: [report] });
   }
@@ -95,9 +98,9 @@ export function generateInventory({ layout = 'visual-v2' } = {}) {
   }
   if (new Set(cases.map(value => value.id)).size !== cases.length) throw new Error('visual_ci_duplicate_inventory_identity');
   return { schema: 'visual-ci-inventory/v1', workers: 4, fixed_now: FIXED_NOW,
-    shared_files: { ...Object.fromEntries((partition ? Object.keys(DYNAMIC_GROUPS_V2) : ['dynamic'])
-      .map(group => [group, ['manifest.json', 'transitions/manifest.json']])),
-      remaining: ['manifest.json', 'freshness-transitions.json'] }, cases };
+    shared_files: Object.fromEntries([...(partition ? Object.keys(DYNAMIC_GROUPS_V2) : ['dynamic']), 'remaining']
+      .map(group => [group, ['manifest.json', ...(group === 'remaining' ? [] : ['transitions/manifest.json']),
+        ...(group === freshnessGroup ? ['freshness-transitions.json'] : [])]])), cases };
 }
 
 export function inventoryBytes(options) { return JSON.stringify(generateInventory(options), null, 2) + '\n'; }

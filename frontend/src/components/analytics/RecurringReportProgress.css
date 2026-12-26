@@ -252,25 +252,18 @@
 
 .recurring-progress__finding:first-child { border-top-color: transparent; }
 
-.recurring-progress__action,
-.recurring-progress__finding-link {
-  appearance: none;
-  border: 0;
-  color: inherit;
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-}
-
-.recurring-progress__finding-link {
+/* The theme gives a button its states. These rules only lay it out, with more weight than MUI's. */
+.recurring-progress .recurring-progress__finding-link {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(58px, 8vw, 112px) auto;
   align-items: center;
   gap: 14px;
-  width: 100%;
+  width: calc(100% + 16px);
   height: 100%;
-  padding: 0;
-  border-radius: 4px;
+  margin-inline: -8px;
+  padding-inline: 8px;
+  border-radius: 8px;
+  font: inherit;
   text-align: left;
 }
 
@@ -299,25 +292,12 @@
 }
 
 .recurring-progress__finding-end svg { flex: none; color: var(--rp-jade); }
-.recurring-progress__finding-link:is(:hover, :focus-visible) .recurring-progress__phrase {
-  color: var(--rp-jade);
-  text-decoration: underline;
-  text-underline-offset: .15em;
-}
 
 .recurring-progress__more { display: flex; align-items: center; min-height: 36px; }
 
-.recurring-progress__action {
-  min-height: 36px;
-  padding: 0 4px;
-  border-radius: 4px;
-  color: var(--rp-jade);
-  text-align: start;
-  font-weight: 600;
-}
+.recurring-progress .recurring-progress__action { min-height: 36px; margin-inline: -8px; padding: 0 8px; text-align: start; }
 
-.recurring-progress__action:hover { text-decoration: underline; text-underline-offset: .15em; }
-.recurring-progress :is(button, [tabindex]):focus-visible {
+.recurring-progress [tabindex='-1']:focus-visible {
   outline: 2px solid var(--rp-jade);
   outline-offset: 3px;
 }
@@ -359,7 +339,7 @@
   .recurring-progress__body { grid-template-columns: minmax(0, 1fr); gap: 18px; }
   .recurring-progress__finding { height: 60px; }
   .recurring-progress__finding:nth-child(n + 4) { display: none; }
-  .recurring-progress__finding-link {
+  .recurring-progress .recurring-progress__finding-link {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "phrase count" "bar bar";
     align-content: center;

@@ -18,7 +18,7 @@ import type { NlpDependenciesApi } from '../services/nlpDependenciesApi';
 import type { TextAnalysisClient } from '../services/textAnalysisClient';
 import type { TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
 import { bridgeTransportStore } from '../store/transportStore';
-import { componentTokens } from '../theme';
+import { componentTokens, effectTokens, ringRoom } from '../theme';
 import { browserSummary, extensionConnection } from '../utils/statusCopy';
 
 const SettingsSurface = styled(Paper)(({ theme }) => ({
@@ -211,7 +211,7 @@ export default function SettingsWithVaultView({
     <Box
       ref={scrollContainerRef}
       data-scroll-container
-      sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 5 }}
+      sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 5, ...ringRoom }}
     >
       <Stack
         data-visual="settings-frame"
@@ -246,7 +246,7 @@ export default function SettingsWithVaultView({
                 component={RouterLink}
                 to={{ search: location.search, hash: `#${section.id}` }}
                 aria-current={active ? 'location' : undefined}
-                sx={(theme) => ({
+                sx={{
                   px: 1.5,
                   py: 0.75,
                   borderRadius: `${componentTokens.MuiListItemButton.borderRadius}px`,
@@ -255,11 +255,10 @@ export default function SettingsWithVaultView({
                   typography: 'body2',
                   // One weight for every pill, so marking the current section never resizes the strip.
                   fontWeight: 500,
-                  bgcolor: active ? theme.vars.palette.action.selected : 'transparent',
-                  color: active ? theme.vars.palette.action.selectedForeground : theme.vars.palette.text.secondary,
-                  '&:hover': { bgcolor: theme.vars.palette.action.hover },
-                  '&:focus-visible': { outline: `2px solid ${theme.vars.palette.primary.main}`, outlineOffset: 2 },
-                })}
+                  color: 'text.secondary',
+                  // The strip cuts off what reaches over its ends.
+                  '&.Mui-focusVisible': { outlineOffset: `-${effectTokens.focus.offset}` },
+                }}
               >
                 {section.label}
               </ButtonBase>
@@ -308,7 +307,7 @@ export default function SettingsWithVaultView({
                           to={{ search: location.search, hash: `#${section.id}` }}
                           aria-current={active ? 'location' : undefined}
                           aria-label={hint ? `${section.label}, ${hint}` : undefined}
-                          sx={(theme) => ({
+                          sx={{
                             width: '100%',
                             minWidth: 0,
                             overflow: 'hidden',
@@ -319,23 +318,8 @@ export default function SettingsWithVaultView({
                             py: 1,
                             borderRadius: `${componentTokens.MuiListItemButton.borderRadius}px`,
                             textAlign: 'left',
-                            bgcolor: active ? theme.vars.palette.action.selected : 'transparent',
-                            color: active
-                              ? theme.vars.palette.action.selectedForeground
-                              : theme.vars.palette.text.secondary,
-                            '&:hover': {
-                              bgcolor: active
-                                ? theme.vars.palette.action.selected
-                                : theme.vars.palette.action.hover,
-                              color: active
-                                ? theme.vars.palette.action.selectedForeground
-                                : theme.vars.palette.text.primary,
-                            },
-                            '&:focus-visible': {
-                              outline: `2px solid ${theme.vars.palette.primary.main}`,
-                              outlineOffset: 2,
-                            },
-                          })}
+                            color: 'text.secondary',
+                          }}
                         >
                           <Typography
                             component="span"

@@ -87,17 +87,8 @@ const ConversationItem = styled(ListItemButton)(({ theme }) => ({
   minHeight: theme.spacing(9),
   padding: theme.spacing(1.5, 2),
   position: 'relative',
-  '&.Mui-selected': {
-    backgroundColor: theme.vars.palette.action.selected,
-  },
-  '&.Mui-selected:hover': {
-    backgroundColor: theme.vars.palette.action.selected,
-  },
   '&.Mui-selected .MuiAvatar-root': {
     backgroundColor: theme.vars.palette.background.paper,
-  },
-  '&:hover': {
-    backgroundColor: theme.vars.palette.action.hover,
   },
 }));
 
@@ -295,10 +286,10 @@ export function ChatListPane({
               },
             }}
           >
-            <ToggleButton disableRipple value="all">
+            <ToggleButton value="all">
               All<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({total})</span>
             </ToggleButton>
-            <ToggleButton disableRipple value="unread">
+            <ToggleButton value="unread">
               Unread<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({unreadTotal || (verified ? 0 : '—')})</span>
             </ToggleButton>
           </ToggleButtonGroup>

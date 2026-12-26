@@ -641,7 +641,7 @@ def assemble(chosen: dict[str, Path], output: Path, inventory: dict[str, Any], p
                 timings[phase] = timings.get(phase, 0) + seconds
         manifest = {"revision": proof["source_commit"], "fixedNow": inventory["fixed_now"], "phaseTimings": timings,
             "entries": remaining["entries"], "diagnostics": remaining["diagnostics"], "dynamic": dynamic,
-            "freshness": remaining["freshness"], "static": remaining["static"], "review": remaining["review"], "failures": []}
+            "freshness": [row for group in GROUPS for row in manifests[group]["freshness"]], "static": remaining["static"], "review": remaining["review"], "failures": []}
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         # Recheck the assembled full view against the same independently enumerated
         # source contract, without treating the merge itself as test execution.

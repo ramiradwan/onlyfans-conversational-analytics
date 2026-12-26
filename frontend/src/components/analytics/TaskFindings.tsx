@@ -57,7 +57,9 @@ function Switch<T extends string>({ label, value, options, change, chips = false
     }} sx={{ flexWrap: 'wrap', maxWidth: '100%', width: 'fit-content', minWidth: 0, gap: chips ? 0.75 : 0,
       ...(chips && { bgcolor: 'transparent', border: 0, boxShadow: 'none', p: 0 }),
       '&& .MuiToggleButton-root': { m: 0, px: 1.75, minWidth: 0, minHeight: 40, whiteSpace: 'normal', overflowWrap: 'anywhere',
-        ...(chips && { borderRadius: '999px', border: 1, borderColor: 'divider' }) } }}>
+        ...(chips && { borderRadius: '999px', border: 1, borderColor: 'divider',
+          // Without a track, the chosen one has the fill and the tints of any other chosen thing.
+          '&.Mui-selected': { bgcolor: 'action.selected', color: 'action.selectedForeground', boxShadow: 'none', '--bridge-palette-action-hover': 'inherit' } }) } }}>
     {options.map(({ id, text }) => <ToggleButton key={id} role="radio" value={id} aria-checked={id === value}
       data-dialog-first={focus && id === value || undefined} tabIndex={id === value ? 0 : -1}>{text}</ToggleButton>)}
   </ToggleButtonGroup>;
@@ -97,7 +99,7 @@ function CountingLine({ result, task, id, focus }: { result: FindingsResponse | 
       <ButtonBase aria-haspopup="dialog" aria-labelledby={countId} data-dialog-first={focus || undefined}
         aria-disabled={!result} onClick={event => { if (result) setAnchor(event.currentTarget); }}
         sx={{ gridColumn: 3, gridRow: 1, [compact]: { gridColumn: 2, gridRow: 2 }, width: 40, height: 40,
-          borderRadius: '50%', color: 'primary.main', '&:hover': { bgcolor: 'action.hover' } }}>
+          borderRadius: '50%', color: 'primary.main' }}>
         <InfoOutlined aria-hidden sx={{ fontSize: 20 }} />
         <span hidden id={countId}>{labels.count}</span>
       </ButtonBase>
@@ -140,8 +142,7 @@ function TopicRow({ result, task, row, index, first, selected, choose }: Scope &
   return <Box component="li">
     <ButtonBase data-result-key={row.category_id} aria-pressed={pressed} onClick={() => choose({ filter: { task: task.task, category_id: row.category_id } })}
       sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto', gap: '12px', width: '100%', p: '14px 12px 16px 16px',
-        textAlign: 'start', borderRadius: '16px', border: 1, borderColor: pressed ? 'primary.main' : 'divider', bgcolor: 'background.paper',
-        '&:hover': { bgcolor: 'action.hover' }, '&.Mui-focusVisible': { outline: '2px solid', outlineColor: 'primary.main' } }}>
+        textAlign: 'start', borderRadius: '16px', border: 1, borderColor: pressed ? 'primary.main' : 'divider', bgcolor: 'background.paper' }}>
       <Box sx={{ minWidth: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'start', gap: 1, typography: 'body1', fontWeight: 600 }}>
         <Box sx={{ flex: '1 1 4em', minWidth: 0 }}>{name}
           {row.label_status !== 'resolved' && <Typography sx={{ display: 'block' }} variant="caption" color="text.secondary">{row.category_id}</Typography>}
@@ -289,7 +290,7 @@ function FindingsCard({ title, first = false, busy = false, updating, 'data-jour
 }
 
 const loadingBlock = {
-  color: 'transparent', bgcolor: 'action.hover', borderColor: 'transparent', borderRadius: '12px',
+  color: 'transparent', bgcolor: 'placeholder', borderColor: 'transparent', borderRadius: '12px',
   '& *': { visibility: 'hidden' },
 };
 

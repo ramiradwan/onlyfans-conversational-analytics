@@ -139,7 +139,7 @@ export function DashboardOverview({
         <Typography variant="metric" data-reserved-region="metric-messages" sx={headlineCount} data-visual="message-total"><CountValue value={isLoading ? undefined : messages} step={1} /></Typography>
         <Box sx={{ minWidth: 0, mt: 1, alignSelf: 'start' }}>
           <Box aria-hidden="true" sx={{
-            bgcolor: isLoading ? 'surface.subtle' : 'action.hover',
+            bgcolor: 'surface.subtle',
             borderRadius: 999,
             position: 'relative',
             height: 8,

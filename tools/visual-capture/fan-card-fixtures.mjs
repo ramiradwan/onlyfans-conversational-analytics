@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lowestContrast, repeatedWords } from './appearance-contracts.mjs';
+import { repeatedWords } from './appearance-contracts.mjs';
 
 // An invented fan: the messages about each subject, newest first, with what the creator wrote after them and the day of it, if it was another one.
 // The id tells two subjects with one name apart.
@@ -205,25 +205,6 @@ export async function showFanCard(page, name) {
 const settled = part => part.evaluate(node => Promise.allSettled(node.getAnimations({ subtree: true })
   .filter(animation => Number.isFinite(animation.effect.getComputedTiming().endTime)).map(animation => animation.finished)));
 
-/** Under the pointer and pressed, every tile, row, exchange and button in the top row stays readable. */
-async function assertPointer(page) {
-  const card = fanCard(page);
-  const assertReadable = async (part, when) => {
-    await settled(part);
-    const { text, contrast } = await lowestContrast(part);
-    assert(contrast >= 4.5, `“${text}” has a contrast of ${contrast.toFixed(2)}:1 ${when}`);
-  };
-  for (const part of [...await card.locator('li').all()].slice(0, 5).concat(await card.locator('button:not(li button)').all())) {
-    await part.hover();
-    await assertReadable(part, 'under the pointer');
-    await page.mouse.down();
-    await assertReadable(part, 'while pressed');
-    // Let go outside, it is no click.
-    await page.mouse.move(0, 0);
-    await page.mouse.up();
-  }
-}
-
 /** The card keeps its words whole, its targets and the foot in view, and only numbers use the display font. */
 export async function assertFanCard(page, name) {
   if (name === 'message') {
@@ -258,6 +239,4 @@ export async function assertFanCard(page, name) {
   const fans = await page.evaluate(() => window.__workspaceFixture.state().conversations.map(row => row.display_name));
   const texts = [...saved.values()].map(({ text }) => text.replace(/<[^>]+>/g, ''));
   assert.deepEqual(await repeatedWords(fanCard(page), [...fans, ...SUBJECTS.map(row => row.name), ...texts]), [], 'The card must say everything once');
-  // The colours are the same on a phone, where the check would have to scroll.
-  if ((name === 'list' || name === 'detail') && page.viewportSize().width >= 900) await assertPointer(page);
 }

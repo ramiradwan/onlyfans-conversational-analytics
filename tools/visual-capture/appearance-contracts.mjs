@@ -6,26 +6,36 @@ export function contrastAgainst(foreground, backdrop) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-/** The lowest contrast of a text or an icon in a part of the page with what the screen shows behind it. */
-export async function lowestContrast(part) {
-  const picture = (await part.screenshot({ animations: 'disabled' })).toString('base64');
-  const found = await part.evaluate(async (node, picture) => {
+/** A part of the page as it stands on the screen, with a margin around it. */
+export async function photograph(part, margin = 0) {
+  await part.scrollIntoViewIfNeeded();
+  const clip = await part.evaluate((node, margin) => {
+    const { left, top, right, bottom } = node.getBoundingClientRect();
+    const x = Math.max(0, Math.floor(left) - margin), y = Math.max(0, Math.floor(top) - margin);
+    return { x, y, width: Math.min(innerWidth, Math.ceil(right) + margin) - x, height: Math.min(innerHeight, Math.ceil(bottom) + margin) - y };
+  }, margin);
+  return { clip, picture: (await part.page().screenshot({ clip, scale: 'css', animations: 'disabled' })).toString('base64') };
+}
+
+/** Every text and icon in a part of the page, with its colour and the one a picture shows behind it. */
+export async function inks(part, { clip, picture }) {
+  return part.evaluate(async (node, { clip, picture }) => {
     const image = new Image();
     image.src = 'data:image/png;base64,' + picture;
     await image.decode();
     const canvas = (width, height) => Object.assign(document.createElement('canvas'), { width, height }).getContext('2d', { willReadFrequently: true });
     const screen = canvas(image.width, image.height), paint = canvas(1, 1);
     screen.drawImage(image, 0, 0);
-    const place = node.getBoundingClientRect(), scale = image.width / place.width;
-    /** Letters cover less than half of their line, so the most frequent colour there is the one behind them. */
-    const behind = ({ x, y, width, height }) => {
-      const { data } = screen.getImageData((x - place.x) * scale, (y - place.y) * scale, width * scale, height * scale);
+    /** Letters cover less than half of their line, so the most frequent colour there is the one behind them. An icon can cover more. */
+    const behind = ({ x, y, width, height }, ink) => {
+      const { data } = screen.getImageData(x - clip.x, y - clip.y, width, height);
       const colors = new Map();
       for (let i = 0; i < data.length; i += 4) {
+        if (ink.slice(0, 3).every((channel, c) => Math.abs(channel - data[i + c]) <= 2)) continue;
         const color = data.slice(i, i + 4).join();
         colors.set(color, (colors.get(color) ?? 0) + 1);
       }
-      return [...colors].reduce((most, color) => color[1] > most[1] ? color : most)[0].split(',').map(Number);
+      return [...colors].reduce((most, color) => color[1] > most[1] ? color : most, [ink.join(), 0])[0].split(',').map(Number);
     };
     const ink = (item) => {
       paint.clearRect(0, 0, 1, 1);
@@ -36,17 +46,16 @@ export async function lowestContrast(part) {
     const nodes = document.createTreeWalker(node, NodeFilter.SHOW_ALL), found = [];
     while (nodes.nextNode()) {
       const item = nodes.currentNode, icon = item instanceof SVGSVGElement, owner = icon ? item : item.parentElement;
-      // What is only heard is one pixel wide.
-      if (!icon && !(item instanceof Text && item.data.trim()) || owner.getBoundingClientRect().width <= 1) continue;
+      // What is only heard is one pixel wide or cut away.
+      if (!icon && !(item instanceof Text && item.data.trim()) || owner.getBoundingClientRect().width <= 1 || getComputedStyle(owner).clipPath !== 'none') continue;
       const range = document.createRange();
       range.selectNode(item);
       const line = [...range.getClientRects()].reduce((most, box) => box.width > most.width ? box : most);
-      found.push({ text: icon ? 'icon' : item.data, ink: ink(owner), backdrop: behind(line) });
+      const color = ink(owner);
+      found.push({ text: icon ? 'icon' : item.data, icon, ink: color, backdrop: behind(line, color) });
     }
     return found;
-  }, picture);
-  return found.map(({ text, ink, backdrop }) => ({ text, contrast: contrastAgainst(ink, backdrop) }))
-    .reduce((least, item) => item.contrast < least.contrast ? item : least);
+  }, { clip, picture });
 }
 
 const months = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec';

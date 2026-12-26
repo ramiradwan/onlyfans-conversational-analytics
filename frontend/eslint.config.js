@@ -107,6 +107,10 @@ const baseRules = {
       message:
         "Use theme.vars.palette.* so color-scheme switching works; theme.palette.* bypasses the CSS variables.",
     },
+    {
+      selector: ":matches(Literal[value=/(?<!-thumb):hover/], TemplateElement[value.raw=/:hover/])",
+      message: "The theme has the look of controls that are pointed at. Use interaction() of createTheme.ts for another one, so that a tap doesn't leave it.",
+    },
   ],
   "import/no-unresolved": "warn",
   "@typescript-eslint/no-explicit-any": "warn",

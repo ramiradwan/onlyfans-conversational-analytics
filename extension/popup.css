@@ -329,7 +329,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   --dipsy-color-error: oklch(55.8438% 0.18329 22.70);
   --dipsy-color-info: oklch(61.1455% 0.10629 211.41);
   --dipsy-color-divider: oklch(91.4244% 0.00918 78.28);
-  --dipsy-color-hover: oklch(97.5% 0.005 183);
+  --dipsy-color-hover: oklch(21.9569% 0.00360 164.71 / 0.06);
   --dipsy-color-selected: oklch(95.0072% 0.01094 182.87);
   --dipsy-color-disabled: oklch(21.9569% 0.00360 164.71 / 0.30);
   --dipsy-shadow-raised: 0 1px 2px oklch(21.9569% 0.00360 164.71 / 0.04), 0 4px 16px -8px oklch(21.9569% 0.00360 164.71 / 0.08);
@@ -345,8 +345,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   --dipsy-intent-action-secondary-light: oklch(96.1577% 0.00574 84.57);
   --dipsy-intent-action-secondary-main: oklch(49.1619% 0.00685 153.64);
   --dipsy-intent-action-state-disabled: oklch(21.9569% 0.00360 164.71 / 0.30);
-  --dipsy-intent-action-state-focus: oklch(97.5% 0.005 183);
-  --dipsy-intent-action-state-hover: oklch(97.5% 0.005 183);
+  --dipsy-intent-action-state-focus: oklch(21.9569% 0.00360 164.71 / 0.06);
+  --dipsy-intent-action-state-hover: oklch(21.9569% 0.00360 164.71 / 0.06);
+  --dipsy-intent-action-state-pressed: oklch(21.9569% 0.00360 164.71 / 0.09);
   --dipsy-intent-action-state-selected: oklch(95.0072% 0.01094 182.87);
   --dipsy-intent-action-state-selected-foreground: oklch(42.9123% 0.07160 186.90);
   --dipsy-intent-brand-contrast-text: oklch(100% 0 0);
@@ -438,7 +439,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   --dipsy-intent-surface-recency-newest-note: oklch(97.5078% 0.00546 183.03);
   --dipsy-intent-surface-recency-older-fill: oklch(94.4020% 0.00743 80.72);
   --dipsy-intent-surface-recency-older-ink: oklch(31.6089% 0.00764 153.46);
-  --dipsy-intent-surface-recency-older-note: oklch(49.1619% 0.00685 153.64);
+  --dipsy-intent-surface-recency-older-note: oklch(48.0000% 0.00685 153.64);
   --dipsy-intent-surface-recency-recent-fill: oklch(90.2158% 0.02295 183.13);
   --dipsy-intent-surface-recency-recent-ink: oklch(22.2990% 0.02431 186.42);
   --dipsy-intent-surface-recency-recent-note: oklch(42.9123% 0.07160 186.90);
@@ -475,7 +476,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     --dipsy-color-error: oklch(66.9287% 0.15857 22.35);
     --dipsy-color-info: oklch(67.9613% 0.11788 210.83);
     --dipsy-color-divider: oklch(34.9609% 0.01582 156.31);
-    --dipsy-color-hover: oklch(27.5% 0.010 183);
+    --dipsy-color-hover: oklch(96.7794% 0.00449 134.85 / 0.07);
     --dipsy-color-selected: oklch(30.4536% 0.03004 181.98);
     --dipsy-color-disabled: oklch(100.0000% 0.00000 0.00 / 0.30);
     --dipsy-shadow-raised: 0 1px 2px oklch(0.0000% 0.00000 0.00 / 0.40);
@@ -491,8 +492,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     --dipsy-intent-action-secondary-light: oklch(96.7794% 0.00449 134.85);
     --dipsy-intent-action-secondary-main: oklch(81.7817% 0.01289 156.94);
     --dipsy-intent-action-state-disabled: oklch(100.0000% 0.00000 0.00 / 0.30);
-    --dipsy-intent-action-state-focus: oklch(27.5% 0.010 183);
-    --dipsy-intent-action-state-hover: oklch(27.5% 0.010 183);
+    --dipsy-intent-action-state-focus: oklch(96.7794% 0.00449 134.85 / 0.07);
+    --dipsy-intent-action-state-hover: oklch(96.7794% 0.00449 134.85 / 0.07);
+    --dipsy-intent-action-state-pressed: oklch(96.7794% 0.00449 134.85 / 0.12);
     --dipsy-intent-action-state-selected: oklch(30.4536% 0.03004 181.98);
     --dipsy-intent-action-state-selected-foreground: oklch(84.5666% 0.04732 182.84);
     --dipsy-intent-brand-contrast-text: oklch(0% 0 0 / 0.87);
@@ -591,7 +593,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     --dipsy-intent-surface-rim: linear-gradient(180deg, oklch(100.0000% 0.00000 0.00 / 0.09), oklch(100.0000% 0.00000 0.00 / 0.02) 48%, oklch(100.0000% 0.00000 0.00 / 0.00));
     --dipsy-intent-surface-scrollbar-thumb: oklch(71.2460% 0.01862 158.93);
     --dipsy-intent-surface-segment-elevation: 0 1px 2px oklch(0.0000% 0.00000 0.00 / 0.40);
-    --dipsy-intent-surface-segment-selected: oklch(24.1875% 0.00825 169.61);
+    --dipsy-intent-surface-segment-selected: oklch(36.0000% 0.01000 166.00);
     --dipsy-intent-surface-segment-track: oklch(20.3962% 0.00728 164.17);
     --dipsy-intent-surface-subtle: oklch(28.2061% 0.01007 164.17);
     --dipsy-intent-surface-tooltip-fill: oklch(34.9609% 0.01582 156.31 / 0.92);
@@ -765,30 +767,8 @@ section::before, .panel::before {
   content: "";
   transform: rotate(45deg);
 }
-.menu-row:hover:not(:disabled) { background: var(--dipsy-color-hover); }
-.menu-row:active:not(:disabled) { background: var(--dipsy-color-selected); transform: none; }
+.menu-row:active:not(:disabled) { transform: none; }
 
-.back-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  width: auto;
-  min-height: 32px;
-  margin: 0 0 6px -8px;
-  padding: 4px 10px 4px 12px;
-  border-radius: var(--dipsy-radius-compact);
-  color: var(--dipsy-color-primary);
-  background: transparent;
-}
-.back-button::before {
-  width: 7px;
-  height: 7px;
-  border-bottom: 1.5px solid currentColor;
-  border-left: 1.5px solid currentColor;
-  content: "";
-  transform: rotate(45deg);
-}
-.back-button:hover:not(:disabled) { background: var(--dipsy-color-hover); }
 .subview > h2 { margin: 0 2px 12px; font-size: 16px; }
 .actions:not(:has(> :not(.hidden))) { display: none; }
 [tabindex="-1"]:focus { outline: none; }
@@ -809,7 +789,9 @@ section::before, .panel::before {
   align-items: start;
   padding: 7px 0;
 }
-.check-row input { margin-top: 3px; accent-color: var(--dipsy-color-primary); }
+.check-row input { margin-top: 3px; border-radius: 2px; accent-color: var(--dipsy-color-primary); }
+.check-row input:hover:not(:disabled, [aria-disabled="true"]) { box-shadow: 0 0 0 4px var(--dipsy-color-hover); }
+.check-row input:active:not(:disabled, [aria-disabled="true"]) { box-shadow: 0 0 0 4px var(--dipsy-intent-action-state-pressed); }
 
 .choice > h2 { font-size: var(--dipsy-static-popup-heading-size); line-height: 1.4; }
 .lead { margin-bottom: 10px; color: var(--dipsy-color-text); }
@@ -843,20 +825,25 @@ button {
   cursor: pointer;
   transition: background-color var(--dipsy-motion-fast) var(--dipsy-easing-standard), transform var(--dipsy-motion-fast) var(--dipsy-easing-standard);
 }
+/* button-states:start */
+/* Pointed at or pressed, a button takes its accent one step and lays a tint over any other fill. The tint of a pressed one is stronger. */
+button, .button { --accent: var(--dipsy-color-primary); --pointed: var(--dipsy-color-hover); }
+:is(button, .button):is(:hover, :active):not(:disabled) { --accent: var(--dipsy-intent-action-state-selected-foreground); background-image: linear-gradient(var(--pointed) 0 0); }
+:is(button, .button):active:not(:disabled) { background-image: linear-gradient(var(--dipsy-intent-action-state-pressed) 0 0); }
+/* button-states:end */
 button:active:not(:disabled) { transform: scale(var(--dipsy-press-scale)); }
 button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible {
   outline: var(--dipsy-focus-width) solid var(--dipsy-color-primary);
   outline-offset: var(--dipsy-focus-offset);
 }
 button:disabled { cursor: not-allowed; opacity: 1; color: var(--dipsy-color-text-disabled); background: var(--dipsy-color-surface-subtle); border-color: var(--dipsy-color-divider); }
-.primary { color: var(--dipsy-color-on-primary); background: var(--dipsy-color-primary); }
-.primary:hover:not(:disabled) { background: var(--dipsy-intent-action-primary-dark); }
+/* The step of a solid accent already shows the pointer. */
+.primary { --pointed: transparent; color: var(--dipsy-color-on-primary); background-color: var(--accent); }
 .secondary {
   color: var(--dipsy-intent-action-state-selected-foreground);
   border-color: var(--dipsy-intent-surface-trust-border);
   background: transparent;
 }
-.secondary:hover:not(:disabled), .text-button:hover:not(:disabled) { background: var(--dipsy-color-hover); }
 .secondary.outlined:not(:disabled), .danger.outlined:not(:disabled) { border-color: var(--dipsy-intent-surface-control-border); }
 /* Bordered controls draw the focus ring over their border. */
 .secondary.outlined:focus-visible, .danger.outlined:focus-visible { outline-offset: calc(-1 * var(--dipsy-border-thin)); }
@@ -865,14 +852,14 @@ button:disabled { cursor: not-allowed; opacity: 1; color: var(--dipsy-color-text
   border-color: var(--dipsy-intent-surface-feedback-error-border);
   background: transparent;
 }
-.danger:hover:not(:disabled) { background: var(--dipsy-intent-surface-feedback-error-fill); }
+.danger:is(:hover, :active):not(:disabled) { color: light-dark(var(--dipsy-intent-feedback-error-dark), var(--dipsy-intent-feedback-error-light)); }
 .text-button {
   width: auto;
   min-height: 32px;
   margin: 0;
   padding: 4px 8px;
   border-radius: var(--dipsy-radius-compact);
-  color: var(--dipsy-color-primary);
+  color: var(--accent);
   background: transparent;
 }
 .hidden { display: none !important; }
@@ -894,6 +881,8 @@ footer {
   font-size: var(--dipsy-static-caption-size);
 }
 a { color: var(--dipsy-color-primary); }
+a[href]:hover { text-decoration-thickness: 2px; }
+a[href]:active { color: var(--dipsy-intent-action-state-selected-foreground); }
 footer a[aria-disabled="true"] { color: var(--dipsy-color-text-muted); text-decoration: none; cursor: default; }
 
 @media (max-width: 370px) {
@@ -926,12 +915,6 @@ main:has(#mode-choice:not(.hidden)) .journey-card {
   border-color: var(--dipsy-color-divider);
   box-shadow: none;
 }
-main:has(#mode-choice:not(.hidden)) #journey-primary:not(:disabled) {
-  background: transparent;
-  color: var(--dipsy-color-primary);
-  border-color: var(--dipsy-intent-surface-trust-border);
-}
-main:has(#mode-choice:not(.hidden)) #journey-primary:hover:not(:disabled) { background: var(--dipsy-color-hover); }
 
 /* The task heading carries home status once. Details keep their separate status readout. */
 #journey-badge:empty, #journey-body:empty { display: none; }

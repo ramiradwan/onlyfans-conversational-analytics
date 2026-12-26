@@ -24,8 +24,14 @@ describe('static surface font delivery', () => {
     const source = read('frontend/src/index.css');
     for (const [face] of source.matchAll(/@font-face\s*\{[^}]*\}/g)) expect(fonts).toContain(face);
   });
-  it.each(staticTokenConsumers)('embeds the generated local fonts in %s', (file) => {
+  it.each(staticTokenConsumers)('embeds the generated local fonts and the shared button states in %s', (file) => {
     expect(replaceStaticTokenBlock(read(file), fonts, 'static-fonts')).toBe(read(file));
+    expect(replaceStaticTokenBlock(read(file), read('frontend/src/theme/button-states.css'), 'button-states')).toBe(read(file));
+  });
+  it('leaves pointed at and pressed to the theme in the stylesheets that lint does not read', () => {
+    const sheets = fs.readdirSync(path.join(root, 'frontend/src'), { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.css') && !file.startsWith('theme'));
+    expect(sheets.length).toBeGreaterThan(0);
+    for (const file of sheets) expect(read(path.join('frontend/src', file)), file).not.toMatch(/:(hover|active)\b/);
   });
   it('ships only the pinned latin WOFF2 faces and their redistribution notices', () => {
     const urls = [...fonts.matchAll(/url\(([^)]+)\)/g)].map((match) => match[1]);

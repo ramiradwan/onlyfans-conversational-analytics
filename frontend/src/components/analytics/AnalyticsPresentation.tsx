@@ -17,7 +17,7 @@ import {
 } from '../../analytics';
 import { labels } from '../../analytics/findingsCopy';
 import { useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
-import { componentTokens, layoutTokens } from '../../theme';
+import { componentTokens, layoutTokens, ringRoom } from '../../theme';
 import { appear } from '../../theme/presentationMotion';
 import { ReservedRegion } from '../ui/ReservedRegion';
 
@@ -133,17 +133,19 @@ export function AnalyticsPresentation({
 
   return (
     <Root data-scroll-container sx={widenReport ? theme => ({
+      ...ringRoom,
       // Take back the shell gutters only where the rail and gutters constrain the 840px report.
       '@media (min-width: 912px) and (max-width: 967px)': {
         '--recurring-report-gutter': theme.spacing(3),
         marginInline: 'calc(0px - var(--recurring-report-gutter))',
+        paddingInline: 0,
         // The narrowest desktop shell has 848px after the rail. Use the existing
         // themed thumb and reserve 8px for a classic Chromium scrollbar.
         scrollbarColor: 'auto',
         scrollbarWidth: 'auto',
         '&::-webkit-scrollbar': { width: '8px' },
       },
-    }) : undefined}>
+    }) : ringRoom}>
       <Stack
         data-visual="analytics-frame"
         spacing={2.5}
