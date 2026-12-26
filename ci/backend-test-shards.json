@@ -441,6 +441,7 @@
     "tests/test_recurring_report_route.py": 2,
     "tests/test_redemption_journal_workspace.py": 4,
     "tests/test_registered_continuation_context.py": 4,
+    "tests/test_removal_clean_up.py": 3,
     "tests/test_reply_source_selection.py": 4,
     "tests/test_report_erasure_owner.py": 4,
     "tests/test_report_maintenance.py": 4,

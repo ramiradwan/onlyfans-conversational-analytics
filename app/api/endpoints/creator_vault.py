@@ -185,7 +185,7 @@ async def _finish_deletion(
         reconcile_findings=reconcile_findings_erasure,
         request_rebuild=lambda account: request_rebuild_from_worker(account, loop),
     )
-    operation = await service.finish(account_id, operation_id)
+    operation = (await service.finish(account_id, operation_id)).operation
     if operation is None and operation_id is not None:
         raise RuntimeError("managed deletion operation disappeared")
     return operation

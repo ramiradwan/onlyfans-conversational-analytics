@@ -451,6 +451,7 @@
     "tests/test_release_qualification_v203.py": 4,
     "tests/test_release_signing.py": 8,
     "tests/test_release_workflow_invocation.py": 6,
+    "tests/test_removal_clean_up.py": 7,
     "tests/test_reply_source_selection.py": 4,
     "tests/test_report_erasure_owner.py": 8,
     "tests/test_report_maintenance.py": 8,
@@ -691,12 +692,11 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "18a22f6342048c6ae5c303a23f409e98d178935f0532a6cb7101e83b9ba3ba60",
+    "inventory_sha256": "0b7fd771100bab53a0a0d189198f32c71e1aff68ee946f1c02b64a7aae77dfb9",
     "changes": {
       "full": {
         "added": [
-          "tests/test_loop_writes.py",
-          "tests/test_store_writer.py"
+          "tests/test_removal_clean_up.py"
         ],
         "removed": [],
         "modeled_load": {
@@ -706,7 +706,7 @@
           "4": 2215,
           "5": 1304,
           "6": 1372,
-          "7": 997,
+          "7": 1004,
           "8": 1376
         }
       },
@@ -717,7 +717,7 @@
           "1": 417,
           "2": 484,
           "3": 539,
-          "4": 640,
+          "4": 641,
           "5": 629,
           "6": 628
         }
@@ -727,7 +727,7 @@
         "removed": [],
         "modeled_load": {
           "1": 442,
-          "2": 493
+          "2": 496
         }
       }
     },

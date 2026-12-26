@@ -347,7 +347,7 @@ def reconcile_findings_erasure(
         )
     # The rows of removed messages are removed by a thread of their own.
     if receipt is not None and runtime.message_analysis is not None and not runtime.message_analysis.follows(
-            account_id, 0 if deadline is None else deadline - time.monotonic()):
+            account_id, target_revision, 0 if deadline is None else deadline - time.monotonic()):
         return None
     return receipt
 

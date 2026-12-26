@@ -159,8 +159,9 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
     async def project(account_id):
         pass
 
-    def erase(account_id, revision, *, startup=False, **kwargs):
-        if startup and account_id == "busy":
+    def erase(account_id, revision, **kwargs):
+        # Neither the passes of the start nor the one that follows them at once can finish it.
+        if account_id == "busy" and len(passes) <= retention_maintenance.STARTUP_DELETION_PASSES:
             raise ValueError("nlp_erasure_source_changed")
         return {
             "account_ref": account_ref(account_id), "target_revision": revision,
@@ -175,21 +176,22 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
     ))
     monkeypatch.setattr(runtime, "reconcile_findings_erasure", erase)
     monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
-    periodic_pass = asyncio.Event()
+    passes, periodic_pass = [], asyncio.Event()
     run_pending = DerivedDeletionService.run_pending
 
-    async def observe_periodic_pass(service, *, startup_cancel=None):
-        result = await run_pending(service, startup_cancel=startup_cancel)
-        if startup_cancel is None:
+    async def observe_pass(service, *, startup_cancel=None):
+        passes.append(await run_pending(service, startup_cancel=startup_cancel))
+        if passes[-1]:
             periodic_pass.set()
-        return result
+        return passes[-1]
 
-    monkeypatch.setattr(DerivedDeletionService, "run_pending", observe_periodic_pass)
+    monkeypatch.setattr(DerivedDeletionService, "run_pending", observe_pass)
     stopped = asyncio.Event()
     await retention_maintenance.start_default_retention_maintenance(startup_cancel=stopped.is_set)
     try:
         await asyncio.wait_for(periodic_pass.wait(), 10)
         assert not operations.fenced_accounts(), "periodic erasure did not finish startup work"
+        assert passes == [False] * (retention_maintenance.STARTUP_DELETION_PASSES + 1) + [True]
     finally:
         stopped.set()
         assert await retention_maintenance.shutdown_default_retention_maintenance()
