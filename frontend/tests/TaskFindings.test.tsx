@@ -1190,7 +1190,7 @@ describe('TaskFindings', () => {
 function realtimeInbox() {
   const transport = createBridgeTransportStore();
   const account = context().creatorAccountId;
-  const session = { creator_account_id: account, connection_id: 'first', bridge_session_id: 'session',
+  const session = { creator_account_id: account, binding: 'scope', connection_id: 'first', bridge_session_id: 'session',
     negotiated_protocol_version: '2' as const, server_version: 'example' };
   const time = '2026-09-20T12:00:00Z';
   function snapshot(revision = 7) {
@@ -1210,8 +1210,11 @@ function realtimeInbox() {
   } };
 }
 
-it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results with a %s snapshot and delayed publication', async mode => {
+it.each(['changed', 'matching', 'expired', 'delta', 'removed'])('rechecks retained results with a %s snapshot and delayed publication', async mode => {
   const { transport, handshake, snapshot } = realtimeInbox();
+  const stop = startReadiness(vi.fn(), 'scope');
+  const state = { binding: 'scope', inbox: 'ready' as const, findings: 'ready' as const, analytics: 'ready' as const };
+  acceptReadiness({ ...state, removals: 0 });
   const readPublication = vi.fn().mockResolvedValueOnce(identity).mockImplementation(() => new Promise(() => {}));
   const analytics = createAnalyticsStore({ source: transport, fetchUpdate: async () => analyticsUpdateFixture(),
     readPublication });
@@ -1251,8 +1254,11 @@ it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results 
       expect(readPublication).toHaveBeenCalledTimes(1);
     }
     const expired = mode === 'expired' || mode === 'delta';
-    act(() => { if (expired) vi.advanceTimersByTime(3000); else snapshot(mode === 'changed' ? 8 : 7); });
-    if (mode === 'matching') {
+    act(() => {
+      if (mode === 'removed') acceptReadiness({ ...state, removals: 1, removed_since: 1 });
+      if (expired) vi.advanceTimersByTime(3000); else snapshot(mode === 'matching' ? 7 : 8);
+    });
+    if (mode !== 'removed') {
       expect(table.isConnected).toBe(true);
       expect(literalStore.getState().source).toBeTruthy();
       expect(screen.getByRole('dialog')).toBeTruthy();
@@ -1263,8 +1269,7 @@ it.each(['changed', 'matching', 'expired', 'delta'])('rechecks retained results 
       expect(literalStore.getState().result).toBeNull();
       expect(literalStore.getState().source).toBeNull();
     }
-    expect(readPublication).toHaveBeenCalledTimes(expired ? 1 : 2);
-  } finally { vi.useRealTimers(); act(() => analytics.getState().actions.deactivate()); }
+  } finally { vi.useRealTimers(); act(() => analytics.getState().actions.deactivate()); stop(); }
 });
 
 it('replaces an interrupted metrics refresh once after the matching realtime snapshot', async () => {
@@ -1290,8 +1295,8 @@ it('replaces an interrupted metrics refresh once after the matching realtime sna
   } finally { analytics.getState().actions.deactivate(); vi.useRealTimers(); }
 });
 
-it('keeps visible findings through reconnect grace and clears them on expiry', async () => {
-  const session = { creator_account_id: context().creatorAccountId, connection_id: 'first', bridge_session_id: 'session',
+it('keeps visible findings through reconnect grace and after it', async () => {
+  const session = { creator_account_id: context().creatorAccountId, binding: 'scope', connection_id: 'first', bridge_session_id: 'session',
     negotiated_protocol_version: '2' as const, server_version: 'example' };
   let state: ReturnType<typeof bridgeTransportStore.getState> = { ...context(), session };
   const listeners = new Set<() => void>();
@@ -1313,7 +1318,7 @@ it('keeps visible findings through reconnect grace and clears them on expiry', a
   try {
     await act(async () => { await analytics.getState().actions.activate(); });
     const table = await screen.findByRole('list', { name: 'Most common topics' });
-    const dropped = { ...state, session: null, connection: 'disconnected' as const, readModelState: 'degraded' as const,
+    const dropped = { ...state, connection: 'reconnecting' as const, readModelState: 'degraded' as const,
       reconnectGrace: { agent: state.agent, catchupFreshness: state.catchupFreshness } };
     publish(dropped);
     expect(table.isConnected).toBe(true);
@@ -1327,8 +1332,10 @@ it('keeps visible findings through reconnect grace and clears them on expiry', a
     expect(read).toHaveBeenCalledTimes(1);
     publish(dropped);
     publish({ ...dropped, reconnectGrace: undefined });
+    expect(table.isConnected).toBe(true);
+    expect(screen.queryByText('Checking insights…')).toBeNull();
+    publish({ ...dropped, session: null, creatorAccountId: null, connection: 'error' });
     expect(table.isConnected).toBe(false);
-    expect(screen.getByText('Checking insights…')).toBeTruthy();
   } finally { act(() => analytics.getState().actions.deactivate()); }
 });
 

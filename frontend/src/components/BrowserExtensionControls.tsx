@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { ReservedText, SettingRow } from './ui';
 
 import { captureRecovery, recoveryClass } from '../../shared-setup/recovery.js';
+import { useInterrupted } from '../hooks/useInterrupted';
 import type { BrowserSurfacePayload } from '../protocol';
 import { StartupStatus } from './ui/StartupStatus';
 import {
@@ -86,6 +87,7 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   const [notice, setNotice] = useState<Notice>(null);
   const operation = useRef<AbortController | null>(null);
   const controlAvailable = browser !== null;
+  const interrupted = useInterrupted();
 
   useEffect(() => () => operation.current?.abort(), []);
 
@@ -127,7 +129,7 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   };
   // Each control has its own key, so a different control replaces the previous one instead of reshaping it.
   const openInExtension = (step: BrowserDestination, label: string, reserve?: readonly string[]) => (controlAvailable && canManage ? (
-    <Button key={step} onClick={() => void open(step)} size="small" variant="outlined">
+    <Button key={step} disabled={interrupted} onClick={() => void open(step)} size="small" variant="outlined">
       {reserve ? <ReservedText reserve={reserve} text={label} /> : label}
     </Button>
   ) : undefined);
@@ -162,13 +164,13 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
           : localReviewPending ? 'Preparing browser review.' : null;
     if (compact) return feedbackText || progress || !canReview
       ? <Box role="status" sx={{ py: 0.75 }}>{feedbackText ?? progress ?? 'Turn it on in the extension.'}</Box>
-      : <Button size="small" onClick={() => void open('setup')}>Review in browser</Button>;
+      : <Button size="small" disabled={interrupted} onClick={() => void open('setup')}>Review in browser</Button>;
     return <Box sx={{ maxWidth: 760 }} data-journey-state="desktop.message_collection_review">
       <OnboardingCard title={title} body={description} spot={<OnboardingSpot icon="extension" />}
         actions={<OnboardingAction>
-          {reviewNeeded && canReview && !waiting && <Button onClick={() => void open('setup')} variant="contained">Review in browser</Button>}
+          {reviewNeeded && canReview && !waiting && <Button disabled={interrupted} onClick={() => void open('setup')} variant="contained">Review in browser</Button>}
           {continuationPaused && canResume && !waiting && <Button onClick={() => void setCapture('resume')}
-            disabled={captureBlocked} variant="contained">
+            disabled={captureBlocked || interrupted} variant="contained">
             {pending?.status === 'waiting' && pending.action === 'resume' ? 'Resuming…' : 'Resume collecting'}</Button>}
         </OnboardingAction>}
         status={(progress || feedbackText) && <Box sx={{ mt: 2 }}>
@@ -197,7 +199,7 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
     <Switch
       key="capture"
       checked={collecting}
-      disabled={!canManage || captureAction === null || captureBlocked}
+      disabled={!canManage || captureAction === null || captureBlocked || interrupted}
       onChange={() => { if (captureAction !== null) void setCapture(captureAction); }}
       slotProps={{ input: { 'aria-label': 'Collect new messages' } }}
     />

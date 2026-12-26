@@ -56,7 +56,7 @@ const bridgeCapability = literal(
   'message.page',
   'state.catchup_freshness',
   'companion.checkpoint',
-  'bridge.lifetime', 'startup.ready', 'inbox.search', 'inbox.window', 'analytics.heads', 'report.progress', 'model.progress', 'storage.heads', 'text_analysis.heads',
+  'bridge.lifetime', 'session.remaining', 'startup.ready', 'inbox.search', 'inbox.window', 'analytics.heads', 'report.progress', 'model.progress', 'storage.heads', 'text_analysis.heads',
 );
 
 const healthSummary = object({
@@ -209,7 +209,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     creator_account_id: nonEmptyString,
     negotiated_protocol_version: literal('2'),
     server_version: nonEmptyString,
-  }, { binding: nonEmptyString, heartbeat_interval_seconds: integer(1, 300) }),
+  }, { binding: nonEmptyString, heartbeat_interval_seconds: integer(1, 300), session_remaining_seconds: integer(0) }),
   'bridge.heartbeat': object({}),
   'agent.heartbeat': object({
     connection_id: uuid,

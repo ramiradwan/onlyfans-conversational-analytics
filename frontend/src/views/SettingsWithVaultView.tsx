@@ -189,7 +189,7 @@ export default function SettingsWithVaultView({
     return () => root.removeEventListener('scroll', updateFromScroll);
   }, []);
 
-  const agent = transport.connection === 'connected' && transport.agent?.creator_account_id === transport.creatorAccountId
+  const agent = transport.agent?.creator_account_id === transport.creatorAccountId
     ? transport.agent : null;
   const extensionSummary = browserSummary(extensionConnection(agent), agent?.browser ?? null);
 
@@ -348,7 +348,7 @@ export default function SettingsWithVaultView({
                 </Box>
                 <Box id="message-history" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
                   <ReservedSection grow id="settings-history" size={{ xs: 0, sm: 0 }} title="Message history" label="Loading…">
-                    <SettingsView key={transport.sessionRevision}
+                    <SettingsView key={transport.creatorAccountId}
                       api={historyApi}
                       browserApi={browserApi}
                       desktopApi={onboardingApi}
@@ -366,7 +366,7 @@ export default function SettingsWithVaultView({
               <SettingsSurface elevation={0}>
                 <Box id="full-analytics" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
                   <ReservedSection grow id="settings-activation" size={{ xs: 0, sm: 0 }} title="Full analytics" label="Loading…">
-                    <CommercialActivationControls key={transport.bindingRevision}
+                    <CommercialActivationControls key={transport.creatorAccountId}
                       api={activationApi}
                       onboarding={onboardingApi}
                       creatorAccountId={transport.creatorAccountId}
@@ -378,7 +378,7 @@ export default function SettingsWithVaultView({
                 <Box id="text-analysis" data-settings-section tabIndex={-1}
                   sx={{ ...sectionAnchorSx, ...(textAnalysisAvailable ? {} : { display: 'none' }) }}>
                   <ReservedSection grow id="settings-text-analysis" size={{ xs: 0, sm: 0 }} title="Text analysis" label="Loading…">
-                    <NlpDependencyControls key={transport.bindingRevision}
+                    <NlpDependencyControls key={transport.creatorAccountId}
                       api={nlpApi}
                       client={textAnalysisClient}
                       reissueApi={textAnalysisReissueApi}
@@ -398,7 +398,7 @@ export default function SettingsWithVaultView({
               <SettingsSurface elevation={0}>
                 <Box id="creator-vault" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
                   <ReservedSection grow id="settings-vault" size={{ xs: 0, sm: 0 }} title="Stored messages" label="Loading…">
-                    <CreatorVaultControls key={transport.sessionRevision} api={vaultApi} />
+                    <CreatorVaultControls key={transport.creatorAccountId} api={vaultApi} />
                   </ReservedSection>
                 </Box>
               </SettingsSurface>

@@ -55,11 +55,12 @@ import { websocketService } from '../services/websocketService';
 import { useAnalyticsStore } from '../store/analyticsStore';
 import {
   bridgeTransportStore,
+  isAway,
   type BridgeTransportStore,
   type BridgeTransportState,
 } from '../store/transportStore';
 import { componentTokens, effectTokens } from '../theme';
-import { collectionOn, messagesCurrent } from '../utils/dataReadiness';
+import { collectionOn } from '../utils/dataReadiness';
 import {
   extensionConnection,
   protocolErrorText,
@@ -198,13 +199,12 @@ type OperatorInboxState = Omit<
     | 'conversations'
     | 'window'
     | 'coverage'
-    | 'liveFreshness'
     | 'messagePages'
+    | 'messagesVerified'
     | 'presence'
     | 'projection'
     | 'protocolError'
     | 'readModelState'
-    | 'reconnectGrace'
     | 'removals'
     | 'session'
     | 'system'
@@ -404,7 +404,8 @@ function Inbox({
       const session = store.getState().session;
       let delay = 100;
       try {
-        while (!signal.aborted && store.getState().session === session) {
+        // Without a connection nothing is asked. The next snapshot starts the read again.
+        while (!signal.aborted && store.getState().session === session && !isAway(store.getState())) {
           if (mode === 'replace') lastReplacementAttemptKey.current = pageRecoveryKey;
           const current = store.getState();
           const prior = current.messagePages[conversationId];
@@ -488,7 +489,7 @@ function Inbox({
   };
 
   // Another conversation starts a new reading, and so does the way back to the list. A width only decides where the card stands.
-  const readingKey = JSON.stringify([account, (state.session ?? state.reconnectGrace?.session)?.bridge_session_id, activeConversationId]);
+  const readingKey = JSON.stringify([account, state.session?.bridge_session_id, activeConversationId]);
   const newReading = { key: readingKey, column: reserve, fan: false, seen: false, subject: null as string | null };
   const [layout, setLayout] = useState(newReading);
   const hasSubjects = Boolean(layout.column && account && activeConversationId);
@@ -640,7 +641,7 @@ function Inbox({
             } : undefined}>
             {(listOnly || !isNarrow) && (
               <ChatListPane
-                verified={messagesCurrent(state) && state.coverage.status === 'complete'}
+                verified={Boolean(state.messagesVerified) && state.coverage.status === 'complete'}
                 conversations={conversations}
                 removals={state.removals}
                 window={state.window}

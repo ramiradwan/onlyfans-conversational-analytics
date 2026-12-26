@@ -3,10 +3,14 @@ import { DesktopSetupClient, type DesktopInteractionOutcome, type DesktopState }
 import { authorityRecoveryOptions, authorityRecoveryView, type RecoveryAction } from '../../shared-setup/authority-recovery.js';
 import type { BrowserSurfacePayload, FullPresentationIntent } from '../protocol';
 
+/** A lost stream keeps its last answer on screen. Only a refusal takes it away. Commands still need `connected`. */
+export const answered = ({ connected, snapshot, error }: DesktopState) =>
+  connected || snapshot !== null && error !== 'session_unavailable' && error !== 'authorization_unavailable';
+
 /** Display only: current native/account-scoped readiness never admits a command. */
 export function selectAnalysisReadiness(value: DesktopState, creatorAccountId?: string | null) {
   const readiness = value.snapshot?.analysis_readiness;
-  if (!value.connected || !readiness || (creatorAccountId !== undefined
+  if (!answered(value) || !readiness || (creatorAccountId !== undefined
     && readiness.creator_account_id !== creatorAccountId)) {
     return { value: null, availability: 'unknown' as const, checking: value.snapshot === null && value.error === null };
   }
@@ -22,7 +26,7 @@ export function selectAnalysisReadiness(value: DesktopState, creatorAccountId?: 
 export function selectCollectionContinuation(desktop: DesktopState, creatorAccountId: string | null | undefined,
   browser: BrowserSurfacePayload | null, canManage: boolean) {
   const snapshot = desktop.snapshot;
-  const current = Boolean(canManage && creatorAccountId && browser && desktop.connected && snapshot?.local_ready
+  const current = Boolean(canManage && creatorAccountId && browser && answered(desktop) && snapshot?.local_ready
     && snapshot.analysis_readiness.availability === 'current'
     && snapshot.analysis_readiness.creator_account_id === creatorAccountId);
   const reviewOperation = current ? snapshot?.pending_operations.find(operation => operation.action === 'browser.access') : undefined;
@@ -47,7 +51,7 @@ export function selectFullPresentationIntent(desktop: DesktopState, creatorAccou
   const snapshot = desktop.snapshot;
   const intent = browser?.full_intent;
   if (!creatorAccountId || !intent || browser?.legal_review_required || browser?.capture === 'off'
-    || !desktop.connected || !snapshot?.local_ready || snapshot.journey_id !== intent.journey_id
+    || !answered(desktop) || !snapshot?.local_ready || snapshot.journey_id !== intent.journey_id
     || snapshot.analysis_readiness.availability !== 'current'
     || snapshot.analysis_readiness.creator_account_id !== creatorAccountId
     || snapshot.analysis_readiness.value?.commercial_authority !== 'required'
@@ -88,7 +92,7 @@ const browserFeedbackMessages = new Map([
 
 /** Use feedback only for the operation represented by this control. */
 export function selectBrowserFeedback(desktop: DesktopState, operationId: string | null | undefined) {
-  if (!desktop.connected || !operationId) return null;
+  if (!answered(desktop) || !operationId) return null;
   const operation = desktop.snapshot?.pending_operations.find(item => item.operation_id === operationId);
   if (!operation) return null;
   const failure = desktop.operationError;
@@ -157,7 +161,7 @@ export async function openDesktopBrowser(operationId: string) {
   return client.launchBrowser(true, operationId);
 }
 
-export function reconnectDesktopOnboarding() { connect(); }
+export function reconnectDesktopOnboarding() { if (listeners.size) connect(); }
 export async function reconcileDesktopOnboarding(action: DesktopAction) {
   if (!client || !state.connected || !state.snapshot) throw Error('session_unavailable');
   const pending = state.snapshot.pending_operations.find(value => value.action === action);

@@ -685,7 +685,7 @@ it.each(['recovers', 'stays offline', 'loses a second session before its snapsho
     const labels: string[] = [];
     const off = x.store.subscribe(() => labels.push(x.status()));
     x.sockets[0].drop();
-    expect(x.store.getState().session).toBeNull();
+    expect(x.store.getState().session).not.toBeNull();
     expect(x.status()).toBe('Reconnecting…');
     await vi.advanceTimersByTimeAsync(1000);
     if (outcome === 'starts again') {
@@ -715,7 +715,7 @@ it.each(['recovers', 'stays offline', 'loses a second session before its snapsho
           expect(x.status()).toBe('Catching up');
         }
         x.sockets[1].drop();
-        expect(x.store.getState().session).toBeNull();
+        expect(x.store.getState().session).not.toBeNull();
         await vi.advanceTimersByTimeAsync(1999);
         expect(x.store.getState().reconnectGrace).toBeDefined();
         expect(x.status()).toBe('Reconnecting…');

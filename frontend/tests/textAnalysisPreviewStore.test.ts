@@ -7,6 +7,8 @@ import outcomeFixture from '../../shared/nlp/application/v1/fixtures/preview-out
 import savedFixture from '../../shared/nlp/application/v1/fixtures/preview-saved.json';
 import prepareRecord from '../../shared/nlp/application/v1/fixtures/client-prepare-intent.json';
 import { parseSavedPreview, textAnalysisDigest, verifyPreviewOutcome, type ClientIntentRecord, type PreviewOutcome } from '../src/analytics/textAnalysisContract';
+import { startWith } from './programFixture';
+import { connectionLost } from '../src/services/startupReadiness';
 import { createTextAnalysisApi, TextAnalysisApiError, type TextAnalysisApi } from '../src/services/textAnalysisApi';
 import { createTextAnalysisClient } from '../src/services/textAnalysisClient';
 import { createTextAnalysisPreviewStore, type TextAnalysisPreviewStore } from '../src/store/textAnalysisPreviewStore';
@@ -144,6 +146,26 @@ describe('preview recovery and saved output state', () => {
       change === 'role' ? 'operator' : 'creator-ceo', 'example-account');
     release(); await work; expect(store.getState()).toMatchObject({ saved: null, source: null, sourceLoading: false });
   });
+});
+
+it.each([0, 1])('takes an open preview and its quote away with the first state after a lost connection only when it tells of a removal: %i', async removals => {
+  const stop = startWith({ removals: 0 });
+  try {
+    const { saved } = await fixture();
+    const { session, ...here } = context();
+    const bound = { ...here, session: { ...session, binding: 'scope' } };
+    store.actions.setContext(bound, 'creator-ceo', 'example-account');
+    await vi.waitFor(() => expect(store.getState().busy).toBe(false));
+    await store.actions.openSaved(saved.output.contribution_id);
+    await store.actions.openSource(saved.output.summaries[1].evidence[0].reference);
+    const { source } = store.getState();
+    expect(source).toBeTruthy();
+    connectionLost();
+    store.actions.setContext({ ...bound, connection: 'reconnecting' }, 'creator-ceo', 'example-account');
+    expect(store.getState()).toMatchObject({ saved, source });
+    stop.push({ removals });
+    expect(store.getState()).toMatchObject(removals ? { saved: null, source: null } : { saved, source });
+  } finally { stop(); }
 });
 
 it('lets the reader reopen a preview quote after the local time limit', async () => {

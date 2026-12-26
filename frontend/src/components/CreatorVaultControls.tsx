@@ -31,7 +31,7 @@ import {
   type CreatorVaultExportDocument,
   type CreatorVaultStatus,
 } from '../services/creatorVaultApi';
-import { bridgeTransportStore } from '../store/transportStore';
+import { bridgeTransportStore, isAway, isInterrupted } from '../store/transportStore';
 
 export type CreatorVaultDownload = (document: CreatorVaultExportDocument) => void;
 
@@ -89,14 +89,20 @@ export function CreatorVaultControls({
 
   const transport = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
   const live = Boolean(transport.session?.binding);
+  const away = isAway(transport);
+  const interrupted = isInterrupted(transport);
   const scope = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
-    const controller = scope.current = new AbortController();
-    setStatus(null); setBusy(false); setNotice(null); setError(null);
+    setStatus(null); setNotice(null); setError(null);
     if (!isCreator) setLoading(false);
     setConfirmOpen(false); setEditingArchive(false);
+  }, [api, isCreator, transport.creatorAccountId]);
+  // The answer to a command is lost with the connection. The next read tells what became of it.
+  useLayoutEffect(() => {
+    const controller = scope.current = new AbortController();
+    setBusy(false);
     return () => { controller.abort(); download.current?.abort(); };
-  }, [api, isCreator, transport.session, transport.creatorAccountId]);
+  }, [api, isCreator, transport.creatorAccountId, away]);
   useSettingsRead(bridgeTransportStore, 'vault', api, isCreator, live && busy, async signal => {
     try {
       const next = await api.get(signal);
@@ -191,6 +197,7 @@ export function CreatorVaultControls({
     );
   }
 
+  const waiting = busy || interrupted;
   const days = Number.parseInt(finiteDays, 10);
   const finiteValid = days >= SHORTEST_DAYS;
   const indefiniteAvailable = status?.capabilities.indefinite_retention === true;
@@ -226,7 +233,7 @@ export function CreatorVaultControls({
                 // Either change asks first, so the switch moves only once the dialog is confirmed.
                 <Switch
                   checked={Boolean(status?.policy.enabled)}
-                  disabled={busy || !status || Boolean(status.deletion_operation)}
+                  disabled={waiting || !status || Boolean(status.deletion_operation)}
                   onChange={() => {
                     if (status?.policy.enabled) { setPending({ kind: 'disable' }); setConfirmOpen(true); }
                     else setEditingArchive(true);
@@ -242,7 +249,7 @@ export function CreatorVaultControls({
             <SettingRow
               action={(
                 <Button
-                  disabled={busy || !status?.capabilities.export || Boolean(status.deletion_operation)}
+                  disabled={waiting || !status?.capabilities.export || Boolean(status.deletion_operation)}
                   onClick={() => void exportVault()}
                   size="small"
                   variant="outlined"
@@ -259,7 +266,7 @@ export function CreatorVaultControls({
                 <Button
                   aria-haspopup="dialog"
                   color="error"
-                  disabled={busy || !status || Boolean(status.deletion_operation)}
+                  disabled={waiting || !status || Boolean(status.deletion_operation)}
                   onClick={() => { setPending({ kind: 'delete_all' }); setConfirmOpen(true); }}
                   size="small"
                 >
@@ -316,7 +323,7 @@ export function CreatorVaultControls({
         <DialogActions>
           <Button disabled={busy} onClick={closeArchive}>Cancel</Button>
           <Button
-            disabled={busy || (keepChoice === 'finite' && !finiteValid)}
+            disabled={waiting || (keepChoice === 'finite' && !finiteValid)}
             onClick={() => void run(keepChoice === 'finite'
               ? { action: 'enable_finite', finite_horizon_days: days }
               : { action: 'enable_indefinite' })}
@@ -340,7 +347,7 @@ export function CreatorVaultControls({
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setConfirmOpen(false)}>Cancel</Button>
-          <Button color="error" onClick={confirm} variant="contained">
+          <Button color="error" disabled={interrupted} onClick={confirm} variant="contained">
             {pending?.kind === 'delete_all' ? 'Delete all' : 'Turn off'}
           </Button>
         </DialogActions>

@@ -25,7 +25,6 @@ const inboxReady = () => (readiness()?.inbox ?? 'ready') === 'ready';
 const interrupted = () => inboxReady() && connectionGrace.getSnapshot() === 'interrupted';
 
 function appBarFreshness(state: Readonly<BridgeTransportState>): FreshnessPresentation {
-  const startup = readiness();
   const check = state.catchupFreshness;
   const input = { freshness: check?.status === 'current' && !messagesCurrent(state) || check?.reason === 'extension_offline'
     ? null : check, bridge: state.connection, interrupted: interrupted(),
@@ -34,8 +33,7 @@ function appBarFreshness(state: Readonly<BridgeTransportState>): FreshnessPresen
   if (state.protocolError?.fatal) return { label: 'Action needed', title: 'Action needed', sentence: protocolErrorText(state.protocolError),
     icon: 'dot', tone: 'error' };
   // The page itself says what a first start waits for. A connection that was lost on the way has a status.
-  if (state.viewRevision === null && (state.connection === 'handshaking'
-    || state.connection === 'connecting' && (!startup || startup.inbox === 'checking'))) return noStatus;
+  if (state.viewRevision === null && (state.connection === 'handshaking' || state.connection === 'connecting')) return noStatus;
   // A saved catch-up result describes past observation. Current, account-
   // matched collection restrictions take precedence over a settled result.
   const agent = state.agent;

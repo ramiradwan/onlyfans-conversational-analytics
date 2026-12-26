@@ -1171,6 +1171,10 @@ test('a new status in the Dashboard rows moves nothing beside it', async () => {
     }));
     const before = await places();
     await page.evaluate(() => window.__workspaceFixture.disconnected());
+    await page.getByRole('button', { name: /^Status: Reconnecting/ }).waitFor();
+    assert.equal(await row.getByText('Catching up', { exact: true }).count(), 1, 'A lost connection must not take the status away');
+    assert.deepEqual(await places(), before);
+    await page.evaluate(() => { const fixture = window.__workspaceFixture; fixture.agent({ ...fixture.agentSample(), status: 'disconnected' }); });
     await row.getByText('Catching up', { exact: true }).waitFor({ state: 'detached' });
     assert.deepEqual(await places(), before);
   } finally { await page.close(); }

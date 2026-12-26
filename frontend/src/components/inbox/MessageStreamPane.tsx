@@ -370,8 +370,9 @@ export function MessageStreamPane({
       <LiveStatus aria-atomic="true" aria-live="polite" role="status">
         {loadingHistory
           ? 'Loading message history.'
+          // Without messages, the failure in their place is announced.
           : messageState?.status === 'error'
-            ? 'Message history is unavailable.'
+            ? messages.length > 0 ? 'Message history is unavailable.' : ''
             : markedMessage && !outdated
               ? `Showing the message from ${formatMessageDateHeading(markedMessage.sent_at)}.`
               : ''}

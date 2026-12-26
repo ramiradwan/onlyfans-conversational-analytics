@@ -1,5 +1,6 @@
 import { vi } from 'vitest';
 
+import agentFrame from '../../shared/fixtures/protocol/v2/agent.state.json';
 import snapshotFrame from '../../shared/fixtures/protocol/v2/state.snapshot.json';
 import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
 
@@ -52,6 +53,10 @@ export function programFixture(account: string, binding: string, stores: Stores)
     listing: {} as Partial<typeof snapshotFrame.payload>,
     /** Whether the program can be reached, and whether it answers an attempt without `answer()`. */
     running: true, answers: true,
+    /** How many seconds the sign-in lasts from now, if the program says so. */
+    remaining: undefined as number | undefined,
+    /** Whether the extension is connected, which the program then says after its first answers. */
+    extension: false,
     publications: undefined as { metrics: string; findings: string } | undefined,
     /** The markers of what the page reads of the settings and of text analysis, which the program knows once the inbox is open. */
     storage: { history: 'fixture', vault: null, text_analysis: 'fixture' } as { history: string; vault: string | null; text_analysis?: string },
@@ -81,8 +86,10 @@ export function programFixture(account: string, binding: string, stores: Stores)
       socket.readyState = 1;
       socket.onopen?.();
       program.receive('bridge.session', { binding, creator_account_id: account, connection_id: crypto.randomUUID(),
-        bridge_session_id: program.sent()[0].payload.bridge_session_id, negotiated_protocol_version: '2', server_version: 'example' });
+        bridge_session_id: program.sent()[0].payload.bridge_session_id, negotiated_protocol_version: '2', server_version: 'example',
+        ...(program.remaining !== undefined && { session_remaining_seconds: program.remaining }) });
       program.push();
+      if (program.extension) program.receive('agent.state', { ...agentFrame.payload, creator_account_id: account });
     },
     removals() {
       const { removals, removed, removed_since = removed ? 0 : removals } = program.stores;

@@ -1,14 +1,15 @@
 import AutoModeOutlined from '@mui/icons-material/AutoModeOutlined';
 import { Button, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from '@mui/material';
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useStore } from 'zustand';
 
-import { Panel, ReservedText, SectionHeader, SessionHold, useReportedStatus, type SectionStatus } from './ui';
+import { Panel, ReservedText, SectionHeader, useReportedStatus, type SectionStatus } from './ui';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import { watchModel } from '../hooks/watchModel';
 import { StatusLine } from './ui/ReservedRegion';
 import { StartupStatus } from './ui/StartupStatus';
 import type { EnrollmentCommand } from '../analytics/textAnalysisContract';
+import type { BridgeSessionPayload } from '../protocol';
 import { nlpDependenciesApi, type NlpDependenciesApi, type NlpDependencyProfile } from '../services/nlpDependenciesApi';
 import type { TextAnalysisClient } from '../services/textAnalysisClient';
 import { createTextAnalysisExecutionStore, textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
@@ -49,24 +50,15 @@ export function TextAnalysisExecutionControls(props: TextAnalysisControlProps) {
   const transport = props.transport ?? bridgeTransportStore;
   const context = useSyncExternalStore(transport.subscribe, transport.getState, transport.getState);
   const role = useUserRole();
-  const binding = textAnalysisScopeKey(context, role, props.creatorAccountId);
-  // A reconnect starts a new session for the same account. The panel keeps its height until that session has
-  // read its state.
-  const identity = JSON.stringify([props.creatorAccountId, context.creatorAccountId, role]);
-  const [settledScope, setSettledScope] = useState<string | null>(null);
-  const settle = useCallback(() => setSettledScope(binding), [binding]);
-  return <SessionHold scope={binding} identity={identity} settled={settledScope === binding}>
-    <ExecutionSession key={binding} {...props} transport={transport} onSettled={settle} />
-  </SessionHold>;
+  return <ExecutionSession key={textAnalysisScopeKey(context, role, props.creatorAccountId)} {...props} transport={transport}
+    session={context.session} ready={textAnalysisScopeReady(context, role, props.creatorAccountId)} />;
 }
-function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDependenciesApi, transport = bridgeTransportStore, onStatus, onSettled, preferredProfile, modelPrepared,
-  onEnrollmentChange }: TextAnalysisControlProps & { onSettled?: () => void }) {
+function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDependenciesApi, transport = bridgeTransportStore, onStatus, preferredProfile, modelPrepared,
+  onEnrollmentChange, session, ready }: TextAnalysisControlProps & { session: BridgeSessionPayload | null; ready: boolean }) {
   const store = useMemo(() => createTextAnalysisExecutionStore(client), [client]);
   const state = useStore(store);
   const analytics = useStartupMessage('analytics');
   const startup = preferredProfile ? null : analytics;
-  const settled = Boolean(startup) || (!state.busy && (state.view !== null || state.status === 'error'));
-  useEffect(() => { if (settled) onSettled?.(); }, [settled, onSettled]);
   const [profiles, setProfiles] = useState<NlpDependencyProfile[]>([]);
   const [profile, setProfile] = useState('');
   const [review, setReview] = useState<EnrollmentCommand | null>(null);
@@ -89,7 +81,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
       if (active()) setProfiles(value.configured ? value.profiles.filter(approvedTextAnalysisProfile) : []);
     }).catch(() => { if (active()) setProfiles([]); });
     return () => controller.abort();
-  }, [creatorAccountId, dependenciesApi, transport, modelPrepared]);
+  }, [creatorAccountId, dependenciesApi, transport, modelPrepared, session]);
   const current = state.view?.current;
   const enrollment = current ? JSON.stringify([current.enrollment_id, current.state]) : null;
   const seen = useRef(enrollment);
@@ -138,8 +130,8 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
   };
   const options = enrolled && !blocked ? [
     ...choices.filter(item => item.profile_sha256 !== state.view?.profile?.profile_sha256)
-      .map(item => ({ label: 'Switch to ' + name(item), onSelect: () => open('replace', item) })),
-    { label: 'Turn off analysis', destructive: true, onSelect: () => open('retire') },
+      .map(item => ({ label: 'Switch to ' + name(item), disabled: !ready, onSelect: () => open('replace', item) })),
+    { label: 'Turn off analysis', destructive: true, disabled: !ready, onSelect: () => open('retire') },
   ] : [];
   const reviewPending = pending && (pending.state === 'absent' || pending.state === 'unretained')
     && pending.intent?.kind === 'enrollment_command' && !state.recoveryConflict && !state.recoveryOverflow && current;
@@ -165,20 +157,20 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
         tone={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'error' : 'secondary'} />}
       <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', minHeight: '2.5rem' }}>
         {pending ? <Typography component="span" variant="body2" data-journey-state="textanalysis.processing_recovery">
-          {reviewPending ? <Button size="small" variant="outlined" disabled={state.busy} onClick={() => {
+          {reviewPending ? <Button size="small" variant="outlined" disabled={state.busy || !ready} onClick={() => {
               if (pending.intent?.kind === 'enrollment_command') setReview(pending.intent.body);
             }}>Review change</Button> : 'Waiting for your last change.'}
         </Typography> : !current ? <Typography variant="body2">Waiting for account details.</Typography> : (enrolled
           ? current.state === 'paused'
-            ? <Button size="small" variant="outlined" disabled={blocked || !current.capsule_available} onClick={() => open('resume')}>Resume processing</Button>
-            : <Button size="small" variant="outlined" disabled={blocked} onClick={() => open('pause')}>Pause processing</Button>
+            ? <Button size="small" variant="outlined" disabled={blocked || !ready || !current.capsule_available} onClick={() => open('resume')}>Resume processing</Button>
+            : <Button size="small" variant="outlined" disabled={blocked || !ready} onClick={() => open('pause')}>Pause processing</Button>
           : <>
             {!preferredProfile && profiles.length > 1 && <TextField select size="small" label="Analysis" value={selected?.profile_sha256 ?? ''}
               onChange={event => { setProfile(event.target.value); setReview(null); }} sx={{ minWidth: 150 }}>
               {profiles.map(item => <MenuItem key={item.profile_sha256} value={item.profile_sha256}>{name(item)}</MenuItem>)}
             </TextField>}
             {choices.length > 0
-              ? <Button size="small" variant="outlined" disabled={blocked || !selected} onClick={() => open('enable')}>Turn on analysis</Button>
+              ? <Button size="small" variant="outlined" disabled={blocked || !ready || !selected} onClick={() => open('enable')}>Turn on analysis</Button>
               : <Typography variant="body2">{preferredProfile ? modelPrepared ? 'Waiting for setup details…' : reportCopy.download : 'Analysis needs a download first.'}</Typography>}
           </>)}
       </Stack>
@@ -191,7 +183,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
           <Typography key={item.profile_sha256} variant="body2">{name(item)}</Typography>)}
         {review.action === 'retire' && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Processing stops for this account. Saved results stay.</Typography>}
       </Stack>}</DialogContent>
-      <DialogActions><Button size="small" onClick={() => setReview(null)}>Back</Button><Button size="small" variant="contained" disabled={state.busy || !review} onClick={() => {
+      <DialogActions><Button size="small" onClick={() => setReview(null)}>Back</Button><Button size="small" variant="contained" disabled={state.busy || !ready || !review} onClick={() => {
         if (review) { const command = review; setReview(null); if (pending?.locator.key === command.command_key) void store.actions.retry(pending);
           else void store.actions.submit(command); }
       }}>Confirm processing change</Button></DialogActions>

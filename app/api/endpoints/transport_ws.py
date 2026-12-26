@@ -6,7 +6,7 @@ import asyncio
 import json
 from contextlib import suppress
 from datetime import datetime
-from time import monotonic
+from time import monotonic, time
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -908,9 +908,10 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 bridge_session_id=hello.payload.bridge_session_id,
                 parent_session_id=parent_session_id,
             )
-            marker = None
+            marker = ends_at = None
 
             def admitted():
+                nonlocal ends_at
                 if native is not None:
                     desktop_session()
                 if "bridge.lifetime" not in hello.payload.capabilities:
@@ -919,6 +920,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 if (not identity or identity.principal_id != principal_id or identity.creator_account_id != account_id
                         or marker not in (None, bridge_binding(identity))):
                     raise AuthenticationError("Session changed")
+                ends_at = identity.session_expires_at
                 return bridge_binding(identity)
 
             marker = await asyncio.to_thread(admitted)
@@ -928,6 +930,9 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 return
             connection_id = uuid4()
             beats = "bridge.heartbeat" in hello.payload.capabilities
+            # The page can run on another device with another clock, so it gets no time of day.
+            remaining = {"session_remaining_seconds": max(0, ends_at - int(time()))} if (
+                ends_at is not None and "session.remaining" in hello.payload.capabilities) else {}
             await _tell_page(websocket, "bridge.session", {
                 "connection_id": str(connection_id),
                 **({"binding": marker} if marker else {}),
@@ -936,6 +941,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
                 "negotiated_protocol_version": "2",
                 "server_version": settings.version,
                 **({"heartbeat_interval_seconds": BRIDGE_HEARTBEAT_SECONDS} if beats else {}),
+                **remaining,
             }, hello.message_id)
             if beats:
                 beat = asyncio.create_task(_beat(websocket))

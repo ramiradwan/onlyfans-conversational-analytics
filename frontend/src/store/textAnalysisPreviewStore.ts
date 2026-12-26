@@ -6,13 +6,14 @@ import { expectedAccountRef, evidenceKey, parseSourceEvidence, type QuestionEvid
 import { parsePreviewOutcome, textAnalysisCanonicalJson, type ClientIntentCursor, type PreviewOutcome, type SavedPreview } from '../analytics/textAnalysisContract';
 import { followAnalysis } from '../services/localAnalysis';
 import { quoteFailure, QuoteTimeoutError } from '../services/questionApi';
+import { onResultsRemoved } from '../services/startupReadiness';
 import { textAnalysisApi, TextAnalysisApiError } from '../services/textAnalysisApi';
 import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLifetime, type TextAnalysisObservation } from '../services/textAnalysisClient';
 
 export interface TextAnalysisPreviewState {
   binding: string;
   busy: boolean;
-  readStatus: 'offline' | 'waiting' | 'signedOut' | 'creator' | null;
+  readStatus: 'waiting' | 'signedOut' | 'creator' | null;
   message: string | null;
   outcome: PreviewOutcome | null;
   saved: SavedPreview | null;
@@ -26,7 +27,7 @@ export interface TextAnalysisPreviewState {
   sourceLoading: boolean;
   sourceError: string | null; retrySource?: () => void;
 }
-const initial: TextAnalysisPreviewState = { binding: '', busy: false, message: null, readStatus: 'offline',
+const initial: TextAnalysisPreviewState = { binding: '', busy: false, message: null, readStatus: 'waiting',
   outcome: null, saved: null, savedIds: [], nextSaved: null, observations: [], nextIntent: null, recoveryOverflow: false, recoveryConflict: false,
   source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
 function nonterminal(value: TextAnalysisObservation) {
@@ -38,6 +39,8 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   let key = '', account: string | null = null, enabled = false, sequence = 0;
   let page: ClientIntentCursor | undefined;
   let savedPage: string | undefined;
+  let context: TextAnalysisContext;
+  let stopRemovals: (() => void) | undefined;
   let watcher: ReturnType<typeof followAnalysis> | undefined;
   let controller: AbortController | null = null;
   const invalidate = () => { sequence += 1; controller?.abort(); controller = null; };
@@ -127,17 +130,29 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
     if (merged.length > 4096) { store.setState({ recoveryOverflow: true }); return store.getState().observations; }
     return merged;
   }
-  function setContext(context: TextAnalysisContext, role: TextAnalysisRole, expectedAccount: string | null) {
-    const next = textAnalysisScopeKey(context, role, expectedAccount); if (next === key) {
-      watcher?.changed(context.storage?.text_analysis);
+  function setContext(next: TextAnalysisContext, role: TextAnalysisRole, expectedAccount: string | null) {
+    context = next;
+    const scope = textAnalysisScopeKey(next, role, expectedAccount), ready = textAnalysisScopeReady(next, role, expectedAccount);
+    if (scope !== key) {
+      stop();
+      page = undefined;
+      savedPage = undefined;
+      key = scope; account = expectedAccount;
+      store.setState({ ...initial, binding: key, readStatus: next.connection === 'connected' && role === 'operator' ? 'creator' : 'waiting' });
+      stopRemovals = onResultsRemoved('findings', () => {
+        // With a connection, the new state of the text analysis brings the next read.
+        if (!enabled) store.setState({ outcome: null, saved: null, source: null, sourceError: null, retrySource: undefined });
+      });
+    } else if (ready === enabled) {
+      watcher?.changed(next.storage?.text_analysis);
       return;
     }
-    watcher?.stop();
-    page = undefined;
-    savedPage = undefined;
-    invalidate(); key = next; account = expectedAccount; enabled = textAnalysisScopeReady(context, role, expectedAccount);
-    store.setState({ ...initial, binding: key, readStatus: context.connection === 'connected' && role === 'operator' ? 'creator' : 'offline' });
-    if (enabled) {
+    enabled = ready;
+    if (!ready) {
+      // The preview stays until the connection is back.
+      invalidate(); store.setState({ busy: false, sourceLoading: false });
+    } else if (watcher) watcher.refresh();
+    else {
       watcher = followAnalysis(() => refresh(page, savedPage, true), () => store.getState().busy || store.getState().sourceLoading,
         { getState: () => context });
       void refresh();
@@ -238,7 +253,8 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
     store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
     void watcher?.drain();
   }
-  function dispose() { watcher?.stop(); invalidate(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
+  function stop() { stopRemovals?.(); watcher?.stop(); watcher = undefined; invalidate(); }
+  function dispose() { stop(); key = ''; account = null; enabled = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, refresh, prepare, confirm, recover, retry, openSaved, openSource, closeSource, dispose } };
 }
 export type TextAnalysisPreviewStore = ReturnType<typeof createTextAnalysisPreviewStore>;

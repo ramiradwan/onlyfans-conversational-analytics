@@ -8,6 +8,8 @@ Startup amendment: Brain accepts a Bridge connection before its inbox is open. U
 
 Bridge heartbeat amendment: Bridge can offer the capability `bridge.heartbeat`. Brain then names an interval in `bridge.session` and sends `bridge.heartbeat` at that interval until the connection closes, also before the inbox is open. A Bridge without the capability gets neither.
 
+Session end amendment: Bridge can offer the capability `session.remaining`. Brain then says in `bridge.session` how many seconds are left of the sign-in, if it ends. Bridge counts them on its own clock, because it can run on another device, and removes everything of the account when they are over, also while it has no connection.
+
 ## Context and problem statement
 
 The protocol needs one normative answer to “who may send this message, to whom, and what happens if it is lost or invalid?” Mixed unions and generic forwarding make routing semantics implicit and permit role-confused messages to reach handlers. Role-specific contracts make direction, ownership, and recovery behavior explicit.
@@ -61,7 +63,7 @@ Choose **role-and-direction-specific discriminated unions governed by the matrix
 | `agent.hello` | WebSocket | Agent | Brain | Protocol/capabilities, `agent_installation_id`, requested `creator_account_id`, source stream/checkpoint, applied config revision | Must be first. Brain rejects unauthenticated, unauthorized, incompatible, or incomplete hello and closes; no ingest is accepted. |
 | `agent.session` | WebSocket | Brain | Agent | Accepted `connection_id`, fencing token, bound account, durable checkpoint/resume action, required config revision, lease parameters | Without it Agent sends no domain messages. Loss causes reconnect and a new connection/fencing identity. |
 | `bridge.hello` | WebSocket | Bridge | Brain | Protocol/capabilities, `bridge_session_id`, requested account, optional last view revision | Must be first. Brain rejects invalid identity/version and closes; Bridge clears account-scoped state. |
-| `bridge.session` | WebSocket | Brain | Bridge | Accepted `connection_id`, bound account, protocol/server versions, optional heartbeat interval | Without it Bridge does not render account state. Loss causes reconnect and a new initial snapshot. |
+| `bridge.session` | WebSocket | Brain | Bridge | Accepted `connection_id`, bound account, protocol/server versions, optional heartbeat interval and remaining time of the sign-in | Without it Bridge does not render account state. Loss causes reconnect and a new initial snapshot. |
 | `bridge.heartbeat` | WebSocket | Brain | Bridge | Nothing. The message itself shows that the connection lives | Best effort and not replayed. Any message counts as one. After three intervals without a message Bridge marks its state degraded and reconnects. |
 | `agent.heartbeat` | WebSocket | Agent | Brain | Connection/fencing identity, current applied config revision, health summary | Best effort and not replayed. Missed lease transitions `agent.state` to stale/disconnected; it does not itself change platform-user presence or ingestion progress. |
 | `sync.required` | WebSocket | Brain | Agent | Reason, expected source state, snapshot requirements | Agent pauses later deltas, builds/sends a consistent snapshot, and retries after reconnect if the notice is lost. |

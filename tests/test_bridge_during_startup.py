@@ -7,6 +7,7 @@ import json
 import time
 from collections import Counter
 from contextlib import ExitStack
+from dataclasses import replace
 from functools import partial
 from itertools import dropwhile
 from threading import Event
@@ -496,6 +497,27 @@ def test_an_older_page_gets_no_heartbeat(inbox):
         inbox.forward(transport_ws.BRIDGE_HEARTBEAT_SECONDS)
         inbox.become("unavailable")
         assert startup(socket)["inbox"] == "unavailable"
+
+
+@pytest.mark.parametrize("left, told", [(None, None), (90, 90), (-5, 0)])
+def test_a_page_that_asks_learns_how_long_its_sign_in_lasts(inbox, monkeypatch, left, told):
+    policy = transport_ws.connection_runtime_policy
+    monkeypatch.setattr(transport_ws, "time", lambda: 1_800_000_000.7)
+
+    def signed_in(websocket):
+        current = policy(websocket)
+        return replace(current, identity=replace(
+            current.identity, session_expires_at=None if left is None else 1_800_000_000 + left))
+
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", signed_in)
+    for asks in (True, False):
+        with inbox.client.websocket_connect("/ws/bridge") as socket:
+            hello = fixture("bridge.hello")
+            hello["payload"]["capabilities"].extend([*CAPABILITIES, *["session.remaining"] * asks])
+            socket.send_json(hello)
+            # A page that does not ask refuses a field that it does not know.
+            session = socket.receive_json()["payload"]
+            assert session.get("session_remaining_seconds", "none") == ("none" if told is None or not asks else told)
 
 
 @pytest.mark.parametrize("fails", ["a send", "the pairing read"])

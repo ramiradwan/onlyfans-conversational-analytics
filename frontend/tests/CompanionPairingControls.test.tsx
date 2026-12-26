@@ -176,8 +176,10 @@ describe('companion pairing controls', () => {
     expect(source.api.begin).not.toHaveBeenCalled();
   });
 
-  it('shows catch-up while connected without verified messages and clears it on a drop', async () => {
-    bridgeTransportStore.setConnection('connected');
+  it('shows catch-up while connected without verified messages and keeps it on a drop', async () => {
+    const session = { creator_account_id: 'creator-1', binding: 'scope', connection_id: 'first', bridge_session_id: 'page',
+      negotiated_protocol_version: '2' as const, server_version: 'test' };
+    bridgeTransportStore.acceptSession(session);
     bridgeTransportStore.setAgent({ creator_account_id: 'creator-1', status: 'connected', agent_installation_id: null, connection_id: null,
       required_config_revision: 'r1', applied_config_revision: 'r1', required_history_settings_revision: 1,
       applied_history_settings_revision: 1, last_heartbeat_at: null, degraded_reason: null, browser: { capture: 'active', site_access: 'granted',
@@ -185,10 +187,11 @@ describe('companion pairing controls', () => {
     mount(makeApi({ pins: vi.fn(async () => [{ ...awaiting, state: 'admitted', version: 4, comparison_code: null }]) }));
     await act(async () => {});
     expect(screen.getByText('Catching up', { exact: true })).toBeTruthy();
-    await act(async () => bridgeTransportStore.setConnection('disconnected'));
-    expect(screen.queryByText('Catching up', { exact: true })).toBeNull();
-    await act(async () => bridgeTransportStore.setConnection('connected'));
-    expect(screen.getByText('Catching up', { exact: true })).toBeTruthy();
+    const status = screen.getByText('Catching up', { exact: true });
+    await act(async () => bridgeTransportStore.markDisconnected());
+    expect(status.isConnected).toBe(true);
+    await act(async () => bridgeTransportStore.acceptSession({ ...session, connection_id: 'second' }));
+    expect(status.isConnected).toBe(true);
   });
   it('restores connected extensions and disconnects only the displayed account connection', async () => {
     const pin = { ...awaiting, state: 'admitted' as const, version: 4, comparison_code: null };

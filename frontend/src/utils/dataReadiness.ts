@@ -4,7 +4,6 @@ import type {
   AnalyticsMetric,
   BrowserSurfacePayload,
   HistoricalCoverage,
-  LiveFreshness,
   ProjectionState,
 } from '../protocol';
 import type { BridgeTransportState } from '../store/transportStore';
@@ -12,7 +11,6 @@ import type { BridgeTransportState } from '../store/transportStore';
 export interface DataReadiness {
   coverage: HistoricalCoverage;
   projection: ProjectionState;
-  liveFreshness: LiveFreshness;
   configurationAligned: boolean;
   verified?: boolean;
 }
@@ -58,7 +56,6 @@ export function isFullyCurrent(readiness: DataReadiness): boolean {
     readiness.verified === true && readiness.coverage.status === 'complete' &&
     readiness.projection.status === 'current' &&
     readiness.projection.projected_revision >= readiness.projection.canonical_revision &&
-    readiness.liveFreshness.status === 'current' &&
     readiness.configurationAligned
   );
 }

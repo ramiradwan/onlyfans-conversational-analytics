@@ -276,6 +276,23 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
   });
 
+  it.each([['No messages to show yet', [0, 0, 0, 0]], ['Connected', [1, 1, 1, 0]]] as const)('keeps "%s" while the program is away', async (text, counts) => {
+    const data = { ...snapshot({ analyticsView: analytics([...counts]) }), conversations: [] };
+    const store = readyStore(data);
+    const agent = { ...store.getState().agent!, browser: COLLECTION_ON };
+    store.acceptSession({ creator_account_id: ACCOUNT_ID, binding: 'scope', connection_id: 'connection', bridge_session_id: 'page',
+      negotiated_protocol_version: '2', server_version: 'test' });
+    store.applySnapshot(data);
+    store.setAgent(agent);
+    await renderDashboard(store);
+    const [shown, before] = [screen.getByText(text), document.body.textContent];
+    act(() => { store.markDisconnected(); store.setConnection('reconnecting'); });
+    expect(shown.isConnected).toBe(true);
+    expect(document.body.textContent).toBe(before);
+    act(() => store.setConnection('connecting'));
+    expect(document.body.textContent).toBe(before);
+  });
+
   it.each(['canary', 'later source', 'missing proof', 'expired'])('withholds a complete zero during %s', async reason => {
     const data = snapshot({ analyticsView: analytics([0, 0, 0, 0]) });
     data.conversations = [];

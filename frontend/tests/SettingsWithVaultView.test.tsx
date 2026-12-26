@@ -250,7 +250,7 @@ function startSettingsSession() {
     connection_id: crypto.randomUUID(), bridge_session_id: crypto.randomUUID(), negotiated_protocol_version: '2', server_version: 'test' });
 }
 
-it('keeps the archive confirmation mounted during an inbox repair but closes it on session replacement', async () => {
+it('keeps the archive confirmation mounted during an inbox repair and a reconnect but closes it for another account', async () => {
   startSettingsSession();
   renderSettings(<SettingsWithVaultView {...apis('pairing')} />);
   fireEvent.click(await screen.findByRole('switch', { name: 'Archive' }));
@@ -262,6 +262,8 @@ it('keeps the archive confirmation mounted during an inbox repair but closes it 
   await act(async () => bridgeTransportStore.markDisconnected());
   expect(confirm.isConnected).toBe(true);
   await act(async () => startSettingsSession());
+  expect(confirm.isConnected).toBe(true);
+  await act(async () => bridgeTransportStore.bindAccount('creator-2'));
   expect(confirm.isConnected).toBe(false);
 });
 

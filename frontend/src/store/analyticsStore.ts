@@ -1,6 +1,6 @@
 import { createStore, type StoreApi, useStore } from 'zustand';
 
-import { bridgeTransportStore, type BridgeTransportState, type BridgeTransportStore } from './transportStore';
+import { bridgeTransportStore, isAway, type BridgeTransportState, type BridgeTransportStore } from './transportStore';
 import {
   AnalyticsClientError,
   adaptAnalyticsReadModel,
@@ -92,12 +92,12 @@ export function createAnalyticsStore(
   let activeRequest: AbortController | null = null;
   let requestSequence = 0;
   const source = dependencies.source ?? bridgeTransportStore;
-  let closePublications: (() => void) | null = null;
-  let publicationScope = '';
-  let publicationSequence = 0;
+  let live = false;
+  let following = false;
+  let heads: BridgeTransportState['publications'];
   let metricsReady = false;
-  const metrics = new ResultRead();
-  const reports = new ResultRead('findings');
+  const metrics = new ResultRead('analytics', source);
+  const reports = new ResultRead('findings', source);
   let unsubscribe: (() => void) | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingInvalidation = false;
@@ -107,12 +107,10 @@ export function createAnalyticsStore(
   };
   let pendingDelay = 1000;
   let sourceKey = '';
+  // A page that isn't told of new results reads them when its messages change.
   const currentSourceKey = () => {
     const value = source.getState();
-    if (value.session?.binding) {
-      return value.connection === 'connected' && !value.reconnectGrace ? String(value.bindingRevision) : '';
-    }
-    return value.connection === 'connected' && !value.reconnectGrace && value.viewRevision !== null
+    return value.connection === 'connected' && !value.publications && value.viewRevision !== null
       ? `${value.creatorAccountId}:${value.projection.canonical_revision}:${value.projection.projected_revision}:${value.projection.status}:${value.coverage.generation_id}:${value.coverage.status}` : '';
   };
 
@@ -195,14 +193,14 @@ export function createAnalyticsStore(
         if (client?.availability === 'building') {
           if (!dateRange && client.days?.length === 0) return openAllTime();
           const last = get().state;
-          const heads = told();
-          const counted = covers(heads, range);
+          const heard = told();
+          const counted = covers(heard, range);
           // The connection says when the range can be answered, so nothing asks again until then.
           if (counted) metrics.failed(error, refresh);
           else metrics.reset();
           set({ dateRange: client.days ? range : dateRange, state: { status: 'building', isRefreshing: false, message,
-            ...(kept && priorStatus && (counted || !heads?.counting) ? { data: kept, previousStatus: priorStatus } : { data: null, previousStatus: null,
-              days: client.days, counting: heads?.counting ?? (last.status === 'building' && !last.data ? last.counting : null) }) } });
+            ...(kept && priorStatus && (counted || !heard?.counting) ? { data: kept, previousStatus: priorStatus } : { data: null, previousStatus: null,
+              days: client.days, counting: heard?.counting ?? (last.status === 'building' && !last.data ? last.counting : null) }) } });
           return;
         }
         const denied = client?.status === 401 || client?.status === 403;
@@ -216,8 +214,11 @@ export function createAnalyticsStore(
           if (client) show('none', message);
           else show('retry', null);
         }
-        else if (get().state.isRefreshing) set({ state: kept && priorStatus
-          ? { status: priorStatus, data: kept, isRefreshing: false, message: state.message } : loadingState() });
+        else if (get().state.isRefreshing) {
+          const repeating = !isAway(source.getState());
+          set({ state: kept && priorStatus
+            ? { status: priorStatus, data: kept, isRefreshing: repeating, repeating, message: state.message } : loadingState() });
+        }
       } finally {
         if (sequence === requestSequence) {
           activeRequest = null;
@@ -228,7 +229,7 @@ export function createAnalyticsStore(
 
     const refreshFindings = async () => {
       const account = source.getState().creatorAccountId;
-      if (!active || !account || !publicationScope) return;
+      if (!active || !account || !following) return;
       reportPending = false;
       reportRead?.abort();
       const controller = reportRead = new AbortController();
@@ -257,114 +258,73 @@ export function createAnalyticsStore(
       }
     };
 
-    const stopPublications = (keepPublication = false) => {
-      reportPending = keepPublication && (reportPending || Boolean(reportRead) || reports.retrying);
-      reports.reset();
-      reportRead?.abort();
-      reportRead = null;
-      metricsReady &&= keepPublication;
-      if (!keepPublication) set({ publication: null, publicationStatus: 'pending', publicationFailed: false, diskFull: false });
-      publicationSequence += 1;
-      closePublications?.();
-      closePublications = null;
-      publicationScope = '';
-    };
-
-    let heldScope = '';
-    let revision: number | undefined;
-    let awaitingSnapshot = false;
-    let resumeMetrics = false;
-    let frameAccount = source.getState().creatorAccountId;
-    let rangeAccount = frameAccount;
-    const stopMetrics = () => {
+    // The account and the sign-in whose results these are. They outlive a lost connection.
+    let account = source.getState().creatorAccountId;
+    let rangeAccount = account;
+    let signIn = '';
+    const drop = () => {
       metrics.reset();
+      reports.reset();
       if (refreshTimer !== null) clearTimeout(refreshTimer);
       refreshTimer = null;
       pendingInvalidation = false;
       pendingDelay = 1000;
       sourceKey = '';
+      reportRead?.abort();
+      reportRead = null;
+      metricsReady = reportPending = following = live = false;
+      heads = undefined;
       invalidate();
+      set({ state: loadingState(), publication: null, publicationStatus: 'pending', publicationFailed: false, diskFull: false });
     };
-    const reconcilePublications = () => {
+    const takeCounting = () => {
+      const { state } = get();
+      const days = told()?.counting;
+      // At the end the counted days stay until the answer that completes them.
+      set({ diskFull: Boolean(source.getState().publications?.disk_full),
+        ...(days && state.status === 'building' && !state.data ? { state: { ...state, counting: days } } : {}) });
+    };
+    const readReport = () => {
+      if (reportRead || waiting('findings')) reportPending = true;
+      else void refreshFindings();
+    };
+    // Without a connection nothing changes here. The next one tells what is new since the last.
+    const follow = () => {
       const value = source.getState();
-      const owner = JSON.stringify([value.creatorAccountId, value.session?.binding, value.session?.bridge_session_id]);
-      const realtime = value.connection === 'connected' && value.readModelState === 'realtime';
-      const changedAccount = frameAccount !== value.creatorAccountId;
-      frameAccount = value.creatorAccountId;
-      if (changedAccount) {
-        stopMetrics();
-        set({ state: loadingState() });
-        awaitingSnapshot = false;
+      const { creatorAccountId, session, publications } = value;
+      const next = session ? JSON.stringify([session.binding, session.bridge_session_id]) : '';
+      if (account !== creatorAccountId || signIn && next !== signIn) drop();
+      account = creatorAccountId;
+      signIn = next;
+      if (account) {
+        if (rangeAccount && rangeAccount !== account) set({ dateRange: null });
+        rangeAccount = account;
       }
-      if (frameAccount) {
-        if (rangeAccount && rangeAccount !== frameAccount) set({ dateRange: null });
-        rangeAccount = frameAccount;
+      const returned = !live;
+      live = Boolean(account) && value.connection === 'connected';
+      if (!live) return;
+      const previous = heads;
+      heads = publications;
+      const first = !following;
+      following = true;
+      if (returned) {
+        takeCounting();
+        if (first || reportPending || !get().publication && !reportRead) readReport();
+        if (!get().state.data && !activeRequest) scheduleRefresh(0);
       }
-      const grace = value.reconnectGrace && !changedAccount && !value.protocolError?.fatal;
-      if (grace && publicationScope) {
-        heldScope = publicationScope;
-        resumeMetrics = pendingInvalidation || Boolean(activeRequest) || metrics.retrying;
-        awaitingSnapshot = true;
-        stopPublications(true);
-        stopMetrics();
-      }
-      if (grace && heldScope && (!value.session || owner === heldScope) && !realtime) return;
-      if (realtime) awaitingSnapshot = false;
-      const scope = !awaitingSnapshot && value.connection === 'connected' && frameAccount ? owner : '';
-      const previousRevision = revision;
-      if (realtime) revision = value.projection.canonical_revision;
-      if (!heldScope && scope === publicationScope) return;
-      const resuming = realtime && scope === heldScope && (Boolean(value.publications) || previousRevision === revision);
-      const previous = publicationScope || heldScope;
-      heldScope = '';
-      stopPublications(resuming);
-      if (previous) {
-        stopMetrics();
-        if (!resuming && !(get().state.status === 'renewing' && scope === previous)) set({ state: loadingState() });
-      }
-      if (!scope) return;
-      const returning = resuming && value.publications;
-      if (returning) {
-        sourceKey = currentSourceKey();
-        if (resumeMetrics || !get().state.data) scheduleRefresh(0);
-      }
-      publicationScope = scope;
-      const sequence = publicationSequence;
-      const readPublication = () => {
-        if (!active || sequence !== publicationSequence) return;
+      if (first || !heads || previous === heads) return;
+      takeCounting();
+      const { state, dateRange } = get();
+      // The days of a range move on with the clock, so it can be complete without a difference between two frames.
+      const complete = state.status === 'building' && !state.data && covers(told(), dateRange ?? lastMonth);
+      if (complete || heads.metrics && previous?.metrics !== heads.metrics) {
         // A commit notification supersedes the delayed safety read. Coalesce
         // events during a read into exactly one following authoritative read.
         if (refreshTimer !== null) clearTimeout(refreshTimer);
         refreshTimer = null;
         scheduleRefresh(0);
-      };
-      const readReport = () => {
-        if (!active || sequence !== publicationSequence) return;
-        if (reportRead || waiting('findings')) reportPending = true;
-        else void refreshFindings();
-      };
-      const takeCounting = () => {
-        const { state } = get();
-        const days = told()?.counting;
-        // At the end the counted days stay until the answer that completes them.
-        set({ diskFull: Boolean(source.getState().publications?.disk_full),
-          ...(days && state.status === 'building' && !state.data ? { state: { ...state, counting: days } } : {}) });
-      };
-      let last = value.publications;
-      takeCounting();
-      closePublications = source.subscribe(() => {
-        const heads = source.getState().publications;
-        if (!heads || last === heads) return;
-        const previous = last;
-        last = heads;
-        takeCounting();
-        const { state, dateRange } = get();
-        // The days of a range move on with the clock, so it can be complete without a difference between two frames.
-        const complete = state.status === 'building' && !state.data && covers(told(), dateRange ?? lastMonth);
-        if (complete || heads.metrics && previous?.metrics !== heads.metrics) readPublication();
-        if (previous?.findings !== heads.findings) readReport();
-      });
-      if (!returning || reportPending || !get().publication) readReport();
+      }
+      if (previous?.findings !== heads.findings) readReport();
     };
 
     const actions: AnalyticsStoreActions = {
@@ -401,27 +361,24 @@ export function createAnalyticsStore(
           });
         });
         const stopSource = source.subscribe(() => {
-          reconcilePublications();
-          const next = awaitingSnapshot ? '' : currentSourceKey();
+          follow();
+          const next = currentSourceKey();
           if (!next) { sourceKey = ''; return; }
           if (next === sourceKey) return;
           sourceKey = next;
           scheduleRefresh(get().state.status === 'renewing' ? 0 : 1000);
         });
         unsubscribe = () => { stopSource(); stopReadiness(); stopRemoval(); stopFindings(); };
-        reconcilePublications();
         set({ state: loadingState() });
-        await refresh();
+        const read = refresh();
+        follow();
+        await read;
       },
       deactivate() {
         active = false;
-        heldScope = '';
-        revision = undefined;
-        awaitingSnapshot = false;
         unsubscribe?.(); unsubscribe = null;
-        stopPublications();
-        stopMetrics();
-        set({ state: loadingState() });
+        signIn = '';
+        drop();
       },
       refresh, refreshFindings,
       async setDateRange(dateRange) {
