@@ -653,7 +653,9 @@ async def test_a_yes_stands_until_its_time_ends_or_memory_rules_it_out(monkeypat
     async with scheduler(monkeypatch) as owner:
         clock = Clock(monkeypatch)
         monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(startup_state, "summary_answers", ask)
+        # A listener doesn't hear of a state that is over before it looks. The test holds the answer that ends one.
+        gate = Gate(ask)
+        monkeypatch.setattr(startup_state, "summary_answers", gate)
         monkeypatch.setattr(main.canonical_store, "value", SimpleNamespace(
             database=SimpleNamespace(named_removals=lambda account: {"removals": deletions}, committing_deletion=None)))
         states = main.app.state.startup_states
@@ -676,16 +678,20 @@ async def test_a_yes_stands_until_its_time_ends_or_memory_rules_it_out(monkeypat
             assert await heard() == ("ready", "ready", 4, [2])
             # A deletion ends the yes, even one that began and ended between two looks.
             deletions = 1
+            gate.hold()
             look_again()
             # The saved report does not wait for the question about the Summary.
             state = await page.heard()
             assert (state.findings, state.analytics, state.removals) == ("ready", "starting", 1)
+            gate.open.set()
             assert await heard() == ("ready", "ready", 5, [2])
             main.analytics_source.account_fenced = lambda account: True
             assert await heard() == ("starting", "starting", 5, [])
+            gate.hold()
             main.analytics_source.account_fenced = lambda account: False
             state = await page.heard()
             assert (state.findings, state.analytics) == ("ready", "starting")
+            gate.open.set()
             assert await heard() == ("ready", "ready", 6, [2])
             # The clock can show no time at all for a question. The next one still has to wait.
             took = 0
