@@ -34,8 +34,9 @@ async function markNewLooks(page, seen) {
       const { left, top, right, bottom, width } = control.getBoundingClientRect();
       // Only a screen reader finds it.
       if (width <= 1) continue;
-      // The middle of a link that wraps can lie between its lines, so the widest line counts.
-      const line = [...control.getClientRects()].reduce((widest, box) => box.width > widest.width ? box : widest);
+      // The middle of a link that wraps can lie between its lines, so the widest line counts. Its box is as wide as the paragraph, so its size is that of its lines.
+      const lines = [...control.getClientRects()], line = lines.reduce((widest, box) => box.width > widest.width ? box : widest);
+      const size = lines.reduce((sum, box) => sum + box.width * box.height, 0);
       // A parent that it fills belongs to it, with the words that lie over it there.
       const filled = (box) => Math.max(...[left - box.left, top - box.top, right - box.right, bottom - box.bottom].map(Math.abs)) < 0.5;
       while (filled(control.parentElement.getBoundingClientRect())) control = control.parentElement;
@@ -59,7 +60,7 @@ async function markNewLooks(page, seen) {
       while (ground.parentElement && getComputedStyle(ground).backgroundColor.match(/^rgba\(.*, 0\)$|\/ 0\)$/u)) ground = ground.parentElement;
       node.dataset.clickable = control.dataset.control = index;
       nodes.push(node);
-      parts.push({ index, chosen: node.matches(CHOSEN), name, line: { x: line.x - left, y: line.y - top, width: line.width, height: line.height },
+      parts.push({ index, chosen: node.matches(CHOSEN), name, size, line: { x: line.x - left, y: line.y - top, width: line.width, height: line.height },
         looks: [[node.tagName, node.className, node.matches(CHOSEN), getComputedStyle(ground).backgroundColor, cut,
           ...new Set([control, ...control.querySelectorAll('*')].map(look))].join('|')] });
     }
@@ -210,7 +211,7 @@ export async function inspectInteractions(page, seen = new Set()) {
 }
 
 /** What is wrong with a control in one of its states, in words. */
-function interactionFaults({ name, chosen, beside, ground, ring, hover, press, rest, focused, pointed, pressed }) {
+function interactionFaults({ name, chosen, beside, size, ground, ring, hover, press, rest, focused, pointed, pressed }) {
   const faults = [], fault = (text) => faults.push(`“${name}” ${text}`);
   for (const [when, state] of Object.entries({ 'at rest': rest, 'focused': focused, 'pointed at': pointed, 'pressed': pressed })) {
     for (const { text, icon, ink, backdrop } of state.inks) {
@@ -218,7 +219,7 @@ function interactionFaults({ name, chosen, beside, ground, ring, hover, press, r
       if (contrast < least) fault(`${when}: “${text.trim()}” has a contrast of ${contrast.toFixed(2)}:1, below ${least}:1`);
     }
   }
-  const { width, height } = rest.box, visible = width * height / 100;
+  const visible = size / 100;
   if (hover < visible) fault('shows nothing when pointed at');
   if (press < visible) fault('looks the same pressed as pointed at');
   if (['x', 'y', 'width', 'height'].some(side => Math.abs(pointed.box[side] - rest.box[side]) > 0.01)) fault('moves when pointed at');
