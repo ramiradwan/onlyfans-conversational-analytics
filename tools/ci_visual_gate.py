@@ -46,13 +46,13 @@ CASE_KEYS = {"id", "configuration", "observations", "outcome", "files", "duratio
 INVENTORY_CASE_KEYS = {"id", "group", "kind", "configuration", "observations", "report", "files"}
 PHASES = {"prepare", "frontend", "dynamic", "freshness", "review", "static", "cleanup", "manifest"}
 OBSERVER_REGIONS = {
-    "home": ["freshness-status", "issue-band", "dashboard-notice", "dashboard-overview", "dashboard-basis", "dashboard-recent", "dashboard-setup"],
-    "dashboard-continuation": ["freshness-status", "issue-band", "dashboard-notice", "dashboard-setup", "dashboard-overview",
+    "home": ["freshness-status", "dashboard-notice", "dashboard-overview", "dashboard-basis", "dashboard-recent", "dashboard-setup"],
+    "dashboard-continuation": ["freshness-status", "dashboard-notice", "dashboard-setup", "dashboard-overview",
                                "dashboard-basis", "dashboard-recent"],
-    "analytics": ["freshness-status", "issue-band", "analytics-content"],
+    "analytics": ["freshness-status", "analytics-content"],
     "inbox": ["freshness-status", "issue-band", "inbox-notice", "inbox-content"],
-    "settings": ["freshness-status", "issue-band", "settings-browser", "settings-history", "settings-activation", "settings-vault"],
-    "graph": ["freshness-status", "issue-band", "graph-notice"],
+    "settings": ["freshness-status", "settings-browser", "settings-history", "settings-activation", "settings-vault"],
+    "graph": ["freshness-status", "graph-notice"],
     "passkey": ["passkey-card", "passkey-feedback"],
     "findings": ["findings-intro"],
     "production-boot": ["passkey-card", "passkey-feedback"],

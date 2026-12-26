@@ -17,6 +17,7 @@ import { createQuestionStore, type QuestionStore } from '../src/store/questionSt
 import type { StateDeltaPayload, StateSnapshotPayload } from '../src/protocol';
 import { createBridgeTransportStore, type BridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
+import { PageHeader, pageStatus } from './pageHeader';
 import { answer, catalog, context, evidence, NOW, thread, limitedQuestions } from './questionFixture';
 import { announcements, longGap, pass } from './renewal';
 
@@ -32,11 +33,12 @@ function setup(overrides: Partial<QuestionApi> = {}, getPage = vi.fn(async () =>
   const transport = { getState: () => state, subscribe: (listener: () => void) => {
     listeners.add(listener); return () => { listeners.delete(listener); };
   } };
-  render(<ThemeProvider theme={theme} defaultMode="light"><ConversationQuestions controller={controller} transport={bridge ?? transport} /></ThemeProvider>);
+  render(<ThemeProvider theme={theme} defaultMode="light"><PageHeader /><ConversationQuestions controller={controller} transport={bridge ?? transport} /></ThemeProvider>);
   return { api, update: (next: typeof state) => { state = next; listeners.forEach((listener) => listener()); } };
 }
+const canRun = () => waitFor(() => expect((screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement).disabled).toBe(false));
 async function run() {
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement).disabled).toBe(false));
+  await canRun();
   fireEvent.click(screen.getByRole('button', { name: 'Run question' }));
   await screen.findByText(/^Messages up to /);
 }
@@ -100,7 +102,7 @@ describe('Conversation questions', () => {
     try {
       setup();
       act(() => controller.actions.setContext({ ...context(), connection: 'connecting', readModelState: 'loading' }));
-      expect(screen.getByText('Getting your analytics ready…')).toBeTruthy();
+      expect(pageStatus()).toMatchObject({ label: 'Getting your analytics ready…', sentence: 'You can run a question after that.' });
       expect(screen.queryByText(/Questions are unavailable/)).toBeNull();
     } finally { act(stop); }
     expect(screen.getByText('Questions are unavailable while the app connects.')).toBeTruthy();
@@ -159,7 +161,7 @@ describe('Conversation questions', () => {
         evidence: [...first.evidence, { ...first.evidence[0], message_ref: `m1:${'3'.repeat(64)}`, sent_at: p.start }] }];
       return parseQuestionResult(value, p);
     } });
-    await screen.findByText('Pricing discussions are not available yet.');
+    await canRun();
     fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Question' }));
     fireEvent.click(screen.getByRole('option', { name: 'Conversations going quiet' }));
     expect(screen.getByLabelText('Compare through')).toBeTruthy();
@@ -176,12 +178,15 @@ describe('Conversation questions', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('table')).toBeNull();
   });
-  it('shows presets, dates and disabled pricing without bypassing availability', async () => {
+  it('shows dates and only the questions that can be asked', async () => {
     setup();
     expect(screen.getByLabelText('Start date')).toBeTruthy();
-    await screen.findByText('Pricing discussions are not available yet.');
+    await canRun();
     fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Question' }));
-    expect(screen.getByRole('option', { name: /Pricing discussions/ }).getAttribute('aria-disabled')).toBe('true');
+    const enabled = catalog.questions.filter(question => question.enabled);
+    expect(enabled.length).toBeLessThan(catalog.questions.length);
+    expect(screen.getAllByRole('option')).toHaveLength(enabled.length);
+    expect(screen.queryByRole('option', { name: /Pricing discussions/ })).toBeNull();
   });
   it('shows paginated results and opens source text and the saved conversation', async () => {
     setup(); await run();
@@ -249,7 +254,7 @@ it('shows unavailable questions without old results', async () => {
   setup({ catalog: async () => { throw new QuestionApiError('unavailable', 'Questions are unavailable.'); } });
   await screen.findByText('Questions are unavailable.');
   expect(screen.queryByRole('table')).toBeNull();
-  expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
 });
 
 it('keeps question controls separate from the summary charts', async () => {
@@ -288,6 +293,22 @@ it('rechecks the same source and resumes opening the conversation after one retr
   fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
   expect(await screen.findByRole('heading', { name: 'Saved messages' })).toBeTruthy();
   expect(request.mock.calls.map(([ref]) => ref)).toEqual(Array(3).fill(evidence().reference));
+});
+
+it('takes the open list of questions away under a failure and brings it back after it', async () => {
+  const stop = startWith();
+  try {
+    setup();
+    const field = screen.getByRole('combobox', { name: 'Question' });
+    act(() => field.focus());
+    fireEvent.mouseDown(field);
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    act(() => stop.push({ analytics: 'unavailable' }));
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    act(() => stop.push());
+    expect((await screen.findByRole('listbox')).contains(document.activeElement)).toBe(true);
+  } finally { cleanup(); act(stop); }
 });
 
 it('announces the store for the current conversation read phase', async () => {

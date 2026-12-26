@@ -18,24 +18,20 @@ afterEach(() => { cleanup(); bridgeTransportStore.reset(); useUserStore.getState
 
 describe('onboarding presentation primitives', () => {
   it('renders only supplied content with decorative icons and trailing status', () => {
-    const { OnboardingAction, OnboardingCard, OnboardingPill, OnboardingSpot, OnboardingStatus } = ui;
+    const { OnboardingAction, OnboardingCard, OnboardingSpot, OnboardingStatus } = ui;
     expect(typeof OnboardingCard).toBe('function');
     const view = render(<OnboardingCard title="Heading" composition="trust" heading="h2"
       spot={<OnboardingSpot icon="passkey" />} body="Body"
       actions={<OnboardingAction><button type="button">Continue</button></OnboardingAction>}
       status={<OnboardingStatus tone="pending">Waiting</OnboardingStatus>}>
-      <OnboardingPill tone="progress">Ready</OnboardingPill>
-      <OnboardingPill tone="error">Stopped</OnboardingPill>
+      <span>Details</span>
     </OnboardingCard>);
     const card = screen.getByRole('region', { name: 'Heading' });
     expect(screen.getByRole('heading', { name: 'Heading', level: 2 })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Continue' })).toBeTruthy();
     expect(card.lastElementChild).toBe(screen.getByRole('status'));
     expect(card.querySelectorAll('svg[aria-hidden="true"][focusable="false"]')).toHaveLength(2);
-    const errorPill = screen.getByText('Stopped').closest('.onboarding-pill');
-    expect(errorPill?.getAttribute('data-tone')).toBe('error');
-    expect(errorPill?.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
-    expect(card.textContent).toBe('HeadingBodyReadyStoppedContinueWaiting');
+    expect(card.textContent).toBe('HeadingBodyDetailsContinueWaiting');
     view.rerender(<OnboardingCard title="Heading" />);
     expect(screen.getByRole('region', { name: 'Heading' }).children).toHaveLength(1);
   });

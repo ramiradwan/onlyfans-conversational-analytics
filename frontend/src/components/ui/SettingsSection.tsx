@@ -2,10 +2,11 @@ import MoreHorizOutlined from '@mui/icons-material/MoreHorizOutlined';
 import { Box, Button, IconButton, Menu, MenuItem, Typography, type SxProps, type Theme, type TypographyProps } from '@mui/material';
 import { useEffect, useId, useState, type ReactNode } from 'react';
 
-import { StatusChip, type StatusTone } from './StatusChip';
+import type { StatusTone } from './StatusChip';
+import { StatusText } from './StatusText';
 import { componentTokens } from '../../theme/generated/tokens';
 
-/** A section's status. A section types its labels with the list it gives its header, so the chip measures each. */
+/** A section's status. A section types its labels with the list it gives its header, so the header holds room for each. */
 export interface SectionStatus<Label extends string = string> {
   label: Label;
   tone: StatusTone;
@@ -108,7 +109,7 @@ function SectionMenu({ items, title }: { items: readonly SectionMenuItem[]; titl
   );
 }
 
-/** Settings card heading: an optional icon, title, summary, status chip announced on change, and a menu of rare actions. */
+/** Settings card heading: an optional icon, title, summary, status announced on change, and a menu of rare actions. */
 export function SectionHeader({
   headingProps,
   icon,
@@ -125,7 +126,7 @@ export function SectionHeader({
   menu?: readonly SectionMenuItem[];
   reserveMenu?: boolean;
   status?: SectionStatus | null;
-  /** Every label the status can show, so the chip keeps one width. */
+  /** Every label the status can show, so its place keeps one width. */
   statusLabels?: readonly string[];
   sx?: SxProps<Theme>;
   summary?: ReactNode;
@@ -135,14 +136,14 @@ export function SectionHeader({
   const hasMenu = reserveMenu || Boolean(menu?.length);
   const hasStatus = status !== undefined;
   const stacked = `@container (max-width: ${rem(tokens.stackHeaderBelow)})`;
-  // The menu ends the title line in its own column. Beside it, a chip that measures its labels keeps one width.
+  // The menu ends the title line in its own column. Beside it, a status that knows its labels keeps one width.
   const endColumns = [
     ...(hasStatus ? [hasMenu && statusLabels?.length ? 'auto' : `min(50%, ${SETTINGS_STATUS_COLUMN})`] : []),
     ...(hasMenu ? ['auto'] : []),
   ];
   const firstRow = ['title', ...(hasStatus ? ['status'] : []), ...(hasMenu ? ['menu'] : [])];
   const areas = `"${firstRow.join(' ')}" "${firstRow.map(() => 'summary').join(' ')}"`;
-  // One title line high, so a chip or the menu centers on the first line of a wrapped title.
+  // One title line high, so the status or the menu centers on the first line of a wrapped title.
   const titleLineBox = (theme: Theme) => ({
     display: 'flex',
     alignItems: 'center',
@@ -207,19 +208,14 @@ export function SectionHeader({
             ...titleLineBox(theme),
             gridArea: 'status',
             justifyContent: 'flex-end',
-            // Stacked, the chip sits under the title, clear of the icon. The indent gives way to a label that needs the room.
+            // Stacked, the status sits under the title, clear of the icon. The indent gives way to a label that needs the room.
             [stacked]: {
               justifyContent: 'flex-start',
+              '--status-align': 'start',
               ...(titleIndent ? { '&::before': { content: '""', flex: `0 1 ${titleIndent}`, minWidth: 0 } } : {}),
             },
           })}>
-            {status && <StatusChip
-              data-settings-status
-              label={status.label}
-              labels={statusLabels}
-              size="small"
-              tone={status.tone}
-              sx={{ height: '1.5rem', flexShrink: 0 }} />}
+            <StatusText data-settings-status={status ? '' : undefined} label={status?.label ?? null} labels={statusLabels} tone={status?.tone} />
           </Box>
         )}
         {hasMenu && (

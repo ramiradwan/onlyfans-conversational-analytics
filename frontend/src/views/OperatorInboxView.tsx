@@ -3,9 +3,8 @@ import ViewSidebarOutlinedIcon from '@mui/icons-material/ViewSidebarOutlined';
 import {
   Box,
   Button,
+  IconButton,
   styled,
-  ToggleButton,
-  ToggleButtonGroup,
   Typography,
   useMediaQuery,
 } from '@mui/material';
@@ -36,9 +35,12 @@ import { getConversationTitle, sortConversations } from '../components/inbox/inb
 import type { MarkedMessage } from '../components/inbox/MessageBubble';
 import { MessageStreamPane } from '../components/inbox/MessageStreamPane';
 import type { SavedWords } from '../components/inbox/useSavedWords';
+import { OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
-import { useInterruption } from '../components/ui/ConnectionLine';
+import { Covered } from '../components/ui/Covered';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
+import { StartupCard, StateCard } from '../components/ui/StateCard';
+import { VisuallyHidden } from '../components/ui/VisuallyHidden';
 import { usePermissions } from '../hooks/usePermissions';
 import { useRecurringAccess } from '../hooks/useRecurringReport';
 import { useStartupMessage } from '../hooks/useStartupMessage';
@@ -48,7 +50,7 @@ import {
   StaleMessageCursorError,
   type MessageApi,
 } from '../services/messageApi';
-import { quitAndOpen } from '../services/startupCopy';
+import { isFailure, quitAndOpen } from '../services/startupCopy';
 import { websocketService } from '../services/websocketService';
 import { useAnalyticsStore } from '../store/analyticsStore';
 import {
@@ -57,7 +59,7 @@ import {
   type BridgeTransportState,
 } from '../store/transportStore';
 import { componentTokens, effectTokens } from '../theme';
-import { messagesCurrent } from '../utils/dataReadiness';
+import { collectionOn, messagesCurrent } from '../utils/dataReadiness';
 import {
   extensionConnection,
   protocolErrorText,
@@ -76,18 +78,19 @@ const InboxRoot = styled(Box)(({ theme }) => ({
 
 const columnsOf = (columns: readonly (keyof typeof columnWidths)[]) =>
   columns.map((column) => `[${column}] ${columnWidths[column]}`).join(' ');
-/** The header of the chat, and the messages or the card in their place. */
-const chatRows = 'auto minmax(0, 1fr)';
+/** The chat has the whole height, or one half of it above the card. */
+const rowsOf = (split: boolean) => split ? 'minmax(0, 1fr) minmax(0, 1fr)' : 'minmax(0, 1fr)';
 
 const InboxGrid = styled(Box, {
-  shouldForwardProp: (property) => property !== '$columns',
-})<{ $columns: Parameters<typeof columnsOf>[0] }>(({ theme, $columns }) => ({
+  shouldForwardProp: (property) => !['$columns', '$split'].includes(property as string),
+})<{ $columns: Parameters<typeof columnsOf>[0]; $split: boolean }>(({ theme, $columns, $split }) => ({
   columnGap: theme.spacing(2),
   display: 'grid',
-  flex: 1,
   gridTemplateColumns: columnsOf($columns),
-  gridTemplateRows: chatRows,
-  minHeight: 0,
+  gridTemplateRows: rowsOf($split),
+  height: '100%',
+  // Below this height the page scrolls, so both halves can still be read.
+  minHeight: $split ? '26rem' : 0,
   overflow: 'hidden',
   '& > *': { gridRow: '1 / -1' },
 }));
@@ -105,7 +108,6 @@ const Detail = styled(Box)({
   animation: `${detailEnter} ${effectTokens.motion.duration.spatial} ${effectTokens.motion.easing.enter} both`,
   display: 'grid',
   gridTemplateColumns: columnsOf(['chat']),
-  gridTemplateRows: 'auto ' + chatRows,
   minHeight: 0,
   '@media (prefers-reduced-motion: reduce)': {
     animation: 'none',
@@ -114,14 +116,6 @@ const Detail = styled(Box)({
 
 // An opened message leaves room for the date above it.
 const OPENED_MESSAGE_OFFSET = 96;
-
-// The inbox grid clips at the button's edge, so the icon meets the content edge and focus draws inside.
-const BACK_BUTTON_SX = {
-  justifySelf: 'start',
-  mb: 1,
-  pl: 0.5,
-  '&:focus-visible': { outlineOffset: '-' + effectTokens.focus.width },
-} as const;
 
 function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: boolean): StatusMessage | null {
   if (state.protocolError?.fatal) {
@@ -193,16 +187,6 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: bo
             : 'History incomplete',
     };
   }
-  if (
-    state.projection.status !== 'current' ||
-    state.projection.projected_revision < state.projection.canonical_revision
-  ) {
-    return {
-      detail: state.conversations.length === 0 ? '' : 'Showing your last conversations.',
-      severity: 'info',
-      title: 'Catching up',
-    };
-  }
   return null;
 }
 
@@ -233,6 +217,7 @@ type OperatorInboxState = Omit<
     NonNullable<BridgeTransportState['agent']>,
     | 'applied_config_revision'
     | 'applied_history_settings_revision'
+    | 'browser'
     | 'connection_id'
     | 'degraded_reason'
     | 'required_config_revision'
@@ -319,7 +304,7 @@ function Inbox({
   onSelectConversation?: (conversationId: string) => void;
 }) {
   const isNarrow = useMediaQuery(oneColumn);
-  // The card and the chat share one column, and a switch in the chat header shows one of them.
+  // The card and the chat share one column, and the open card stands below the messages.
   const isShared = useMediaQuery(cardInChat);
   // A narrow window shows the list or the opened conversation. It stays opened at every width until the creator goes back.
   const [detailOpen, setDetailOpen] = useState(false);
@@ -355,14 +340,18 @@ function Inbox({
   const messageState =
     activeConversationId === null ? null : state.messagePages[activeConversationId] ?? null;
   const hasSnapshot = state.viewRevision !== null;
-  const interruption = useInterruption();
   const opening = useStartupMessage('inbox');
   const issue = getIssue(state, Boolean(opening));
   const startup = issue ? null : opening;
+  const failedStart = startup && isFailure(startup) ? startup : null;
   const showSetup = hasSnapshot && setupIncomplete(state.coverage) && conversations.length === 0;
-  const pane = issue?.severity === 'error' ? 'failed' : startup && (!hasSnapshot || showSetup) ? 'opening'
+  // The first records have arrived, and their conversations are still being prepared.
+  const preparing = conversations.length === 0 && state.projection.status === 'pending' && state.projection.projected_revision === 0;
+  const connection = extensionConnection(state.agent);
+  const collecting = collectionOn(state.agent?.browser);
+  const pane = issue?.severity === 'error' ? 'failed' : startup && (!hasSnapshot || showSetup) ? failedStart ? 'failed' : 'opening'
     : !hasSnapshot && issue && issue.severity !== 'info' ? 'failed'
-    : showSetup ? 'setup' : hasSnapshot ? 'ready' : 'loading';
+    : !hasSnapshot || preparing ? 'loading' : showSetup ? 'setup' : 'ready';
   const isOnline =
     selectedConversation !== null &&
     selectedConversation.platform_user_id !== null &&
@@ -378,13 +367,13 @@ function Inbox({
   const inboxGridRef = useRef<HTMLDivElement | null>(null);
   const backButtonRef = useRef<HTMLButtonElement | null>(null);
   const restoreListFocus = useRef(false);
-  const notice = useRef<HTMLDivElement>(null);
+  const failureRef = useRef<HTMLDivElement>(null);
   // Where the focus is in the inbox: on the card or the control that shows it, or elsewhere.
   const focusedAt = useRef<'card' | 'elsewhere' | null>(null);
   useLayoutEffect(() => {
     if (pane === 'failed' && focusedAt.current) {
       focusedAt.current = null;
-      notice.current?.querySelector('button')?.focus();
+      failureRef.current?.focus();
     }
   }, [pane]);
   const pageRecoveryKey =
@@ -434,7 +423,7 @@ function Inbox({
             if (signal.aborted || store.getState().session !== session) return;
             if (error instanceof StaleMessageCursorError) mode = 'replace';
             else if (!(error instanceof TypeError || error instanceof MessageApiError && [408, 502, 503, 504].includes(error.status ?? 0))) {
-              store.failMessagePage(conversationId, 'Messages couldn’t load. Try again.');
+              store.failMessagePage(conversationId, 'Messages couldn’t load.');
               return;
             }
             await new Promise<void>(resolve => {
@@ -505,7 +494,7 @@ function Inbox({
   const hasSubjects = Boolean(layout.column && account && activeConversationId);
   const cardShown = hasSubjects && (!isShared || layout.fan);
   if (layout.key !== readingKey) setLayout(newReading);
-  // A card that was shown stays behind the switch. In a column it needs none, so the chat is in view when the switch comes back.
+  // A card that was shown stays mounted. A window that takes its column away starts with the messages alone.
   else if (cardShown && (!layout.seen || !isShared && layout.fan)) setLayout({ ...layout, seen: true, fan: isShared });
 
   const closeNarrowDetail = () => {
@@ -522,48 +511,39 @@ function Inbox({
   };
   // The open card has the button that closes it, and the chat header the one that opens it. The focus goes from one to the other.
   const cardButton = useRef<HTMLButtonElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   const toggled = useRef(false);
   const toggleCard = () => {
     toggled.current = true;
-    setLayout({ ...layout, column: !layout.column });
+    setLayout(isShared ? { ...layout, column: true, fan: !layout.fan } : { ...layout, column: !layout.column });
   };
   useLayoutEffect(() => {
-    if (toggled.current) cardButton.current?.focus({ preventScroll: true });
+    if (toggled.current) cardButton.current?.focus();
     toggled.current = false;
-  }, [hasSubjects]);
-  const showSegments = reserve && !uncertain;
-  const segments = useRef<HTMLDivElement>(null);
+  }, [cardShown]);
+  const mayOpenBelow = reserve && !uncertain;
   useLayoutEffect(() => {
-    if (isShared && !showSegments && (layout.fan || segments.current?.contains(document.activeElement))) {
-      setLayout(previous => ({ ...previous, fan: false }));
-      (backButtonRef.current ?? selectedRow())?.focus();
-    }
-  }, [isShared, layout.fan, showSegments]);
+    if (!isShared || mayOpenBelow) return;
+    if (layout.fan) setLayout(previous => ({ ...previous, fan: false }));
+    if (focusedAt.current === 'card') (backButtonRef.current ?? selectedRow())?.focus();
+  }, [isShared, layout.fan, mayOpenBelow]);
   // A new width can take the focused control away. The focus goes to the one in its place.
-  const cardRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const { activeElement } = document;
     if (!focusedAt.current || (activeElement !== document.body && !activeElement?.closest('[hidden]'))) return;
-    const ofCard = focusedAt.current === 'card' ? [cardButton.current, segments.current?.querySelector<HTMLElement>('[value="fan"]')] : [];
-    for (const control of [...ofCard, backButtonRef.current, selectedRow()]) {
-      control?.focus({ preventScroll: true });
-      if (control && document.activeElement === control) return;
+    for (const control of [focusedAt.current === 'card' && cardButton.current, backButtonRef.current, selectedRow()]) {
+      if (!control) continue;
+      control.focus({ preventScroll: true });
+      if (document.activeElement === control) return;
     }
   }, [isNarrow, isShared]);
-  const fanControl = canViewAnalytics && account && activeConversationId && (isShared ? (
-    <ToggleButtonGroup ref={segments} size="small" exclusive value={layout.fan ? 'fan' : 'messages'} aria-label="Conversation view"
-      sx={showSegments ? undefined : {
-        visibility: 'hidden',
-      }}
-      onChange={(_, view) => { if (view) setLayout({ ...layout, column: true, fan: view === 'fan' }); }}>
-      <ToggleButton value="messages">Messages</ToggleButton>
-      <ToggleButton value="fan" sx={{ visibility: showSegments ? 'visible' : 'hidden' }}>Fan</ToggleButton>
-    </ToggleButtonGroup>
-  ) : !hasSubjects && (
+  // Above the open card, the button keeps its place, so the name beside it doesn't wrap anew.
+  const fanControl = canViewAnalytics && account && activeConversationId && (isShared || !cardShown) && (
     // The words end at the edge of the header, and the button at the edge of the one that closes the card.
-    <Button ref={cardButton} size="small" startIcon={<ViewSidebarOutlinedIcon />} sx={{ pr: 1, mr: -1, visibility: recurringWorkspace ? 'visible' : 'hidden' }}
-      onClick={toggleCard}>What you’ve talked about</Button>
-  ));
+    <Button ref={cardShown ? undefined : cardButton} size="small" startIcon={<ViewSidebarOutlinedIcon />} aria-label="What you’ve talked about"
+      sx={{ pr: 1, mr: -1, flex: 'none', visibility: !cardShown && (isShared ? mayOpenBelow : recurringWorkspace) ? 'visible' : 'hidden' }}
+      onClick={toggleCard}>{isShared ? 'Talked about' : 'What you’ve talked about'}</Button>
+  );
 
   const insights = analyticsState !== undefined && (
     <ConversationInsightsPanel
@@ -577,17 +557,18 @@ function Inbox({
   const subjects = (recurringWorkspace || (checkWorkspace && (pending || uncertain))) && selectedConversation && account && activeConversationId
     ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId} fan={getConversationTitle(selectedConversation)}
         baseline={recurringWorkspace ? publication : null} readiness={recurringWorkspace ? publicationStatus : 'pending'}
-        close={!isShared && recurringWorkspace && <HideFanCard ref={cardButton} onClick={toggleCard} />}
+        close={cardShown && (isShared || recurringWorkspace) && <HideFanCard ref={cardButton} onClick={toggleCard} />}
         opened={layout.subject} onOpen={openSubject} onShowInChat={showInChat} />
     : <FanCard><Box role="status" sx={{ p: 1.25 }}><FanNote>It isn’t available for this account on this computer.</FanNote></Box></FanCard>;
 
   const cardBeside = hasSubjects && !isShared;
-  // One card for every width. It stands in its column, or on the row of the messages.
+  const cardBelow = cardShown && isShared;
+  // One card for every width. It stands in its column, or below the messages as one surface with them.
   const card = hasSubjects && (cardShown || layout.seen) && (
     <Box ref={cardRef} data-reserved-region="inbox-insights" hidden={!cardShown} sx={theme => ({ minWidth: 0, minHeight: 0,
       display: cardShown ? 'flex' : 'none', flexDirection: 'column', gap: 2,
       ...(isShared ? {
-        gridColumn: 'chat', gridRow: '-2 / -1', overflow: 'hidden',
+        gridColumn: 'chat', gridRow: '2', overflow: 'hidden', borderTop: `1px solid ${theme.vars.palette.divider}`,
         borderRadius: `0 0 ${componentTokens.MuiPaper.borderRadius}px ${componentTokens.MuiPaper.borderRadius}px`,
       } : {
         gridColumn: 'card', gridRow: '1 / -1', overflowY: 'auto',
@@ -611,75 +592,74 @@ function Inbox({
       onLoadOlder={() => void loadPage('prepend')}
       onReloadLatest={() => { if (activeConversationId) store.clearMessagePage(activeConversationId); void loadPage('replace'); }}
       onRetry={() => void loadPage('replace')}
+      back={isNarrow && (
+        <IconButton ref={backButtonRef} aria-label="Back to conversations" color="inherit" onClick={closeNarrowDetail} sx={{ ml: -1, flex: 'none' }}>
+          <ArrowBackRoundedIcon />
+        </IconButton>
+      )}
       fanControl={fanControl}
-      covered={isShared && layout.fan}
+      cardBelow={cardBelow}
     />
   );
 
   return (
     <InboxRoot>
-      <Typography component="h1" variant="h4">
-        Inbox
-      </Typography>
+      {/* In a narrow window, the messages of an open chat get the room, also while something else stands in their place. */}
+      {isNarrow && detailOpen ? <VisuallyHidden as="h1">Inbox</VisuallyHidden>
+        : <Typography component="h1" variant="h4">Inbox</Typography>}
 
       {/* Always mounted at its reserved size, so a notice arriving moves nothing below it. */}
-      <Box data-reserved-region="issue-band" ref={notice} sx={{ flexShrink: 0, mb: 0.5 }}>
+      <Box data-reserved-region="issue-band" sx={{ flexShrink: 0, mb: 0.5 }}>
         <ReservedNotice
           id="inbox-notice" label="Inbox"
-          status={startup ?? (issue?.severity === 'error' ? null : interruption)}
-          notice={issue && (!interruption || issue.severity === 'error') ? { title: issue.title, body: issue.detail, severity: issue.severity } : null}
+          status={failedStart ? null : startup}
+          notice={issue && pane !== 'failed' ? { title: issue.title, body: issue.detail, severity: issue.severity } : null}
         />
       </Box>
 
       <Box data-reserved-region="inbox-content" data-region-role="scroll" sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable' }}>
-      {pane === 'opening' || pane === 'failed' ? null : pane === 'setup' ? (
-        <SetupPrompt
-          extensionConnected={extensionConnection(state.agent) === 'connected'}
-          title="Finish setup to see your conversations"
-        />
+      {pane === 'opening' ? null : pane === 'failed' ? (
+        issue ? <StateCard ref={failureRef} title={issue.title} body={issue.detail} />
+          : failedStart && <StartupCard ref={failureRef} message={failedStart} />
+      ) : pane === 'setup' ? (
+        connection === 'connected' ? <OnboardingEmptyActivity shows="Conversations" waitingForMessages={collecting} collectionOn={collecting} />
+          : connection === 'unknown' ? null : <SetupPrompt title="Set up your browser to see your conversations" />
       ) : (
-        <InboxGrid ref={inboxGridRef}
-          onFocusCapture={({ target }) => {
-            focusedAt.current = [cardRef, segments, cardButton].some(({ current }) => current?.contains(target)) ? 'card' : 'elsewhere';
-          }}
-          onBlurCapture={() => { focusedAt.current = null; }} aria-busy={pane === 'loading' || Boolean(startup)}
-          $columns={isNarrow ? ['chat'] : cardBeside || insights ? ['list', 'chat', 'card'] : ['list', 'chat']}
-          sx={startup ? {
-            // Keep a focused control in place while hiding the previous reading areas.
-            '&:not(:focus-within), &:not(:focus-within) *': { visibility: 'hidden' },
-            '& [data-reading-viewport]': heldText,
-          } : undefined}>
-          {(listOnly || !isNarrow) && (
-            <ChatListPane
-              verified={messagesCurrent(state) && state.coverage.status === 'complete'}
-              conversations={conversations}
-              removals={state.removals}
-              window={state.window}
-              isLoading={pane === 'loading'}
-              onSelectConversation={selectConversation}
-              selectedConversationId={activeConversationId}
-            />
-          )}
-          {/* One chat and one card for every width, so a window that gets narrow or wide keeps what is read. */}
-          {!listOnly && (
-            <Detail sx={isNarrow ? undefined : { display: 'contents' }}>
-              {isNarrow && (
-                <Button
-                  ref={backButtonRef}
-                  startIcon={<ArrowBackRoundedIcon />}
-                  onClick={closeNarrowDetail}
-                  sx={BACK_BUTTON_SX}
-                >
-                  Back to conversations
-                </Button>
-              )}
-              {stream}
-              {card}
-              {isNarrow && !layout.fan && insights}
-            </Detail>
-          )}
-          {!isNarrow && !cardBeside && insights}
-        </InboxGrid>
+        <Covered fill cover={failedStart && <StartupCard message={failedStart} />}>
+          <InboxGrid ref={inboxGridRef}
+            onFocusCapture={({ target }) => {
+              focusedAt.current = [cardRef, cardButton].some(({ current }) => current?.contains(target)) ? 'card' : 'elsewhere';
+            }}
+            onBlurCapture={() => { focusedAt.current = null; }} aria-busy={pane === 'loading' || Boolean(startup)}
+            $columns={isNarrow ? ['chat'] : cardBeside || insights ? ['list', 'chat', 'card'] : ['list', 'chat']}
+            $split={cardBelow && !listOnly}
+            sx={startup ? {
+              // Keep a focused control in place while hiding the previous reading areas.
+              '&:not(:focus-within), &:not(:focus-within) *': { visibility: 'hidden' },
+              '& [data-reading-viewport]': heldText,
+            } : undefined}>
+            {(listOnly || !isNarrow) && (
+              <ChatListPane
+                verified={messagesCurrent(state) && state.coverage.status === 'complete'}
+                conversations={conversations}
+                removals={state.removals}
+                window={state.window}
+                isLoading={pane === 'loading'}
+                onSelectConversation={selectConversation}
+                selectedConversationId={activeConversationId}
+              />
+            )}
+            {/* One chat and one card for every width, so a window that gets narrow or wide keeps what is read. */}
+            {!listOnly && (
+              <Detail sx={isNarrow ? { gridTemplateRows: rowsOf(cardBelow) } : { display: 'contents' }}>
+                {stream}
+                {card}
+                {isNarrow && !layout.fan && insights}
+              </Detail>
+            )}
+            {!isNarrow && !cardBeside && insights}
+          </InboxGrid>
+        </Covered>
       )}
       </Box>
     </InboxRoot>

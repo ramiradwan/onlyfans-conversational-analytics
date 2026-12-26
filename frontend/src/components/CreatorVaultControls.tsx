@@ -53,12 +53,14 @@ function defaultDownload(document: CreatorVaultExportDocument): void {
   URL.revokeObjectURL(url);
 }
 
-const ARCHIVE_PURPOSE = 'Turn on to keep older messages here.';
+// WORKING_RAW_MAX_DAYS in app/persistence/retention.py, which also holds for a shorter archive. The status doesn't carry it.
+const SHORTEST_DAYS = 30;
+const ARCHIVE_PURPOSE = `Messages expire within ${SHORTEST_DAYS} days unless you choose a longer period.`;
 
 function archiveLabel(policy: CreatorVaultStatus['policy']): string {
   if (!policy.enabled) return ARCHIVE_PURPOSE;
   if (policy.policy_type === 'finite' && policy.finite_horizon_days !== null) {
-    return `Keeping messages for ${policy.finite_horizon_days} days.`;
+    return `Keeping messages for ${Math.max(SHORTEST_DAYS, policy.finite_horizon_days)} days.`;
   }
   return policy.policy_type === 'indefinite_until_delete' ? 'Keeping messages until you delete them.' : 'On';
 }
@@ -190,14 +192,16 @@ export function CreatorVaultControls({
   }
 
   const days = Number.parseInt(finiteDays, 10);
-  const finiteValid = Number.isInteger(days) && days > 0;
+  const finiteValid = days >= SHORTEST_DAYS;
   const indefiniteAvailable = status?.capabilities.indefinite_retention === true;
   const keepChoice: ArchiveChoice = indefiniteAvailable ? archiveChoice : 'finite';
   const daysField = (
     <TextField
+      helperText={`${SHORTEST_DAYS} or more`}
       label="Days to keep"
       onChange={(event) => setFiniteDays(event.target.value)}
       size="small"
+      slotProps={{ htmlInput: { min: SHORTEST_DAYS } }}
       sx={{ maxWidth: 160, ml: indefiniteAvailable ? 4 : 0, my: indefiniteAvailable ? 1 : 0 }}
       type="number"
       value={finiteDays}
@@ -262,7 +266,7 @@ export function CreatorVaultControls({
                   Delete all messages
                 </Button>
               )}
-              description="Messages stay on this computer until you delete them, even after you uninstall the app."
+              description="Uninstalling the app doesn’t delete them."
               title="Delete messages"
             />
           </>

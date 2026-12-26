@@ -1,5 +1,5 @@
 import { Alert, Box, Button, MenuItem, Stack, TableBody, TableCell, TableContainer, TableRow, TextField, Typography } from '@mui/material';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useStore } from 'zustand';
 
 import { QuestionSourceDialog } from './QuestionSourceDialog';
@@ -7,19 +7,31 @@ import { ReadingTable } from './ReadingTable';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
 import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
+import { usePageStatus } from '../../hooks/usePageStatus';
 import { useQuietReturn, useSavedResults } from '../../hooks/useStartupMessage';
+import { isFailure } from '../../services/startupCopy';
 import { createQuestionStore, type QuestionStore } from '../../store/questionStore';
 import { bridgeTransportStore, type BridgeTransportStore, type TransportListener } from '../../store/transportStore';
-import { Panel } from '../ui';
+import { Panel, VisuallyHidden } from '../ui';
+import { Covered, useOpenUncovered } from '../ui/Covered';
 import { ResultSlot } from '../ui/ResultSlot';
-import { StartupText, WaitingWords } from '../ui/StartupStatus';
+import { WaitingWords } from '../ui/StartupStatus';
+import { StartupCard } from '../ui/StateCard';
 
 const labels: Record<QuestionId, string> = {
   'no_later_creator_reply.v1': 'No later reply from you',
   'participant_activity_decline.v1': 'Conversations going quiet',
   'pricing_discussions.v1': 'Pricing discussions',
 };
-const pricingNotice = 'Pricing discussions are not available yet.';
+
+function QuestionField({ onChange, ...props }: { value: QuestionId; onChange: (id: QuestionId) => void; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const shown = useOpenUncovered(open);
+  return <TextField select size="small" label="Question" sx={{ maxWidth: 440 }} {...props}
+    onChange={(event) => onChange(event.target.value as QuestionId)}
+    slotProps={{ select: { open: shown, onOpen: () => setOpen(true), onClose: () => setOpen(false) } }} />;
+}
+
 export function ConversationQuestions({ controller, transport = bridgeTransportStore }: {
   controller?: QuestionStore;
   transport?: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
@@ -44,9 +56,12 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   }, [questions, transport]);
   const enabled = state.catalog?.questions.find((item) => item.question === question)?.enabled === true;
   const busy = state.status === 'running' || state.status === 'loading';
-  const pricingUnavailable = state.catalog?.questions.some((item) => item.question === 'pricing_discussions.v1' && !item.enabled);
+  const choices = (Object.keys(labels) as QuestionId[]).filter(id => id === question
+    || state.catalog?.questions.some(item => item.question === id && item.enabled));
   const { startup, renewing } = useSavedResults('analytics', Boolean(state.result), busy || !state.canRun);
-  const feedback = renewing ? null : startup ?? (!state.canRun ? state.message : validation ?? (busy
+  const failure = startup !== null && isFailure(startup) ? startup : null;
+  usePageStatus(startup && !failure ? { label: startup, sentence: 'You can run a question after that.', waiting: true } : null);
+  const feedback = renewing || startup ? null : (!state.canRun ? state.message : validation ?? (busy
     ? state.status === 'running' ? 'Checking saved conversations…' : 'Loading available questions…'
     : state.message));
   const feedbackError = state.canRun && !startup && (Boolean(validation) || state.status === 'error');
@@ -70,35 +85,30 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
     setValidation(null);
     questions.actions.invalidate('Dates changed. Run the question again.');
   }
-  return (
+  return <>
+    <Covered cover={failure && <StartupCard message={failure} />}>
     <Panel component="section" aria-labelledby="conversation-questions-title" sx={{ p: { xs: 2, sm: 3 }, minWidth: 0 }}
       data-journey-state="questions.controls">
       <Stack spacing={2}>
         <Box>
-          <Typography id="conversation-questions-title" component="h2" variant="h6">Conversation questions</Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
+          <VisuallyHidden as="h2" id="conversation-questions-title">Conversation questions</VisuallyHidden>
+          <Typography variant="body2" color="text.secondary">
             Find saved conversations and inspect the messages behind each result.
           </Typography>
         </Box>
         <Stack component="form" onSubmit={submit} spacing={2}>
-          <TextField
-            select
-            size="small"
-            label="Question"
+          <QuestionField
             value={question}
-            sx={{ maxWidth: 440 }}
-            helperText={pricingUnavailable ? pricingNotice : ' '}
-            onChange={(event) => {
-              setQuestion(event.target.value as QuestionId);
+            onChange={(id) => {
+              setQuestion(id);
               setValidation(null);
               questions.actions.invalidate('Question changed. Run it again.');
             }}
           >
-            {Object.entries(labels).map(([id, label]) => <MenuItem key={id} value={id}
-              disabled={state.catalog?.questions.find((item) => item.question === id)?.enabled !== true}>
-              {label}{state.catalog?.questions.find((item) => item.question === id)?.enabled !== true ? ' — not available yet' : ''}
+            {choices.map(id => <MenuItem key={id} value={id}>
+              {labels[id]}{state.catalog && id === question && !enabled ? ' — not available yet' : ''}
             </MenuItem>)}
-          </TextField>
+          </QuestionField>
           {activity ? (
             <TextField size="small" type="datetime-local" label="Compare through" value={through} sx={{ maxWidth: 440 }}
               onChange={(event) => {
@@ -116,11 +126,11 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             </Stack>
           )}
           <Typography variant="caption" color="text.secondary">
-            Dates use {Intl.DateTimeFormat().resolvedOptions().timeZone}. These filters apply only to conversation questions.
+            Dates use {Intl.DateTimeFormat().resolvedOptions().timeZone}.
           </Typography>
           <Stack direction="row" spacing={1}>
             <Button size="small" type="submit" variant="contained" aria-busy={busy} disabled={!enabled || !state.canRun || (busy && !renewing)} aria-disabled={renewing}>Run question</Button>
-            {!state.catalog && state.canRun && !busy && <Button size="small" variant="outlined" onClick={() => void questions.actions.catalog()}>Retry</Button>}
+            {!state.catalog && state.canRun && !busy && <Button size="small" variant="outlined" onClick={() => void questions.actions.catalog()}>Try again</Button>}
           </Stack>
           <Box>
             <WaitingWords renewing={renewing} color="text.secondary">Checking saved conversations…</WaitingWords>
@@ -133,7 +143,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
               data-question-status="feedback"
               sx={{ lineHeight: '1.25rem', height: { xs: '3.75rem', sm: '2.5rem' }, overflow: 'clip' }}
             >
-              {startup ? <StartupText message={startup} /> : state.message ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
+              {state.message && feedback ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
             </Typography>
           </Box>
         </Stack>
@@ -186,7 +196,8 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
           </Stack>
         </Stack>}</ResultSlot></Box>}
       </Stack>
-      <QuestionSourceDialog state={state} actions={questions.actions} />
     </Panel>
-  );
+    </Covered>
+    <QuestionSourceDialog state={state} actions={questions.actions} />
+  </>;
 }

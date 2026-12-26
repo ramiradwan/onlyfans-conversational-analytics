@@ -1,12 +1,13 @@
 import { Box, Stack, ToggleButton, ToggleButtonGroup, Typography, styled, useTheme } from '@mui/material';
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 
 import {
   formatDateLabel,
-  formatDay,
   formatSentimentScore,
   sentimentLabel,
+  sentimentPolarity,
   type AnalyticsToneDays,
+  type SentimentPolarity,
 } from '../../analytics';
 import { componentTokens } from '../../theme';
 import { appear, lineArrival, pointArrival } from '../../theme/presentationMotion';
@@ -25,8 +26,6 @@ const PLOT_WIDTH = WIDTH - LEFT - RIGHT;
 const PLOT_END = WIDTH - RIGHT;
 const PLOT_HEIGHT = HEIGHT - TOP - BOTTOM;
 const ZERO_Y = TOP + PLOT_HEIGHT / 2;
-
-type Polarity = 'positive' | 'neutral' | 'negative';
 
 interface ActivePoint {
   at: string;
@@ -70,7 +69,7 @@ const AxisLabel = styled('span')(({ theme }) => ({
 
 const MarkButton = styled('button', {
   shouldForwardProp: (property) => property !== '$polarity',
-})<{ $polarity: Polarity }>(({ theme, $polarity }) => {
+})<{ $polarity: SentimentPolarity }>(({ theme, $polarity }) => {
   const color =
     $polarity === 'positive'
       ? theme.vars.palette.chart.positive
@@ -117,7 +116,7 @@ const MarkButton = styled('button', {
     // eslint-disable-next-line no-restricted-syntax -- The same for its sign.
     '&[data-emphasized="true"] .chart-marker-symbol, &:hover .chart-marker-symbol, &:focus-visible .chart-marker-symbol': reveal,
     '&[data-endpoint="true"]::before': {
-      backgroundColor: theme.vars.palette.measurement.main,
+      backgroundColor: color,
       border: `${componentTokens.analytics.latestMarkRingWidth}px solid ${theme.vars.palette.background.paper}`,
       borderRadius: '50%',
       height: componentTokens.analytics.latestMarkSize,
@@ -125,7 +124,7 @@ const MarkButton = styled('button', {
       boxSizing: 'content-box',
       '@starting-style': { opacity: 0 },
     },
-    '&[data-endpoint="true"] .chart-marker-symbol': { color: theme.vars.palette.measurement.contrastText, transform: 'none' },
+    '&[data-endpoint="true"] .chart-marker-symbol': { color: theme.vars.palette.background.paper, transform: 'none' },
     '&:focus-visible': {
       borderRadius: '50%',
       outline: `2px solid ${theme.vars.palette.primary.main}`,
@@ -188,16 +187,35 @@ function yForSentiment(value: number): number {
   return TOP + ((1 - value) / 2) * PLOT_HEIGHT;
 }
 
-function pointPolarity(value: number): Polarity {
-  if (value > 0.05) return 'positive';
-  if (value < -0.05) return 'negative';
-  return 'neutral';
-}
-
-function markerSymbol(polarity: Polarity): string {
+function markerSymbol(polarity: SentimentPolarity): string {
   if (polarity === 'positive') return '+';
   if (polarity === 'negative') return '−';
   return '•';
+}
+
+/** A word and a line below it. The same two lines hold their place while the average is still coming. */
+function headline(word: ReactNode, note: ReactNode) {
+  return (
+    <>
+      <Typography variant="h2" component="p" sx={{ display: 'flex', alignItems: 'center', gap: 1, fontWeight: 600, minHeight: '1lh' }}>{word}</Typography>
+      <Typography variant="body2" sx={{ color: 'text.secondary' }}>{note}</Typography>
+    </>
+  );
+}
+
+/** The average tone of the messages that the days count, as a word with its sign. */
+function averageTone(value: number) {
+  const polarity = sentimentPolarity(value);
+  return headline(
+    <>
+      <Box component="span" aria-hidden="true" sx={{ alignItems: 'center', border: 2, borderColor: `sentiment.${polarity}`, borderRadius: '50%',
+        color: `sentiment.${polarity}`, display: 'flex', flexShrink: 0, fontSize: '1.25rem', height: '1.75rem', justifyContent: 'center', lineHeight: 1, width: '1.75rem' }}>
+        {markerSymbol(polarity)}
+      </Box>
+      {sentimentLabel(value)}
+    </>,
+    <>{formatSentimentScore(value)} on average</>,
+  );
 }
 
 export interface SentimentEngagementTrendProps {
@@ -208,13 +226,17 @@ export interface SentimentEngagementTrendProps {
 
 export function SentimentEngagementTrend({ days: { first, last, points, countedFrom }, none }: SentimentEngagementTrendProps) {
   const theme = useTheme();
-  const tooltipId = useId().replace(/:/g, '') + '-tooltip';
+  const id = useId().replace(/:/g, '');
+  const [tooltipId, areaId] = [id + '-tooltip', id + '-area'];
   const [active, setActive] = useState<ActivePoint | null>(null);
   const [view, setView] = useState<'chart' | 'table'>('chart');
   if (active && !points.some((point) => point.at === active.at)) setActive(null);
 
   const latest = points.at(-1);
   const waiting = !latest && !none;
+  // An average over a part of the days would change with every day that is added.
+  const messages = countedFrom === -Infinity ? points.reduce((sum, { sampleCount }) => sum + sampleCount, 0) : 0;
+  const average = messages ? points.reduce((sum, { value, sampleCount }) => sum + value * sampleCount, 0) / messages : null;
   const start = first ? Date.parse(first) : 0;
   const span = last ? Date.parse(last) - start : 0;
   const xFor = (at: string) => LEFT + (span ? (Date.parse(at) - start) / span : 0.5) * PLOT_WIDTH;
@@ -238,19 +260,12 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
         useFlexGap
         sx={{ alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}
       >
-        {/* One width and one line height for the value and for what takes its place, so nothing moves around them. */}
         <Box sx={{ flex: '1 1 15rem', minWidth: 0 }}>
-          <ResultSlot empty={waiting} placeholder={<Typography variant="insight"><ComingValue /></Typography>}>
-            {latest ? <Box data-visual="latest-tone" sx={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 1.5 }}>
-              <Typography component="span" variant="detailLabel" sx={{ color: 'text.secondary' }}>
-                {formatDay(latest.at)}: {sentimentLabel(latest.value)}{' '}
-              </Typography>
-              <Typography component="span" variant="insight" sx={{ color: 'measurement.dark' }}>
-                {formatSentimentScore(latest.value)}
-              </Typography>
-            </Box> : <Typography component="p" variant="insight">
-              <Typography component="span" role="status" sx={{ color: 'text.secondary', letterSpacing: 'normal' }}>{none}</Typography>
-            </Typography>}
+          <ResultSlot empty={average === null && !none} placeholder={headline(<ComingValue width="4em" />, <ComingValue width="7em" />)}>
+            <Box data-visual="average-tone">
+              {average !== null ? averageTone(average)
+                : headline(<Typography component="span" role="status" sx={{ color: 'text.secondary', letterSpacing: 'normal' }}>{none}</Typography>, '\u00a0')}
+            </Box>
           </ResultSlot>
         </Box>
         <ToggleButtonGroup
@@ -318,11 +333,17 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
                 strokeWidth="1"
                 vectorEffect="non-scaling-stroke"
               />
-              <path d={area} fill={theme.vars.palette.chart.area} />
+              {/* One area, positive above the zero line and negative below it. */}
+              <linearGradient id={areaId} gradientUnits="userSpaceOnUse" x1="0" x2="0" y1={ZERO_Y} y2={HEIGHT}>
+                <stop offset="0" stopColor={theme.vars.palette.chart.positive} />
+                <stop offset="0" stopColor={theme.vars.palette.chart.negative} />
+              </linearGradient>
+              <path d={area} fill={`url(#${areaId})`} fillOpacity={componentTokens.analytics.toneAreaOpacity} data-visual="tone-area" />
               <path
                 d={line}
                 fill="none"
-                stroke={theme.vars.palette.chart.sentiment}
+                data-visual="tone-line"
+                stroke={theme.vars.palette.chart.neutral}
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 strokeWidth="2.5"
@@ -348,7 +369,7 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
             {points.map((point) => {
               const x = xFor(point.at);
               const y = yForSentiment(point.value);
-              const polarity = pointPolarity(point.value);
+              const polarity = sentimentPolarity(point.value);
               const label = `${day(point.at)}: ${sentimentLabel(point.value)} tone, ${formatSentimentScore(point.value)}, ${point.sampleCount} messages`;
               return (
                 <MarkButton

@@ -2218,14 +2218,17 @@ class ProjectionRepository:
         account: sqlite3.Row | None,
         *,
         missing_reason: str,
+        refused: bool = False,
     ) -> dict[str, Any]:
         if account is None:
+            # Without a stored record nothing is missing. A stored record waits for its replay.
+            status = "unavailable" if refused else "pending" if canonical_revision else "current"
             return {
-                "status": "unavailable",
+                "status": status,
                 "canonical_revision": canonical_revision,
                 "projected_revision": 0,
                 "projected_at": None,
-                "reason": missing_reason,
+                "reason": None if status == "current" else missing_reason,
             }
         projected = int(account[1])
         stored_status = str(account[4])
@@ -2261,7 +2264,17 @@ class ProjectionRepository:
             missing_reason=(
                 "projection_missing" if raw_account is None else "projection_activation_pending"
             ),
+            refused=authority is None and self._policy_refused(account_id),
         )
+
+    def _policy_refused(self, account_id: str) -> bool:
+        """Say whether the archive policy keeps the inbox closed, which no replay ends."""
+        with self.canonical.database.read() as connection:
+            try:
+                account_kept_days(connection, account_id)
+            except RetentionPolicyError:
+                return True
+        return False
 
     def pending_accounts(self) -> list[str]:
         """Return accounts whose durable projection/activation work needs recovery."""

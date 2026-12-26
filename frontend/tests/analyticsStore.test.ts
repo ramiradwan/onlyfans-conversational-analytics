@@ -281,7 +281,7 @@ describe('analytics session store', () => {
       message: 'authentication failed',
     }));
     await store.getState().actions.refresh();
-    expect(store.getState().state).toMatchObject({ status: 'error', data: null });
+    expect(store.getState().state).toMatchObject({ status: 'error', data: null, recovery: 'none' });
   });
 
   it('applies latest-request-wins and aborts stale refreshes', async () => {
@@ -314,7 +314,7 @@ describe('analytics session store', () => {
 
     await store.getState().actions.setDateRange({ startDate: '2026-06-30', endDate: '2026-06-01' });
     expect(fetchUpdate).not.toHaveBeenCalled();
-    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The start date must not be after the end date.' });
+    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The start date must not be after the end date.', recovery: 'none' });
   });
 
   it('never touches browser storage', async () => {
@@ -364,7 +364,7 @@ it('keeps internal verification details out of the analytics failure card', asyn
   const store = createAnalyticsStore({ fetchUpdate });
   try {
     await store.getState().actions.activate();
-    expect(store.getState().state).toMatchObject({ status: 'error', message: 'We couldn’t open these results. Try again.' });
+    expect(store.getState().state).toMatchObject({ status: 'error', message: null, recovery: 'retry' });
   } finally { store.getState().actions.deactivate(); }
 });
 
@@ -375,7 +375,7 @@ it('says that it keeps trying when a failed read is repeated', async () => {
   try {
     await store.getState().actions.activate();
     await vi.advanceTimersByTimeAsync(12_000);
-    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The app keeps trying.' });
+    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The app keeps trying.', recovery: 'repeats' });
     const calls = fetchUpdate.mock.calls.length;
     await vi.advanceTimersByTimeAsync(30_000);
     expect(fetchUpdate.mock.calls.length).toBeGreaterThan(calls);

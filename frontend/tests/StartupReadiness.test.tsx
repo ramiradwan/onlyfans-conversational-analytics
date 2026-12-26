@@ -72,6 +72,9 @@ function status(text: string, count = 1) {
   for (const element of elements) expect(element.closest('header [aria-live="polite"], [role="status"][aria-live="polite"]')).toBeTruthy();
 }
 
+/** The card of each failure: what failed, then what to do. */
+const failures = () => screen.queryAllByRole('alert').map(card => [...card.querySelectorAll('h2, p')].map(line => line.textContent).join('|'));
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(0);
@@ -333,13 +336,11 @@ it('returns to starting on a message read and repeats the read only after readin
 
 it('uses unavailable copy only for a reported failure and recovers from it', async () => {
   await open(everyStore('unavailable'));
-  status(`We couldn’t open your inbox. ${quitAndOpen}`);
-  expect(screen.getByText('Restart the app to open your inbox.')).toBeTruthy();
+  expect(failures().sort()).toEqual([
+    `We couldn’t open your analytics.|${quitAndOpen}`, `We couldn’t open your inbox.|${quitAndOpen}`,
+    `We couldn’t open your report.|${quitAndOpen}`, `We couldn’t open your report.|${quitAndOpen}`,
+  ]);
   expect(screen.getByText('Change dates').closest('[inert]')).toBeTruthy();
-  const heading = screen.getByRole('heading', { name: 'We couldn’t open your analytics.' });
-  const region = heading.closest('[role="status"][aria-live="polite"]');
-  expect(region?.textContent).toContain(quitAndOpen);
-  status(`We couldn’t open your report. ${quitAndOpen}`, 2);
   await push(everyStore('ready'));
   await advance(50);
   expect(screen.queryByText(/Quit the app/)).toBeNull();
@@ -348,18 +349,14 @@ it('uses unavailable copy only for a reported failure and recovers from it', asy
 
 it('asks for a restart only for a failure that does not end by itself', async () => {
   await open({ inbox: 'ready', findings: 'unavailable', analytics: 'unavailable', retrying: true });
+  const cards = (advice: string) => [`We couldn’t open your analytics.|${advice}`, ...Array(2).fill(`We couldn’t open your report.|${advice}`)];
   const heading = screen.getByRole('heading', { name: 'We couldn’t open your analytics.' });
-  const icon = () => document.querySelectorAll('[role="status"] [data-testid="ErrorOutlinedIcon"]').length;
-  expect(heading.closest('[role="status"]')?.textContent).toContain(keepsTrying);
-  status(`We couldn’t open your report. ${keepsTrying}`, 2);
+  expect(failures().sort()).toEqual(cards(keepsTrying));
   expect(screen.queryByText(/Quit the app/)).toBeNull();
-  const icons = icon();
   await push({ retrying: undefined });
   expect(heading.isConnected).toBe(true);
-  expect(heading.closest('[role="status"]')?.textContent).toContain(quitAndOpen);
-  status(`We couldn’t open your report. ${quitAndOpen}`, 2);
+  expect(failures().sort()).toEqual(cards(quitAndOpen));
   expect(document.body.textContent).not.toContain(keepsTrying);
-  expect(icon()).toBe(icons);
   await push({ retrying: true });
   expect(screen.queryByText(/Quit the app/)).toBeNull();
 });
@@ -476,7 +473,7 @@ it.each(['storage_unavailable', 'projection_unavailable', 'analytics_projection_
       void createMessageApi().getPage({ conversationId: 'sample', signal: abort.signal }).catch(() => null);
     }
     await advance();
-    status(analyticsFailure ? 'We couldn’t open your analytics.' : `We couldn’t open your inbox. ${quitAndOpen}`);
+    expect(failures()).toEqual([`We couldn’t open your ${analyticsFailure ? 'analytics' : 'inbox'}.|${quitAndOpen}`]);
     expect(screen.queryByText(detail)).toBeNull();
     abort.abort();
     await advance(2000);

@@ -45,34 +45,7 @@ export interface StatusMessage {
   title: string;
 }
 
-const EXTENSION_ISSUES: Record<Exclude<ExtensionConnection, 'connected' | 'unknown'>, StatusMessage> = {
-  offline: {
-    title: 'Connection interrupted',
-    detail: 'New messages cannot reach this app while the extension is disconnected.',
-    severity: 'warning',
-  },
-  not_responding: {
-    title: 'Browser extension not responding',
-    detail: 'The app has not received a recent extension response.',
-    severity: 'warning',
-  },
-  applying_settings: {
-    title: 'Applying your settings',
-    detail: 'Waiting for the browser extension to apply your latest settings.',
-    severity: 'info',
-  },
-  settings_problem: {
-    title: 'Browser extension needs attention',
-    detail: 'It couldn’t apply your latest settings, so new messages may be delayed.',
-    severity: 'warning',
-  },
-};
-
-export function extensionIssue(connection: ExtensionConnection): StatusMessage | null {
-  return connection === 'connected' || connection === 'unknown' ? null : EXTENSION_ISSUES[connection];
-}
-
-export const EXTENSION_LABELS = ['Connected', 'Catching up', 'Reconnecting…', 'Checking…', 'Not connected', 'Not responding', 'Applying settings', 'Needs attention'] as const;
+export const EXTENSION_LABELS = ['Connected', 'Catching up', 'Checking…', 'Not connected', 'Not responding', 'Applying settings', 'Needs attention'] as const;
 
 export function extensionLabel(connection: ExtensionConnection): (typeof EXTENSION_LABELS)[number] {
   switch (connection) {

@@ -23,6 +23,7 @@ export function qualifyThemeColors(root: JsonObject) {
   const pairs: PairResult[] = [];
   const distances: { mode: string; first: string; second: string; deltaEOK: number }[] = [];
   const modes = ['light', 'dark'];
+  const { toneAreaOpacity } = object(root, 'tier3.analytics');
   const offer = object(root, 'tier3.offerPrice');
   if (!offer || Object.keys(offer).length !== modes.length) throw new Error('Expected both offer price schemes');
   const reserved = ['main', 'light', 'dark', 'ink'].map(role => parseColor(color(root, 'tier1.colorFamily.financial.' + role)));
@@ -69,11 +70,16 @@ export function qualifyThemeColors(root: JsonObject) {
     if (color(intents, 'chart.opportunity') !== color(intents, 'measurement.main')) {
       throw new Error(mode + ': opportunity must use measurement jade');
     }
-    const chartMarks = ['sentiment', 'volume', 'baseline', 'opportunity', 'positive', 'negative', 'neutral', 'unknown',
+    const chartMarks = ['volume', 'baseline', 'opportunity', 'positive', 'negative', 'neutral', 'unknown',
       ...Array.from({ length: 8 }, (_, index) => 'categorical' + (index + 1))];
     for (const role of chartMarks) requirePair('chart.' + role, 'surface.paper', 3);
-    for (const role of ['positive', 'negative', 'neutral', 'unknown']) {
-      requirePair('sentiment.' + role, 'chart.area', 3);
+    for (const sign of ['positive', 'negative']) {
+      const area = color(intents, 'chart.' + sign).replace(')', ` / ${toneAreaOpacity})`);
+      for (const mark of [sign, 'neutral', 'baseline']) {
+        const ratio = contrastRatioOnComposite(color(intents, 'chart.' + mark), area, color(intents, 'surface.paper'));
+        pairs.push({ mode, foreground: 'chart.' + mark, background: `tone area ${sign} over surface.paper`, minimum: 3, ratio });
+        if (ratio < 3) throw new Error(`${mode}.chart.${mark} on the ${sign} tone area has ${ratio}:1 contrast; requires 3:1`);
+      }
     }
     for (const role of ['positive', 'negative']) {
       requirePair('sentiment.' + role, 'communication.incomingSurface', 3);
@@ -91,6 +97,7 @@ export function qualifyThemeColors(root: JsonObject) {
     if (color(intents, 'action.state.focus') !== color(intents, 'action.state.hover')) throw new Error(mode + ': focus must use the authored hover fill');
     requirePair('measurement.dark', 'surface.paper', 4.5);
     for (const tone of ['info', 'success', 'warning', 'error']) {
+      requirePair('feedback.' + tone + '.main', 'surface.feedback.' + tone + '.fill', 3);
       requirePair('text.primary', 'surface.feedback.' + tone + '.fill', 4.5);
       requirePair('text.secondary', 'surface.feedback.' + tone + '.fill', 4.5);
       requirePair('action.state.selectedForeground', 'surface.feedback.' + tone + '.fill', 4.5);
@@ -101,6 +108,11 @@ export function qualifyThemeColors(root: JsonObject) {
       for (const text of ['ink', 'note']) requirePair(`surface.recency.${step}.${text}`, `surface.recency.${step}.fill`, 4.5);
     }
     requirePair('action.state.selectedForeground', 'action.state.selected', 4.5);
+    // The link to the open page or section stands alone on its surface, so its fill has to be seen without a neighbor beside it.
+    for (const backdrop of ['surface.canvas', 'surface.paper']) {
+      const deltaEOK = new Color(color(intents, 'action.state.current')).deltaE(new Color(color(intents, backdrop)), 'OK');
+      if (deltaEOK < 0.06) throw new Error(`${mode}.action.state.current is ${deltaEOK.toFixed(3)} from ${backdrop}; requires 0.06`);
+    }
     function requireOverlay(foreground: string, overlay: string, backdrop: string): void {
       const ratio = contrastRatioOnComposite(color(intents, foreground), color(intents, overlay), color(intents, backdrop));
       pairs.push({ mode, foreground, background: overlay + ' over ' + backdrop, minimum: 4.5, ratio });
@@ -112,7 +124,7 @@ export function qualifyThemeColors(root: JsonObject) {
       }
       for (const step of ['recent', 'earlier', 'older']) requireOverlay(`surface.recency.${step}.note`, tint, `surface.recency.${step}.fill`);
     }
-    requireOverlay('action.state.selectedForeground', 'action.state.pressed', 'surface.segment.selected');
+    for (const fill of ['surface.segment.selected', 'action.state.current']) requireOverlay('action.state.selectedForeground', 'action.state.pressed', fill);
     for (const backdrop of ['surface.paper', 'surface.canvas']) {
       const ratio = contrastRatioOnComposite(color(intents, 'surface.tooltip.text'), color(intents, 'surface.tooltip.fill'), color(intents, backdrop));
       pairs.push({ mode, foreground: 'surface.tooltip.text', background: 'surface.tooltip.fill over ' + backdrop, minimum: 4.5, ratio });

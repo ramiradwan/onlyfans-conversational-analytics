@@ -5,4 +5,5 @@ export * from './RevealGroup';
 export * from './SessionHold';
 export * from './SettingsSection';
 export * from './StatusChip';
+export * from './StatusText';
 export * from './VisuallyHidden';  

@@ -81,7 +81,7 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
     403: { code: 'account_binding_mismatch', message: 'This account can’t view these analytics.' },
     404: { code: 'analytics_unavailable', message: 'Analytics aren’t available for this account yet.' },
     422: { code: 'analytics_request_invalid', message: 'Choose a valid date range.' },
-    503: { code: 'analytics_unavailable', message: 'Analytics are unavailable right now.' },
+    503: { code: 'analytics_unavailable', message: 'The app keeps trying.' },
   };
   const fallback = status === null
     ? { code: 'analytics_http_error', message: 'The app keeps trying.' }

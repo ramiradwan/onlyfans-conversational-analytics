@@ -243,6 +243,7 @@ export const storyErrorState: AnalyticsReadState = {
   data: null,
   isRefreshing: false,
   message: 'The app keeps trying.',
+  recovery: 'repeats',
   previousStatus: null,
 };
 

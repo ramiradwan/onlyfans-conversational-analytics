@@ -510,11 +510,38 @@ def test_a_longer_archive_does_not_show_removed_messages_again(three, policy, da
     assert three.pages("due")[0][0] == [] and three.pages("kept")[0][0]
 
 
+def told(creator):
+    """What an open page is told about the inbox."""
+    state = creator.owner.state(ACCOUNT)
+    return state["status"], state["reason"], InMemoryTransportManager(creator.stores).system_state_payload(ACCOUNT)["readiness"]
+
+
+def test_an_account_without_records_has_a_current_inbox(creator):
+    assert told(creator) == ("current", None, "degraded")
+    assert creator.owner.window_snapshot(ACCOUNT)["conversations"] == []
+
+
+def test_first_records_wait_for_their_replay(creator):
+    creator.seed([chat("first")], [raw_message("first", "first")])
+    assert told(creator) == ("pending", "projection_missing", "degraded")
+    creator.replay()
+    assert told(creator) == ("current", None, "degraded")
+
+
+def test_a_removal_waits_for_its_replay(three):
+    three.retention.delete_message(ACCOUNT, "other")
+    assert told(three) == ("pending", "projection_activation_pending", "degraded")
+    three.replay()
+    assert told(three) == ("current", None, "degraded")
+
+
 def test_a_refused_archive_policy_closes_the_inbox(three, monkeypatch):
     three.retention.set_policy(ACCOUNT, "indefinite_until_delete", creator_action_ref="test")
     three.replay()
     assert three.pages("due")[0][0]
     monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
+    status, _, readiness = told(three)
+    assert (status, readiness) == ("unavailable", "unavailable")
     for read in (three.owner.window_snapshot, three.owner.inbox_window):
         with pytest.raises(ProjectionReplayPending):
             read(ACCOUNT)

@@ -89,7 +89,6 @@ export const brandTypography = {
     "h4": "1.5rem",
     "h5": "1.25rem",
     "h6": "1rem",
-    "insight": "2.875rem",
     "kpi": "clamp(3.25rem, 5vw, 4.5rem)",
     "metric": "clamp(2rem, 3vw, 2.5rem)",
     "metricUnit": "1.25rem",
@@ -243,6 +242,7 @@ export const semanticIntents = {
         "main": "oklch(81.7817% 0.01289 156.94)"
       },
       "state": {
+        "current": "oklch(30.4536% 0.03004 181.98)",
         "disabled": "oklch(100.0000% 0.00000 0.00 / 0.30)",
         "focus": "oklch(96.7794% 0.00449 134.85 / 0.07)",
         "hover": "oklch(96.7794% 0.00449 134.85 / 0.07)",
@@ -258,7 +258,6 @@ export const semanticIntents = {
       "main": "oklch(68.2072% 0.17271 282.31)"
     },
     "chart": {
-      "area": "oklch(30.4536% 0.03004 181.98)",
       "baseline": "oklch(71.2460% 0.01862 158.93)",
       "categorical1": "oklch(67.9613% 0.11788 210.83)",
       "categorical2": "oklch(52.8516% 0.17984 142.50)",
@@ -273,7 +272,6 @@ export const semanticIntents = {
       "neutral": "oklch(75.7108% 0.01924 155.69)",
       "opportunity": "oklch(75.5245% 0.06228 181.42)",
       "positive": "oklch(63.7937% 0.10617 147.12)",
-      "sentiment": "oklch(75.5245% 0.06228 181.42)",
       "unknown": "oklch(65.0568% 0.16930 280.23)",
       "volume": "oklch(75.5245% 0.06228 181.42)"
     },
@@ -453,6 +451,7 @@ export const semanticIntents = {
         "main": "oklch(49.1619% 0.00685 153.64)"
       },
       "state": {
+        "current": "oklch(90.2158% 0.02295 183.13)",
         "disabled": "oklch(21.9569% 0.00360 164.71 / 0.30)",
         "focus": "oklch(21.9569% 0.00360 164.71 / 0.06)",
         "hover": "oklch(21.9569% 0.00360 164.71 / 0.06)",
@@ -468,7 +467,6 @@ export const semanticIntents = {
       "main": "oklch(55.5912% 0.22480 277.32)"
     },
     "chart": {
-      "area": "oklch(95.0072% 0.01094 182.87)",
       "baseline": "oklch(52.9987% 0.00786 145.46)",
       "categorical1": "oklch(61.1455% 0.10629 211.41)",
       "categorical2": "oklch(52.8516% 0.17984 142.50)",
@@ -483,7 +481,6 @@ export const semanticIntents = {
       "neutral": "oklch(55.1753% 0.01609 155.30)",
       "opportunity": "oklch(52.3257% 0.08827 186.65)",
       "positive": "oklch(52.8516% 0.17984 142.50)",
-      "sentiment": "oklch(52.3257% 0.08827 186.65)",
       "unknown": "oklch(40.9284% 0.18096 265.79)",
       "volume": "oklch(52.3257% 0.08827 186.65)"
     },
@@ -683,7 +680,6 @@ export const semanticColorSchemes = {
       "main": "oklch(68.2072% 0.17271 282.31)"
     },
     "chart": {
-      "area": "oklch(30.4536% 0.03004 181.98)",
       "baseline": "oklch(71.2460% 0.01862 158.93)",
       "categorical1": "oklch(67.9613% 0.11788 210.83)",
       "categorical2": "oklch(52.8516% 0.17984 142.50)",
@@ -698,7 +694,6 @@ export const semanticColorSchemes = {
       "neutral": "oklch(75.7108% 0.01924 155.69)",
       "opportunity": "oklch(75.5245% 0.06228 181.42)",
       "positive": "oklch(63.7937% 0.10617 147.12)",
-      "sentiment": "oklch(75.5245% 0.06228 181.42)",
       "unknown": "oklch(65.0568% 0.16930 280.23)",
       "volume": "oklch(75.5245% 0.06228 181.42)"
     },
@@ -859,7 +854,6 @@ export const semanticColorSchemes = {
       "main": "oklch(55.5912% 0.22480 277.32)"
     },
     "chart": {
-      "area": "oklch(95.0072% 0.01094 182.87)",
       "baseline": "oklch(52.9987% 0.00786 145.46)",
       "categorical1": "oklch(61.1455% 0.10629 211.41)",
       "categorical2": "oklch(52.8516% 0.17984 142.50)",
@@ -874,7 +868,6 @@ export const semanticColorSchemes = {
       "neutral": "oklch(55.1753% 0.01609 155.30)",
       "opportunity": "oklch(52.3257% 0.08827 186.65)",
       "positive": "oklch(52.8516% 0.17984 142.50)",
-      "sentiment": "oklch(52.3257% 0.08827 186.65)",
       "unknown": "oklch(40.9284% 0.18096 265.79)",
       "volume": "oklch(52.3257% 0.08827 186.65)"
     },
@@ -1071,14 +1064,6 @@ export const typography = {
     "letterSpacing": "-0.01em",
     "lineHeight": 1.4
   },
-  "insight": {
-    "fontFamily": "\"Space Grotesk Variable\", \"Space Grotesk Variable Fallback\", \"Space Grotesk\", \"Inter Variable\", sans-serif",
-    "fontSize": "2.875rem",
-    "fontVariantNumeric": "tabular-nums",
-    "fontWeight": 600,
-    "letterSpacing": "-0.03em",
-    "lineHeight": 1.1
-  },
   "kpi": {
     "fontFamily": "\"Space Grotesk Variable\", \"Space Grotesk Variable Fallback\", \"Space Grotesk\", \"Inter Variable\", sans-serif",
     "fontSize": "clamp(3.25rem, 5vw, 4.5rem)",
@@ -1236,6 +1221,7 @@ export const componentTokens = {
     "markSize": 8,
     "metricIconSize": 48,
     "refreshOpacity": 0.56,
+    "toneAreaOpacity": 0.16,
     "topicColumns": "minmax(0, 1.6fr) minmax(0, 2fr) 5.75rem 11rem",
     "topicTableMinWidth": "35rem"
   },

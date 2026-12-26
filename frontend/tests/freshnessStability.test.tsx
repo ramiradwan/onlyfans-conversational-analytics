@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { useSyncExternalStore } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ConnectionLine } from '../src/components/ui/ConnectionLine';
+import { usePageStatus } from '../src/hooks/usePageStatus';
 import { AppAppBar } from '../src/layouts/AppAppBar';
 import { bridgeTransportStore as store } from '../src/store/transportStore';
 import snapshot from '../../shared/fixtures/protocol/v2/state.snapshot.json';
@@ -25,13 +25,18 @@ const present = (freshness: CatchupFreshness | null) => presentFreshness({ fresh
 afterEach(() => { cleanup(); connectionGrace.dispose(); vi.useRealTimers(); });
 
 describe('freshness evidence', () => {
-  it('keeps the connection note within three detail facts', () => {
-    connectionGrace.observe(false, true);
+  it('shows at most three detail facts', () => {
     const value = { ...fresh('behind', 'awaiting_check'), last_closed_at: now.toISOString(), observing_since: now.toISOString() };
-    const view = render(<ThemeProvider theme={theme}><FreshnessStatus freshness={value} bridge="connected" snapshotUsable now={now} timeZone="UTC" /></ThemeProvider>);
+    const view = render(<ThemeProvider theme={theme}><FreshnessStatus freshness={value} bridge="connected" messages="Behind" snapshotUsable now={now} timeZone="UTC" /></ThemeProvider>);
     fireEvent.click(view.getByRole('button'));
     expect(view.getByRole('dialog').querySelectorAll('dt')).toHaveLength(3);
-    expect(view.getByText('Reconnecting')).toBeTruthy();
+  });
+  it('says what the app does about a lost connection, and marks it only when it lasts', () => {
+    const lost = (interrupted: boolean) => presentFreshness({ freshness: fresh('current'), bridge: 'reconnecting', interrupted, snapshotUsable: true, now, timeZone: 'UTC' });
+    expect(lost(false)).toMatchObject({ label: 'Reconnecting…', tone: 'unknown' });
+    expect(lost(true)).toMatchObject({ label: 'Reconnecting…', tone: 'attention' });
+    // The app is connected, so it can't bring back what is missing.
+    expect(presentFreshness({ freshness: fresh('current'), bridge: 'connected', interrupted: true, snapshotUsable: true, now, timeZone: 'UTC' })).toMatchObject({ label: 'Extension not connected', tone: 'attention' });
   });
   it('never reuses a previous closure during a check', () => {
     expect(present(fresh('checking', 'canary')).label).toBe('Checking messages');
@@ -85,7 +90,9 @@ describe('loading label timing', () => {
 describe('shared interruption grace', () => {
   it('shows one interruption across route remount and repeated lost connections', () => {
     vi.useFakeTimers();
-    const draw = () => render(<ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /><ConnectionLine /></ThemeProvider>);
+    const draw = () => render(<ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /></ThemeProvider>);
+    // The header has one place for a wide window and one for a narrow one.
+    const status = (view: ReturnType<typeof draw>) => view.getAllByRole('button', { name: /^Status: / })[0]!;
     const recover = () => {
       store.setConnection('connected');
       store.applySnapshot(snapshot.payload as Parameters<typeof store.applySnapshot>[0]);
@@ -96,20 +103,46 @@ describe('shared interruption grace', () => {
     try {
       const first = draw();
       act(() => { store.markDisconnected(true); vi.advanceTimersByTime(2000); });
-      expect(first.queryByText('Connection interrupted')).toBeNull();
-      expect(first.queryByRole('status')).toBeNull();
+      expect(status(first).dataset.tone).not.toBe('attention');
       first.unmount();
       const second = draw();
       act(() => { store.setConnection('handshaking'); vi.advanceTimersByTime(999); });
-      expect(second.queryByRole('status')).toBeNull();
+      expect(status(second).dataset.tone).not.toBe('attention');
       act(() => vi.advanceTimersByTime(1));
-      expect(second.getAllByRole('status')).toHaveLength(1);
-      expect(second.getByRole('status').textContent).toContain('Connection interrupted');
+      expect(status(second).dataset.tone).toBe('attention');
+      expect(status(second).textContent).toBe('Reconnecting…');
       act(() => store.setConnection('connected'));
-      expect(second.queryByText('Connection interrupted')).toBeNull();
+      expect(status(second).textContent).not.toBe('Reconnecting…');
       expect(store.getState().readModelState).toBe('degraded');
       act(recover);
-      expect(second.queryByRole('status')).toBeNull();
+      expect(status(second).dataset.tone).not.toBe('attention');
+    } finally { act(() => store.reset()); }
+  });
+
+  it.each(['agent', 'check'])('puts a lost extension before the status of the open page when only the %s says so', (told) => {
+    vi.useFakeTimers();
+    const Page = () => { usePageStatus({ label: 'Disk full · free some space', sentence: 'Messages can’t be counted.', waiting: false }); return null; };
+    store.bindAccount(snapshot.payload.creator_account_id);
+    store.setConnection('connected');
+    store.applySnapshot(snapshot.payload as Parameters<typeof store.applySnapshot>[0]);
+    const tell = (away: boolean) => act(() => {
+      if (told === 'agent') store.setAgent({ ...agent.payload, status: away ? 'disconnected' : 'connected' } as Parameters<typeof store.setAgent>[0]);
+      else store.applySnapshot({ ...snapshot.payload, view_revision: store.getState().viewRevision! + 1,
+        catchup_freshness: away ? fresh('paused', 'extension_offline') : fresh('current') } as Parameters<typeof store.applySnapshot>[0]);
+    });
+    if (told === 'check') store.setAgent(agent.payload as Parameters<typeof store.setAgent>[0]);
+    try {
+      tell(false);
+      const view = render(<ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /><Page /></ThemeProvider>);
+      const status = () => view.getAllByRole('button', { name: /^Status: / })[0]!;
+      const said = () => { act(() => vi.advanceTimersByTime(800)); return status().textContent; };
+      expect(said()).toBe('Disk full · free some space');
+      tell(true);
+      expect(said()).toBe('Disk full · free some space');
+      act(() => vi.advanceTimersByTime(3000));
+      expect([store.getState().connection, said()]).toEqual(['connected', 'Extension not connected']);
+      tell(false);
+      expect(said()).toBe('Disk full · free some space');
     } finally { act(() => store.reset()); }
   });
 

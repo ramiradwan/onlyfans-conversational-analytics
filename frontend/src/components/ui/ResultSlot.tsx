@@ -41,7 +41,6 @@ export class ResultSlot extends Component<Props> {
       if (this.focused !== null) {
         const held = { tabindex: '-1', role: 'group', 'aria-label': 'Updating' };
         for (const [key, value] of Object.entries(held)) node.setAttribute(key, value);
-        node.addEventListener('blur', () => Object.keys(held).forEach(key => node.removeAttribute(key)), { once: true });
         node.focus({ preventScroll: true });
       }
     } else if (previous.empty && !this.props.empty) {
@@ -60,6 +59,10 @@ export class ResultSlot extends Component<Props> {
         const matches = [...node.querySelectorAll<HTMLElement>(controls)].filter(item => name(item) === this.focused);
         if (matches.length === 1) matches[0].focus({ preventScroll: true });
       }
+      // Until now a cover could take the focus and give it back.
+      const release = () => node.removeAttribute('tabindex');
+      if (document.activeElement === node) node.addEventListener('blur', release, { once: true });
+      else release();
       this.offsets.clear();
       this.focused = null;
     }

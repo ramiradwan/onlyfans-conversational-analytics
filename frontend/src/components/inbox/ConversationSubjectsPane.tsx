@@ -346,7 +346,9 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
     <Box key={String(opened === null)} ref={scroll} tabIndex={-1} data-reading-viewport aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
       onPointerEnter={() => { pointer.current = true; }} onPointerLeave={() => { pointer.current = false; if (!inside()) settle(); }}
       onBlur={event => { if (!pointer.current && !event.currentTarget.contains(event.relatedTarget)) settle(); }}
-      sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pl: 1.25, pt: messages ? 0 : 1.25, '&:focus-visible': { outline: 'none' } }}>
+      sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pl: 1.25, pt: messages ? 0 : 1.25, '&:focus-visible': { outline: 'none' },
+        // The scroll bar is the space on the right. Where it takes no room, the content keeps that space itself.
+        '& > [data-result-slot]': { width: 'min(100%, 100cqi - 20px)' } }}>
       <WaitingWords renewing={renewing || shapes && !reading} sx={{ px: '18px', transform: 'translateY(14px)' }}>Finding subjects…</WaitingWords>
       <ResultSlot empty={renewing} placeholder={<Box sx={{ position: 'sticky', top: 0, pt: messages ? 1.25 : 0 }}><SubjectShapes /></Box>}>
         <Box role="status">

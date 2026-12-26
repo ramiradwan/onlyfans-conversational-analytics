@@ -1,8 +1,7 @@
 import { Box } from '@mui/material';
 import { useCallback, useState } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
+import { Outlet } from 'react-router-dom';
 
-import { ConnectionLine } from '@/components/ui/ConnectionLine';
 import { componentTokens } from '@/theme';
 
 import { AppAppBar } from './AppAppBar';
@@ -13,7 +12,6 @@ const { desktopRailWidth, headerHeight, mobileDrawerWidth } = componentTokens.sh
 
 export function AppShell() {
   const statusBreakpoint = hasDesktopWindowControls() ? 'md' : 'sm';
-  const { pathname } = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const handleDrawerToggle = useCallback(() => {
@@ -66,7 +64,6 @@ export function AppShell() {
             px: { xs: 2, sm: 3, lg: 4 },
           }}
         >
-          {['/analytics', '/graph-explorer'].includes(pathname) && <ConnectionLine />}
           <Outlet />
         </Box>
       </Box>

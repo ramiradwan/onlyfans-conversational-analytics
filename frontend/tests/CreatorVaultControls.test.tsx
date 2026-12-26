@@ -87,7 +87,7 @@ function result(
   };
 }
 
-const ARCHIVE_OFF = 'Turn on to keep older messages here.';
+const ARCHIVE_OFF = 'Messages expire within 30 days unless you choose a longer period.';
 // An open dialog hides the page behind it from assistive technology, so checks made then look past that.
 const archiveSwitch = (behindDialog = false) => screen.getByRole<HTMLInputElement>('switch', { name: 'Archive', hidden: behindDialog });
 
@@ -130,8 +130,11 @@ describe('CreatorVaultControls', () => {
     expect(screen.queryByLabelText(/ ID$/)).toBeNull();
 
     const submit = archiveDialog.getByRole('button', { name: 'Turn on archive' });
-    fireEvent.change(archiveDialog.getByLabelText('Days to keep'), { target: { value: '0' } });
-    expect(submit.hasAttribute('disabled')).toBe(true);
+    const field = archiveDialog.getByRole('spinbutton', { name: 'Days to keep', description: '30 or more' });
+    for (const [value, accepted] of [['0', false], ['', false], ['29', false], ['30', true]] as const) {
+      fireEvent.change(field, { target: { value } });
+      expect([value, !submit.hasAttribute('disabled')]).toEqual([value, accepted]);
+    }
     fireEvent.change(archiveDialog.getByLabelText('Days to keep'), {
       target: { value: '365' },
     });
@@ -164,6 +167,14 @@ describe('CreatorVaultControls', () => {
     expect(await screen.findByText(ARCHIVE_OFF)).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(archiveSwitch().checked).toBe(false);
+  });
+
+  it.each([[7, 30], [30, 30], [31, 31]])('says for an archive of %s days that messages stay for %s', async (stored, kept) => {
+    const status = { ...enabled, policy: { ...enabled.policy, finite_horizon_days: stored } };
+    render(<ThemeProvider theme={theme} defaultMode="light">
+      <CreatorVaultControls api={{ get: async () => status, command: vi.fn(), exportDocument: vi.fn() }} />
+    </ThemeProvider>);
+    expect(await screen.findByText(`Keeping messages for ${kept} days.`)).toBeTruthy();
   });
 
   it('shows deletion progress and blocks downloads during automatic cleanup', async () => {

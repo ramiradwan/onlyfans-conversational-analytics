@@ -1,6 +1,6 @@
+import ErrorOutlineRounded from '@mui/icons-material/ErrorOutlineRounded';
 import KeyboardArrowDownRounded from '@mui/icons-material/KeyboardArrowDownRounded';
 import {
-  Alert,
   Box,
   Button,
   Paper,
@@ -18,7 +18,7 @@ import {
   sortMessages,
 } from './inboxModel';
 import { MessageBubble, type MarkedMessage } from './MessageBubble';
-import { PaneHeader, paneHeaderPaddingY } from './PaneHeader';
+import { PaneHeader } from './PaneHeader';
 import { useOutdated } from '../../hooks/useStartupMessage';
 import type { ConversationRecord } from '../../protocol';
 import type { ConversationMessageState } from '../../store/transportStore';
@@ -34,14 +34,13 @@ const distanceFromEnd = (stream: HTMLElement) => stream.scrollHeight - stream.sc
 const messagesIn = (stream: HTMLElement) => [...stream.querySelectorAll<HTMLElement>('[data-message-id]')];
 const offsetIn = (stream: HTMLElement, message: HTMLElement) => message.getBoundingClientRect().top - stream.getBoundingClientRect().top;
 
-/** The header and the messages stand on the last two rows of the inbox, so the fan card can take the place of the messages. */
 const Pane = styled(Paper)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.default,
   display: 'grid',
   gridColumn: 'chat',
-  gridRow: '-3 / -1',
+  gridRow: '1',
   gridTemplateColumns: 'minmax(0, 1fr)',
-  gridTemplateRows: 'subgrid',
+  gridTemplateRows: 'auto minmax(0, 1fr)',
   minHeight: 0,
   overflow: 'hidden',
   ...theme.effects.cardBorder(theme),
@@ -105,9 +104,11 @@ const LiveStatus = styled('span')({
 const heldMessages = { ...heldText, '& :where([role=article])': { visibility: 'visible' } } as const;
 
 interface MessageStreamPaneProps {
+  /** Stands before the name where the chat has the window to itself. */
+  back?: ReactNode;
   fanControl?: ReactNode;
-  /** The fan card is shown in place of the messages. */
-  covered?: boolean;
+  /** The fan card is joined to the lower edge. */
+  cardBelow?: boolean;
   conversation: ConversationRecord | null;
   isLoading: boolean;
   isOnline: boolean;
@@ -126,8 +127,9 @@ interface PendingAnchor {
 }
 
 export function MessageStreamPane({
+  back,
   fanControl,
-  covered = false,
+  cardBelow = false,
   conversation,
   isLoading,
   isOnline,
@@ -191,7 +193,7 @@ export function MessageStreamPane({
       place.current = anchor;
       stream.scrollTop += offsetIn(stream, anchorElement) - anchor.pixelOffset;
       setAway(distanceFromEnd(stream) >= NEAR_END);
-      // Without a column for the card, the button that led here is hidden.
+      // Without a column for the card, the button that led here is gone with it.
       const { activeElement } = document;
       if (reading && anchor === reading && marked?.messageId === reading.messageId && (activeElement === document.body || activeElement?.closest('[hidden]'))) {
         anchorElement.focus({ preventScroll: true });
@@ -216,7 +218,7 @@ export function MessageStreamPane({
   }, [messages, conversationId, isLoading, messageState?.reading]);
 
   // Text wraps anew when the chat gets another width, so a scroll position isn't a place. This is the one rule for every
-  // cause: the fan card, the window, and a chat that comes back in place of the card.
+  // cause: the fan card and the window.
   const settle = useCallback((stream: HTMLElement) => {
     const width = stream.clientWidth;
     // A hidden chat doesn't say that its scroll has ended.
@@ -324,6 +326,8 @@ export function MessageStreamPane({
   const markedMessage = marked && messages.find(({ message_id }) => message_id === marked.messageId);
 
   const title = conversation === null ? 'No conversation selected' : getConversationTitle(conversation);
+  const heading = isLoading ? 'Messages' : title;
+  const online = conversation !== null && isOnline;
   const loadingMessages =
     isLoading ||
     (conversation !== null &&
@@ -345,36 +349,25 @@ export function MessageStreamPane({
   }, [showLoadOlder]);
 
   return (
-    <Pane data-reserved-region="message-stream" data-region-role="scroll" elevation={0} role="region" aria-labelledby="message-stream-title">
-      <PaneHeader sx={{ flexWrap: { xs: 'wrap', md: 'nowrap' } }}>
-        {/* The first title line is centered. Longer titles run into the lower padding and scroll. */}
-        <Box data-reading-viewport sx={(theme) => ({ minWidth: 0, flex: '1 1 1ch', height: `calc(${componentTokens.inbox.paneTitleHeight} + ${theme.spacing(paneHeaderPaddingY)})`, mb: -paneHeaderPaddingY, overflowY: 'auto', overflowWrap: 'anywhere' })}>
-          <Typography id="message-stream-title" component="h2" variant="subtitle1" sx={{ py: `calc((${componentTokens.inbox.paneTitleHeight} - 1lh) / 2)` }}>
-            {isLoading ? 'Messages' : title}
+    <Pane data-reserved-region="message-stream" data-region-role="scroll" elevation={0} role="region" aria-labelledby="message-stream-title"
+      sx={cardBelow ? { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 } : undefined}>
+      <PaneHeader sx={{ gap: 1 }}>
+        {back}
+        {/* Two lines fit into the height of the header and a longer name scrolls, so no name moves a message.
+            Another name is another element, because it can have another number of lines around the same middle. */}
+        <Box key={heading} data-reading-viewport sx={{ minWidth: 0, flex: '1 1 1ch', maxHeight: '2lh', my: -0.5, overflowWrap: 'anywhere', overflowY: 'auto' }}>
+          <Typography id="message-stream-title" component="h2" variant="subtitle1" sx={{ display: 'inline' }}>
+            {heading}
           </Typography>
+          {/* In a narrow window, the dot stands for the word and keeps its place. */}
+          {back && <Box component="span" role="img" aria-label="Online" sx={{ bgcolor: 'success.main', borderRadius: '50%', display: 'inline-block',
+            height: componentTokens.StatusChip.dotSize, ml: 1, verticalAlign: 'middle', visibility: online ? 'visible' : 'hidden', width: componentTokens.StatusChip.dotSize }} />}
         </Box>
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-          {messageState && (messageState.hasNewerUncachedItems || markedMessage && away) && (
-            <Button
-              size="small"
-              startIcon={<KeyboardArrowDownRounded />}
-              disabled={messageState.status === 'loading'}
-              onClick={showLatest}
-            >
-              Latest messages
-            </Button>
-          )}
-          {conversation !== null && isOnline && (
-            <StatusChip label="Online" tone="success" size="small" />
-          )}
-        </Stack>
-        {fanControl && <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center',
-          flexBasis: { xs: '100%', md: 'auto' }, mt: { xs: 1, md: 0 }, minHeight: 40 }}>
-          {fanControl}
-        </Box>}
+        {!back && online && <StatusChip label="Online" tone="success" size="small" />}
+        {fanControl && <Box sx={{ alignItems: 'center', display: 'flex', minHeight: 40 }}>{fanControl}</Box>}
       </PaneHeader>
 
-      <LiveStatus hidden={covered} aria-atomic="true" aria-live="polite" role="status">
+      <LiveStatus aria-atomic="true" aria-live="polite" role="status">
         {loadingHistory
           ? 'Loading message history.'
           : messageState?.status === 'error'
@@ -383,7 +376,7 @@ export function MessageStreamPane({
               ? `Showing the message from ${formatMessageDateHeading(markedMessage.sent_at)}.`
               : ''}
       </LiveStatus>
-      <Stream hidden={covered} data-reading-viewport data-region-content sx={{ scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll} onScrollEnd={handleScrollEnd}>
+      <Stream data-reading-viewport data-region-content sx={{ gridArea: '2 / 1', scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll} onScrollEnd={handleScrollEnd}>
         <WaitingWords renewing={outdated && messages.length > 0} sx={{ top: 8, textAlign: 'center' }}>
           <Box component="span" sx={{ bgcolor: 'background.paper', border: 1, borderColor: 'divider', borderRadius: 1, display: 'inline-block', px: 1.5, py: 0.5 }}>Loading messages…</Box>
         </WaitingWords>
@@ -440,10 +433,11 @@ export function MessageStreamPane({
             </Typography>
           </CenteredState>
         ) : messageState?.status === 'error' && messages.length === 0 ? (
-          <CenteredState key="error" sx={{ gap: 2 }}>
-            <Alert severity="warning" sx={{ minWidth: 0, overflowWrap: 'anywhere', maxHeight: '100%', overflowY: 'auto' }}>
-              {messageState.error ?? 'Messages couldn’t load. Try again.'}
-            </Alert>
+          <CenteredState key="error" sx={{ gap: 1.5 }}>
+            <ErrorOutlineRounded aria-hidden color="warning" />
+            <Typography role="alert" variant="body1" sx={{ color: 'text.primary', maxWidth: '100%', overflowWrap: 'anywhere' }}>
+              {messageState.error ?? 'Messages couldn’t load.'}
+            </Typography>
             <Button onClick={onRetry} variant="outlined">Try again</Button>
           </CenteredState>
         ) : messages.length === 0 ? (
@@ -455,7 +449,8 @@ export function MessageStreamPane({
             </Typography>
           </CenteredState>
         ) : (
-          <MessagesList aria-label={'Messages with ' + title} sx={outdated ? heldMessages : undefined}>
+          // Where newer messages aren't loaded, the button for them stands over the end, so the last message gets room above it.
+          <MessagesList aria-label={'Messages with ' + title} sx={[{ pb: messageState?.hasNewerUncachedItems ? 6 : 0 }, outdated && heldMessages]}>
             <li>
               <Stack spacing={1} sx={{ alignItems: 'center', pb: 1 }}>
                 {showLoadOlder ? (
@@ -520,6 +515,15 @@ export function MessageStreamPane({
           </MessagesList>
         )}
       </Stream>
+      {messageState && (messageState.hasNewerUncachedItems || markedMessage && away) && (
+        // Over the messages, so it moves nothing when it comes and goes.
+        <Box sx={theme => ({ bgcolor: 'background.paper', borderRadius: `${componentTokens.MuiButton.borderRadius}px`, boxShadow: theme.vars.palette.surface.overlay,
+          gridArea: '2 / 1', mb: 1.5, placeSelf: 'end center' })}>
+          <Button disabled={messageState.status === 'loading'} onClick={showLatest} size="small" startIcon={<KeyboardArrowDownRounded />} variant="outlined">
+            Latest messages
+          </Button>
+        </Box>
+      )}
     </Pane>
   );
 }

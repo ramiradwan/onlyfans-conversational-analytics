@@ -96,7 +96,6 @@ describe('metric text and missing values', () => {
 
 describe('review typography and motion', () => {
   it('reserves the 72px KPI for the dashboard and names the smaller visual roles', () => {
-    expect(typography.insight.fontSize).toBe('2.875rem');
     expect(typography.metric.letterSpacing).toBe('-0.03em');
     expect(typography.metricUnit.fontSize).toBe('1.25rem');
     expect(typography.passkeyTitle.fontSize).toBe('1.625rem');

@@ -202,7 +202,7 @@ export async function captureOrdinaryScreens(browser, base, outDir, selectedScre
     const settings = screen.workspace === 'settings';
     const transitions = [];
     await installWatcher(page, { requiredRegions: REQUIRED_REGIONS[screen.workspace], nativeTimeline: settings,
-      taskTransitions: screen.workspace === 'passkey' ? 'passkey'
+      taskTransitions: ['passkey', 'inbox'].includes(screen.workspace) ? screen.workspace
         : ['home', 'dashboard-continuation'].includes(screen.workspace) ? 'dashboard' : false });
     const errors = [];
     page.on('pageerror', (error) => errors.push(String(error)));

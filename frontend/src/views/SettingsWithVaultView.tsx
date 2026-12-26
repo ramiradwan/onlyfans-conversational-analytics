@@ -8,7 +8,6 @@ import { CommercialActivationControls } from '../components/CommercialActivation
 import { CompanionPairingControls } from '../components/CompanionPairingControls';
 import { CreatorVaultControls } from '../components/CreatorVaultControls';
 import { NlpDependencyControls } from '../components/NlpDependencyControls';
-import { ConnectionLine } from '../components/ui/ConnectionLine';
 import { ReservedSection } from '../components/ui/ReservedRegion';
 import { SETTINGS_SECTION_INDENT } from '../components/ui/SettingsSection';
 import type { CompanionPairingApi } from '../services/companionPairingApi';
@@ -64,14 +63,12 @@ interface SettingsSection {
 
 interface SettingsGroup {
   readonly id: string;
-  readonly title: string;
   readonly sections: readonly SettingsSection[];
 }
 
 const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     id: 'collection',
-    title: 'Collection',
     sections: [
       { id: 'browser-extension', label: 'Browser extension' },
       { id: 'message-history', label: 'Message history' },
@@ -79,7 +76,6 @@ const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   {
     id: 'intelligence',
-    title: 'Analytics',
     sections: [
       { id: 'full-analytics', label: 'Full analytics' },
       { id: 'text-analysis', label: 'Text analysis' },
@@ -87,7 +83,6 @@ const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   {
     id: 'privacy',
-    title: 'Data and privacy',
     sections: [
       { id: 'creator-vault', label: 'Stored messages' },
     ],
@@ -218,10 +213,7 @@ export default function SettingsWithVaultView({
         spacing={2.5}
         sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}
       >
-        <Box>
-          <Typography component="h1" variant="h4">Settings</Typography>
-          <Box sx={{ mt: 0.5 }}><ConnectionLine subtitle="Manage collection, analytics, and stored messages." /></Box>
-        </Box>
+        <Typography component="h1" variant="h4">Settings</Typography>
 
         {/* A horizontal jump strip on narrow viewports (< md). It scrolls with the page, so nothing above the
             sections moves while they change. */}
@@ -282,78 +274,63 @@ export default function SettingsWithVaultView({
           >
             <Stack spacing={2.5}>
               {groups.map((group) => (
-                <Box key={group.id}>
-                  <Typography
-                    component="p"
-                    variant="caption"
-                    sx={{
-                      color: 'text.muted',
-                      fontWeight: 600,
-                      display: 'block',
-                      px: 1.25,
-                      mb: 0.75,
-                    }}
-                  >
-                    {group.title}
-                  </Typography>
-                  <Stack spacing={0.25}>
-                    {group.sections.map((section) => {
-                      const active = activeSection === section.id;
-                      const hint = sectionHint(section.id);
-                      return (
-                        <ButtonBase
-                          key={section.id}
-                          component={RouterLink}
-                          to={{ search: location.search, hash: `#${section.id}` }}
-                          aria-current={active ? 'location' : undefined}
-                          aria-label={hint ? `${section.label}, ${hint}` : undefined}
+                <Stack key={group.id} spacing={0.25}>
+                  {group.sections.map((section) => {
+                    const active = activeSection === section.id;
+                    const hint = sectionHint(section.id);
+                    return (
+                      <ButtonBase
+                        key={section.id}
+                        component={RouterLink}
+                        to={{ search: location.search, hash: `#${section.id}` }}
+                        aria-current={active ? 'location' : undefined}
+                        aria-label={hint ? `${section.label}, ${hint}` : undefined}
+                        sx={{
+                          width: '100%',
+                          minWidth: 0,
+                          overflow: 'hidden',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 1.25,
+                          px: 1.25,
+                          py: 1,
+                          borderRadius: `${componentTokens.MuiListItemButton.borderRadius}px`,
+                          textAlign: 'left',
+                          color: 'text.secondary',
+                        }}
+                      >
+                        <Typography
+                          component="span"
+                          variant="body2"
                           sx={{
-                            width: '100%',
+                            color: 'inherit',
+                            fontWeight: active ? 600 : 500,
                             minWidth: 0,
-                            overflow: 'hidden',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            gap: 1.25,
-                            px: 1.25,
-                            py: 1,
-                            borderRadius: `${componentTokens.MuiListItemButton.borderRadius}px`,
-                            textAlign: 'left',
-                            color: 'text.secondary',
+                            overflowWrap: 'anywhere',
                           }}
                         >
-                          <Typography
+                          {section.label}
+                        </Typography>
+                        {/* A section that can need attention keeps a place for its dot, so the dot comes and goes
+                            without rewrapping the label. The link's name carries the status. */}
+                        {ATTENTION_SECTIONS.has(section.id) && (
+                          <Box
                             component="span"
-                            variant="body2"
-                            sx={{
-                              color: 'inherit',
-                              fontWeight: active ? 600 : 500,
-                              minWidth: 0,
-                              overflowWrap: 'anywhere',
-                            }}
-                          >
-                            {section.label}
-                          </Typography>
-                          {/* A section that can need attention keeps a place for its dot, so the dot comes and goes
-                              without rewrapping the label. The link's name carries the status. */}
-                          {ATTENTION_SECTIONS.has(section.id) && (
-                            <Box
-                              component="span"
-                              aria-hidden
-                              sx={(theme) => ({
-                                flexShrink: 0,
-                                inlineSize: componentTokens.StatusChip.dotSize,
-                                blockSize: componentTokens.StatusChip.dotSize,
-                                borderRadius: '50%',
-                                bgcolor: theme.vars.palette.warning.main,
-                                visibility: hint ? 'visible' : 'hidden',
-                              })}
-                            />
-                          )}
-                        </ButtonBase>
-                      );
-                    })}
-                  </Stack>
-                </Box>
+                            aria-hidden
+                            sx={(theme) => ({
+                              flexShrink: 0,
+                              inlineSize: componentTokens.StatusChip.dotSize,
+                              blockSize: componentTokens.StatusChip.dotSize,
+                              borderRadius: '50%',
+                              bgcolor: theme.vars.palette.warning.main,
+                              visibility: hint ? 'visible' : 'hidden',
+                            })}
+                          />
+                        )}
+                      </ButtonBase>
+                    );
+                  })}
+                </Stack>
               ))}
             </Stack>
           </Box>

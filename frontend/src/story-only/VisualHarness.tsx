@@ -172,7 +172,8 @@ const view = parseView(params.get('view'));
 const stateKey = parseState(params.get('state'));
 const workspace = parseWorkspace(params.get('workspace'));
 const journey = parseJourney(params.get('state'));
-const continuation = workspace === 'dashboard-continuation' ? parseContinuation(params.get('state')) : undefined;
+const continuation = workspace === 'dashboard-continuation' || workspace === 'inbox' && params.get('state') === 'waiting-for-messages'
+  ? parseContinuation(params.get('state')) : undefined;
 document.documentElement.setAttribute('data-mui-color-scheme', mode);
 
 export function VisualHarness() {

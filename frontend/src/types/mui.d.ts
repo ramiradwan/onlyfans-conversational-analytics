@@ -15,6 +15,7 @@ type BridgeEffectStyles = CSSProperties & {
 declare module '@mui/material/styles' {
   interface TypeAction {
     pressed: string;
+    current: string;
     selectedForeground: string;
   }
 
@@ -51,7 +52,6 @@ declare module '@mui/material/styles' {
   }
 
   interface TypographyVariants {
-    insight: ReactCSSProperties;
     metricUnit: ReactCSSProperties;
     numericCaption: ReactCSSProperties;
     numericBody: ReactCSSProperties;
@@ -63,7 +63,6 @@ declare module '@mui/material/styles' {
   }
 
   interface TypographyVariantsOptions {
-    insight?: ReactCSSProperties;
     metricUnit?: ReactCSSProperties;
     numericCaption?: ReactCSSProperties;
     numericBody?: ReactCSSProperties;
@@ -97,6 +96,7 @@ declare module '@mui/material/styles' {
       glow: string;
       dominant: { border: string; elevation: string };
       error: string;
+      feedback: Record<'info' | 'success' | 'warning' | 'error', { fill: string; border: string }>;
       metric: Record<'measurement' | 'sentiment' | 'opportunity' | 'connection', { fill: string; border: string }>;
     };
     communication: {
@@ -107,8 +107,6 @@ declare module '@mui/material/styles' {
       mark: string;
     };
     chart: {
-      sentiment: string;
-      area: string;
       baseline: string;
       volume: string;
       neutral: string;
@@ -150,7 +148,6 @@ declare module '@mui/material/Button' {
 
 declare module '@mui/material/Typography' {
   interface TypographyPropsVariantOverrides {
-    insight: true;
     metricUnit: true;
     numericCaption: true;
     numericBody: true;

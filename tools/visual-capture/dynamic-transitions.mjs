@@ -44,7 +44,7 @@ const stable = (page) => page.evaluate(() => new Promise((resolve) => requestAni
 
 async function prepare(page, { fontScale, mode, view, nativeTimeline }) {
   const taskTransitions = ['passkey', 'production-boot'].includes(view) ? 'passkey'
-    : view === 'home' ? 'dashboard' : view === 'setup';
+    : view === 'home' ? 'dashboard' : view === 'inbox' ? 'inbox' : view === 'setup';
   // The native observer precedes the app clock, including the first Settings read.
   await installWatcher(view === 'settings' ? page.context() : page, { requiredRegions: REQUIRED_REGIONS[view], taskTransitions, nativeTimeline });
   await page.addInitScript(({ fontScale, mode }) => {

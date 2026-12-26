@@ -26,22 +26,36 @@ export function formatPercentValue(value: number | null, fractionDigits = 1): st
   }).format(value) + '%';
 }
 
+/** The score with the two decimals that are shown. The number and the tone both come from it, so they agree. */
+function shownScore(value: number): number {
+  return Math.sign(value) * Math.round(Math.abs(value) * 100) / 100;
+}
+
 export function formatSentimentScore(value: number | null): string {
   if (value === null) return 'Unavailable';
+  const score = shownScore(value);
   const magnitude = new Intl.NumberFormat(undefined, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  }).format(Math.abs(value));
-  if (value > 0) return '+' + magnitude;
-  if (value < 0) return '−' + magnitude;
+  }).format(Math.abs(score));
+  if (score > 0) return '+' + magnitude;
+  if (score < 0) return '−' + magnitude;
   return magnitude;
 }
 
-export function sentimentLabel(value: number | null): 'Positive' | 'Neutral' | 'Negative' | 'Unavailable' {
-  if (value === null) return 'Unavailable';
-  if (value > 0.05) return 'Positive';
-  if (value < -0.05) return 'Negative';
-  return 'Neutral';
+export type SentimentPolarity = 'positive' | 'neutral' | 'negative';
+
+export function sentimentPolarity(value: number): SentimentPolarity {
+  const score = shownScore(value);
+  if (score > 0.05) return 'positive';
+  if (score < -0.05) return 'negative';
+  return 'neutral';
+}
+
+const toneWords = { positive: 'Positive', neutral: 'Neutral', negative: 'Negative' } as const;
+
+export function sentimentLabel(value: number | null) {
+  return value === null ? 'Unavailable' : toneWords[sentimentPolarity(value)];
 }
 
 const sizeNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
@@ -65,11 +79,6 @@ export function formatDateLabel(value: string, timeZone?: string): string {
     day: 'numeric',
     year: 'numeric',
   }).format(new Date(value));
-}
-
-/** A UTC day without its year, such as "Jun 30". */
-export function formatDay(value: string): string {
-  return new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(new Date(value));
 }
 
 export function formatDurationFromSeconds(value: number | null): string {

@@ -103,6 +103,9 @@ export interface AnalyticsCountingState {
   counting: Counting | null;
 }
 
+/** What follows a failed read: the app asks again by itself, asking again can help, or it can't. */
+export type AnalyticsRecovery = 'repeats' | 'retry' | 'none';
+
 export type AnalyticsReadState =
   | { status: 'renewing'; data: null; isRefreshing: false; message: null }
   | { status: 'loading'; data: null; isRefreshing: false; message: string }
@@ -114,7 +117,9 @@ export type AnalyticsReadState =
       status: 'error';
       data: AnalyticsReadModel | null;
       isRefreshing: false;
-      message: string;
+      /** What is wrong or what happens next, where more is known than that the read failed. */
+      message: string | null;
+      recovery: AnalyticsRecovery;
       previousStatus: AnalyticsFrameStatus | null;
     };
 

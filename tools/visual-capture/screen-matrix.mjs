@@ -287,7 +287,7 @@ return [
     },
   },
   { workspace: 'analytics', state: 'building', ready: status('Updating your analytics…') },
-  { workspace: 'analytics', state: 'unavailable', ready: text('Analytics are unavailable') },
+  { workspace: 'analytics', state: 'unavailable', ready: text('No messages to show yet') },
   {
     workspace: 'analytics',
     state: 'model',
@@ -305,14 +305,20 @@ return [
   {
     workspace: 'analytics',
     state: 'error',
-    ready: (page) => page.getByRole('main').getByRole('alert').getByRole('button', { name: 'Try again' }),
+    ready: (page) => page.getByRole('main').getByRole('alert').getByRole('heading', { name: 'Analytics couldn’t load' }),
     assert: async (page, viewport) => {
-      const state = page.locator('[data-visual="analytics-empty-state"]');
+      const state = page.locator('[data-visual="state-card"]');
+      // The app repeats this read by itself, so there is nothing to press.
+      assert.equal(await state.textContent(), 'Analytics couldn’t loadThe app keeps trying.');
       await assertMaxWidth(state, 640);
       if (viewport.name === 'desktop') await assertCentered(state, page.getByRole('main'));
     },
   },
   ...['loading', 'fresh', 'syncing', 'populated'].map((state) => ({ workspace: 'inbox', state, ready: heading('Inbox') })),
+  {
+    workspace: 'inbox', state: 'waiting-for-messages', viewports: ['desktop', 'narrow'],
+    ready: text('Conversations will appear when the app receives messages.'),
+  },
   ...Object.entries(FAN_CARD_SCREENS).map(([name, ready]) => ({
     workspace: 'inbox', state: 'populated', variant: `fan-${name}`, query: { workspace: 'inbox', stability: 'subjects' },
     prepare: page => prepareFanCard(page, name), act: page => showFanCard(page, name), ready, assert: page => assertFanCard(page, name),
@@ -438,10 +444,13 @@ return [
       const { bridgeTransportStore } = await import('/src/store/transportStore.ts');
       bridgeTransportStore.markDisconnected();
     }),
-    // The link survives while the app checks the extension.
-    ready: (page) => page.locator('[data-journey-state="desktop.extension_pairing"]')
-      .filter({ has: page.getByRole('button', { name: 'Browser extension options', exact: true }) })
-      .getByText('Checking…', { exact: true }),
+    // The link survives, and only the header says what is wrong.
+    ready: (page) => page.getByRole('button', { name: /^Status: Reconnecting/ }),
+    assert: async (page) => {
+      const section = page.locator('[data-journey-state="desktop.extension_pairing"]');
+      await section.getByRole('button', { name: 'Browser extension options', exact: true }).waitFor();
+      if (await section.locator('[data-settings-status]').count()) throw new Error('The extension has a status that nobody knows');
+    },
   },
 ];
 }

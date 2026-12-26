@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   analyticsWindowLabel,
   formatCount,
-  formatDay,
   formatDecimal,
   formatPercentValue,
   formatRatioPercent,
@@ -13,6 +12,7 @@ import {
   sentimentLabel,
   toneDays,
   type AnalyticsReadState,
+  type AnalyticsToneDays,
   type AnalyticsWindowSource,
 } from '../src/analytics';
 import {
@@ -207,13 +207,15 @@ describe('analytics presentation states', () => {
       isRefreshing: false,
       message: 'Analytics aren’t available for this account yet.',
     });
-    expect(screen.getByText('Analytics are unavailable')).toBeTruthy();
-    expect(pageStatus()).toEqual({ label: 'Analytics unavailable', sentence: 'Analytics aren’t available for this account yet.', icon: 'dot' });
+    // The service answers so until the first message, which is no failure.
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'No messages to show yet' })).toBeTruthy();
+    expect(line()).toBe('');
   });
 
   it('says in the descriptions that tone and topics are estimates', () => {
     analytics(storyBaselineState);
-    expect(screen.getByText('Estimated average tone each day, from −1 (negative) to +1 (positive).')).toBeTruthy();
+    expect(screen.getByText('Estimated average tone each day.')).toBeTruthy();
     expect(screen.getByText('An estimate of what conversations are about.')).toBeTruthy();
     expect(line()).toBe('');
     expect(screen.getAllByText(formatCount(12)).length).toBeGreaterThan(0);
@@ -232,6 +234,7 @@ describe('analytics presentation states', () => {
       data: storyAnalyticsModel,
       isRefreshing: false,
       message: 'The app keeps trying.',
+      recovery: 'repeats',
       previousStatus: 'model',
     });
     expect(pageStatus()).toEqual({ label: 'Couldn’t refresh analytics', sentence: 'The app keeps trying. Your last results are shown below.', icon: 'dot' });
@@ -352,7 +355,8 @@ describe('analytics dates, units and accessible trend detail', () => {
     expect(response.getByText('Messages you replied to').parentElement?.querySelector('dd')?.textContent).toBe(formatRatioPercent(0.75));
     expect(response.getByText(`${formatCount(15)} of ${formatCount(20)} messages`, { exact: true })).toBeTruthy();
     expect(responsePanel.textContent).not.toContain('Silence');
-    expect(sentimentPanel.textContent).toContain(formatSentimentScore(0.35));
+    // The average of the 48 messages, not the 0.35 of the last day.
+    expect(within(sentimentPanel).getByText(`${formatSentimentScore(7.83 / 48)} on average`)).toBeTruthy();
     expect(screen.queryByText(renderedText(formatPercentValue(3750)))).toBeNull();
     expect(topicView.textContent).not.toContain('Unavailable');
     expect(screen.queryByText(/bounded projection/)).toBeNull();
@@ -361,9 +365,6 @@ describe('analytics dates, units and accessible trend detail', () => {
   it('shows chart values on hover and keyboard focus and exposes a table view', () => {
     withTheme(<SentimentEngagementTrend days={toneDays(storyAvailableState)} none={null} />);
 
-    const latest = storyAnalyticsModel.sentimentTrend.at(-1)!.value;
-    expect(document.querySelector('[data-visual="latest-tone"]')!.textContent)
-      .toBe(`${formatDay('2026-06-28T00:00:00Z')}: ${sentimentLabel(latest)} ${formatSentimentScore(latest)}`);
     const negativeMark = screen.getByRole('button', { name: /Negative tone/ });
     expect(negativeMark.getAttribute('data-hit-target')).toBe('24');
     fireEvent.focus(negativeMark);
@@ -388,6 +389,52 @@ describe('analytics dates, units and accessible trend detail', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Chart' }));
     expect(screen.queryByRole('table')).toBeNull();
     expect(screen.getByRole('img', { name: /Message tone over time/ })).toBeTruthy();
+  });
+});
+
+describe('the average tone', () => {
+  const day = (value: number, sampleCount: number, date = '2026-06-28') => ({ at: date + 'T00:00:00.000Z', value, sampleCount });
+  const trend = (points: AnalyticsToneDays['points'], countedFrom = -Infinity) => <ThemeProvider theme={theme}>
+    <SentimentEngagementTrend days={{ first: '2026-06-01T00:00:00.000Z', last: '2026-06-28T00:00:00.000Z', points, countedFrom }} none={null} />
+  </ThemeProvider>;
+  const said = () => document.querySelector('[data-visual="average-tone"]')?.textContent;
+
+  it.each([
+    ['positive', '+', 0.35], ['neutral', '•', 0.02], ['negative', '−', -0.35],
+  ] as const)('is one %s word with its sign, whatever the last day was', (polarity, sign, value) => {
+    render(trend([day(value, 30, '2026-06-02'), day(-value, 1)]));
+    const average = (value * 30 - value) / 31;
+    expect(said()).toBe(sign + sentimentLabel(average) + formatSentimentScore(average) + ' on average');
+    const mark = screen.getByText(sign, { selector: '[data-visual="average-tone"] [aria-hidden]' });
+    expect(getComputedStyle(mark).color).toBe(`var(--bridge-palette-sentiment-${polarity})`);
+  });
+
+  it.each([
+    [0.05, 'Neutral', '+0.05'], [0.054, 'Neutral', '+0.05'], [0.056, 'Positive', '+0.06'],
+    [-0.05, 'Neutral', '−0.05'], [-0.056, 'Negative', '−0.06'], [-0.001, 'Neutral', '0.00'], [0.004, 'Neutral', '0.00'],
+  ])('gives %s the same word and number for a day and for the average of its messages', (value, word, score) => {
+    render(trend([day(value, 3)]));
+    const plain = (text: string | null | undefined) => text!.replace(/(?<=\d),(?=\d)/g, '.');
+    expect(plain(screen.getByRole('button', { name: /3 messages$/ }).getAttribute('aria-label'))).toContain(`: ${word} tone, ${score}, `);
+    expect(plain(said()).slice(1)).toBe(word + score + ' on average');
+  });
+
+  it('counts every message once and waits until all days are counted', () => {
+    const { rerender } = render(trend([day(0.4, 3), day(-0.2, 1, '2026-06-20')], Date.parse('2026-06-20')));
+    expect(said()).toBeUndefined();
+    rerender(trend([day(0.4, 3), day(-0.2, 1, '2026-06-20')]));
+    expect(said()).toContain(formatSentimentScore(0.25));
+  });
+
+  it('gives the area the colours of the words and the line none of them', () => {
+    render(trend([day(-0.3, 4, '2026-06-02'), day(0.3, 4)]));
+    const stroke = document.querySelector('[data-visual="tone-line"]')!.getAttribute('stroke');
+    const stops = [...document.querySelectorAll('[gradientUnits] stop')].map((stop) => [stop.getAttribute('offset'), stop.getAttribute('stop-color')]);
+    expect(stroke).toContain('chart-neutral');
+    expect(stops).toEqual([['0', expect.stringContaining('chart-positive')], ['0', expect.stringContaining('chart-negative')]]);
+    // The colour changes on the zero line.
+    const [area, zero] = ['[gradientUnits]', '[data-visual="tone-baseline"]'].map((name) => document.querySelector(name)!.getAttribute('y1'));
+    expect(area).toBe(zero);
   });
 });
 
