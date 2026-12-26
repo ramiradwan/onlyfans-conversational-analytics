@@ -642,7 +642,8 @@ with TestClient(app) as client:
     assert child.returncode == 0, child.stderr
 
 
-def test_inbox_readiness_tracks_live_deletion_until_projection_activation():
+def test_inbox_readiness_tracks_live_deletion_until_projection_activation(monkeypatch):
+    from threading import Event
     from types import SimpleNamespace
 
     from app.persistence.retention import CreatorVaultRetention
@@ -654,8 +655,15 @@ def test_inbox_readiness_tracks_live_deletion_until_projection_activation():
     with database.transaction() as connection:
         connection.execute("UPDATE account_heads SET canonical_revision=1 WHERE creator_account_id=?", (DEV_ACCOUNT_ID,))
         CreatorVaultRetention._queue_reseed(connection, DEV_ACCOUNT_ID, NOW.isoformat())
-    # The app's own worker takes over pending work at startup.
     projection.catch_up(DEV_ACCOUNT_ID)
+    built, resume = Event(), Event()
+    activate = projection._activate_committed_projection
+
+    def hold_activation(*args, **kwargs):
+        built.set()
+        assert resume.wait(10)
+        return activate(*args, **kwargs)
+
     with TestClient(app) as client:
         prior_snapshot = projection.window_snapshot(DEV_ACCOUNT_ID)
         sent = []
@@ -666,17 +674,25 @@ def test_inbox_readiness_tracks_live_deletion_until_projection_activation():
         socket = SimpleNamespace(send_text=send_text)
         path = "/api/v1/conversations/chat-1/messages"
         assert client.get(path).status_code == 200
-        CreatorVaultRetention(database, clock=lambda: NOW).delete_message(DEV_ACCOUNT_ID, "erased")
-        status = client.get(READINESS).json()
-        page = client.get(path)
-        assert (status["inbox"], page.status_code, page.json()) == (
-            "starting", 503, {"detail": "starting"},
-        ), "inbox served a pending replay as a missing conversation"
-        client.portal.call(transport_manager.send_bridge, socket, "state.snapshot", prior_snapshot)
-        assert not sent, "bridge sent a snapshot during deletion replay"
-        projection.catch_up(DEV_ACCOUNT_ID)
+        # The deletion wakes the app's worker. Hold its replay instead of starting a second one.
+        monkeypatch.setattr(projection, "_activate_committed_projection", hold_activation)
+        try:
+            CreatorVaultRetention(database, clock=lambda: NOW).delete_message(DEV_ACCOUNT_ID, "erased")
+            assert built.wait(10), "deletion did not start inbox replay"
+            status = client.get(READINESS).json()
+            page = client.get(path)
+            assert (status["inbox"], page.status_code, page.json()) == (
+                "starting", 503, {"detail": "starting"},
+            ), "inbox served a pending replay as a missing conversation"
+            client.portal.call(transport_manager.send_bridge, socket, "state.snapshot", prior_snapshot)
+            assert not sent, "bridge sent a snapshot during deletion replay"
+        finally:
+            resume.set()
+        client.portal.call(wait_for_test_state, lambda: not database.projection_deletion_fenced(DEV_ACCOUNT_ID))
         assert client.get(READINESS).json()["inbox"] == "ready"
-        assert [item["message_id"] for item in client.get(path).json()["items"]] == ["surviving"]
+        page = client.get(path)
+        assert page.status_code == 200
+        assert [item["message_id"] for item in page.json()["items"]] == ["surviving"]
         client.portal.call(transport_manager.send_bridge, socket, "state.snapshot", projection.window_snapshot(DEV_ACCOUNT_ID))
         assert len(sent) == 1, "bridge did not resume snapshots after activation"
 
