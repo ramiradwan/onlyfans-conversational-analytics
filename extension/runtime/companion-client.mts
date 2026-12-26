@@ -20,7 +20,9 @@ import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, Compan
 import { parseMessage } from '../transport/pairing-contract.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
 import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
-import { createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mts';
+import {
+  createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM, CONNECTION_RECONCILE_PERIOD_MINUTES,
+} from './recovery-backoff.mts';
 import { PARAMETER_ALARM } from './signing-parameters.mts';
 
 export { PAIRING_PORT_NAME, type PairingOwner, type PairingState, type PairOptions } from './companion-popup.mts';
@@ -527,7 +529,7 @@ export function createCompanionClient({
       for (const event of events) event.addListener(listener);
       const alarm = (value: chrome.alarms.Alarm) => { if ([CONNECTION_RECONCILE_ALARM, PARAMETER_ALARM].includes(value?.name)) listener(); };
       chromeApi.alarms?.onAlarm?.addListener(alarm);
-      void chromeApi.alarms?.create(CONNECTION_RECONCILE_ALARM, { delayInMinutes: 1, periodInMinutes: 1 });
+      void chromeApi.alarms?.create(CONNECTION_RECONCILE_ALARM, { delayInMinutes: 1, periodInMinutes: CONNECTION_RECONCILE_PERIOD_MINUTES });
       return () => { for (const event of events) event.removeListener?.(listener); chromeApi.alarms?.onAlarm?.removeListener?.(alarm); };
     },
   });

@@ -109,7 +109,6 @@ export interface CatchupControl extends NonPageRow, NonCheckRow {
   drop_documents?: Record<string, DropSource>;
   report_worker?: string;
   report_signature?: string;
-  report_at?: number;
   report_seq?: number;
   pending_report?: CaptureReport | null;
   pending_totals?: { requests: RequestCounters; drops: DropCounters; signature: string } | null;

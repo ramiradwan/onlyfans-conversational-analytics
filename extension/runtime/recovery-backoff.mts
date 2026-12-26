@@ -2,6 +2,7 @@ import { SerialExecutor } from './operation-scope.mts';
 
 export const CONNECTION_RECOVERY_KEY = 'companion_recovery_v1';
 export const CONNECTION_RECONCILE_ALARM = 'ofca-agent-reconcile';
+export const CONNECTION_RECONCILE_PERIOD_MINUTES = 1;
 const SCHEMA = 'ofca-connection-recovery/v1';
 export const CONNECTION_STABLE_MS = 10_000;
 export const CONNECTION_COOLDOWN_MS = 300_000;

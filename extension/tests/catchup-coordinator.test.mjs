@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { coordinateAcquisition } from '../transport/catchup-coordinator.mts';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { parseAgentToBrainMessage } from '../protocol/read-only.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { ConsentController } from '../runtime/consent-controller.mts';
+import { CONNECTION_RECONCILE_ALARM, CONNECTION_RECONCILE_PERIOD_MINUTES } from '../runtime/recovery-backoff.mts';
 
 const START = Date.parse('2026-09-29T12:00:00Z');
 const stamp = (offset = 0) => new Date(START + offset).toISOString();
@@ -35,16 +38,17 @@ async function rig({ list = [conversation('101')], messages = { '101': [message(
   r.grant = { result: 'granted', check_id: crypto.randomUUID(), kind, gap_epoch: 1,
     uncertain_since: stamp(), granted_at: stamp(), blind: false, page_budget: 200,
     lease_expires_at: stamp(300_000), resume: false };
-  r.create = () => new CatchupCoordinator({ outbox, clock: () => r.clock, dailyCap: cap,
+  r.create = (workerInstanceId = crypto.randomUUID()) => new CatchupCoordinator({ outbox, clock: () => r.clock, dailyCap: cap,
     configuration: () => r.config, session: () => r.session, captureState: async () => r.state,
-    workerInstanceId: crypto.randomUUID(), delay: async () => {},
+    workerInstanceId, delay: async () => {},
     signer: { async read(request) {
       r.calls.push({ operation: request.operation, cursor: request.parameters.query.cursor,
         chat: request.parameters.conversationId });
       if (read) return read(request, r);
       return page(request.operation, request.operation === 'conversations' ? list : messages[request.parameters.conversationId]);
     } },
-    rpc: async (operation, request) => {
+    rpc: async (operation, request, { signal }) => {
+      signal.throwIfAborted();
       r.rpcs.push({ operation, ...structuredClone(request) });
       if (rpc) return rpc(operation, request, r);
       if (operation === 'capture.state.report') return { acknowledged_seq: request.report_seq };
@@ -61,6 +65,40 @@ async function rig({ list = [conversation('101')], messages = { '101': [message(
   return r;
 }
 
+// The controller that hears the browser's events, with the coordinated history as its runtime's.
+function listen(r, options = {}) {
+  const history = coordinateAcquisition({ async wake() {} }, r.coordinator);
+  const messages = [], alarms = [], event = { addListener() {} };
+  const chromeApi = {
+    runtime: { id: 'synthetic-extension-id', onMessage: { addListener: fn => messages.push(fn) } },
+    storage: { local: { async get() { return {}; }, async set() {} } }, scripting: {},
+    permissions: { onAdded: event, onRemoved: event }, alarms: { onAlarm: { addListener: fn => alarms.push(fn) } },
+  };
+  new ConsentController({
+    chromeApi, runtime: { async start() {}, history },
+    adapter: { async loadBrainBinding() {}, async clearBrainBinding() {} },
+    provisioningIdentityBridge: { register() {} },
+    previewMetrics: { async record() {}, async summary() { return {}; }, async clear() {}, async prune() {} },
+    clearLocalData: async () => {},
+    activeModeAuthorization: {
+      async authorizeTransition() { return true; }, async authorizeResume() { return true; },
+      async reconcileActiveMode() { return true; },
+    },
+    ...options,
+  }).register();
+  return {
+    message: messages[0], sender: { id: chromeApi.runtime.id, frameId: 0, url: 'https://onlyfans.com/chats' },
+    // The runtime hears the same alarm and wakes the history once its connection is confirmed.
+    async alarm(seconds) {
+      r.clock = START + seconds * 1_000;
+      for (const listener of alarms) listener({ name: CONNECTION_RECONCILE_ALARM });
+      await r.coordinator.notificationReporting;
+      await history.wake();
+    },
+  };
+}
+const reportsOf = r => r.rpcs.filter(value => value.operation === 'capture.state.report');
+
 test('a provider pause stops catch-up without a retry or cursor commit', async () => {
   const r = await rig({ read: async () => ({ success: false, response: { failure_code: 'operator_paused' } }) });
   r.coordinator.signer.pause = function pause() { this.paused = true; };
@@ -72,8 +110,10 @@ test('a provider pause stops catch-up without a retry or cursor commit', async (
     assert.equal(before.cursor, null);
     await r.coordinator.wake('alarm');
     await r.coordinator.wake('observing');
+    await listen(r).alarm(60);
     assert.equal(r.calls.length, 1);
     assert.deepEqual(await r.job(), before);
+    assert.equal((await r.outbox.updateAcquisitionState(() => {})).rpc_failures, 0);
   } finally { r.coordinator.stop(); }
 });
 
@@ -223,6 +263,114 @@ test('catchup and canary wakes do not multiply the persisted allowance', async (
   r.clock += 60_000;
   await r.coordinator.wake();
   assert.equal(r.calls.length, 2);
+});
+
+test('a wake between two alarms does not let the last report expire in the program', async () => {
+  const settings = await readFile(new URL('../../app/core/config.py', import.meta.url), 'utf8');
+  const maximumAge = Number(/^ {4}capture_report_max_age_seconds: int = Field\(default=(\d+),/mu.exec(settings)[1]);
+  const period = CONNECTION_RECONCILE_PERIOD_MINUTES * 60, received = [];
+  const r = await rig({ rpc: async (operation, request, r) => {
+    if (operation !== 'capture.state.report') return { result: 'not_needed' };
+    received.push((r.clock - START) / 1_000);
+    // The first answer comes at once, the later ones after two seconds.
+    if (received.length > 1) r.clock += 2_000;
+    return { acknowledged_seq: request.report_seq };
+  } });
+  const { alarm } = listen(r);
+  await r.coordinator.wake('admission');
+  r.clock = START + 31_000;
+  await r.coordinator.wake();
+  for (const count of [1, 2, 3]) await alarm(2 + count * period);
+  const ages = received.slice(1).map((at, index) => at - received[index]);
+  assert.ok(Math.max(...ages) <= maximumAge, `reports ${ages.join(', ')} s apart expire after ${maximumAge} s`);
+  assert.deepEqual(received, [0, 2 + period, 2 + 2 * period, 2 + 3 * period]);
+});
+
+test('a wake that finds nothing new sends no report', async () => {
+  const r = await rig({ rpc: async (operation, request) => operation === 'capture.state.report'
+    ? { acknowledged_seq: request.report_seq } : { result: 'not_needed' } });
+  await r.coordinator.wake('admission');
+  for (const seconds of [31, 61, 121]) {
+    r.clock = START + seconds * 1_000;
+    await r.coordinator.wake();
+  }
+  assert.equal(reportsOf(r).length, 1);
+  r.state = { ...r.state, observing: false, reason: 'page_socket_closed', page_socket_open: false };
+  await r.coordinator.wake();
+  assert.deepEqual(reportsOf(r).map(value => value.reason), ['ok', 'page_socket_closed']);
+});
+
+test('an alarm during a check sends its report when the check ends', async () => {
+  let release, entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const r = await rig({ list: [], read: async q => { entered(); await gate; return page(q.operation, []); } });
+  const { alarm } = listen(r);
+  const check = r.coordinator.wake('admission');
+  await waiting;
+  const rung = alarm(60);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reportsOf(r).length, 1);
+  release();
+  await Promise.all([check, rung]);
+  assert.equal(reportsOf(r).length, 2);
+});
+
+test('an alarm sends its report after a check that was stopped', async () => {
+  const r = await rig({ rpc: async (operation, request) => operation === 'capture.state.report'
+    ? { acknowledged_seq: request.report_seq } : { result: 'not_needed' } });
+  const { alarm } = listen(r);
+  await r.coordinator.wake('admission');
+  r.coordinator.cancelCurrent();
+  await alarm(60);
+  assert.equal(reportsOf(r).length, 2);
+});
+
+test('an alarm during a history pause leaves its report to the first wake after it', async () => {
+  const r = await rig({ rpc: async (operation, request) => operation === 'capture.state.report'
+    ? { acknowledged_seq: request.report_seq } : { result: 'not_needed' } });
+  const { alarm } = listen(r);
+  await r.coordinator.wake('admission');
+  r.coordinator.signer.paused = true;
+  await r.coordinator.reportCaptureState();
+  r.state = { ...r.state, observing: false, reason: 'page_socket_closed', page_socket_open: false };
+  await r.coordinator.requestCaptureStateReport();
+  assert.deepEqual(reportsOf(r).map(value => value.reason), ['ok', 'page_socket_closed']);
+  for (const seconds of [60, 120]) await alarm(seconds);
+  assert.equal(reportsOf(r).length, 2);
+  assert.equal((await r.outbox.updateAcquisitionState(() => {})).rpc_failures, 0);
+  r.coordinator.signer.paused = false;
+  await r.coordinator.wake();
+  assert.equal(reportsOf(r).length, 3);
+});
+
+for (const [name, stop] of [
+  ['without a session', r => { r.session = null; }],
+  ['with history switched off', r => { r.config = traversalConfiguration({ enabled: false }); }],
+]) {
+  test(`an alarm ${name} leaves its report to the next admission`, async () => {
+    const r = await rig({ rpc: async (operation, request) => operation === 'capture.state.report'
+      ? { acknowledged_seq: request.report_seq } : { result: 'not_needed' } });
+    const { alarm } = listen(r), { session, config } = r;
+    await r.coordinator.wake('admission');
+    stop(r);
+    await alarm(60);
+    assert.equal(reportsOf(r).length, 1);
+    Object.assign(r, { session, config });
+    await r.coordinator.wake('admission');
+    await r.coordinator.wake();
+    assert.equal(reportsOf(r).length, 2);
+  });
+}
+
+test('a new coordinator in the same worker reports its state once', async () => {
+  const r = await rig({ rpc: async (operation, request) => operation === 'capture.state.report'
+    ? { acknowledged_seq: request.report_seq } : { result: 'not_needed' } });
+  await r.coordinator.wake('admission');
+  r.coordinator = r.create(r.coordinator.workerInstanceId);
+  await r.coordinator.wake('admission');
+  await r.coordinator.wake();
+  assert.equal(reportsOf(r).length, 2);
 });
 
 test('reported document drops are not recounted after a worker restart or freeze', async () => {
@@ -376,7 +524,6 @@ test('report counters stay fixed until ACK then include intervening requests', a
 });
 
 test('stopping capture cancels history synchronously and retains its report while disconnected', async () => {
-  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mts');
   const r = await rig({ list: [] });
   const session = r.session;
   r.session = null;
@@ -460,29 +607,8 @@ test('trusted page socket open and close notifications report each current state
       time = end;
     },
   };
-  const listeners = [];
-  const chromeApi = {
-    runtime: { id: 'synthetic-extension-id', onMessage: { addListener: fn => listeners.push(fn) } },
-    storage: { local: { async get() { return {}; }, async set() {} } },
-    scripting: {}, permissions: { onAdded: { addListener() {} }, onRemoved: { addListener() {} } },
-  };
   const r = await rig({ list: [] });
-  const controller = new ConsentController({
-    chromeApi,
-    runtime: { async start() {}, history: r.coordinator },
-    adapter: { async loadBrainBinding() {}, async clearBrainBinding() {} },
-    provisioningIdentityBridge: { register() {} },
-    previewMetrics: { async record() {}, async summary() { return {}; }, async clear() {}, async prune() {} },
-    clearLocalData: async () => {},
-    activeModeAuthorization: {
-      async authorizeTransition() { return true; }, async authorizeResume() { return true; },
-      async reconcileActiveMode() { return true; },
-    },
-    scheduler, now: () => new Date(time),
-  });
-  controller.register();
-  const listener = listeners[0];
-  const sender = { id: chromeApi.runtime.id, frameId: 0, url: 'https://onlyfans.com/chats' };
+  const { message: listener, sender } = listen(r, { scheduler, now: () => new Date(time) });
   const notify = () => listener({ type: 'ofca.capture.state.changed' }, sender, () => assert.fail('no response'));
   const waitForReports = async expected => {
     for (let count = 0; count < 50; count++) {
@@ -522,7 +648,6 @@ test('notification report waits for a catch-up run without aborting it', async (
     return page(q.operation, []);
   } });
   r.grant.blind = true;
-  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mts');
   let historyCanceled = false;
   const coordinated = coordinateAcquisition({ cancelCurrent() { historyCanceled = true; } }, r.coordinator);
   const run = r.coordinator.wake('admission').then(() => { finished = true; });
@@ -721,7 +846,6 @@ test('a capture-state trigger arriving during a check is processed after that ch
 });
 
 test('coordinated acquisition preserves a trigger that arrives while acquisition is running', async () => {
-  const { coordinateAcquisition } = await import('../transport/catchup-coordinator.mts');
   let release;
   let entered;
   const waiting = new Promise(resolve => { entered = resolve; });

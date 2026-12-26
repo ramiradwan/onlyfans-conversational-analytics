@@ -121,16 +121,17 @@ export function projectAuthorizationStatus(
   };
 }
 
+export function requestReport(runtime: Runtime, options?: { periodic: boolean }) {
+  const history = runtime.history;
+  if (history && 'requestCaptureStateReport' in history) {
+    const request = history.requestCaptureStateReport(options);
+    void request?.catch(() => undefined);
+  }
+}
+
 export function captureNotification(runtime: Runtime, scheduler: Scheduler, now: () => Date) {
   let lastReportAt: number | null = null;
   let timer: number | null = null;
-  function requestReport() {
-    const history = runtime.history;
-    if (history && 'requestCaptureStateReport' in history) {
-      const request = history.requestCaptureStateReport();
-      void request?.catch(() => undefined);
-    }
-  }
   return () => {
     const current = now().getTime();
     const windowMs = 5_000;
@@ -138,14 +139,14 @@ export function captureNotification(runtime: Runtime, scheduler: Scheduler, now:
       lastReportAt = current;
       if (timer !== null) scheduler.clearTimeout(timer);
       timer = null;
-      requestReport();
+      requestReport(runtime);
       return;
     }
     if (timer !== null) return;
     timer = scheduler.setTimeout(() => {
       timer = null;
       lastReportAt = now().getTime();
-      requestReport();
+      requestReport(runtime);
     }, lastReportAt + windowMs - current);
   };
 }

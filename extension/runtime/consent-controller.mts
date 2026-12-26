@@ -20,7 +20,7 @@ import { DocumentObserverCoordinator } from './document-observer.mts';
 import { allowsUiMessage } from './ui-surfaces.mts';
 import { OperationScope, SerialExecutor } from './operation-scope.mts';
 import { DELETE_INTENT_KEY } from './deletion-state.mts';
-import { CONNECTION_RECONCILE_ALARM } from './recovery-backoff.mts';
+import { CONNECTION_RECONCILE_ALARM, CONNECTION_RECONCILE_PERIOD_MINUTES } from './recovery-backoff.mts';
 import { ContentAttachment, type Scheduler } from './content-attachment.mts';
 import { ConsentRuntime, type BindingAdapter, type Runtime } from './consent-runtime.mts';
 import { CaptureControl } from './capture-control.mts';
@@ -31,7 +31,7 @@ import {
 } from './consent-state.mts';
 import {
   type ConsentStatus, type AuthorizationStatus, type RuntimeSummary,
-  captureNotification, captureState, historyChoiceRevision, projectAuthorizationStatus,
+  captureNotification, captureState, historyChoiceRevision, projectAuthorizationStatus, requestReport,
 } from './consent-status.mts';
 
 export {
@@ -195,7 +195,10 @@ export class ConsentController {
       () => this.deletionPending ? null : this.state.consent_epoch);
     this.requestCaptureReport = captureNotification(runtime, scheduler, now);
     this.alarmListener = (alarm) => {
-      if (alarm?.name === CONNECTION_RECONCILE_ALARM) this.lifecycle.requestBindingRetry();
+      if (alarm?.name === CONNECTION_RECONCILE_ALARM) {
+        this.lifecycle.requestBindingRetry();
+        requestReport(runtime, { periodic: true });
+      }
       if (alarm?.name === PREVIEW_PRUNE_ALARM_NAME) {
         void this.runLegalOperation(async ({ assertCurrent }) => {
           assertCurrent();
@@ -228,7 +231,7 @@ export class ConsentController {
     // Register the runtime's existing alarm before authenticated startup succeeds.
     const recoveryAlarm = this.chromeApi.alarms?.create?.(CONNECTION_RECONCILE_ALARM, {
       delayInMinutes: 1,
-      periodInMinutes: 1,
+      periodInMinutes: CONNECTION_RECONCILE_PERIOD_MINUTES,
     });
     recoveryAlarm?.catch?.(() => undefined);
     this.registered = true;
