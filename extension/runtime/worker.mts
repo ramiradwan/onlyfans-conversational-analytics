@@ -86,8 +86,9 @@ export function startWorker(variant: WorkerVariant) {
       onIngestRejected: (...values) => { options.onIngestRejected?.(...values); signalDeliveryProgress(); },
     }),
     signerFactory: (options) => createObserverSigningProvider(options, { observer: consentController.observer }),
-    onStartupError: () => {
-      lastStartupErrorCode = 'startup_failed';
+    onStartupError: (error) => {
+      lastStartupErrorCode = error instanceof Error && 'code' in error && error.code === 'incompatible_ingestion_storage'
+        ? error.code : 'startup_failed';
       console.error('[Conversation Analytics] local Agent startup failed; a later consented wake will retry');
     },
   });
@@ -163,7 +164,11 @@ export function startWorker(variant: WorkerVariant) {
     adapter: chromeAdapter,
     provisioningIdentityBridge,
     previewMetrics,
-    clearLocalData: () => onboarding.clearLocalData(clearExtensionLocalData),
+    clearLocalData: async () => {
+      const result = await onboarding.clearLocalData(clearExtensionLocalData);
+      lastStartupErrorCode = null;
+      return result;
+    },
     activeModeAuthorization: legalConsentAuthorization,
     captureScope,
     controlQueue,

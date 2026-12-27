@@ -2,7 +2,7 @@ const historyErrors = [
   'history_unavailable', 'unsupported_revision', 'identity_required',
   'history_dependency_wait', 'software_update_required',
 ] as const;
-const startupErrors = ['startup_failed', 'local_service_unavailable', 'local_service_timeout'] as const;
+const startupErrors = ['startup_failed', 'local_service_unavailable', 'local_service_timeout', 'incompatible_ingestion_storage'] as const;
 const transportStates = ['authenticated', 'authenticating', 'disconnected'] as const;
 
 export type HistoryError = typeof historyErrors[number];

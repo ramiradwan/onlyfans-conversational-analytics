@@ -1,4 +1,4 @@
-import { UI_RELOAD_TABS_MESSAGE_TYPE } from '../contracts/browser.mts';
+import { UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, UI_RELOAD_TABS_MESSAGE_TYPE } from '../contracts/browser.mts';
 import { PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -14,6 +14,7 @@ import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-
 import { clearExtensionLocalData } from '../runtime/local-data.mts';
 import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mts';
 import { AgentRuntime } from '../transport/agent-runtime-core.mts';
+import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
@@ -82,7 +83,7 @@ async function renderSetup(model) {
 
 async function losePrerequisites(h, lost) {
   await h.evidenceStore.close();
-  const records = h.indexedDb.databases.get(ACTIVATION_EVIDENCE_DATABASE_NAME)
+  const records = h.indexedDb.databaseStates.get(ACTIVATION_EVIDENCE_DATABASE_NAME)
     .stores.get(ACTIVATION_EVIDENCE_STORE).records;
   for (const [key, record] of records) {
     if (record.record_type === 'pre_mode'
@@ -121,7 +122,7 @@ function evidenceDatabase() {
   const connections = new Set();
   return {
     connections,
-    async databases() { return [...raw.databases.keys()].map((name) => ({ name })); },
+    async databases() { return [...raw.databaseStates.keys()].map((name) => ({ name })); },
     open(...args) {
       const request = raw.open(...args);
       return new Proxy(request, {
@@ -464,9 +465,9 @@ for (const [prior, lost] of ['initial setup', 'paused Full'].flatMap(
     await h.evidenceStore.close();
     if (lost === 'both') {
       // Recreate an empty evidence database while extension storage survives.
-      indexedDb.databases.delete(ACTIVATION_EVIDENCE_DATABASE_NAME);
+      indexedDb.databaseStates.delete(ACTIVATION_EVIDENCE_DATABASE_NAME);
     } else {
-      const records = indexedDb.databases.get(ACTIVATION_EVIDENCE_DATABASE_NAME)
+      const records = indexedDb.databaseStates.get(ACTIVATION_EVIDENCE_DATABASE_NAME)
         .stores.get(ACTIVATION_EVIDENCE_STORE).records;
       for (const record of original) {
         if (record.record_type === 'mode_envelope'
@@ -576,7 +577,7 @@ test('setup recovery keeps the Full evidence guard when records vanish after flo
   const recordModeChoice = h.evidenceStore.recordModeChoice.bind(h.evidenceStore);
   h.evidenceStore.recordModeChoice = async (options) => {
     await h.evidenceStore.close();
-    indexedDb.databases.delete(ACTIVATION_EVIDENCE_DATABASE_NAME);
+    indexedDb.databaseStates.delete(ACTIVATION_EVIDENCE_DATABASE_NAME);
     return recordModeChoice(options);
   };
   await assert.rejects(h.legal.chooseMode('full'), /Mode evidence requires persisted Terms and risk events/);
@@ -654,6 +655,39 @@ test('failed permission removal preserves intent and blocks activation until res
   assert.equal(restarted.consent.state.mode, 'off');
   assert.equal(restarted.local[DELETE_INTENT_KEY], undefined);
   assert.equal(restarted.flags.starts, 0);
+});
+
+test('settings can delete incompatible storage after a failed Full startup', async () => {
+  const first = harness();
+  await first.activate('full');
+  await first.evidenceStore.close();
+  const h = harness({ local: first.local, indexedDb: first.indexedDb });
+  const databaseName = 'synthetic-old-partition';
+  await new Promise((resolve, reject) => {
+    const request = h.indexedDb.open(databaseName, 5);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => { request.result.close(); resolve(); };
+  });
+  const storage = createReadOnlyIndexedDbIngestionStorage(h.indexedDb, {
+    databaseName, encryptionKey: new Uint8Array(32),
+  });
+  let startupError;
+  h.runtime.onStartupError = error => { startupError = error.code; };
+  h.runtime.initialize = () => storage.runTransaction('readwrite', ['meta'], () => assert.fail('old storage opened'));
+  await h.consent.initialize();
+  assert.equal(startupError, 'incompatible_ingestion_storage');
+  assert.equal((await h.legal.surfaceSnapshot()).status.phase, 'identity');
+  assert.equal(h.consent.allowsFullCapture(), false);
+  assert.ok((await h.indexedDb.databases()).some(db => db.name === databaseName));
+
+  const response = deferred();
+  const sender = { id: 'synthetic', url: h.chromeApi.runtime.getURL('options.html#data') };
+  assert.equal(h.chromeApi.runtime.onMessage.listeners.some(listener => listener(
+    { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE }, sender, response.resolve,
+  )), true);
+  assert.equal((await response.promise).ok, true);
+  assert.deepEqual(await h.indexedDb.databases(), []);
+  assert.equal((await h.consent.status()).consent.mode, 'off');
 });
 
 test('failed startup deletion recovery can be retried in the same worker', { timeout: 2000 }, async () => {

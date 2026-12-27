@@ -952,6 +952,8 @@ for (const width of [320, 390, 600]) {
           `${new Intl.NumberFormat('en-US').format(Number.MAX_SAFE_INTEGER)} updates could not be recorded.`],
         [{ startup_error_code: 'startup_failed', capture_drop_counts: {} },
           'Full analytics could not start. Open the desktop app.'],
+        [{ startup_error_code: 'incompatible_ingestion_storage', capture_drop_counts: {} },
+          'This version can’t read older test data. It’s still saved here. Use a new browser profile.'],
       ];
       const historyStates = [
         [{ browser_tab_sleeping: false, history_error_code: null }, ''],
@@ -966,7 +968,9 @@ for (const width of [320, 390, 600]) {
           }, { ...capture, ...history, pending_entries: pending });
           await expect(page.locator('#capture-health')).toHaveText(captureText);
           await expect(page.locator('#history-health')).toHaveText(historyText);
-          await expect(page.locator('#pending-count')).toHaveText(new Intl.NumberFormat('en-US').format(pending));
+          await expect(dialog).toHaveAccessibleDescription(captureText);
+          await expect(page.locator('#pending-count')).toHaveText(capture.startup_error_code === 'incompatible_ingestion_storage'
+            ? 'Unknown' : new Intl.NumberFormat('en-US').format(pending));
           expect.soft(await boxes(), JSON.stringify({ capture, history, pending })).toEqual(initial);
         }
       }
