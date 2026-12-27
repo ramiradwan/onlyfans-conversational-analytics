@@ -186,6 +186,33 @@ def test_text_and_metadata_affect_version_but_account_revision_does_not(stored):
     assert "source_state_token" not in private.model_dump()
 
 
+@pytest.mark.parametrize("delivery", ["delta", "snapshot"])
+def test_differing_text_preserves_saved_quote_and_marks_fresh_resolution(delivery):
+    from uuid import uuid4
+    from tests.test_history_v2 import ACCOUNT_ID, commit_base_snapshot, delta, raw_message
+
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    first = raw_message("message-1", sent_at=(NOW - timedelta(hours=1)).isoformat())
+    key, _ = commit_base_snapshot(history, messages=[first])
+    source = HistoryAnalyticsSource(history)
+    location = EvidenceLocation(conversation_id=first["chat_id"], message_id=first["message_id"])
+    original = source.read_evidence_message(ACCOUNT_ID, location, budget())
+    assert not original.stored_version_kept
+    saved = original.reference()
+    changed = {**first, "text": "Other wording"}
+    if delivery == "delta":
+        assert history.commit_delta(key, delta(1, {"type": "message.upsert", "message": changed})).status == "accepted"
+    else:
+        commit_base_snapshot(history, stream_id=uuid4(), messages=[changed])
+    current = source.read_evidence_message(ACCOUNT_ID, location, budget())
+    assert current.reference().source_version_digest == saved.source_version_digest
+    resolver = EvidenceResolver(source, clock=lambda: NOW)
+    resolver.bind(policy(ACCOUNT_ID), saved, location, valid_until=NOW + timedelta(days=1))
+    quote = resolver.resolve(policy(ACCOUNT_ID), saved)
+    assert quote.reference == saved and quote.text == first["text"] and quote.stored_version_kept
+
+
 @pytest.mark.parametrize("column,value", [
     ("text", "synthetic replacement"), ("direction", "outbound"),
     ("sender_platform_user_id", "synthetic-different-sender"),

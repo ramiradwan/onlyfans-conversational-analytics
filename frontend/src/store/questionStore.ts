@@ -280,7 +280,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
         void checkSource(selection, retried);
         return;
       }
-      if (!source || loaded !== thread) {
+      if (!source || loaded !== thread || source.stored_version_kept !== checked.stored_version_kept) {
         store.setState({ source: checked, sourceLoading: false, thread: loaded, threadPhase: null });
       }
     } catch (error) {

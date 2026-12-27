@@ -59,6 +59,7 @@ export interface MessageView {
   sent_at: IsoDateTime;
   direction: 'inbound' | 'outbound';
   sentiment: 'positive' | 'neutral' | 'negative' | 'unknown';
+  stored_version_kept?: boolean;
 }
 
 export interface ConversationCoverage {

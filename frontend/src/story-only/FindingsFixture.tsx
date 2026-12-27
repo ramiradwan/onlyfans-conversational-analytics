@@ -48,8 +48,23 @@ export function FindingsFixture({ kind = 'synthetic', pending = false }: { kind?
       if (kind === 'synthetic') return parseGroupedFindings(await topicStory(request, scenario.current), request);
       return parseFindings(wire, { ...request, direction: 'all', evidence_limit: wire.evidence_page.limit });
     },
-    context: async () => { throw new Error('Surrounding messages are unavailable in this fixture.'); },
-    evidence: async (reference) => kind === 'synthetic' ? findingsSource(reference) : parseSourceEvidence(publishedEvidence.resolved_evidence, reference),
+    context: async ({ reference }, source) => {
+      if (!source.stored_version_kept) throw new Error('Surrounding messages are unavailable in this fixture.');
+      const { text, direction, browser_span } = source;
+      return { schema_version: 'analytics-evidence-context.v2', reference, checked_at: source.checked_at,
+        anchor_index: 1, items: [
+          { reference: { ...reference, message_ref: `m1:${'f'.repeat(64)}`, span: null,
+            sent_at: new Date(Date.parse(reference.sent_at) - 60000).toISOString() },
+            text: 'I can make it this afternoon.', direction: 'outbound', browser_span: null },
+          { reference, text, direction, browser_span, stored_version_kept: true },
+        ], reply_to: 0, has_earlier_stored_items: true, has_later_stored_items: false };
+    },
+    evidence: async (reference) => {
+      if (kind !== 'synthetic') return parseSourceEvidence(publishedEvidence.resolved_evidence, reference);
+      if (scenario.current !== 'stored-version-kept') return findingsSource(reference);
+      return { ...findingsSource(reference), text: 'What time for yoga today?', browser_span: reference.span ?? null,
+        stored_version_kept: true };
+    },
   }, { view: kind === 'synthetic' ? 'grouped' : null }), [kind, pending, wire]);
   const literalsController = useMemo(() => createLiteralsStore({
     read: async (request) => {

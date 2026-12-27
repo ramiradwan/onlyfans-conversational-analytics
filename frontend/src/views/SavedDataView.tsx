@@ -8,6 +8,7 @@ import { requestLocalAssertion, webauthnApi, windowsHelloHeaders, type LoginOpti
 import { formatMessageTime } from '../analytics/formatAnalytics';
 import { OnboardingWorkspace } from '../components/OnboardingWorkspace';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
+import { StoredVersionNote } from '../components/ui/StoredVersionNote';
 import { exportSavedJson } from '../services/savedDataExport';
 import { startupCopy } from '../services/startupCopy';
 import { inboxCommand, InboxCommandRefused, storeFailure } from '../services/startupReadiness';
@@ -15,7 +16,7 @@ import { usePasskeyOpen } from '../services/usePasskeyOpen';
 
 interface Archive {
   revision?: string;
-  messages: { id: string; text: string | null; sent_at: string }[];
+  messages: { id: string; text: string | null; sent_at: string; stored_version_kept?: boolean }[];
   next: string | null;
   deletion_pending: boolean;
 }
@@ -318,7 +319,8 @@ export function SavedDataView() {
           <Typography component="h2" variant="h6">Saved messages</Typography>
           {archive.messages.length ? <List aria-label="Saved messages">
             {archive.messages.map(message => <ListItem key={message.id} disableGutters sx={{ flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'center' } }}>
-              <ListItemText primary={message.text || 'Message without text'} secondary={formatMessageTime(message.sent_at)}
+              <ListItemText primary={message.text || 'Message without text'}
+                secondary={<>{formatMessageTime(message.sent_at)}{message.stored_version_kept === true && <StoredVersionNote />}</>}
                 sx={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} />
               <Button color="error" disabled={busy} onClick={() => setConfirming({ message: message.id })}>Delete message</Button>
             </ListItem>)}

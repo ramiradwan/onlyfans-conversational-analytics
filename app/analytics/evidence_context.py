@@ -95,7 +95,8 @@ def _verified_reply(db, account, request, messages, anchor, target, now, budget)
     ref = ReportEvidenceReference(**target.reference().model_dump(exclude={"source_revision"}),
                                   source_revision=request.reference.source_revision,
                                   report_publication=request.expected_publication_id)
-    return EvidenceContextItem(reference=ref, text=target.text, direction=target.direction)
+    return EvidenceContextItem(reference=ref, text=current.text, direction=current.direction,
+                               stored_version_kept=current.stored_version_kept)
 
 
 def verify_neighbors(db, account, request, page, now, budget):
@@ -116,8 +117,8 @@ def verify_neighbors(db, account, request, page, now, budget):
         browser_span = None if span is None else SourceSpan(
             start=len(observed.text[:span.start].encode('utf-16-le')) // 2,
             end=len(observed.text[:span.end].encode('utf-16-le')) // 2)
-        items.append(EvidenceContextItem(reference=ref, text=observed.text,
-                                         direction=observed.direction, browser_span=browser_span))
+        items.append(EvidenceContextItem(reference=ref, text=current.text, direction=current.direction,
+                                         stored_version_kept=current.stored_version_kept, browser_span=browser_span))
     context = ResolvedEvidenceContext(reference=request.reference, checked_at=now,
         anchor_index=anchor, items=items, has_earlier_stored_items=earlier, has_later_stored_items=later)
     reply = _verified_reply(db, account, request, messages, anchor, target, now, budget)

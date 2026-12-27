@@ -5,6 +5,7 @@ import { MessageTone } from './MessageTone';
 import type { MessageView } from '../../protocol';
 import { componentTokens } from '../../theme';
 import { sanitizeMessageHtml } from '../../utils/sanitizeMessageHtml';
+import { StoredVersionNote } from '../ui/StoredVersionNote';
 
 const BubbleRow = styled('li', {
   shouldForwardProp: (property) => property !== 'messageDirection',
@@ -94,6 +95,7 @@ export function MessageBubble({ message, marked }: MessageBubbleProps) {
           // it through a strict allowlist before it ever reaches the DOM.
           dangerouslySetInnerHTML={{ __html: sanitizeMessageHtml(message.text, span) }}
         />
+        {message.stored_version_kept && <StoredVersionNote />}
         <BubbleMetadata>
           <MessageTone sentiment={message.sentiment} />
           <Typography

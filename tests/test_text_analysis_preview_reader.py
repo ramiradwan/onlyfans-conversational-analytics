@@ -136,6 +136,20 @@ def test_unrelated_addition_preserves_original_preview_bytes(shown):
         assert db.execute('SELECT canonical_revision FROM account_heads').fetchone()[0] > reference.source_revision
 
 
+def test_saved_preview_resolves_original_quote_with_a_later_notice(shown):
+    x = shown
+    reference = decode_preview(x.frame).summaries[0].evidence[0].reference
+    with x.repository.database.transaction() as db:
+        db.execute("""INSERT INTO entity_conflicts(creator_account_id,entity_kind,entity_id,reason,
+            existing_hash,incoming_hash,stream_epoch,source_seq,observed_at)
+            VALUES (?,'message',?,'stored_version_kept','first','other',1,2,?)""",
+            (ACCOUNT, x.binding.sources[0].location.message_id, x.f.clock.now.isoformat()))
+        advance(db)
+    resolved = x.service.read_saved_evidence(x.http_policy(), x.receipt.contribution_id, reference)
+    assert resolved.reference == reference and resolved.stored_version_kept
+    assert canonical_bytes(x.service.read_shown(x.http_policy(), x.receipt.contribution_id)) == x.frame
+
+
 def test_saved_output_hash_corruption_is_refused(shown):
     x = shown
     with x.repository.database.transaction() as db:

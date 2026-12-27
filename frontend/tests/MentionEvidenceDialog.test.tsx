@@ -11,7 +11,7 @@ it.each([true, false])('focuses one verified original and returns to the reply, 
   const source = findingsSource(findingsResponse().evidence_page.items[0].reference);
   const anchor = { reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span };
   const target = { ...anchor, reference: { ...anchor.reference, message_ref: `m1:${'0'.repeat(64)}`, span: null },
-    text: 'Synthetic original', browser_span: null };
+    text: 'Synthetic original', browser_span: null, stored_version_kept: true };
   render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source, sourceLoading: false, sourceError: null, sourceContext: {
     schema_version: 'analytics-evidence-context.v2', reference: source.reference, checked_at: source.checked_at,
     anchor_index: nearby ? 1 : 0, items: nearby ? [target, anchor] : [anchor],
@@ -19,6 +19,7 @@ it.each([true, false])('focuses one verified original and returns to the reply, 
   } }} actions={{ closeSource: vi.fn() }} /></ThemeProvider>);
   fireEvent.click(screen.getByRole('button', { name: 'Go to original message' }));
   expect(document.activeElement?.contains(screen.getByText('Synthetic original'))).toBe(true);
+  expect(document.activeElement?.contains(screen.getByRole('note'))).toBe(true);
   if (!nearby) expect(document.activeElement?.textContent).toContain('The message this replied to');
   fireEvent.click(screen.getByRole('button', { name: 'Back to reply' }));
   expect(document.activeElement?.getAttribute('aria-current')).toBe('true');
@@ -33,7 +34,8 @@ it('opens saved context and renders its cited highlight and retained-history ind
   try {
     render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source, sourceLoading: false, sourceError: null, sourceContext: {
       schema_version: 'analytics-evidence-context.v2', reference: source.reference, checked_at: source.checked_at, anchor_index: 0,
-      items: [{ reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
+      items: [{ reference: source.reference, text: source.text, direction: source.direction,
+        browser_span: source.browser_span, stored_version_kept: true }],
       has_earlier_stored_items: true, has_later_stored_items: false,
     } }} actions={{ closeSource: vi.fn(), showContext }} /></ThemeProvider>);
     expect(scroll).toHaveBeenCalledWith({ block: 'nearest' });
@@ -47,6 +49,7 @@ it('opens saved context and renders its cited highlight and retained-history ind
   expect(within(neighborhood).getByText('Earlier messages aren’t shown, and some in between may be missing.')).toBeTruthy();
   expect(neighborhood.closest('[tabindex]')?.getAttribute('tabindex')).toBe('0');
   const label = within(neighborhood).getByText(/^This quote · Received · /);
+  expect(within(neighborhood).getByRole('note').closest('[aria-current="true"]')).toBe(label.parentElement);
   expect(label.textContent).toBe('This quote · Received · ' + formatMessageTime(source.reference.sent_at));
   expect(label.textContent).not.toMatch(/\d+:\d+:\d+/);
   expect(neighborhood.querySelector('mark')?.textContent).toBe(source.text.slice(source.browser_span!.start, source.browser_span!.end));
@@ -81,6 +84,14 @@ it('blocks repeat requests only while the surrounding messages are unavailable',
   rerender(view('We couldn’t open the surrounding messages. Try again.'));
   fireEvent.click(button);
   expect(showContext).toHaveBeenCalledOnce();
+});
+
+it('keeps a version notice out of the saved quotation', () => {
+  const source = { ...findingsSource(findingsResponse().evidence_page.items[0].reference), stored_version_kept: true };
+  render(<ThemeProvider theme={theme}><MentionEvidenceDialog state={{ source, sourceLoading: false, sourceError: null }}
+    actions={{ closeSource: vi.fn() }} /></ThemeProvider>);
+  expect(screen.getByRole('note').textContent).toBeTruthy();
+  expect(screen.getByRole('blockquote').textContent).toBe(source.text);
 });
 
 it('puts an overflowing ordinary quote before the action in forward tab order', () => {
