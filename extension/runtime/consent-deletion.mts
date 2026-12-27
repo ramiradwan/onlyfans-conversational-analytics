@@ -23,14 +23,21 @@ interface DeletionContext {
   clearLocalData: () => Promise<unknown>;
 }
 
+async function ensureIntent({ storage, state, now }: DeletionContext) {
+  const stored = await storage.get([DELETE_INTENT_KEY]);
+  if (Object.hasOwn(stored, DELETE_INTENT_KEY)) return stored[DELETE_INTENT_KEY] ?? deletionIntent(now());
+  const intent = deletionIntent(now());
+  try { await storage.set({ [CONSENT_STORAGE_KEY]: state, [DELETE_INTENT_KEY]: intent }); }
+  catch { /* The write may have reached disk even if the acknowledgement was lost. */ }
+  if (!Object.hasOwn(await storage.get([DELETE_INTENT_KEY]), DELETE_INTENT_KEY)) throw new Error('delete_intent_missing');
+  return intent;
+}
+
 // Deletion runs under the consent queue with both operation scopes closed.
-// Every step is retryable on startup while a durable intent is outstanding.
-export async function finishDeletion(context: DeletionContext, createIntent: boolean) {
-  const stored = await context.storage.get([DELETE_INTENT_KEY]);
-  const intent: unknown = stored?.[DELETE_INTENT_KEY] ?? deletionIntent(context.now());
-  await context.storage.set({
-    [CONSENT_STORAGE_KEY]: context.state,
-    ...(createIntent || !Object.hasOwn(stored ?? {}, DELETE_INTENT_KEY) ? { [DELETE_INTENT_KEY]: intent } : {}),
+// Only start removing data after verifying the restart marker.
+export async function finishDeletion(context: DeletionContext) {
+  const intent = await ensureIntent(context).catch((cause: unknown) => {
+    throw Object.assign(new Error('delete_not_saved', { cause }), { code: 'delete_not_saved' });
   });
   const failures: string[] = [];
   const attempt = async (stage: string, work: () => Promise<unknown> | undefined) => {
@@ -47,10 +54,16 @@ export async function finishDeletion(context: DeletionContext, createIntent: boo
   await attempt('permission_remove', () => context.attachment.removePermissions());
   await attempt('binding_clear', () => context.adapter.clearBrainBinding());
   await attempt('local_data_clear', () => context.clearLocalData());
+  if (!failures.length) {
+    await attempt('intent_remove', async () => {
+      await context.storage.remove([DELETE_INTENT_KEY]);
+      const remaining = await context.storage.get([DELETE_INTENT_KEY]);
+      if (Object.hasOwn(remaining, DELETE_INTENT_KEY)) throw new Error('delete_intent_remaining');
+    });
+  }
   if (failures.length > 0) {
     // Even a legacy/injected cleaner must not erase an incomplete deletion's intent.
     await context.storage.set({ [DELETE_INTENT_KEY]: intent });
     throw Object.assign(new Error('delete_incomplete'), { code: 'delete_incomplete', failures });
   }
-  await context.storage.remove([DELETE_INTENT_KEY]);
 }

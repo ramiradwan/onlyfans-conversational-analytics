@@ -62,7 +62,7 @@ export function captureState(view: CaptureView): CaptureState {
     drop_tabs: [...activeDocuments], drop_sources };
 }
 
-export function historyChoiceRevision(view: ConsentView) {
+function currentHistory(view: ConsentView) {
   const { transport, configuration } = view.runtime;
   const session = transport?.session;
   const document = configuration?.activeDocument;
@@ -73,8 +73,13 @@ export function historyChoiceRevision(view: ConsentView) {
     || document.creator_account_id !== session.creator_account_id
     || document.config_revision !== configuration.identity.appliedConfigRevision
     || document.config_revision !== configuration.required?.revision
-    || !history?.enabled || !history.authorized_platform_creator_id) return null;
-  return history.consent_revision || null;
+    || !history) return null;
+  return history;
+}
+
+export function historyChoiceRevision(view: ConsentView) {
+  const history = currentHistory(view);
+  return history?.enabled && history.authorized_platform_creator_id ? history.consent_revision || null : null;
 }
 
 function count(value: number | undefined) {
@@ -85,6 +90,7 @@ export type AuthorizationStatus = ReturnType<typeof projectAuthorizationStatus>;
 export interface ConsentStatus extends AuthorizationStatus {
   preview: PreviewSummary;
   capture_control_owner: CaptureControlOwner;
+  revocation_incomplete?: boolean;
 }
 
 // The caller waits for all asynchronous reads under the consent queue before
@@ -104,6 +110,7 @@ export function projectAuthorizationStatus(
     local_service_permission: true,
     history_permission: historyPermission,
     history_choice_revision: historyChoiceRevision(view),
+    history_disabled: currentHistory(view)?.enabled === false,
     brain_reachable: brainReachable,
     brain_bound: view.phase === 'full',
     delivery: {

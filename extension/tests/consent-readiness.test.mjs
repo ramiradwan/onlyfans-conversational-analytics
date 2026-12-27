@@ -1,4 +1,5 @@
-import { UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, UI_RELOAD_TABS_MESSAGE_TYPE } from '../contracts/browser.mts';
+import { UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, UI_RELOAD_TABS_MESSAGE_TYPE,
+  UI_SNAPSHOT_MESSAGE_TYPE, UI_TRANSITION_MESSAGE_TYPE } from '../contracts/browser.mts';
 import { PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -657,6 +658,184 @@ test('failed permission removal preserves intent and blocks activation until res
   assert.equal(restarted.flags.starts, 0);
 });
 
+function settingsRequest(h, message) {
+  const response = deferred();
+  const sender = { id: 'synthetic', url: h.chromeApi.runtime.getURL('options.html#data') };
+  assert.equal(h.chromeApi.runtime.onMessage.listeners.some(listener => listener(message, sender, response.resolve)), true);
+  return response.promise;
+}
+
+for (const failure of ['dropped', 'rejected', 'wrong epoch']) {
+  test(`a ${failure} revocation write removes access and prevents restart from reactivating Preview`, async () => {
+    const h = harness();
+    await h.activate();
+    const before = await h.evidenceStore.exportAuditTrail();
+    const epoch = h.consent.state.consent_epoch;
+    const set = h.chromeApi.storage.local.set;
+    h.chromeApi.storage.local.set = async update => {
+      if (update[CONSENT_STORAGE_KEY]?.mode !== 'revoked') return set(update);
+      if (failure === 'dropped') return;
+      if (failure === 'rejected') throw Error('unavailable');
+      return set({ [CONSENT_STORAGE_KEY]: { ...update[CONSENT_STORAGE_KEY], consent_epoch: epoch } });
+    };
+    const revoke = { type: UI_TRANSITION_MESSAGE_TYPE, mode: 'revoked' };
+    assert.equal((await settingsRequest(h, revoke)).ok, false);
+    assert.equal(h.flags.permission, false);
+    assert.equal(h.consent.captureScope.isOpen, false);
+    assert.equal((await h.consent.status()).consent.mode, 'off');
+    assert.equal(h.local[CONSENT_STORAGE_KEY], undefined);
+    assert.deepEqual(await h.evidenceStore.exportAuditTrail(), before);
+    await h.evidenceStore.close();
+    const restarted = harness({ local: h.local, indexedDb: h.indexedDb });
+    restarted.flags.permission = false;
+    await restarted.consent.initialize();
+    restarted.flags.permission = true;
+    await restarted.consent.reconcile();
+    assert.equal(restarted.consent.captureScope.isOpen, false);
+    assert.equal((await restarted.consent.status()).consent.mode, 'off');
+    const result = await settingsRequest(restarted, revoke);
+    assert.equal(result.ok, true);
+    assert.equal(result.status.consent.mode, 'revoked');
+    assert.equal(restarted.local[CONSENT_STORAGE_KEY].consent_epoch, result.status.consent.consent_epoch);
+  });
+}
+
+test('revocation can be retried if both the write and fallback removal silently fail', async () => {
+  const h = harness();
+  await h.activate();
+  const storage = h.chromeApi.storage.local;
+  const { set, remove } = storage;
+  storage.set = async () => {};
+  storage.remove = async () => {};
+  const revoke = { type: UI_TRANSITION_MESSAGE_TYPE, mode: 'revoked' };
+  assert.equal((await settingsRequest(h, revoke)).ok, false);
+  assert.equal(h.flags.permission, false);
+  assert.equal(h.consent.captureScope.isOpen, false);
+  assert.equal((await h.legal.surfaceSnapshot()).status.revocation_incomplete, true);
+  storage.set = set;
+  storage.remove = remove;
+  const result = await settingsRequest(h, revoke);
+  assert.equal(result.ok, true);
+  assert.equal(result.status.revocation_incomplete, undefined);
+  assert.equal(h.local[CONSENT_STORAGE_KEY].mode, 'revoked');
+});
+
+for (const failure of ['rejected', 'dropped']) {
+  test(`a ${failure} initial deletion intent stops access without claiming a saved retry`, async () => {
+    const h = harness();
+    h.legal.register();
+    await h.activate();
+    const evidence = await h.evidenceStore.exportAuditTrail();
+    const set = h.chromeApi.storage.local.set;
+    h.chromeApi.storage.local.set = async update => {
+      if (!Object.hasOwn(update, DELETE_INTENT_KEY)) return set(update);
+      if (failure === 'rejected') throw Error('unavailable');
+    };
+    const deletion = { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE };
+    assert.deepEqual(await settingsRequest(h, deletion), { ok: false, code: 'delete_not_saved' });
+    assert.equal(h.flags.permission, false);
+    assert.equal(h.consent.captureScope.isOpen, false);
+    assert.equal(h.local[DELETE_INTENT_KEY], undefined);
+    assert.equal(h.local[CONSENT_STORAGE_KEY], undefined);
+    assert.deepEqual(await h.evidenceStore.exportAuditTrail(), evidence);
+    assert.equal((await settingsRequest(h, { type: UI_SNAPSHOT_MESSAGE_TYPE })).result.status.consent.mode, 'off');
+    await h.evidenceStore.close();
+    const restarted = harness({ local: h.local, indexedDb: h.indexedDb });
+    await restarted.consent.initialize();
+    assert.equal(restarted.consent.captureScope.isOpen, false);
+    assert.equal((await settingsRequest(restarted, { ...deletion, retry: true })).ok, false);
+    assert.equal((await settingsRequest(restarted, deletion)).ok, true);
+    assert.deepEqual(restarted.local, {});
+    assert.deepEqual(await restarted.indexedDb.databases(), []);
+  });
+}
+
+test('a saved deletion intent still applies if the browser loses the write acknowledgement', async () => {
+  const h = harness();
+  await h.activate();
+  const set = h.chromeApi.storage.local.set;
+  h.chromeApi.storage.local.set = async update => {
+    await set(update);
+    if (Object.hasOwn(update, DELETE_INTENT_KEY)) throw Error('acknowledgement lost');
+  };
+  assert.equal((await settingsRequest(h, { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE })).ok, true);
+  assert.deepEqual(h.local, {});
+  assert.deepEqual(await h.indexedDb.databases(), []);
+  assert.equal(h.flags.permission, false);
+});
+
+test('Settings can retry incomplete deletion after restart without authorizing another deletion', async () => {
+  const snapshot = { type: UI_SNAPSHOT_MESSAGE_TYPE };
+  const retry = { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, retry: true };
+  const incomplete = { ok: false, code: 'delete_incomplete' };
+  const first = harness();
+  first.legal.register();
+  await first.activate();
+  first.flags.removePermission = false;
+  assert.deepEqual(await settingsRequest(first, { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE }), incomplete);
+  assert.deepEqual(await settingsRequest(first, snapshot), incomplete);
+  const restarted = harness({ local: first.local, indexedDb: first.indexedDb });
+  restarted.legal.register();
+  restarted.flags.removePermission = false;
+  const starting = assert.rejects(restarted.consent.initialize(), { code: 'delete_incomplete' });
+  assert.deepEqual(await settingsRequest(restarted, snapshot), incomplete);
+  await starting;
+  assert.deepEqual(await settingsRequest(restarted, retry), incomplete);
+  assert.deepEqual(await settingsRequest(restarted, snapshot), incomplete);
+  await assert.rejects(restarted.legal.acceptTerms(), { code: 'delete_incomplete' });
+  assert.deepEqual(Object.keys(restarted.local), [DELETE_INTENT_KEY]);
+  assert.deepEqual(await restarted.indexedDb.databases(), []);
+  assert.equal(restarted.consent.legalScope.isOpen, false);
+  assert.equal(restarted.consent.captureScope.isOpen, false);
+  restarted.flags.removePermission = true;
+  const [success, duplicate] = await Promise.all([settingsRequest(restarted, retry), settingsRequest(restarted, retry)]);
+  assert.equal(success.ok, true);
+  assert.equal(success.status.consent.mode, 'off');
+  assert.equal(success.status.onlyfans_permission, false);
+  assert.equal(success.status.history_permission, false);
+  assert.equal(duplicate.ok, false);
+  assert.deepEqual(restarted.local, {});
+  assert.equal((await settingsRequest(restarted, snapshot)).result.status.consent.mode, 'off');
+  restarted.flags.permission = true;
+  const next = await restarted.activate();
+  assert.equal((await settingsRequest(restarted, retry)).ok, false);
+  assert.equal((await restarted.consent.status()).consent.authorization_event_id, next.evidence.event_id);
+});
+
+test('a silently retained intent keeps legal operations closed until a verified retry', async () => {
+  const h = harness();
+  h.legal.register();
+  await h.activate();
+  const remove = h.chromeApi.storage.local.remove;
+  h.chromeApi.storage.local.remove = keys => remove(keys.filter(key => key !== DELETE_INTENT_KEY));
+  const incomplete = { ok: false, code: 'delete_incomplete' };
+  assert.deepEqual(await settingsRequest(h, { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE }), incomplete);
+  assert.deepEqual(await settingsRequest(h, { type: UI_SNAPSHOT_MESSAGE_TYPE }), incomplete);
+  assert.equal(h.consent.legalScope.isOpen, false);
+  h.chromeApi.storage.local.remove = remove;
+  assert.equal((await settingsRequest(h, { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, retry: true })).ok, true);
+  assert.deepEqual(h.local, {});
+});
+
+test('a failed final read restores the deletion intent for the next worker', async () => {
+  const h = harness();
+  await h.activate();
+  const storage = h.chromeApi.storage.local;
+  const remove = storage.remove;
+  storage.remove = async keys => {
+    await remove(keys);
+    if (keys.includes(DELETE_INTENT_KEY)) storage.get = async () => { throw Error('unavailable'); };
+  };
+  await assert.rejects(h.consent.deleteLocalData(), { code: 'delete_incomplete', failures: ['intent_remove'] });
+  assert.deepEqual(Object.keys(h.local), [DELETE_INTENT_KEY]);
+  const restarted = harness({ local: h.local, indexedDb: h.indexedDb });
+  restarted.flags.permission = false;
+  restarted.chromeApi.permissions.remove = () => assert.fail('already absent');
+  await restarted.consent.initialize();
+  assert.deepEqual(restarted.local, {});
+  assert.equal(restarted.flags.starts, 0);
+});
+
 test('settings can delete incompatible storage after a failed Full startup', async () => {
   const first = harness();
   await first.activate('full');
@@ -680,12 +859,7 @@ test('settings can delete incompatible storage after a failed Full startup', asy
   assert.equal(h.consent.allowsFullCapture(), false);
   assert.ok((await h.indexedDb.databases()).some(db => db.name === databaseName));
 
-  const response = deferred();
-  const sender = { id: 'synthetic', url: h.chromeApi.runtime.getURL('options.html#data') };
-  assert.equal(h.chromeApi.runtime.onMessage.listeners.some(listener => listener(
-    { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE }, sender, response.resolve,
-  )), true);
-  assert.equal((await response.promise).ok, true);
+  assert.equal((await settingsRequest(h, { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE })).ok, true);
   assert.deepEqual(await h.indexedDb.databases(), []);
   assert.equal((await h.consent.status()).consent.mode, 'off');
 });

@@ -27,7 +27,7 @@ import { CaptureControl } from './capture-control.mts';
 import { finishDeletion } from './consent-deletion.mts';
 import {
   type ConsentState, type ConsentMode, type ActiveMode, isActiveMode, fullCaptureMode,
-  CONSENT_STORAGE_KEY, CONSENT_POLICY_REVISION, defaultConsentState, validatedState,
+  CONSENT_STORAGE_KEY, CONSENT_POLICY_REVISION, defaultConsentState, isConsentState, validatedState,
 } from './consent-state.mts';
 import {
   type ConsentStatus, type AuthorizationStatus, type RuntimeSummary,
@@ -103,6 +103,7 @@ export class ConsentController {
   private controlAbort = new AbortController();
   private loaded = false;
   deletionPending = false;
+  private revocationIncomplete = false;
   state = defaultConsentState();
   private initialization: Promise<this> | null = null;
   private registered = false;
@@ -260,10 +261,10 @@ export class ConsentController {
     await this.chromeApi.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
     if (!this.loaded) {
       const saved = await this.chromeApi.storage.local.get([CONSENT_STORAGE_KEY, DELETE_INTENT_KEY]);
-      this.state = validatedState(saved?.[CONSENT_STORAGE_KEY]);
+      this.state = this.revocationIncomplete ? defaultConsentState() : validatedState(saved?.[CONSENT_STORAGE_KEY]);
       this.deletionPending = Object.hasOwn(saved ?? {}, DELETE_INTENT_KEY);
       this.loaded = true;
-      if (saved?.[CONSENT_STORAGE_KEY] && JSON.stringify(saved[CONSENT_STORAGE_KEY]) !== JSON.stringify(this.state)) {
+      if (!this.revocationIncomplete && saved?.[CONSENT_STORAGE_KEY] && JSON.stringify(saved[CONSENT_STORAGE_KEY]) !== JSON.stringify(this.state)) {
         await this.chromeApi.storage.local.set({ [CONSENT_STORAGE_KEY]: this.state });
       }
     }
@@ -481,11 +482,11 @@ export class ConsentController {
       this.#assertGeneration(generation);
     }
     this.state = nextState;
-    await this.chromeApi.storage.local.set({ [CONSENT_STORAGE_KEY]: this.state });
-    if (epochChanged) {
-      await this.provisioningIdentityBridge.clearContexts?.();
-    }
+    let revoked = false;
     try {
+      if (nextMode === 'revoked') revoked = await this.#saveRevocation(nextState);
+      else await this.chromeApi.storage.local.set({ [CONSENT_STORAGE_KEY]: this.state });
+      if (epochChanged) await this.provisioningIdentityBridge.clearContexts?.();
       await this.#reconcileLocked(generation);
       if (epochChanged && nextMode === 'full') {
         await this.attachment.refreshIdentity(() => generation === this.controlGeneration && this.state.mode === 'full');
@@ -493,22 +494,55 @@ export class ConsentController {
     } finally {
       if (nextMode === 'revoked') await this.attachment.removePermissions();
     }
+    if (nextMode === 'revoked' && !revoked) throw new Error('revocation_not_saved');
     return this.#statusLocked();
   }
 
-  deleteLocalData() {
-    this.deletionPending = true;
-    this.legalScope.close('delete_requested');
-    this.#invalidate('delete_requested');
+  async #saveRevocation(next: ConsentState) {
+    const storage = this.chromeApi.storage.local;
+    try {
+      await storage.set({ [CONSENT_STORAGE_KEY]: next });
+      const saved = (await storage.get([CONSENT_STORAGE_KEY]))[CONSENT_STORAGE_KEY];
+      if (isConsentState(saved) && saved.mode === 'revoked' && saved.consent_epoch === next.consent_epoch
+        && saved.resume_mode === null && saved.authorization_event_id === null
+        && saved.policy_revision === next.policy_revision && saved.updated_at === next.updated_at) {
+        this.revocationIncomplete = false;
+        return true;
+      }
+    } catch { /* Discard the obsolete choice below. */ }
+    await this.#discardChoice();
+    return false;
+  }
+
+  // A failed write must not leave the old active choice available on restart.
+  // Removing this one key leaves the evidence and saved data in place.
+  async #discardChoice() {
+    this.state = defaultConsentState();
+    this.revocationIncomplete = true;
+    const storage = this.chromeApi.storage.local;
+    try {
+      await storage.remove([CONSENT_STORAGE_KEY]);
+      this.revocationIncomplete = Object.hasOwn(await storage.get([CONSENT_STORAGE_KEY]), CONSENT_STORAGE_KEY);
+    } catch { /* Keep capture off and allow another revocation attempt. */ }
+  }
+
+  deleteLocalData(retry = false) {
+    if (!retry) {
+      this.deletionPending = true;
+      this.legalScope.close('delete_requested');
+      this.#invalidate('delete_requested');
+    }
     return this.controlQueue.run(async () => {
-      await this.#deleteLocalDataLocked(true);
+      // A retry from an older Settings page must never start another deletion.
+      if (retry && !this.deletionPending) throw new Error('delete_not_pending');
+      await this.#deleteLocalDataLocked(!retry);
       this.loaded = true;
       this.initialization = Promise.resolve(this);
       return this.#statusLocked();
     });
   }
 
-  async #deleteLocalDataLocked(createIntent: boolean) {
+  async #deleteLocalDataLocked(initialRequest: boolean) {
     this.captureScope.close('delete_requested');
     this.legalScope.close('delete_requested');
     this.deletionPending = true;
@@ -520,9 +554,25 @@ export class ConsentController {
       previewMetrics: this.previewMetrics, activationEvidenceStore: this.activationEvidenceStore,
       adapter: this.adapter, clearContexts: () => this.provisioningIdentityBridge.clearContexts?.(),
       clearLocalData: this.clearLocalData,
-    }, createIntent);
+    }).catch(async (error: unknown) => {
+      if (initialRequest && isRecord(error) && error.code === 'delete_not_saved') {
+        // No cleanup began. Stop access and recheck storage on the next read.
+        await this.#discardChoice();
+        await this.lifecycle.applyPhase('off').catch(() => undefined);
+        await this.attachment.removePermissions().catch(() => undefined);
+        this.deletionPending = false;
+        this.loaded = false;
+        this.initialization = null;
+        this.changed();
+        throw error;
+      }
+      if (isRecord(error) && error.code === 'delete_incomplete') throw error;
+      throw Object.assign(new Error('delete_incomplete', { cause: error }), { code: 'delete_incomplete' });
+    });
+    this.revocationIncomplete = false;
     this.deletionPending = false;
     this.legalScope.reopen();
+    this.changed();
   }
 
   async authorizationStatus(): Promise<AuthorizationStatus> {
@@ -552,7 +602,8 @@ export class ConsentController {
 
   async #statusLocked(): Promise<ConsentStatus> {
     const [preview, permissions] = await Promise.all([this.previewMetrics.summary(), this.#permissions()]);
-    return { ...this.#projectStatus(permissions), preview, capture_control_owner: this.captureControlOwner() };
+    return { ...this.#projectStatus(permissions), preview, capture_control_owner: this.captureControlOwner(),
+      ...(this.revocationIncomplete && { revocation_incomplete: true }) };
   }
 
   #onStorageChanged(changes: Record<string, chrome.storage.StorageChange>, areaName: string) {
@@ -653,10 +704,12 @@ export class ConsentController {
       );
       return true;
     }
-    if (message.type === UI_DELETE_LOCAL_DATA_MESSAGE_TYPE && Object.keys(message).length === 1) {
-      void this.deleteLocalData().then(
+    if (message.type === UI_DELETE_LOCAL_DATA_MESSAGE_TYPE
+      && (Object.keys(message).length === 1 || (Object.keys(message).length === 2 && message.retry === true))) {
+      void this.deleteLocalData(message.retry === true).then(
         (status) => sendResponse({ ok: true, status }),
-        () => sendResponse({ ok: false, code: 'delete_failed' }),
+        (error: unknown) => sendResponse({ ok: false, code: isRecord(error) && error.code === 'delete_not_saved'
+          ? 'delete_not_saved' : this.deletionPending ? 'delete_incomplete' : 'delete_failed' }),
       );
       return true;
     }

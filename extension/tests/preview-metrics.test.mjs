@@ -233,6 +233,22 @@ test('one withdrawn admission cannot add data to another record or block its com
   assert.equal((await h.reopen().summary()).message_observations, 1);
 });
 
+for (const retained of [PREVIEW_METRICS_STORAGE_KEY, LEGACY_PREVIEW_METRICS_STORAGE_KEY]) {
+  test(`clear rejects a silent failure to remove ${retained} across accounts`, async () => {
+    const h = harness(), store = h.reopen();
+    await store.record(observation());
+    await store.record(observation('other', { creator_id: 'second' }));
+    h.storage.values[LEGACY_PREVIEW_METRICS_STORAGE_KEY] = { obsolete: true };
+    const remove = h.storage.remove;
+    h.storage.remove = keys => remove(keys.filter(key => key !== retained));
+    await assert.rejects(store.clear(), /preview_clear_failed/);
+    assert.deepEqual(Object.keys(h.storage.values), [retained]);
+    h.storage.remove = remove;
+    await store.clear();
+    assert.deepEqual(h.storage.values, {});
+  });
+}
+
 test('batch failures reject every acknowledgement and a clear separates queued batches', async () => {
   const h = harness(), store = h.reopen(), original = h.storage.set;
   h.storage.set = async () => { throw Error('offline'); };

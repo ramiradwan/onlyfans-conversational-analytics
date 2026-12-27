@@ -242,7 +242,7 @@ test('preview can be enabled, paused, resumed, and fully deleted without a local
   assert.equal(await h.chromeApi.permissions.contains({ origins: ['http://bridge.localhost/*'] }), true);
   assert.equal(h.counters.deletes, 1);
   assert.equal(h.counters.bindingClears, 1);
-  assert.deepEqual(h.removedPermissions, [{ permissions: ['webRequest'], origins: [ONLYFANS_ORIGIN_PATTERN] }]);
+  assert.deepEqual(h.removedPermissions, [{ origins: [ONLYFANS_ORIGIN_PATTERN] }]);
 });
 
 test('observer status messages receive a reply without accepting stale or foreign documents', async () => {
@@ -387,6 +387,32 @@ test('required bridge access does not replace authenticated pairing for Full', a
   assert.equal(await h.chromeApi.permissions.contains({ origins: ['http://bridge.localhost/*'] }), true);
   assert.equal((await h.controller.status()).phase, 'identity');
 });
+
+for (const action of ['revoke', 'delete']) for (const remaining of ['onlyFans', 'history']) {
+  test(`${action} verifies ${remaining} access independently and retries only remaining permissions`, async () => {
+    const h = harness();
+    h.permissionState.onlyFans = true;
+    h.permissionState.history = true;
+    await h.controller.setMode('preview');
+    const remove = h.chromeApi.permissions.remove;
+    h.chromeApi.permissions.remove = async query => {
+      await remove(query);
+      h.permissionState[remaining] = true;
+      return true;
+    };
+    if (action === 'delete') await assert.rejects(h.controller.deleteLocalData(), { code: 'delete_incomplete' });
+    else await assert.rejects(h.controller.setMode('revoked'), /permission_remove_failed/);
+    assert.equal(h.controller.captureScope.isOpen, false);
+    h.chromeApi.permissions.remove = remove;
+    const status = await (action === 'delete' ? h.controller.deleteLocalData(true) : h.controller.setMode('revoked'));
+    assert.equal(status.onlyfans_permission, false);
+    assert.equal(status.history_permission, false);
+    assert.deepEqual(h.removedPermissions, [
+      { permissions: ['webRequest'], origins: [ONLYFANS_ORIGIN_PATTERN] },
+      remaining === 'onlyFans' ? { origins: [ONLYFANS_ORIGIN_PATTERN] } : { permissions: ['webRequest'] },
+    ]);
+  });
+}
 
 test('pause and revoke fail closed when content-script teardown fails', async () => {
   const paused = harness({ unregisterFails: true });
@@ -803,6 +829,7 @@ test('history choice follows the authenticated account and the current applied d
   controller.runtime.transport = { session: null };
   const choice = async () => (await controller.status()).history_choice_revision;
   assert.equal(await choice(), null);
+  assert.equal((await controller.status()).history_disabled, false);
   controller.runtime.transport.session = session;
   assert.equal(await choice(), 'choice-A');
   session.creator_account_id = 'account-B';
@@ -813,6 +840,10 @@ test('history choice follows the authenticated account and the current applied d
   configuration.identity.appliedConfigRevision = document.config_revision = 'revision-2';
   document.history_acquisition.enabled = false;
   assert.equal(await choice(), null);
+  assert.equal((await controller.status()).history_disabled, true);
+  session.creator_account_id = 'account-B';
+  assert.equal((await controller.status()).history_disabled, false);
+  session.creator_account_id = 'account-A';
   document.history_acquisition.enabled = true;
   configuration.configAuthTicket = null;
   assert.equal(await choice(), null);

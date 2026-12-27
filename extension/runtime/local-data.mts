@@ -65,6 +65,17 @@ export async function clearExtensionLocalData({
     failures.push({ stage: 'session_storage_clear' });
   }
 
+  if (!failures.length) {
+    try {
+      const [databases, local, session] = await Promise.all([
+        extensionDatabaseNames(indexedDb), chromeApi.storage.local.get(null), chromeApi.storage.session.get(null),
+      ]);
+      if (databases.length || Object.keys(local).some(key => key !== DELETE_INTENT_KEY) || Object.keys(session).length) {
+        failures.push({ stage: 'data_remaining' });
+      }
+    } catch { failures.push({ stage: 'verification' }); }
+  }
+
   if (failures.length > 0) {
     throw Object.assign(new Error('Extension local-data deletion is incomplete'), {
       code: 'delete_incomplete', failures,

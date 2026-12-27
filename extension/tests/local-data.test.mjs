@@ -23,9 +23,10 @@ function storageArea(values) {
 
 function indexedDbHarness(names, failing = new Set()) {
   const deleted = [];
+  const existing = new Set(names);
   return {
     deleted,
-    async databases() { return names.map((name) => ({ name })); },
+    async databases() { return [...existing].map((name) => ({ name })); },
     deleteDatabase(name) {
       const request = { error: null };
       deleted.push(name);
@@ -33,7 +34,7 @@ function indexedDbHarness(names, failing = new Set()) {
         if (failing.has(name)) {
           request.error = new Error(`delete failed: ${name}`);
           request.onerror?.();
-        } else request.onsuccess?.();
+        } else { existing.delete(name); request.onsuccess?.(); }
       });
       return request;
     },
@@ -66,6 +67,28 @@ test('local data deletion preserves the recovery marker until its caller complet
   });
   assert.deepEqual(session, {});
 });
+
+for (const stage of ['database', 'local', 'session']) {
+  test(`deletion rejects a silent ${stage} cleanup failure and succeeds on retry`, async () => {
+    const indexedDb = indexedDbHarness(['legacy', 'current']);
+    const storage = { local: storageArea({ installation: true }), session: storageArea({ binding: true }) };
+    const target = stage === 'database' ? indexedDb : storage[stage];
+    const key = stage === 'database' ? 'deleteDatabase' : stage === 'local' ? 'remove' : 'clear';
+    const original = target[key];
+    target[key] = stage === 'database' ? () => {
+      const request = {};
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    } : async () => {};
+    const clean = () => clearExtensionLocalData({ chromeApi: { storage }, indexedDb });
+    await assert.rejects(clean(), { code: 'delete_incomplete', failures: [{ stage: 'data_remaining' }] });
+    target[key] = original;
+    await clean();
+    assert.deepEqual(await indexedDb.databases(), []);
+    assert.deepEqual(await storage.local.get(null), {});
+    assert.deepEqual(await storage.session.get(null), {});
+  });
+}
 
 test('local data deletion attempts every database and storage cleanup after a database failure', async () => {
   const local = {
