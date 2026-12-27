@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from app.persistence.database import retention_utc_us
+from app.persistence.database import held_answers, retention_utc_us
 from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
 
 
@@ -13,6 +13,23 @@ def _deadlines(raw):
     times = [record.get("operation_expires_at"), record.get("confirmation_expires_at"),
              *(reply.get("expires_at") for reply in replies)]
     return [retention_utc_us(value) for value in times if value]
+
+
+def _access(authentication):
+    """Keep the store-wide part of the marker until the next commit. Compare deadlines on every call."""
+    answers = held_answers(authentication.database.path).current()
+    if "analysis" in answers:
+        return answers["analysis"]
+    with authentication.database.read_snapshot() as db:
+        state, times = [authentication.read_epoch(db).value], []
+        for sql in ("SELECT flow_id,version,data FROM text_analysis_native_acquisitions WHERE journal_id IN "
+                    "(SELECT max(journal_id) FROM text_analysis_native_acquisitions GROUP BY scope_sha256,kind)",
+                    "SELECT flow_id,version,metadata FROM text_analysis_reissue_operations"):
+            operations = db.execute(sql).fetchall()
+            state.append([(flow, version) for flow, version, _ in operations])
+            times += [time for *_, raw in operations for time in _deadlines(raw)]
+    answers["analysis"] = state, times
+    return state, times
 
 
 def text_analysis_head(canonical, authentication, account, *, now, services=(), schedule=None):
@@ -40,14 +57,9 @@ def text_analysis_head(canonical, authentication, account, *, now, services=(), 
         previews,
         rows(canonical, "SELECT reference_id,state FROM text_analysis_preview_admissions"),
     ]
-    with authentication.database.read_snapshot() as db:
-        state.append(authentication.read_epoch(db).value)
-        for sql in ("SELECT flow_id,version,data FROM text_analysis_native_acquisitions WHERE journal_id IN "
-                    "(SELECT max(journal_id) FROM text_analysis_native_acquisitions GROUP BY scope_sha256,kind)",
-                    "SELECT flow_id,version,metadata FROM text_analysis_reissue_operations"):
-            operations = rows(db, sql)
-            state.append([(flow, version) for flow, version, _ in operations])
-            times += [time for *_, raw in operations for time in _deadlines(raw)]
+    access, deadlines = _access(authentication)
+    state.extend(access)
+    times.extend(deadlines)
     now = retention_utc_us(now.isoformat())
     if schedule and any(time > now for time in times):
         schedule((min(time for time in times if time > now) - now) / 1_000_000)

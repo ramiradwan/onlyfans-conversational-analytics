@@ -1167,7 +1167,7 @@ async def test_a_stop_closes_all_pages_at_once():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["the check refuses", "the session ends"])
-async def test_one_session_check_of_any_length_covers_the_frames_queued_while_it_runs(monkeypatch, end):
+async def test_each_frame_waits_for_a_session_check_of_any_length(monkeypatch, end):
     from threading import Event
     from types import SimpleNamespace
 
@@ -1206,7 +1206,7 @@ async def test_one_session_check_of_any_length_covers_the_frames_queued_while_it
         answer.set()
         await wait_for_test_state(lambda: len(events) == 3)
         assert [document["type"] for _, _, document in events] == ["agent.state", "system.state", "presence.state"]
-        assert checks == [0]
+        assert checks == [0, 1, 2]
         await queue_during_a_check(30)
         if end == "the check refuses":
             allowed = False
@@ -1215,7 +1215,7 @@ async def test_one_session_check_of_any_length_covers_the_frames_queued_while_it
         answer.set()
         await wait_for_test_state(lambda: events[-1][1] == "close")
         await asyncio.sleep(.05)
-        assert checks == [0, 3]
+        assert checks == [0, 1, 2, 3]
         assert [(kind, what if kind == "close" else what["type"]) for _, kind, what, *_ in events[3:]] == (
             [("close", 1013)] if end == "the check refuses" else [("send", "protocol.error"), ("close", 1008)])
     finally:

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
-from threading import Event, RLock, current_thread, get_ident, local
+from threading import Event, Lock, RLock, current_thread, get_ident, local
 from time import monotonic
 from typing import Any, Callable, Iterator, NamedTuple, TypeVar
 from weakref import ref
@@ -284,11 +284,57 @@ def mark_sound(path: Path) -> None:
 
 def mark_damaged(path: Path) -> None:
     _SOUND.discard(path)
+    held_answers(path).clear()
 
 
 def sound_and_closed(path: Path) -> bool:
     with _CONNECTION_COUNTS_LOCK:
         return path in _SOUND and not _CONNECTION_COUNTS.get(path)
+
+
+class HeldAnswers:
+    """What this process worked out from one store. Every commit to it ends the answers, so no writer has to."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._commits = 0
+        self.clear()
+
+    def clear(self) -> None:
+        """Also forget which file passed the full check."""
+        with self._lock:
+            self.checked = None
+            self._answers = {}
+
+    def current(self) -> dict:
+        """Return the answers one check may use and add to. A commit leaves this dictionary to the checks before it."""
+        with self._lock:
+            return {} if self._commits else self._answers
+
+    def observe(self, identity: tuple[int, int] | None) -> None:
+        """A missing or different file ends the answers even when the subsequent open fails."""
+        checked = self.checked
+        if checked and checked[0] != identity:
+            self.clear()
+
+    @contextmanager
+    def commit(self) -> Iterator[None]:
+        with self._lock:
+            self._commits += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._commits -= 1
+                self._answers = {}
+
+
+_HELD: dict[Path, HeldAnswers] = {}
+
+
+def held_answers(path: Path) -> HeldAnswers:
+    """Share the answers between all owners of one store."""
+    return _HELD.get(path) or _HELD.setdefault(path, HeldAnswers())
 
 
 # SQLITE_IOERR, SQLITE_CORRUPT and SQLITE_NOTADB primary result codes.
@@ -301,6 +347,9 @@ def note_damage(path: Path, error: BaseException | None) -> None:
         if error is None:
             return
         code = getattr(error, "sqlite_errorcode", None)
+        # SQLITE_CANTOPEN can also follow a disappearing file between the observation and the open.
+        if path in _HELD and (isinstance(error, SQLiteConfigurationError) or code and (code & 0xFF) == 14):
+            held_answers(path).clear()
         if isinstance(error, sqlite3.DatabaseError) and code is not None and (code & 0xFF) in _DAMAGE_CODES:
             mark_damaged(path)
             return
@@ -408,12 +457,14 @@ def _close_kept(path: Path) -> None:
 def _nothing_kept(path: Path) -> Iterator[None]:
     with _CONNECTION_COUNTS_LOCK:
         _EXCEPTIONAL[path] += 1
-    try:
-        _close_kept(path)
-        yield
-    finally:
-        with _CONNECTION_COUNTS_LOCK:
-            _EXCEPTIONAL[path] -= 1
+    with held_answers(path).commit():
+        try:
+            _close_kept(path)
+            yield
+        finally:
+            held_answers(path).clear()
+            with _CONNECTION_COUNTS_LOCK:
+                _EXCEPTIONAL[path] -= 1
 
 
 def _discard(connection: _TrackedConnection) -> None:
@@ -1097,10 +1148,13 @@ class LocalSQLite:
         try:
             if reject_path_aliases(self.path) != self.path:
                 raise SQLiteConfigurationError("SQLite path changed")
-            return tuple(private_file_identity(
+            files = tuple(private_file_identity(
                 Path(f"{self.path}{suffix}"), missing_ok=allow_missing or bool(suffix),
                 repair_permissions=False, require_single_link=True,
             ) for suffix in ("", "-wal", "-shm"))
+            if self.store_name == "auth":
+                held_answers(self.path).observe(files[0])
+            return files
         except PrivateFileSecurityError as error:
             raise SQLiteConfigurationError("SQLite files are not safe") from error
 
@@ -1226,7 +1280,8 @@ class LocalSQLite:
                 self.finalize_evidence(connection)
             changed = ((self.store_name in ("auth", "canonical") or self.key_scope == "analytics-projection")
                        and connection.total_changes != before)
-            connection.commit()
+            with held_answers(self.path).commit() if changed and self.store_name == "auth" else nullcontext():
+                connection.commit()
             if changed:
                 self.wake_observers()
             from app.core.lifecycle_receipts import committed
@@ -1302,6 +1357,8 @@ class LocalSQLite:
         if identities[0] is None:
             raise SQLiteConfigurationError('SQLite file disappeared during its security check')
         result = tuple(identities)
+        if self.store_name == "auth":
+            held_answers(self.path).observe(result[0])
         self._private_observation_local.files = result
         return result
 

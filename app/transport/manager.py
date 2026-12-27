@@ -11,7 +11,7 @@ import secrets
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 from uuid import UUID, uuid4
@@ -85,11 +85,10 @@ def _guard_agent_write(operation):
 
 
 
-@lru_cache(maxsize=4)
 def _authentication_store(path: str) -> SQLiteAuthenticationStore:
     """Open one validated authentication store per path."""
 
-    return SQLiteAuthenticationStore(Path(path))
+    return SQLiteAuthenticationStore.session_store(Path(path))
 
 
 def authorized_account_ids() -> frozenset[str]:
@@ -241,6 +240,16 @@ class AuthenticationError(ValueError):
 
 class AuthorizationError(ValueError):
     """Raised when an authenticated development principal cannot access an account."""
+
+
+async def session_allows(guard) -> bool:
+    """Ask a page's session check. An answer in memory needs no thread."""
+    if guard is None:
+        return True
+    held = getattr(guard, "held", None)
+    if held is not None and held() is True:
+        return True
+    return await asyncio.to_thread(guard)
 
 
 class InMemoryTransportManager:
@@ -924,13 +933,13 @@ class InMemoryTransportManager:
         try:
             while True:
                 await binding.queued.wait()
-                guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
-                if guard and not await asyncio.to_thread(guard):
-                    raise AuthorizationError("Session changed")
-                # One session check covers the frames queued while it ran.
                 frames, binding.waiting = binding.waiting, {}
                 binding.queued.clear()
                 for frame, cut in frames.values():
+                    # The session may end during the previous send. A removal may then overtake a cold check.
+                    guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
+                    if not await session_allows(guard):
+                        raise AuthorizationError("Session changed")
                     if callable(cut):
                         if not await asyncio.to_thread(cut):
                             continue
@@ -2035,7 +2044,7 @@ class InMemoryTransportManager:
 
     async def _send_pairing_head(self, binding, revision, view=None, frames=(), *, checkpoint=False, head=None):
         guard = getattr(getattr(binding.websocket, "state", None), "pairing_reader", None)
-        if guard and not await asyncio.to_thread(guard):
+        if not await session_allows(guard):
             raise AuthorizationError("The pairing session has ended")
         if (self.bridges.get(binding.connection_id) is not binding
                 or binding.pairing_revision is not None and revision < binding.pairing_revision):

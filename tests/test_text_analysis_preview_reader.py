@@ -275,13 +275,13 @@ async def test_a_page_hears_of_a_saved_preview_and_of_its_end(tmp_path, monkeypa
         await connect()
         markers.append(await told())
         assert len(set(markers)) == 4
-        # One answer opens each store once.
+        # A repeat reads only the message store until the access store changes.
         read, open_store, opened = manager.bridges['page'].websocket.state.storage_reader, LocalSQLite.connect, []
         known = await asyncio.to_thread(read)
         monkeypatch.setattr(LocalSQLite, 'connect', lambda store, **options: (
             opened.append(store.store_name), open_store(store, **options))[1])
         assert await asyncio.to_thread(read, known) == known
-        assert sorted(opened) == ['auth', 'canonical']
+        assert opened == ['canonical']
     finally:
         for page in pages:
             page.cancel()

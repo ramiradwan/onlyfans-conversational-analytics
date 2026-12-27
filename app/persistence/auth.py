@@ -6,26 +6,19 @@ from app.persistence.catchup_events import capture_authority_change
 
 import hashlib
 import json
-import os
 import re
 import secrets
-from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from app.persistence import sqlite_api as sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from threading import Lock
 from typing import Callable, Iterable, Literal, Protocol
 from uuid import UUID, uuid4
 
-from app.core.lifecycle_receipts import startup_span
-from app.persistence.database import AuthSQLite
-from app.persistence.migrations import (
-    MigrationRunner, _parse_migration_sources, _validate_catalog_sequence, read_migration_sources, retained_files,
-)
-from app.persistence.private_files import private_file_identity
+from app.persistence.database import AuthSQLite, held_answers
+from app.persistence.migrations import MigrationRunner
 from app.security.grant_types import (
     ACCOUNT_AUTHORITY_GRANT_TYPES,
     AGENT_PAIRING_GRANT_TYPES,
@@ -784,44 +777,8 @@ class AccountBindingRefused(AuthenticationStateError):
 _SHA256_TEXT = re.compile(r"[0-9a-f]{64}")
 
 
-@dataclass(frozen=True, slots=True)
-class _AuthSnapshot:
-    path: Path
-    file: tuple[int, int]
-    sources: tuple[tuple[str, bytes], ...]
-    digest: bytes
-    wal: bytes | None
-
-
-def auth_snapshot_identity(path: Path, catalog: Path) -> _AuthSnapshot | None:
-    """Bind the existing authentication check to the encrypted database and WAL."""
-    def fingerprint(file):
-        with file.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").digest()
-
-    before = retained_files(path)
-    identity = private_file_identity(path, repair_permissions=False)
-    with startup_span("startup.migration_auth_catalog_bytes", store="auth"):
-        sources = read_migration_sources(catalog)
-    with startup_span("startup.migration_auth_ciphertext", store="auth"):
-        digest = fingerprint(path)
-        wal = path.with_name(path.name + "-wal")
-        frames = fingerprint(wal) if before[1] else None
-    if before != retained_files(path):
-        return None
-    return _AuthSnapshot(path, identity, sources, digest, frames)
-
-
-_bridge_validation_lock = Lock()
-_bridge_validation: tuple[_AuthSnapshot, ...] = ()
-_bridge_check_turn = Lock()
-_bridge_checks: dict[tuple[str, str], Future] = {}
-
-
-def remember_auth_validation(identity: _AuthSnapshot):
-    global _bridge_validation
-    with _bridge_validation_lock:
-        _bridge_validation = (identity,)
+# The stores that answer session checks, one per path for the life of the process.
+_session_stores: dict[str | Path, SQLiteAuthenticationStore] = {}
 
 
 class SQLiteAuthenticationStore:
@@ -836,8 +793,7 @@ class SQLiteAuthenticationStore:
         migrations_dir: str | Path | None = None,
     ) -> None:
         self._initialize(path, busy_timeout_ms=busy_timeout_ms, clock=clock, migrations_dir=migrations_dir)
-        validate = self._validate_current if os.name == "nt" and migrations_dir is None else None
-        with self._admitted_schema(validate) as db:
+        with self._admitted_schema() as db:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='pending_pairing_progress'").fetchone():
                 return
             pending = db.execute(
@@ -854,7 +810,7 @@ class SQLiteAuthenticationStore:
         self.database = AuthSQLite(path, busy_timeout_ms=busy_timeout_ms)
         migration_path = Path(
             migrations_dir or Path(__file__).with_name("auth_sql")
-        )
+        ).resolve()
         self._migration_runner = MigrationRunner(
             self.database,
             migrations_dir=migration_path,
@@ -864,112 +820,78 @@ class SQLiteAuthenticationStore:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     @classmethod
-    def read_current_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
-        """Read a live session with a check that starts after this call. Calls that wait together share it."""
-        key = str(path), session_value
-        own = Future()
-        check = _bridge_checks.setdefault(key, own)
-        if check is own:
-            with _bridge_check_turn:
-                # Later calls wait for the next check, so every answer is read after its call.
-                del _bridge_checks[key]
-                try:
-                    own.set_result(cls._check_bridge_session(path, session_value))
-                except BaseException as error:
-                    own.set_exception(error)
-        return check.result()
+    def session_store(cls, path: str | Path) -> SQLiteAuthenticationStore:
+        """Use one store for checks and requests, including their first read after a commit."""
+        return _session_stores.get(path) or _session_stores.setdefault(path, cls(path))
 
     @classmethod
-    def _check_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
-        """Read a live session after admitting its exact database snapshot."""
-        # Closing a raw descriptor can release this process's SQLite locks on POSIX.
-        if os.name != "nt" or not Path(path).is_file():
-            return cls(path).read_bridge_session(session_value)
-        store = cls.__new__(cls)
-        store._initialize(path)
-        with store.database.read_snapshot() as connection, _bridge_validation_lock:
-            version = connection.execute("PRAGMA data_version").fetchone()[0]
-            identity = store._validate_bridge_snapshot(connection)
-            if identity is not None:
-                session = store._read_bridge_session(connection, session_value)
-                if store._finish_validation(connection, version, identity):
-                    return session
-        # A concurrent commit can invalidate the cached witness. Admit and read a fresh snapshot together.
-        with store.database.read_snapshot() as connection:
-            if store._inspect_current(connection):
-                return store._read_bridge_session(connection, session_value)
-        store._migration_runner.run()
-        return store.read_bridge_session(session_value)
+    def read_current_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
+        """Return a live session. Only a check without an answer in memory reads the store."""
+        store = cls.session_store(path)
+
+        def read(connection, now):
+            session = store._read_bridge_session(connection, session_value, now=now)
+            return session, session and store._session_end(connection, session)
+
+        return store._answer(("session", _secret_digest(session_value)), read)
+
+    @classmethod
+    def held_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
+        """Return a live session from memory. None means that the store has to be asked."""
+        store = _session_stores.get(path)
+        return store and store._held_answer(held_answers(store.database.path).current(),
+                                            ("session", _secret_digest(session_value)))
+
+    def _held_answer(self, answers, key):
+        since, until, answer = answers.get(key, (None, None, None))
+        return answer if answer and since <= self._now() < until else None
+
+    def _answer(self, key, read):
+        """Answer from memory, or read the answer and when it ends. A refusal is read again each time."""
+        answers = held_answers(self.database.path).current()
+        answer = self._held_answer(answers, key)
+        if not answer:
+            with self._admitted_schema(existing_only=True) as connection:
+                if connection is None:
+                    return None
+                # The lower bound is the instant whose grants we checked, even if the clock moves during the read.
+                since = self._now()
+                answer, until = read(connection, since)
+            if answer:
+                answers[key] = since, until, answer
+        return answer
+
+    @staticmethod
+    def _session_end(connection, session: ActiveBridgeSession) -> datetime:
+        """The first moment at which the session or one of its grants is over."""
+        grant = connection.execute(
+            "SELECT MIN(expires_at) FROM bridge_session_grants JOIN verified_grant_references "
+            "ON reference_id=grant_reference_id WHERE session_id=?", (session.session_id,)
+        ).fetchone()[0]
+        return min(session.policy.expires_at, _parse_time(grant)) if grant else session.policy.expires_at
 
     @contextmanager
-    def _admitted_schema(self, validate):
+    def _admitted_schema(self, *, existing_only=False):
+        """Read the store. The first read of a file in this process checks all of it."""
+        held, catalog = held_answers(self.database.path), self._migration_runner.migrations_dir
         if self.database.path.is_file():
-            if validate is not None:
-                with self.database.read_snapshot() as connection:
-                    if validate(connection):
-                        yield connection
-                        return
             with self.database.read_snapshot() as connection:
-                if self._inspect_current(connection):
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                current = connection._secured_file_identity, version, catalog
+                if held.checked != current:
+                    held.clear()
+                    if version and not MigrationRunner.inspect(connection, migrations_dir=catalog).pending_versions:
+                        held.checked = current
+                if held.checked == current:
                     yield connection
                     return
-        self._migration_runner.run(validate_current=validate)
+        held.clear()
+        if existing_only:
+            yield None
+            return
+        self._migration_runner.run()
         with self.database.read() as connection:
             yield connection
-
-    def _inspect_current(self, connection) -> bool:
-        if not connection.execute("PRAGMA user_version").fetchone()[0]:
-            return False
-        inspection = MigrationRunner.inspect(connection, migrations_dir=self._migration_runner.migrations_dir)
-        return not inspection.pending_versions
-
-    def _validate_current(self, connection) -> bool:
-        with _bridge_validation_lock:
-            version = connection.execute("PRAGMA data_version").fetchone()[0]
-            identity = self._validate_bridge_snapshot(connection)
-            return identity is not None and self._finish_validation(connection, version, identity)
-
-    def _validate_bridge_snapshot(self, connection) -> _AuthSnapshot | None:
-        if not connection.execute("PRAGMA user_version").fetchone()[0]:
-            return None
-        identity = auth_snapshot_identity(self.database.path, self._migration_runner.migrations_dir)
-        if (identity is None or identity.file != connection._secured_file_identity
-                or identity.file != self.database._restrict_permissions()):
-            return None
-        if identity in _bridge_validation:
-            return identity
-        if connection.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'"
-        ).fetchone() is None:
-            return None
-        with startup_span("startup.migration_ledger_validation", store="auth"):
-            catalog = _validate_catalog_sequence(_parse_migration_sources(identity.sources))
-            if len(MigrationRunner._validate_applied(connection, catalog)) != len(catalog):
-                return None
-        self._migration_runner._validate_database(connection)
-        if identity != auth_snapshot_identity(self.database.path, self._migration_runner.migrations_dir):
-            return None
-        return identity
-
-    def _finish_validation(self, connection, version, identity: _AuthSnapshot) -> bool:
-        global _bridge_validation
-        connection.rollback()
-        # A successful passive checkpoint also covers last-close removal of the WAL.
-        if identity in _bridge_validation and len(_bridge_validation) == 2:
-            return connection.execute("PRAGMA data_version").fetchone()[0] == version
-        accepted = (identity,)
-        if identity.wal is not None:
-            busy, frames, copied = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            after = auth_snapshot_identity(self.database.path, self._migration_runner.migrations_dir)
-            if after is None or after != replace(identity, digest=after.digest):
-                return False
-            accepted = (after,)
-            if not busy and frames == copied and frames > 0:
-                accepted += (replace(after, wal=None),)
-        if connection.execute("PRAGMA data_version").fetchone()[0] != version:
-            return False
-        _bridge_validation = accepted
-        return True
 
     def build_runtime_policy(
         self,
@@ -1054,12 +976,15 @@ class SQLiteAuthenticationStore:
             self._increment_authorization_epoch(connection)
 
     def desktop_session_is_open(self, session_id: str) -> bool:
-        with self.database.read() as connection:
+        def read(connection, now):
             row = connection.execute(
                 "SELECT revoked_at, expires_at FROM bridge_sessions WHERE session_id=?", (session_id,),
             ).fetchone()
-            return bool(row and row["revoked_at"] is None and _parse_time(row["expires_at"]) > self._now()
-                        and not self.desktop_lock_state(connection)[1])
+            ends = row and _parse_time(row["expires_at"])
+            return bool(row and row["revoked_at"] is None and ends > now
+                        and not self.desktop_lock_state(connection)[1]), ends
+
+        return bool(self._answer(("desktop", session_id), read))
 
     @capture_authority_change
     def reserve_installation_key(
@@ -2486,10 +2411,9 @@ class SQLiteAuthenticationStore:
         self, session_value: str, *, csrf_value: str | None = None
     ) -> ActiveBridgeSession | None:
         with self.database.read() as connection:
-            return self._read_bridge_session(connection, session_value, csrf_value=csrf_value)
+            return self._read_bridge_session(connection, session_value, now=self._now(), csrf_value=csrf_value)
 
-    def _read_bridge_session(self, connection, session_value, *, csrf_value=None):
-        now = self._now()
+    def _read_bridge_session(self, connection, session_value, *, now, csrf_value=None):
         row = connection.execute(
             """
             SELECT * FROM bridge_sessions WHERE secret_digest = ?
