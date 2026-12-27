@@ -499,9 +499,7 @@ def test_retirement_preserves_source_and_retention_erasure(execution, kind):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
 
 
-def test_message_barrier_retires_results_only_from_the_covered_lifecycle(execution):
-    from app.persistence.retention import CreatorVaultRetention
-
+def _imported_execution(execution):
     x = execution(one=True)
     started = x.f.clock.now
     with x.repo.database.transaction() as db:
@@ -514,15 +512,57 @@ def test_message_barrier_retires_results_only_from_the_covered_lifecycle(executi
         'canonical_content_sha256': identity.content_digest.removeprefix('sha256:'),
         'inventory_sha256': inventory_digest(x.members),
     })})
+    return x
+
+
+@pytest.mark.parametrize('kind', ['message', 'conversation', 'participant', 'account'])
+def test_message_barrier_retires_results_only_from_the_covered_lifecycle(execution, tmp_path, kind):
+    from app.persistence.retention import CreatorVaultRetention
+    from app.persistence.retention_restore import _current_authority, _merge_authority
+
+    x = _imported_execution(execution)
+    started = x.f.clock.now
     _, _, child = enrolled_child(x)
     seal_child(x, child)
-    with x.repo.database.transaction() as db:
+    # A live deletion also covers imports already present after a clock rollback.
+    # Replay decisions from a store that had never seen this import.
+    earlier = make_fixture(tmp_path/'earlier', conversations=1, messages=1, now=started - timedelta(days=2))
+    try:
+        vault = CreatorVaultRetention(earlier.repositories.database, clock=lambda: earlier.clock.now)
+        delete = {
+            'message': lambda: vault.delete_message(ACCOUNT, 'm-0-0'),
+            'conversation': lambda: vault.delete_conversation(ACCOUNT, 'chat-0'),
+            'participant': lambda: vault.delete_participant(ACCOUNT, 'synthetic-fan'),
+            'account': lambda: vault.delete_all(ACCOUNT),
+        }[kind]
         for days in (2, 1, 0):
-            CreatorVaultRetention._record_barrier(
-                db, ACCOUNT, 'message', 'm-0-0', 'creator_delete', started - timedelta(days=days),
-            )
-            kept = db.execute('SELECT 1 FROM knowledge_seals WHERE job_id=?', (child.job_id,)).fetchone()
-            assert (kept is not None) == (days > 0)
+            earlier.clock.now = started - timedelta(days=days)
+            delete()
+            authority = _current_authority(earlier.repositories.database)
+            with x.repo.database.transaction() as db:
+                _merge_authority(db, authority)
+                kept = db.execute('SELECT 1 FROM knowledge_seals WHERE job_id=?', (child.job_id,)).fetchone()
+                assert (kept is not None) == (days > 0)
+                source = db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()
+                assert (source is not None) == (days > 0)
+    finally:
+        cleanup(earlier)
+
+
+def test_later_import_cannot_protect_another_stale_source_in_the_same_job(execution):
+    from app.persistence.contributions import retire_scope
+
+    x = _imported_execution(execution)
+    job = prepare(x)
+    cutoff = (x.f.clock.now - timedelta(days=1)).isoformat()
+    with x.repo.database.transaction() as db:
+        retire_scope(db, ACCOUNT, 'conversation', 'chat-0', restored_cutoff=cutoff)
+        assert db.execute('SELECT 1 FROM knowledge_jobs WHERE job_id=?', (job.job_id,)).fetchone()
+        db.execute("""INSERT INTO knowledge_sources
+                      SELECT job_id,1,creator_account_id,conversation_id,'missing',participant_id,'stale',document
+                      FROM knowledge_sources WHERE job_id=?""", (job.job_id,))
+        retire_scope(db, ACCOUNT, 'conversation', 'chat-0', restored_cutoff=cutoff)
+        assert not db.execute('SELECT 1 FROM knowledge_jobs WHERE job_id=?', (job.job_id,)).fetchone()
 
 
 def canonical_rows(database):

@@ -221,7 +221,7 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
         connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)", authority.mappings)
     for row in authority.barriers:
         # Replaying the same deletion would also erase later, explicitly imported work.
-        changed = connection.execute(
+        decision = connection.execute(
             """
             INSERT INTO deletion_barriers(
                 creator_account_id,scope_kind,scope_key,deletion_revision,
@@ -236,6 +236,7 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
                OR retention_utc_us(excluded.deleted_at)>retention_utc_us(deletion_barriers.deleted_at)
                OR (excluded.deletion_revision=deletion_barriers.deletion_revision
                    AND excluded.provenance!=deletion_barriers.provenance)
+            RETURNING deleted_at
             """,
             tuple(
                 row[key]
@@ -248,9 +249,10 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
                     "provenance",
                 )
             ),
-        )
-        if changed.rowcount:
-            retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'])
+        ).fetchone()
+        if decision:
+            retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'],
+                         restored_cutoff=decision[0])
     # A newer message can have a parent with older list metadata.
     # Drive each seek from its mark. Import start times are written as UTC ISO strings.
     # An unchanged participant mark must not visit every newer import by that sender.

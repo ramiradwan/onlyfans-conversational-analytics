@@ -800,7 +800,7 @@ class ContributionRepository:
                         for member, (record, _) in zip(seal.members, result.records, strict=True)]}
 
 
-def retire_scope(connection, account_id, scope_kind, scope_key):
+def retire_scope(connection, account_id, scope_kind, scope_key, *, restored_cutoff=None):
     """Erase content in the source-deletion transaction, including stale locators."""
     if not connection.execute("PRAGMA main.table_info(knowledge_jobs)").fetchone():
         return
@@ -815,19 +815,42 @@ def retire_scope(connection, account_id, scope_kind, scope_key):
             connection.execute('UPDATE text_analysis_account_current SET enrollment_id=NULL, '
                 'mode_version=CASE WHEN mode_version<9007199254740991 THEN mode_version+1 ELSE mode_version END '
                 'WHERE creator_account_id=? AND enrollment_id IS NOT NULL', (account_id,))
-        if durable:
-            connection.execute('INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals '
-                               'WHERE creator_account_id=?', (account_id,))
-        connection.execute('DELETE FROM knowledge_jobs WHERE creator_account_id=?', (account_id,))
-        return
-    column = {'message': 'message_id', 'conversation': 'conversation_id', 'participant': 'participant_id'}.get(scope_kind)
-    if column is None:
+        if restored_cutoff is None:
+            if durable:
+                connection.execute('INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals '
+                                   'WHERE creator_account_id=?', (account_id,))
+            connection.execute('DELETE FROM knowledge_jobs WHERE creator_account_id=?', (account_id,))
+            return
+    columns = {'message': 'message_id', 'conversation': 'conversation_id', 'participant': 'participant_id'}
+    if scope_kind != 'account' and scope_kind not in columns:
         raise ValueError('knowledge_retirement_scope_invalid')
+
+    def targets(owners, locators):
+        if scope_kind == 'account':
+            # An account deletion also covers jobs without any source locator.
+            query = f"""SELECT DISTINCT j.job_id FROM {owners} j
+                        LEFT JOIN {locators} r ON r.job_id=j.job_id AND r.creator_account_id=:account
+                        WHERE j.creator_account_id=:account"""
+        else:
+            query = f"""SELECT DISTINCT r.job_id FROM {locators} r
+                        WHERE r.creator_account_id=:account AND r.{columns[scope_kind]}=:key"""
+        if restored_cutoff is not None:
+            # A historical decision spares a group only if every matching
+            # locator still identifies a proven later import.
+            query += """ AND NOT EXISTS (
+                SELECT 1 FROM account_messages m
+                WHERE m.creator_account_id=r.creator_account_id AND m.message_id=r.message_id
+                  AND m.chat_id=r.conversation_id AND m.sender_platform_user_id=r.participant_id
+                  AND m.is_deleted=0 AND m.lifecycle_origin='creator_import'
+                  AND NOT sent_before_deletion(m.lifecycle_started_at,:cutoff))"""
+        return query
+
+    params = dict(account=account_id, key=scope_key, cutoff=restored_cutoff)
     if durable:
-        connection.execute(f'INSERT INTO knowledge_retiring SELECT DISTINCT job_id FROM knowledge_result_locations '
-                           f'WHERE creator_account_id=? AND {column}=?', (account_id, scope_key))
-    connection.execute(f'DELETE FROM knowledge_jobs WHERE job_id IN (SELECT job_id FROM knowledge_sources '
-                       f'WHERE creator_account_id=? AND {column}=?)', (account_id, scope_key))
+        connection.execute('INSERT INTO knowledge_retiring ' + targets('knowledge_seals', 'knowledge_result_locations'),
+                           params)
+    jobs = targets('knowledge_jobs', 'knowledge_sources')
+    connection.execute(f'DELETE FROM knowledge_jobs WHERE job_id IN ({jobs})', params)
 
 
 def storage_high_water(connection):
