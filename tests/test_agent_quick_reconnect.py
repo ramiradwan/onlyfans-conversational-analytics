@@ -44,6 +44,7 @@ async def test_quick_reconnect_supersedes_without_expiring_new_session() -> None
         applied_config_revision=REQUIRED_CONFIG_REVISION,
         now=started,
     )
+    assert not await manager.signal_config_available(DEV_ACCOUNT_ID)
     second = await manager.bind_agent(
         RecordingWebSocket("second", events),
         principal_id="principal",
@@ -59,9 +60,25 @@ async def test_quick_reconnect_supersedes_without_expiring_new_session() -> None
     assert manager.active_agents[DEV_ACCOUNT_ID] is second
     assert not any(event[:3] == ("second", "close", LEASE_EXPIRED_CLOSE_CODE) for event in events)
 
+    # Finishing a superseded handshake cannot flush its notice to either socket.
+    await manager.complete_agent_handshake(first, "old-revision")
+    assert not events
+
+    action = {"type": "message.send", "conversation_id": "chat-1", "text": "Hello", "media_url": None}
+    early = await manager.issue_command(
+        DEV_ACCOUNT_ID, action=action, deadline=started + timedelta(minutes=5), now=started + timedelta(seconds=16),
+    )
+    assert early.state == "failed" and early.delivery_attempts == 0
+    assert early.failure_reason == "agent_unavailable"
+    assert not events
+
+    # A revision already in the session needs no additional notice.
+    assert not await manager.signal_config_available(DEV_ACCOUNT_ID)
+    await manager.complete_agent_handshake(second, REQUIRED_CONFIG_REVISION)
+    assert not events
     await manager.issue_command(
         DEV_ACCOUNT_ID,
-        action={"type": "message.send", "conversation_id": "chat-1", "text": "Hello", "media_url": None},
+        action=action,
         deadline=started + timedelta(minutes=5),
         now=started + timedelta(seconds=16),
     )

@@ -47,7 +47,7 @@ def reset_manager():
 async def bind_agent(
     websocket: RecordingWebSocket, *, now: datetime = NOW
 ):
-    return await transport_manager.bind_agent(
+    lease = await transport_manager.bind_agent(
         websocket,
         principal_id="test-principal",
         creator_account_id=DEV_ACCOUNT_ID,
@@ -56,6 +56,8 @@ async def bind_agent(
         applied_config_revision=BOOTSTRAP_CONFIG_REVISION,
         now=now,
     )
+    await transport_manager.complete_agent_handshake(lease, BOOTSTRAP_CONFIG_REVISION)
+    return lease
 
 
 def result_message(lease, command_id, *, status: str = "succeeded"):
