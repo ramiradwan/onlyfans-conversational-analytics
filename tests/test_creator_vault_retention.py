@@ -744,7 +744,8 @@ def test_small_deletions_do_not_scan_unrelated_conflicts(tmp_path):
                 cx.set_progress_handler(tick, 100)
                 try:
                     if index == 0:
-                        CreatorVaultRetention._expire_messages(cx, ACCOUNT, ["message-1"], NOW.isoformat(), 0)
+                        CreatorVaultRetention._expire_messages(
+                            cx, ACCOUNT, [("chat-1", "message-1")], NOW.isoformat(), 0)
                     else:
                         history.HistoryRepository._delete_entity(
                             cx, ACCOUNT, "message", "message-1", "chat-1", 1, 2, None, NOW.isoformat())

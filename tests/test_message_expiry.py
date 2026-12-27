@@ -4,7 +4,7 @@ import json
 import random
 import shutil
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from threading import Event
@@ -17,7 +17,7 @@ from app.analytics.factory import create_analytics_stores
 from app.persistence import retention as module
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.retention import CreatorVaultRetention, _iso
-from app.services.retention_maintenance import RetentionMaintenance
+from app.services.retention_maintenance import SWEEP_TRANSACTION_SECONDS, RetentionMaintenance
 from tests import test_creator_vault_retention as vault
 from tests.continuous_analytics_fixture import ACCOUNT, advance
 from tests.test_findings_erasure import finish, resources
@@ -149,7 +149,7 @@ def replay_rows(f):
 def expire_one_by_one(f, order):
     """Remove the messages in one transaction, each with a barrier, a removal and a replay of its own."""
     def one_by_one(db, account, due, now, deadline):
-        assert set(due) == set(order)
+        assert {message for _, message in due} == set(order)
         for message in order:
             f.retention._record_barrier(db, account, "message", message, "retention_expiry", f.clock.now)
             f.retention._purge_scope(db, account, "message", message)
@@ -228,7 +228,11 @@ def sweep(due_messages, **options):
     return RetentionMaintenance(due_messages.db, clock=lambda: vault.NOW, **options).run_once().expired_message_count
 
 
-def test_periodic_sweep_frees_the_write_lock_between_short_transactions(due_messages):
+@pytest.mark.parametrize("budget", [0, SWEEP_TRANSACTION_SECONDS])
+def test_periodic_sweep_frees_the_write_lock_between_short_transactions(due_messages, monkeypatch, budget):
+    # Each group uses one budget on the test clock.
+    ticks = iter(range(100))
+    monkeypatch.setattr(module, "monotonic", lambda: next(ticks) * budget)
     left, notified = [], []
 
     def rest(seconds):
@@ -239,7 +243,7 @@ def test_periodic_sweep_frees_the_write_lock_between_short_transactions(due_mess
         left.append(due_messages.left())
         return False
 
-    assert sweep(due_messages, on_source_change=notified.append, transaction_seconds=0,
+    assert sweep(due_messages, on_source_change=notified.append, transaction_seconds=budget,
                  stopping=SimpleNamespace(wait=rest)) == 7
     assert left == [6, 4, 2] and due_messages.left() == 1
     assert notified == [vault.ACCOUNT]
@@ -275,6 +279,65 @@ def test_stopping_ends_the_sweep_after_a_transaction_and_the_next_one_goes_on(du
     assert sweep(due_messages, on_source_change=notified.append, transaction_seconds=0, stopping=stopping) == 2
     assert due_messages.left() == 6 and notified == [vault.ACCOUNT]
     assert sweep(due_messages) == 5 and due_messages.left() == 1
+
+
+def test_expiry_ties_cross_query_and_transaction_boundaries(tmp_path, monkeypatch):
+    # Three rows per query, two per group. All seven share the same source instant.
+    db = vault.database(tmp_path / "ties.sqlite3")
+    for index in reversed(range(7)):
+        vault.seed_message(db, message_id=f"message-{index}", chat_id=f"chat-{index % 2}",
+                           sender_id=f"fan-{index % 2}", sent_at=vault.NOW - timedelta(days=30))
+    monkeypatch.setattr(module, "EXPIRY_GROUP_SIZE", 2)
+    retention = CreatorVaultRetention(db, clock=lambda: vault.NOW)
+    first, finished = retention.enforce_within(vault.ACCOUNT, 0)
+    assert first == ["message-0", "message-1"] and not finished
+    # Restart without carrying over the original cursor, then cross a query boundary.
+    resumed = CreatorVaultRetention(db, clock=lambda: vault.NOW)
+    rest = resumed.enforce(vault.ACCOUNT)
+    assert first + rest == [f"message-{i}" for i in range(7)]
+    assert [row["scope_key"] for row in resumed.barriers(vault.ACCOUNT)] == first + rest
+    with db.read() as connection:
+        queued = connection.execute(
+            "SELECT conversation_id, message_ids FROM projection_work WHERE work_kind='entity' ORDER BY work_id"
+        ).fetchall()
+    assert [(chat, json.loads(ids)) for chat, ids in queued] == [
+        ("chat-0", ["message-0"]), ("chat-1", ["message-1"]),
+        ("chat-0", ["message-2", "message-4", "message-6"]), ("chat-1", ["message-3", "message-5"]),
+    ]
+
+
+def test_short_expiry_transactions_do_not_rescan_the_backlog(due_messages, monkeypatch):
+    db = due_messages.db
+
+    def work():
+        with db.transaction() as connection:
+            ticks = 0
+
+            def tick():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            connection.execute("SAVEPOINT partial")
+            connection.set_progress_handler(tick, 100)
+            try:
+                expired, finished = due_messages.retention._enforce_in_transaction(
+                    connection, vault.ACCOUNT, vault.NOW, 0)
+                assert len(expired) == module.EXPIRY_GROUP_SIZE and not finished
+            finally:
+                connection.set_progress_handler(None, 0)
+            connection.execute("ROLLBACK TO partial")
+            connection.execute("RELEASE partial")
+        return ticks
+
+    small = work()
+    with db.transaction() as connection, monkeypatch.context() as setup:
+        setup.setattr(db, "transaction", lambda: nullcontext(connection))
+        for index in range(256):
+            vault.seed_message(db, message_id=f"extra-{index}", chat_id=f"chat-{index % 2}",
+                               sender_id=f"fan-{index % 2}", sent_at=vault.NOW - timedelta(days=31))
+    large = work()
+    assert 0 < small and 0 < large <= small + 3, (small, large)
 
 
 def test_a_transaction_ends_with_the_group_that_reaches_the_time_limit(due_messages, monkeypatch):

@@ -5,8 +5,10 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain, islice
 from time import monotonic
 from typing import Any, Callable, Literal
 
@@ -264,21 +266,12 @@ class CreatorVaultRetention:
         policy = self._policy(row)
         if policy.policy_type == "indefinite_until_delete" and not self._indefinite_gate():
             raise RetentionPolicyError("indefinite archive policy production gate is closed")
-        due: list[str] = []
-        for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
-            due += (row[0] for row in connection.execute(
-                """SELECT message_id FROM archive_membership
-                   WHERE creator_account_id=? AND working_purpose=? AND vault_purpose=?
-                     AND retention_utc_us(source_event_at)<=?
-                   ORDER BY retention_utc_us(source_event_at),message_id""",
-                (creator_account_id, working, vault, due_until(kept_days(policy, working, vault), current)),
-            ))
+        due = self._due_messages(connection, creator_account_id, policy, current)
         cutoff = _iso(current - timedelta(days=MANAGED_RECOVERY_MAX_DAYS))
         with canonical_validation_cache(connection):
             # An import that came after `current` was read is older than the barrier that removes it.
             removed_at = _iso(max(current, self.now()))
-            expired, finished = (self._expire_messages(connection, creator_account_id, due, removed_at, deadline)
-                                 if due else ([], True))
+            expired, finished = self._expire_messages(connection, creator_account_id, due, removed_at, deadline)
             if not finished:
                 return expired, False
             while connection.execute(
@@ -295,25 +288,47 @@ class CreatorVaultRetention:
         return expired, True
 
     @staticmethod
-    def _expire_messages(connection: sqlite3.Connection, account: str, due: list[str], now: str,
-                         deadline: float) -> tuple[list[str], bool]:
+    def _due_messages(connection: sqlite3.Connection, account: str, policy: ArchivePolicy,
+                      current: datetime) -> Iterator[tuple[str, str]]:
+        """Walk the due index in fixed order. Finish each query before deleting its results."""
+        for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            cutoff = due_until(kept_days(policy, working, vault), current)
+            after = (-(2**63), "")
+            while True:
+                rows = connection.execute(
+                    """SELECT m.chat_id,a.message_id,retention_utc_us(a.source_event_at)
+                       FROM archive_membership AS a CROSS JOIN account_messages AS m USING(creator_account_id,message_id)
+                       WHERE a.creator_account_id=? AND a.working_purpose=? AND a.vault_purpose=?
+                         AND retention_utc_us(a.source_event_at)<=?
+                         AND (retention_utc_us(a.source_event_at),a.message_id)>(?,?)
+                       ORDER BY retention_utc_us(a.source_event_at),a.message_id LIMIT ?""",
+                    (account, working, vault, cutoff, *after, EXPIRY_GROUP_SIZE + 1),
+                ).fetchall()
+                for chat, message, _ in rows:
+                    yield chat, message
+                if len(rows) <= EXPIRY_GROUP_SIZE:
+                    break
+                after = (rows[-1][2], rows[-1][1])
+
+    @staticmethod
+    def _expire_messages(connection: sqlite3.Connection, account: str, due: Iterable[tuple[str, str]],
+                         now: str, deadline: float) -> tuple[list[str], bool]:
         """Remove messages in groups, each with its own barrier, and queue one replay per chat."""
+        rows = iter(due)
+        first = next(rows, None)
+        if first is None:
+            return [], True
         head, revision = connection.execute(
             """SELECT canonical_revision,(SELECT COALESCE(MAX(deletion_revision),0) FROM deletion_barriers
                                           WHERE creator_account_id=?1)
                FROM account_heads WHERE creator_account_id=?1""", (account,),
         ).fetchone()
-        # Chat by chat, a sweep in several transactions replays few chats twice.
-        rows = connection.execute(
-            """SELECT chat_id,message_id FROM json_each(?) CROSS JOIN account_messages
-               ON creator_account_id=? AND message_id=value ORDER BY chat_id,key""", (json.dumps(due), account),
-        ).fetchall()
         chats: dict[str, list[str]] = {}
         expired: list[str] = []
         removed = 0
-        while len(expired) < len(rows) and (not removed or monotonic() < deadline):
+        while first is not None and (not removed or monotonic() < deadline):
             group = []
-            for chat_id, message_id in rows[len(expired):len(expired) + EXPIRY_GROUP_SIZE]:
+            for chat_id, message_id in chain((first,), islice(rows, EXPIRY_GROUP_SIZE - 1)):
                 chats.setdefault(chat_id, []).append(message_id)
                 group.append(message_id)
             keys = json.dumps(group)
@@ -333,6 +348,7 @@ class CreatorVaultRetention:
                    AND message_id IN (SELECT value FROM json_each(?))""", (account, keys),
             ).rowcount
             expired += group
+            first = next(rows, None)
         # Each barrier trigger queued a full replay at a revision of its own. Any other number of them stays,
         # because a full replay takes longer but leaves nothing out.
         queued = """projection_work WHERE creator_account_id=? AND canonical_revision>?
@@ -348,7 +364,7 @@ class CreatorVaultRetention:
             [(chat_id, now, *([json.dumps(ids)] if keyed else ()), account) for chat_id, ids in chats.items()],
         )
         purge_message_conflicts(connection, account, "SELECT value FROM json_each(?)", json.dumps(expired))
-        return expired, len(expired) == len(rows)
+        return expired, first is None
 
     def import_message(self, creator_account_id: str, *, action_ref: str,
                        message: dict[str, Any], conversation: dict[str, Any]) -> None:

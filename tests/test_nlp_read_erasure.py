@@ -653,8 +653,8 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
     observed = []
 
     def during_expiry(db, account, due, *args):
-        assert due == ['a1']
         expired = expire(db, account, due, *args)
+        assert expired == (['a1'], True)
         assert not db.execute("SELECT 1 FROM account_messages WHERE message_id='a1'").fetchone()
         assert db.execute("SELECT 1 FROM deletion_barriers WHERE scope_key='a1'").fetchone()
         # A separate reader cannot see the target in the middle of the canonical pass.
