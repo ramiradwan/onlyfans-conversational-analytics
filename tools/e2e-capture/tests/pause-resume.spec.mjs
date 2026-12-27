@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
+import { PAGE_CONTROL_VERSION } from '../../../extension/capture/envelopes.mts';
 import { SyntheticPlatform, SYNTHETIC } from '../fixtures/synthetic-platform.mjs';
 import { BOOTSTRAP_CONFIG_REVISION, BrainProcess } from '../lib/brain.mjs';
 import { establishBrowserWebAuthnSession, readBrainSummary, pairCompanionForCapture } from '../lib/brain-probe.mjs';
@@ -91,7 +92,7 @@ async function admitted(context, worker, previousToken = null) {
 }
 
 async function captureDocumentReady(worker, documentToken) {
-  return worker.evaluate(async token => {
+  return worker.evaluate(async ({ token, version }) => {
     const tabs = await chrome.tabs.query({ url: ['https://onlyfans.com/*'] });
     for (const tab of tabs) {
       if (!Number.isInteger(tab.id)) continue;
@@ -105,7 +106,7 @@ async function captureDocumentReady(worker, documentToken) {
       if (document?.result !== token) continue;
       try {
         const status = await chrome.tabs.sendMessage(tab.id, {
-          type: 'ofca.capture.control', version: 2, action: 'status',
+          type: 'ofca.capture.control', version, action: 'status',
         }, { frameId: 0 });
         // The isolated bridge combines its consent admission with MAIN status.
         // A configured MAIN hook alone can still be waiting for that response.
@@ -117,7 +118,7 @@ async function captureDocumentReady(worker, documentToken) {
       } catch { return { ready: false, stage: 'status_failed' }; }
     }
     return { ready: false, stage: 'document_missing' };
-  }, documentToken);
+  }, { token: documentToken, version: PAGE_CONTROL_VERSION });
 }
 
 async function probeDelivery(page) {

@@ -8,6 +8,7 @@ import {
   CAPTURE_DELIVERY_TYPE,
   CAPTURE_MESSAGE_TYPE,
   CAPTURE_PROTOCOL_VERSION,
+  PAGE_CONTROL_VERSION,
   isCaptureDelivery,
 } from '../capture/envelopes.mts';
 import { installContentReports } from '../capture/content-reports.mts';
@@ -67,6 +68,7 @@ function harness({ timers = null, legacy = null } = {}) {
   };
   const chrome = {
     runtime: {
+      id: 'synthetic',
       lastError: null,
       onMessage: { addListener(listener) { controls.push(listener); } },
       sendMessage(message, callback) {
@@ -94,7 +96,7 @@ function harness({ timers = null, legacy = null } = {}) {
   });
   if (legacy) {
     context.__OFCA_CAPTURE_BRIDGE_ACTIVE__ = true;
-    context.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = { version: 2, stop() {
+    context.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = { version: '3', stop() {
       legacy();
       delete context.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
       delete context.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
@@ -112,9 +114,9 @@ function harness({ timers = null, legacy = null } = {}) {
   return {
     delivered,
     pageControls,
-    control(action) { let response; for (const fn of controls) fn({ type: 'ofca.capture.control', version: 2, action }, {}, value => { response = value; }); return response; },
+    control(action) { let response; for (const fn of controls) fn({ type: 'ofca.capture.control', version: PAGE_CONTROL_VERSION, action }, {}, value => { response = value; }); return response; },
     dispatch,
-    pause() { for (const control of controls) control({ type: 'ofca.capture.control', version: 2, action: 'pause' }, {}, () => {}); },
+    pause() { this.control('pause'); },
     resolveContext(response) {
       assert.equal(typeof contextCallback, 'function');
       const callback = contextCallback;
@@ -204,7 +206,7 @@ test('page readiness changes wake the worker only after the status changes', asy
   const h = harness();
   const status = (socketOpen) => ({
     type: 'ofca.capture.control.status',
-    version: 2,
+    version: PAGE_CONTROL_VERSION,
     status: { mode: 'full', active: true, forwarding: true, ws2_socket_open: socketOpen },
   });
   h.dispatch(status(false));
@@ -220,7 +222,7 @@ test('100 alternating page statuses send at most 11 worker notifications in 10 s
   const timers = fakeTimers();
   const h = harness({ timers });
   const status = (socketOpen) => ({
-    type: 'ofca.capture.control.status', version: 2,
+    type: 'ofca.capture.control.status', version: PAGE_CONTROL_VERSION,
     status: { mode: 'full', active: true, forwarding: true, ws2_socket_open: socketOpen },
   });
   h.dispatch(status(false));

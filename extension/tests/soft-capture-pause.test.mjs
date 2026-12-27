@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { CaptureDeliveryQueue } from '../capture/delivery-queue.mts';
+import { PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mts';
 import { createAccountBoundCaptureMessageBridge } from '../transport/account-bound-capture-bridge.mts';
 
@@ -13,7 +14,7 @@ const bundles = await Promise.all(['page-hook', 'content'].map(async (name) => (
   })).outputFiles[0].text));
 const flush = async () => { for (let i = 0; i < 12; i += 1) await new Promise(setImmediate); };
 const event = () => ({ listeners: [], addListener(fn) { this.listeners.push(fn); } });
-const control = (action) => ({ type: 'ofca.capture.control', version: 2, action });
+const control = (action) => ({ type: 'ofca.capture.control', version: PAGE_CONTROL_VERSION, action });
 const frame = (id) => ({ type: 'new_message', data: {
   id, text: 'Synthetic', chat_id: 'chat-a', chatUserId: 'peer-a', fromUser: { id: 'peer-a' },
   createdAt: '2030-01-01T00:00:00Z',
@@ -122,9 +123,13 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
     }, onChanged: event() },
     permissions: { onAdded: event(), onRemoved: event(), async contains() { return true; }, async remove() { return true; } },
     scripting: {
-      async executeScript({ world, files }) {
+      async executeScript({ world, files, func, args }) {
         if (!hookContext || !bridgeContext) return [];
-        if (world === 'MAIN') {
+        if (func) {
+          assert.equal(world, 'ISOLATED');
+          bridgeContext.args = args;
+          vm.runInContext(`(${func})(...args)`, bridgeContext);
+        } else if (world === 'MAIN') {
           hookContext.__OFCA_CAPTURE_MODE__ = files[0].match(/mode-(\w+)/u)[1]; vm.runInContext(bundles[0], hookContext);
         } else vm.runInContext(bundles[1], bridgeContext);
         await flush();
@@ -164,15 +169,21 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
     return controller;
   }
   const sender = { id: 'synthetic', frameId: 0, tab: { id: 1 }, url: window.location.href };
+  const common = { window, URL, TextEncoder, TextDecoder, crypto, structuredClone,
+    AbortController, DOMException, setTimeout, clearTimeout, console };
   async function install() {
     tabPresent = true;
-    const common = { window, URL, TextEncoder, TextDecoder, crypto, structuredClone,
-      AbortController, DOMException, setTimeout, clearTimeout, console };
-    hookContext = vm.createContext({ ...common, XMLHttpRequest: Xhr,
+    hookContext = vm.createContext({ ...common, location: window.location, XMLHttpRequest: Xhr,
       __OFCA_CAPTURE_MODE__: initialMode === 'preview' ? 'preview' : 'full' });
     if (!bridgeFirst) vm.runInContext(bundles[0], hookContext);
+    await installBridge();
+    if (bridgeFirst) { vm.runInContext(bundles[0], hookContext); await flush(); }
+    await window.fetch('/api2/v2/users/me');
+    await flush();
+  }
+  async function installBridge() {
     bridgeContext = vm.createContext({ ...common, chrome: { runtime: {
-      onMessage: bridgeMessages, lastError: null,
+      id: 'synthetic', onMessage: bridgeMessages, lastError: null,
       sendMessage(message, callback) {
         if (message.type === 'ofca.capture.context.query') {
           callback({ ok: true, consent_epoch: controller.state.consent_epoch });
@@ -189,13 +200,18 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
     } } });
     vm.runInContext(bundles[1], bridgeContext);
     await flush();
-    if (bridgeFirst) { vm.runInContext(bundles[0], hookContext); await flush(); }
-    await window.fetch('/api2/v2/users/me');
-    await flush();
   }
   await restart();
   if (document) await install();
   return { get controller() { return controller; }, window, delivered, posts, messages, scripts, local, restart, install,
+    installBridge,
+    invalidateBridge(keepId = false) {
+      // The old isolated world still sees window messages after losing its runtime.
+      bridgeMessages.listeners.length = 0;
+      if (!keepId) bridgeContext.chrome.runtime.id = undefined;
+      bridgeContext.chrome.runtime.sendMessage = () => { throw Error('Extension context invalidated'); };
+      return bridgeContext.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
+    },
     authorize(value) { authorized = value; },
     oldHook() { hookStatusEnabled = false; },
     get hook() { return hookContext.__OFCA_PAGE_HOOK_CONTROLLER__; },
@@ -210,6 +226,37 @@ test('a bridge confirmed before the Full hook installs still arms the new docume
   await flush();
   assert.deepEqual(h.captureIds(), ['late-hook']);
   assert.equal((await h.controller.status()).reload_required, false);
+});
+
+for (const keepId of [true, false]) test(`a replaced bridge cannot resume a paused hook with runtime ID ${keepId ? 'retained' : 'lost'}`, async t => {
+  const h = await harness();
+  const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+  const old = h.invalidateBridge(keepId);
+  t.after(() => old.stop());
+  await h.installBridge();
+  socket.emit('current'); await flush();
+  assert.deepEqual(h.captureIds(), ['current']);
+  await h.controller.setMode('pause'); await flush();
+  h.posts.length = 0;
+  h.relay(control('status')); await flush();
+  socket.emit('paused'); await flush();
+  assert.deepEqual(h.captureIds(), ['current']);
+  assert.equal(h.posts.some(m => m.status?.forwarding === false), true);
+  assert.equal(h.posts.some(m => m.type === 'ofca.capture.observation'), false);
+  assert.equal(h.posts.some(m => m.action === 'resume'), false);
+});
+
+test('pause after an update without a bridge silences the existing hook and keeps its socket', async () => {
+  const h = await harness();
+  const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+  h.invalidateBridge();
+  await h.controller.setMode('pause'); await flush();
+  socket.emit('paused'); await flush();
+  assert.equal(h.posts.some(m => m.type === 'ofca.capture.observation'), false);
+  await h.installBridge();
+  await h.controller.setMode('resume'); await flush();
+  socket.emit('resumed'); await flush();
+  assert.deepEqual(h.captureIds(), ['resumed']);
 });
 
 test('RC5 soft pause keeps the original socket armed and forwards a later frame', async () => {

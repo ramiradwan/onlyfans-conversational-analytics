@@ -2,7 +2,7 @@ import {
   CAPTURE_DELIVERY_TYPE,
   CAPTURE_DELIVERY_VERSION,
   CAPTURE_MESSAGE_TYPE,
-  CAPTURE_PROTOCOL_VERSION,
+  CAPTURE_CONTROLLER_VERSION,
   PAGE_CONTROL_MESSAGE_TYPE,
   PAGE_CONTROL_VERSION,
   PAGE_CONTROL_STATUS_TYPE,
@@ -36,7 +36,7 @@ function failed(response: unknown) {
 (function installCaptureBridge() {
   const bridge: typeof globalThis & CaptureBridgeGlobals = globalThis;
   const previous = bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
-  if (previous?.version === CAPTURE_PROTOCOL_VERSION) {
+  if (previous?.version === CAPTURE_CONTROLLER_VERSION) {
     void previous.resume();
     return;
   }
@@ -139,6 +139,7 @@ function failed(response: unknown) {
   }
 
   function pageControl(action: string) {
+    if (!chrome.runtime?.id) return;
     window.postMessage({ type: PAGE_CONTROL_MESSAGE_TYPE, version: PAGE_CONTROL_VERSION, action }, pageOrigin);
   }
 
@@ -150,7 +151,7 @@ function failed(response: unknown) {
     pageControl('pause');
   }
 
-  async function resume() {
+  async function resume(fromStatus = false) {
     if (!active) return;
     const generation = ++stateGeneration;
     try {
@@ -168,7 +169,8 @@ function failed(response: unknown) {
       pageControl('refresh_identity');
     } catch {
       if (active && generation === stateGeneration) {
-        pause();
+        if (fromStatus) detach();
+        else pause();
         reportDeliveryFailure('capture_context_unavailable');
       }
     }
@@ -185,14 +187,17 @@ function failed(response: unknown) {
 
   function pageMessageListener(event: MessageEvent<unknown>) {
     if (event.source !== window || event.origin !== pageOrigin) return;
+    // An update can leave this listener alive after its runtime has gone away.
+    if (!chrome.runtime?.id) { stop(); return; }
     const envelope = event.data;
     if (!isRecord(envelope)) return;
     if (envelope?.type === PAGE_CONTROL_STATUS_TYPE && envelope.version === PAGE_CONTROL_VERSION) {
       if (!isPageStatus(envelope.status)) return;
       reports.observePageStatus(envelope.status);
       if (active && forwarding && envelope.status.active === true && envelope.status.forwarding === false) {
-        pageControl('resume');
-        pageControl('refresh_identity');
+        // A late hook needs confirmation from the current worker. Cached
+        // consent can outlive the isolated world's connection to that worker.
+        void resume(true);
       }
       for (const resolve of [...statusWaiters]) resolve(envelope.status);
       if (active && envelope.status) forwardRuntimeMessage({ type: 'ofca.observer.state',
@@ -229,18 +234,19 @@ function failed(response: unknown) {
   function stop() {
     if (!active) return;
     pause();
+    pageControl('stop');
+    detach();
+  }
+
+  function detach() {
     active = false;
+    forwarding = false;
     deliveryQueue.close('capture_stopped');
     window.removeEventListener('message', pageMessageListener);
     window.removeEventListener('pagehide', stop);
-    window.postMessage({
-      type: PAGE_CONTROL_MESSAGE_TYPE,
-      version: PAGE_CONTROL_VERSION,
-      action: 'stop',
-    }, pageOrigin);
-    chrome.runtime.onMessage.removeListener?.(runtimeMessageListener);
     delete bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
     delete bridge.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
+    try { chrome.runtime?.onMessage.removeListener?.(runtimeMessageListener); } catch { /* Runtime retired. */ }
   }
 
   const runtimeMessageListener = (message: unknown, _sender: chrome.runtime.MessageSender, sendResponse: (response: unknown) => void) => {
@@ -280,9 +286,7 @@ function failed(response: unknown) {
       return false;
     }
     if (message.action === 'refresh_identity' && message.version === PAGE_CONTROL_VERSION && active) {
-      window.postMessage({
-        type: PAGE_CONTROL_MESSAGE_TYPE, version: PAGE_CONTROL_VERSION, action: 'refresh_identity',
-      }, pageOrigin);
+      pageControl('refresh_identity');
       sendResponse?.({ ok: true });
       return false;
     }
@@ -292,7 +296,7 @@ function failed(response: unknown) {
     return false;
   };
   chrome.runtime.onMessage.addListener(runtimeMessageListener);
-  bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = Object.freeze({ version: CAPTURE_PROTOCOL_VERSION, resume, stop });
+  bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = Object.freeze({ version: CAPTURE_CONTROLLER_VERSION, resume, stop });
   window.addEventListener('message', pageMessageListener);
   window.addEventListener('pagehide', stop);
   void resume();

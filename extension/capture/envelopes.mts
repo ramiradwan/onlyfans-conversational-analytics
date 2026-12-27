@@ -10,8 +10,9 @@ export const CAPTURE_DELIVERY_VERSION = 1;
 export const PREVIEW_MESSAGE_TYPE = 'ofca.preview.observation';
 export const PREVIEW_PROTOCOL_VERSION = 2;
 export const PAGE_CONTROL_MESSAGE_TYPE = 'ofca.capture.control';
-// A retired bridge's delayed stop must never shut down a replacement page hook.
-export const PAGE_CONTROL_VERSION = 2;
+// Older bridges can answer a paused status with a delayed resume.
+export const PAGE_CONTROL_VERSION = 3;
+export const CAPTURE_CONTROLLER_VERSION = `${CAPTURE_PROTOCOL_VERSION}:${PAGE_CONTROL_VERSION}`;
 export const PAGE_CONTROL_STATUS_TYPE = 'ofca.capture.control.status';
 export const CAPTURE_STATE_QUERY_TYPE = 'ofca.capture.state.query';
 export const PROVISIONING_IDENTITY_MESSAGE_TYPE = 'ofca.provisioning.identity.update';

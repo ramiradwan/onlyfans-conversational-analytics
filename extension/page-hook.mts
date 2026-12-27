@@ -1,6 +1,6 @@
 import { attachBrowser } from './capture/browser-attachment.mts';
 import {
-  CAPTURE_PROTOCOL_VERSION,
+  CAPTURE_CONTROLLER_VERSION,
   PAGE_CONTROL_MESSAGE_TYPE,
   PAGE_CONTROL_VERSION,
   PAGE_CONTROL_STATUS_TYPE,
@@ -30,7 +30,7 @@ const modes = ['identity', 'preview', 'full'] as const;
   // A compatible observer owns the document for its whole lifetime. Changing
   // consent fences in-flight responses without detaching existing sockets.
   const previous = page.__OFCA_PAGE_HOOK_CONTROLLER__;
-  if (previous?.version === CAPTURE_PROTOCOL_VERSION) {
+  if (previous?.version === CAPTURE_CONTROLLER_VERSION) {
     previous.configure(mode);
     return;
   }
@@ -84,7 +84,7 @@ const modes = ['identity', 'preview', 'full'] as const;
     postStatus();
   }
   page.__OFCA_PAGE_HOOK_CONTROLLER__ = Object.freeze({
-    version: CAPTURE_PROTOCOL_VERSION, get mode() { return identity.mode; }, configure, stop,
+    version: CAPTURE_CONTROLLER_VERSION, get mode() { return identity.mode; }, configure, stop,
   });
   postStatus();
 })();

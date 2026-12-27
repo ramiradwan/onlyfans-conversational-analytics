@@ -26,7 +26,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 const chat = { id: 'chat-a', withUser: { id: 'fan-a', name: 'Synthetic' }, updatedAt: '2030-01-01T00:00:00Z' };
 const message = { id: 'message-a', text: 'Synthetic', fromUser: { id: 'fan-a' },
   chatUserId: 'fan-a', chat_id: 'chat-a', createdAt: '2030-01-01T00:00:00Z' };
-function harness(mode = 'full', confirmed = true, prerendering = false) {
+function harness(mode = 'full', confirmed = true, prerendering = false, previous) {
   const posts = [];
   const listeners = new Map();
   let next = () => Promise.resolve(new Response('{}'));
@@ -63,7 +63,7 @@ function harness(mode = 'full', confirmed = true, prerendering = false) {
   };
   const context = vm.createContext({ window, XMLHttpRequest: Xhr, URL, crypto,
     TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout, console,
-    __OFCA_CAPTURE_MODE__: mode,
+    __OFCA_CAPTURE_MODE__: mode, __OFCA_PAGE_HOOK_CONTROLLER__: previous,
   });
   vm.runInContext(bundle, context);
   posts.length = 0;
@@ -281,6 +281,25 @@ test('a delayed stop from the previous bridge cannot retire the new page hook', 
   socket.emit({ type: 'new_message', data: message });
   assert.equal(h.captures().length, 1);
   h.control('stop');
+  socket.emit({ type: 'new_message', data: message });
+  assert.equal(h.captures().length, 1);
+});
+
+test('a hook with the current capture format but obsolete controls is retired', () => {
+  let stopped = 0;
+  harness('full', false, false, { version: '3', stop() { stopped++; }, configure() {} });
+  assert.equal(stopped, 1);
+});
+
+test('a delayed resume from a version 2 bridge cannot undo pause', async () => {
+  const h = harness();
+  await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+  const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+  h.control('pause');
+  h.rawControl({ type: 'ofca.capture.control', version: 2, action: 'resume' });
+  socket.emit({ type: 'new_message', data: message });
+  assert.equal(h.captures().length, 0);
+  h.control('resume');
   socket.emit({ type: 'new_message', data: message });
   assert.equal(h.captures().length, 1);
 });
