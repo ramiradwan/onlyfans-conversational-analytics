@@ -7,8 +7,9 @@ import { formatDateLabel, formatMessageTime } from '../../analytics/formatAnalyt
 import type { PreviewSummary, RecurringPreviewSummary, SavedPreview } from '../../analytics/textAnalysisContract';
 import { previewEngineAcquisitionApi, type EngineAcquisitionApi } from '../../api/engineAcquisition';
 import { watchModel } from '../../hooks/watchModel';
+import type { BridgeSessionPayload } from '../../protocol';
 import { nlpDependenciesApi, type NlpDependencyProfile } from '../../services/nlpDependenciesApi';
-import { textAnalysisScopeKey, textAnalysisScopeReady } from '../../store/textAnalysisExecutionStore';
+import { textAnalysisScopeHeld, textAnalysisScopeKey, textAnalysisScopeReady } from '../../store/textAnalysisExecutionStore';
 import { createTextAnalysisPreviewStore } from '../../store/textAnalysisPreviewStore';
 import { bridgeTransportStore } from '../../store/transportStore';
 import { useUserRole, useUserStore } from '../../store/userStore';
@@ -40,7 +41,7 @@ function Scope({ scope, disclosure }: Pick<SavedPreview, 'scope' | 'disclosure'>
     <Typography variant="caption" sx={{ color: 'text.secondary' }}>Supported language: {disclosure.languages.map((language) => language === 'en' ? 'English' : language).join(', ')}. Tasks: {disclosure.tasks.map((task) => taskLabel(task.task)).join(', ')}.</Typography>
   </Stack>;
 }
-function RecurringSummary({ item, offset, onPage, onSource }: { item: RecurringPreviewSummary; offset: number; onPage: (offset: number) => void;
+function RecurringSummary({ item, offset, ready, onPage, onSource }: { item: RecurringPreviewSummary; offset: number; ready: boolean; onPage: (offset: number) => void;
   onSource: (reference: RecurringPreviewSummary['evidence'][number]['reference']) => void }) {
   const end = Math.min(item.evidence.length, offset + 50);
   return <Stack component="section" spacing={1} aria-label="Recurring mention preview">
@@ -51,7 +52,7 @@ function RecurringSummary({ item, offset, onPage, onSource }: { item: RecurringP
       <Typography variant="body2">+{number.format(item.additional_phrases)} more recurring {item.additional_phrases === 1 ? 'phrase' : 'phrases'} in this sample.</Typography>}
     <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
       {item.evidence.slice(offset, end).map((entry, index) => <Button key={`${entry.ordinal}:${entry.reference.span?.start}:${entry.reference.span?.end}`}
-        size="small" variant="outlined" onClick={() => onSource(entry.reference)}>
+        size="small" variant="outlined" disabled={!ready} onClick={() => onSource(entry.reference)}>
         Open quote {offset + index + 1} · {formatMessageTime(entry.reference.sent_at)}
       </Button>)}
     </Stack>
@@ -61,7 +62,7 @@ function RecurringSummary({ item, offset, onPage, onSource }: { item: RecurringP
     </Stack>}
   </Stack>;
 }
-function Summary({ item, offset, onPage, onSource }: { item: PreviewSummary; offset: number; onPage: (offset: number) => void;
+function Summary({ item, offset, ready, onPage, onSource }: { item: PreviewSummary; offset: number; ready: boolean; onPage: (offset: number) => void;
   onSource: (reference: PreviewSummary['evidence'][number]['reference']) => void }) {
   const mentions = item.kind === 'mention_category', end = Math.min(item.evidence.length, offset + 50);
   return <Stack
@@ -86,7 +87,7 @@ function Summary({ item, offset, onPage, onSource }: { item: PreviewSummary; off
     <Typography variant="caption" sx={{ color: 'text.secondary' }}>Shown evidence {offset + 1}–{end} of {item.evidence.length}. All retained references belong to this shown category.</Typography>
     <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
       {item.evidence.slice(offset, end).map((entry, index) => <Button key={`${entry.ordinal}:${entry.reference.span?.start ?? 'message'}:${entry.reference.span?.end ?? 'message'}`}
-        size="small" variant="outlined"
+        size="small" variant="outlined" disabled={!ready}
         onClick={() => onSource(entry.reference)}>Open quote {offset + index + 1} · {formatMessageTime(entry.reference.sent_at)}</Button>)}
     </Stack>
     <Stack direction="row" spacing={1}>
@@ -98,10 +99,12 @@ function Summary({ item, offset, onPage, onSource }: { item: PreviewSummary; off
 export function TextAnalysisPreviews(props: PreviewProps) {
   const transport = props.transport ?? bridgeTransportStore;
   const context = useSyncExternalStore(transport.subscribe, transport.getState, transport.getState), role = useUserRole();
-  return <PreviewSession key={textAnalysisScopeKey(context, role, props.creatorAccountId)} {...props} transport={transport} />;
+  return <PreviewSession key={textAnalysisScopeKey(context, role, props.creatorAccountId)} {...props} transport={transport}
+    session={context.session} ready={textAnalysisScopeReady(context, role, props.creatorAccountId)} />;
 }
 function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDependenciesApi, transport = bridgeTransportStore,
-  engineApi = previewEngineAcquisitionApi, recurringProfile, canPrepare = true, modelPrepared, onPreviewShown }: PreviewProps) {
+  engineApi = previewEngineAcquisitionApi, recurringProfile, canPrepare = true, modelPrepared, onPreviewShown,
+  session, ready }: PreviewProps & { session: BridgeSessionPayload | null; ready: boolean }) {
   const store = useMemo(() => createTextAnalysisPreviewStore(client), [client]); const state = useStore(store);
   const [profiles, setProfiles] = useState<NlpDependencyProfile[]>([]), [selected, setSelected] = useState('');
   const [offsets, setOffsets] = useState<Record<string, number>>({});
@@ -109,7 +112,6 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
     const binding = textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId);
     const sync = () => {
       const context = transport.getState(), role = useUserStore.getState().role;
-      // The next keyed session owns the reconnect read.
       if (textAnalysisScopeKey(context, role, creatorAccountId) !== binding) store.actions.dispose();
       else store.actions.setContext(context, role, creatorAccountId);
     };
@@ -128,11 +130,11 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
     if (active()) void dependenciesApi.get(controller.signal).then((value) => { if (active()) setProfiles(value.configured ? value.profiles.filter(approvedTextAnalysisProfile) : []); })
       .catch(() => { if (active()) setProfiles([]); });
     return () => controller.abort();
-  }, [creatorAccountId, dependenciesApi, transport, modelPrepared]);
+  }, [creatorAccountId, dependenciesApi, transport, modelPrepared, session]);
   useEffect(() => { setOffsets({}); }, [state.saved?.output.contribution_id]);
   const profile = profiles.find((entry) => entry.profile_sha256 === (recurringProfile ?? selected)
     && (!recurringProfile || (entry.tasks?.length === 1 && entry.tasks[0] === 'concept_mentions')));
-  const blocked = state.busy || Boolean(state.readStatus || state.message);
+  const blocked = state.busy || !ready || Boolean(state.readStatus || state.message);
   const unresolved = state.observations.some((item) => item.state !== 'resolved');
   const outcome = state.outcome;
   const shown = state.saved?.schema_version === 'text-analysis-preview-saved.v2' && outcome?.receipt.state === 'committed'
@@ -141,7 +143,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
   const inProgress = outcome && ['prepared', 'pending', 'running'].includes(outcome.receipt.state)
     || state.observations.some((item) => item.state === 'resolved' && item.intent.kind !== 'enrollment_command'
       && 'receipt' in item.result && ['prepared', 'pending', 'running'].includes(item.result.receipt.state));
-  const engineAccount = textAnalysisScopeReady(transport.getState(), useUserStore.getState().role, creatorAccountId) ? creatorAccountId : null;
+  const engineAccount = textAnalysisScopeHeld(transport.getState(), useUserStore.getState().role, creatorAccountId) ? creatorAccountId : null;
   return <Stack spacing={2}>
     <EngineDependencyControls account={engineAccount} api={engineApi} selection={recurringProfile ? engineApi.selection : 'preview'} />
     <Panel component="section" aria-label="Text analysis previews">
@@ -151,8 +153,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
       />
       <Stack spacing={1.75} sx={{ minWidth: 0, overflowWrap: 'anywhere' }} data-journey-state="textanalysis.preview_controls">
         <Typography role="status" variant="body2" sx={{ minHeight: '1.25rem', lineHeight: '1.25rem', color: 'text.secondary' }}>
-          {state.readStatus === 'offline' ? 'Waiting for connection…'
-            : state.readStatus === 'waiting' ? 'Waiting for previews…'
+          {state.readStatus === 'waiting' ? 'Waiting for previews…'
             : state.readStatus === 'signedOut' ? <>Session ended. <Link href="/">Sign in again</Link></>
             : state.readStatus === 'creator' ? <Link href="/">Sign in as the creator</Link>
             : state.busy && 'Checking…'}
@@ -191,21 +192,21 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
         {state.observations.map((item, index) => <Stack key={`${item.locator.kind}:${item.locator.key}`} spacing={1} data-journey-state="textanalysis.preview_recovery" sx={{ bgcolor: 'surface.subtle', border: '1px solid', borderColor: 'divider', borderRadius: 1.5, p: 2 }}>
           <Typography variant="body2">Preview request {index + 1} · {item.locator.kind === 'preview_confirm' ? 'confirmation' : 'preparation'}: {item.state === 'resolved' ? 'recorded' : 'needs checking'}.</Typography>
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-            <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.recover(item.locator)}>Check original preview</Button>
-            {item.state !== 'resolved' && item.intent && <Button size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.retry(item)}>Retry exact preview request</Button>}
+            <Button size="small" variant="outlined" disabled={state.busy || !ready} onClick={() => void store.actions.recover(item.locator)}>Check original preview</Button>
+            {item.state !== 'resolved' && item.intent && <Button size="small" variant="outlined" disabled={state.busy || !ready} onClick={() => void store.actions.retry(item)}>Retry exact preview request</Button>}
           </Stack>
         </Stack>)}
-        {state.nextIntent && <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy} onClick={() => void store.actions.refresh(state.nextIntent!)}>Next retained preview requests</Button>}
+        {state.nextIntent && <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy || !ready} onClick={() => void store.actions.refresh(state.nextIntent!)}>Next retained preview requests</Button>}
         <Stack spacing={0.5} sx={{ pt: 0.5 }}>
           <Typography component="h3" variant="subtitle2">Saved preview results</Typography>
         </Stack>
         {state.savedIds.length > 0 && (
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-            {state.savedIds.map((id, index) => <Button key={id} size="small" variant="outlined" disabled={state.busy} onClick={() => void store.actions.openSaved(id)}>Open saved preview {index + 1}</Button>)}
+            {state.savedIds.map((id, index) => <Button key={id} size="small" variant="outlined" disabled={state.busy || !ready} onClick={() => void store.actions.openSaved(id)}>Open saved preview {index + 1}</Button>)}
           </Stack>
         )}
         {state.savedIds.length === 0 && <Typography variant="body2" sx={{ color: 'text.secondary', visibility: state.readStatus ? 'hidden' : 'visible' }}>No saved previews on this page.</Typography>}
-        {state.nextSaved && <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy} onClick={() => void store.actions.refresh(undefined, state.nextSaved!)}>Next saved preview IDs</Button>}
+        {state.nextSaved && <Button size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={state.busy || !ready} onClick={() => void store.actions.refresh(undefined, state.nextSaved!)}>Next saved preview IDs</Button>}
         {state.saved && <Stack spacing={1.5} aria-label="Verified shown preview" data-journey-state="textanalysis.preview_results">
           <Scope scope={state.saved.scope} disclosure={state.saved.disclosure} />
           {state.saved.output.tasks.map((task) => <Stack key={task.task} spacing={0.5}>
@@ -217,7 +218,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
             {!state.saved!.output.summaries.some((item) => item.kind === 'recurring_mention' ? task.task === 'concept_mentions' : item.label.task_contract === `${task.task}.v1`) && <Typography variant="body2" sx={{ color: 'text.secondary' }}>No showable category is retained for this task. Check its examination coverage.</Typography>}
           </Stack>)}
           {state.saved.output.summaries.map((item) => {
-            const page = { offset: offsets[item.kind] ?? 0, onPage: (offset: number) => {
+            const page = { ready, offset: offsets[item.kind] ?? 0, onPage: (offset: number) => {
               store.actions.closeSource(); setOffsets((value) => ({ ...value, [item.kind]: offset }));
             }, onSource: (reference: PreviewSummary['evidence'][number]['reference']) => void store.actions.openSource(reference) };
             return item.kind === 'recurring_mention' ? <RecurringSummary key={item.kind} item={item} {...page} /> : <Summary key={item.kind} item={item} {...page} />;

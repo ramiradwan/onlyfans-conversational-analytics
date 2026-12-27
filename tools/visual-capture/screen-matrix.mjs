@@ -442,14 +442,19 @@ return [
     workspace: 'settings', state: 'populated', variant: 'linked-reconnecting', viewports: ['narrow'], modes: ['light'],
     act: (page) => page.evaluate(async () => {
       const { bridgeTransportStore } = await import('/src/store/transportStore.ts');
+      const fixture = window.__workspaceFixture;
+      // Only a session with a binding outlives its connection.
+      bridgeTransportStore.acceptSession({ ...fixture.state().session, binding: 'fixture' });
+      fixture.snapshot('populated');
+      fixture.agent(fixture.agentSample());
       bridgeTransportStore.markDisconnected();
     }),
-    // The link survives, and only the header says what is wrong.
+    // The link stays, and only the header says what is wrong.
     ready: (page) => page.getByRole('button', { name: /^Status: Reconnecting/ }),
     assert: async (page) => {
       const section = page.locator('[data-journey-state="desktop.extension_pairing"]');
       await section.getByRole('button', { name: 'Browser extension options', exact: true }).waitFor();
-      if (await section.locator('[data-settings-status]').count()) throw new Error('The extension has a status that nobody knows');
+      if (await section.locator('[data-settings-status]').count()) throw new Error('A disconnected page still shows the extension status');
     },
   },
 ];

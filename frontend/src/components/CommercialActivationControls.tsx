@@ -15,6 +15,7 @@ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore }
 
 import { ProviderSignInButtons, type SignInProvider } from './ProviderSignInButtons';
 import { Panel, SectionHeader, useRevealHold } from './ui';
+import { useInterrupted } from '../hooks/useInterrupted';
 import type { FullPresentationIntent } from '../protocol';
 import {
   capabilityLicenseApi,
@@ -22,7 +23,7 @@ import {
   CapabilityLicenseApiError,
   type CapabilityLicenseApi,
 } from '../services/capabilityLicenseApi';
-import { desktopInteractionFailure, desktopOnboardingApi, selectAnalysisReadiness, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
+import { answered, desktopInteractionFailure, desktopOnboardingApi, selectAnalysisReadiness, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import { notifyAnalysis } from '../services/localAnalysis';
 import { componentTokens, typography } from '../theme';
 import { OnboardingAction, OnboardingSpot, OnboardingStatus } from './ui/OnboardingCard';
@@ -121,11 +122,15 @@ export function CommercialActivationControls({
   const previousReviewScope = useRef<string | null>(null);
   const desktop = useSyncExternalStore(onboarding.subscribe, onboarding.getState, onboarding.getState);
   const { value: readiness, checking, availability } = selectAnalysisReadiness(desktop, creatorAccountId);
-  const error = !checking && desktop.connected && availability !== 'current' ? 'Activation couldn’t be checked.' : null;
+  const known = answered(desktop);
+  // What is shown stays without a connection. Nothing can be started before it is back.
+  const lost = useInterrupted() || !desktop.connected;
+  const held = opening || lost;
+  const error = !checking && known && availability !== 'current' ? 'Activation couldn’t be checked.' : null;
   const snapshot = desktop.snapshot;
   const ownerCreator = snapshot?.analysis_readiness.creator_account_id;
   const sameCreator = Boolean(ownerCreator && (creatorAccountId === undefined || ownerCreator === creatorAccountId));
-  const currentAuthority = desktop.connected && sameCreator && availability === 'current';
+  const currentAuthority = known && sameCreator && availability === 'current';
   const decision = sameCreator && readiness?.commercial_authority !== 'active' && snapshot?.decision?.action === 'activate-complimentary'
     && snapshot.decision_status?.state !== 'accepted' ? snapshot.decision : null;
   const decisionStatus = sameCreator ? snapshot?.decision_status?.state : undefined;
@@ -194,7 +199,7 @@ export function CommercialActivationControls({
       promotedIntent.current = intentScope;
       setOpenReviewScope(reviewScope);
     }
-  }, [intentScope, reviewScope, decision, canConfirm, codeOpen, offerOpen, opening]);
+  }, [intentScope, reviewScope, decision, canConfirm, codeOpen, offerOpen, opening, desktop.connected]);
   const dismissOffer = () => {
     if (intentScope) dismissIntent(intentScope);
     promotedIntent.current = null;
@@ -372,7 +377,8 @@ export function CommercialActivationControls({
   const terminalUnknown = currentAuthority && activationRequired && !classifiedMismatch && !unresolvedCommand && !codeInProgress && !authentication
     && decisionStatus === 'unavailable' && !offer && (!activationOutcome || activationOutcome.state === 'refused'
       || activationOutcome.state === 'accepted' && activationOutcome.reason === 'none');
-  const feedback = noticeError || (!desktop.connected ? desktop.error === 'session_unavailable' ? 'The setup session ended. Reconnecting…' : 'Activation status could not be received.'
+  const feedback = noticeError || (!known ? desktop.error === 'session_unavailable' ? 'The setup session ended. Reconnecting…'
+    : desktop.error !== null ? 'Activation status could not be received.' : 'Checking activation…'
     : fullReady ? null : opening ? openingAction === 'activation.confirm' ? 'Confirming activation…'
       : openingAction === 'activation.review' ? 'Preparing activation…' : 'Opening browser…'
         : mismatchMessage ? mismatchMessage
@@ -422,13 +428,13 @@ export function CommercialActivationControls({
     : activationRequired && !pending && !terminalUnknown ? 'Off' : null;
   useEffect(() => { onStatusChange?.(status); }, [onStatusChange, status]);
   useEffect(() => () => onStatusChange?.(null), [onStatusChange]);
-  const unavailable = !decision && !authentication && !accepted && activationRequired && !allowed.includes('activation.review') && !pendingActivation && desktop.connected;
+  const unavailable = !decision && !authentication && !accepted && activationRequired && !allowed.includes('activation.review') && !pendingActivation && known;
   const inlineFeedback = !dialogOpen && !pending ? feedback || (unavailable ? 'The activation request is unavailable.'
     : fullReady && !embedded ? ANALYTICS_BENEFIT : null) : null;
   // In Settings the benefit reads as the section's description, so it carries no status icon.
   const benefitOnly = inlineFeedback === ANALYTICS_BENEFIT && !dashboard;
   const codeFeedback = codeError || (canRedeem ? null : feedback);
-  const offerFeedback = !desktop.connected ? feedback : noticeError || (opening ? feedback : null);
+  const offerFeedback = !known ? feedback : noticeError || (opening ? feedback : null);
   const showSwitch = canSwitch && !choosingAccount;
   const showBrowser = !accepted && !unresolvedCommand && !codeInProgress && !choosingProvider && signInBrowserId
     && currentAuthority && !desktop.browserLaunchPending && (authentication?.state === 'admitted' || browserLaunchFailed);
@@ -467,18 +473,18 @@ export function CommercialActivationControls({
     <Stack data-journey-state="desktop.full_analytics_activation" spacing={1}
       sx={guided && (hasActions || inlineStatus || choosingProvider) ? { mt: 2 } : undefined}>
       {choosingProvider && !offer && !fullReady && <Box ref={choicesElement}><ProviderSignInButtons providers={providers}
-        disabled={opening} describedBy={inlineFeedback ? feedbackId : sectionTitleId}
+        disabled={held} describedBy={inlineFeedback ? feedbackId : sectionTitleId}
         onSelect={provider => void openSetup(choosingAccount ? 'auth.switch' : 'auth.select', provider)} /></Box>}
       <OnboardingAction>
         {pending && !showCodeDialog && <OnboardingStatus tone="pending">{ACTIVATION_PENDING}</OnboardingStatus>}
         {canEnterCode && (!codeChecking || showCodeDialog) && <Button type="button" aria-haspopup="dialog" variant="contained" sx={buttonSx}
-          disabled={!canRedeem || opening || codeChecking} onClick={event => {
+          disabled={!canRedeem || held || codeChecking} onClick={event => {
             if (!currentPresentation()) return;
             returnFocus.current = event.currentTarget;
             setCodeOpen(true);
           }}>Use an activation code</Button>}
         {showReview && (!dashboard || !promptDismissed) && <Button type="button" aria-haspopup="dialog" variant={showPrompt ? 'contained' : 'outlined'}
-          disabled={offer ? !currentAuthority : !canOpen || (!canRedeem && !replacementAvailable) || opening || checking}
+          disabled={offer ? !currentAuthority || lost : !canOpen || (!canRedeem && !replacementAvailable) || held || checking}
           sx={buttonSx} onClick={event => {
             if (!currentPresentation()) return;
             returnFocus.current = event.currentTarget;
@@ -486,7 +492,7 @@ export function CommercialActivationControls({
             else void openSetup();
           }}>{replacementAvailable ? 'Review offer again' : 'Review offer'}</Button>}
         {showPrompt && <Button sx={quietButtonSx} onClick={() => { dismissOffer(); setDismissedPrompt(ownerScope); }}>Not now</Button>}
-        {!fullReady && showBrowser && <Button onClick={() => void reopenBrowser()} disabled={opening} sx={buttonSx}>Open browser</Button>}
+        {!fullReady && showBrowser && <Button onClick={() => void reopenBrowser()} disabled={held} sx={buttonSx}>Open browser</Button>}
         {showSwitch && !offer && <Button ref={switchElement} onClick={() => setChoosingAccount(true)} disabled={opening} sx={quietButtonSx}>{SIGN_IN_SWITCH}</Button>}
         {choosingAccount && !offer && <Button onClick={() => setChoosingAccount(false)} disabled={opening} sx={buttonSx}>Back</Button>}
         {!hasActions && (!dashboard && !embedded && !guided
@@ -531,7 +537,7 @@ export function CommercialActivationControls({
         <DialogActions sx={dialogActionsSx}>
           <OnboardingAction swap={codeChecking ? 'pending' : 'ready'}>
             {codeChecking ? <OnboardingStatus tone="pending">{ACTIVATION_PENDING}</OnboardingStatus>
-              : <Button type="submit" variant="contained" sx={buttonSx} disabled={!canRedeem || opening || !code.trim() || refusedCode === code.trim()
+              : <Button type="submit" variant="contained" sx={buttonSx} disabled={!canRedeem || held || !code.trim() || refusedCode === code.trim()
                 || codeUnconfirmed && (codeScope.current !== ownerScope || attemptedCode.current !== code.trim())}>
                 {codeUnconfirmed ? 'Resume activation' : 'Activate'}
               </Button>}
@@ -545,7 +551,7 @@ export function CommercialActivationControls({
         <DialogContent>
           {choosingAccount ? <Stack spacing={2}>
             <Typography id={`${feedbackId}-switch`} variant="body2">Choose a different sign-in.</Typography>
-            <Box ref={choicesElement}><ProviderSignInButtons providers={providers} disabled={opening || !canSwitch} describedBy={`${feedbackId}-switch`}
+            <Box ref={choicesElement}><ProviderSignInButtons providers={providers} disabled={held || !canSwitch} describedBy={`${feedbackId}-switch`}
               onSelect={provider => void openSetup('auth.switch', provider)} /></Box>
             <Button onClick={() => setChoosingAccount(false)} disabled={opening}>Back</Button>
           </Stack> : <Stack spacing={2} useFlexGap>
@@ -582,10 +588,10 @@ export function CommercialActivationControls({
         </DialogContent>
         <DialogActions sx={dialogActionsSx}>
           <OnboardingAction>
-            {!choosingAccount && <Button onClick={() => void openSetup('activation.confirm')} disabled={!canConfirm || opening}
+            {!choosingAccount && <Button onClick={() => void openSetup('activation.confirm')} disabled={!canConfirm || held}
               aria-describedby={offerFeedback ? `${feedbackId}-offer` : undefined} variant="contained" sx={buttonSx}>Activate for free</Button>}
             <Button onClick={dismissOffer} sx={quietButtonSx}>Not now</Button>
-            {!choosingAccount && <Button ref={offerCodeButton} aria-haspopup="dialog" disabled={opening || !canRedeem || codeChecking}
+            {!choosingAccount && <Button ref={offerCodeButton} aria-haspopup="dialog" disabled={held || !canRedeem || codeChecking}
               onClick={() => {
                 if (!currentPresentation()) return;
                 if (intentScope) dismissIntent(intentScope);

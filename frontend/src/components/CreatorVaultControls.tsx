@@ -31,7 +31,7 @@ import {
   type CreatorVaultExportDocument,
   type CreatorVaultStatus,
 } from '../services/creatorVaultApi';
-import { bridgeTransportStore } from '../store/transportStore';
+import { bridgeTransportStore, isAway } from '../store/transportStore';
 
 export type CreatorVaultDownload = (document: CreatorVaultExportDocument) => void;
 
@@ -71,7 +71,11 @@ export function CreatorVaultControls({
   onDownload = defaultDownload,
 }: CreatorVaultControlsProps) {
   const { isCreator } = usePermissions();
-  const [status, setStatus] = useState<CreatorVaultStatus | null>(null);
+  const transport = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
+  const [accepted, setAccepted] = useState<{
+    status: CreatorVaultStatus; session: typeof transport.session; vault: string | null | undefined;
+  } | null>(null);
+  const status = accepted?.status ?? null;
   const [loading, setLoading] = useState(isCreator);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,18 +91,28 @@ export function CreatorVaultControls({
   const download = useRef<AbortController | null>(null);
   useRevealHold(loading && !startup);
 
-  const transport = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
   const live = Boolean(transport.session?.binding);
+  const away = isAway(transport);
+  // A retained dialog can be dismissed while offline. A command needs the current connection's policy.
+  const canSubmit = (current = bridgeTransportStore.getState()) => !busy && !isAway(current) && accepted !== null
+    && !accepted.status.deletion_operation && accepted.session === current.session && accepted.vault === current.storage?.vault;
   const scope = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
-    const controller = scope.current = new AbortController();
-    setStatus(null); setBusy(false); setNotice(null); setError(null);
+    setAccepted(null); setNotice(null); setError(null);
     if (!isCreator) setLoading(false);
-    setConfirmOpen(false); setEditingArchive(false);
+  }, [api, isCreator, transport.creatorAccountId]);
+  // A choice counts for the policy it was made on.
+  const policy = status && JSON.stringify(status.policy);
+  useLayoutEffect(() => { setConfirmOpen(false); setEditingArchive(false); }, [policy]);
+  // The answer to a command is lost with the connection. The next read tells what became of it.
+  useLayoutEffect(() => {
+    const controller = scope.current = new AbortController();
+    setBusy(false);
     return () => { controller.abort(); download.current?.abort(); };
-  }, [api, isCreator, transport.session, transport.creatorAccountId]);
+  }, [api, isCreator, transport.creatorAccountId, transport.session, away]);
   useSettingsRead(bridgeTransportStore, 'vault', api, isCreator, live && busy, async signal => {
     try {
+      const { session, storage } = bridgeTransportStore.getState();
       const next = await api.get(signal);
       if (signal.aborted) return false;
       if (live && next.creator_account_id !== bridgeTransportStore.getState().creatorAccountId) throw new Error();
@@ -107,20 +121,21 @@ export function CreatorVaultControls({
         setConfirmOpen(false); setEditingArchive(false);
         setNotice(null);
       }
-      setStatus(next);
+      setAccepted({ status: next, session, vault: storage?.vault });
       setError(null);
       return true;
     } catch (cause) {
       if (signal.aborted) return false;
-      setStatus(null); setConfirmOpen(false); setEditingArchive(false);
+      setAccepted(null);
       setError(null);
       return cause instanceof CreatorVaultApiError && [401, 403].includes(cause.status ?? 0);
     } finally { if (!signal.aborted) setLoading(false); }
   }, () => {
-    setStatus(null); setConfirmOpen(false); setEditingArchive(false); setLoading(false);
+    setAccepted(null); setLoading(false);
   });
 
   const run = async (command: CreatorVaultCommand) => {
+    if (!canSubmit()) return;
     const signal = scope.current!.signal;
     setBusy(true);
     setError(null);
@@ -128,7 +143,7 @@ export function CreatorVaultControls({
     try {
       const result = await api.command(command);
       if (signal.aborted) return;
-      setStatus(result.status);
+      setAccepted({ status: result.status, session: transport.session, vault: transport.storage?.vault });
       if (result.status.deletion_operation) bridgeTransportStore.clearMessageCache();
       if (command.action.startsWith('enable_')) setEditingArchive(false);
       if (command.action.startsWith('delete_') && (!result.deletion_operation || result.deletion_operation.status === 'complete')) {
@@ -145,6 +160,7 @@ export function CreatorVaultControls({
   };
 
   const exportVault = async () => {
+    if (!canSubmit()) return;
     const signal = scope.current!.signal;
     setBusy(true);
     setError(null);
@@ -176,6 +192,7 @@ export function CreatorVaultControls({
   };
 
   const confirm = () => {
+    if (!canSubmit()) return;
     const current = pending;
     setConfirmOpen(false);
     if (current?.kind === 'delete_all') void run({ action: 'delete_all' });
@@ -191,6 +208,7 @@ export function CreatorVaultControls({
     );
   }
 
+  const waiting = !canSubmit(transport);
   const days = Number.parseInt(finiteDays, 10);
   const finiteValid = days >= SHORTEST_DAYS;
   const indefiniteAvailable = status?.capabilities.indefinite_retention === true;
@@ -226,7 +244,7 @@ export function CreatorVaultControls({
                 // Either change asks first, so the switch moves only once the dialog is confirmed.
                 <Switch
                   checked={Boolean(status?.policy.enabled)}
-                  disabled={busy || !status || Boolean(status.deletion_operation)}
+                  disabled={waiting}
                   onChange={() => {
                     if (status?.policy.enabled) { setPending({ kind: 'disable' }); setConfirmOpen(true); }
                     else setEditingArchive(true);
@@ -242,7 +260,7 @@ export function CreatorVaultControls({
             <SettingRow
               action={(
                 <Button
-                  disabled={busy || !status?.capabilities.export || Boolean(status.deletion_operation)}
+                  disabled={waiting || !status?.capabilities.export}
                   onClick={() => void exportVault()}
                   size="small"
                   variant="outlined"
@@ -259,7 +277,7 @@ export function CreatorVaultControls({
                 <Button
                   aria-haspopup="dialog"
                   color="error"
-                  disabled={busy || !status || Boolean(status.deletion_operation)}
+                  disabled={waiting}
                   onClick={() => { setPending({ kind: 'delete_all' }); setConfirmOpen(true); }}
                   size="small"
                 >
@@ -316,7 +334,7 @@ export function CreatorVaultControls({
         <DialogActions>
           <Button disabled={busy} onClick={closeArchive}>Cancel</Button>
           <Button
-            disabled={busy || (keepChoice === 'finite' && !finiteValid)}
+            disabled={waiting || (keepChoice === 'finite' && !finiteValid)}
             onClick={() => void run(keepChoice === 'finite'
               ? { action: 'enable_finite', finite_horizon_days: days }
               : { action: 'enable_indefinite' })}
@@ -340,7 +358,7 @@ export function CreatorVaultControls({
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setConfirmOpen(false)}>Cancel</Button>
-          <Button color="error" onClick={confirm} variant="contained">
+          <Button color="error" disabled={waiting} onClick={confirm} variant="contained">
             {pending?.kind === 'delete_all' ? 'Delete all' : 'Turn off'}
           </Button>
         </DialogActions>

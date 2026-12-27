@@ -14,6 +14,8 @@ export interface FreshnessInput {
   bridge: BridgeConnectionState;
   /** The connection stayed away for longer than its grace. */
   interrupted?: boolean;
+  /** Nothing has come from the program yet, so there is no connection to restore. */
+  first?: boolean;
   snapshotUsable: boolean;
   now: Date;
   timeZone: string;
@@ -54,8 +56,10 @@ const behind: Record<string, string> = {
   not_observing: 'The extension is not currently observing new messages.',
 };
 
-export function presentFreshness({ freshness, bridge, interrupted, snapshotUsable, now, timeZone }: FreshnessInput): FreshnessPresentation {
-  if (bridge !== 'connected') return { label: 'Reconnecting…', title: 'Reconnecting', sentence: 'The app is reconnecting.',
+export function presentFreshness({ freshness, bridge, interrupted, first, snapshotUsable, now, timeZone }: FreshnessInput): FreshnessPresentation {
+  if (bridge !== 'connected') return {
+    ...(first ? { label: 'Connecting…', title: 'Connecting', sentence: 'The app is connecting.' }
+      : { label: 'Reconnecting…', title: 'Reconnecting', sentence: 'The app is reconnecting.' }),
     ...(interrupted ? { icon: 'dot', tone: 'attention' } : { icon: 'ring', tone: 'unknown' }) };
   // Only the extension can be away while the app is connected.
   if (interrupted) return paused.extension_offline!;

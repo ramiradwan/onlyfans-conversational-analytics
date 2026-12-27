@@ -112,7 +112,8 @@ export type AnalyticsReadState =
   | { status: 'building'; data: AnalyticsReadModel; isRefreshing: false; message: string; previousStatus: AnalyticsFrameStatus }
   | AnalyticsCountingState
   | { status: 'unavailable'; data: null; isRefreshing: false; message: string }
-  | { status: AnalyticsFrameStatus; data: AnalyticsReadModel; isRefreshing: boolean; message: string | null }
+  /** `repeating` means that the refresh failed and the app tries again. */
+  | { status: AnalyticsFrameStatus; data: AnalyticsReadModel; isRefreshing: boolean; repeating?: boolean; message: string | null }
   | {
       status: 'error';
       data: AnalyticsReadModel | null;

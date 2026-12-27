@@ -22,12 +22,16 @@ async function setup() {
 }
 
 describe('native coordinator adapter', () => {
-  it('withholds readiness across account changes, disconnect and unauthorized views', async () => {
+  it('withholds readiness across account changes, refused sessions and unauthorized views, and keeps it while the stream is lost', async () => {
     const { selectAnalysisReadiness } = await import('../src/services/desktopOnboarding');
     const state = desktopFixture().api.getState();
     expect(selectAnalysisReadiness(state, 'creator-account').value?.commercial_authority).toBe('required');
     expect(selectAnalysisReadiness(state, 'another-account').value).toBeNull();
-    expect(selectAnalysisReadiness({ ...state, connected: false }).value).toBeNull();
+    const lost = { ...state, connected: false };
+    expect(selectAnalysisReadiness({ ...lost, error: 'connection_lost' }).value).toEqual(selectAnalysisReadiness(state).value);
+    expect(selectAnalysisReadiness({ ...lost, error: 'session_unavailable' }).value).toBeNull();
+    expect(selectAnalysisReadiness({ ...lost, error: 'authorization_unavailable' }).value).toBeNull();
+    expect(selectAnalysisReadiness({ ...lost, snapshot: null }).value).toBeNull();
     expect(selectAnalysisReadiness({ ...state, snapshot: { ...state.snapshot!, analysis_readiness: {
       availability: 'unauthorized', creator_account_id: null, value: null } } }).value).toBeNull();
   });
@@ -106,7 +110,8 @@ it('admits presentation intent only from the current account, journey and legal 
     legal_review_required: false, reported_at: '2026-11-18T00:00:00Z', full_intent: intent };
   expect(selectFullPresentationIntent(state, 'creator-account', browser)).toEqual(intent);
   expect(selectFullPresentationIntent(state, 'other-creator', browser)).toBeUndefined();
-  expect(selectFullPresentationIntent({ ...state, connected: false }, 'creator-account', browser)).toBeUndefined();
+  expect(selectFullPresentationIntent({ ...state, connected: false }, 'creator-account', browser)).toEqual(intent);
+  expect(selectFullPresentationIntent({ ...state, connected: false, error: 'session_unavailable' }, 'creator-account', browser)).toBeUndefined();
   expect(selectFullPresentationIntent(state, 'creator-account', { ...browser, legal_review_required: true })).toBeUndefined();
   expect(selectFullPresentationIntent(state, 'creator-account', { ...browser, full_intent: { ...intent, journey_id: 'other' } })).toBeUndefined();
   expect(selectFullPresentationIntent(state, 'creator-account', { ...browser, capture: 'off' })).toBeUndefined();

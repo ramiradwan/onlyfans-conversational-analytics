@@ -71,6 +71,12 @@ it('refreshes after reconnect even when the canonical revision is unchanged', as
   store.getState().actions.deactivate();
 });
 
+const signIn = (source: ReturnType<typeof createBridgeTransportStore>, account: string) => {
+  source.bindAccount(account);
+  source.acceptSession({ creator_account_id: account, binding: 'scope', connection_id: 'one',
+    bridge_session_id: 'reader', negotiated_protocol_version: '2', server_version: '1' });
+};
+
 function publications(source: ReturnType<typeof createBridgeTransportStore>) {
   const account = source.getState().creatorAccountId!;
   let graph = 0, report = 0;
@@ -117,7 +123,7 @@ it('reloads saved analytics on publication with no conversation revision change 
 it('retires old publication callbacks and reads on disconnect before reopening for the current account', async () => {
   vi.useFakeTimers();
   const source = createBridgeTransportStore();
-  source.bindAccount('creator-1'); source.setConnection('connected');
+  signIn(source, 'creator-1');
   const old = publications(source).metrics;
   const pending = deferred<AnalyticsUpdateDocument>();
   const fetchUpdate = vi.fn().mockResolvedValueOnce(analyticsUpdateFixture()).mockReturnValueOnce(pending.promise)
@@ -126,21 +132,24 @@ it('retires old publication callbacks and reads on disconnect before reopening f
   await store.getState().actions.activate();
   old(); await vi.advanceTimersByTimeAsync(0);
   expect(fetchUpdate).toHaveBeenCalledTimes(2);
-  source.setConnection('disconnected');
+  source.markDisconnected(true);
   expect(fetchUpdate.mock.calls[1][0].signal.aborted).toBe(true);
-  source.bindAccount('creator-2'); source.setConnection('connected');
+  expect(store.getState().state.data).not.toBeNull();
+  source.bindAccount('creator-2');
+  expect(store.getState().state.data).toBeNull();
+  signIn(source, 'creator-2');
   old(); pending.resolve(analyticsUpdateFixture());
   await vi.advanceTimersByTimeAsync(10);
-  expect(fetchUpdate).toHaveBeenCalledTimes(2);
-  publications(source).metrics(); await vi.advanceTimersByTimeAsync(0);
   expect(fetchUpdate).toHaveBeenCalledTimes(3);
+  publications(source).metrics(); await vi.advanceTimersByTimeAsync(0);
+  expect(fetchUpdate).toHaveBeenCalledTimes(4);
   store.getState().actions.deactivate();
 });
 
 it('coalesces report notices independently and rejects a late response from a closed session', async () => {
   vi.useFakeTimers();
   const source = createBridgeTransportStore();
-  source.bindAccount('creator-1'); source.setConnection('connected');
+  signIn(source, 'creator-1');
   const report = publications(source).findings;
   const pending = deferred<typeof identity>();
   const late = deferred<typeof identity>();
@@ -157,10 +166,12 @@ it('coalesces report notices independently and rejects a late response from a cl
   expect(fetchUpdate).toHaveBeenCalledOnce();
   expect(store.getState().publication).toEqual(identity);
   report();
-  source.setConnection('disconnected');
+  source.markDisconnected(true);
   expect(readPublication.mock.calls[2][1].aborted).toBe(true);
+  expect(store.getState().publication).toEqual(identity);
+  source.bindAccount('creator-2');
   expect(store.getState().publication).toBeNull();
-  source.bindAccount('creator-2'); source.setConnection('connected');
+  signIn(source, 'creator-2');
   late.resolve(identity); report();
   await vi.advanceTimersByTimeAsync(0);
   expect(readPublication).toHaveBeenCalledTimes(4);

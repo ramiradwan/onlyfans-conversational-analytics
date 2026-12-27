@@ -1,7 +1,7 @@
 import { createStore } from 'zustand';
 import { ResultRead } from './resultRead';
 
-import type { BridgeTransportState } from './transportStore';
+import { isLive, type BridgeTransportState } from './transportStore';
 import { createFindingsClient, FindingsClientError, type FindingsClient } from '../analytics/findingsClient';
 import { FindingsContractError } from '../analytics/findingsContract';
 import { findingsSnapshot, type FindingsCategoryFilter, type FindingsDirection, type FindingsRequest, type FindingsResponse } from '../analytics/findingsContract';
@@ -11,7 +11,7 @@ import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvide
 import { contextFailure, quoteFailure } from '../services/questionApi';
 import { onResultsRemoved, readiness, resultVersion } from '../services/startupReadiness';
 
-type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'publications' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
+type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'readModelState'>;
 export interface FindingsState {
   status: 'unavailable' | 'loading' | 'ready' | 'building' | 'stale' | 'error';
   binding: string;
@@ -69,8 +69,6 @@ export function createFindingsStore(api?: FindingsClient, options: {
   const view = options.view === undefined ? (api ? null : 'grouped') : options.view;
   const store = createStore<FindingsState>(() => ({ ...initial }));
   let sessionId: string | undefined;
-  let revision: number | undefined;
-  let held = false;
   let contextKey = '';
   let account: string | null = null;
   let selected: FindingsRequest | null = null;
@@ -227,30 +225,22 @@ export function createFindingsStore(api?: FindingsClient, options: {
     category: FindingsCategoryFilter | null = null, publicationPending = false) {
     stopRenewal ??= onResultsRemoved('findings', renew);
     if (resumeOffset !== null && next.creatorAccountId === account) {
-      if (readiness()?.findings === 'starting' || publicationPending || next.reconnectGrace && !next.session) return;
+      if (readiness()?.findings === 'starting' || publicationPending || !isLive(next)) return;
       if (!baseline) resumeOffset = null;
     }
     const binding = findingsBinding(baseline, direction, category);
 
-    const previousSession = sessionId;
     const nextSession = next.session?.bridge_session_id;
-    if (next.reconnectGrace && !next.protocolError?.fatal && next.creatorAccountId === account
-      && (!next.session || nextSession === sessionId) && store.getState().binding === binding && selected) {
-      held = true;
-      return;
-    }
-    const changed = held && !next.publications && revision !== next.projection.canonical_revision;
-    held = false;
-    revision = next.projection.canonical_revision;
+    const sameOwner = next.creatorAccountId === account && nextSession === sessionId;
+    // Results that were opened stay open over a lost connection.
+    const open = Boolean(baseline && next.creatorAccountId && (isLive(next) || sameOwner && selected));
     sessionId = nextSession;
-    const key = JSON.stringify([next.creatorAccountId, nextSession,
-      next.connection, next.readModelState]);
-    if (!changed && key === contextKey && store.getState().binding === binding) return;
+    const key = JSON.stringify([next.creatorAccountId, nextSession, open]);
+    if (key === contextKey && store.getState().binding === binding) return;
     const nextBaseline = JSON.stringify([baseline, next.creatorAccountId, nextSession]);
     const old = store.getState();
     const prior = old.result ?? old.retained;
-    const sameOwner = next.creatorAccountId === account && nextSession === previousSession;
-    const sameScope = !changed && baseline && selected && sameOwner
+    const sameScope = baseline && selected && sameOwner
       && baseline.profile_sha256 === selected.baseline.profile_sha256
       && JSON.stringify(baseline.requested_window) === JSON.stringify(selected.baseline.requested_window);
     const accept = Boolean(sameScope && !prior && direction === selected?.direction
@@ -263,7 +253,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
     if (nextBaseline !== baselineKey) { navigationPin = null; plain = false; }
     baselineKey = nextBaseline;
     snapshot = null; contextKey = key; account = next.creatorAccountId;
-    selected = !changed && baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
+    selected = open && baseline
       ? { baseline, direction, evidence_offset: 0, evidence_limit: MESSAGES_PER_PAGE, conversation_ref: null,
         conversation_offset: 0, conversation_limit: 50, category_filter: category ? { ...category } : null } : null;
     const established = presentation.setOwner(account, nextSession ?? null);
@@ -309,7 +299,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
   }
   function closeSource() { if (!reading) abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   function reload() { navigationPin = null; plain = false; snapshot = null; return read(); }
-  function dispose() { stopRenewal?.(); stopRenewal = undefined; resumeOffset = null; held = false; invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
+  function dispose() { stopRenewal?.(); stopRenewal = undefined; resumeOffset = null; invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
   return { ...store, view, actions: { setContext, read, retryPage, reload, invalidate, openSource, showContext, closeSource, dispose } };
 }
 export type FindingsStore = ReturnType<typeof createFindingsStore>;

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 
-import { bridgeTransportStore, type BridgeTransportStore } from '../store/transportStore';
+import { bridgeTransportStore, isAway, type BridgeTransportStore } from '../store/transportStore';
 
 export function limitPassiveRead(request: AbortController, expired: () => void) {
   const timer = setTimeout(() => { request.abort(); expired(); }, 8000);
@@ -21,11 +21,14 @@ export function useCommittedRead(source: object, read: Read, failed: () => void)
 
 type State = ReturnType<typeof bridgeTransportStore.getState>;
 export interface Checkpoints {
-  getState(): Pick<State, 'session' | 'connection' | 'bindingRevision'> & Partial<Pick<State, 'companion' | 'creatorAccountId' | 'reconnectGrace' | 'storage'>>;
+  getState(): Pick<State, 'session' | 'connection' | 'bindingRevision'> & Partial<Pick<State, 'companion' | 'creatorAccountId' | 'storage'>>;
   subscribe(listener: () => void): () => void;
 }
 
-/** With `checkpoints`, this follows the state of text analysis, else the saved pairing. The message after a failure repeats the read. */
+/**
+ * With `checkpoints`, this follows the state of text analysis, else the saved pairing. The message after a failure repeats the read.
+ * A lost connection ends the read, and it starts again when the program is back.
+ */
 export function createCommittedRead(read: Read, failed: () => void, checkpoints?: Checkpoints) {
   const transport = checkpoints ?? bridgeTransportStore;
   const headOf = ({ storage, companion }: ReturnType<Checkpoints['getState']>) => checkpoints ? storage && { message: storage, revision: storage.text_analysis }
@@ -36,7 +39,7 @@ export function createCommittedRead(read: Read, failed: () => void, checkpoints?
   let applied: number | string | undefined;
   let state: ReturnType<Checkpoints['getState']> = transport.getState();
   const drain = async () => {
-    if (!mounted || blocked || flight || !dirty) return;
+    if (!mounted || blocked || flight || !dirty || isAway(state)) return;
     dirty = false;
     const request = flight = new AbortController();
     const target = headOf(state)?.revision;
@@ -65,8 +68,12 @@ export function createCommittedRead(read: Read, failed: () => void, checkpoints?
   const observe = () => {
     const previous = state;
     state = transport.getState();
+    if (isAway(state)) {
+      if (flight) { dirty = true; stop(); }
+      return;
+    }
     if (previous.session !== state.session || previous.bindingRevision !== state.bindingRevision) {
-      const interrupted = flight && !previous.session && state.session?.binding;
+      const interrupted = (flight || dirty) && state.session?.binding;
       applied = undefined;
       stop();
       if (state.session && (checkpoints ? state.session.binding && state.bindingRevision !== previous.bindingRevision : state.companion || interrupted)) refresh();
@@ -107,12 +114,12 @@ export function useSettingsRead(store: BridgeTransportStore, key: 'history' | 'v
     let applied = false;
     let active: AbortController | null = null;
     const sync = () => {
-      if (blocked.current) {
+      const current = store.getState();
+      if (blocked.current || isAway(current)) {
         active?.abort();
         applied = false;
         return;
       }
-      const current = store.getState();
       const changed = current.session !== last.session || current.creatorAccountId !== last.creatorAccountId
         || current.storage?.[key] !== last.storage?.[key];
       const repair = current.storage !== last.storage;

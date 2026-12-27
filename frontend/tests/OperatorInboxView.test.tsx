@@ -801,7 +801,7 @@ async function reviewedSubjectsFixture() {
   };
   const store = createBridgeTransportStore();
   store.bindAccount(ACCOUNT_ID);
-  store.acceptSession({ creator_account_id: ACCOUNT_ID, connection_id: 'sample',
+  store.acceptSession({ creator_account_id: ACCOUNT_ID, binding: 'scope', connection_id: 'sample',
     bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' });
   store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null)]));
   const refresh = vi.spyOn(analyticsStoreActions, 'refreshFindings').mockResolvedValue(undefined);
@@ -2031,10 +2031,10 @@ async function removalFixture() {
   let analytics: 'ready' | 'starting' = 'ready';
   let known: Removals = { removals: 0, removed_since: 0, removed: {} };
   // The Summary starts again after a removal. Without names, the removed messages can be of every conversation.
-  const report = (findings: 'ready' | 'starting', removed?: Record<string, number>, markers?: { metrics: string; findings: string }) => act(() => {
+  const report = (findings: 'ready' | 'starting', removed?: Record<string, number>) => act(() => {
     if (removed) known = { removals: Math.max(...Object.values(removed)), removed_since: 0, removed };
     else if (findings === 'starting') known = { removals: known.removals! + 1, removed_since: known.removals! + 1 };
-    acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics, ...known }, markers);
+    acceptReadiness({ binding: 'scope', inbox: 'ready', findings, analytics, ...known });
     f.analyticsStore.setState(findings === 'ready' ? { publication: f.publication, publicationStatus: 'available' }
       : { publication: null, publicationStatus: 'renewing' });
   });
@@ -2162,22 +2162,21 @@ it('clears an open subject for every later removal of this fan and for no repeat
 });
 
 it.each([
-  ['the same markers', true, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('ready', undefined, { metrics: '1', findings: '1' })],
-  ['changed markers', false, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('ready', undefined, { metrics: '1', findings: '2' })],
-  ['no markers', false, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('ready')],
-  ['a removal that names another fan', false, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('starting', { bob: 1 })],
-  ['the same markers after a removal that names another fan', false,
-    (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('ready', { bob: 1 }, { metrics: '1', findings: '1' })],
-])('after a lost connection, %s keep an open subject: %s', async (_case, kept, frame) => {
+  ['no removal', true, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('ready')],
+  ['a removal that names another fan', true, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('starting', { bob: 1 })],
+  ['a removal that names this fan', false, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('ready', { alice: 1 })],
+  ['a removal that names nobody', false, (f: Awaited<ReturnType<typeof removalFixture>>) => f.report('starting')],
+])('after a lost connection, %s keeps an open subject: %s', async (_case, kept, frame) => {
   const f = await removalFixture();
   try {
-    act(() => connectionLost({ metrics: '1', findings: '1' }));
     const shown = document.body.innerHTML;
+    act(() => connectionLost());
+    expect(document.body.innerHTML).toBe(shown);
     frame(f);
     if (kept) expect(document.body.innerHTML).toBe(shown);
     else {
       f.gone();
-      f.report('ready', undefined, { metrics: '1', findings: '2' });
+      f.report('ready');
       await f.back();
     }
     expect(f.read).toHaveBeenCalledTimes(kept ? 1 : 2);

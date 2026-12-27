@@ -226,7 +226,8 @@ it('shows nothing from before a removal when the messages cannot be read', async
     await advance(250);
   }
   expect(readable(/^Messages couldn’t load.$/)).toBe(1);
-  expect(readable(/^Message history is unavailable.$/)).toBe(1);
+  // The line in place of the messages is the only one that says so.
+  expect(readable(/history is unavailable/)).toBe(0);
   failing = false;
   fireEvent.click(row('Try again'));
   await advance(1100);

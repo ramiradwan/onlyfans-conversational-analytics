@@ -276,6 +276,24 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
   });
 
+  it.each([['No messages to show yet', [0, 0, 0, 0]], ['Connected', [1, 1, 1, 0]]] as const)('keeps the records and hides the live status while the program is away (%s)', async (text, counts) => {
+    const data = { ...snapshot({ analyticsView: analytics([...counts]) }), conversations: [] };
+    const store = readyStore(data);
+    const agent = { ...store.getState().agent!, browser: COLLECTION_ON };
+    store.acceptSession({ creator_account_id: ACCOUNT_ID, binding: 'scope', connection_id: 'connection', bridge_session_id: 'page',
+      negotiated_protocol_version: '2', server_version: 'test' });
+    store.applySnapshot(data);
+    store.setAgent(agent);
+    await renderDashboard(store);
+    const [shown, before] = [screen.getByText(text), document.body.textContent];
+    act(() => { store.markDisconnected(); store.setConnection('reconnecting'); });
+    const kept = before!.replace('Connected', '');
+    expect(shown.isConnected).toBe(text !== 'Connected');
+    expect(document.body.textContent).toBe(kept);
+    act(() => store.setConnection('connecting'));
+    expect(document.body.textContent).toBe(kept);
+  });
+
   it.each(['canary', 'later source', 'missing proof', 'expired'])('withholds a complete zero during %s', async reason => {
     const data = snapshot({ analyticsView: analytics([0, 0, 0, 0]) });
     data.conversations = [];

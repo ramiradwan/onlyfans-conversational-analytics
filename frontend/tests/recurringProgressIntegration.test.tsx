@@ -48,13 +48,14 @@ beforeEach(() => {
   vi.stubGlobal('crypto', webcrypto);
   watches = new Map();
   const store = createBridgeTransportStore();
-  const original = { socket: websocketService['socket'], store: websocketService['store'] };
+  const original = { socket: websocketService['socket'], store: websocketService['store'], session: null };
   reportReply = async () => Response.json(progress);
   modelReply = new Promise(() => {});
   bindSamples = account => {
     store.bindAccount(account);
     store.acceptSession({ creator_account_id: account, connection_id: crypto.randomUUID(),
       bridge_session_id: crypto.randomUUID(), negotiated_protocol_version: '2', server_version: 'example', binding: 'owner' });
+    Object.assign(websocketService, { session: store.getState().session });
   };
   bindSamples(findingsAccount);
   const socket = {

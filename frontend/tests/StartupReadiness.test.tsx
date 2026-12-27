@@ -281,11 +281,11 @@ it('refuses a page from an earlier start of the service before it reads any stat
   vi.stubGlobal('WebSocket', program.WebSocket);
   await open();
   await advance(30_000);
-  expect(bridgeTransportStore.getState().protocolError).toMatchObject({ code: 'unauthorized', fatal: true });
-  expect(bridgeTransportStore.getState().session).toBeNull();
+  expect(bridgeTransportStore.getState()).toMatchObject({ protocolError: null, session: null, conversations: [] });
   expect(snapshot()?.inbox).not.toBe('ready');
   expect(program.sockets).toHaveLength(1);
-  // It asks once whether its cookie has a session with the new start, which gives it a new page.
+  // It asks once whether its cookie has a session with the new start, which gives it a new page. This one has none.
+  expect(screen.getByText('You were signed out.')).toBeTruthy();
   expect(request.mock.calls.map(([path, init]) => [path, init?.method])
     .filter(([path]) => String(path).includes('readiness'))).toEqual([['/api/v1/startup/readiness', 'HEAD']]);
   // A frame for another binding is dropped whole, with or without steps.
@@ -715,15 +715,20 @@ it.each(['report_expired', 'report_waiting_for_capture'])('removes the saved rep
   } finally { off(); }
 });
 
-it('takes the analytics away when the program can’t say after a reconnect whether they are still true', async () => {
+it('keeps the analytics when the program can’t say after a reconnect whether they are still true, and reads them again once it can', async () => {
   const workspace = await readyWorkspace();
   const old = analyticsStore.getState();
   act(() => program.drop());
   await advance(150);
   workspace.connect();
   workspace.publish(undefined, 2, 'ready');
-  expect(analyticsStore.getState().state.data).toBeNull();
+  expect(analyticsStore.getState().state.data).toBe(old.state.data);
   expect(analyticsStore.getState().publication).toBe(old.publication);
+  workspace.publish('a', 2, 'ready');
+  expect(analyticsStore.getState().state.data).toBe(old.state.data);
+  await advance(1200);
+  expect(analyticsStore.getState().state.data).toBeTruthy();
+  expect(analyticsStore.getState().state.data).not.toBe(old.state.data);
 });
 
 it.each(['equal', 'metrics', 'findings'])('compares reconnect markers once (%s)', async kind => {
@@ -736,10 +741,11 @@ it.each(['equal', 'metrics', 'findings'])('compares reconnect markers once (%s)'
   expect(analyticsStore.getState().state.data).toBe(old.state.data);
   expect(analyticsStore.getState().publication).toBe(old.publication);
   workspace.publish(kind === 'metrics' ? 'b' : 'a', kind === 'findings' ? 3 : 2, 'ready', 4);
-  expect(analyticsStore.getState().state.data).toBe(kind === 'metrics' ? null : old.state.data);
-  expect(analyticsStore.getState().publication).toBe(kind === 'findings' ? null : old.publication);
+  expect(analyticsStore.getState().state.data).toBe(old.state.data);
+  expect(analyticsStore.getState().publication).toBe(old.publication);
   await advance(1200);
   expect(analyticsStore.getState().state.data).toBeTruthy();
+  if (kind === 'metrics') expect(analyticsStore.getState().state.data).not.toBe(old.state.data);
   if (kind !== 'metrics') expect(analyticsStore.getState().state).toBe(old.state);
   if (kind !== 'findings') expect(analyticsStore.getState().publication).toBe(old.publication);
   expect(analyticsStore.getState().publication?.publication_revision).toBe(kind === 'findings' ? 3 : 2);

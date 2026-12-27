@@ -21,6 +21,7 @@ const repeatedTimers = {
   "CompanionPairingControls.tsx PairingAttemptControls": "Counts seconds down on the screen.",
   "ConversationSubjectsPane.tsx checkExpiry": "Waits for an expiry that can be further away than one timer reaches.",
   "transportStore.ts publish": "Waits for the expiry of the live state.",
+  "transportStore.ts checkEnd": "Waits for the end of the sign-in, which can be further away than one timer reaches.",
   "connectionGrace.ts finish": "Waits for the rest of a deadline that moved.",
   "startupReadiness.ts nameSteps": "Waits until the next line may be shown.",
   "saved-data-entry.js again": "Asks again after a failure, each time later.",

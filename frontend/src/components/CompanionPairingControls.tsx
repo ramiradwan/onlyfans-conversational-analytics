@@ -19,13 +19,13 @@ import { OnboardingStatus } from './ui/OnboardingCard';
 import { ReservedRegion } from './ui/ReservedRegion';
 import { StartupStatus } from './ui/StartupStatus';
 import { useCommittedRead } from '../hooks/useCommittedRead';
+import { useInterrupted } from '../hooks/useInterrupted';
 import { usePermissions } from '../hooks/usePermissions';
 import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
-import { desktopInteractionFailure, desktopOnboardingApi, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
+import { answered, desktopInteractionFailure, desktopOnboardingApi, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import { InboxCommandRefused } from '../services/startupReadiness';
 import { bridgeTransportStore } from '../store/transportStore';
 import { componentTokens } from '../theme';
-import { messagesCurrent } from '../utils/dataReadiness';
 import {
   EXTENSION_LABELS,
   extensionConnection,
@@ -67,6 +67,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [codesMatch, setCodesMatch] = useState(false);
+  const interrupted = useInterrupted();
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
   const [manualRecovery, setManualRecovery] = useState(false);
   const [openingWindow, setOpeningWindow] = useState(false);
@@ -92,12 +93,8 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
   const desktopAccount = desktop.snapshot?.creator_label?.creator_id ?? desktop.snapshot?.analysis_readiness.creator_account_id;
   const pairingFeedback = desktopAccount == null || desktopAccount === creatorAccountId
     ? selectBrowserFeedback(desktop, pairingOperation?.operation_id) : null;
-  const canStart = desktop.connected && (pendingPairing || desktop.snapshot?.allowed_actions.includes('browser.pair'));
-  const browser = useSyncExternalStore(
-    bridgeTransportStore.subscribe,
-    () => bridgeTransportStore.getState().connection === 'connected' ? bridgeTransportStore.getState().agent?.browser ?? null : null,
-    () => bridgeTransportStore.getState().connection === 'connected' ? bridgeTransportStore.getState().agent?.browser ?? null : null,
-  );
+  const canStart = answered(desktop) && (pendingPairing || desktop.snapshot?.allowed_actions.includes('browser.pair'));
+  const browser = useSyncExternalStore(bridgeTransportStore.subscribe, () => bridgeTransportStore.getState().agent?.browser ?? null);
 
   useEffect(() => () => {
     epoch.current += 1;
@@ -215,7 +212,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
   const active = status !== null && !terminal(status);
   const awaiting = active && status.state === 'awaiting_confirmation';
   const starting = active || openingWindow || pendingPairing || opening;
-  const currentMessages = useSyncExternalStore(bridgeTransportStore.subscribe, () => messagesCurrent(bridgeTransportStore.getState()));
+  const currentMessages = useSyncExternalStore(bridgeTransportStore.subscribe, () => bridgeTransportStore.getState().messagesVerified);
   const connected = Boolean(connectedCount);
 
   useEffect(() => {
@@ -267,7 +264,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
     setFailed(false);
     setManualRecovery(true);
   };
-  const optionsAction = (leading = false) => <Button aria-label={status?.state === 'expired' ? 'Connect again' : 'Connection options'} onClick={openOptions}
+  const optionsAction = (leading = false) => <Button aria-label={status?.state === 'expired' ? 'Connect again' : 'Connection options'} disabled={interrupted} onClick={openOptions}
     // Leading the row, the label rather than the button padding lines up with the text column.
     sx={leading ? { marginInlineStart: `-${componentTokens.MuiButton.textInset.medium}px` } : undefined}>{status?.state === 'expired' ? 'Connect again' : 'Options'}</Button>;
   useEffect(() => {
@@ -298,7 +295,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
       <AdmittedPairings
         api={api}
         browserApi={browserApi}
-        connection={connection}
+        connection={appConnected ? connection : null}
         creatorAccountId={creatorAccountId}
         onBrowserFeedback={setBrowserFeedback}
         onFeedback={setListFeedback}
@@ -309,7 +306,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
           <Stack data-pairing-actions direction="row" spacing={1} useFlexGap
             sx={{ flexWrap: 'wrap', alignItems: 'flex-start', pt: 1,
               '& > button': { maxWidth: '100%', overflowWrap: 'anywhere' } }}>
-            {canStart && <Button size="small" disabled={opening || manualRecovery} onClick={() => void connect()}
+            {canStart && <Button size="small" disabled={opening || manualRecovery || interrupted || !desktop.connected} onClick={() => void connect()}
               variant={connected && !entryError ? 'text' : 'contained'}
               startIcon={connected && !entryError ? <AddOutlined /> : undefined}
               // The icon, not the button padding, lines up with the text column.
@@ -336,7 +333,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
         </DialogActions>
       </Dialog>
       <Dialog open={manualRecovery} onClose={() => {
-        if (active && !busy && !elapsed) void run('cancel');
+        if (active && !busy && !elapsed && !interrupted) void run('cancel');
         else if (!busy) setManualRecovery(false);
       }} aria-labelledby="pairing-options-title" fullWidth maxWidth="sm" scroll={narrowDialog ? 'body' : 'paper'}
         slotProps={{ container: { sx: { alignItems: 'flex-start' } },
@@ -378,16 +375,16 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
           )}
         </DialogContent>
         <DialogActions sx={{ flexWrap: 'wrap', gap: 0.5, '& > button': { px: { xs: 0.5, sm: 2 }, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' } }} disableSpacing>
-          <Button disabled={busy || (active && elapsed)} onClick={() => active ? void run('cancel') : setManualRecovery(false)}>
+          <Button disabled={busy || (active && (elapsed || interrupted))} onClick={() => active ? void run('cancel') : setManualRecovery(false)}>
             {active ? 'Cancel' : 'Close'}
           </Button>
           {awaiting && <>
-            <Button disabled={busy || failed || elapsed} onClick={() => void run('decline')}>Codes don’t match</Button>
-            <Button disabled={busy || failed || elapsed || !codesMatch} onClick={() => void run('confirm')} variant="contained">
+            <Button disabled={busy || failed || elapsed || interrupted} onClick={() => void run('decline')}>Codes don’t match</Button>
+            <Button disabled={busy || failed || elapsed || interrupted || !codesMatch} onClick={() => void run('confirm')} variant="contained">
               Confirm connection
             </Button>
           </>}
-          {!active && !openingWindow && !failed && <Button disabled={busy || !desktop.connected}
+          {!active && !openingWindow && !failed && <Button disabled={busy || interrupted || !desktop.connected}
             onClick={() => { setEntryError(null); void run('open'); }}>
             Compare connection codes
           </Button>}
@@ -403,7 +400,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
 function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBrowserFeedback, onFeedback, onMenu }: {
   api: CompanionPairingApi;
   browserApi: BrowserControlApi;
-  connection: ExtensionConnection;
+  connection: ExtensionConnection | null;
   creatorAccountId: string;
   onBrowserFeedback: (text: string | null) => void;
   onFeedback: (feedback: PairingListFeedback | null) => void;
@@ -415,15 +412,12 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBro
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<CompanionPairingStatus | null>(null);
   const [checked, setChecked] = useState(false);
+  const interrupted = useInterrupted();
   const operation = useRef<AbortController | null>(null);
   const { isCreator } = usePermissions();
   const [unavailable, setUnavailable] = useState(false);
   useEffect(() => () => onFeedback(null), [onFeedback]);
-  const browser = useSyncExternalStore(
-    bridgeTransportStore.subscribe,
-    () => bridgeTransportStore.getState().connection === 'connected' ? bridgeTransportStore.getState().agent?.browser ?? null : null,
-    () => bridgeTransportStore.getState().connection === 'connected' ? bridgeTransportStore.getState().agent?.browser ?? null : null,
-  );
+  const browser = useSyncExternalStore(bridgeTransportStore.subscribe, () => bridgeTransportStore.getState().agent?.browser ?? null);
   useRevealHold(!checked);
   const list = useCommittedRead(api, async signal => {
     setBusy(true);
@@ -467,10 +461,10 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBro
     onMenu(pins.length === 0 ? null : pins.map((pin, index) => ({
       label: pins.length === 1 ? 'Disconnect browser extension' : `Disconnect linked extension ${index + 1}`,
       destructive: true,
-      disabled: busy,
+      disabled: busy || interrupted,
       onSelect: () => setConfirming(pin),
     })));
-  }, [busy, onMenu, pins]);
+  }, [busy, interrupted, onMenu, pins]);
   useEffect(() => () => onMenu(null), [onMenu]);
   return (
     <>
@@ -495,6 +489,7 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBro
           <Button onClick={() => setConfirming(null)}>Cancel</Button>
           <Button
             color="error"
+            disabled={interrupted}
             onClick={() => { if (confirming) void revoke(confirming); }}
             variant="contained"
           >
@@ -533,7 +528,7 @@ export function CompanionPairingControls({ api = companionPairingApi, browserApi
           appConnected={connection === 'connected'}
           browserApi={browserApi}
           onboarding={onboarding}
-          connection={extensionConnection(connection === 'connected' && agent?.creator_account_id === creatorAccountId ? agent : null)}
+          connection={extensionConnection(agent?.creator_account_id === creatorAccountId ? agent : null)}
           creatorAccountId={creatorAccountId}
           embedded={embedded}
         />

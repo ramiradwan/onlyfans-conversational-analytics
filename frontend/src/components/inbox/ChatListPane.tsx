@@ -29,6 +29,7 @@ import {
   type ConversationFilter,
 } from './inboxModel';
 import { PaneHeader } from './PaneHeader';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { useOutdated, useStartupMessage } from '../../hooks/useStartupMessage';
 import type { ConversationRecord, InboxResult, StateSnapshotPayload } from '../../protocol';
 import { currentBinding } from '../../services/startupReadiness';
@@ -87,6 +88,8 @@ const ConversationItem = styled(ListItemButton)(({ theme }) => ({
   minHeight: theme.spacing(9),
   padding: theme.spacing(1.5, 2),
   position: 'relative',
+  // A chat that cannot be opened still has a readable message.
+  '&.Mui-disabled': { opacity: 1 },
   '&.Mui-selected .MuiAvatar-root': {
     backgroundColor: theme.vars.palette.background.paper,
   },
@@ -131,6 +134,7 @@ interface ChatListPaneProps {
   /** The number of removals before the conversations were read. */
   removals?: number;
   isLoading: boolean;
+  canSelectConversation?(conversationId: string): boolean;
   onSelectConversation(conversationId: string): void;
   selectedConversationId: string | null;
 }
@@ -141,6 +145,7 @@ export function ChatListPane({
   conversations,
   removals,
   isLoading,
+  canSelectConversation,
   onSelectConversation,
   selectedConversationId,
 }: ChatListPaneProps) {
@@ -155,6 +160,8 @@ export function ChatListPane({
   );
   const startup = useStartupMessage('inbox');
   const hideCounts = Boolean(startup);
+  // The program answers every search. The whole list is still here without it.
+  const interrupted = useInterrupted();
   const hasActiveFilters = query.trim().length > 0 || filter !== 'all';
   const remote = Boolean(currentBinding() && hasActiveFilters);
   const { session, dataRevision } = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
@@ -246,6 +253,7 @@ export function ChatListPane({
             <SearchRoundedIcon sx={{ fontSize: 18, flexShrink: 0 }} aria-hidden="true" />
             <InputBase
               value={query}
+              disabled={interrupted}
               onChange={(event) => { setPages([]); setQuery(event.target.value); }}
               placeholder="Search fans or messages"
               inputProps={{ 'aria-label': 'Search conversations' }}
@@ -263,6 +271,7 @@ export function ChatListPane({
               <IconButton
                 size="small"
                 aria-label="Clear search"
+                disabled={interrupted && filter !== 'all'}
                 onClick={() => { setPages([]); setQuery(''); }}
                 sx={{ p: 0.25 }}
               >
@@ -286,10 +295,10 @@ export function ChatListPane({
               },
             }}
           >
-            <ToggleButton value="all">
+            <ToggleButton value="all" disabled={interrupted && query.length > 0}>
               All<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({total})</span>
             </ToggleButton>
-            <ToggleButton value="unread">
+            <ToggleButton value="unread" disabled={interrupted}>
               Unread<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({unreadTotal || (verified ? 0 : '—')})</span>
             </ToggleButton>
           </ToggleButtonGroup>
@@ -351,6 +360,7 @@ export function ChatListPane({
               const lastMessage = conversationLatestMessage(conversation);
               const title = getConversationTitle(conversation);
               const selected = selectedConversationId === conversation.conversation_id;
+              const disabled = canSelectConversation && !canSelectConversation(conversation.conversation_id);
               const outdated = isOutdated(conversation.conversation_id);
               const lastActivity = conversation.last_message_at ?? lastMessage?.sent_at ?? null;
               const unreadLabel =
@@ -361,10 +371,11 @@ export function ChatListPane({
               return (
                 <ListItem key={conversation.conversation_id} disablePadding sx={outdated ? heldText : undefined}>
                   <ConversationItem
+                    disabled={disabled}
                     selected={selected}
                     aria-current={selected ? 'true' : undefined}
                     aria-label={startup ?? (outdated ? result ? 'Searching…' : 'Loading messages…' : 'Conversation with ' + title + ', ' + unreadLabel)}
-                    onClick={() => onSelectConversation(conversation.conversation_id)}
+                    onClick={disabled ? undefined : () => onSelectConversation(conversation.conversation_id)}
                   >
                     <ListItemAvatar>
                       <Badge
@@ -426,12 +437,12 @@ export function ChatListPane({
               );
             })}
             {!remote && inbox && (inbox.previous || inbox.next) && <ListItem>
-              <Button aria-label="Previous conversations" disabled={!inbox.previous} onClick={() => move(inbox.previous!)}>Previous</Button>
-              <Button aria-label="Next conversations" disabled={!inbox.next} onClick={() => move(inbox.next!)}>Next</Button>
+              <Button aria-label="Previous conversations" disabled={interrupted || !inbox.previous} onClick={() => move(inbox.previous!)}>Previous</Button>
+              <Button aria-label="Next conversations" disabled={interrupted || !inbox.next} onClick={() => move(inbox.next!)}>Next</Button>
             </ListItem>}
             {result && (pages.length > 0 || result.more) && <ListItem>
-              <Button disabled={!pages.length} onClick={() => setPages(pages.slice(0, -1))}>Previous results</Button>
-              <Button disabled={!result.more} onClick={() => setPages([...pages, result.items.at(-1)!.conversation_id])}>Next results</Button>
+              <Button disabled={interrupted || !pages.length} onClick={() => setPages(pages.slice(0, -1))}>Previous results</Button>
+              <Button disabled={interrupted || !result.more} onClick={() => setPages([...pages, result.items.at(-1)!.conversation_id])}>Next results</Button>
             </ListItem>}
           </List>
         )}

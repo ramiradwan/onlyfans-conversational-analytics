@@ -5,12 +5,12 @@ import {
   type QuestionCatalog, type QuestionEvidence, type QuestionPlan, type QuestionResult, type SourceEvidence,
 } from '../analytics/questionContract';
 import type { MessagePageResponse, StateChange } from '../protocol';
-import type { BridgeTransportState } from './transportStore';
+import { isLive, type BridgeTransportState } from './transportStore';
 import { createMessageApi, type MessageApi } from '../services/messageApi';
 import { createQuestionApi, QuestionApiError, quoteFailure, type QuestionApi } from '../services/questionApi';
 import { onResultsRemoved, readiness, subscribeReadiness, resultVersion, waitForReady } from '../services/startupReadiness';
 
-type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'dataRevision' | 'viewRevision' | 'publications' | 'reconnectGrace' | 'projection' | 'coverage' | 'connection' | 'readModelState'>;
+type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'dataRevision' | 'viewRevision' | 'publications' | 'projection' | 'coverage' | 'connection' | 'readModelState'>;
 const sourceRevision = (context: Context) => [context.dataRevision ?? context.viewRevision, context.projection.canonical_revision].join('/');
 type Selection = { reference: QuestionEvidence; before?: string | null };
 type SelectedSource = Selection & { checkedRevision: string | null; checking: boolean; due: boolean };
@@ -95,12 +95,9 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     const previous = context;
     const gap = context?.viewRevision != null && next.viewRevision !== null
       && (next.viewRevision > context.viewRevision + 1 || next.viewRevision < context.viewRevision);
-    const reconnected = context?.session?.connection_id !== next.session?.connection_id;
     const sameAccount = context?.creatorAccountId === next.creatorAccountId;
-    const offline = next.connection !== 'connected';
-    const nextSession = next.session?.bridge_session_id ?? (sameAccount && offline ? sessionId : undefined);
+    const nextSession = next.session?.bridge_session_id;
     const sameSession = sameAccount && sessionId === nextSession;
-    if (sameSession && next.reconnectGrace && next.publications) return;
     if (next.publications && (next.publications.metrics !== previous?.publications?.metrics
       || next.publications.findings !== previous?.publications?.findings)) published?.();
     context = next;
@@ -110,7 +107,14 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
       store.setState({ catalog: null });
     }
     const state = store.getState();
-    const reconnecting = offline || next.readModelState !== 'realtime';
+    const reconnecting = !isLive(next);
+    // An answer and its source stay over a lost connection, because the removals are known after it.
+    // A question that is running is asked again.
+    if (reconnecting && next.session?.binding && state.catalog) {
+      if (state.canRun) abort();
+      store.setState({ canRun: false });
+      return;
+    }
     const finished = next.projection.projected_revision > 0 || next.projection.projected_at !== null || state.catalog !== null;
     const canRun = Boolean(next.creatorAccountId && finished && !reconnecting);
     const message = canRun ? null : reconnecting
@@ -122,7 +126,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
       && change.conversation_id === location.conversation_id
       && (change.type === 'conversation.delete' || change.message_id === location.message_id
         || state.thread?.items.some(item => item.message_id === change.message_id)));
-    const hide = selectedSource && (removed || (reconnected ? !next.publications : gap));
+    const hide = selectedSource && (removed || gap && !next.session?.binding);
     if (!hide && sameSession && state.canRun === canRun && (canRun || state.message === message)) {
       if (!canRun || !selectedSource) return;
       const revision = sourceRevision(next);
@@ -139,9 +143,10 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
       selectedSource.checking = false;
       selectedSource.due = false;
     }
+    const kept = canRun && sameSession && state.catalog && !hide;
     store.setState({ canRun, message, status: canRun ? (state.result ? 'ready' : 'idle') : 'unavailable',
-      source: null, thread: null, sourceLoading: Boolean(selectedSource || reopen), threadPhase: null,
-      sourceError: null, retrySource: undefined });
+      ...(!kept && { source: null, thread: null, sourceLoading: Boolean(selectedSource || reopen), threadPhase: null,
+        sourceError: null, retrySource: undefined }) });
     if (canRun && pending) void page(pending.plan, pending.number, true);
     else if (canRun && selectedSource) void checkSource(selectedSource);
     else if (canRun && !state.catalog) void catalog();

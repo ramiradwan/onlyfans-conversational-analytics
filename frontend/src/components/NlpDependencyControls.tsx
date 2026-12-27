@@ -1,14 +1,15 @@
 import ManageSearchOutlined from '@mui/icons-material/ManageSearchOutlined';
 import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Divider, Stack, Typography } from '@mui/material';
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { EngineDependencyControls } from './EngineDependencyControls';
 import { TextAnalysisExecutionControls } from './TextAnalysisExecutionControls';
 import { TextAnalysisReissueControls } from './TextAnalysisReissueControls';
-import { Panel, SectionHeader, SessionHold, useReportedStatus, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
+import { Panel, SectionHeader, useReportedStatus, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
 import { formatFileSize } from '../analytics/formatAnalytics';
 import { StatusLine } from './ui/ReservedRegion';
 import type { EngineAcquisitionApi } from '../api/engineAcquisition';
+import { useInterrupted } from '../hooks/useInterrupted';
 import { usePermissions } from '../hooks/usePermissions';
 import { watchModel } from '../hooks/watchModel';
 import {
@@ -18,7 +19,7 @@ import {
 } from '../services/nlpDependenciesApi';
 import type { TextAnalysisClient } from '../services/textAnalysisClient';
 import type { TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
-import { bridgeTransportStore } from '../store/transportStore';
+import { bridgeTransportStore, isAway } from '../store/transportStore';
 
 interface Props { api?: NlpDependenciesApi & { watch?: typeof watchModel }; engineApi?: EngineAcquisitionApi; client?: TextAnalysisClient; reissueApi?: TextAnalysisReissueApi; creatorAccountId: string | null }
 const DEPENDENCY_STATUS_LABELS = ['Checking…', 'Needs attention', 'Unavailable', 'Ready', 'Downloaded', 'Not installed', 'Downloading', 'Paused'] as const;
@@ -66,7 +67,6 @@ export function NlpDependencyControls({ api = nlpDependenciesApi, engineApi, cli
   onAvailabilityChange?: (available: boolean) => void;
 }) {
   const { isCreator } = usePermissions();
-  const transport = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState, bridgeTransportStore.getState);
   const [apiBinding, setApiBinding] = useState({ api, revision: 0 });
   if (apiBinding.api !== api) setApiBinding({ api, revision: apiBinding.revision + 1 });
   const [attention, setAttention] = useState<ReadonlySet<TextAnalysisPart>>(() => new Set());
@@ -85,39 +85,29 @@ export function NlpDependencyControls({ api = nlpDependenciesApi, engineApi, cli
   useEffect(() => { onAvailabilityChange?.(available); }, [available, onAvailabilityChange]);
   useEffect(() => () => onAvailabilityChange?.(false), [onAvailabilityChange]);
   const account = isCreator ? creatorAccountId : null;
-  const binding = `${creatorAccountId}:${isCreator}:${transport.session?.connection_id ?? ''}:${transport.session?.bridge_session_id ?? ''}`;
-  const dependencyKey = `${binding}:${apiBinding.revision}`;
+  const binding = `${creatorAccountId}:${isCreator}`;
   const [recoveryMenu, setRecoveryMenu] = useState<readonly SectionMenuItem[] | null>(null);
-
-  // A reconnect starts a new dependency session, which reads its status again. Until that read settles the
-  // panel keeps its last settled height, so the parts below it never move.
-  const [settledDependencies, setSettledDependencies] = useState<string | null>(null);
-  const settle = useCallback(() => setSettledDependencies(dependencyKey), [dependencyKey]);
 
   // The view decides visibility. Recovery comes last and shows only while one is under way. It starts from the
   // text analysis menu, because only someone moving from another computer needs it.
   return <Stack spacing={0}>
     <Stack spacing={0} divider={<Divider />}>
       <EngineDependencyControls key={`engine:${binding}`} account={account} api={engineApi} onStatus={reporters.engine} />
-      <SessionHold scope={dependencyKey} identity={`${creatorAccountId}:${isCreator}`} settled={settledDependencies === dependencyKey}>
-        <ModelDownloadControls key={dependencyKey} api={api} account={account} onStatus={reporters.dependencies}
-          onAvailability={setAvailable} onSettled={settle} menu={recoveryMenu} />
-      </SessionHold>
+      <ModelDownloadControls key={`${binding}:${apiBinding.revision}`} api={api} account={account} onStatus={reporters.dependencies}
+        onAvailability={setAvailable} menu={recoveryMenu} />
       <TextAnalysisExecutionControls creatorAccountId={account} client={client} dependenciesApi={api} onStatus={reporters.processing} />
     </Stack>
     <TextAnalysisReissueControls creatorAccountId={account} api={reissueApi} onStatus={reporters.reissue} onMenu={setRecoveryMenu} />
   </Stack>;
 }
 
-export function ModelDownloadControls({ api = nlpDependenciesApi, account, onStatus, onAvailability, onSettled, menu,
+export function ModelDownloadControls({ api = nlpDependenciesApi, account, onStatus, onAvailability, menu,
   preferredProfile, onReadinessChange, onReportProgress }: {
   api?: NlpDependenciesApi & { watch?: typeof watchModel }; account: string | null; onStatus?: (status: SectionStatus | null) => void;
   preferredProfile?: string; onReadinessChange?: (prepared: boolean) => void;
   onReportProgress?: (progress: ReportModelProgress) => void;
   /** True once a read shows that this installation has text analysis configured. */
   onAvailability?: (available: boolean) => void;
-  /** Called once this session's first read has settled. */
-  onSettled?: () => void;
   menu?: readonly SectionMenuItem[] | null;
 }) {
   const [status, setStatus] = useState<NlpDependencyStatus | null>(null);
@@ -127,6 +117,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   const [review, setReview] = useState<{ profile: NlpDependencyProfile; plan: NlpDependencyPlan } | null>(null);
   const [removal, setRemoval] = useState<NlpDependencyProfile | null>(null);
   const session = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState).session;
+  const blocked = useInterrupted() || busy;
   useRevealHold(Boolean(account && !status && !error));
   const lifetime = useRef<AbortController | null>(null);
   const requestVersion = useRef(0);
@@ -146,6 +137,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller;
     requestVersion.current++;
+    setBusy(false);
     const stop = account && (api.watch ?? watchModel)(account, value => {
       setStatus(value);
       setError(false);
@@ -171,7 +163,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
           || !matchesPlan(matching[0], quote)) throw new Error('Profile changed');
         setReview({ profile: matching[0], plan: quote });
       }
-    } catch (cause) { if (active(signal, version)) failRead(cause); }
+    } catch (cause) { if (active(signal, version) && !isAway(bridgeTransportStore.getState())) failRead(cause); }
     finally { if (active(signal, version)) setBusy(false); }
   };
   const unavailable = !account || !status?.configured || readFailure !== null;
@@ -185,14 +177,13 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
       : reportModelProgress(status, preferredProfile));
   }, [onReportProgress, preferredProfile, readFailure, status]);
   useEffect(() => { if (!loading) onReadinessChange?.(ready && !unavailable); }, [loading, onReadinessChange, ready, unavailable]);
-  // Only a completed read decides availability. A reload or a failed read keeps the last answer, so a reconnect
-  // neither hides and shows the section nor hides its failure and any recovery under way.
+  // Only a completed read decides availability. A failed read keeps the last answer, so it hides neither its
+  // failure nor any recovery under way.
   const decided = !account || (status !== null && readFailure === null);
   useEffect(() => {
     if (loading) return;
     if (decided) onAvailability?.(configured);
-    onSettled?.();
-  }, [configured, decided, loading, onAvailability, onSettled]);
+  }, [configured, decided, loading, onAvailability]);
   const feedback = [
     busy ? 'Updating text analysis settings…' : null,
     readFailure === 'authentication' ? 'Sign in again to see your downloads.' : null,
@@ -232,7 +223,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
     const installed = profiles.filter(profile => reportModelProgress(status, profile.profile_sha256).phase === 'installed');
     for (const profile of installed) {
       options.push({ label: installed.length === 1 ? 'Remove download' : 'Remove ' + downloadLabel(profile),
-        destructive: true, disabled: busy, onSelect: () => setRemoval(profile) });
+        destructive: true, disabled: blocked, onSelect: () => setRemoval(profile) });
     }
     const downloads = profiles.flatMap(profile => {
       const op = pendingAcquisition(status, profile.profile_sha256);
@@ -240,7 +231,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
     });
     for (const { profile, op } of downloads) {
       options.push({ label: downloads.length === 1 ? 'Cancel download' : 'Cancel ' + downloadLabel(profile),
-        destructive: true, disabled: busy, onSelect: () => { void run({ action: 'cancel', operation_id: op.id }); } });
+        destructive: true, disabled: blocked, onSelect: () => { void run({ action: 'cancel', operation_id: op.id }); } });
     }
   }
   useReportedStatus(onStatus, headerStatus);
@@ -285,15 +276,15 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
                 <Typography variant="body2" color="text.secondary">{description}</Typography>
               </Box>
               {!unavailable && (phase === 'acquiring' && op
-                ? <Button disabled={busy} onClick={() => void run({ action: 'pause', operation_id: op.id })}>Pause</Button>
+                ? <Button disabled={blocked} onClick={() => void run({ action: 'pause', operation_id: op.id })}>Pause</Button>
                 : phase === 'interrupted' && op && !op.in_flight && !op.retry_scheduled
-                  ? <Button aria-label="Approve download" disabled={busy} onClick={() => void run({ action: 'resume', operation_id: op.id })}>Approve</Button>
+                  ? <Button aria-label="Approve download" disabled={blocked} onClick={() => void run({ action: 'resume', operation_id: op.id })}>Approve</Button>
                 : phase === 'paused' && op ? !op.in_flight && !op.retry_scheduled &&
-                  <Button disabled={busy} onClick={() => void run({ action: 'resume', operation_id: op.id })}>Resume</Button>
-                : phase === 'installed' ? <Button disabled={busy} onClick={() => void run({ action: 'prepare', profile_sha256: profile.profile_sha256 })}>
+                  <Button disabled={blocked} onClick={() => void run({ action: 'resume', operation_id: op.id })}>Resume</Button>
+                : phase === 'installed' ? <Button disabled={blocked} onClick={() => void run({ action: 'prepare', profile_sha256: profile.profile_sha256 })}>
                   {preferredProfile ? 'Set up report' : 'Set up analysis'}</Button>
-                : profile.installed ? <Button color="error" disabled={busy} onClick={() => setRemoval(profile)}>Remove</Button>
-                : phase === 'missing' && <Button disabled={busy} onClick={() => void run({ action: 'plan', profile_id: profile.profile_id, revision: profile.revision }, profile)}>Download</Button>)}
+                : profile.installed ? <Button color="error" disabled={blocked} onClick={() => setRemoval(profile)}>Remove</Button>
+                : phase === 'missing' && <Button disabled={blocked} onClick={() => void run({ action: 'plan', profile_id: profile.profile_id, revision: profile.revision }, profile)}>Download</Button>)}
             </Stack>;
           })}
         </Stack>
@@ -315,11 +306,11 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
             <Typography>After the download, finish setup to use text analysis.</Typography>
           </Stack>}
         </DialogContent>
-        <DialogActions><Button onClick={() => setReview(null)}>Back</Button><Button disabled={busy || unavailable || !reviewMatchesStatus} onClick={() => { if (review && reviewMatchesStatus) void run({ action: 'acquire', profile_id: review.profile.profile_id, revision: review.profile.revision, operation_id: review.plan.operation_id }); }}>Download reviewed files</Button></DialogActions>
+        <DialogActions><Button onClick={() => setReview(null)}>Back</Button><Button disabled={blocked || unavailable || !reviewMatchesStatus} onClick={() => { if (review && reviewMatchesStatus) void run({ action: 'acquire', profile_id: review.profile.profile_id, revision: review.profile.revision, operation_id: review.plan.operation_id }); }}>Download reviewed files</Button></DialogActions>
       </Dialog>
       <Dialog open={removal !== null} onClose={() => setRemoval(null)} aria-labelledby="text-analysis-remove-title">
         <DialogTitle id="text-analysis-remove-title">Remove this download?</DialogTitle>
-        <DialogActions><Button onClick={() => setRemoval(null)}>Keep download</Button><Button disabled={busy || unavailable} onClick={() => { if (removal) void run({ action: 'remove', profile_id: removal.profile_id, revision: removal.revision }); setRemoval(null); }}>Remove download</Button></DialogActions>
+        <DialogActions><Button onClick={() => setRemoval(null)}>Keep download</Button><Button disabled={blocked || unavailable} onClick={() => { if (removal) void run({ action: 'remove', profile_id: removal.profile_id, revision: removal.revision }); setRemoval(null); }}>Remove download</Button></DialogActions>
       </Dialog>
     </Panel>
   );

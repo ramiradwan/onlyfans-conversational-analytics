@@ -6,6 +6,7 @@ import { Panel, SectionHeader, quietNoteSx, useReportedStatus, type SectionStatu
 import { formatFileSize } from '../analytics/formatAnalytics';
 
 import { engineAcquisitionApi, EngineAcquisitionError, type EngineAcquisitionApi, type EngineReview, type EngineSelection, type EngineStatus } from '../api/engineAcquisition';
+import { useInterrupted } from '../hooks/useInterrupted';
 import { watchEngine } from '../hooks/watchEngine';
 
 const ENGINE_STATUS_LABELS = ['Unavailable', 'Needs attention', 'Installed', 'Installing…', 'Checking…', 'Cancelling…', 'Not installed'] as const;
@@ -39,6 +40,7 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
   const quote = reviewed?.context === context ? reviewed.value : null;
   const setQuote = (value: EngineReview | null) => setReviewed(value === null ? null : { context, value });
   const [busy, setBusy] = useState(false);
+  const waiting = useInterrupted() || busy;
   const [error, setError] = useState(false);
   const [fence, setFence] = useState<Fence>(null);
   const uncertainAfter = useRef<string | null>(null);
@@ -157,9 +159,9 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
       </Typography>
       <Stack direction="row">
         {status?.in_flight && !fence && phase !== 'checking'
-          ? <Button size="small" color="error" disabled={busy || status.cancel_requested || !status.operation_id} onClick={() => { void cancel(); }}>Cancel installation</Button>
+          ? <Button size="small" color="error" disabled={waiting || status.cancel_requested || !status.operation_id} onClick={() => { void cancel(); }}>Cancel installation</Button>
           : status && !blocked && !error && phase !== 'installed' &&
-            <Button size="small" variant="contained" disabled={busy} onClick={() => { void review(); }}>{phase === 'failed' ? 'Install again' : 'Install'}</Button>}
+            <Button size="small" variant="contained" disabled={waiting} onClick={() => { void review(); }}>{phase === 'failed' ? 'Install again' : 'Install'}</Button>}
       </Stack>
     </Stack>}
     <Dialog open={matches && quote?.availability === 'available' && quote.explicit_selection === selection} onClose={() => setQuote(null)} aria-labelledby="engine-install-review-title">
@@ -168,7 +170,7 @@ export function EngineDependencyControls({ account, api = engineAcquisitionApi, 
         <Typography variant="body2">Full download size: {formatFileSize(quote.expected_complete_package_bytes)}</Typography>
         <Typography variant="body2">Free space required: {formatFileSize(quote.declared_disk.required_free_space_bytes)}</Typography>
       </Stack>}</DialogContent>
-      <DialogActions><Button size="small" onClick={() => setQuote(null)}>Back</Button><Button size="small" variant="contained" disabled={busy || Boolean(blocked) || quote?.availability !== 'available'} onClick={() => { void start(); }}>Install text analysis</Button></DialogActions>
+      <DialogActions><Button size="small" onClick={() => setQuote(null)}>Back</Button><Button size="small" variant="contained" disabled={waiting || Boolean(blocked) || quote?.availability !== 'available'} onClick={() => { void start(); }}>Install text analysis</Button></DialogActions>
     </Dialog>
   </Panel>;
 }

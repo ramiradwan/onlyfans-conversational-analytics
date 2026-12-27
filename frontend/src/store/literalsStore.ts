@@ -1,7 +1,7 @@
 import { createStore } from 'zustand';
 import { ResultRead } from './resultRead';
 
-import type { BridgeTransportState } from './transportStore';
+import { isLive, type BridgeTransportState } from './transportStore';
 import { FindingsClientError } from '../analytics/findingsClient';
 import type { FindingsCategoryFilter, FindingsDirection } from '../analytics/findingsContract';
 import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
@@ -11,7 +11,7 @@ import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvide
 import { contextFailure, quoteFailure } from '../services/questionApi';
 import { onResultsRemoved, readiness } from '../services/startupReadiness';
 
-type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'projection' | 'publications' | 'readModelState' | 'reconnectGrace' | 'protocolError'>;
+type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'readModelState'>;
 export interface LiteralsState {
   status: 'idle' | 'loading' | 'ready' | 'building' | 'unavailable' | 'error'; binding: string; result: LiteralFindings | null; message: string | null;
   sourceContext: EvidenceContext | null; contextLoading: boolean; contextError: string | null;
@@ -23,8 +23,6 @@ export const literalsBinding = (baseline: FindingsScope | null, direction: Findi
 export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()) {
   const store = createStore<LiteralsState>(() => ({ ...initial }));
   let sessionId: string | undefined;
-  let revision: number | undefined;
-  let held = false;
   let selected: LiteralsRequest | null = null; let account: string | null = null; let contextKey = ''; let sequence = 0;
   let controller: AbortController | null = null; let snapshot: string | null = null; let activated = false;
   let reading = false;
@@ -88,18 +86,12 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     if (resume && (readiness()?.findings === 'starting' || !baseline)) return;
     const binding = literalsBinding(baseline, direction, conversation, category);
     const nextSession = next.session?.bridge_session_id;
-    if (next.reconnectGrace && !next.protocolError?.fatal && next.creatorAccountId === account
-      && (!next.session || nextSession === sessionId) && store.getState().binding === binding && selected) {
-      held = true;
-      return;
-    }
-    const changed = held && !next.publications && revision !== next.projection.canonical_revision;
-    held = false;
-    revision = next.projection.canonical_revision;
-    const key = JSON.stringify([binding, baseline, next.creatorAccountId, nextSession, next.connection, next.readModelState]);
-    if (!changed && key === contextKey) return;
-    const replace = !changed && selected && baseline && next.creatorAccountId === account
-      && store.getState().binding === binding && nextSession === sessionId;
+    const sameOwner = next.creatorAccountId === account && nextSession === sessionId;
+    // Results that were opened stay open over a lost connection.
+    const open = Boolean(baseline && next.creatorAccountId && (isLive(next) || sameOwner && selected));
+    const key = JSON.stringify([binding, baseline, next.creatorAccountId, nextSession, open]);
+    if (key === contextKey) return;
+    const replace = selected && baseline && sameOwner && store.getState().binding === binding;
     sessionId = nextSession;
     const position = replace ? selected : resume && binding
       === literalsBinding(resume.baseline, resume.direction, resume.conversation_ref, resume.category_filter) ? resume : null;
@@ -108,7 +100,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     if (!baseline && selected) resume = selected;
     if (!replace) invalidate();
     contextKey = key; snapshot = null; account = next.creatorAccountId;
-    selected = !changed && baseline && account && next.connection === 'connected' && next.readModelState === 'realtime'
+    selected = open && baseline
       ? { row_offset: 0, evidence_offset: 0, subject_id: null, category_id: null, expected_normalization_sha256: null, ...position,
         baseline: structuredClone(baseline), direction, conversation_ref: conversation, category_filter: category ? { ...category } : null,
         row_limit: 50, evidence_limit: 50 } : null;
@@ -159,7 +151,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     }
   }
   function closeSource() { if (!reading) abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
-  function dispose() { stopRenewal?.(); stopRenewal = undefined; resume = null; held = false; invalidate(); selected = null; account = null; contextKey = ''; snapshot = null; activated = false; store.setState({ ...initial }); }
+  function dispose() { stopRenewal?.(); stopRenewal = undefined; resume = null; invalidate(); selected = null; account = null; contextKey = ''; snapshot = null; activated = false; store.setState({ ...initial }); }
   return { ...store, actions: { setContext, load, pageRows, pageEvidence, selectValue, openSource, showContext, closeSource, invalidate, dispose } };
 }
 export type LiteralsStore = ReturnType<typeof createLiteralsStore>;

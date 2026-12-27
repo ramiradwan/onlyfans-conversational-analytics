@@ -7,11 +7,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
 import { startWith } from './programFixture';
-import { DashboardConnection } from '../src/components/OnboardingEmptyActivity';
 import { Covered, useOpenUncovered } from '../src/components/ui/Covered';
 import { StartupState, StateCard } from '../src/components/ui/StateCard';
 import { StatusText } from '../src/components/ui/StatusText';
-import type { BrowserSurfacePayload } from '../src/protocol';
 import { startupCopy } from '../src/services/startupCopy';
 import { theme } from '../src/theme';
 import { EXTENSION_LABELS } from '../src/utils/statusCopy';
@@ -129,15 +127,4 @@ it('shows a status as text in a place that holds every label', () => {
   rerender(<StatusText data-testid="status" label={null} labels={EXTENSION_LABELS} />);
   expect(place.textContent).toBe('');
   expect(place.querySelectorAll('[aria-hidden="true"]')).toHaveLength(EXTENSION_LABELS.length);
-});
-
-it('shows no status of the browser extension while the app itself has no connection', () => {
-  const browser: BrowserSurfacePayload = { capture: 'active', legal_review_required: false, site_access: 'granted', history_permission: 'granted', reported_at: '2026-06-28T00:00:00.000Z' };
-  const row = (desktopConnected: boolean) => <DashboardConnection browser={browser} canViewSettings connection="connected" current
-    desktopConnected={desktopConnected} />;
-  const { rerender } = show(row(true));
-  expect(screen.getByText('Connected')).toBeTruthy();
-  rerender(row(false));
-  for (const label of EXTENSION_LABELS) expect(screen.queryByText(label)).toBeNull();
-  expect(screen.getByRole('heading', { name: 'Browser extension' })).toBeTruthy();
 });

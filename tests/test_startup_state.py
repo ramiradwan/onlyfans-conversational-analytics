@@ -261,6 +261,60 @@ async def test_a_first_look_during_the_commit_of_a_deletion_waits_for_its_end(mo
         assert isinstance(result, OSError) == fails
 
 
+@pytest.mark.parametrize("fails", [False, True])
+async def test_no_state_is_told_while_a_deletion_commits(monkeypatch, fails):
+    async with scheduler(monkeypatch):
+        repositories = create_canonical_repositories("memory")
+        database = repositories.database
+        database.track_deletion_fences(frozenset())
+        monkeypatch.setattr(vault, "ACCOUNT", "first")
+        vault.seed_message(database)
+        monkeypatch.setattr(main.canonical_store, "value", repositories.history)
+        # A deletion that is taken back stops before its commit. Any other one is gone from the store before its count.
+        step = Gate(database._removed_conversations if fails else database._count_deletion)
+        step.fail = OSError("fixture") if fails else None
+        monkeypatch.setattr(database, step.step.__name__, step)
+        retention, wake = CreatorVaultRetention(database, clock=lambda: vault.NOW), Mock()
+        with main.app.state.startup_states.listen("first", wake) as connected:
+            known = connected()
+            assert known.removals == 0
+            step.hold()
+            deletion = asyncio.create_task(asyncio.to_thread(retention.delete_message, "first", "message-1"))
+            try:
+                await step.reached()
+                with followed() as joined:
+                    assert connected() is None and connected(again=True) is None and joined.now() is None
+                    step.open.set()
+                    state = await joined.heard()
+                    assert (state.findings, state.removals) == ("ready", not fails)
+                    await told()
+                    # The page that was there hears only of a deletion that stands.
+                    assert connected() == (None if fails else state)
+            finally:
+                step.open.set()
+                result, = await asyncio.gather(deletion, return_exceptions=True)
+        assert isinstance(result, OSError) == fails
+
+
+async def test_a_deletion_that_ends_during_a_look_is_in_the_next_state(monkeypatch):
+    async with scheduler(monkeypatch):
+        counts = iter([0, 1])
+        count = next(counts)
+
+        def readiness(account):
+            nonlocal count
+            count = next(counts, count)
+            return "ready"
+
+        monkeypatch.setattr(main.canonical_store, "value", SimpleNamespace(database=SimpleNamespace(
+            named_removals=lambda account: {"removals": count}, committing_deletion=None)))
+        monkeypatch.setattr(main.analytics_source, "readiness", readiness)
+        with followed() as page:
+            assert page.now() is None
+            look_again()
+            assert (await page.heard()).removals == 1
+
+
 async def test_a_loop_that_closes_does_not_keep_the_others_from_hearing():
     listeners, heard, ended = Listeners(), asyncio.Event(), asyncio.new_event_loop()
     ended.close()

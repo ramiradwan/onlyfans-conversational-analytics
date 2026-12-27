@@ -21,7 +21,7 @@ import type {
 } from '../protocol';
 import { removedAfter } from '../services/startupReadiness';
 import { connectionGrace, createConnectionGrace } from '../utils/connectionGrace';
-import { coverageProgressPercent } from '../utils/dataReadiness';
+import { coverageProgressPercent, messagesCurrent } from '../utils/dataReadiness';
 
 export type BridgeConnectionState =
   | 'idle'
@@ -70,11 +70,12 @@ export interface ConversationMessageState {
 
 export interface BridgeTransportState {
   connection: BridgeConnectionState;
-  reconnectGrace?: Pick<BridgeTransportState, 'catchupFreshness' | 'agent'> & { session?: Pick<BridgeSessionPayload, 'binding' | 'bridge_session_id'> | null };
+  /** The first seconds without a connection, in which the header stays quiet. */
+  reconnectGrace?: true;
   creatorAccountId: string | null;
+  /** Whose data is shown. It outlives its connection, up to the end of the sign-in. */
   session: BridgeSessionPayload | null;
   bindingRevision?: number;
-  sessionRevision?: number;
   readModelState: ReadModelState;
   viewRevision: number | null;
   dataRevision?: number;
@@ -86,6 +87,8 @@ export interface BridgeTransportState {
   coverage: HistoricalCoverage;
   projection: ProjectionState;
   liveFreshness: LiveFreshness;
+  /** Whether the messages shown are current. A lost connection leaves the answer until the next snapshot. */
+  messagesVerified?: boolean;
   catchupFreshness: CatchupFreshness | null;
   snapshotProgress: SnapshotProgress;
   messagePages: Readonly<Record<string, ConversationMessageState>>;
@@ -105,7 +108,8 @@ export interface BridgeTransportStore {
   subscribe(listener: TransportListener): () => void;
   bindAccount(accountId: string): void;
   setConnection(connection: BridgeConnectionState): void;
-  acceptSession(session: BridgeSessionPayload): void;
+  /** `heardAt` is when the program said how long the sign-in lasts. */
+  acceptSession(session: BridgeSessionPayload, heardAt?: number): void;
   applySnapshot(snapshot: StateSnapshotPayload): boolean;
   applyDelta(delta: StateDeltaPayload<true>): 'applied' | 'duplicate' | 'gap' | 'invalid';
   beginResync(companion?: CompanionStatePayload): void;
@@ -159,6 +163,16 @@ export const UNKNOWN_LIVE_FRESHNESS: LiveFreshness = {
   pending_count: null,
   reason: null,
 };
+
+type Connection = Pick<BridgeTransportState, 'session' | 'connection' | 'readModelState'>;
+/** The messages of this connection are here, so what is told after them is new. */
+export const isLive = ({ connection, readModelState }: Connection) => connection === 'connected' && readModelState === 'realtime';
+/** The connection is lost or did not come. What is shown stays, and nothing is read before the program is back. */
+export const isAway = ({ session, connection }: Pick<Connection, 'session' | 'connection'>) =>
+  connection === 'reconnecting' || session !== null && connection !== 'connected';
+/** The header warns of it by now. Until the program is back, nothing can be changed. */
+export const isInterrupted = (state: Pick<Connection, 'session' | 'connection'> & Pick<BridgeTransportState, 'reconnectGrace'>) =>
+  isAway(state) && !state.reconnectGrace;
 
 export function conversationLatestMessage(
   conversation: ConversationRecord,
@@ -277,7 +291,6 @@ function sortMessages(messages: MessageView[]): MessageView[] {
 export function createBridgeTransportStore(grace = createConnectionGrace()): BridgeTransportStore {
   let state = initialState();
   let messageCacheOrder: string[] = [];
-  let previousSession: BridgeSessionPayload | null = null;
   // Scrolling does not replace a place that is still being opened.
   let reading: { conversationId: string; messageId: string; pixelOffset: number; opening?: boolean } | undefined;
   let activeConversationId: string | null = null;
@@ -286,8 +299,27 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
 
   let established = false;
   let expiry: ReturnType<typeof setTimeout> | undefined;
+  // The end of the sign-in on the clock of this page. The program can run on another device.
+  let endsAt = Infinity;
+  let ending: ReturnType<typeof setTimeout> | undefined;
+  // A computer that sleeps stops its timers, so every change and the return to the page check the clock too.
+  const checkEnd = () => {
+    clearTimeout(ending);
+    const left = endsAt - Date.now();
+    if (left <= 0) {
+      store.setProtocolError({ code: 'unauthorized', fatal: true, retryable: false, related_message_id: null, detail: 'Session ended' });
+      return true;
+    }
+    if (left < Infinity) ending = setTimeout(checkEnd, Math.min(2147483647, left));
+    return false;
+  };
+  globalThis.addEventListener?.('focus', checkEnd);
+  globalThis.document?.addEventListener('visibilitychange', checkEnd);
+
   const publish = (patch: Partial<BridgeTransportState>, changes?: readonly StateChange[]) => {
+    if (Date.now() >= endsAt && checkEnd()) return;
     state = { ...state, ...patch };
+    if (state.viewRevision === null || !isAway(state) && state.readModelState !== 'loading') state.messagesVerified = messagesCurrent(state);
     if (patch.liveFreshness) {
       clearTimeout(expiry);
       const live = patch.liveFreshness;
@@ -360,6 +392,17 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
     publish({ messagePages: pages });
   };
 
+  const forget = () => {
+    clearTimeout(expiry);
+    clearTimeout(ending);
+    endsAt = Infinity;
+    state = initialState();
+    messageCacheOrder = [];
+    reading = undefined;
+    activeConversationId = null;
+    messageProjectionEpoch += 1;
+  };
+
   const store: BridgeTransportStore = {
     getState: () => state,
     subscribe(listener) {
@@ -367,15 +410,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       return () => listeners.delete(listener);
     },
     bindAccount(accountId) {
-      if (state.creatorAccountId !== accountId) {
-        clearTimeout(expiry);
-        state = initialState();
-        previousSession = null;
-        messageCacheOrder = [];
-        reading = undefined;
-        activeConversationId = null;
-        messageProjectionEpoch += 1;
-      }
+      if (state.creatorAccountId !== accountId) forget();
       publish({
         creatorAccountId: accountId,
         connection: 'connecting',
@@ -385,12 +420,15 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
     setConnection(connection) {
       publish({ connection });
     },
-    acceptSession(session) {
+    acceptSession(session, heardAt = Date.now()) {
       assertAccount(session.creator_account_id);
       // The same page and sign-in keeps what it shows until the next snapshot.
-      const returning = session.binding === previousSession?.binding
-        && session.bridge_session_id === previousSession?.bridge_session_id;
-      previousSession = session;
+      const returning = session.binding === state.session?.binding
+        && session.bridge_session_id === state.session?.bridge_session_id;
+      const end = heardAt + 1000 * (session.session_remaining_seconds ?? Infinity);
+      // One sign-in has one end, so an answer that comes late never moves it.
+      endsAt = session.binding && session.binding === state.session?.binding ? Math.min(endsAt, end) : end;
+      if (checkEnd()) return;
       if (session.binding) {
         messageProjectionEpoch += 1;
         if (!returning) messageCacheOrder = [];
@@ -401,10 +439,10 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
           storage: undefined, publications: undefined }),
         ...(session.binding && { bindingRevision: (state.bindingRevision ?? 0) + 1 }),
         session,
-        sessionRevision: (state.sessionRevision ?? 0) + 1,
         companion: null,
         catchupFreshness: null,
-        agent: null,
+        // The next frames bring it. Until then the extension's last state stays.
+        ...(!returning && { agent: null }),
         connection: 'connected',
         readModelState: 'loading',
         protocolError: null,
@@ -663,12 +701,10 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
     },
     markDisconnected(holdStatus = false) {
       publish({
-        reconnectGrace: holdStatus && grace.getSnapshot() !== 'interrupted' ? state.reconnectGrace ?? {
-          agent: state.agent, catchupFreshness: state.catchupFreshness,
-          session: state.session && { binding: state.session.binding, bridge_session_id: state.session.bridge_session_id },
-        } : undefined,
+        reconnectGrace: holdStatus && grace.getSnapshot() !== 'interrupted' ? true : undefined,
         connection: 'disconnected',
-        session: null,
+        // The first state after a reconnect tells which messages were removed, but only to a page that has a binding.
+        session: state.session?.binding ? state.session : null,
         readModelState: state.viewRevision === null ? 'empty' : 'degraded',
         liveFreshness: {
           ...state.liveFreshness,
@@ -685,15 +721,9 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       });
     },
     reset() {
-      previousSession = null;
-      clearTimeout(expiry);
       established = false;
       grace.dispose();
-      state = initialState();
-      messageCacheOrder = [];
-      reading = undefined;
-      activeConversationId = null;
-      messageProjectionEpoch += 1;
+      forget();
       listeners.forEach((listener) => listener());
     },
   };

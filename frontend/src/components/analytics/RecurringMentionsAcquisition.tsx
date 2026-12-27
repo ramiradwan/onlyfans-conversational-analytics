@@ -1,19 +1,19 @@
 import { Alert, Button, Stack, Typography } from '@mui/material';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { followAnalysis } from '../../services/localAnalysis';
 import {
   textAnalysisAcquisitionApi, type AcquisitionFlow, type AcquisitionKind,
   type AcquisitionStatus, type TextAnalysisAcquisitionApi,
 } from '../../services/textAnalysisAcquisitionApi';
-import { textAnalysisScopeKey, textAnalysisScopeReady } from '../../store/textAnalysisExecutionStore';
+import { textAnalysisScopeReady } from '../../store/textAnalysisExecutionStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
 import { useUserStore } from '../../store/userStore';
 import { Panel, SectionHeader } from '../ui';
 
 type Props = {
   kind: AcquisitionKind; account: string; scope: string; canAcquire: boolean; acquired: boolean;
-  needsDownload?: boolean; onAdopt: () => void; api?: TextAnalysisAcquisitionApi; transport?: Pick<BridgeTransportStore, 'getState'>;
+  needsDownload?: boolean; onAdopt: () => void; api?: TextAnalysisAcquisitionApi; transport?: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
 };
 type Action = 'status' | 'begin' | 'browser' | 'read' | 'submit';
 
@@ -28,14 +28,14 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
   const running = useRef(false);
   const observer = useRef<ReturnType<typeof followAnalysis> | null>(null);
   const sequence = useRef(0);
-  const active = useCallback(() => {
-    const role = useUserStore.getState().role, state = transport.getState();
-    const binding = textAnalysisScopeKey(state, role, account);
-    return Boolean(life.current && !life.current.signal.aborted && textAnalysisScopeReady(state, role, account)
-      && (binding === scope || JSON.stringify([binding, state.bindingRevision]) === scope));
-  }, [account, scope, transport]);
+  const admitted = useCallback(() => textAnalysisScopeReady(transport.getState(), useUserStore.getState().role, account), [account, transport]);
+  const ready = useSyncExternalStore(transport.subscribe, admitted, admitted);
+  const active = useCallback(() => Boolean(life.current && !life.current.signal.aborted && admitted()), [admitted]);
+  // What is shown stays without a connection. Its return reads again, also after an action that got no answer.
   useEffect(() => {
+    if (!ready) return;
     const controller = new AbortController(); life.current = controller;
+    running.current = false; setBusy(false);
     const observe = async () => {
       if (!active()) return;
       const request = ++sequence.current;
@@ -47,7 +47,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
     const watcher = observer.current = followAnalysis(observe, () => running.current, transport);
     watcher.refresh();
     return () => { controller.abort(); watcher.stop(); };
-  }, [active, api, kind, transport]);
+  }, [active, api, kind, ready, scope, transport]);
   const flow = status?.current;
   const terminal = flow?.state === 'expired' || flow?.state === 'cancelled';
   async function act(action: Action) {
@@ -130,14 +130,14 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
         {(failed || state === 'unavailable') && <Alert severity="warning">The app couldn’t verify access. On the original request, choose {checkLabel}.</Alert>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
           {!failed && eligible && (!flow || terminal || state === 'prepared' || state === 'awaiting_browser' && !flow.navigation_available) &&
-            <Button variant="contained" disabled={busy} onClick={() => void act('begin')}>{initialLabel}</Button>}
+            <Button variant="contained" disabled={busy || !ready} onClick={() => void act('begin')}>{initialLabel}</Button>}
           {!failed && flow?.navigation_available && api.supported() &&
-            <Button variant="outlined" disabled={busy} onClick={() => void act('browser')}>{openLabel}</Button>}
+            <Button variant="outlined" disabled={busy || !ready} onClick={() => void act('browser')}>{openLabel}</Button>}
           {!failed && eligible && state === 'confirmation_required' && flow?.review &&
-            <Button variant="contained" disabled={busy} onClick={() => void act('submit')}>{paid ? 'Activate on this computer' : 'Allow one preview'}</Button>}
+            <Button variant="contained" disabled={busy || !ready} onClick={() => void act('submit')}>{paid ? 'Activate on this computer' : 'Allow one preview'}</Button>}
           {!failed && flow && !terminal && state !== 'adopted' &&
-            <Button variant="outlined" disabled={busy} onClick={() => void act('read')}>{checkLabel}</Button>}
-          {(failed || state === 'adopted') && <Button variant="outlined" disabled={busy} onClick={() => void act('status')}>{checkLabel}</Button>}
+            <Button variant="outlined" disabled={busy || !ready} onClick={() => void act('read')}>{checkLabel}</Button>}
+          {(failed || state === 'adopted') && <Button variant="outlined" disabled={busy || !ready} onClick={() => void act('status')}>{checkLabel}</Button>}
         </Stack>
       </>}
     </Stack>

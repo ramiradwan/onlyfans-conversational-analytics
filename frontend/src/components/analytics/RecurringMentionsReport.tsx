@@ -8,6 +8,7 @@ import { subjectKey } from '../../analytics/literalsContract';
 import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
 import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, savedPhraseGroupingUnavailable, savedReportReadError, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
 import { textAnalysisDigest } from '../../analytics/textAnalysisContract';
+import { useInterrupted } from '../../hooks/useInterrupted';
 import { useRenewedSource, useReportReset, useSavedResults } from '../../hooks/useStartupMessage';
 import { quoteFailure } from '../../services/questionApi';
 import { exportSavedJson } from '../../services/savedDataExport';
@@ -214,6 +215,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
     }
     finally { if (exportController.current === controller) exportController.current = null; }
   }
+  const interrupted = useInterrupted();
   return <Panel component="section" aria-label="Saved recurring mentions">
     <SectionHeader title="Saved report" />
     <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' }}>
@@ -230,10 +232,10 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
         </Typography>}
         {readError && <Alert severity="warning">{readError}</Alert>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-          {(!requested || readError || (!baseline && unavailable)) && <Button variant="outlined" onClick={refresh}>
+          {(!requested || readError || (!baseline && unavailable)) && <Button variant="outlined" disabled={interrupted} onClick={refresh}>
             {requested ? 'Try again' : 'Open saved report'}
           </Button>}
-          {report?.availability === 'available' && <Button variant="outlined" aria-disabled={Boolean(replacing)} disabled={exportStatus === 'exporting'} onClick={() => void exportReport()}>
+          {report?.availability === 'available' && <Button variant="outlined" aria-disabled={Boolean(replacing)} disabled={interrupted || exportStatus === 'exporting'} onClick={() => void exportReport()}>
             {exportStatus === 'exporting' ? 'Preparing export…' : 'Export saved report'}
           </Button>}
         </Stack>
@@ -246,14 +248,14 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
                 <Typography component="h3" variant="subtitle1" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.literal_key}</Typography>
                 <Typography variant="body2">{number.format(row.supporting_senders)} fans · {number.format(row.supporting_messages)} messages</Typography>
                 <Button size="small" data-result-key={subjectKey(row.literal_key)} aria-label={`${selected === row ? 'Hide' : 'Show'} quotes for ${row.literal_key}`}
-                  sx={{ minWidth: '5.75rem' }} aria-disabled={Boolean(readingQuotes || replacing)} aria-expanded={selected === row} onClick={() => select(row)}>{selected === row ? 'Hide quotes' : 'Show quotes'}</Button>
+                  sx={{ minWidth: '5.75rem' }} disabled={interrupted} aria-disabled={Boolean(readingQuotes || replacing)} aria-expanded={selected === row} onClick={() => select(row)}>{selected === row ? 'Hide quotes' : 'Show quotes'}</Button>
               </Stack>)}
               {report.row_page.total > pageSize && <Stack direction="row" spacing={1}>
-                <Button size="small" disabled={Boolean(replacing) || page.rows.length === 1} onClick={() => {
+                <Button size="small" disabled={interrupted || Boolean(replacing) || page.rows.length === 1} onClick={() => {
                   remembered.current = null;
                   setPage({ ...firstPage, normalization: report.normalization_sha256, rows: page.rows.slice(0, -1) });
                 }}>Previous phrases</Button>
-                <Button size="small" disabled={Boolean(replacing) || !report.row_page.has_more} onClick={() => {
+                <Button size="small" disabled={interrupted || Boolean(replacing) || !report.row_page.has_more} onClick={() => {
                   remembered.current = null;
                   setPage({ ...firstPage, normalization: report.normalization_sha256, rows: [...page.rows, report.row_page.next_cursor] });
                 }}>Next phrases</Button>
@@ -263,12 +265,12 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
           {selected && <Stack component="section" spacing={1} aria-label={`Quotes for ${selected.literal_key}`}>
             <Typography component="h3" variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>Quotes for “{selected.literal_key}”</Typography>
             <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
-              {report.evidence_page.items.map((item, index) => <Button key={evidenceKey(item.reference)} size="small" variant="outlined"
+              {report.evidence_page.items.map((item, index) => <Button key={evidenceKey(item.reference)} size="small" variant="outlined" disabled={interrupted}
                 data-result-key={JSON.stringify([item.reference.conversation_ref, item.reference.message_ref, item.reference.span])} onClick={() => void openQuote(item.reference, selected)}>Open quote {(visible.evidence.length - 1) * pageSize + index + 1} · {formatMessageTime(item.reference.sent_at)}</Button>)}
             </Stack>
             {report.evidence_page.total > pageSize && <Stack direction="row" spacing={1}>
-              <Button size="small" disabled={Boolean(replacing) || page.evidence.length === 1} onClick={() => setPage({ ...page, evidence: page.evidence.slice(0, -1) })}>Previous quotes</Button>
-              <Button size="small" disabled={Boolean(replacing) || !report.evidence_page.has_more} onClick={() => setPage({ ...page, evidence: [...page.evidence, report.evidence_page.next_cursor] })}>Next quotes</Button>
+              <Button size="small" disabled={interrupted || Boolean(replacing) || page.evidence.length === 1} onClick={() => setPage({ ...page, evidence: page.evidence.slice(0, -1) })}>Previous quotes</Button>
+              <Button size="small" disabled={interrupted || Boolean(replacing) || !report.evidence_page.has_more} onClick={() => setPage({ ...page, evidence: [...page.evidence, report.evidence_page.next_cursor] })}>Next quotes</Button>
             </Stack>}
           </Stack>}
         </>}

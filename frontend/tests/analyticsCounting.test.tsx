@@ -458,7 +458,7 @@ it('says so when new messages can’t be read for 12 seconds, and takes it back 
   world.read.mockRejectedValue(new AnalyticsClientError({ status: 500, code: 'failed', message: 'The app keeps trying.', retryable: true }));
   world.message(TODAY);
   await pass(11_000);
-  expect(line()).toBe('');
+  expect([line(), values()]).toEqual(['Updating your analytics…', shown]);
   await pass(2000);
   const failing = { label: 'Couldn’t refresh analytics', sentence: 'The app keeps trying. Your last results are shown below.', icon: 'dot' };
   expect([pageStatus(), values()]).toEqual([failing, shown]);

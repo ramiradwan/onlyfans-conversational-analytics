@@ -106,8 +106,10 @@ class _Account(Listeners):
         states = dict(inbox=inbox.readiness(account), findings=findings.readiness(account))
         scheduler = scheduler if states["findings"] == "ready" else None
         analytics = scheduler.startup_readiness(account) if scheduler else states["findings"]
-        if history and history.database.committing_deletion == account:
-            # The deletion has no count and no names yet. It asks for another look after its commit.
+        if history and (history.database.committing_deletion == account
+                        or history.database.named_removals(account) != named):
+            # A deletion has no count and no names yet, or got them just now. It asks for another look after its commit.
+            self.state = None
             return
         scheduler = scheduler if scheduler and not scheduler.closed else None
         rows = scheduler and scheduler.pipeline.message_analysis
@@ -136,10 +138,13 @@ class StartupStates:
         entry = self._accounts[key] = self._accounts.get(key) or _Account(account, self._stores)
 
         def next_state(again=False) -> StartupState | None:
-            """The current state, once unless it is asked for again. States in between are left out."""
+            """The current state, once unless it is asked for again. States in between are left out.
+
+            There is none while a deletion commits. A listener then still knows the state that it had.
+            """
             nonlocal had
-            known, had = had, entry.state
-            return had if again or had != known else None
+            known, had = had, entry.state or had
+            return entry.state if again or had != known else None
 
         entry.summary.askers += summary
         try:
@@ -158,7 +163,6 @@ class StartupStates:
         """The current state. Without `opening` it waits for the answer of the saved Summary."""
         changed = asyncio.Event()
         with self.listen(account, changed.set, summary=not opening) as next_state:
-            # There is none while the first look waits for the commit of a deletion.
             while not (state := next_state(again=True)) or state.analytics is None and not opening:
                 await changed.wait()
                 changed.clear()

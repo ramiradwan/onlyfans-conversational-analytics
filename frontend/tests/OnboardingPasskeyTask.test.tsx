@@ -89,9 +89,20 @@ describe('passkey task typography readiness', () => {
   });
 });
 
+it('keeps the sign-out notice in the same place through the passkey check', () => {
+  const view = (checking: boolean) => <ThemeProvider theme={theme}><OnboardingPasskeyTask busy={false} checking={checking}
+    enrolled={checking ? null : true} error={null} sessionNotice="You were signed out." authenticate={vi.fn()} /></ThemeProvider>;
+  const { rerender } = render(view(true));
+  expect(screen.getByRole('heading', { name: 'Checking for a passkey…' })).toBeTruthy();
+  const notice = () => screen.getByText('You were signed out.').matches('.onboarding-surface-body');
+  expect(notice()).toBe(true);
+  rerender(view(false));
+  expect(notice()).toBe(true);
+});
+
 it('shows a checking placeholder without a mounted ceremony control', () => {
   const { container } = render(<ThemeProvider theme={theme}><OnboardingPasskeyTask busy={false} checking
     enrolled={null} error={null} authenticate={vi.fn()} /></ThemeProvider>);
-  expect(screen.getByRole('heading', { name: 'Checking this computer…' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Checking for a passkey…' })).toBeTruthy();
   expect(container.querySelector('[data-visual="passkey-card"] button')).toBeNull();
 });

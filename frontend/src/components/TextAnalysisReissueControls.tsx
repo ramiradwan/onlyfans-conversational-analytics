@@ -11,7 +11,7 @@ import { bridgeTransportStore, type BridgeTransportStore } from '../store/transp
 import { useUserRole, useUserStore } from '../store/userStore';
 
 export const RECOVER_LICENCE = 'Recover existing licence';
-const RECOVERY_STATUS_LABELS = ['Needs attention', 'Checking…', 'Unavailable', 'Saved', 'Expired', 'In progress', 'Not recovered'] as const;
+const RECOVERY_STATUS_LABELS = ['Needs attention', 'Checking…', 'Saved', 'Expired', 'In progress', 'Not recovered'] as const;
 
 interface Props {
   creatorAccountId: string | null; api?: TextAnalysisReissueApi;
@@ -25,19 +25,18 @@ export function TextAnalysisReissueControls(props: Props) {
   const transport = props.transport ?? bridgeTransportStore;
   const context = useSyncExternalStore(transport.subscribe, transport.getState, transport.getState);
   const role = useUserRole();
-  // Recovery shows once one is under way or needs attention. That lasts through reconnects of the same account,
-  // because each starts a new session below and must not hide and show the section again. Another account or role
-  // starts hidden, including on the way back.
+  // Recovery shows once one is under way or needs attention. Another account or role starts hidden, including on
+  // the way back.
   const identity = JSON.stringify([creatorAccountId, context.creatorAccountId, role]);
   const [shownFor, setShownFor] = useState<string | null>(null);
   if (shownFor !== null && shownFor !== identity) setShownFor(null);
   const reveal = useCallback(() => setShownFor(identity), [identity]);
   useEffect(() => () => onMenu?.(null), [onMenu]);
   return <ReissueSession key={textAnalysisScopeKey(context, role, creatorAccountId)} {...props} transport={transport}
-    shown={shownFor === identity} onUnderWay={reveal} />;
+    ready={textAnalysisScopeReady(context, role, creatorAccountId)} shown={shownFor === identity} onUnderWay={reveal} />;
 }
-function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transport = bridgeTransportStore, onStatus, onMenu, shown, onUnderWay }: Props & {
-  shown: boolean; onUnderWay: () => void;
+function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transport = bridgeTransportStore, onStatus, onMenu, ready, shown, onUnderWay }: Props & {
+  ready: boolean; shown: boolean; onUnderWay: () => void;
 }) {
   const [view, setView] = useState<ReissueStatusView | null>(null);
   const [busy, setBusy] = useState(false);
@@ -46,6 +45,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
   // show recovery to someone who may never have started one.
   const [readFailed, setReadFailed] = useState(false);
   const [opened, setOpened] = useState<string | null>(null);
+  const loaded = useRef(false);
   const running = useRef<number | null>(null);
   const observer = useRef<ReturnType<typeof followAnalysis> | null>(null);
   const sequence = useRef(0);
@@ -54,23 +54,25 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
   const active = useCallback(() => lifetime.current !== null && !lifetime.current.signal.aborted
     && binding === textAnalysisScopeKey(transport.getState(), useUserStore.getState().role, creatorAccountId)
     && textAnalysisScopeReady(transport.getState(), useUserStore.getState().role, creatorAccountId), [binding, creatorAccountId, transport]);
+  // The view stays without a connection. Its return reads again, also after an action that got no answer.
   useEffect(() => {
+    setBusy(ready && !loaded.current);
+    if (!ready) return;
     const controller = new AbortController(); lifetime.current = controller;
     running.current = null;
-    setView(null); setError(false); setReadFailed(false); setBusy(active()); setOpened(null);
     const watcher = observer.current = followAnalysis(async () => {
       if (!active()) return;
       const request = ++sequence.current;
       const current = () => active() && !controller.signal.aborted && sequence.current === request;
       try {
         const next = await api.status(controller.signal);
-        if (current()) { setView(next); setReadFailed(false); setError(false); watcher.settled(); }
+        if (current()) { loaded.current = true; setView(next); setReadFailed(false); setError(false); watcher.settled(); }
       } catch (reason) { if (current()) { setReadFailed(true); watcher.settled(reason); } }
       finally { if (current()) setBusy(false); }
     }, () => running.current !== null, transport);
     watcher.refresh();
     return () => { controller.abort(); watcher.stop(); };
-  }, [api, active, transport]);
+  }, [api, active, ready, transport]);
   async function action(kind: 'restart' | 'begin' | 'resume' | 'browser') {
     if (!active() || running.current !== null) return;
     const request = ++sequence.current, controller = lifetime.current!;
@@ -98,15 +100,14 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
       }
     }
   }
-  const ready = active(), current = ready ? view?.current : null;
+  const current = view?.current;
   const failed = error || readFailed;
   // The first read holds the section, so a recovery already under way shows with it.
-  useRevealHold(textAnalysisScopeReady(transport.getState(), useUserStore.getState().role, creatorAccountId) && view === null && !failed);
+  useRevealHold(ready && view === null && !failed);
   const underWay = error || Boolean(current);
   const visible = shown || underWay;
   useLayoutEffect(() => { if (underWay) onUnderWay(); }, [underWay, onUnderWay]);
 
-  // The menu keeps its item while a new session loads, so the menu button never comes and goes.
   const canBegin = ready && !busy && !failed && view?.current === null;
   const latestAction = useRef(action);
   useEffect(() => { latestAction.current = action; });
@@ -115,20 +116,18 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
   }, [canBegin, onMenu]);
 
   const navigate = current?.navigation_available && opened !== current.flow_id;
-  const message = !ready ? 'Reconnecting…'
-    : failed && !current ? 'Looking for your request…'
-      : current?.state === 'adopted' ? 'Access is saved on this computer.'
-        : current?.state === 'expired' ? 'Your request ran out.'
-          : current ? navigate ? 'Continue in your account.' : 'Finish here after approving in your account.'
-            : view ? 'No recovery is under way.' : 'Looking for your request…';
+  const message = failed && !current ? 'Looking for your request…'
+    : current?.state === 'adopted' ? 'Access is saved on this computer.'
+      : current?.state === 'expired' ? 'Your request ran out.'
+        : current ? navigate ? 'Continue in your account.' : 'Finish here after approving in your account.'
+          : view ? 'No recovery is under way.' : 'Looking for your request…';
   const headerStatus: SectionStatus<(typeof RECOVERY_STATUS_LABELS)[number]> | null = !visible ? null
     : failed ? { label: 'Needs attention', tone: 'warning' }
       : busy ? { label: 'Checking…', tone: 'default' }
-        : !ready ? { label: 'Unavailable', tone: 'default' }
-          : current?.state === 'adopted' ? { label: 'Saved', tone: 'success' }
-            : current?.state === 'expired' ? { label: 'Expired', tone: 'warning' }
-              : current ? { label: 'In progress', tone: 'info' }
-                : { label: 'Not recovered', tone: 'default' };
+        : current?.state === 'adopted' ? { label: 'Saved', tone: 'success' }
+          : current?.state === 'expired' ? { label: 'Expired', tone: 'warning' }
+            : current ? { label: 'In progress', tone: 'info' }
+              : { label: 'Not recovered', tone: 'default' };
   useReportedStatus(onStatus, headerStatus);
   if (!visible) return null;
   return <>
@@ -145,7 +144,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
         <StatusLine id="reissue-feedback" essential size={{ xs: 20, sm: 20 }} text={message} summary={failed ? 'Needs attention' : 'Status'}
           quietSummary tone={failed ? 'error' : 'secondary'} />
         <Stack direction="row" sx={{ flexShrink: 0 }}>
-          {current && current.state !== 'adopted' && <Button size="small" variant="contained" disabled={busy}
+          {current && current.state !== 'adopted' && <Button size="small" variant="contained" disabled={busy || !ready}
             onClick={() => void action(current.state === 'expired' ? 'restart' : navigate ? 'browser' : 'resume')}>
             {current.state === 'expired' ? 'Start again' : navigate ? 'Continue' : 'Finish recovery'}
           </Button>}

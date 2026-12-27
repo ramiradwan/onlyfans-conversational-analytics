@@ -16,7 +16,7 @@ const adopted: ReissueStatusView = { current: { flow_id: FLOW, state: 'adopted',
 function connect(transport: ReturnType<typeof createBridgeTransportStore>, account = 'account-1', suffix = '1') {
   transport.bindAccount(account);
   transport.acceptSession({ connection_id: `30000000-0000-4000-8000-00000000000${suffix}`,
-    bridge_session_id: `40000000-0000-4000-8000-00000000000${suffix}`, creator_account_id: account,
+    bridge_session_id: `40000000-0000-4000-8000-00000000000${suffix}`, creator_account_id: account, binding: 'scope',
     negotiated_protocol_version: '2', server_version: 'example' });
 }
 function fixture() {
@@ -198,15 +198,14 @@ describe('Licence recovery controls', () => {
   it('keeps a recovery under way in place through a reconnect', async () => {
     const x = fixture(); x.api.status.mockResolvedValue(awaiting);
     render(x.view());
-    await screen.findByRole('button', { name: 'Continue' });
+    const button = await screen.findByRole<HTMLButtonElement>('button', { name: 'Continue' });
+    const session = x.transport.getState().session!, shown = document.body.textContent;
     act(() => x.transport.markDisconnected());
-    // The new session can't read yet, but the section stays and says why.
-    expect(recoveryShown()).toBe(true);
-    expect(screen.getByText('Reconnecting…')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
-    act(() => connect(x.transport, 'account-1', '2'));
-    await screen.findByRole('button', { name: 'Continue' });
-    expect(recoveryShown()).toBe(true);
+    // The section stays and says nothing about the connection. The header does.
+    expect([document.body.textContent, button.isConnected, button.disabled]).toEqual([shown, true, true]);
+    act(() => x.transport.acceptSession({ ...session, connection_id: 'next' }));
+    await waitFor(() => expect(x.api.status).toHaveBeenCalledTimes(2));
+    expect([document.body.textContent, button.isConnected, button.disabled]).toEqual([shown, true, false]);
     expect(x.api.begin).not.toHaveBeenCalled();
   });
 

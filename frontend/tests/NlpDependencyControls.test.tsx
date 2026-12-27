@@ -260,7 +260,8 @@ describe('NlpDependencyControls', () => {
     api.get.mockRejectedValueOnce(new Error('status unavailable'));
     act(() => connect('2'));
     await waitFor(() => expect(api.get).toHaveBeenCalledTimes(3));
-    await failure();
+    expect(await within(screen.getByRole('region', { name: 'Optional text analysis' })).findByText('Unavailable')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Optional text analysis options' })).toBeTruthy();
     expect(report).toHaveBeenLastCalledWith(true);
     api.get.mockResolvedValueOnce(unavailable);
     fireEvent.focus(window);
