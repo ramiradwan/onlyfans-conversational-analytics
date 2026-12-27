@@ -206,7 +206,7 @@ test('read-only protocol rejects an added capability before transport', () => {
       capabilities: [...READ_ONLY_CAPABILITIES, 'mutation.unsupported'],
       extension_version: '2.0.0',
       agent_stream_id: '20000000-0000-4000-8000-000000000001',
-      delivery_contract: 'confirmed-baseline-v1', last_acknowledged_source_seq: 0,
+      delivery_contract: 'confirmed-baseline-v2', last_acknowledged_source_seq: 0,
       applied_config_revision: null,
     },
   }), /capabilities/);

@@ -29,7 +29,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 
 #### Entry S01: Valid Agent handshake and session establishment
 - **Classification:** `normative behavior`
-- **Stimulus:** `agent.hello` payload with `delivery_contract="confirmed-baseline-v1"`, valid `auth_ticket`, `agent_installation_id`, `requested_creator_account_id`, `capabilities`, `agent_stream_id`, and `last_acknowledged_source_seq`.
+- **Stimulus:** `agent.hello` payload with `delivery_contract="confirmed-baseline-v2"`, valid `auth_ticket`, `agent_installation_id`, `requested_creator_account_id`, `capabilities`, `agent_stream_id`, and `last_acknowledged_source_seq`.
 - **Precondition:** Runtime activated; account authorized in `SQLiteAuthenticationStore`; valid grant present.
 - **Expected disposition:** `accepted` (emits `agent.session`).
 - **Expected state mutation:** Allocates transient `AgentLease` in `InMemoryTransportManager` with randomly generated `fencing_token` (`f"fence-{secrets.token_urlsafe(24)}"`), replaces any prior active lease for the creator account, and binds the socket to `(creator_account_id, connection_id)`. Inspects persistent checkpoints and pending snapshots to determine `resume_action` (`"resume"` or `"snapshot_required"`).
@@ -595,6 +595,15 @@ boundary for that conversation until it is observed again or removed.
 A coverage refusal can skip only the refused event. In either repair, Brain
 ignores queued proof through the frozen cutoff, including old check IDs on
 otherwise valid deliveries. Delivery can resume without claiming completeness.
+
+An expired message or an encoded message frame over 524,288 bytes becomes
+a `delivery.gap` at its original sequence. It carries a reason and the last
+queued sequence at the time of the gap. It carries neither text nor a check ID.
+Brain accepts it only at the next sequence or as an already committed retry.
+Brain invalidates reading proof and ignores obsolete proof up to the supplied
+cutoff in the same transaction as the checkpoint. A later delivery can succeed
+without filling that gap. The seven-day browser deadline starts at first save.
+The browser removes expired text on return even if the desktop is unavailable.
 
 #### Entry AG01: Agent enqueue semantic change
 - **Classification:** `normative behavior`

@@ -55,7 +55,7 @@ Choose **at-least-once delivery with durable cursors, idempotent effects, and ex
 - Brain accepts writes only with the current Agent fencing token from ADR 0003.
 - Snapshot replacement and checkpoint advancement are atomic from the protocol's perspective. A restore gap remains a gap even after delivery resumes. See [ADR 0010](0010-signer-history-acquisition-and-bounded-state.md) for the boundary and recovery rules.
 - Brain enforces uniqueness on the account, Agent installation, source stream, and event/sequence identity. Duplicate snapshots and deltas return the existing acknowledgment without repeating derived effects.
-- Brain confirms delivery only after the data and checkpoint commit. Upload progress alone never authorizes removal from the outbox.
+- Brain confirms a sequence only after committing its data or explicit gap and the checkpoint. Upload progress alone never authorizes removal from the outbox. Expiry and deletion can remove message text before confirmation without skipping a sequence. See [ADR 0010](0010-signer-history-acquisition-and-bounded-state.md).
 - Retryable failures leave the checkpoint unchanged. Non-retryable validation failures identify the rejected item and stop contiguous advancement until Agent repairs, quarantines with an explicit policy, or performs a required resync. Silent skipping is forbidden.
 
 ### Bridge read-model stream

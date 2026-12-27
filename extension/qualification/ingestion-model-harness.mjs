@@ -11,7 +11,7 @@ import { FakeIndexedDb } from '../tests/fake-indexeddb.mjs';
 const ACCOUNT = 'qualification-account';
 const { version: extensionVersion } = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'));
 const KEY = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
-const stores = [INGESTION_STORES.outbox, INGESTION_STORES.chats, INGESTION_STORES.messages,
+const stores = [INGESTION_STORES.chats, INGESTION_STORES.messages,
   INGESTION_STORES.coverageEvidence, INGESTION_STORES.snapshotManifests,
   INGESTION_STORES.snapshotChunks, INGESTION_STORES.confirmedChats];
 const indexedDb = new FakeIndexedDb();
@@ -106,7 +106,7 @@ async function state() {
   const values = await outbox.storage.runTransaction('readonly', stores, async (tx) => Object.fromEntries(
     await Promise.all(stores.map(async (name) => [name, (await tx.getAll(name)).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))])),
   ));
-  return { identity: outbox.identityState(), outbox: values[INGESTION_STORES.outbox].sort((a,b) => a.source_seq-b.source_seq),
+  return { identity: outbox.identityState(), outbox: await outbox.entries(),
     chats: values[INGESTION_STORES.chats], messages: values[INGESTION_STORES.messages],
     coverage: values[INGESTION_STORES.coverageEvidence], manifests: values[INGESTION_STORES.snapshotManifests],
     chunks: values[INGESTION_STORES.snapshotChunks], confirmed_chats: values[INGESTION_STORES.confirmedChats], transport: structuredClone(transport) };

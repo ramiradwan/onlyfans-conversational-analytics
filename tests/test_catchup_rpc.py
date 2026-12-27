@@ -30,7 +30,7 @@ def test_catchup_rpcs_use_current_config_ticket(route, bad_ticket, monkeypatch):
                 "requested_creator_account_id": route.local.account,
                 "capabilities": ["capture.chats", "history.catchup.v1"],
                 "extension_version": "2.0.1", "agent_stream_id": str(uuid4()),
-                "delivery_contract": "confirmed-baseline-v1", "last_acknowledged_source_seq": 0, "applied_config_revision": None,
+                "delivery_contract": "confirmed-baseline-v2", "last_acknowledged_source_seq": 0, "applied_config_revision": None,
             },
         })
         session = _receive(socket, oracle)

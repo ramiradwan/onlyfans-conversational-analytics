@@ -32,7 +32,11 @@ export interface DeliveryResult {
 }
 
 export type OutboxItem = Pick<IngestDeltaPayload,
-  'event_id' | 'source_seq' | 'acquisition_origin' | 'check_id' | 'change'>;
+  'event_id' | 'source_seq' | 'acquisition_origin' | 'check_id' | 'change'> & { expires_at?: number };
+export type StoredOutboxItem = Omit<OutboxItem, 'change'> & {
+  change: Exclude<OutboxItem['change'], { type: 'message.upsert' }>
+    | { type: 'message.pending'; message_id: string; chat_id: string };
+};
 export type Origin = OutboxItem['acquisition_origin'];
 export type SnapshotProgress = NonNullable<IngestAckPayload['snapshot_progress']>;
 export type EntityKind = 'chat' | 'message' | 'coverage_evidence';
@@ -44,6 +48,7 @@ export interface MessageReceipt {
   wording_mac: string;
   evidence_since_seq?: number;
   missing?: true;
+  oversized_bytes?: number;
   event_kind_mac: string | null;
   observation?: MessageObservation;
   tombstone?: never;
@@ -90,6 +95,11 @@ export interface IngestionMeta {
   recovery_floor_seq: number;
   applied_config_revision: string | null;
   outbox_count: number;
+  pending_message_count: number;
+  pending_expires_at: number | null;
+  missing_message_count: number;
+  discard_coverage_through_seq: number;
+  deletion_revision: number;
   entity_counts: EntityCounts;
   pending_snapshot: (SnapshotState & { next_expected_chunk_index: number }) | null;
 }
@@ -113,7 +123,14 @@ export interface CommitPageOptions extends TransactionGuard {
 // Logical rows after decryption. Keep store-specific records visible to all transaction callers.
 export interface IngestionRows {
   meta: IngestionMeta;
-  outbox: OutboxItem;
+  pending_bodies: {
+    source_seq: number;
+    expires_at: number;
+    message_id: string;
+    chat_id: string;
+    change: Extract<RawIngestChange, { type: 'message.upsert' }>;
+  };
+  outbox: StoredOutboxItem;
   chats: EntityEnvelope<ChatMaterial>;
   confirmed_chats: ChatMaterial;
   recovery_gaps: { chat_id: string; missing_count: number; refused_version?: string };
@@ -136,18 +153,24 @@ export interface IngestionRows {
 }
 
 export type StoreName<Rows> = keyof Rows & string;
-export type PrimaryKey<Store> = Store extends 'outbox' ? number : string;
-export type IndexNames = { messages: 'chat_id'; coverage_evidence: 'last_source_seq'; delivery_receipts: 'expires_at' };
-export type IndexKey<Store> = Store extends 'messages' ? string : number;
+export type PrimaryKey<Store> = Store extends 'outbox' | 'pending_bodies' ? number : string;
+export type IndexNames = {
+  messages: 'chat_id';
+  coverage_evidence: 'last_source_seq';
+  delivery_receipts: 'expires_at';
+  pending_bodies: 'expires_at' | 'chat_id' | 'message_id';
+};
+export type IndexKey<Store> = Store extends 'messages' ? string : Store extends 'pending_bodies' ? number | string : number;
 type PageRow<Rows, S extends keyof Rows> = { key: PrimaryKey<S>; value: Rows[S] };
 
 export interface IngestionTransaction<Rows extends IngestionRows = IngestionRows> {
+  wasSwept(sourceSeq: number, expiresAt: number): Promise<boolean>;
   messageComparison(messageId: string, field: 'immutable' | 'wording' | 'event_kind', value: unknown): Promise<string>;
   get<S extends StoreName<Rows>>(store: S, key: PrimaryKey<S>): Promise<Rows[S] | undefined>;
   getAll<S extends StoreName<Rows>>(store: S): Promise<Rows[S][]>;
   getAllKeys<S extends StoreName<Rows>>(store: S): Promise<PrimaryKey<S>[]>;
   getAllKeysFromIndex<S extends keyof IndexNames>(
-    store: S, index: IndexNames[S], key: IndexKey<S>,
+    store: S, index: IndexNames[S], key: IndexKey<S>, limit?: number,
   ): Promise<PrimaryKey<S>[]>;
   getPage<S extends StoreName<Rows>>(
     store: S, options?: { afterKey?: PrimaryKey<S> | null; limit?: number },

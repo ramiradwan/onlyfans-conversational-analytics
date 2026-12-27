@@ -35,6 +35,22 @@ function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
+test('accepts only text-free delivery gaps with a safe coverage boundary and no check ID', () => {
+  const frame = readJson(`${fixtureRoot}/ingest.delta.json`);
+  const seq = frame.payload.source_seq;
+  const change = { type: 'delivery.gap', reason: 'expired', discard_coverage_through_seq: seq };
+  const gap = (fields = {}, extra = {}) => ({
+    ...frame, payload: { ...frame.payload, change: { ...change, ...fields }, ...extra },
+  });
+  assert.equal(isAgentToBrainMessage(gap()), true);
+  assert.equal(isAgentToBrainMessage(gap({ reason: 'too_large', discard_coverage_through_seq: seq + 1 })), true);
+  assert.equal(isAgentToBrainMessage(gap({}, { check_id: null })), false);
+  assert.equal(isAgentToBrainMessage(gap({ reason: 'unknown' })), false);
+  assert.equal(isAgentToBrainMessage(gap({ text: '' })), false);
+  assert.equal(isAgentToBrainMessage(gap({ discard_coverage_through_seq: seq - 1 })), false);
+  assert.equal(isAgentToBrainMessage(gap({ discard_coverage_through_seq: Number.MAX_SAFE_INTEGER + 1 })), false);
+});
+
 function validatesAgentOperation(operation, value) {
   if (agentToBrain.has(operation)) return isAgentToBrainMessage(value);
   if (brainToAgent.has(operation)) return isBrainToAgentMessage(value);

@@ -296,6 +296,12 @@ class CoverageObservedChange(StrictModel):
     evidence: CoverageEvidence
 
 
+class DeliveryGapChange(StrictModel):
+    type: Literal["delivery.gap"]
+    reason: Literal["expired", "too_large"]
+    discard_coverage_through_seq: Annotated[int, Field(gt=0, le=2**53 - 1)]
+
+
 RawIngestChange = Annotated[
     Union[
         ChatUpsertChange,
@@ -303,6 +309,7 @@ RawIngestChange = Annotated[
         MessageUpsertChange,
         MessageDeleteChange,
         CoverageObservedChange,
+        DeliveryGapChange,
     ],
     Field(discriminator="type"),
 ]

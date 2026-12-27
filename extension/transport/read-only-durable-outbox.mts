@@ -6,6 +6,10 @@ import {
 } from './entity-merge.mts';
 import { resetForRecovery } from './acquisition-allowance.mts';
 import { inventoryChatMaterial } from './inventory-chat-normalization.mts';
+import {
+  PENDING_MESSAGE_LIFETIME_MS, pendingDeadline, readPendingDelivery, refreshPendingDeadline,
+  removePendingBody, removePendingMessages, savePendingMessage,
+} from './pending-message-delivery.mts';
 import { assertDeliveryFresh, DELIVERY_RECEIPT_SCHEMA, DELIVERY_RECEIPT_RETENTION_MS } from './delivery-acceptance-core.mts';
 import type { CoverageEvidence, RawChat, RawIngestChange } from '../protocol/read-only-validation.mts';
 import type { AgentConfigDocumentResponse } from '../protocol/types.mts';
@@ -13,7 +17,7 @@ import type { CatchupControl, HistoryJob } from './acquisition-types.mts';
 import type {
   ChatMaterial, CommitPageOptions, DeliveryInput, DeliveryResult, EntityEnvelope, IngestionMeta,
   IngestionStorage, IngestionTransaction, Material, MessageMaterial, Origin, OutboxItem, SnapshotChunk, SnapshotManifest,
-  SnapshotProgress, SnapshotRecord, TransactionGuard, ValidateAuthorization,
+  SnapshotProgress, SnapshotRecord, StoredOutboxItem, TransactionGuard, ValidateAuthorization,
 } from './ingestion-types.mts';
 
 const clone = <T,>(value: T) => structuredClone(value);
@@ -30,6 +34,7 @@ export const COVERAGE_SOURCE_SEQUENCE_INDEX = 'last_source_seq';
 export const INGESTION_STORES = Object.freeze({
   meta: 'meta',
   outbox: 'outbox',
+  pendingBodies: 'pending_bodies',
   chats: 'chats',
   messages: 'messages',
   coverageEvidence: 'coverage_evidence',
@@ -52,6 +57,12 @@ const STORE_FOR_KIND = Object.freeze({
 
 function encodedBytes(value: unknown) {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+}
+
+// The connection supplies the rest of the frame. Compare the variable fields
+// so that a shorter observation can still recover an oversized history item.
+function deliveryBytes(change: RawIngestChange, acquisition_origin: Origin, source_seq: number, checkId?: string | null) {
+  return encodedBytes({ change, acquisition_origin, source_seq, ...(checkId ? { check_id: checkId } : {}) });
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -86,6 +97,11 @@ function emptyMeta(creatorAccountId: string, agentStreamId: string): IngestionMe
     recovery_floor_seq: 0,
     applied_config_revision: null,
     outbox_count: 0,
+    pending_message_count: 0,
+    pending_expires_at: null,
+    missing_message_count: 0,
+    discard_coverage_through_seq: 0,
+    deletion_revision: 0,
     entity_counts: { chats: 0, messages: 0, coverage_evidence: 0 },
     pending_snapshot: null,
   };
@@ -108,6 +124,13 @@ function validateMeta(meta: IngestionMeta, creatorAccountId: string) {
     || meta.recovery_floor_seq > meta.acknowledged_source_seq
     || !Number.isSafeInteger(meta.outbox_count)
     || meta.outbox_count < 0
+    || !Number.isSafeInteger(meta.pending_message_count) || meta.pending_message_count < 0
+    || meta.pending_message_count > meta.outbox_count
+    || meta.pending_expires_at !== null && (!Number.isSafeInteger(meta.pending_expires_at) || meta.pending_expires_at <= 0)
+    || !Number.isSafeInteger(meta.missing_message_count) || meta.missing_message_count < 0
+    || !Number.isSafeInteger(meta.discard_coverage_through_seq) || meta.discard_coverage_through_seq < 0
+    || meta.discard_coverage_through_seq > meta.last_source_seq
+    || !Number.isSafeInteger(meta.deletion_revision) || meta.deletion_revision < 0
   ) {
     throw new Error('Stored account-partitioned Agent state is invalid');
   }
@@ -161,10 +184,11 @@ function requireRecoveryScan(meta: IngestionMeta) {
   }
 }
 
-async function adjustMissingCount(tx: IngestionTransaction, chatId: string, delta: number) {
+async function adjustMissingCount(tx: IngestionTransaction, meta: IngestionMeta, chatId: string, delta: number) {
   const gap = await tx.get(INGESTION_STORES.recoveryGaps, chatId);
   const count = (gap?.missing_count ?? 0) + delta;
-  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid missing message count');
+  meta.missing_message_count += delta;
+  if (!Number.isSafeInteger(count) || count < 0 || meta.missing_message_count < 0) throw new Error('Invalid missing message count');
   if (count === 0 && !gap?.refused_version) await tx.delete(INGESTION_STORES.recoveryGaps, chatId);
   else await tx.put(INGESTION_STORES.recoveryGaps, { ...gap, chat_id: chatId, missing_count: count });
 }
@@ -193,8 +217,9 @@ async function applyCoverageEvidence(
 }
 
 async function applyEntityChange(
-  tx: IngestionTransaction, meta: IngestionMeta, change: RawIngestChange, sourceSeq: number, origin: Origin,
-) {
+  tx: IngestionTransaction, meta: IngestionMeta, change: RawIngestChange, sourceSeq: number, origin: Origin, now: () => number,
+  checkId: string | null,
+): Promise<{ action: string; expires_at?: number }> {
   const entity = entityForChange(change);
   if (entity.kind === 'coverage_evidence') {
     return applyCoverageEvidence(tx, meta, entity.value, sourceSeq, origin);
@@ -203,11 +228,23 @@ async function applyEntityChange(
   const existing = await tx.get(storeName, entity.id);
   const existingMaterial = materialFromEnvelope<ChatMaterial | MessageMaterial>(existing);
   let result;
+  let expires_at;
   if (entity.kind === 'chat') {
     if (existingMaterial && 'message_id' in existingMaterial) throw new Error('Invalid stored chat');
     result = mergeChat(existingMaterial, entity.value);
+    if (result.value.tombstone && result.action !== 'noop') {
+      const gap = await tx.get(INGESTION_STORES.recoveryGaps, entity.id);
+      if (gap) {
+        meta.missing_message_count -= gap.missing_count;
+        await tx.delete(INGESTION_STORES.recoveryGaps, entity.id);
+      }
+    }
   } else {
     if (existingMaterial && !('message_id' in existingMaterial)) throw new Error('Invalid stored message');
+    const removed = meta.deletion_revision > 0 && (await tx.get(INGESTION_STORES.chats, entity.value.chat_id))?.tombstone;
+    if (removed && !entity.value.tombstone) {
+      throw new InvariantViolation('tombstone_revive', `Chat ${entity.value.chat_id} cannot be resurrected`);
+    }
     // A pending enrichment can depend on evidence the app lost in a restore.
     // Track the first contributor to each wording, separate from the latest
     // delivery that can prove the message exists.
@@ -216,7 +253,21 @@ async function applyEntityChange(
     const missing = existingMaterial?.tombstone !== true && existingMaterial?.missing === true;
     const resetObservation = missing || (since !== undefined && since <= meta.recovery_floor_seq);
     result = await mergeMessage(existingMaterial, entity.value, tx, resetObservation);
-    if (missing) await adjustMissingCount(tx, result.value.chat_id, -1);
+    if (!result.value.tombstone && result.action !== 'noop') {
+      if (existingMaterial && !existingMaterial.tombstone && existingMaterial.oversized_bytes
+        && result.value.wording_mac === existingMaterial.wording_mac
+        && deliveryBytes(change, origin, sourceSeq, checkId) >= existingMaterial.oversized_bytes) return { action: 'noop' };
+      if (existing && existing.last_source_seq > meta.acknowledged_source_seq) {
+        // A second observation or enrichment cannot give an undelivered
+        // message another week. Wait for reconciliation before rereading it.
+        const previous = await tx.get(INGESTION_STORES.outbox, existing.last_source_seq);
+        if (previous?.change.type === 'delivery.gap') return { action: 'noop' };
+        if (previous?.change.type !== 'message.pending') throw new Error('Missing pending message reference');
+        expires_at = pendingDeadline(previous);
+        if (expires_at <= now() || await tx.wasSwept(previous.source_seq, expires_at)) return { action: 'noop' };
+      } else expires_at = now() + PENDING_MESSAGE_LIFETIME_MS;
+    }
+    if (missing && !removed) await adjustMissingCount(tx, meta, result.value.chat_id, -1);
     if (!resetObservation && since !== undefined && existingMaterial && !existingMaterial.tombstone
       && !result.value.tombstone && result.value.wording_mac === existingMaterial.wording_mac) {
       result.value.evidence_since_seq = since;
@@ -229,11 +280,11 @@ async function applyEntityChange(
     last_origin: origin,
   });
   if (existing === undefined) meta.entity_counts[storeName] += 1;
-  return result;
+  return expires_at === undefined ? result : { action: result.action, expires_at };
 }
 
 async function appendChange(
-  tx: IngestionTransaction, meta: IngestionMeta, change: RawIngestChange,
+  tx: IngestionTransaction, meta: IngestionMeta, now: () => number, change: RawIngestChange,
   origin: Origin, eventId: string, checkId: string | null = null,
 ): Promise<OutboxItem | null> {
   const candidateSeq = meta.last_source_seq + 1;
@@ -251,19 +302,24 @@ async function appendChange(
       }
     }
   }
-  const merged = await applyEntityChange(tx, meta, change, candidateSeq, origin);
+  const merged = await applyEntityChange(tx, meta, change, candidateSeq, origin, now, checkId);
   if (merged.action === 'noop') return null;
   const item = {
     event_id: eventId,
     source_seq: candidateSeq,
     acquisition_origin: origin,
     ...(checkId === null ? {} : { check_id: checkId }),
-    change: clone(change),
   };
-  await tx.put(INGESTION_STORES.outbox, item);
+  if (change.type === 'message.upsert') {
+    if (!merged.expires_at) throw new Error('Expected pending message deadline');
+    await savePendingMessage(tx, meta, item, change, merged.expires_at);
+  } else {
+    if (change.type === 'message.delete' || change.type === 'chat.delete') await removePendingMessages(tx, meta, change);
+    await tx.put(INGESTION_STORES.outbox, { ...item, change });
+  }
   meta.last_source_seq = candidateSeq;
   meta.outbox_count += 1;
-  return item;
+  return { ...item, change: clone(change) };
 }
 
 function cloneMetaForWrite(meta: IngestionMeta | undefined) {
@@ -293,7 +349,7 @@ function sameHistoryJob(left: JobIdentity, right: JobIdentity) {
 // The same transaction sees prior pages, the current page and known removals.
 async function requireHead(tx: IngestionTransaction, meta: IngestionMeta, chatId: string, messageId: string) {
   const message = await tx.get(INGESTION_STORES.messages, messageId);
-  if (message?.chat_id !== chatId || (!message.tombstone && message.last_source_seq <= meta.recovery_floor_seq)) {
+  if (message?.chat_id !== chatId || (!message.tombstone && (message.missing || message.last_source_seq <= meta.recovery_floor_seq))) {
     throw new InvariantViolation('missing_head', 'Listed message is missing');
   }
 }
@@ -347,13 +403,17 @@ async function advanceCheckpoint(tx: IngestionTransaction, meta: IngestionMeta, 
       if (key !== meta.acknowledged_source_seq + 1 || value.source_seq !== key) {
         throw new Error('Noncontiguous committed delivery');
       }
-      const entity = entityForChange(value.change);
-      if (entity.kind === 'chat') await tx.put(INGESTION_STORES.confirmedChats, entity.value);
+      if (value.change.type === 'chat.upsert' || value.change.type === 'chat.delete') {
+        const entity = entityForChange(value.change);
+        if (entity.kind === 'chat') await tx.put(INGESTION_STORES.confirmedChats, entity.value);
+      }
+      if (value.change.type === 'message.pending') await removePendingBody(tx, meta, value);
       await tx.delete(INGESTION_STORES.outbox, key);
       meta.acknowledged_source_seq = key;
       meta.outbox_count--;
     }
   }
+  await refreshPendingDeadline(tx, meta);
 }
 
 async function acquisitionControl(tx: IngestionTransaction, meta: IngestionMeta): Promise<CatchupControl> {
@@ -412,6 +472,7 @@ export interface OutboxOptions {
   storage: IngestionStorage;
   creatorAccountId: string;
   idFactory?: () => string;
+  now?: () => number;
 }
 
 /** Pending deliveries, comparison records and confirmed baselines for one account. */
@@ -419,8 +480,9 @@ export class DurableIngestOutbox {
   readonly creatorAccountId: string;
   readonly storage: IngestionStorage;
   readonly idFactory: () => string;
+  readonly now: () => number;
   meta: IngestionMeta | null = null;
-  private initializing: Promise<Omit<IngestionMeta, 'version' | 'recovery_floor_seq'>> | null = null;
+  private initializing: Promise<ReturnType<DurableIngestOutbox['identityState']>> | null = null;
   private writeChain = Promise.resolve();
   protected invalidated = false;
 
@@ -428,6 +490,7 @@ export class DurableIngestOutbox {
     storage,
     creatorAccountId,
     idFactory = () => crypto.randomUUID(),
+    now = Date.now,
   }: OutboxOptions) {
     if (typeof storage?.runTransaction !== 'function') {
       throw new Error('A transactional durable ingestion storage adapter is required');
@@ -435,7 +498,10 @@ export class DurableIngestOutbox {
     this.creatorAccountId = assertNonEmptyString(creatorAccountId, 'creatorAccountId');
     this.storage = storage;
     this.idFactory = idFactory;
+    this.now = now;
   }
+
+  get deletionRevision() { return this.meta?.deletion_revision ?? 0; }
 
   async initialize() {
     if (this.meta !== null) return this.identityState();
@@ -480,14 +546,77 @@ export class DurableIngestOutbox {
 
   async entriesPage(afterSourceSeq: number | null = null, limit = SNAPSHOT_MAX_RECORDS) {
     await this.initialize();
-    return this.storage.runTransaction(
+    const page = await this.storage.runTransaction(
       'readonly',
-      [INGESTION_STORES.outbox],
-      async (tx) => (await tx.getPage(
-        INGESTION_STORES.outbox,
-        { afterKey: afterSourceSeq, limit },
-      )).map(({ value }) => clone(value)),
+      [INGESTION_STORES.outbox, INGESTION_STORES.pendingBodies],
+      async tx => {
+        const rows = await tx.getPage(INGESTION_STORES.outbox, { afterKey: afterSourceSeq, limit });
+        return Promise.all(rows.map(async ({ value }) => ({
+          value, delivery: await readPendingDelivery(tx, value, this.now),
+        })));
+      },
     );
+    const deliveries: OutboxItem[] = [];
+    for (const { value, delivery } of page) {
+      const current = delivery ?? await this.replaceWithGap(value, 'expired');
+      if (current) deliveries.push(current);
+    }
+    return deliveries;
+  }
+
+  /** Replace only the outstanding sequence. Its confirmation might have won the race. */
+  async replaceWithGap(
+    item: OutboxItem | StoredOutboxItem, reason: 'expired' | 'too_large',
+  ): Promise<OutboxItem | null> {
+    return this.queueMutation(async () => {
+      const result = await this.storage.runTransaction('readwrite', [
+        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.pendingBodies,
+        INGESTION_STORES.messages, INGESTION_STORES.chats, INGESTION_STORES.historyJobs,
+        INGESTION_STORES.coverageEvidence, INGESTION_STORES.recoveryGaps,
+      ], async tx => {
+        const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
+        if (item.source_seq <= meta.acknowledged_source_seq) return { meta, delivery: null };
+        const entry = await tx.get(INGESTION_STORES.outbox, item.source_seq);
+        if (!entry || entry.event_id !== item.event_id) throw new Error('Pending delivery identity changed');
+        if (entry.change.type !== 'message.pending') return { meta, delivery: { ...entry, change: entry.change } };
+        const deadline = pendingDeadline(entry);
+        if (reason === 'expired' && this.now() < deadline && !await tx.wasSwept(entry.source_seq, deadline)) {
+          throw new Error('Pending message has not expired');
+        }
+        const receipt = await tx.get(INGESTION_STORES.messages, entry.change.message_id);
+        if (!receipt || receipt.chat_id !== entry.change.chat_id) throw new Error('Missing message receipt');
+        const removed = receipt.tombstone || (meta.deletion_revision > 0 && (await tx.get(INGESTION_STORES.chats, receipt.chat_id))?.tombstone);
+        if (!receipt.tombstone && !removed && receipt.last_source_seq === entry.source_seq && !receipt.missing) {
+          if (reason === 'too_large' && item.change.type !== 'message.upsert') throw new Error('Missing oversized delivery');
+          await tx.put(INGESTION_STORES.messages, {
+            ...receipt, missing: true,
+            ...(reason === 'too_large' && item.change.type === 'message.upsert'
+              ? { oversized_bytes: deliveryBytes(item.change, item.acquisition_origin, item.source_seq, item.check_id) } : {}),
+          });
+          await adjustMissingCount(tx, meta, receipt.chat_id, 1);
+        }
+        // All observations and proof already queued belong to the old reading.
+        // A run of expired entries can share one fence and one history reset.
+        if (!removed && meta.discard_coverage_through_seq < meta.last_source_seq) {
+          await resetHistory(tx, meta);
+          meta.discard_coverage_through_seq = meta.last_source_seq;
+        }
+        const delivery = {
+          event_id: entry.event_id, source_seq: entry.source_seq, acquisition_origin: entry.acquisition_origin,
+          change: removed
+            ? { type: 'message.delete' as const, chat_id: receipt.chat_id, message_id: receipt.message_id }
+            : { type: 'delivery.gap' as const, reason, discard_coverage_through_seq: meta.discard_coverage_through_seq },
+        };
+        await tx.put(INGESTION_STORES.outbox, delivery);
+        await removePendingBody(tx, meta, entry);
+        await refreshPendingDeadline(tx, meta);
+        if (this.invalidated) throw new Error('Account partition was invalidated');
+        await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
+        return { meta, delivery };
+      });
+      this.meta = result.meta;
+      return result.delivery;
+    });
   }
 
   /** Compatibility/testing helper; production transport uses entriesPage. */
@@ -496,7 +625,10 @@ export class DurableIngestOutbox {
     let after: number | null = null;
     while (true) {
       const page = await this.entriesPage(after, SNAPSHOT_MAX_RECORDS);
-      values.push(...page);
+      for (const item of page) {
+        delete item.expires_at;
+        values.push(item);
+      }
       if (page.length < SNAPSHOT_MAX_RECORDS) return values;
       after = last(page).source_seq;
     }
@@ -521,7 +653,7 @@ export class DurableIngestOutbox {
     return this.queueMutation(async () => {
       assertCurrent();
       const committed = await this.storage.runTransaction('readwrite', [
-        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.chats,
+        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.pendingBodies, INGESTION_STORES.chats,
         INGESTION_STORES.messages, INGESTION_STORES.recoveryGaps, INGESTION_STORES.historyJobs, INGESTION_STORES.coverageEvidence,
         INGESTION_STORES.deliveryReceipts,
       ], async (tx) => {
@@ -536,8 +668,8 @@ export class DurableIngestOutbox {
           return { meta, result: existing.result };
         }
         const parent = parentChange === null ? null
-          : await appendChange(tx, meta, parentChange, 'passive', this.idFactory());
-        const item = await appendChange(tx, meta, change, 'passive', delivery.delivery_id);
+          : await appendChange(tx, meta, this.now, parentChange, 'passive', this.idFactory());
+        const item = await appendChange(tx, meta, this.now, change, 'passive', delivery.delivery_id);
         const result: DeliveryResult = {
           ok: true, delivery_id: delivery.delivery_id, accepted: true,
           source_seq: item?.source_seq ?? null, material_transition: parent !== null || item !== null,
@@ -568,13 +700,14 @@ export class DurableIngestOutbox {
         [
           INGESTION_STORES.meta,
           INGESTION_STORES.outbox,
+          INGESTION_STORES.pendingBodies,
           INGESTION_STORES.chats,
           INGESTION_STORES.messages, INGESTION_STORES.recoveryGaps, INGESTION_STORES.historyJobs,
           INGESTION_STORES.coverageEvidence,
         ],
         async (tx) => {
           const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
-          const appended = await appendChange(tx, meta, change, origin, eventId);
+          const appended = await appendChange(tx, meta, this.now, change, origin, eventId);
           if (this.invalidated) throw new Error('Account partition was invalidated');
           if (appended !== null) await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
           return { appended, meta };
@@ -600,14 +733,15 @@ export class DurableIngestOutbox {
         [
           INGESTION_STORES.meta,
           INGESTION_STORES.outbox,
+          INGESTION_STORES.pendingBodies,
           INGESTION_STORES.chats,
           INGESTION_STORES.messages, INGESTION_STORES.recoveryGaps, INGESTION_STORES.historyJobs,
           INGESTION_STORES.coverageEvidence,
         ],
         async (tx) => {
           const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
-          const parent = await appendChange(tx, meta, parentChange, origin, this.idFactory());
-          const message = await appendChange(tx, meta, messageChange, origin, this.idFactory());
+          const parent = await appendChange(tx, meta, this.now, parentChange, origin, this.idFactory());
+          const message = await appendChange(tx, meta, this.now, messageChange, origin, this.idFactory());
           if (this.invalidated) throw new Error('Account partition was invalidated');
           if (parent !== null || message !== null) {
             await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
@@ -855,6 +989,7 @@ export class DurableIngestOutbox {
         [
           INGESTION_STORES.meta,
           INGESTION_STORES.outbox,
+          INGESTION_STORES.pendingBodies,
           INGESTION_STORES.chats,
           INGESTION_STORES.messages,
           INGESTION_STORES.recoveryGaps,
@@ -878,7 +1013,7 @@ export class DurableIngestOutbox {
                 change.chat,
               ) }
               : change;
-            const item = await appendChange(tx, meta, prepared, 'signer', this.idFactory(), checkId);
+            const item = await appendChange(tx, meta, this.now, prepared, 'signer', this.idFactory(), checkId);
             if (item !== null) appended.push(item);
           }
           const materialSequence = meta.last_source_seq;
@@ -893,6 +1028,7 @@ export class DurableIngestOutbox {
             const item = await appendChange(
               tx,
               meta,
+              this.now,
               { type: 'coverage.observed', evidence: itemEvidence },
               'signer',
               this.idFactory(),
@@ -915,7 +1051,7 @@ export class DurableIngestOutbox {
             // A queued page can outlive a refusal by the reading. Retain its
             // evidence, retry schedule and version fence together.
             if (current.phase !== 'failed') {
-              const item = await appendChange(tx, meta, { type: 'coverage.observed', evidence: {
+              const item = await appendChange(tx, meta, this.now, { type: 'coverage.observed', evidence: {
                 type: 'conversation.head_reconciled', generation_id: current.generation_id,
                 conversation_id: current.conversation_id, reconciled_through: null,
               } }, 'signer', this.idFactory(), checkId);
@@ -998,7 +1134,7 @@ export class DurableIngestOutbox {
   ) {
     return this.queueMutation(async () => {
       const result = await this.storage.runTransaction('readwrite', [
-        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.confirmedChats,
+        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.pendingBodies, INGESTION_STORES.confirmedChats,
         INGESTION_STORES.historyJobs, INGESTION_STORES.coverageEvidence, INGESTION_STORES.recoveryGaps,
         INGESTION_STORES.snapshotManifests, INGESTION_STORES.snapshotChunks,
       ], async tx => {
@@ -1075,6 +1211,7 @@ export class DurableIngestOutbox {
         [
           INGESTION_STORES.meta,
           INGESTION_STORES.confirmedChats,
+          INGESTION_STORES.chats,
           INGESTION_STORES.messages,
           INGESTION_STORES.recoveryGaps,
           INGESTION_STORES.snapshotManifests,
@@ -1108,7 +1245,8 @@ export class DurableIngestOutbox {
               const receipt = row.value;
               if (manifest.rollback_checkpoint !== undefined && 'message_id' in receipt && !receipt.tombstone
                 && !receipt.missing && receipt.last_source_seq > manifest.rollback_checkpoint
-                && receipt.last_source_seq <= manifest.through_seq) {
+                && receipt.last_source_seq <= manifest.through_seq
+                && !(meta.deletion_revision && (await tx.get(INGESTION_STORES.chats, receipt.chat_id))?.tombstone)) {
                 await tx.put(INGESTION_STORES.messages, { ...receipt, missing: true });
                 missingByChat.set(receipt.chat_id, (missingByChat.get(receipt.chat_id) ?? 0) + 1);
               }
@@ -1129,7 +1267,7 @@ export class DurableIngestOutbox {
             consumedKey = row.key;
           }
 
-          for (const [chatId, count] of missingByChat) await adjustMissingCount(tx, chatId, count);
+          for (const [chatId, count] of missingByChat) await adjustMissingCount(tx, meta, chatId, count);
           let chunk: SnapshotChunk | null = null;
           if (records.length > 0) {
             chunk = {
@@ -1245,7 +1383,7 @@ export class DurableIngestOutbox {
   ) {
     return this.queueMutation(async () => {
       const meta = await this.storage.runTransaction('readwrite', [
-        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.confirmedChats,
+        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.pendingBodies, INGESTION_STORES.confirmedChats,
         INGESTION_STORES.snapshotManifests, INGESTION_STORES.snapshotChunks,
       ], async tx => {
         const state = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));

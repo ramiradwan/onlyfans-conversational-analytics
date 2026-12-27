@@ -1,6 +1,6 @@
 import type {
   CaptureStateReportRequest, CaptureStateReportResponse, HistoryCheckBeginRequest, HistoryCheckBeginResponse,
-  IngestSnapshotPayload,
+  IngestSnapshotPayload, IngestDeltaPayload,
   AgentConfigDocumentResponse,
   AgentConfigGetRequest,
   AgentToBrainMessage,
@@ -30,7 +30,7 @@ import {
   object,
   projectionState,
   rawChat,
-  rawIngestChange,
+  deliveryChange,
   rawMessage,
   score,
   stateChange,
@@ -170,6 +170,25 @@ const snapshotBegin: Validator = (value, path) => {
     throw new ProtocolValidationError(path, 'invalid coverage cutoff for repair');
   }
 };
+const deltaShape = object({
+  connection_id: uuid,
+  fencing_token: nonEmptyString,
+  creator_account_id: nonEmptyString,
+  agent_installation_id: uuid,
+  event_id: uuid,
+  agent_stream_id: uuid,
+  source_seq: integer(1),
+  acquisition_origin: literal('passive', 'signer'),
+  change: deliveryChange,
+}, {check_id: nullable(uuid)});
+const ingestDelta: Validator = (value, path) => {
+  deltaShape(value, path);
+  const delta = value as IngestDeltaPayload;
+  if (delta.change.type === 'delivery.gap'
+    && ('check_id' in delta || delta.change.discard_coverage_through_seq < delta.source_seq)) {
+    throw new ProtocolValidationError(path, 'invalid gap in delivery');
+  }
+};
 const ingestSnapshot = discriminatedBy('frame_kind', {
   begin: snapshotBegin,
   chunk: snapshotChunk,
@@ -191,7 +210,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     capabilities: array(agentCapability, 1),
     extension_version: nonEmptyString,
     agent_stream_id: uuid,
-    delivery_contract: literal('confirmed-baseline-v1'),
+    delivery_contract: literal('confirmed-baseline-v2'),
     last_acknowledged_source_seq: integer(0),
     applied_config_revision: nullable(string),
   }),
@@ -259,17 +278,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     }),
   }),
   'ingest.snapshot': ingestSnapshot,
-  'ingest.delta': object({
-    connection_id: uuid,
-    fencing_token: nonEmptyString,
-    creator_account_id: nonEmptyString,
-    agent_installation_id: uuid,
-    event_id: uuid,
-    agent_stream_id: uuid,
-    source_seq: integer(1),
-    acquisition_origin: literal('passive', 'signer'),
-    change: rawIngestChange,
-  }, {check_id: nullable(uuid)}),
+  'ingest.delta': ingestDelta,
   'ingest.ack': object({
     connection_id: uuid,
     creator_account_id: nonEmptyString,

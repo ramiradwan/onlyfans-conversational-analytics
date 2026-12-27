@@ -119,7 +119,8 @@
         "0040_canonical_revision_marks.sql": "9d46833d79915b62461ee7c7865f2e2de462fa13dc9ca85bfdbbb37b316570dc",
         "0041_deletion_scope.sql": "d2624d91a49a05f1765a5024fb8207aa642ed0f720bab3a048084516d80e1d08",
         "0042_reading_progress.sql": "ef5afdedc18bdc5da5b63c0b936fbd9bdcd52f9b2922084558362fc4351ffe97",
-        "0043_ingest_recovery.sql": "252f9d55a310a70184c6f36603b7ef614eda967de8004e5e569b9053ada974e1"
+        "0043_ingest_recovery.sql": "252f9d55a310a70184c6f36603b7ef614eda967de8004e5e569b9053ada974e1",
+        "0044_delivery_gaps.sql": "e4c00c43134ad150eace1931aaf5c5a83e917809407e52833bfe790c7850452a"
       }
     },
     {

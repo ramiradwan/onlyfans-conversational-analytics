@@ -41,6 +41,7 @@ const encodedBytes = (value) => new TextEncoder().encode(JSON.stringify(value)).
 const PRIMARY_KEYS = Object.freeze({
   [INGESTION_STORES.meta]: null,
   [INGESTION_STORES.outbox]: 'source_seq',
+  [INGESTION_STORES.pendingBodies]: 'source_seq',
   [INGESTION_STORES.chats]: 'chat_id',
   [INGESTION_STORES.messages]: 'message_id',
   [INGESTION_STORES.coverageEvidence]: 'evidence_key',
@@ -94,7 +95,12 @@ class QualificationStorage {
     const { last_source_seq, last_origin, ...confirmed } = chat;
     this.stores.get(INGESTION_STORES.confirmedChats).set(chat.chat_id, confirmed);
     const outbox = this.stores.get(INGESTION_STORES.outbox);
-    for (const item of pending) outbox.set(item.source_seq, item);
+    const bodies = this.stores.get(INGESTION_STORES.pendingBodies);
+    for (const { change, ...item } of pending) {
+      const { chat_id, message_id } = change.message;
+      outbox.set(item.source_seq, { ...item, change: { type: 'message.pending', chat_id, message_id } });
+      bodies.set(item.source_seq, { source_seq: item.source_seq, expires_at: item.expires_at, chat_id, message_id, change });
+    }
     this.orderedKeys.set(INGESTION_STORES.outbox, [...outbox.keys()]);
     const messageStore = this.stores.get(INGESTION_STORES.messages);
     const keys = [];
@@ -242,6 +248,7 @@ try {
   // The adapter seeds both maps directly so the measured heap excludes setup.
   const messages = [];
   const pending = [];
+  const expires_at = Date.now() + 7 * 24 * 60 * 60 * 1000;
   const pendingOracle = createHash('sha256');
   const checkpoint = MESSAGE_COUNT + 1;
   for (let index = 0; index < MESSAGE_COUNT; index += 1) {
@@ -260,7 +267,7 @@ try {
     };
     const source_seq = checkpoint + index + 1;
     const item = { source_seq, event_id: `50000000-0000-4000-8000-${id.padStart(12, '0')}`,
-      acquisition_origin: 'signer', change: { type: 'message.upsert', message } };
+      acquisition_origin: 'signer', expires_at, change: { type: 'message.upsert', message } };
     pending.push(item);
     hashRecord(pendingOracle, item);
     const { text, ...identity } = message;
@@ -278,6 +285,8 @@ try {
     recovery_floor_seq: 0,
     applied_config_revision: 'qualification-config',
     outbox_count: MESSAGE_COUNT,
+    pending_message_count: MESSAGE_COUNT, pending_expires_at: expires_at,
+    missing_message_count: 0, discard_coverage_through_seq: 0, deletion_revision: 0,
     entity_counts: { chats: 1, messages: 2 * MESSAGE_COUNT, coverage_evidence: 0 },
     pending_snapshot: null,
   }, chat, messages, pending);

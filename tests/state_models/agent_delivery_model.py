@@ -201,6 +201,9 @@ class AgentDeliveryModel:
             elif kind == "chat.delete":
                 store, entity_id, value, merger = self.chats, change["chat_id"], {"chat_id": change["chat_id"], "tombstone": True}, decide_chat_update
             elif kind == "message.upsert":
+                parent_id = change["message"]["chat_id"]
+                if self.chats.get(parent_id, {}).get("tombstone"):
+                    raise ModelError(f"Chat {parent_id} cannot be resurrected")
                 store, entity_id, value, merger = self.messages, change["message"]["message_id"], change["message"], decide_message_update
             elif kind == "message.delete":
                 store, entity_id, value, merger = self.messages, change["message_id"], {"message_id": change["message_id"], "chat_id": change["chat_id"], "tombstone": True}, decide_message_update
@@ -212,6 +215,18 @@ class AgentDeliveryModel:
             if kind == "message.upsert" and previous and previous.get("text") == merged["text"]:
                 merged = {**merged, "evidence_since_seq": previous.get("evidence_since_seq", previous["last_source_seq"])}
             store[entity_id] = {**clone(merged), "last_source_seq": candidate, "last_origin": origin}
+        if kind in {"message.delete", "chat.delete"}:
+            for queued in self.outbox:
+                pending = queued["change"]
+                if pending["type"] != "message.upsert":
+                    continue
+                message = pending["message"]
+                if message["chat_id"] != change["chat_id"]:
+                    continue
+                if kind == "message.delete" and message["message_id"] != change["message_id"]:
+                    continue
+                queued["change"] = {"type": "message.delete", "message_id": message["message_id"],
+                                    "chat_id": message["chat_id"]}
         item = {"event_id": event_id, "source_seq": candidate, "acquisition_origin": origin, "change": clone(change)}
         self.outbox.append(item); self.last_source_seq = candidate
         return clone(item)

@@ -28,6 +28,21 @@ const mutations = ['revoke', 'forget-companion', 'history', 'clear-preview', 'de
 function canOpenCodeComparison(model: SurfaceModel) {
   return location.hash !== '#history' && manualPairingAction(model) === 'pair';
 }
+function deliveryNotice(model: SurfaceModel) {
+  const { status, desktopRuntimeReachable } = model;
+  const delivery = status?.delivery;
+  if (!delivery || status.consent.mode !== 'full') return '';
+  const deadline = delivery.pending_expires_at;
+  const now = Date.now();
+  if (deadline && deadline > now && !desktopRuntimeReachable) {
+    const until = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return deadline - now < 60_000
+      ? 'Open the desktop app now to finish syncing.'
+      : `Open the desktop app before ${until.format(deadline).replaceAll(' ', '\u00a0')} to finish syncing.`;
+  }
+  return (deadline && deadline <= now) || delivery.missing_message_count > 0
+    ? 'Some messages may be missing from the desktop app.' : '';
+}
 function render(model: SurfaceModel) {
   const { status, legal } = model;
   renderLoading(status, failed, model.connectionRecovery);
@@ -61,18 +76,19 @@ function render(model: SurfaceModel) {
   text('site-access', status.onlyfans_permission ? 'Allowed for onlyfans.com' : 'Not allowed for onlyfans.com');
   show('revoke', status.onlyfans_permission || !['off', 'revoked'].includes(status.consent.mode));
   show('restore-access', status.phase === 'permission_required');
-  text('brain-status', model.desktopRuntimeReachable ? 'Available on this computer.'
-    : 'Open the desktop app to manage your analysis and stored messages.');
+  text('brain-status', deliveryNotice(model) || (model.desktopRuntimeReachable ? 'Available on this computer.'
+    : 'Open the desktop app to manage your analysis and stored messages.'));
   renderReadiness(model);
   // While the desktop app can control this browser, its Disconnect removes both sides.
   const forgettable = model.pairing.state === 'paired' && model.connectionRecovery === 'idle' && status.capture_control_owner === 'offline';
   show('forget-companion', forgettable);
   element('forget-companion').closest('.settings-row')?.classList.toggle('reserved-empty', !forgettable);
   const incompatible = status.delivery?.startup_error_code === 'incompatible_ingestion_storage';
-  text('pending-count', incompatible ? 'Unknown' : new Intl.NumberFormat().format(status.delivery?.pending_entries ?? 0));
+  const pending = status.delivery?.pending_entries;
+  text('pending-count', incompatible || pending == null ? 'Unknown' : new Intl.NumberFormat().format(pending));
   const drops = Object.values(status.delivery?.capture_drop_counts ?? {}).reduce((sum, count) => sum + (Number.isSafeInteger(count) ? count : 0), 0);
   element('capture-health').classList.toggle('storage-warning', incompatible);
-  text('capture-health', incompatible ? 'This version can’t read older test data. It’s still saved here. Use a new browser profile.'
+  text('capture-health', incompatible ? 'Your data is still saved here, but this version can’t read it. Use a new browser profile to continue.'
     : status.delivery?.startup_error_code ? 'Full analytics could not start. Open the desktop app.'
     : drops ? `${new Intl.NumberFormat().format(drops)} updates could not be recorded.` : 'No capture issues reported.');
   text('history-health', status.delivery?.history_error_code === 'operator_paused' ? 'Message history is paused.'

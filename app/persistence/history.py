@@ -367,6 +367,34 @@ class HistoryRepository:
         )
         self.catchup.reading_changed(connection, account, now)
 
+    def _record_delivery_gap(self, connection, key, sequence, change, previous, now):
+        # A later gap may extend a discarded proof range but never shorten it.
+        discard = change["discard_coverage_through_seq"]
+        if previous is not None:
+            discard = max(discard, previous["discard_coverage_through_seq"])
+        if previous and previous["through_seq"] == sequence - 1 and previous["reason"] == change["reason"]:
+            # One expired backlog is one interval. Keep the individual event
+            # receipts for replay, without rebuilding the same partial view.
+            connection.execute(
+                """UPDATE ingest_recovery SET through_seq=?,discard_coverage_through_seq=?
+                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=? AND through_seq=?""",
+                (sequence, discard, *key.sql(), sequence - 1),
+            )
+            if not connection.execute(
+                """SELECT 1 FROM account_coverage_heads
+                    WHERE creator_account_id=? AND active_generation_id IS NOT NULL""",
+                (key.creator_account_id,),
+            ).fetchone():
+                return False
+        else:
+            connection.execute(
+                """INSERT INTO ingest_recovery(creator_account_id,agent_installation_id,agent_stream_id,
+                          first_seq,through_seq,reason,discard_coverage_through_seq) VALUES (?,?,?,?,?,?,?)""",
+                (*key.sql(), sequence, sequence, change["reason"], discard),
+            )
+        self._invalidate_reading(connection, key.creator_account_id, now)
+        return True
+
     def require_recovery(self, key: StreamKey, through: int, reason: Literal["rollback", "refused_coverage"]) -> bool:
         """Withdraw proof before requesting a repair, even if the agent never replies."""
         now = _iso(utc_now())
@@ -469,6 +497,15 @@ class HistoryRepository:
                 expected = checkpoint if replace_only else recovery["through_seq"]
                 if payload.through_seq != expected or (discard is None and not replace_only):
                     raise InvariantViolation("repair must cover exactly the missing or refused sequence range")
+                if discard is not None:
+                    # Superseding a repair must not readmit older queued proof.
+                    prior = connection.execute(
+                        """SELECT discard_coverage_through_seq FROM ingest_recovery
+                            WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
+                              AND through_seq<=? ORDER BY through_seq DESC LIMIT 1""",
+                        (*key.sql(), checkpoint),
+                    ).fetchone()
+                    discard = max(discard, recovery["discard_coverage_through_seq"] or 0, prior[0] if prior else 0)
                 connection.execute(
                     """UPDATE ingest_recovery SET snapshot_id=?,discard_coverage_through_seq=?
                         WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=? AND through_seq=?""",
@@ -1781,7 +1818,9 @@ class HistoryRepository:
             changed = False
             discard_body = False
             conversation_id: str | None = None
-            if kind == "chat.upsert":
+            if kind == "delivery.gap":
+                changed = self._record_delivery_gap(connection, key, payload.source_seq, change, recovery, now)
+            elif kind == "chat.upsert":
                 changed = self._merge_chat(connection, key.creator_account_id, change["chat"], epoch,
                                            payload.source_seq, str(payload.event_id), now)
                 conversation_id = change["chat"]["chat_id"]
@@ -1837,7 +1876,7 @@ class HistoryRepository:
             revision = None
             if changed:
                 revision = self._canonical_revision(connection, key.creator_account_id, now)
-                work_kind = "coverage" if kind == "coverage.observed" else "entity"
+                work_kind = "coverage" if kind in {"coverage.observed", "delivery.gap"} else "entity"
                 work = (key.creator_account_id, revision, work_kind, conversation_id, now)
                 if work_kind == "entity" and connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
                     ids = None if kind == "chat.delete" else []
@@ -1856,7 +1895,7 @@ class HistoryRepository:
                                creator_account_id,canonical_revision,work_kind,conversation_id,created_at
                            ) VALUES (?,?,?,?,?)""", work,
                     )
-            if payload.acquisition_origin == "passive":
+            if payload.acquisition_origin == "passive" and kind != "delivery.gap":
                 expires = _iso(utc_now() + timedelta(seconds=120))
                 connection.execute(
                     """INSERT INTO live_ingest_state(

@@ -502,6 +502,51 @@ test('all Brain-to-Agent fixtures remain accepted before client routing', async 
 
 
 for (const Client of [AgentWebSocketClient, ReadOnlyAgentWebSocketClient]) {
+  test(`${Client.name}: enforce the encoded delivery limit and expiration before sending the next update`, async () => {
+    const sample = (await fixture('ingest.delta')).payload;
+    const entry = seq => ({
+      ...structuredClone(sample), source_seq: seq,
+      event_id: `50000000-0000-4000-8000-${String(seq).padStart(12, '0')}`,
+      expires_at: 20,
+    });
+    const pending = [11, 12, 13, 14].map(entry);
+    const outbox = {
+      now: () => 10,
+      async reconcileCheckpoint(seq) { return { acknowledged_source_seq: seq, account_epoch: 1 }; },
+      async entriesPage(after, limit) { return pending.filter(item => item.source_seq > after).slice(0, limit); },
+      async replaceWithGap(item, reason) {
+        item.change = { type: 'delivery.gap', reason, discard_coverage_through_seq: 14 };
+        delete item.check_id;
+        delete item.expires_at;
+        return item;
+      },
+    };
+    const h = harness({ Client, outbox });
+    const plain = pending[0].change.message;
+    plain.text = 'é';
+    const session = (await fixture('agent.session')).payload;
+    const { event_id, source_seq, acquisition_origin, change, check_id } = pending[0];
+    const payload = {
+      event_id, source_seq, acquisition_origin, change, check_id,
+      agent_installation_id: INSTALLATION_ID, agent_stream_id: STREAM_ID,
+      connection_id: session.connection_id, fencing_token: session.fencing_token, creator_account_id: session.creator_account_id,
+    };
+    const bytes = Buffer.byteLength(JSON.stringify({ type: 'ingest.delta', protocol_version: '2', message_id: event_id, payload }));
+    plain.text += 'x'.repeat(524_288 - bytes);
+    pending[1].change.message.text = plain.text + 'x';
+    pending[2].expires_at = 10;
+    const socket = await connectAndBind(h);
+    await h.client.delivery;
+    const frames = socket.sent.slice(1);
+    assert.equal(Buffer.byteLength(frames[0]), 524_288);
+    const sent = frames.map(raw => parseAgentToBrainMessage(JSON.parse(raw)).payload);
+    assert.deepEqual(sent.map(row => row.source_seq), [11, 12, 13, 14]);
+    assert.deepEqual(sent.map(row => row.change.reason ?? row.change.type),
+      ['message.upsert', 'too_large', 'expired', 'message.upsert']);
+    assert.ok(sent.every(row => !('expires_at' in row)));
+    h.client.stop();
+  });
+
   test(`${Client.name}: a large replay stays bounded and resumes on acknowledgements`, async () => {
     const delta = (await fixture('ingest.delta')).payload;
     const entries = Array.from({ length: 20 }, (_, index) => ({

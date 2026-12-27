@@ -305,17 +305,20 @@ test('both before and after a failed commit the encrypted stores contain only st
   await h.outbox.enqueue(changed);
   await h.outbox.acknowledge(1);
   const manifest = await h.outbox.createSnapshot();
+  assert.deepEqual(await locations('Hello'), ['pending_bodies']);
+  assert.deepEqual(await locations('Changed'), ['pending_bodies']);
   await h.outbox.enqueue({ type: 'message.delete', chat_id: 'chat-1', message_id: 'message-1' });
   await h.outbox.prepareSnapshot();
-  assert.deepEqual(await locations('Hello'), ['outbox']);
-  assert.deepEqual(await locations('Changed'), ['outbox']);
+  assert.deepEqual(await locations('Hello'), []);
+  assert.deepEqual(await locations('Changed'), []);
+  assert.deepEqual((await h.outbox.entries()).map(item => item.change.type), Array(3).fill('message.delete'));
   await assert.rejects(h.outbox.acknowledge(2, manifest.snapshot_id, {
     snapshot_id: manifest.snapshot_id, next_expected_chunk_index: 1, committed: true,
   }), /does not cover/);
-  assert.deepEqual(await locations('Hello'), ['outbox']);
+  assert.deepEqual(await locations('Hello'), []);
   await h.outbox.reconcileCheckpoint(2);
   assert.deepEqual(await locations('Hello'), []);
-  assert.deepEqual(await locations('Changed'), ['outbox']);
+  assert.deepEqual(await locations('Changed'), []);
   const restarted = await harness(storage);
   await restarted.outbox.acknowledge(4);
   const baseline = await restarted.outbox.prepareSnapshot();

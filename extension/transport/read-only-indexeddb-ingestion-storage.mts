@@ -5,13 +5,14 @@ import {
 import type { IngestionRows, IngestionStorage, TransactionGuard } from './ingestion-types.mts';
 import {
   ENCRYPTION_KEY_CHECK_STORE,
+  SWEPT_PENDING_STORE,
   createEncryptedIndexedDbStorage,
 } from './encrypted-indexeddb-storage.mts';
 import { scheduleIndexedDbRequests } from './indexeddb-transaction-scheduler.mts';
 
 export const LEGACY_INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-read-only-account-v1';
 export const INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-read-only-encrypted-account-v1';
-export const INGESTION_DATABASE_VERSION = 6;
+export const INGESTION_DATABASE_VERSION = 7;
 
 export type Protection = 'hmac' | 'clear' | 'history-job';
 export interface StoreSpec {
@@ -40,6 +41,7 @@ export interface StorageOptions {
   keyRangeFactory?: KeyRangeFactory;
   encryptionKey?: string | Uint8Array | ArrayBuffer;
   transactionKeepAlive?: boolean;
+  onPendingExpiry?: (expiresAt: number) => void;
 }
 
 export type AccountStorage<Rows extends IngestionRows = IngestionRows> =
@@ -56,6 +58,11 @@ export const STORE_SPECS = Object.freeze({
     primaryField: 'source_seq',
     primaryProtection: 'clear',
     indexes: Object.freeze({}),
+  }),
+  [INGESTION_STORES.pendingBodies]: Object.freeze({
+    primaryField: 'source_seq',
+    primaryProtection: 'clear',
+    indexes: Object.freeze({ expires_at: 'clear', message_id: 'hmac', chat_id: 'hmac' }),
   }),
   [INGESTION_STORES.chats]: Object.freeze({
     primaryField: 'chat_id',
@@ -151,23 +158,29 @@ function incompatibleStorage() {
   });
 }
 
-function openDatabase(indexedDb: DatabaseFactory, databaseName: string, schema: Schema) {
-  return new Promise<IDBDatabase>((resolve, reject) => {
+function openDatabase(indexedDb: DatabaseFactory, databaseName: string, schema: Schema): Promise<IDBDatabase>;
+function openDatabase(indexedDb: DatabaseFactory, databaseName: string): Promise<IDBDatabase | null>;
+function openDatabase(indexedDb: DatabaseFactory, databaseName: string, schema?: Schema) {
+  return new Promise<IDBDatabase | null>((resolve, reject) => {
     const request = indexedDb.open(databaseName, INGESTION_DATABASE_VERSION);
     let settled = false;
 
     request.onupgradeneeded = (event) => {
       // Earlier formats can contain message bodies outside the queue. Leave them
       // untouched until the user deliberately clears the extension's local data.
-      if (event.oldVersion !== 0) {
+      // Maintenance opens existing partitions only. A reset can delete a
+      // partition between databases() and open(). Never recreate it here.
+      if (!schema || event.oldVersion !== 0) {
         if (!request.transaction) throw new Error('Missing IndexedDB upgrade transaction');
         request.transaction.abort();
         settled = true;
-        reject(incompatibleStorage());
+        if (schema) reject(incompatibleStorage());
+        else resolve(null);
         return;
       }
       const database = request.result;
       database.createObjectStore(ENCRYPTION_KEY_CHECK_STORE);
+      database.createObjectStore(SWEPT_PENDING_STORE);
       for (const [name, spec] of Object.entries(schema)) {
         const store = database.createObjectStore(name, spec.primaryField === null ? {} : { keyPath: spec.primaryField });
         for (const index of Object.keys(spec.indexes)) {
@@ -212,6 +225,68 @@ function transactionCompletion(transaction: IDBTransaction) {
   });
 }
 
+const EXPIRY_BATCH = 500;
+type ExpiryResult = { removed: number; nextExpiry: number | null };
+
+// The desktop key can be unavailable while the browser is running. Use only
+// the expiry index and sequence keys. Replay checks the authenticated deadline
+// independently, even if an alarm has not run yet.
+async function expirePartition(database: IDBDatabase, now: number, limit: number): Promise<ExpiryResult> {
+  const transaction = database.transaction([INGESTION_STORES.pendingBodies, SWEPT_PENDING_STORE],
+    limit ? 'readwrite' : 'readonly');
+  const bodies = transaction.objectStore(INGESTION_STORES.pendingBodies);
+  const cursor = bodies.index('expires_at').openKeyCursor();
+  const result: ExpiryResult = { removed: 0, nextExpiry: null };
+  cursor.onsuccess = () => {
+    const row = cursor.result;
+    if (!row) return;
+    if (typeof row.key !== 'number' || !Number.isSafeInteger(row.key) || row.key < 0) {
+      transaction.abort();
+      return;
+    }
+    if (row.key > now || result.removed >= limit) {
+      result.nextExpiry = row.key;
+      return;
+    }
+    // A clock correction cannot bring back a removed body. Keep just the
+    // sequence and deadline already present in its clear routing fields.
+    transaction.objectStore(SWEPT_PENDING_STORE).put(row.key, row.primaryKey);
+    bodies.delete(row.primaryKey);
+    result.removed++;
+    row.continue();
+  };
+  await transactionCompletion(transaction);
+  return result;
+}
+
+export async function expirePendingBodies(
+  indexedDb: DatabaseFactory = globalThis.indexedDB, now = Date.now(), prefix = INGESTION_DATABASE_NAME_PREFIX,
+): Promise<ExpiryResult> {
+  if (!Number.isSafeInteger(now) || now < 0) throw new Error('Invalid pending delivery clock');
+  let removed = 0;
+  let next = Infinity;
+  const failures = [];
+  for (const { name, version } of await indexedDb.databases()) {
+    if (version !== INGESTION_DATABASE_VERSION || !name?.startsWith(`${prefix}-`)
+      || !/^[0-9a-f]{64}$/.test(name.slice(prefix.length + 1))) continue;
+    let database;
+    try {
+      database = await openDatabase(indexedDb, name);
+      if (!database) continue;
+      const result = await expirePartition(database, now, EXPIRY_BATCH - removed);
+      removed += result.removed;
+      if (result.nextExpiry !== null) next = Math.min(next, result.nextExpiry);
+    } catch (error) {
+      // A broken partition must not block cleanup of the other accounts.
+      failures.push(error);
+    } finally {
+      database?.close();
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, 'Pending delivery cleanup incomplete');
+  return { removed, nextExpiry: Number.isFinite(next) ? next : null };
+}
+
 function cursorPage<T>(
   request: IDBRequest<IDBCursorWithValue | null>, limit: number,
   project: (cursor: IDBCursorWithValue) => T, errorMessage: string,
@@ -254,8 +329,11 @@ function transactionHandle(
     getAllKeys(storeName: string) {
       return requestResult(objectStore(storeName).getAllKeys());
     },
-    getAllKeysFromIndex(storeName: string, indexName: string, key: IDBValidKey) {
-      return requestResult(objectStore(storeName).index(indexName).getAllKeys(key));
+    getAllKeysFromIndex(storeName: string, indexName: string, key: IDBValidKey, limit?: number) {
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000)) {
+        throw new Error('IndexedDB index page limit must be between 1 and 10000');
+      }
+      return requestResult(objectStore(storeName).index(indexName).getAllKeys(key, limit));
     },
     getPage(
       storeName: string,
@@ -366,6 +444,7 @@ function createRawStorage(
         signal?.throwIfAborted();
         assertCurrent?.();
         const transactionStores = [...new Set([...storeNames, ENCRYPTION_KEY_CHECK_STORE])];
+        if (storeNames.includes(INGESTION_STORES.pendingBodies)) transactionStores.push(SWEPT_PENDING_STORE);
         transaction = database.transaction(transactionStores, mode);
         const releaseAsyncWorkHold = transaction.__ofca_hold_for_async_work?.() ?? (() => {});
         const completion = transactionCompletion(transaction);
@@ -427,6 +506,7 @@ export function createAccountStorage<Rows extends IngestionRows>(
     databaseName: raw.databaseName,
     storeSpecs: schema,
     cryptoApi,
+    ...(options.onPendingExpiry && { onPendingExpiry: options.onPendingExpiry }),
     transactionKeepAlive,
   });
 }

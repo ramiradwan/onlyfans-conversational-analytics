@@ -232,7 +232,10 @@ export const coverageEvidence = discriminated({
   }),
 });
 
-export const rawIngestChange = discriminated({
+export const deliveryChange = discriminated({
+  'delivery.gap': object({
+    type: literal('delivery.gap'), reason: literal('expired', 'too_large'), discard_coverage_through_seq: integer(1),
+  }),
   'chat.upsert': object({ type: literal('chat.upsert'), chat: rawChat }),
   'chat.delete': object({ type: literal('chat.delete'), chat_id: nonEmptyString }),
   'message.upsert': object({ type: literal('message.upsert'), message: rawMessage }),

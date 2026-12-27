@@ -14,7 +14,9 @@ export interface RuntimeSummary {
   transport_state?: string;
   runtime_ready?: boolean;
   socket_open?: boolean;
-  pending_entries?: number;
+  pending_entries?: number | null;
+  pending_expires_at?: number | null;
+  missing_message_count?: number;
   captured_chats?: number;
   captured_messages?: number;
 }
@@ -114,7 +116,9 @@ export function projectAuthorizationStatus(
       transport_state: transportState(runtime.transport_state),
       runtime_ready: runtime.runtime_ready === true,
       socket_open: runtime.socket_open === true,
-      pending_entries: count(runtime.pending_entries),
+      pending_entries: runtime.pending_entries == null ? null : count(runtime.pending_entries),
+      pending_expires_at: runtime.pending_expires_at ?? null,
+      missing_message_count: count(runtime.missing_message_count),
       captured_chats: count(runtime.captured_chats),
       captured_messages: count(runtime.captured_messages),
     },

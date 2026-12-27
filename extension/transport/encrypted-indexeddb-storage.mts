@@ -22,10 +22,12 @@ interface EncryptionOptions {
   storeSpecs: Schema;
   cryptoApi?: Crypto;
   transactionKeepAlive?: boolean;
+  onPendingExpiry?: (expiresAt: number) => void;
 }
 
 const FORMAT = 'ofca-idb-aesgcm/v1';
 export const ENCRYPTION_KEY_CHECK_STORE = '__ofca_encryption_key_check';
+export const SWEPT_PENDING_STORE = '__ofca_expired_pending';
 const ENCRYPTION_INFO = new TextEncoder().encode('ofca-extension-indexeddb-encryption-v1');
 const INDEX_INFO = new TextEncoder().encode('ofca-extension-indexeddb-index-v1');
 const COMPARISON_INFO = new TextEncoder().encode('ofca-extension-indexeddb-message-comparison-v1');
@@ -222,6 +224,14 @@ async function encryptedRecord({
 }: RecordOptions & { value: unknown; suppliedKey?: LogicalKey | undefined }) {
   const cloned = structuredClone(value);
   if (storeName === 'messages' && !isMessageRow(cloned)) throw new Error('Invalid stored message receipt');
+  if (storeName === 'outbox') {
+    const change = field(cloned, 'change');
+    // A legacy in-line body would survive the key-independent expiry sweep.
+    if (isRecord(change) && (change.type === 'message.upsert' || (change.type === 'message.pending'
+      && Object.keys(change).some(key => !['type', 'message_id', 'chat_id'].includes(key))))) {
+      throw new Error('Pending message content belongs in the expiring body store');
+    }
+  }
   const primary = logicalPrimary(spec, cloned, suppliedKey);
   const rawPrimary = await tokenFor(primary, spec.primaryProtection, keys, cryptoApi);
   const rawIndexes: Record<string, LogicalKey> = {};
@@ -325,15 +335,16 @@ async function encryptedRouteOnly(
 }
 
 function primaryKey<S extends string>(storeName: S, key: unknown): key is PrimaryKey<S> {
-  return storeName === 'outbox' ? typeof key === 'number' : typeof key === 'string';
+  return storeName === 'outbox' || storeName === 'pending_bodies' ? typeof key === 'number' : typeof key === 'string';
 }
 
-function indexKey<S extends keyof IndexNames>(storeName: S, key: unknown): key is IndexKey<S> {
-  return storeName === 'messages' ? typeof key === 'string' : typeof key === 'number';
+function indexKey<S extends keyof IndexNames>(protection: Protection, key: unknown): key is IndexKey<S> {
+  return protection === 'clear' ? typeof key === 'number' : typeof key === 'string';
 }
 
 const MESSAGE_FIELDS = ['message_id', 'chat_id', 'last_source_seq', 'last_origin'];
-const RECEIPT_FIELDS = new Set([...MESSAGE_FIELDS, 'immutable_mac', 'wording_mac', 'event_kind_mac', 'observation', 'evidence_since_seq', 'missing']);
+const RECEIPT_FIELDS = new Set([...MESSAGE_FIELDS, 'immutable_mac', 'wording_mac', 'event_kind_mac',
+  'observation', 'evidence_since_seq', 'missing', 'oversized_bytes']);
 const TOMBSTONE_FIELDS = new Set([...MESSAGE_FIELDS, 'tombstone']);
 
 function isComparison(value: unknown) {
@@ -349,6 +360,8 @@ function isMessageRow(value: unknown) {
   if (value.tombstone === true) return Object.keys(value).every(key => TOMBSTONE_FIELDS.has(key));
   return Object.keys(value).every(key => RECEIPT_FIELDS.has(key))
     && (value.missing === undefined || value.missing === true)
+    && (value.oversized_bytes === undefined || (typeof value.oversized_bytes === 'number'
+      && Number.isSafeInteger(value.oversized_bytes) && value.oversized_bytes > 0 && value.missing === true))
     && (value.evidence_since_seq === undefined || (typeof value.evidence_since_seq === 'number'
       && Number.isSafeInteger(value.evidence_since_seq) && value.evidence_since_seq > 0
       && value.evidence_since_seq <= Number(value.last_source_seq)))
@@ -360,6 +373,7 @@ function isMessageRow(value: unknown) {
 function transactionHandle<Rows extends IngestionRows>(
   raw: RawTransaction, storeSpecs: Schema, keys: Keys, cryptoApi: Crypto,
   canCompare: () => boolean,
+  noteExpiry: (expiresAt: number) => void,
 ): IngestionTransaction<Rows> {
   async function decrypt<S extends StoreName<Rows>>(storeName: S, rawPrimary: IDBValidKey, envelope: unknown) {
     const row = await decryptedRecord({
@@ -379,6 +393,9 @@ function transactionHandle<Rows extends IngestionRows>(
   }
 
   const handle: IngestionTransaction<Rows> = {
+    async wasSwept(sourceSeq, expiresAt) {
+      return (await raw.get(SWEPT_PENDING_STORE, sourceSeq)) === expiresAt;
+    },
     async messageComparison(messageId, field, value) {
       if (!canCompare()) throw new Error('Message comparison requires an active message transaction');
       // JSON framing also preserves lone UTF-16 surrogates in exact wording comparisons.
@@ -401,12 +418,12 @@ function transactionHandle<Rows extends IngestionRows>(
       const records = await readRecords(storeName, rawKeys);
       return records.map((row) => row.key).sort(compareKeys);
     },
-    async getAllKeysFromIndex(storeName, indexName, key) {
+    async getAllKeysFromIndex(storeName, indexName, key, limit) {
       const spec = validatedSpec(storeSpecs, storeName);
       const protection = spec.indexes[indexName];
       if (protection === undefined) throw new Error(`Encrypted IndexedDB index ${indexName} is not declared`);
       const rawIndexKey = await tokenFor(key, protection, keys, cryptoApi);
-      const rawKeys = await raw.getAllKeysFromIndex(storeName, indexName, rawIndexKey);
+      const rawKeys = await raw.getAllKeysFromIndex(storeName, indexName, rawIndexKey, limit);
       const records = await readRecords(storeName, rawKeys);
       return records.map((row) => row.key).sort(compareKeys);
     },
@@ -440,7 +457,7 @@ function transactionHandle<Rows extends IngestionRows>(
       );
       return decrypted.map(row => {
         const key = field(row.value, indexName);
-        if (!indexKey(storeName, key)) throw new Error('Invalid IndexedDB index key');
+        if (!indexKey<typeof storeName>(protection, key)) throw new Error('Invalid IndexedDB index key');
         return { ...row, indexKey: key };
       });
     },
@@ -460,15 +477,20 @@ function transactionHandle<Rows extends IngestionRows>(
       if (!primaryKey(storeName, encrypted.primary)) throw new Error('Invalid IndexedDB record key');
       if (spec.primaryField === null) await raw.put(storeName, encrypted.envelope, encrypted.rawPrimary);
       else await raw.put(storeName, encrypted.envelope);
+      if (storeName === 'pending_bodies' && typeof encrypted.envelope.expires_at === 'number') {
+        noteExpiry(encrypted.envelope.expires_at);
+      }
       return encrypted.primary;
     },
     async delete(storeName, key) {
       const spec = validatedSpec(storeSpecs, storeName);
       const rawKey = await tokenFor(key, spec.primaryProtection, keys, cryptoApi);
+      if (storeName === 'pending_bodies') await raw.delete(SWEPT_PENDING_STORE, rawKey);
       return raw.delete(storeName, rawKey);
     },
-    clear(storeName) {
+    async clear(storeName) {
       validatedSpec(storeSpecs, storeName);
+      if (storeName === 'pending_bodies') await raw.clear(SWEPT_PENDING_STORE);
       return raw.clear(storeName);
     },
   };
@@ -507,6 +529,7 @@ export function createEncryptedIndexedDbStorage<Rows extends IngestionRows>(rawS
   encryptionKey,
   databaseName,
   storeSpecs,
+  onPendingExpiry,
   cryptoApi = globalThis.crypto,
   transactionKeepAlive = globalThis.IDBKeyRange !== undefined,
 }: EncryptionOptions): AccountStorage<Rows> {
@@ -523,7 +546,8 @@ export function createEncryptedIndexedDbStorage<Rows extends IngestionRows>(rawS
       options.assertCurrent?.();
       const derived = await keys;
       const openedName = await resolvedName;
-      return rawStorage.runTransaction(mode, storeNames, async (raw) => {
+      let earliest = Infinity;
+      const result = await rawStorage.runTransaction(mode, storeNames, async (raw) => {
         let active = true;
         const store = storeNames[0];
         const keepalive = transactionKeepAlive && store !== undefined
@@ -532,12 +556,15 @@ export function createEncryptedIndexedDbStorage<Rows extends IngestionRows>(rawS
         try {
           await assertPartitionKey(raw, mode, openedName, derived, cryptoApi);
           return await work(transactionHandle<Rows>(raw, storeSpecs, derived, cryptoApi,
-            () => active && storeNames.includes('messages')));
+            () => active && storeNames.includes('messages'),
+            deadline => { earliest = Math.min(earliest, deadline); }));
         } finally {
           active = false;
           await keepalive;
         }
       }, options);
+      if (Number.isFinite(earliest)) onPendingExpiry?.(earliest);
+      return result;
     },
   });
 }

@@ -89,9 +89,11 @@ A changed head receives its own sequence. A replay sends each pending change in 
 
 ### Bounded snapshot repair
 
-Both programs require the `confirmed-baseline-v1` delivery contract in `agent.hello`. A strict older receiver rejects the new field. A new receiver rejects a missing field before admitting a lease. Install the two versions together with a clean extension profile.
+Both programs require the `confirmed-baseline-v2` delivery contract in `agent.hello`. Both sides reject an unsupported contract before admitting a lease. Install the two versions together with a clean extension profile.
 
-Only the encrypted outbox holds the exact pending events. The app owns saved messages. Acknowledging a committed prefix advances the confirmed chat records and removes those queued events in the same transaction. An authenticated checkpoint can confirm a lost acknowledgement. A checkpoint ahead of the local stream is an error.
+The app owns saved messages. The encrypted queue holds message bodies separately from their ordered references. Each pending message has seven elapsed days from its first local save. Repeated observations, retries and enrichment do not extend that deadline. Deletion supersedes pending text. Acknowledging a committed prefix advances the confirmed chat records and removes those queued events and bodies in the same transaction. An authenticated checkpoint can confirm a lost acknowledgement. A checkpoint ahead of the local stream is an error.
+
+If a message expires or its complete encoded delta exceeds 512 KiB, Agent preserves its ordered identity and sends a text-free `delivery.gap` instead. Brain commits the gap and withdraws obsolete reading proof atomically. The gap cannot delete an existing message. Agent still requires a new observation or removal before claiming the affected conversation is complete.
 
 A new stream begins at zero. An ordinary Agent snapshot describes the confirmed sequence. It sends confirmed chats followed by message tombstones, with no live messages or reading evidence. The Agent scans bounded pages and saves the cursor. Frames are at most 512 KiB. Chunks target 448 KiB and at most 100 records. One record may use at most 384 KiB. Only commit advances the checkpoint. Repeated identical chunks are safe. Omission never deletes app data. Later changes stay in the queue, including multiple versions of one message.
 

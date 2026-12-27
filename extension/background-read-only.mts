@@ -1,7 +1,7 @@
 import { createReadOnlyAgentRuntime } from './transport/read-only-agent-runtime.mts';
 import { ReadOnlyAgentWebSocketClient } from './transport/read-only-agent-websocket.mts';
 import { createProvisioningCompanionGuard } from './runtime/provisioning-companion-guard.mts';
-import { accountDatabaseName } from './transport/read-only-indexeddb-ingestion-storage.mts';
+import { accountDatabaseName, expirePendingBodies } from './transport/read-only-indexeddb-ingestion-storage.mts';
 import { startWorker } from './runtime/worker.mts';
 
 export const {
@@ -14,5 +14,6 @@ export const {
   createRuntime: createReadOnlyAgentRuntime,
   SocketClient: ReadOnlyAgentWebSocketClient,
   accountDatabaseName,
+  expirePendingBodies,
   provisioningGuard: createProvisioningCompanionGuard,
 });

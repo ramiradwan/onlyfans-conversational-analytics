@@ -307,7 +307,7 @@ def test_production_route_native_noise_identity_proof_and_storage_rpc(route):
                     "capabilities": ["capture.chats"],
                     "extension_version": "2.0.1",
                     "agent_stream_id": str(uuid4()),
-                    "delivery_contract": "confirmed-baseline-v1", "last_acknowledged_source_seq": 0,
+                    "delivery_contract": "confirmed-baseline-v2", "last_acknowledged_source_seq": 0,
                     "applied_config_revision": None,
                 },
             },
@@ -370,7 +370,7 @@ def _parameter_session(socket, oracle, route, *, capable=True):
             "agent_installation_id": route.snapshot.pin.agent_installation_id,
             "requested_creator_account_id": route.local.account,
             "capabilities": ["capture.chats", *(["signing.parameters.v1"] if capable else [])],
-            "extension_version": "2.0.3", "agent_stream_id": str(uuid4()), "delivery_contract": "confirmed-baseline-v1", "last_acknowledged_source_seq": 0,
+            "extension_version": "2.0.3", "agent_stream_id": str(uuid4()), "delivery_contract": "confirmed-baseline-v2", "last_acknowledged_source_seq": 0,
             "applied_config_revision": None}})
     session = _receive(socket, oracle)
     assert session["type"] == "agent.session"
@@ -871,7 +871,7 @@ def _forward_hello(socket, oracle, route, capabilities, **extra):
             "capabilities": capabilities,
             "extension_version": "2.0.5",
             "agent_stream_id": str(uuid4()),
-            "delivery_contract": "confirmed-baseline-v1", "last_acknowledged_source_seq": 0,
+            "delivery_contract": "confirmed-baseline-v2", "last_acknowledged_source_seq": 0,
             "applied_config_revision": None,
             **extra,
         },
@@ -925,7 +925,7 @@ async def _rejected_forward_hello(route, capabilities, **extra):
                     "agent_installation_id": route.snapshot.pin.agent_installation_id,
                     "requested_creator_account_id": route.local.account,
                     "capabilities": capabilities, "extension_version": "2.0.5",
-                    "agent_stream_id": str(uuid4()), "delivery_contract": "confirmed-baseline-v1", "last_acknowledged_source_seq": 0,
+                    "agent_stream_id": str(uuid4()), "delivery_contract": "confirmed-baseline-v2", "last_acknowledged_source_seq": 0,
                     "applied_config_revision": None,
                     **extra,
                 },

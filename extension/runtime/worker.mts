@@ -22,6 +22,7 @@ import { ConsentController } from './consent-controller.mts';
 import { PreviewMetricsStore } from './preview-metrics.mts';
 import { clearExtensionLocalData } from './local-data.mts';
 import { OperationScope, SerialExecutor } from './operation-scope.mts';
+import { watchPendingExpiry } from './pending-expiry.mts';
 import { ActivationEvidenceStore } from './activation-evidence.mts';
 import { LegalActivationController } from './legal-activation-controller.mts';
 import { LegalConsentAuthorization } from './legal-consent-authorization.mts';
@@ -29,13 +30,14 @@ import { legalReleaseBindings } from './legal-release-bindings.mts';
 import type { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import type { RuntimeOptions } from '../transport/read-only-agent-runtime.mts';
 import type { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
-import type { accountDatabaseName } from '../transport/read-only-indexeddb-ingestion-storage.mts';
+import type { accountDatabaseName, expirePendingBodies } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import type { createProvisioningCompanionGuard } from './provisioning-companion-guard.mts';
 
 interface WorkerVariant {
   createRuntime(options: Omit<RuntimeOptions, 'ingestionStorageFactory' | 'outboxFactory'>): AgentRuntime;
   SocketClient: typeof ReadOnlyAgentWebSocketClient;
   accountDatabaseName: typeof accountDatabaseName;
+  expirePendingBodies: typeof expirePendingBodies;
   provisioningGuard?: typeof createProvisioningCompanionGuard;
 }
 
@@ -68,8 +70,13 @@ export function startWorker(variant: WorkerVariant) {
   const captureDiagnostics = new CaptureDiagnostics((diagnostic) => {
     console.warn('[Conversation Analytics] capture observation dropped', diagnostic);
   });
+  const scheduleExpiry = watchPendingExpiry(chrome.alarms, variant.expirePendingBodies, signalDeliveryProgress);
   const agentRuntime = variant.createRuntime({
     chromeAdapter,
+    onPendingExpiry(deadline) {
+      void scheduleExpiry(deadline);
+      signalDeliveryProgress();
+    },
     parameterOwner: signingParameterOwner,
     chromeApi: chrome,
     configHttpFactory: () => companionClient.configAdapter,
@@ -144,7 +151,9 @@ export function startWorker(variant: WorkerVariant) {
     return {
       runtime_ready: transport !== null,
       socket_open: transport?.socket?.readyState === WebSocket.OPEN,
-      pending_entries: durableMeta?.outbox_count ?? 0,
+      pending_entries: durableMeta?.outbox_count ?? null,
+      pending_expires_at: durableMeta?.pending_expires_at ?? null,
+      missing_message_count: durableMeta?.missing_message_count ?? 0,
       captured_chats: durableMeta?.entity_counts?.chats ?? 0,
       captured_messages: durableMeta?.entity_counts?.messages ?? 0,
       startup_error_code: lastStartupErrorCode,

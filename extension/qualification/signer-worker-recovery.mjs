@@ -46,7 +46,7 @@ const attemptedExternalUrls = [];
 
 function durableProjection(snapshot) {
   return { identity: snapshot.identity, chats: snapshot.chats, messages: snapshot.messages,
-    evidence: snapshot.evidence, outbox: snapshot.outbox,
+    evidence: snapshot.evidence, outbox: snapshot.outbox, bodies: snapshot.bodies,
     jobs: snapshot.jobs.map(({ lease_token, updated_at, ...job }) => job) };
 }
 try {
@@ -146,8 +146,11 @@ try {
   assert.deepEqual(final.messages.map((message) => message.message_id), TRAVERSAL_MESSAGE_IDS);
   for (const receipt of final.messages) {
     const item = final.outbox.find(row => row.source_seq === receipt.last_source_seq);
-    assert.equal(item.change.type, 'message.upsert');
-    const { event_kind, ...material } = item.change.message;
+    assert.deepEqual(item.change, { type: 'message.pending', message_id: receipt.message_id, chat_id: receipt.chat_id });
+    const body = final.bodies.find(row => row.source_seq === item.source_seq);
+    assert.equal(body.expires_at, item.expires_at);
+    assert.equal(body.change.type, 'message.upsert');
+    const { event_kind, ...material } = body.change.message;
     assert.deepEqual(material, expectedTraversalMessage(receipt.message_id));
     assert.equal('text' in receipt || 'event_kind' in receipt, false);
     assert.ok(receipt.event_kind_mac);
@@ -158,7 +161,8 @@ try {
   assert.deepEqual(final.evidence.map((row) => row.evidence)
     .filter((row) => row.type === 'conversation.history_started')
     .map((row) => row.conversation_id).sort(), TRAVERSAL_CHAT_IDS);
-  assert.equal(final.outbox.filter((row) => row.change.type === 'message.upsert').length, 5);
+  assert.equal(final.bodies.length, 5);
+  assert.equal(final.outbox.filter((row) => row.change.type === 'message.pending').length, 5);
   assert.equal(JSON.stringify(final.outbox).includes('msg1.'), false);
   assert.deepEqual(cursors.filter((row) => row.conversationId === '101').map((row) => row.cursor),
     [null, 'msg1.101.899', 'msg1.101.898']);
@@ -184,6 +188,24 @@ try {
     await terminateWorker();
   }
   assert.equal(protectedRefreshes, 3);
+  // Commit one delivery, then sweep the rest while the next worker is offline.
+  await startWorker();
+  const committed = final.bodies[0].source_seq;
+  const { snapshot: confirmed } = await request('confirm', { seq: committed });
+  assert.deepEqual(confirmed.bodies, final.bodies.slice(1));
+  assert.ok(confirmed.outbox.every(row => row.source_seq > committed));
+  await terminateWorker();
+  await startWorker();
+  const swept = await request('sweep', { now: Math.max(...confirmed.bodies.map(row => row.expires_at)) });
+  assert.equal(swept.removed, 4);
+  assert.equal(swept.nextExpiry, null);
+  await terminateWorker();
+  await startWorker();
+  const { entries } = await request('replay');
+  assert.deepEqual(entries.map(row => row.source_seq), confirmed.outbox.map(row => row.source_seq));
+  assert.equal(entries.filter(row => row.change.type === 'delivery.gap' && row.change.reason === 'expired').length, 4);
+  assert.equal(entries.some(row => row.change.type === 'message.upsert'), false);
+  await terminateWorker();
   const report = {
     scope: 'qa-source-bundle-real-indexeddb-dedicated-worker', shipping_zip_acceptance: false,
     synthetic_chrome_and_network: true, live_network: false, passed: true,
@@ -197,7 +219,7 @@ try {
     refresh_budget_checks: 7,
     opaque_cursor_resume_verified: true, message_dedup_verified: true,
     chats: final.chats.length, messages: final.messages.length,
-    message_outbox_transitions: final.outbox.filter((row) => row.change.type === 'message.upsert').length,
+    message_outbox_transitions: final.bodies.length, offline_expirations: swept.removed,
     complete_conversations: conversations.length, synthetic_bootstrap_reloads: reloads,
   };
   await writeFile(path.join(outdir, 'signer-worker-recovery-report.json'), `${JSON.stringify(report, null, 2)}\n`);

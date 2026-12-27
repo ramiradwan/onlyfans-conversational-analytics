@@ -1,5 +1,5 @@
 export const AGENT_HELLO = 'agent.hello';
-const DELIVERY_CONTRACT = 'confirmed-baseline-v1';
+const DELIVERY_CONTRACT = 'confirmed-baseline-v2';
 
 interface HelloFields<Text, Capabilities, Sequence, Revision> {
   authTicket: Text;

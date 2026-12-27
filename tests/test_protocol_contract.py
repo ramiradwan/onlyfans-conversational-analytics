@@ -73,12 +73,38 @@ VALID_FIXTURES = sorted(path for path in FIXTURE_ROOT.glob("*.json"))
 
 def test_delivery_contract_is_required_even_when_resuming_a_current_checkpoint():
     frame = json.loads((FIXTURE_ROOT / "agent.hello.json").read_text(encoding="utf-8"))
-    assert frame["payload"].pop("delivery_contract") == "confirmed-baseline-v1"
+    assert frame["payload"].pop("delivery_contract") == "confirmed-baseline-v2"
     with pytest.raises(ValidationError):
         AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(frame))
-    frame["payload"]["delivery_contract"] = "unknown"
+    for unsupported in ("confirmed-baseline-v1", "unknown"):
+        frame["payload"]["delivery_contract"] = unsupported
+        with pytest.raises(ValidationError):
+            AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(frame))
+
+
+def test_delivery_gap_is_a_text_free_delta_with_an_inclusive_proof_fence():
+    frame = json.loads((FIXTURE_ROOT / "ingest.delta.json").read_text(encoding="utf-8"))
+    gap = dict(type="delivery.gap", reason="expired", discard_coverage_through_seq=5)
+    payload = dict(frame["payload"], source_seq=5, change=gap)
+    for reason in ("expired", "too_large"):
+        candidate = dict(payload, change=dict(gap, reason=reason))
+        accepted = AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(dict(frame, payload=candidate)))
+        assert accepted.payload.change.reason == reason
+        assert AGENT_TO_BRAIN_ADAPTER.validate_json(accepted.model_dump_json()) == accepted
+    for invalid in (
+        dict(check_id=None), dict(check_id=frame["message_id"]),
+        dict(change=dict(gap, text="unexpected")), dict(change=dict(gap, reason="unavailable")),
+        *(dict(change=dict(gap, discard_coverage_through_seq=n)) for n in (4, 2**53, True, 6.5)),
+    ):
+        with pytest.raises(ValidationError):
+            AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(dict(frame, payload=dict(payload, **invalid))))
+    chunk = json.loads((FIXTURE_ROOT / "ingest.snapshot.json").read_text(encoding="utf-8"))
+    fields = ("connection_id", "fencing_token", "creator_account_id", "agent_installation_id",
+              "agent_stream_id", "snapshot_id")
+    chunk["payload"] = {field: chunk["payload"][field] for field in fields}
+    chunk["payload"].update(frame_kind="chunk", chunk_index=0, entity_kind="message", records=[gap])
     with pytest.raises(ValidationError):
-        AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(frame))
+        AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(chunk))
 
 
 def test_repair_metadata_is_explicit_and_never_admits_snapshot_coverage():

@@ -220,6 +220,102 @@ def test_snapshot_progress_survives_restart_and_conflicting_commit_replay_reject
     assert conflict.code == "chunk_conflict"
 
 
+def _reading(generation):
+    at = "2026-07-19T10:01:00Z"
+    return [dict(type="coverage.observed", evidence=dict(generation_id=generation, **item)) for item in (
+        dict(type="generation.started", as_of=at, authorization_revision="consent-1"),
+        dict(type="inventory.ended", observed_at=at),
+        dict(type="conversation.history_started", conversation_id="chat-1", earliest_observed_at=None, observed_at=at),
+        dict(type="conversation.head_reconciled", conversation_id="chat-1", reconciled_through=at),
+        dict(type="generation.closed", closed_at=at),
+    )]
+
+
+def test_delivery_gap_is_atomic_and_later_deliveries_cannot_reinstate_stale_proof(monkeypatch):
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    key, _ = commit_base_snapshot(history)
+    authorize_history(history)
+    for sequence, item in enumerate(_reading(str(uuid4())), 1):
+        history.commit_delta(key, delta(sequence, item))
+    assert history.coverage(ACCOUNT_ID)["status"] == "complete"
+    repositories.projection.catch_up(ACCOUNT_ID)
+    check = uuid4()
+    with history.database.transaction() as db:
+        db.execute("""UPDATE message_catchup SET active_check_id=?,gap_open=0,confirmed_through=?
+                       WHERE creator_account_id=?""", (str(check), "2026-07-19T10:01:00Z", ACCOUNT_ID))
+    missing = delta(6, dict(type="delivery.gap", reason="expired", discard_coverage_through_seq=13),
+                    origin="passive")
+    second = delta(7, dict(type="delivery.gap", reason="expired", discard_coverage_through_seq=7))
+    assert history.commit_delta(key, second).status == "gap"
+
+    def interrupt(*args):
+        raise RuntimeError("interrupted before checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history, "_advance_checkpoint", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted before checkpoint"):
+            history.commit_delta(key, missing)
+    assert history.checkpoint(key) == 5
+    assert history.coverage(ACCOUNT_ID)["status"] == "complete"
+    with history.database.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM ingest_recovery").fetchone()[0] == 0
+        assert db.execute("SELECT active_check_id FROM message_catchup").fetchone()[0] == str(check)
+    assert history.commit_delta(key, missing).canonical_revision is not None
+    assert history.commit_delta(key, second).canonical_revision is None
+    assert history.commit_delta(key, missing).status == "duplicate"
+    assert history.commit_delta(key, missing.model_copy(update={"event_id": uuid4()})).status == "rejected"
+    with history.database.read() as db:
+        assert tuple(db.execute("SELECT active_check_id,gap_open,confirmed_through FROM message_catchup").fetchone()) == (None, 1, None)
+        assert db.execute("SELECT COUNT(*) FROM live_ingest_state").fetchone()[0] == 0
+        assert [tuple(row) for row in db.execute(
+            "SELECT first_seq,through_seq,reason,discard_coverage_through_seq FROM ingest_recovery"
+        )] == [(6, 7, "expired", 13)]
+    pending = delta(8, dict(type="message.upsert", message=raw_message("next"))).model_copy(update=dict(check_id=check))
+    assert history.commit_delta(key, pending).status == "accepted"
+    for sequence, item in enumerate(_reading(str(uuid4())), 9):
+        assert history.commit_delta(key, delta(sequence, item)).status == "accepted"
+    with history.database.read() as db:
+        assert {row[0] for row in db.execute("SELECT message_id FROM account_messages WHERE is_deleted=0")} == {"message-1", "next"}
+        assert "check_id" not in json.loads(db.execute("SELECT event_json FROM raw_ingest_events WHERE source_seq=8").fetchone()[0])
+    assert history.coverage(ACCOUNT_ID)["generation_id"] is None
+    repositories.projection.catch_up(ACCOUNT_ID)
+    assert repositories.projection.window_snapshot(ACCOUNT_ID)["coverage"]["status"] == "partial"
+    for sequence, item in enumerate(_reading(str(uuid4())), 14):
+        history.commit_delta(key, delta(sequence, item))
+    assert history.coverage(ACCOUNT_ID)["status"] == "complete"
+
+
+def test_delivery_gap_and_rollback_preserve_each_others_coverage_fences(tmp_path):
+    def reopen():
+        return create_canonical_repositories(
+            "sqlite", canonical_path=tmp_path / "canonical.sqlite3", projection_path=tmp_path / "projection.sqlite3"
+        ).history
+
+    history = reopen()
+    key, _ = commit_base_snapshot(history)
+    authorize_history(history)
+
+    def restore(through, discard):
+        assert history.require_recovery(key, through, "rollback")
+        sid = uuid4()
+        start = begin(sid, chunks=0, chats=0, messages=0).model_copy(update=dict(
+            through_seq=through, discard_coverage_through_seq=discard))
+        assert history.begin_snapshot(key, start).status == "accepted"
+        assert history.commit_snapshot(key, commit(sid, 0)).committed_source_seq == through
+
+    restore(3, 10)
+    gap = delta(4, dict(type="delivery.gap", reason="too_large", discard_coverage_through_seq=4))
+    assert history.commit_delta(key, gap).status == "accepted"
+    history = reopen()
+    assert history.commit_delta(key, gap).status == "duplicate"
+    restore(5, 5)
+    for sequence, item in enumerate(_reading(str(uuid4())), 6):
+        history.commit_delta(key, delta(sequence, item))
+    assert history.coverage(ACCOUNT_ID)["generation_id"] is None
+    assert history.coverage(ACCOUNT_ID)["status"] == "partial"
+
+
 def test_restore_withdraws_proof_before_repair_and_replays_pending_events_in_order(tmp_path):
     def reopen():
         return create_canonical_repositories(
@@ -232,18 +328,9 @@ def test_restore_withdraws_proof_before_repair_and_replays_pending_events_in_ord
     authorize_history(history)
     at = "2026-07-19T10:01:00Z"
 
-    def reading(generation):
-        return [dict(type="coverage.observed", evidence=dict(generation_id=generation, **item)) for item in (
-            dict(type="generation.started", as_of=at, authorization_revision="consent-1"),
-            dict(type="inventory.ended", observed_at=at),
-            dict(type="conversation.history_started", conversation_id="chat-1", earliest_observed_at=None, observed_at=at),
-            dict(type="conversation.head_reconciled", conversation_id="chat-1", reconciled_through=at),
-            dict(type="generation.closed", closed_at=at),
-        )]
-
     for sequence in range(1, 66):
         history.commit_delta(key, delta(sequence, dict(type="chat.upsert", chat=chat())))
-    for sequence, item in enumerate(reading(str(uuid4())), 66):
+    for sequence, item in enumerate(_reading(str(uuid4())), 66):
         history.commit_delta(key, delta(sequence, item))
     assert history.coverage(ACCOUNT_ID)["status"] == "complete"
     repositories.projection.catch_up(ACCOUNT_ID)
@@ -300,7 +387,7 @@ def test_restore_withdraws_proof_before_repair_and_replays_pending_events_in_ord
     pending = delta(101, dict(type="message.upsert", message=raw_message("pending"))).model_copy(update=dict(check_id=check))
     assert history.commit_delta(key, pending).status == "accepted"
     assert history.commit_delta(key, pending).status == "duplicate"
-    for sequence, item in enumerate(reading(str(uuid4())), 102):
+    for sequence, item in enumerate(_reading(str(uuid4())), 102):
         assert history.commit_delta(key, delta(sequence, item)).status == "accepted"
     stale_check = dict(type="check.completed", generation_id=str(check), kind="catch_up",
                        final_source_seq=106, pages_read=1, counts=dict(list=1, messages=0, probes=0))
@@ -314,7 +401,7 @@ def test_restore_withdraws_proof_before_repair_and_replays_pending_events_in_ord
     assert history.coverage(ACCOUNT_ID)["generation_id"] is None
     assert history.coverage(ACCOUNT_ID)["status"] == "partial"
     # A new, authorized reading that only reached the head still lacks a boundary.
-    started, ended, boundary, head, closed = reading(str(uuid4()))
+    started, ended, boundary, head, closed = _reading(str(uuid4()))
     for sequence, item in enumerate((started, ended, head, closed), 109):
         history.commit_delta(key, delta(sequence, item))
     assert history.coverage(ACCOUNT_ID)["status"] == "partial"

@@ -4,12 +4,160 @@ import test from 'node:test';
 import { INGESTION_STORES } from '../transport/durable-outbox.mts';
 import { mergeMessage } from '../transport/entity-merge.mts';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
-import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
+import { createIndexedDbIngestionStorage, expirePendingBodies as expireAuthoring } from '../transport/indexeddb-ingestion-storage.mts';
+import {
+  createReadOnlyIndexedDbIngestionStorage, expirePendingBodies as expireReadOnly,
+} from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const KEY_A = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 const KEY_B = 'ERERERERERERERERERERERERERERERERERERERERERE=';
+
+function body(source_seq, expires_at, message_id = 'private-message', chat_id = 'private-chat') {
+  return {
+    source_seq, expires_at, message_id, chat_id,
+    change: { type: 'message.upsert', message: {
+      message_id, chat_id, text: 'synthetic body marker', sender_platform_user_id: 'sender',
+      sent_at: '2026-07-18T10:01:00Z', direction: 'inbound',
+    } },
+  };
+}
+
+async function writeBodies(storage, rows) {
+  await storage.runTransaction('readwrite', ['pending_bodies'], async tx => {
+    for (const row of rows) await tx.put('pending_bodies', row);
+  });
+}
+
+for (const [name, create, expire] of [
+  ['authoring', createIndexedDbIngestionStorage, expireAuthoring],
+  ['read-only', createReadOnlyIndexedDbIngestionStorage, expireReadOnly],
+]) {
+  test(`${name} authenticates deadlines, hides identifiers, and schedules only committed writes`, async () => {
+    const indexedDb = new FakeIndexedDb();
+    const deadlines = [];
+    const storage = create(indexedDb, {
+      creatorAccountId: 'owner', installationId: 'desktop', encryptionKey: KEY_A,
+      onPendingExpiry: expiry => deadlines.push(expiry),
+    });
+    const rows = [body(1, 200), body(2, 100), body(3, 300, 'another-message')];
+    await writeBodies(storage, rows);
+    await assert.rejects(storage.runTransaction('readwrite', ['pending_bodies'], async tx => {
+      await tx.put('pending_bodies', body(4, 50));
+      throw new Error('injected interruption');
+    }), /injected interruption/);
+    assert.deepEqual(deadlines, [100]);
+    const db = await storage.databaseName;
+    assert.doesNotMatch(serializedRecords(indexedDb, db), /private-chat|private-message|synthetic body marker/);
+    await storage.runTransaction('readonly', ['pending_bodies'], async tx => {
+      assert.deepEqual(await tx.getAllKeysFromIndex('pending_bodies', 'message_id', 'private-message'), [1, 2]);
+      assert.deepEqual(await tx.getAllKeysFromIndex('pending_bodies', 'chat_id', 'private-chat', 2), [1, 2]);
+      const [first] = await tx.getPageFromIndex('pending_bodies', 'expires_at', { limit: 1 });
+      assert.deepEqual(first, { key: 2, indexKey: 100, value: rows[1] });
+    });
+    const store = indexedDb.databaseStates.get(db).stores.get('pending_bodies');
+    store.records.get(1).expires_at++;
+    await assert.rejects(storage.runTransaction('readonly', ['pending_bodies'], tx => tx.get('pending_bodies', 1)),
+      /could not be authenticated/);
+  });
+
+  test(`${name} removes due bodies across accounts without a desktop key and preserves the queue`, async () => {
+    const indexedDb = new FakeIndexedDb();
+    const a = create(indexedDb, { creatorAccountId: 'first', installationId: 'desktop', encryptionKey: KEY_A });
+    const b = create(indexedDb, { creatorAccountId: 'second', installationId: 'other', encryptionKey: KEY_B });
+    await writeBodies(a, [body(1, 300), body(2, 100)]);
+    await writeBodies(b, [body(1, 100), body(2, 200)]);
+    const header = { source_seq: 2, expires_at: 100, acquisition_origin: 'passive', event_id: crypto.randomUUID(),
+      change: { type: 'message.pending', message_id: 'private-message', chat_id: 'private-chat' } };
+    for (const change of [body(2, 100).change, { ...header.change, text: 'extra' }]) {
+      await assert.rejects(a.runTransaction('readwrite', ['outbox'], tx => tx.put('outbox', { ...header, change })),
+        /expiring body store/);
+    }
+    await a.runTransaction('readwrite', ['outbox'], tx => tx.put('outbox', header));
+    assert.deepEqual(await expire(indexedDb, 99), { removed: 0, nextExpiry: 100 });
+    assert.deepEqual(await expire(indexedDb, 100), { removed: 2, nextExpiry: 200 });
+    await a.runTransaction('readonly', ['outbox', 'pending_bodies'], async tx => {
+      assert.deepEqual(await tx.get('outbox', 2), header);
+      assert.deepEqual(await tx.getAll('pending_bodies'), [body(1, 300)]);
+    });
+    await b.runTransaction('readonly', ['pending_bodies'], async tx => {
+      assert.deepEqual(await tx.getAll('pending_bodies'), [body(2, 200)]);
+    });
+    assert.deepEqual(await expire(indexedDb, 300), { removed: 2, nextExpiry: null });
+    assert.deepEqual(await expire(indexedDb, 300), { removed: 0, nextExpiry: null });
+  });
+}
+
+test('offline cleanup keeps the sequence for a lost confirmation, an expired delivery and the next valid event', async () => {
+  const indexedDb = new FakeIndexedDb();
+  const options = { creatorAccountId: 'owner', installationId: 'desktop', encryptionKey: KEY_A };
+  const storage = () => createReadOnlyIndexedDbIngestionStorage(indexedDb, options);
+  const start = Date.parse('2026-07-17T17:00:00Z');
+  const deadline = start + 7 * 86_400_000;
+  let now = start;
+  const open = () => new DurableIngestOutbox({ storage: storage(), creatorAccountId: 'owner', now: () => now });
+  const first = open();
+  await first.enqueue({ type: 'chat.upsert', chat: {
+    chat_id: 'private-chat', record_kind: 'placeholder', platform_user_id: null, display_name: null, updated_at: null,
+  } });
+  await first.acknowledge(1);
+  const change = id => ({ type: 'message.upsert', message: {
+    ...body(1, deadline, id).change.message, sent_at: new Date(now).toISOString(),
+  } });
+  await first.enqueue(change('confirmed'));
+  const missing = await first.enqueue(change('unconfirmed'));
+  now += 3 * 86_400_000;
+  const later = await first.enqueue(change('later'));
+  assert.deepEqual(await expireReadOnly(indexedDb, deadline - 1), { removed: 0, nextExpiry: deadline });
+  now = deadline;
+  assert.deepEqual(await expireReadOnly(indexedDb, now), { removed: 2, nextExpiry: deadline + 3 * 86_400_000 });
+  const restarted = open();
+  await restarted.initialize();
+  await restarted.reconcileCheckpoint(2);
+  const [gap, valid] = await restarted.entries();
+  assert.equal(gap.event_id, missing.event_id);
+  assert.equal(gap.source_seq, 3);
+  assert.deepEqual(gap.change, { type: 'delivery.gap', reason: 'expired', discard_coverage_through_seq: 4 });
+  assert.deepEqual(valid, later);
+  await restarted.acknowledge(4);
+  await storage().runTransaction('readonly', ['pending_bodies', 'messages'], async tx => {
+    assert.deepEqual(await tx.getAll('pending_bodies'), []);
+    assert.equal((await tx.get('messages', 'confirmed')).missing, undefined);
+    assert.equal((await tx.get('messages', 'unconfirmed')).missing, true);
+    assert.equal((await tx.get('messages', 'later')).missing, undefined);
+  });
+});
+
+test('one cleanup bounds work across accounts and resumes inside a shared deadline', async () => {
+  const indexedDb = new FakeIndexedDb();
+  for (const creatorAccountId of ['first', 'second']) {
+    const storage = createReadOnlyIndexedDbIngestionStorage(indexedDb, {
+      creatorAccountId, installationId: 'desktop', encryptionKey: KEY_A,
+    });
+    await writeBodies(storage, Array.from({ length: 251 }, (_, i) => body(i + 1, 100)));
+  }
+  assert.deepEqual(await expireReadOnly(indexedDb, 101), { removed: 500, nextExpiry: 100 });
+  assert.deepEqual(await expireReadOnly(indexedDb, 101), { removed: 2, nextExpiry: null });
+});
+
+test('a failed cleanup rolls back one partition without blocking the next and can be retried', async () => {
+  const indexedDb = new FakeIndexedDb();
+  const create = creatorAccountId => createReadOnlyIndexedDbIngestionStorage(indexedDb, {
+    creatorAccountId, installationId: 'desktop', encryptionKey: KEY_A,
+  });
+  const a = create('first');
+  const b = create('second');
+  await writeBodies(a, [body(1, 100), body(2, 200)]);
+  await writeBodies(b, [body(1, 100)]);
+  const store = indexedDb.databaseStates.get(await a.databaseName).stores.get('pending_bodies');
+  // An invalid routing key encountered after the first delete must abort the whole page.
+  store.records.get(2).expires_at = 'invalid';
+  await assert.rejects(expireReadOnly(indexedDb, 300), /cleanup incomplete/);
+  assert.equal(store.records.size, 2);
+  assert.equal(indexedDb.databaseStates.get(await b.databaseName).stores.get('pending_bodies').records.size, 0);
+  store.records.get(2).expires_at = 200;
+  assert.deepEqual(await expireReadOnly(indexedDb, 300), { removed: 2, nextExpiry: null });
+});
 
 function serializedRecords(indexedDb, databaseName) {
   return JSON.stringify([...indexedDb.databaseStates.get(databaseName).stores].map(
@@ -158,10 +306,12 @@ for (const [name, factory] of [
         return stores;
       });
     };
-    const { outbox, ...others } = await readStores();
-    assert.equal(outbox.length, 3);
+    const { pending_bodies: pending, ...others } = await readStores();
+    assert.deepEqual(pending.map(body => body.change.message.text), [A, B, A]);
+    assert.equal(others.outbox.length, 3);
     assert.doesNotMatch(JSON.stringify(others), /body-marker|kind-marker/);
     await first.acknowledge(3);
+    assert.deepEqual((await readStores()).pending_bodies.map(body => body.source_seq), [4]);
     assert.deepEqual((await first.entries()).map(item => item.change), [change(A)]);
     await first.acknowledge(4);
     const restarted = new DurableIngestOutbox({ storage: storage(), creatorAccountId: 'owner' });
@@ -172,6 +322,7 @@ for (const [name, factory] of [
     assert.equal(all.snapshot_chunks.length, 1);
     assert.equal(all.snapshot_chunks[0].entity_kind, 'chat');
     assert.deepEqual(all.outbox, []);
+    assert.deepEqual(all.pending_bodies, []);
     assert.equal(all.messages.length, 1);
     const [receipt] = all.messages;
     assert.deepEqual(Object.keys(receipt).sort(), [

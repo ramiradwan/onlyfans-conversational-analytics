@@ -2313,6 +2313,33 @@ def test_missing_checkpoint_requires_a_marker_only_repair_even_after_reconnect()
                 assert db.execute("SELECT committed_source_seq FROM ingest_checkpoints").fetchone()[0] == 100
 
 
+def test_delivery_gap_lost_acknowledgement_resumes_without_granting_history():
+    with TestClient(app) as client:
+        with client.websocket_connect("/__test__/agent-protocol") as agent:
+            hello, session = agent_handshake(agent)
+            commit_fixture_snapshot(agent, session, hello)
+            gap = bind_agent_payload(fixture("ingest.delta"), session, hello)
+            gap["payload"].update(source_seq=1, change=dict(
+                type="delivery.gap", reason="too_large", discard_coverage_through_seq=2))
+            agent.send_json(gap)
+            assert agent.receive_json()["payload"]["committed_source_seq"] == 1
+        with client.websocket_connect("/__test__/agent-protocol") as resumed:
+            hello, session = agent_handshake(resumed, acknowledged=0)
+            assert session["payload"]["resume_action"] == "resume"
+            assert session["payload"]["committed_source_seq"] == 1
+            resumed.send_json(bind_agent_payload(gap, session, hello))
+            assert resumed.receive_json()["payload"]["committed_source_seq"] == 1
+            following = bind_agent_payload(fixture("ingest.delta"), session, hello)
+            following["payload"].update(source_seq=2, event_id=str(uuid4()))
+            resumed.send_json(following)
+            assert resumed.receive_json()["payload"]["committed_source_seq"] == 2
+            with transport_manager.canonical_database.read() as db:
+                assert db.execute("SELECT COUNT(*) FROM raw_ingest_events").fetchone()[0] == 2
+                assert db.execute("SELECT COUNT(*) FROM history_settings WHERE desired_state='running'").fetchone()[0] == 0
+                assert tuple(db.execute("SELECT reason,through_seq FROM ingest_recovery").fetchone()) == ("too_large", 1)
+            assert transport_manager.history.coverage(DEV_ACCOUNT_ID)["status"] == "partial"
+
+
 def test_refusal_survives_disconnect_before_begin_and_replacement_of_a_lost_manifest():
     with TestClient(app) as client:
         with client.websocket_connect("/__test__/agent-protocol") as agent:
