@@ -29,7 +29,7 @@ flowchart LR
     SERVICE -->|acknowledgements and configuration| EXTENSION
 ```
 
-Consented history reads use packaged signing logic for one validated platform revision. Requests are made to OnlyFans within the user’s existing authenticated browser session; the extension does not read or export raw passwords or authentication cookies. A revision mismatch fails closed and requires an extension update.
+With consent, the extension reads history from OnlyFans in the user’s existing browser session. It does not read or export passwords or authentication cookies. The extension includes the signing code. The desktop app delivers signed updates to the signing parameters. The extension verifies them before use, so compatible changes need no extension update. See [ADR 0055](../docs/adr/0055-verified-signing-parameter-delivery.md).
 
 ## Runtime variants
 
@@ -71,7 +71,7 @@ This mode runs headless, writes the report and discards the temporary package on
 
 ## Security boundaries
 
-- OnlyFans and loopback host access are optional permissions granted through user actions.
+- The manifest requires access to `http://bridge.localhost/*`. The user chooses whether to grant access to OnlyFans and the optional `webRequest` permission.
 - The extension can access only data and actions available to the signed-in creator session.
 - The local service binds each extension connection to an authenticated creator account.
 - Commands must pass account, session, configuration, and schema checks before execution.

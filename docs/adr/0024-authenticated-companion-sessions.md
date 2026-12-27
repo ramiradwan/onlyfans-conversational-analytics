@@ -75,7 +75,7 @@ Loopback reachability proves nothing about who is listening. The installation ke
 ## Consequences
 
 - The extension talks to Brain only over the loopback WebSocket. The plain HTTP adapters, WebSocket opening headers, URL parameters, external extension messages, and error paths must not carry Full-mode secrets. The session must carry every Full-mode boundary, not just message frames.
-- Agent sockets use `ws://127.0.0.1:17871`. The manifest grants no local host permission; its CSP permits that exact WebSocket origin. Brain exposes no HTTP or Bridge WebSocket surface on that origin, so it cannot issue Bridge cookies there. Browser tests seed cookies on both origins and require their absence at a hostile listener.
+- Agent sockets use `ws://127.0.0.1:17871`. The manifest grants no host permission for `127.0.0.1`. Its CSP permits that exact WebSocket origin. Brain exposes no HTTP or Bridge WebSocket surface on that origin, so it cannot issue Bridge cookies there. Browser tests seed cookies on both origins and require their absence at a hostile listener.
 - Bridge remains on `bridge.localhost`. Its existing external extension message can request public provisioning identity only while Agent is unpaired. It cannot bind Full-mode credentials or authorize a session.
 - The extension ships a WebAssembly Noise implementation. That requires `wasm-unsafe-eval` in the extension CSP and a supply-chain review of the Noise library and its build.
 - Brain gains a pairing WebSocket path, per-pairing Noise keys held in its encrypted store (ADR 0019), a pairing-transcript signing purpose for the installation key, and a Bridge confirmation view.

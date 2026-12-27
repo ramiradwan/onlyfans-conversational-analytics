@@ -12,7 +12,7 @@ The [pairing contract](../../docs/companion-pairing-contract.md) defines the ide
 
 `background-read-only.mts` supplies the companion client's storage, configuration and WebSocket adapters to the read-only runtime. `background.mts` uses the same client for the authoring runtime. The popup opens a persistent comparison window; Bridge provides the authenticated confirmation and revocation controls.
 
-The build packages the production grant trust set, static Snow glue and WASM. Directory and ZIP audits check their identities and the exact manifest policy. The CSP permits locally packaged WASM and `ws://127.0.0.1:17871`; the manifest grants no local host permission. Brain rejects credentials on socket opening and serves no Bridge HTTP content on that origin. Bridge remains at `http://bridge.localhost:17871`.
+The build packages the production grant trust set, static Snow glue and WASM. Directory and ZIP audits check their identities and the exact manifest policy. The CSP permits locally packaged WASM and `ws://127.0.0.1:17871`. The manifest requires host access to `http://bridge.localhost/*` and grants none for `127.0.0.1`. Brain rejects credentials on socket opening and serves no Bridge HTTP content on that origin. Bridge remains at `http://bridge.localhost:17871`.
 
 ## Local state
 
