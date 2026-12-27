@@ -260,7 +260,7 @@ def test_retired_mark_survives_each_write(env, monkeypatch, recursive, queue, re
         'soft_delete': _message_update('is_deleted',1,'b1'),
         'physical_delete': lambda db: db.execute('DELETE FROM account_messages WHERE creator_account_id=? AND message_id=?',(ACCOUNT,'b1')),
         'tombstone': _tombstone('message','b1'),
-        'barrier': _barrier('message','b1'),
+        'barrier': _barrier('message','b1',x.now.isoformat()),
         'selection': lambda db: db.execute('UPDATE findings_selections SET selection_version=selection_version+1 WHERE creator_account_id=?',(ACCOUNT,)),
         'collapse': collapse,
     }

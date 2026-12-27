@@ -305,12 +305,10 @@ def test_every_deletion_authority_reader_is_reviewed(history):
         derived_deletion_work_update
         knowledge_barrier_insert
         knowledge_barrier_update
+        knowledge_barrier_wide_insert
+        knowledge_barrier_wide_update
+        knowledge_participant_scope_insert
         knowledge_participant_scope
-        knowledge_result_barrier_insert
-        knowledge_result_barrier_update
-        knowledge_result_barrier_wide_insert
-        knowledge_result_barrier_wide_update
-        knowledge_result_participant
         managed_account_deletion_operation_insert
         managed_account_deletion_operation_update
         participant_deletion_chat_scope_scrub

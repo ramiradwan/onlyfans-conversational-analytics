@@ -1,3 +1,91 @@
+-- Replace the former lifetime checks before reconciling historical cutoffs.
+-- Pending sources also locate unfinished members of a partially sealed job.
+DROP TRIGGER knowledge_barrier_insert;
+DROP TRIGGER knowledge_barrier_update;
+DROP TRIGGER knowledge_participant_scope;
+DROP TRIGGER knowledge_result_barrier_insert;
+DROP TRIGGER knowledge_result_barrier_update;
+DROP TRIGGER knowledge_result_barrier_wide_insert;
+DROP TRIGGER knowledge_result_barrier_wide_update;
+DROP TRIGGER knowledge_result_participant;
+DROP VIEW knowledge_barrier_jobs;
+DROP VIEW knowledge_result_barriers;
+
+-- A missing, deleted or mismatched source cannot prove a later lifetime.
+CREATE VIEW knowledge_barrier_jobs AS
+SELECT r.*, CASE WHEN m.lifecycle_origin='creator_import' THEN m.lifecycle_started_at
+                 ELSE m.sent_at END AS source_at,
+            CASE WHEN m.lifecycle_origin='creator_import' THEN m.lifecycle_started_at END AS imported_at
+FROM (
+    SELECT job_id,creator_account_id,conversation_id,message_id,participant_id FROM knowledge_sources
+    UNION ALL
+    SELECT job_id,creator_account_id,conversation_id,message_id,participant_id FROM knowledge_results
+) r LEFT JOIN account_messages m ON m.creator_account_id=r.creator_account_id AND m.message_id=r.message_id
+    AND m.chat_id=r.conversation_id AND m.sender_platform_user_id=r.participant_id AND m.is_deleted=0;
+
+-- One covered member retires its entire seal or unsealed job. Retire a seal
+-- first so its own cascade can release any remaining staging rows.
+CREATE TRIGGER knowledge_barrier_retire INSTEAD OF INSERT ON knowledge_barrier_jobs
+BEGIN
+    INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals WHERE job_id=NEW.job_id;
+    DELETE FROM knowledge_jobs WHERE job_id=NEW.job_id;
+END;
+
+-- Give the frequent single-message expiry its own indexed lookup. Ordinary
+-- messages have no import time and remain covered regardless of sent_at.
+CREATE TRIGGER knowledge_barrier_insert AFTER INSERT ON deletion_barriers WHEN NEW.scope_kind='message'
+BEGIN
+    INSERT INTO knowledge_barrier_jobs(job_id)
+    SELECT DISTINCT job_id FROM knowledge_barrier_jobs
+    WHERE creator_account_id=NEW.creator_account_id AND message_id=NEW.scope_key
+      AND sent_before_deletion(imported_at,NEW.deleted_at);
+END;
+CREATE TRIGGER knowledge_barrier_update
+AFTER UPDATE OF creator_account_id,scope_kind,scope_key,deleted_at ON deletion_barriers WHEN NEW.scope_kind='message'
+BEGIN
+    INSERT INTO knowledge_barrier_jobs(job_id)
+    SELECT DISTINCT job_id FROM knowledge_barrier_jobs
+    WHERE creator_account_id=NEW.creator_account_id AND message_id=NEW.scope_key
+      AND sent_before_deletion(imported_at,NEW.deleted_at);
+END;
+
+CREATE VIEW knowledge_barrier_scopes AS
+    SELECT job_id,creator_account_id,'account' AS kind,'*' AS key,source_at FROM knowledge_barrier_jobs
+    UNION ALL SELECT job_id,creator_account_id,'conversation',conversation_id,source_at FROM knowledge_barrier_jobs
+    UNION ALL SELECT job_id,creator_account_id,'participant',participant_id,source_at FROM knowledge_barrier_jobs;
+
+CREATE TRIGGER knowledge_barrier_wide_insert AFTER INSERT ON deletion_barriers WHEN NEW.scope_kind!='message'
+BEGIN
+    INSERT INTO knowledge_barrier_jobs(job_id)
+    SELECT DISTINCT job_id FROM knowledge_barrier_scopes
+    WHERE creator_account_id=NEW.creator_account_id AND kind=NEW.scope_kind AND key=NEW.scope_key
+      AND sent_before_deletion(source_at,NEW.deleted_at);
+END;
+CREATE TRIGGER knowledge_barrier_wide_update
+AFTER UPDATE OF creator_account_id,scope_kind,scope_key,deleted_at ON deletion_barriers WHEN NEW.scope_kind!='message'
+BEGIN
+    INSERT INTO knowledge_barrier_jobs(job_id)
+    SELECT DISTINCT job_id FROM knowledge_barrier_scopes
+    WHERE creator_account_id=NEW.creator_account_id AND kind=NEW.scope_kind AND key=NEW.scope_key
+      AND sent_before_deletion(source_at,NEW.deleted_at);
+END;
+
+CREATE TRIGGER knowledge_participant_scope_insert AFTER INSERT ON participant_deletion_chat_scopes
+BEGIN
+    INSERT INTO knowledge_barrier_jobs(job_id)
+    SELECT DISTINCT job_id FROM knowledge_barrier_jobs
+    WHERE creator_account_id=NEW.creator_account_id AND conversation_id=NEW.chat_id
+      AND sent_before_deletion(source_at,NEW.deleted_at);
+END;
+CREATE TRIGGER knowledge_participant_scope
+AFTER UPDATE OF creator_account_id,chat_id,deleted_at ON participant_deletion_chat_scopes
+BEGIN
+    INSERT INTO knowledge_barrier_jobs(job_id)
+    SELECT DISTINCT job_id FROM knowledge_barrier_jobs
+    WHERE creator_account_id=NEW.creator_account_id AND conversation_id=NEW.chat_id
+      AND sent_before_deletion(source_at,NEW.deleted_at);
+END;
+
 -- Before v41 a second account deletion could overwrite a later cutoff.
 -- Reconcile retained requests without replaying the managed operation or
 -- discarding independent staged work. The old account guard already blocked

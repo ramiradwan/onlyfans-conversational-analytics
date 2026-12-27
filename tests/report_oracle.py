@@ -74,10 +74,11 @@ def _system(document, chat):
             and context.get('surface') == 'native-rest-message-page' and context.get('conversation_id') == chat)
 
 
-# Live: not deleted, no tombstone, and no barrier unless the message was imported after it.
+# Check historical deletions separately from the current rows and tombstones.
 _POPULATION = """
 SELECT m.chat_id,m.message_id,m.text,m.sent_at,m.direction,m.sender_platform_user_id,m.upstream_updated_at,
-       m.content_hash,m.winning_stream_epoch,m.winning_source_seq,m.event_kind_json
+       m.content_hash,m.winning_stream_epoch,m.winning_source_seq,m.event_kind_json,
+       m.lifecycle_origin,m.lifecycle_started_at
   FROM account_messages AS m
   JOIN account_chats AS c ON c.creator_account_id=m.creator_account_id AND c.chat_id=m.chat_id
  WHERE m.creator_account_id=:account AND m.direction='inbound' AND m.is_deleted=0 AND c.is_deleted=0
@@ -86,16 +87,6 @@ SELECT m.chat_id,m.message_id,m.text,m.sent_at,m.direction,m.sender_platform_use
    AND length(m.text)<=65536 AND length(CAST(m.text AS BLOB))<=262144
    AND NOT EXISTS (SELECT 1 FROM entity_tombstones AS t WHERE t.creator_account_id=:account
         AND ((t.entity_kind='message' AND t.entity_id=m.message_id) OR (t.entity_kind='chat' AND t.entity_id=m.chat_id)))
-   AND NOT EXISTS (SELECT 1 FROM deletion_barriers AS b WHERE b.creator_account_id=:account
-        AND ((b.scope_kind='account' AND b.scope_key='*') OR (b.scope_kind='conversation' AND b.scope_key=m.chat_id)
-          OR (b.scope_kind='message' AND b.scope_key=m.message_id)
-          OR (b.scope_kind='participant' AND b.scope_key=c.platform_user_id))
-        AND NOT (m.lifecycle_origin='creator_import' AND m.lifecycle_started_at IS NOT NULL
-                 AND b.deleted_at<m.lifecycle_started_at))
-   AND NOT EXISTS (SELECT 1 FROM participant_deletion_chat_scopes AS p
-        WHERE p.creator_account_id=:account AND p.chat_id=m.chat_id
-        AND NOT (m.lifecycle_origin='creator_import' AND m.lifecycle_started_at IS NOT NULL
-                 AND p.deleted_at<m.lifecycle_started_at))
 """
 
 _SELECTION = """
@@ -135,8 +126,32 @@ def _mentions(record):
     raise ValueError('record without mentions')
 
 
+def _later_than(value, cutoff):
+    try:
+        start = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    return start.tzinfo is not None and start > cutoff
+
+
 def incoming_inventory(connection, account_id, cut):
+    cutoffs = {(kind, key): instant(at) for kind, key, at in connection.execute(
+        'SELECT scope_kind,scope_key,deleted_at FROM deletion_barriers WHERE creator_account_id=?', (account_id,))}
+    for chat, at in connection.execute(
+            'SELECT chat_id,deleted_at FROM participant_deletion_chat_scopes WHERE creator_account_id=?', (account_id,)):
+        scope = ('conversation', chat)
+        when = instant(at)
+        cutoffs[scope] = max(when, cutoffs.get(scope, when))
     for row in connection.execute(_POPULATION, {'account': account_id}):
+        chat, message, sender = row[0], row[1], row[5]
+        imported = row[11] == 'creator_import'
+        if not imported and ('message', message) in cutoffs:
+            continue
+        scopes = ('account', '*'), ('conversation', chat), ('participant', sender), ('message', message)
+        latest = max((cutoffs[scope] for scope in scopes if scope in cutoffs), default=None)
+        start = row[12] if imported else row[3]
+        if latest is not None and not _later_than(start, latest):
+            continue
         sent = instant(row[3]).timestamp()
         if row[5].strip() and not _system(row[10], row[0]) and cut-WINDOW_SECONDS < sent:
             yield row, sent, binding(account_id, row)

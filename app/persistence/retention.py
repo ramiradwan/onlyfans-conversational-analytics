@@ -478,6 +478,7 @@ class CreatorVaultRetention:
             now = max(now, datetime.fromisoformat(previous))
         current = connection.execute("PRAGMA user_version").fetchone()[0] >= 41
         owned = []
+        refresh = []
         where = "creator_account_id=?"
         parameters = [creator_account_id]
         if scope_kind == "message":
@@ -487,9 +488,18 @@ class CreatorVaultRetention:
             where += " AND chat_id IN (SELECT value FROM json_each(?))"
             parameters.append(json.dumps(conversations))
         if scope_kind == "participant" and current:
-            owned = [r[0] for r in connection.execute(
-                """SELECT DISTINCT chat_id FROM participant_deletion_candidates
-                   WHERE creator_account_id=? AND participant_scope_key=?""", (creator_account_id, scope_key))]
+            # The barrier trigger creates missing mappings. Only a live deletion
+            # can advance existing ones after checking current ownership.
+            for chat, mapped in connection.execute(
+                """SELECT DISTINCT c.chat_id, EXISTS (
+                       SELECT 1 FROM participant_deletion_chat_scopes p
+                       WHERE p.creator_account_id=c.creator_account_id
+                         AND p.participant_scope_key=c.participant_scope_key AND p.chat_id=c.chat_id)
+                   FROM participant_deletion_candidates c
+                   WHERE c.creator_account_id=? AND c.participant_scope_key=?""", (creator_account_id, scope_key)):
+                owned.append(chat)
+                if mapped:
+                    refresh.append(chat)
             # In a mixed chat, other people's sends must not extend this cutoff.
             where += " AND (sender_platform_user_id=? OR chat_id IN (SELECT value FROM json_each(?)))"
             parameters.extend([scope_key, json.dumps(owned)])
@@ -512,11 +522,9 @@ class CreatorVaultRetention:
                    provenance=excluded.provenance""",
             (creator_account_id, scope_kind, scope_key, revision, _iso(now), provenance),
         )
-        if owned:
-            # At a live deletion we know which previously mapped chats still
-            # belong to this participant. A restore only knows the saved cutoffs.
+        if refresh:
             connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)",
-                ((creator_account_id, scope_key, chat, revision, _iso(now)) for chat in owned))
+                ((creator_account_id, scope_key, chat, revision, _iso(now)) for chat in refresh))
         if conversations is not None:
             CreatorVaultRetention._scope_barrier_replay(
                 connection, creator_account_id, conversations, _iso(now), scope_kind, scope_key,

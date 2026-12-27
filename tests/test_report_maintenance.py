@@ -1113,7 +1113,7 @@ def test_conversation_and_account_scopes_retract_rows_no_message_scope_names(env
     maintained(x, x.now.timestamp())
     assert any(row[1] == 'pending' and row[7] == 'pending' for row in report_rows(x)[0])
     with x.repository.database.transaction() as db:
-        _barrier('conversation', 'chat-b')(db)
+        _barrier('conversation', 'chat-b', x.now.isoformat())(db)
     # Four committed results retire in the barrier transaction. The
     # pending message has no result and only the conversation scope covers it.
     assert {row[:2] for row in dirty(x)} == {
@@ -1124,10 +1124,44 @@ def test_conversation_and_account_scopes_retract_rows_no_message_scope_names(env
     assert not [row for row in report_rows(x)[0] if row[2] == 'chat-b']
     assert differences(report, oracle(x, x.now.timestamp())) == []
     with x.repository.database.transaction() as db:
-        _barrier('account', '*')(db)
+        _barrier('account', '*', x.now.isoformat())(db)
     report = maintained(x, x.now.timestamp())
     assert report_rows(x)[:2] == ([], [])
     assert differences(report, oracle(x, x.now.timestamp())) == []
+
+
+def test_report_keeps_later_ordinary_results_across_historical_deletions(env):
+    x = env(messages=())
+    cutoff = x.now - timedelta(days=1)
+    expected = set()
+    with x.repository.database.transaction() as db:
+        for chat in ('chat-a', 'chat-b', 'chat-d'):
+            for delay in (0, 1):
+                message = f'{chat}-{delay}'
+                expected.add(message)
+                _insert_message(db, cutoff + timedelta(microseconds=delay), 0, chat, message,
+                                CHATS[chat], 'echo', 0, 'inbound', False)
+        advance(db)
+    drain(x)
+
+    def check():
+        report = maintained(x, x.now.timestamp())
+        assert {row[1]: row[7:9] for row in report_rows(x)[0]} == dict.fromkeys(expected, ('record', 'complete'))
+        assert differences(report, oracle(x, x.now.timestamp())) == []
+
+    check()
+    decision = cutoff.astimezone(timezone(timedelta(hours=2))).isoformat()
+    for kind, key, erased in (
+        ('conversation', 'chat-b', 'chat-b-0'),
+        ('participant', 'fan-1', 'chat-a-0'),
+        ('account', '*', 'chat-d-0'),
+        # A single-message deletion permanently excludes that ordinary identifier.
+        ('message', 'chat-d-1', 'chat-d-1'),
+    ):
+        with x.repository.database.transaction() as db:
+            _barrier(kind, key, decision)(db)
+        expected.remove(erased)
+        check()
 
 
 # Tracked writes. Each is observed in a transaction that is rolled back.
@@ -1166,7 +1200,7 @@ def _job(db, message, state='committed'):
                       'WHERE s.message_id=? AND j.state=?', (message, state)).fetchone()[0]
 
 
-def _barrier(kind, key, deleted_at='2000-01-01T00:00:00+00:00'):
+def _barrier(kind, key, deleted_at):
     return lambda db: db.execute(
         'INSERT INTO deletion_barriers(creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance) '
         'VALUES(?,?,?,90,?,?)', (ACCOUNT, kind, key, deleted_at, 'test'))
@@ -1234,10 +1268,6 @@ WRITES = {
     'account revision': (lambda db: advance(db), set(), False),
     'message tombstone': (_tombstone('message', 'a1'), {(M, 'a1')}, True),
     'chat tombstone': (_tombstone('chat', 'chat-a'), {(C, 'chat-a')}, True),
-    'message barrier': (_barrier('message', 'a1'), {(M, 'a1')}, True),
-    'conversation barrier': (_barrier('conversation', 'chat-b'), {(C, 'chat-b')}, True),
-    'participant barrier': (_barrier('participant', 'fan-1'), {(C, 'chat-a'), (C, 'chat-c')}, True),
-    'account barrier': (_barrier('account', '*'), {(A, '*')}, True),
     'barrier upsert': (lambda db: db.execute(
         "INSERT INTO deletion_barriers(creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance) "
         "VALUES(?,'message','gone',91,'2001-01-01T00:00:00+00:00','test') "
@@ -1273,8 +1303,8 @@ def _isolated_writes(x):
         _insert_chat(db, x.now, 'chat-new', 'fan-7')
         _insert_chat(db, x.now, 'chat-pending', 'fan-7')
         _insert_message(db, x.now, 0, 'chat-pending', 'untouched', 'fan-7', 'sample', 0, 'inbound', False)
-        _barrier('participant', 'fan-9')(db)
-        _barrier('message', 'gone')(db)
+        _barrier('participant', 'fan-9', x.now.isoformat())(db)
+        _barrier('message', 'gone', '2000-01-01T00:00:00+00:00')(db)
         _tombstone('message', 'a2')(db)
         db.execute("INSERT INTO participant_deletion_chat_scopes VALUES(?,'fan-7','chat-isolated',90,'2000-01-01')",
                    (ACCOUNT,))
@@ -1316,6 +1346,10 @@ def _isolated_writes(x):
             db.execute('INSERT INTO knowledge_contributions VALUES(?,?,?,?,?,?,?)', seal)
 
     return {**WRITES,
+        'message barrier': (_barrier('message', 'a1', now), {(M, 'a1')}, True),
+        'conversation barrier': (_barrier('conversation', 'chat-b', now), {(C, 'chat-b')}, True),
+        'participant barrier': (_barrier('participant', 'fan-1', now), {(C, 'chat-a'), (C, 'chat-c')}, True),
+        'account barrier': (_barrier('account', '*', now), {(A, '*')}, True),
         'receipt state': (lambda db: db.execute("UPDATE text_analysis_intents SET state='running' WHERE job_id=?",
             (_job(db, 'a1'),)), {(M, 'a1')}, True),
         'terminal reason': (lambda db: db.execute("UPDATE text_analysis_intents SET terminal_reason='unsupported_input' "
@@ -1824,7 +1858,7 @@ def test_capture_and_apply_read_through_indexes(env):
         for message in ('a1', 'a2', 'a3', 'a4', 'c1', 'c2', 'c4', 'd1', 'd2', 'e1'):
             db.execute("UPDATE account_messages SET content_hash='plan' WHERE creator_account_id=? AND message_id=?",
                        (ACCOUNT, message))
-        _barrier('conversation', 'chat-b')(db)
+        _barrier('conversation', 'chat-b', x.now.isoformat())(db)
     x.cut = (x.now + timedelta(days=11)).timestamp()
     with traced(x.repository.database, canonical), traced(x.f.stores.projections.database, analytics):
         result = x.maintenance.run(ACCOUNT)

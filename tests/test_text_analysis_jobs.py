@@ -1,7 +1,7 @@
 """Canonical execution identity and atomic transitions with signed fixture authority."""
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from types import SimpleNamespace
@@ -522,7 +522,7 @@ def test_message_barrier_retires_results_only_from_the_covered_lifecycle(executi
 
     x = _imported_execution(execution)
     started = x.f.clock.now
-    _, _, child = enrolled_child(x)
+    _, parent, child = enrolled_child(x)
     seal_child(x, child)
     # A live deletion also covers imports already present after a clock rollback.
     # Replay decisions from a store that had never seen this import.
@@ -545,24 +545,130 @@ def test_message_barrier_retires_results_only_from_the_covered_lifecycle(executi
                 assert (kept is not None) == (days > 0)
                 source = db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()
                 assert (source is not None) == (days > 0)
+                if kind == 'account':
+                    assert db.execute('SELECT state FROM text_analysis_enrollments WHERE enrollment_id=?',
+                                      (parent.enrollment_id,)).fetchone()[0] == 'retired'
     finally:
         cleanup(earlier)
 
 
-def test_later_import_cannot_protect_another_stale_source_in_the_same_job(execution):
-    from app.persistence.contributions import retire_scope
+def test_restore_seeks_imports_through_an_existing_offset_cutoff(execution):
+    from app.persistence.retention_restore import _Authority, _merge_authority
 
     x = _imported_execution(execution)
-    job = prepare(x)
-    cutoff = (x.f.clock.now - timedelta(days=1)).isoformat()
+    started = x.f.clock.now.astimezone(timezone(timedelta(hours=-5)))
     with x.repo.database.transaction() as db:
-        retire_scope(db, ACCOUNT, 'conversation', 'chat-0', restored_cutoff=cutoff)
+        for revision, micros in enumerate((1, 0), 1):
+            cutoff = (started - timedelta(microseconds=micros)).isoformat()
+            db.execute("""INSERT INTO deletion_barriers VALUES (?,'conversation','chat-0',?,?,'test')
+                          ON CONFLICT DO UPDATE SET deletion_revision=excluded.deletion_revision,
+                                                    deleted_at=excluded.deleted_at""", (ACCOUNT, revision, cutoff))
+            _merge_authority(db, _Authority())
+            assert db.execute('SELECT deleted_at FROM deletion_barriers').fetchone()[0] == cutoff
+            assert bool(db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()) == (micros > 0)
+
+
+@pytest.mark.parametrize('kind,key', [('conversation', 'chat-0'), ('participant', 'synthetic-fan'),
+                                      ('account', '*'), ('message', 'm-0-0')])
+@pytest.mark.parametrize('sealed', [False, True])
+def test_restored_deletion_checks_the_time_of_every_ordinary_source(execution, kind, key, sealed):
+    from app.persistence.retention_restore import _Authority, _merge_authority
+
+    x = execution()
+    job = prepare(x)
+    if sealed:
+        seal_child(x, job)
+    table = 'knowledge_seals' if sealed else 'knowledge_jobs'
+    with x.repo.database.transaction() as db:
+        sent = datetime.fromisoformat(db.execute(
+            "SELECT sent_at FROM account_messages WHERE message_id='m-0-0'").fetchone()[0])
+        for revision, micros in enumerate((2, 1, 0), 1):
+            cutoff = (sent - timedelta(microseconds=micros)).astimezone(timezone(timedelta(hours=2)))
+            barrier = dict(creator_account_id=ACCOUNT, scope_kind=kind, scope_key=key,
+                           deletion_revision=revision, deleted_at=cutoff.isoformat(), provenance='test')
+            _merge_authority(db, _Authority(barriers=(barrier,)))
+            # A single-message mark is permanent. At equality the older member
+            # retires the whole job even though the next message stays live.
+            survives = kind != 'message' and micros > 0
+            assert bool(db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()) == survives
+            assert db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-1'").fetchone()
+            assert bool(db.execute(f'SELECT 1 FROM {table} WHERE job_id=?', (job.job_id,)).fetchone()) == survives
+            assert bool(db.execute('SELECT 1 FROM knowledge_retired_intents WHERE request_id=?',
+                                   (job.job_id,)).fetchone()) != survives
+
+
+@pytest.mark.parametrize('imported', [False, True])
+def test_later_source_cannot_protect_another_stale_source_in_the_same_job(execution, imported):
+    from app.persistence.retention_restore import _Authority, _merge_authority
+
+    x = _imported_execution(execution) if imported else execution(one=True)
+    job = prepare(x)
+    cutoff = (x.f.clock.now - timedelta(days=1 if imported else 9)).isoformat()
+    barrier = dict(creator_account_id=ACCOUNT, scope_kind='conversation', scope_key='chat-0',
+                   deletion_revision=1, deleted_at=cutoff, provenance='test')
+    with x.repo.database.transaction() as db:
+        _merge_authority(db, _Authority(barriers=(barrier,)))
         assert db.execute('SELECT 1 FROM knowledge_jobs WHERE job_id=?', (job.job_id,)).fetchone()
         db.execute("""INSERT INTO knowledge_sources
                       SELECT job_id,1,creator_account_id,conversation_id,'missing',participant_id,'stale',document
                       FROM knowledge_sources WHERE job_id=?""", (job.job_id,))
-        retire_scope(db, ACCOUNT, 'conversation', 'chat-0', restored_cutoff=cutoff)
+        _merge_authority(db, _Authority(barriers=(dict(barrier, deletion_revision=2),)))
         assert not db.execute('SELECT 1 FROM knowledge_jobs WHERE job_id=?', (job.job_id,)).fetchone()
+
+
+def test_analysis_retirement_does_not_visit_unrelated_jobs_or_results(contribution_data):
+    from tests.test_knowledge_contributions import running_locator, seal_locator
+
+    f, repo, *_ = contribution_data
+    with repo.database.transaction() as db:
+        def measure(kind):
+            steps = 0
+
+            def count():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            db.execute('SAVEPOINT probe')
+            db.set_progress_handler(count, 1)
+            try:
+                db.execute("INSERT INTO deletion_barriers VALUES (?,?,'unrelated',1,?,'test')",
+                           (ACCOUNT, kind, f.clock.now.isoformat()))
+            finally:
+                db.set_progress_handler(None, 0)
+                db.execute('ROLLBACK TO probe')
+                db.execute('RELEASE probe')
+            return steps
+
+        # Measure the actual triggers. An account-wide branch in the query
+        # plan must stay idle for a narrower decision.
+        kinds = ('message', 'conversation', 'participant')
+        for kind in kinds:
+            measure(kind)
+        before = {kind: measure(kind) for kind in kinds}
+        for _ in range(32):
+            running_locator(db, contribution_data)
+            seal_locator(db, contribution_data)
+        for kind in kinds:
+            assert 0 < measure(kind) <= before[kind] + 100
+
+
+@pytest.mark.parametrize('sealed', [False, True])
+def test_restored_account_deletion_retires_groups_without_sources(contribution_data, sealed):
+    from app.persistence.retention_restore import _Authority, _merge_authority
+    from tests.test_knowledge_contributions import create, seal
+
+    f, repo, spec, _, profile, _, policy = contribution_data
+    empty = spec.input.model_copy(update=dict(source_count=0, inventory_sha256=inventory_digest([])))
+    data = f, repo, spec.model_copy(update={'input': empty}), [], profile, [], policy
+    (seal if sealed else create)(data)
+    barrier = dict(creator_account_id=ACCOUNT, scope_kind='account', scope_key='*',
+                   deletion_revision=1, deleted_at=f.clock.now.isoformat(), provenance='test')
+    with repo.database.transaction() as db:
+        _merge_authority(db, _Authority(barriers=(barrier,)))
+        assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.job_id
 
 
 def canonical_rows(database):

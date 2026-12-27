@@ -52,6 +52,10 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _import_bound(cutoff: str) -> str:
+    return _utc(datetime.fromisoformat(cutoff)).isoformat()
+
+
 _Removal = tuple[str, str, int, str | None]
 _Mapping = tuple[str, str, str, int, str]
 
@@ -127,7 +131,7 @@ def _require_deletions(connection: sqlite3.Connection, authority: _Authority) ->
 
 
 def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> bool:
-    from app.persistence.contributions import retire_scope
+    from app.persistence.contributions import retire_restored_account
 
     # Check before a barrier can delete the job and obscure a conflicting identity.
     removed = False
@@ -220,7 +224,8 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
         # and cannot extend the mapping just because the sender was erased again.
         connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)", authority.mappings)
     for row in authority.barriers:
-        # Replaying the same deletion would also erase later, explicitly imported work.
+        # A changed barrier retires jobs by source time. Only an account
+        # deletion also covers settings and work without any sources.
         decision = connection.execute(
             """
             INSERT INTO deletion_barriers(
@@ -236,7 +241,6 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
                OR retention_utc_us(excluded.deleted_at)>retention_utc_us(deletion_barriers.deleted_at)
                OR (excluded.deletion_revision=deletion_barriers.deletion_revision
                    AND excluded.provenance!=deletion_barriers.provenance)
-            RETURNING deleted_at
             """,
             tuple(
                 row[key]
@@ -249,13 +253,13 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
                     "provenance",
                 )
             ),
-        ).fetchone()
-        if decision:
-            retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'],
-                         restored_cutoff=decision[0])
+        )
+        if decision.rowcount and row["scope_kind"] == "account":
+            retire_restored_account(connection, row["creator_account_id"])
     # A newer message can have a parent with older list metadata.
-    # Drive each seek from its mark. Import start times are written as UTC ISO strings.
-    # An unchanged participant mark must not visit every newer import by that sender.
+    # Match the UTC ISO format of indexed import starts. Convert only the
+    # cutoff so a participant mark can skip every newer import by that sender.
+    connection.create_function("restore_import_bound", 1, _import_bound, deterministic=True)
     for source, match in (
         ("deletion_barriers", "b.scope_kind='account' AND b.scope_key='*'"),
         ("deletion_barriers", "b.scope_kind='conversation' AND m.chat_id=b.scope_key"),
@@ -265,7 +269,7 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
     ):
         for lifecycle in ("m.lifecycle_origin='ordinary'",
                           "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at IS NULL",
-                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at<=b.deleted_at"):
+                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at<=restore_import_bound(b.deleted_at)"):
             connection.execute(f"""DELETE FROM account_messages WHERE rowid IN (
                 SELECT m.rowid FROM {source} b CROSS JOIN account_messages m
                 WHERE m.creator_account_id=b.creator_account_id AND {match} AND {lifecycle}
