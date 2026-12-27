@@ -738,13 +738,14 @@ async function openInbox(width, { long = false, height = 900 } = {}) {
   await page.goto(harness.base + '?workspace=inbox&state=populated&stability=subjects');
   await showFanCard(page, 'list');
   await FAN_CARD_SCREENS.list(page).waitFor();
-  if (long) await page.evaluate(() => {
+  if (long) await page.evaluate(async () => {
     const fixture = window.__workspaceFixture, conversation_id = 'story-fan-1-conversation';
-    const { creatorAccountId: creator_account_id, messagePages: { [conversation_id]: page } } = fixture.state();
+    const page = await fixture.messageSample(conversation_id);
+    const { items } = fixture.state().messagePages[conversation_id];
     const words = ['Good morning!', 'The light was so good today that I went out before breakfast with the camera and stayed at the harbour for two hours.'];
-    const earlier = Array.from({ length: 60 }, (_, index) => ({ ...page.items.at(-1), message_id: `earlier-${index}`, text: words[index % 2],
+    const earlier = Array.from({ length: 60 }, (_, index) => ({ ...items.at(-1), message_id: `earlier-${index}`, text: words[index % 2],
       direction: index % 2 ? 'outbound' : 'inbound', sent_at: new Date(Date.UTC(2026, 4, 1, index)).toISOString() }));
-    fixture.messagePage({ ...page, creator_account_id, conversation_id, projection_generation: page.projectionGeneration, items: [...earlier, ...page.items] }, 'replace');
+    fixture.messagePage({ ...page, items: [...earlier, ...items] }, 'replace');
   });
   await page.evaluate(() => document.fonts.ready);
   await turnCard(page, false);
