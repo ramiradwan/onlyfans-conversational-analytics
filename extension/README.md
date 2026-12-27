@@ -14,7 +14,7 @@ Conversation Analytics is a Chromium MV3 extension for creator-visible OnlyFans 
 
 ## Optional local integration
 
-Full analytics connects to the local analytics service running on the same computer. Captured records are kept in an IndexedDB outbox until that service acknowledges them. Account binding, configuration, schema, and command checks are enforced by the command-capable product runtime.
+Full analytics connects to the local analytics service running on the same computer. Only the encrypted IndexedDB outbox keeps message text while delivery is pending. A durable confirmation removes the corresponding events. The browser retains comparison tags, bounded observations, chat metadata and deletion markers. Restoring an older desktop backup can lose messages that are no longer available at the source. Account binding, configuration, schema, and command checks are enforced by the command-capable product runtime.
 
 The desktop app's page can open a browser port to the extension. It receives a coarse setup stage, can open the extension's own setup or Options page, and can start a pairing attempt it owns. It cannot accept terms, change mode, or grant permissions. After pairing, the desktop app can pause or resume collection and disconnect through the authenticated session; the extension applies these through its consent and companion controllers. While paused from Full, the extension keeps a control-only session that carries no activity. See [ADR 0045](../docs/adr/0045-desktop-led-extension-setup.md).
 
@@ -44,7 +44,7 @@ Use Node 22.18 or a newer supported version. From this directory, install with `
 - `npm test` runs strict type checking, lint and the test suite. It rejects untyped first-party browser code and checks that every production module belongs to the strict project.
 - `npm run check:architecture` checks import direction and cycles. Extension pages import message names from `contracts/browser.mts`. The worker decides which pages may send those messages.
 - `npm run build` checks all eight entry graphs and produces the development artifact. `npm run audit` checks that artifact. The package audit inspects the ZIP contents.
-- `npm run qualify:snapshot` checks reconstruction and bounded frame sizes with 100,000 synthetic messages. `node qualification/preview-writes.mjs` measures the storage traffic from five duplicate observations at the Preview limit.
+- `npm run qualify:snapshot` checks 100,000 pending messages and a separate baseline of 100,000 deletion markers for ordering, frame size and memory use. `node qualification/preview-writes.mjs` measures the storage traffic from five duplicate observations at the Preview limit.
 
 ## Distribution and review
 

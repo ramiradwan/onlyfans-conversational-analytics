@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-27 (remove browser text on durable confirmation and preserve restore gaps).
 - Amended: 2026-12-27 (keep the first saved wording when a message differs).
 - Amended: 2026-12-27 (repair individual conversations in the active reading).
 - Amended: 2026-12-27 (ordinary delivery after a creator deletion).
@@ -49,7 +50,7 @@ Canonical Brain identities are `(creator_account_id, chat_id)` and `(creator_acc
 - Unknown deletes create tombstones. A repeated delete is a no-op unless it removes a live row, including a later creator import. Historical observations cannot revive tombstones.
 - Passive and signer origins never determine precedence.
 
-Agent tracks the last wording it sent so a repeated observation needs no new delivery. Brain decides which text to keep. It leaves the saved message, event kind and observations intact when the wording differs. A committed delta retains a marker in place of the other text. A snapshot stages the text until commit or cleanup. Committing it accepts the remaining messages and discards the other wording. Chat messages and resolved quotes show the mark without changing the saved reference. Expiry, deletion and restore remove conflict records for messages they remove.
+Agent compares a keyed tag for the latest wording to recognize repeat observations. Brain decides which text to keep. It leaves the saved message, event kind and observations intact when the wording differs. A committed delta retains a marker in place of the other text. Chat messages and resolved quotes show the mark without changing the saved reference. Expiry, deletion and restore remove conflict records for messages they remove.
 
 ### Optional message observations
 
@@ -58,7 +59,7 @@ record preserves the acquisition source, direction basis, direct reply
 reference, reported media count, queue flag and source change timestamp.
 The [adoption contract](../analytics/history-kind-adoption.md) defines the
 states and merge rules. A delta has one source matching its acquisition
-origin. A snapshot can carry a union of previously observed sources.
+origin. The receipt combines observations only for the same wording.
 
 Brain commits this evidence with its source message in `message_observations`.
 Deleting the source retires its evidence. A link resolves only while both
@@ -84,15 +85,21 @@ The active generation includes the listed conversations and stored conversations
 
 Brain derives complete coverage from a closed generation with a finished inventory. Each member needs evidence of the start of its history and a reconciled head through `as_of`. Missing evidence makes coverage partial. A null `reconciled_through` withdraws head evidence until a successful reading replaces it. Only a chat classified as gone is excluded from the count. Its own history still needs evidence. [ADR 0044](0044-message-catch-up-and-freshness.md) describes how subsequent checks extend the proven interval.
 
-Agent keeps the original position of each head in the snapshot scan. If the head changes during a snapshot, the snapshot contains the previous value and a later delta carries the replacement under its own sequence.
+A changed head receives its own sequence. A replay sends each pending change in order.
 
 ### Bounded snapshot repair
 
-`ingest.snapshot` remains the irrecoverable-gap repair operation but is a `begin | chunk | commit` frame union. Frames are at most 512 KiB; Agent targets 448 KiB and 100 records per chunk, rejects an individual normalized entity over 384 KiB, and orders chat, message, then coverage-evidence chunks. Begin and chunks are durably staged without checkpoint advancement. Commit validates all staged rows and atomically advances the source checkpoint. Duplicate equal chunks are no-ops; reuse of an index with different rows is rejected. Snapshot absence never deletes canonical account data. A repair may retain reading evidence under current consent while paused or before new settings take effect. It skips unknown readings and evidence without matching consent. A refused live coverage event can request one repair per connection until a committed snapshot covers the refused sequence. Later events can then request their own repair.
+Both programs require the `confirmed-baseline-v1` delivery contract in `agent.hello`. A strict older receiver rejects the new field. A new receiver rejects a missing field before admitting a lease. Install the two versions together with a clean extension profile.
 
-Agent creates the as-of snapshot incrementally with a durable scan cursor and copy-on-write overrides, pauses delta transmission while retaining later deltas, and resumes build or send after termination. Brain performs staged validation and merge with set-based SQLite operations. Neither side materializes all history in one process object.
+Only the encrypted outbox holds the exact pending events. The app owns saved messages. Acknowledging a committed prefix advances the confirmed chat records and removes those queued events in the same transaction. An authenticated checkpoint can confirm a lost acknowledgement. A checkpoint ahead of the local stream is an error.
 
-If deletion removes an upload acknowledged on the connection or offered for resumption, Brain rejects the next chunk or commit and closes the connection. The next handshake establishes what remains in the store. On ordinary resume, Agent finishes a pending build and compares the snapshot's last sequence to the checkpoint. It restarts the upload before sending later deltas unless the checkpoint already covers the snapshot.
+A new stream begins at zero. An ordinary Agent snapshot describes the confirmed sequence. It sends confirmed chats followed by message tombstones, with no live messages or reading evidence. The Agent scans bounded pages and saves the cursor. Frames are at most 512 KiB. Chunks target 448 KiB and at most 100 records. One record may use at most 384 KiB. Only commit advances the checkpoint. Repeated identical chunks are safe. Omission never deletes app data. Later changes stay in the queue, including multiple versions of one message.
+
+On reconnect the Agent resumes the matching staged upload. A replacement must identify the exact pending upload. If deletion removes it first, a new handshake establishes the checkpoint. The Agent handles the session and its following sync request in order, starting only one upload.
+
+If a backup restores checkpoint 70 after the Agent confirmed 100, Brain records the missing interval 71–100 before requesting repair. The Agent establishes the baseline at 100 and replays 101 onward. Neither side treats a delivery checkpoint as proof of history. A refused coverage event can advance only across that one event, with a durable refusal at the receiver. Both repairs invalidate prior reading and check evidence. Brain ignores obsolete coverage through the queue position frozen at repair, while accepting pending message data.
+
+Recovery retains deletion barriers, request charges and backoff. Only an authorized history read may fill a gap. The Agent checks earlier receipts again and withholds the history boundary for a conversation with known missing messages. Reaching the oldest visible page alone cannot recover a message removed at the source. If neither source nor backup has it, its text may be lost permanently. The browser does not keep a backup copy. A stopped worker cannot perform cleanup or receive confirmations.
 
 ### Canonical and projection persistence
 

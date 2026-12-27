@@ -29,7 +29,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 
 #### Entry S01: Valid Agent handshake and session establishment
 - **Classification:** `normative behavior`
-- **Stimulus:** `agent.hello` payload with valid `auth_ticket`, `agent_installation_id`, `requested_creator_account_id`, `capabilities`, `agent_stream_id`, and `last_acknowledged_source_seq`.
+- **Stimulus:** `agent.hello` payload with `delivery_contract="confirmed-baseline-v1"`, valid `auth_ticket`, `agent_installation_id`, `requested_creator_account_id`, `capabilities`, `agent_stream_id`, and `last_acknowledged_source_seq`.
 - **Precondition:** Runtime activated; account authorized in `SQLiteAuthenticationStore`; valid grant present.
 - **Expected disposition:** `accepted` (emits `agent.session`).
 - **Expected state mutation:** Allocates transient `AgentLease` in `InMemoryTransportManager` with randomly generated `fencing_token` (`f"fence-{secrets.token_urlsafe(24)}"`), replaces any prior active lease for the creator account, and binds the socket to `(creator_account_id, connection_id)`. Inspects persistent checkpoints and pending snapshots to determine `resume_action` (`"resume"` or `"snapshot_required"`).
@@ -360,13 +360,13 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Expected state mutation:** The next handshake reads the checkpoint and any surviving upload together.
 - **Expected non-mutation:** The rejected frame changes no checkpoint and requests no snapshot on the old connection.
 - **Retryability:** Do not retry the rejected frame in isolation.
-- **Persistent/restart expectation:** On ordinary resume the agent finishes any local snapshot build. It discards the snapshot if the checkpoint covers it. Otherwise it sends the begin frame before any later deltas. A server request for a snapshot follows the existing upload protocol.
+- **Persistent/restart expectation:** On ordinary resume the agent discards obsolete staging and reconciles the checkpoint before sending pending deltas. A matching server upload resumes at the requested chunk. A replacement must identify the exact pending upload.
 - **Protected invariant:** A later delta cannot advance the checkpoint beyond a pending repair.
 
 #### Entry N01: Valid snapshot begin frame
 - **Classification:** `normative behavior`
 - **Stimulus:** `ingest.snapshot` with `frame_kind == "begin"`, `through_seq >= checkpoint`, expected record counts, `chunk_count >= 0`.
-- **Precondition:** No other snapshot currently in `staging` state for this stream.
+- **Precondition:** No other upload is pending unless the begin names the upload to replace. For an Agent lease, the baseline equals the checkpoint unless Brain has recorded a restore gap or refused the next coverage event.
 - **Expected disposition:** `accepted` with `next_expected_chunk_index = 0`.
 - **Expected state mutation:** Row inserted into `snapshot_uploads` (`state='staging'`, `starting_checkpoint=checkpoint`, `begin_fingerprint`, record counts); stream created if not extant.
 - **Expected non-mutation:** Checkpoint does not advance; canonical entity tables untouched.
@@ -585,6 +585,17 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 
 ### 2.5 Agent durable delivery transitions
 
+These Agent rules narrow the general repository snapshot operations above.
+A restored checkpoint below the last durable confirmation is a missing interval.
+Brain records the interval and withdraws reading and catch-up proof before
+requesting repair. Agent keeps the confirmed number, invalidates stale jobs
+and comparisons, and preserves pending events and request limits. The repair
+baseline cannot recreate text. A known missing message prevents a new history
+boundary for that conversation until it is observed again or removed.
+A coverage refusal can skip only the refused event. In either repair, Brain
+ignores queued proof through the frozen cutoff, including old check IDs on
+otherwise valid deliveries. Delivery can resume without claiming completeness.
+
 #### Entry AG01: Agent enqueue semantic change
 - **Classification:** `normative behavior`
 - **Stimulus:** Agent calls `outbox.enqueue(change)`.
@@ -599,7 +610,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 #### Entry AG02: Agent enqueue semantic no-op
 - **Classification:** `normative behavior`
 - **Stimulus:** Agent calls `outbox.enqueue(change)` with entity material identical to stored entity (`normalizedMaterialEqual` returns True).
-- **Precondition:** Entity exists in store with matching canonical material.
+- **Precondition:** Entity exists with matching material. A message receipt compares keyed tags for immutable fields, exact text and kind, plus bounded observation facts. A receipt that depends on evidence lost in a restore needs a fresh observation.
 - **Expected disposition:** Returns `null`.
 - **Expected state mutation:** None.
 - **Expected non-mutation:** `meta.last_source_seq` NOT incremented; NO record written to outbox; `meta.outbox_count` unchanged.
@@ -612,7 +623,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** Agent calls `outbox.enqueueMessageWithParent(messageChange, parentChange)`.
 - **Precondition:** Matching `chat_id`.
 - **Expected disposition:** Atomic commit of parent chat (if not extant) and message.
-- **Expected state mutation:** If parent chat is new, allocates sequence `N`, message allocates `N+1`; both stored in outbox and respective stores within one transaction.
+- **Expected state mutation:** If parent chat is new, allocates sequence `N`, message allocates `N+1`; the queue stores both events and the message index stores only a receipt in the same transaction.
 - **Expected non-mutation:** No partial insertion if validation fails.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Outbox transaction commits atomically in IndexedDB.
@@ -620,10 +631,10 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 
 #### Entry AG04: Ingestion acknowledgement prefix trimming
 - **Classification:** `normative behavior`
-- **Stimulus:** Agent receives `ingest.ack` with `committed_source_seq`.
+- **Stimulus:** Agent receives a committed delta acknowledgement or an authenticated session checkpoint. Upload progress alone does not count.
 - **Precondition:** `committed_source_seq <= meta.last_source_seq`.
 - **Expected disposition:** `acknowledged`.
-- **Expected state mutation:** `meta.acknowledged_source_seq = max(meta.acknowledged_source_seq, committed_source_seq)`; outbox records with `key <= newCheckpoint` deleted from IndexedDB; `meta.outbox_count` decremented.
+- **Expected state mutation:** `meta.acknowledged_source_seq = max(meta.acknowledged_source_seq, committed_source_seq)`; confirmed chats advance and the committed outbox prefix is removed in the same transaction. No confirmed message body remains in the browser stores.
 - **Expected non-mutation:** Unacknowledged items (`source_seq > committed_source_seq`) preserved.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Trimming is durable across restart.
@@ -634,7 +645,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** Agent triggers `outbox.createSnapshot(snapshotId)`.
 - **Precondition:** No pending snapshot in building state.
 - **Expected disposition:** Manifest initialized.
-- **Expected state mutation:** Manifest stored in `snapshotManifests` (`state='building'`, `through_seq = meta.last_source_seq`); `snapshotChunks` and `snapshotOverrides` cleared; `meta.pending_snapshot` set.
+- **Expected state mutation:** The manifest freezes the confirmed sequence, zero for a fresh stream. Only a recorded refusal allows crossing the next queued coverage event. A repair freezes the last queued sequence as the cutoff for obsolete reading evidence.
 - **Expected non-mutation:** Entity stores and outbox unmutated.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Building snapshot manifest persists in IndexedDB.
@@ -645,8 +656,8 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** Agent calls `outbox.buildNextSnapshotChunk()`.
 - **Precondition:** Manifest in `building` state.
 - **Expected disposition:** Emits chunk (1..100 records) bounded to <= 458,752 target bytes.
-- **Expected state mutation:** Chunk stored in `snapshotChunks`; manifest pointers advanced across stores (chats -> messages -> coverage evidence).
-- **Expected non-mutation:** Live mutations arriving during building are diverted to `snapshotOverrides` without corrupting snapshot data.
+- **Expected state mutation:** Store each chunk and advance the scan cursor atomically. Send confirmed chats first, then confirmed message deletions. During restore, mark outstanding gaps by conversation.
+- **Expected non-mutation:** New observations remain queued. Neither live message bodies nor coverage evidence enter Agent snapshot chunks.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Staged chunks persist in IndexedDB.
 - **Protected invariant:** Chunk sizing limits; non-blocking live operation during snapshot generation.
@@ -654,9 +665,9 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 #### Entry AG07: Agent snapshot commit acknowledgement
 - **Classification:** `normative behavior`
 - **Stimulus:** Agent receives `ingest.ack` with `snapshotProgress.committed == True`.
-- **Precondition:** Manifest in `ready` state; `committedSourceSeq >= manifest.through_seq`.
+- **Precondition:** Manifest in `ready` state; `committedSourceSeq == manifest.through_seq`.
 - **Expected disposition:** Snapshot acknowledged.
-- **Expected state mutation:** Staged chunks deleted from `snapshotChunks`; manifest deleted; `snapshotOverrides` cleared; `meta.pending_snapshot = null`; outbox trimmed through `committedSourceSeq`.
+- **Expected state mutation:** Delete staged chunks and the manifest. Clear the pending snapshot and replay the pending suffix in sequence order.
 - **Expected non-mutation:** Entity stores retain their latest state.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Outbox trimming and staging cleanup persist in IndexedDB.

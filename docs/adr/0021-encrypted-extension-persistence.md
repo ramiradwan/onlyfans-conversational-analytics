@@ -18,10 +18,16 @@ the origin of the extension recorded with the pairing, one of the two that
 [ADR 0050](0050-desktop-onboarding-and-browser-tasks.md) accepts. The storage
 key stays derived from that extension's identity.
 
+Storage amendment (2026-12-27). Version 6 keeps the encrypted database name.
+Before opening a partition, Agent checks for previous development formats.
+An incompatible database blocks startup and stays untouched. A clean browser
+profile can start independently. The existing explicit reset deletes extension
+data, including any unsent events. There is no automatic conversion or reset.
+
 ## Decision
 
 Encrypt every account-scoped IndexedDB value written by Full mode with
-AES-256-GCM. Derive independent encryption and deterministic-index keys with
+AES-256-GCM. Derive independent encryption, comparison and deterministic-index keys with
 HKDF-SHA256 from a stable per-account root supplied by the local Brain. Use a
 fresh 96-bit nonce for every write, authenticate the database/store/routing
 envelope as additional data, and use HMAC-SHA256 tokens instead of plaintext
@@ -48,10 +54,16 @@ account identifier.
 
 Full mode refuses to open an account partition when the Brain cannot unseal its
 bootstrap, the key check does not match, a ciphertext or routing envelope fails
-authentication, Web Crypto is unavailable, or legacy plaintext cleanup cannot
-complete. The pre-release plaintext database prefix is deleted only after a
-new sealed binding is verified; the Agent then obtains a clean encrypted
-snapshot. There is no plaintext fallback or in-place plaintext importer.
+authentication, Web Crypto is unavailable or the profile is incompatible.
+There is no plaintext fallback.
+
+Only the encrypted outbox stores message text. For each message ID, Agent
+compares immutable fields, exact text and the normalized event kind using
+separate HMAC-SHA256 tags under the database-bound comparison key. The input
+binds the ID and the field being compared. Neither arbitrary kind data nor
+the original text belongs in the receipt. The encrypted receipt also carries
+the parent, sequence, origin, bounded observation facts and recovery state.
+A tombstone needs only identities, provenance and the deletion flag.
 
 Preview mode remains outside this boundary. Its seven-day metrics and consent
 state use `chrome.storage.local` and contain no message content or account
@@ -68,8 +80,8 @@ the additive counts-only aggregate with a bounded local keyed deduplication inde
   and credential lookup identifiers through object-store keys and indexes.
 - A Brain-sealed bootstrap resolves MV3 worker restart without persisting a raw
   encryption key or requiring a user password.
-- This is a pre-release Store item, so discard-and-resnapshot removes legacy
-  plaintext more safely than a complex online rewrite.
+- Refusing incompatible test data avoids silently abandoning an earlier
+  database or deleting messages that are still waiting for delivery.
 
 ## Consequences
 
