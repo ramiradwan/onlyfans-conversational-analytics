@@ -1,8 +1,10 @@
 """Session checks answer from memory until a commit to the sign-in store or the end of what they rest on."""
 import asyncio
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copy2, copyfile, copytree
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +20,7 @@ from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.transport import manager
 from tests.kept_connections import connections_kept
 from tests.test_auth_store import issue_session
+from tests.wait_support import TEST_WAIT_SECONDS
 
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
@@ -107,6 +110,20 @@ def test_a_commit_that_ends_no_session_only_repeats_the_read(page):
     assert page.guard.held()
 
 
+def test_a_clock_rollback_during_a_read_cannot_extend_a_grant_backwards(page, monkeypatch):
+    page.store.revoke(RevocationKey(RevocationScopeType.AGENT_PAIRING, "pairing-1"))
+    end = page.store._session_end
+
+    def rewind(connection, session):
+        page.now.value -= timedelta(minutes=2)
+        return end(connection, session)
+
+    monkeypatch.setattr(page.store, "_session_end", rewind)
+    assert page.guard()
+    assert not page.guard.held()
+    assert page.answers() == (401, False, True)
+
+
 @pytest.mark.parametrize("ends", ["session", "grant"])
 def test_held_answer_ends_with_the_session_and_each_grant(page, ends):
     start = page.now.value
@@ -189,9 +206,153 @@ def test_another_file_is_checked_at_the_next_read(page, tmp_path):
 
 def test_a_replacement_by_this_process_ends_held_answers(page, auth_schema):
     with auth.AuthSQLite.exclusive_lifecycle(page.path) as path:
+        assert not page.guard.held()
         path.write_bytes(auth_schema.read_bytes())
     assert page.answers() == ENDED
     assert len(page.checks) == 2
+
+
+def test_observing_a_different_file_ends_every_held_answer(page, tmp_path, auth_schema):
+    copyfile(auth_schema, tmp_path / "earlier.sqlite3").replace(page.path)
+    with page.store.database.read():
+        assert not page.guard.held()
+    assert page.answers() == ENDED
+    assert len(page.checks) == 2
+
+
+@pytest.mark.parametrize("vanished", ["before observation", "before open"])
+def test_a_missing_file_ends_answers_even_when_the_open_fails(page, tmp_path, monkeypatch, vanished):
+    from app.persistence import sqlite_api
+
+    connect = auth.AuthSQLite.connect
+    moved = tmp_path / "moved.sqlite3"
+
+    def open_missing(store, **options):
+        if vanished == "before open":
+            page.path.rename(moved)
+        else:
+            assert not page.guard.held()
+        return connect(store, **options)
+
+    with connections_kept():
+        if vanished == "before observation":
+            page.path.rename(moved)
+        monkeypatch.setattr(auth.AuthSQLite, "connect", open_missing)
+        with pytest.raises(sqlite_api.OperationalError), page.store.database.read():
+            pytest.fail("The missing file was opened")
+        assert not page.guard.held()
+        assert page.answers() == ENDED
+        assert not page.path.exists()
+
+
+def test_a_kept_connection_refuses_changed_files_and_forgets_its_answers(page, tmp_path):
+    from app.persistence import database
+
+    with connections_kept():
+        with page.store.database.read() as connection:
+            pass
+        if os.name == "nt":
+            other = copy2(page.path, tmp_path / "other.sqlite3")
+            with pytest.raises(PermissionError):
+                other.replace(page.path)
+        connection._secured_file_identities = ()
+        with pytest.raises(database.SQLiteFileChangedError), page.store.database.read():
+            pytest.fail("The old connection was reused")
+        assert not page.guard.held()
+        assert page.answers() == LIVE
+        assert len(page.checks) == 2
+
+
+def test_a_reused_connection_invalidates_only_after_changes(page):
+    with connections_kept():
+        with page.store.database.transaction() as first:
+            first.execute("UPDATE bridge_sessions SET csrf_digest=csrf_digest")
+        assert page.guard() and page.guard.held()
+        with page.store.database.transaction() as second:
+            assert second is first and second.total_changes
+        assert page.guard.held()
+        page.store.revoke(RevocationKey(RevocationScopeType.BRIDGE_SESSION, page.session.session_id))
+        assert page.answers() == ENDED
+
+
+def test_sign_out_during_a_send_stops_the_next_frame(page):
+    sent = []
+
+    async def send(frame):
+        if sent:
+            pytest.fail("A frame followed sign-out")
+        sent.append(frame)
+        page.store.revoke(RevocationKey(RevocationScopeType.BRIDGE_SESSION, page.session.session_id))
+
+    async def disconnect(connection_id, where, error):
+        assert where == "frames" and isinstance(error, security.HTTPException)
+
+    socket = SimpleNamespace(state=SimpleNamespace(pairing_reader=page.guard), send_text=send)
+    binding = SimpleNamespace(websocket=socket, queued=asyncio.Event(), connection_id="page",
+                              waiting={1: ("first", None), 2: ("second", None)})
+    binding.queued.set()
+    asyncio.run(manager.InMemoryTransportManager._send_frames(SimpleNamespace(disconnect_bridge=disconnect), binding))
+    assert sent == ["first"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["sign-out", "watch removed", "deletion", "epoch"])
+async def test_progress_checks_the_watch_again_after_a_cold_session_read(page, change, monkeypatch):
+    from app.api.endpoints import paid_insights
+
+    identity = page.session.policy.identity
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies=page.cookies, headers={}, scope={},
+                             url=SimpleNamespace(path="/ws/bridge"))
+    binding = SimpleNamespace(websocket=socket, queued=asyncio.Event(), connection_id="page", report=object(),
+        creator_account_id=identity.creator_account_id, principal_id=identity.principal_id,
+        marker=security.bridge_binding(identity), capabilities=("analytics.heads", "report.progress"))
+    deleting, release = Event(), Event()
+    loop, started = asyncio.get_running_loop(), asyncio.Event()
+    database = SimpleNamespace(deletion_fenced=lambda _: deleting.is_set())
+    monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=database))
+    monkeypatch.setattr(paid_insights, "read_progress", lambda *_: SimpleNamespace(model_dump=lambda **_: {}))
+    transport_ws._guard_pairing_reader(socket, binding)
+    assert socket.state.progress_reader()["status"] == "current"
+    assert socket.state.report_current()
+    # Force a cold check without invalidating the sampled authorization epoch.
+    with page.store.database.transaction() as connection:
+        connection.execute("UPDATE bridge_sessions SET csrf_digest=csrf_digest")
+    guard = socket.state.pairing_reader
+    assert not guard.held()
+
+    def wait_after_read():
+        if started.is_set():
+            return False  # End the sender at the second frame.
+        live = guard()
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(TEST_WAIT_SECONDS)
+        return live
+
+    async def send(frame):
+        pytest.fail("Stale progress was sent")
+
+    async def disconnect(connection_id, where, error):
+        assert where == "frames" and isinstance(error, (security.HTTPException, manager.AuthorizationError))
+
+    socket.state.pairing_reader = wait_after_read
+    socket.send_text = send
+    binding.waiting = {1: ("progress", socket.state.report_current), 2: ("end", None)}
+    binding.queued.set()
+    sender = asyncio.create_task(manager.InMemoryTransportManager._send_frames(
+        SimpleNamespace(disconnect_bridge=disconnect), binding))
+    try:
+        await asyncio.wait_for(started.wait(), TEST_WAIT_SECONDS)
+        if change == "sign-out":
+            page.store.revoke(RevocationKey(RevocationScopeType.BRIDGE_SESSION, page.session.session_id))
+        elif change == "watch removed":
+            binding.report = None
+        elif change == "epoch":
+            page.store.revoke(RevocationKey(RevocationScopeType.AGENT_PAIRING, "pairing-2"))
+        else:
+            deleting.set()
+    finally:
+        release.set()
+        await asyncio.wait_for(sender, TEST_WAIT_SECONDS)
 
 
 def test_an_edited_catalog_refuses_the_first_read(tmp_path, auth_schema):
@@ -209,7 +370,7 @@ def test_runtime_authentication_needs_no_migration_lock(page):
 
     held_answers(page.path).clear()
     with InstallationMigrationLock(page.path.parent / ".auth-migration.lock"):
-        assert authentication_store().database.path == page.path
+        assert authentication_store() is page.store
         assert page.answers() == LIVE
 
 

@@ -724,7 +724,7 @@ def _guard_pairing_reader(websocket, binding):
                 stream = "model" if model else "report"
                 active = getattr(binding, stream, None)
                 def admitted():
-                    return getattr(binding, stream, None) is active and current()
+                    return current() and getattr(binding, stream, None) is active
                 setattr(websocket.state, stream + "_current", admitted)
                 try:
                     admission = matched_policy()
@@ -745,8 +745,12 @@ def _guard_pairing_reader(websocket, binding):
                         value = read_progress(policy, lambda: connection_runtime_policy(websocket)).model_dump(mode="json")
                     if not current():
                         return dict(status="denied", value=None)
-                    setattr(websocket.state, stream + "_current", lambda: admitted() and not erasing()
-                        and connection_runtime_policy(websocket).authorization_epoch == policy.authorization_epoch)
+                    def still_current():
+                        latest = matched_policy()
+                        return (latest is not None and latest.authorization_epoch == policy.authorization_epoch
+                                and getattr(binding, stream, None) is active and not erasing())
+
+                    setattr(websocket.state, stream + "_current", still_current)
                     return dict(status="current", value=value)
                 except (ValueError, sqlite3.Error, OSError):
                     return dict(status="error", value=None)

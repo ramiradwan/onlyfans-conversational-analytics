@@ -11,7 +11,7 @@ import secrets
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 from uuid import UUID, uuid4
@@ -85,11 +85,10 @@ def _guard_agent_write(operation):
 
 
 
-@lru_cache(maxsize=4)
 def _authentication_store(path: str) -> SQLiteAuthenticationStore:
     """Open one validated authentication store per path."""
 
-    return SQLiteAuthenticationStore(Path(path))
+    return SQLiteAuthenticationStore.session_store(Path(path))
 
 
 def authorized_account_ids() -> frozenset[str]:
@@ -245,7 +244,12 @@ class AuthorizationError(ValueError):
 
 async def session_allows(guard) -> bool:
     """Ask a page's session check. An answer in memory needs no thread."""
-    return guard is None or getattr(guard, "held", bool)() or await asyncio.to_thread(guard)
+    if guard is None:
+        return True
+    held = getattr(guard, "held", None)
+    if held is not None and held() is True:
+        return True
+    return await asyncio.to_thread(guard)
 
 
 class InMemoryTransportManager:
@@ -929,13 +933,13 @@ class InMemoryTransportManager:
         try:
             while True:
                 await binding.queued.wait()
-                guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
-                if not await session_allows(guard):
-                    raise AuthorizationError("Session changed")
-                # One session check covers the frames queued while it ran.
                 frames, binding.waiting = binding.waiting, {}
                 binding.queued.clear()
                 for frame, cut in frames.values():
+                    # The session may end during the previous send. A removal may then overtake a cold check.
+                    guard = getattr(getattr(socket, "state", None), "pairing_reader", None)
+                    if not await session_allows(guard):
+                        raise AuthorizationError("Session changed")
                     if callable(cut):
                         if not await asyncio.to_thread(cut):
                             continue

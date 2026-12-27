@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI
@@ -12,7 +11,6 @@ import pytest
 from app.analytics import licensed_pipeline
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_runtime import QuestionResources
-from app.api import security
 from app.api.endpoints.insights import router
 from app.api.security import webauthn_session_token
 from app.core.config import settings
@@ -47,8 +45,6 @@ def report_client(x, path, monkeypatch, *, organization=None, navigation=None, s
             auth = SQLiteAuthenticationStore(path, clock=lambda: now)
             identity = SimpleNamespace(auth=auth, session=session, policy=auth.read_bridge_session(session.session_value).policy)
         patch.setattr(settings, 'auth_database_path', identity.auth.database.path)
-        patch.setattr(security, 'SQLiteAuthenticationStore',
-                      Mock(wraps=SQLiteAuthenticationStore, return_value=identity.auth))
         patch.setitem(auth_persistence._session_stores, identity.auth.database.path, identity.auth)
         patch.setattr(licensed_pipeline, '_auth_store', lambda _: identity.auth)
         scheduled = []

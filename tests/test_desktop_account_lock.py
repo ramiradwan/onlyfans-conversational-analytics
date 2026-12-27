@@ -9,7 +9,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from app.api import security
 from app.api.endpoints import saved_data, transport_ws, webauthn
 from app.api.security import csrf_token, webauthn_session_token
 from app.core.config import settings
@@ -72,7 +71,6 @@ def test_lock_ends_open_sessions_and_tickets_and_preserves_the_installed_credent
     app.state.startup_states = Mock(listen=lambda account, wake: nullcontext(lambda again: opened))
     app.dependency_overrides[webauthn.require_activated_runtime] = lambda: None
     monkeypatch.setattr(settings, "auth_database_path", path)
-    monkeypatch.setattr(security, "SQLiteAuthenticationStore", Mock(wraps=SQLiteAuthenticationStore, return_value=store))
     monkeypatch.setitem(auth._session_stores, path, store)
     monkeypatch.setattr(saved_data, "_sessions", archives)
     transport = manager()

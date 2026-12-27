@@ -124,7 +124,7 @@ async def _validated_finish_body(
 def authentication_store() -> SQLiteAuthenticationStore:
     """Open the configured durable authentication adapter."""
 
-    return SQLiteAuthenticationStore(settings.auth_database_path)
+    return SQLiteAuthenticationStore.session_store(settings.auth_database_path)
 
 
 def webauthn_service(

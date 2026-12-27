@@ -141,7 +141,9 @@ Credentials, tickets, challenges, proofs, cookies, and grants are redacted from 
 
 Local logout and credential or Agent-pairing revocation take effect immediately. Brain records the revocation atomically, invalidates dependent objects, and closes affected sockets.
 
-Brain keeps the answer for a live session in memory, under a digest of the session secret, until the session or the first of its grants expires. Every commit to `auth.sqlite3` discards all of these answers, so a check that starts after a revocation reads the store. A refusal or a failed read is never kept. Brain checks the whole file at startup, after a migration and at the first read after another file takes its place, and SQLCipher authenticates every page that is read. A change that another program makes inside the open file does not end an answer in memory. It is found when a read meets a damaged page, or at the next start.
+Brain checks each queued frame before sending it. It keeps a live session's policy in memory under a digest of the session secret until the session or its first grant expires. A commit that changes `auth.sqlite3` discards all held answers. The next check reads the store. Brain never keeps a refusal or a failed read.
+
+The runtime owns the store for its lifetime. Brain drops the answers during exclusive maintenance, when it detects damage and when it observes a different file. It checks the whole store at startup, after a migration and before accepting session rows from a replacement. SQLCipher authenticates the pages read. A check answered from memory cannot detect an outside edit or replacement. Whole-file checks alone cannot tell whether a valid copy predates a revocation.
 
 Hosted authorization changes take effect after an authenticated refresh response or at the applicable signed-grant boundary. There is no hosted push channel into Brain. On authorization loss, Bridge clears account-scoped transient state and requires local reauthentication or recovery. Agent stops affected capture, configuration fetch, command execution, and outbound ingestion while preserving its partitioned durable outbox for authorized recovery.
 

@@ -820,12 +820,17 @@ class SQLiteAuthenticationStore:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     @classmethod
+    def session_store(cls, path: str | Path) -> SQLiteAuthenticationStore:
+        """Use one store for checks and requests, including their first read after a commit."""
+        return _session_stores.get(path) or _session_stores.setdefault(path, cls(path))
+
+    @classmethod
     def read_current_bridge_session(cls, path: str | Path, session_value: str) -> ActiveBridgeSession | None:
         """Return a live session. Only a check without an answer in memory reads the store."""
-        store = _session_stores.get(path) or _session_stores.setdefault(path, cls(path))
+        store = cls.session_store(path)
 
-        def read(connection):
-            session = store._read_bridge_session(connection, session_value)
+        def read(connection, now):
+            session = store._read_bridge_session(connection, session_value, now=now)
             return session, session and store._session_end(connection, session)
 
         return store._answer(("session", _secret_digest(session_value)), read)
@@ -846,10 +851,14 @@ class SQLiteAuthenticationStore:
         answers = held_answers(self.database.path).current()
         answer = self._held_answer(answers, key)
         if not answer:
-            with self._admitted_schema() as connection:
-                answer, until = read(connection)
+            with self._admitted_schema(existing_only=True) as connection:
+                if connection is None:
+                    return None
+                # The lower bound is the instant whose grants we checked, even if the clock moves during the read.
+                since = self._now()
+                answer, until = read(connection, since)
             if answer:
-                answers[key] = self._now(), until, answer
+                answers[key] = since, until, answer
         return answer
 
     @staticmethod
@@ -862,7 +871,7 @@ class SQLiteAuthenticationStore:
         return min(session.policy.expires_at, _parse_time(grant)) if grant else session.policy.expires_at
 
     @contextmanager
-    def _admitted_schema(self):
+    def _admitted_schema(self, *, existing_only=False):
         """Read the store. The first read of a file in this process checks all of it."""
         held, catalog = held_answers(self.database.path), self._migration_runner.migrations_dir
         if self.database.path.is_file():
@@ -877,6 +886,9 @@ class SQLiteAuthenticationStore:
                     yield connection
                     return
         held.clear()
+        if existing_only:
+            yield None
+            return
         self._migration_runner.run()
         with self.database.read() as connection:
             yield connection
@@ -964,15 +976,15 @@ class SQLiteAuthenticationStore:
             self._increment_authorization_epoch(connection)
 
     def desktop_session_is_open(self, session_id: str) -> bool:
-        def read(connection):
+        def read(connection, now):
             row = connection.execute(
                 "SELECT revoked_at, expires_at FROM bridge_sessions WHERE session_id=?", (session_id,),
             ).fetchone()
             ends = row and _parse_time(row["expires_at"])
-            return bool(row and row["revoked_at"] is None and ends > self._now()
+            return bool(row and row["revoked_at"] is None and ends > now
                         and not self.desktop_lock_state(connection)[1]), ends
 
-        return self._answer(("desktop", session_id), read)
+        return bool(self._answer(("desktop", session_id), read))
 
     @capture_authority_change
     def reserve_installation_key(
@@ -2399,10 +2411,9 @@ class SQLiteAuthenticationStore:
         self, session_value: str, *, csrf_value: str | None = None
     ) -> ActiveBridgeSession | None:
         with self.database.read() as connection:
-            return self._read_bridge_session(connection, session_value, csrf_value=csrf_value)
+            return self._read_bridge_session(connection, session_value, now=self._now(), csrf_value=csrf_value)
 
-    def _read_bridge_session(self, connection, session_value, *, csrf_value=None):
-        now = self._now()
+    def _read_bridge_session(self, connection, session_value, *, now, csrf_value=None):
         row = connection.execute(
             """
             SELECT * FROM bridge_sessions WHERE secret_digest = ?
