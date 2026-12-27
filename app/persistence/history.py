@@ -2010,7 +2010,7 @@ class InboxSearch:
                 raise ProjectionReplayPending("search_busy")
             try:
                 self._wait()
-                self.db = self.lent.enter_context(self.owner.database.lend(existing_only=True))
+                self.db = self.lent.enter_context(self.owner.database.lend(require_wal=True))
                 self.db.execute("PRAGMA temp_store=MEMORY")
             except Exception:
                 if self.db is None:

@@ -82,6 +82,15 @@ class ProcessingScope:
         self._compare(seen)
 
 
+class _Build:
+    """One build. Its connection can serve a later one too, so what belongs to the build is bound to this object."""
+
+    __slots__ = ("db",)
+
+    def __init__(self, db):
+        self.db = db
+
+
 class HistoryAnalyticsSource:
     """Expose signer canonical history through the analytics read-source contract."""
 
@@ -101,10 +110,10 @@ class HistoryAnalyticsSource:
         return self._snapshot() if self.connection is not None else self.history.database.read()
 
     @contextmanager
-    def _snapshot(self, *, existing_only=False):
+    def _snapshot(self, *, require_wal=False):
         db = self.connection
         if db is None:
-            with self.history.database.read_snapshot(existing_only=existing_only) as owned:
+            with self.history.database.read_snapshot(require_wal=require_wal) as owned:
                 yield owned
         elif db.in_transaction:
             yield db
@@ -123,17 +132,18 @@ class HistoryAnalyticsSource:
             yield
             return
         # Witness checks need the live head even while the build snapshot stays pinned.
-        with self._snapshot(existing_only=True) as db:
-            self._question_scope_local.build = db
+        with self._snapshot(require_wal=True) as db:
+            build = self._question_scope_local.build = _Build(db)
             try:
                 yield
             finally:
                 del self._question_scope_local.build
+                build.db = None
 
     def _build_read(self):
         from contextlib import nullcontext
-        db = getattr(self._question_scope_local, 'build', None)
-        return nullcontext(db) if db is not None else self._snapshot()
+        build = getattr(self._question_scope_local, 'build', None)
+        return nullcontext(build.db) if build is not None else self._snapshot()
 
     def _tracked_token(self, db, account):
         from app.analytics.errors import ProjectionUnavailable
@@ -152,25 +162,25 @@ class HistoryAnalyticsSource:
         from app.analytics.source_snapshot import SourceCatalog, cancellable_source_read
         from app.analytics.source_tokens import publication_cut, source_identity_proof
 
-        pinned = getattr(self._question_scope_local, "build", None)
+        build = getattr(self._question_scope_local, "build", None)
         with self._build_read() as db, cancellable_source_read(db, cancellation_check):
             token = self._tracked_token(db, account_id)
             if token is None:
                 raise CanonicalAccountNotFound()
             identity = token.identity
-            cut = publication_cut(db, account_id) if pinned is db else None
+            cut = publication_cut(db, account_id) if build is not None else None
             proof = source_identity_proof(account_id, token, identity, cut=cut) if self.connection is None else None
 
         @contextmanager
         def snapshot():
             check_cancelled(cancellation_check)
-            if pinned is not None:
-                if (getattr(self._question_scope_local, "build", None) is not pinned
-                        or not pinned.in_transaction):
+            if build is not None:
+                if (getattr(self._question_scope_local, "build", None) is not build
+                        or not build.db.in_transaction):
                     raise CanonicalRevisionChanged()
-                if self.connection is not None and self._tokens.token(pinned, account_id) != token:
+                if self.connection is not None and self._tokens.token(build.db, account_id) != token:
                     raise CanonicalRevisionChanged()
-                yield pinned
+                yield build.db
                 return
             with self.build_snapshot(), self._build_read() as current:
                 if self._tokens.token(current, account_id) != token:
@@ -187,7 +197,7 @@ class HistoryAnalyticsSource:
                 return self.conversation_read_model(account_id, chat, cancellation_check=cancellation_check,
                                                     header_only=header_only)
 
-        return SourceCatalog(identity, chats, load, lambda key: load(key, header_only=True), proof, pinned)
+        return SourceCatalog(identity, chats, load, lambda key: load(key, header_only=True), proof, build)
 
     @staticmethod
     def _untracked_identity(db, account):

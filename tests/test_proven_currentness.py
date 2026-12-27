@@ -4,6 +4,7 @@ from shutil import copyfile
 
 import pytest
 
+from app.persistence.private_files import apply_private_file_security
 from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup
 
 pytestmark = [pytest.mark.ci_tier('integration')]
@@ -54,7 +55,7 @@ def test_verified_content_does_not_replace_live_authority_checks(proven, monkeyp
             db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         database.release_wal_anchor()
         assert database.open_connection_count(database.path) == 0
-        copyfile(database.path, copy)
+        apply_private_file_security(copyfile(database.path, copy))
         os.replace(copy, database.path)
     elif fault == 'expiry':
         f.clock.now += timedelta(days=91)

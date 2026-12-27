@@ -9,6 +9,7 @@ import pytest
 
 from app.persistence import database as database_module
 from app.persistence.database import CanonicalSQLite, LocalSQLite, SQLiteConfigurationError
+from tests.kept_connections import connections_kept
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
@@ -21,7 +22,7 @@ def residence(*owners):
 
 def initialize(path):
     database = CanonicalSQLite(path, encryption_key=KEY)
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute('CREATE TABLE knowledge_store_identity(singleton INTEGER PRIMARY KEY, store_id, restore_incarnation)')
         connection.execute("INSERT INTO knowledge_store_identity VALUES (1,lower(hex(randomblob(16))),lower(hex(randomblob(16))))")
         connection.execute('CREATE TABLE authoritative_pair(singleton INTEGER PRIMARY KEY,auth_store_id,canonical_store_id,installation_id,incarnation,valid)')
@@ -301,6 +302,19 @@ def test_failure_never_strands_an_idle_handle(store, monkeypatch, point):
             assert count(db) == 3 and len(opened) == 2
 
 
+def test_an_operation_that_ends_last_empties_the_log_after_a_removal(store):
+    log = store.path.with_name(store.path.name + '-wal')
+    with connections_kept(), residence(store) as owner:
+        with store.transaction(immediate=False, connections=owner) as db:
+            assert count(db) == 3
+            with store.deletion_transaction('account') as other:
+                other.execute('DELETE FROM sample')
+            assert log.stat().st_size > 0 and count(db) == 3
+        assert log.stat().st_size == 0
+        with store.read(connections=owner) as db:
+            assert count(db) == 0
+
+
 def test_generator_close_and_cancellation_settle_before_the_next_read(store):
     from asyncio import CancelledError
 
@@ -511,7 +525,7 @@ def test_residence_keeps_one_store_per_exact_pair(tmp_path):
     from app.persistence.database import AuthSQLite
     auth = AuthSQLite(tmp_path / 'auth.db', encryption_key=KEY)
     canonical = initialize(tmp_path / 'canonical.db')
-    with auth.transaction() as db:
+    with auth.fresh(create=True) as db:
         db.execute('CREATE TABLE auth_store_identity(singleton INTEGER PRIMARY KEY, store_id)')
         db.execute('CREATE TABLE authoritative_pair(singleton INTEGER PRIMARY KEY,auth_store_id,canonical_store_id,installation_id,incarnation,valid)')
         db.execute("INSERT INTO auth_store_identity VALUES (1,lower(hex(randomblob(16))))")

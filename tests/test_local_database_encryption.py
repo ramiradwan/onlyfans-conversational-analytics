@@ -19,7 +19,7 @@ pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
 def _write_secret(path: Path) -> CanonicalSQLite:
     database = CanonicalSQLite(path)
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute("CREATE TABLE private_values (value TEXT NOT NULL)")
         connection.execute("INSERT INTO private_values VALUES ('creator-secret')")
     return database

@@ -464,8 +464,8 @@ def _trace_startup_statements(database, monkeypatch):
     statements = []
     original_connect = database.connect
 
-    def connect():
-        connection = original_connect()
+    def connect(**options):
+        connection = original_connect(**options)
         connection.set_trace_callback(lambda sql: statements.append((connection, sql)))
         return connection
 

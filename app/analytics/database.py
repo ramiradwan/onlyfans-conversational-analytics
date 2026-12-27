@@ -285,8 +285,8 @@ class ProjectionsDatabase(ProjectionsSQLite):
             contributions=contributions,
         )
 
-    def connect(self, *, existing_only=False):
-        connection = super().connect(existing_only=True) if existing_only else super().connect()
+    def connect(self, **options):
+        connection = super().connect(**options)
         try:
             connection.execute("PRAGMA wal_autocheckpoint=0")
             if int(connection.execute("PRAGMA wal_autocheckpoint").fetchone()[0]) != 0:

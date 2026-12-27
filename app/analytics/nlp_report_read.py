@@ -327,7 +327,7 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
     if check_registration is not None:
         def check_invalidation():
             try:
-                with canonical.read_snapshot(existing_only=True) as c:
+                with canonical.read_snapshot(require_wal=True) as c:
                     c.execute('PRAGMA busy_timeout=0')
                     live = c.execute(
                         'SELECT safety_revision FROM analytics_change_heads WHERE creator_account_id=?', (account,)

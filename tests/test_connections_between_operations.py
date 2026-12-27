@@ -1,29 +1,37 @@
 """Operations of the running app use open connections again. Each one finds its store as with a new connection."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import timedelta
+from os import link
 from pathlib import Path
+import re
 from shutil import copyfile
-from threading import Event
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 
 import pytest
 
+from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
+from app.analytics.errors import CanonicalRevisionChanged
 from app.persistence import database as database_module, sqlite_api as sqlite3
-from app.persistence.backup import SQLiteBackupError, create_online_backup
+from app.persistence.backup import SQLiteBackupError, _pinned_read_snapshot, create_online_backup
 from app.persistence.database import (
-    KEPT_SECONDS, PROJECTION_KEY_SCOPE, AuthSQLite, CanonicalSQLite, LocalSQLite, ProjectionsSQLite, StartupValidationUnavailable,
-    keep_connections, mark_sound, sound_and_closed)
+    KEPT_SECONDS, PROJECTION_KEY_SCOPE, AuthSQLite, CanonicalSQLite, LocalSQLite, ProjectionsSQLite, SQLiteConfigurationError,
+    StartupValidationUnavailable, keep_connections, mark_sound, sound_and_closed)
 from app.persistence.history import ProjectionRepository
 from app.persistence.migrations import MigrationRunner
+from app.persistence.private_files import apply_private_file_security
 from tests.kept_connections import connections_kept
 from tests.message_analysis_fixture import World
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 
 INSERT, COUNT = "INSERT INTO entries VALUES (zeroblob(100))", "SELECT count(*) FROM entries"
+# What the app sets when it opens or makes a file, or does with a PRAGMA that takes a value.
+NOT_LEFT_OVER = {"key", "cipher_memory_security", "cipher_plaintext_header_size", "journal_mode", "user_version",
+                 "wal_checkpoint", "table_info", "index_info", "index_list"}
 LONG = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400000) SELECT count(*) FROM n"
 STORES = dict(canonical=CanonicalSQLite, auth=AuthSQLite, analytics=ProjectionsDatabase,
               inbox=lambda path, **options: ProjectionsSQLite(path, key_scope=PROJECTION_KEY_SCOPE, **options))
@@ -49,7 +57,7 @@ def made(tmp_path_factory):
             new = opened(name, files[name])
             if name != "analytics":
                 MigrationRunner(new, migrations_dir=root / "catalog").run()
-        copyfile(files[name], folder / f"{name}.sqlite3")
+        apply_private_file_security(copyfile(files[name], folder / f"{name}.sqlite3"))
         store = opened(name, folder / f"{name}.sqlite3")
         store.catalog = root / "catalog"
         return store
@@ -108,6 +116,11 @@ def wal(store) -> Path:
 def add(store) -> None:
     with store.transaction() as connection:
         connection.execute(INSERT)
+
+
+def remove(store) -> None:
+    with store.deletion_transaction("account") as connection:
+        connection.execute("DELETE FROM entries")
 
 
 def entries(store) -> int:
@@ -169,10 +182,19 @@ def test_a_message_and_a_read_of_its_analysis_open_nothing(analytics_schema, tmp
             assert wal(world.messages).stat().st_size > 0
 
 
+def settings(connection) -> dict:
+    """Every value that the engine tells about the connection, except of its keys. The rest are actions and facts of the file."""
+    names = [row[0] for row in connection.execute("PRAGMA pragma_list")]
+    others = {"incremental_vacuum", "optimize", "integrity_check", "quick_check", "foreign_key_check", "shrink_memory", "wal_checkpoint",
+              "data_version", "schema_version", "page_count", "freelist_count"}
+    return {name: tuple(row) for name in names if name not in others and not re.search("key$|cipher|^hex|^text", name)
+            and (row := connection.execute(f"PRAGMA {name}").fetchone())}
+
+
 def shape(connection) -> dict:
     """What an operation can see of its connection."""
     return dict(
-        {name: connection.execute(f"PRAGMA {name}").fetchone()[0] for name in database_module._SETTINGS},
+        settings=settings(connection),
         files=[row[1] for row in connection.execute("PRAGMA database_list") if row[1] != "temp"],
         temporary=[row[0] for row in connection.execute("SELECT name FROM temp.sqlite_schema")],
         functions={(row[0], row[4]) for row in connection.execute("PRAGMA function_list")},
@@ -205,6 +227,7 @@ LEFTOVERS = dict(
     wal_autocheckpoint=pragma("wal_autocheckpoint", 7),
     temp_store=pragma("temp_store", "MEMORY"),
     secure_delete=pragma("secure_delete", "FAST"),
+    ignore_check_constraints=pragma("ignore_check_constraints", "ON"),
     temporary_table=statement("CREATE TEMP TABLE left_over(value)"),
     temporary_view=statement("CREATE TEMP VIEW left_over AS SELECT 1"),
     temporary_trigger=statement("CREATE TEMP TRIGGER left_over AFTER INSERT ON main.entries BEGIN DELETE FROM entries; END"),
@@ -242,6 +265,41 @@ def test_nothing_of_an_operation_reaches_the_next_one(used_store, clock, leave):
         add(store)
         assert entries(store) == before + 1
         kept.clear()
+
+
+def test_every_setting_that_the_app_changes_is_set_back():
+    changed = {name.lower() for file in Path(database_module.__file__).parents[1].rglob("*") if file.suffix in (".py", ".sql")
+               for name in re.findall(r"PRAGMA\s+(?:main\.)?(\w+)\s*[=(]", file.read_text(encoding="utf-8"), re.IGNORECASE)}
+    assert changed - set(database_module._SETTINGS) == NOT_LEFT_OVER
+
+
+def test_an_operation_that_has_ended_cannot_use_its_connection(store, running):
+    for _ in range(2):
+        with store.transaction() as connection:
+            connection.execute(INSERT)
+        for use in ("execute", "executemany", "executescript", "cursor"):
+            with pytest.raises(sqlite3.ProgrammingError, match="has ended"):
+                getattr(connection, use)(*{"execute": (INSERT,), "executemany": (INSERT, [()]), "executescript": (INSERT,)}.get(use, ()))
+    assert entries(store) == 2 and count(store) == 1
+
+
+def test_what_a_build_has_read_from_ends_with_it(analytics_schema, tmp_path, running):
+    """The next build has the same connection and reads other messages."""
+    copyfile(analytics_schema[0], tmp_path / "canonical.sqlite3")
+    copyfile(analytics_schema[2], tmp_path / "analytics-projections.sqlite3")
+    world = World(tmp_path)
+    [account] = world.accounts
+    source, chat = HistoryAnalyticsSource(world.history), world.add_chat(account)
+    with source.build_snapshot():
+        old = source.analytics_snapshot(account.name)
+        connection = old.question_db
+        assert old.load(chat) is not None and connection.in_transaction
+    assert old.question_db is None
+    world.add_message(account, chat, world.now)
+    with source.build_snapshot():
+        assert source.analytics_snapshot(account.name).question_db is connection
+        with pytest.raises(CanonicalRevisionChanged):
+            old.load(chat)
 
 
 def test_an_operation_that_fails_ends_with_its_connection(store, running):
@@ -314,7 +372,7 @@ def test_exclusive_work_gets_the_file_alone(store, running, tmp_path):
         assert count(store) == 0 and not wal(store).exists()
         assert entries(store) == 1 and count(store) == 0
         # The file can be replaced, and the next operation reads the new one.
-        copyfile(store.path, tmp_path / "copy")
+        apply_private_file_security(copyfile(store.path, tmp_path / "copy"))
         add(store)
         (tmp_path / "copy").replace(store.path)
     assert entries(store) == 1 and count(store) == 1
@@ -377,18 +435,79 @@ def test_a_connection_of_other_files_is_closed(store, running, opened):
         pass
     [_, last] = database_module._IDLE[store.path]
     last._secured_file_identities = None
+    with pytest.raises(SQLiteConfigurationError):
+        entries(store)
+    assert len(opened) == 2 and count(store) == 0
+    assert entries(store) == 0 and len(opened) == 3
+
+
+@named("canonical", "inbox", "analytics")
+@pytest.mark.parametrize("during_migration", [False, True])
+def test_an_operation_that_keeps_nothing_still_checks_the_files(store, tmp_path, during_migration):
+    with (connections_kept() if during_migration else nullcontext(),
+          store.nothing_kept() if during_migration else nullcontext()):
+        link(store.path, tmp_path / "second")
+        with pytest.raises(SQLiteConfigurationError):
+            entries(store)
+        assert count(store) == 0
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_a_second_name_prevents_opening_and_reuse(store, running, opened, tmp_path, warm):
+    if warm:
+        add(store)
+    opened.clear()
+    link(store.path, tmp_path / "second")
+    with pytest.raises(SQLiteConfigurationError):
+        entries(store)
+    assert not opened and count(store) == 0
+    (tmp_path / "second").unlink()
+    assert entries(store) == entries(store) == int(warm) and len(opened) == 1
+
+
+def test_a_snapshot_requiring_wal_cannot_change_a_restored_journal(store, running):
+    with store.fresh() as connection:
+        assert connection.execute("PRAGMA journal_mode = DELETE").fetchone()[0] == "delete"
+    with pytest.raises(SQLiteConfigurationError, match="did not enter WAL"), store.read_snapshot(require_wal=True):
+        pytest.fail("the snapshot changed the journal mode")
+    with closing(store.open_detached(store.path, read_only=True)) as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
     with store.read() as connection:
-        assert connection is not last and count(store) == 1
-    assert len(opened) == 3
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-def test_a_missing_store_is_not_created_for_a_read(store, running):
-    with store.read_snapshot(existing_only=True):
+def test_a_backup_does_not_create_a_missing_store(store, running):
+    with store.read_snapshot():
         pass
     with LocalSQLite.exclusive_lifecycle(store.path):
         store.path.unlink()
-    with pytest.raises(sqlite3.OperationalError), store.read_snapshot(existing_only=True):
-        pytest.fail("the file is missing")
+    with pytest.raises(sqlite3.OperationalError), _pinned_read_snapshot(store):
+        pytest.fail("the source is missing")
+    assert not store.path.exists() and count(store) == 0
+
+
+@named(*STORES)
+@pytest.mark.parametrize("operation", ["read", "read_snapshot", "transaction"])
+@pytest.mark.parametrize("state", ["cold", "retired", "disappears_at_open"])
+def test_a_borrow_never_creates_a_missing_store(store, operation, state, monkeypatch):
+    if state == "retired":
+        with connections_kept():
+            entries(store)
+            assert count(store) == 1
+        assert count(store) == 0
+    if state == "disappears_at_open":
+        connect = sqlite3.connect
+
+        def without_file(*args, **options):
+            store.path.unlink()
+            return connect(*args, **options)
+
+        monkeypatch.setattr(sqlite3, "connect", without_file)
+    else:
+        store.path.unlink()
+    with connections_kept():
+        with pytest.raises(sqlite3.OperationalError), getattr(store, operation)():
+            pytest.fail("the store was recreated")
     assert not store.path.exists() and count(store) == 0
 
 
@@ -427,10 +546,11 @@ def test_a_damaged_page_of_the_schema_shows_within_the_age_limit(store, running,
     assert store.path not in database_module._SOUND
 
 
-def test_a_connection_that_reached_the_age_limit_is_not_kept(store, running, clock):
-    with store.read():
+def test_a_connection_that_reached_the_age_limit_is_not_used_again(store, running, clock):
+    with store.read() as first:
         clock.now = KEPT_SECONDS
-    assert count(store) == 0
+    with store.read() as second:
+        assert second is not first and count(store) == 1
 
 
 @pytest.mark.parametrize("work", ["backup", "migration"])
@@ -444,32 +564,113 @@ def test_a_backup_and_a_migration_meet_a_damaged_page_of_the_schema_at_once(stor
             create_online_backup(store, tmp_path / "backup", store_name="canonical", high_water_reader=lambda _: {})
         else:
             MigrationRunner(store, migrations_dir=store.catalog).run()
-    assert "malformed" in str(refusal.value.__cause__ or refusal.value) and str(store.path) in opened
+    expected = f"{store.path.as_uri()}?mode=rw" if work == "backup" else str(store.path)
+    assert "malformed" in str(refusal.value.__cause__ or refusal.value) and expected in opened
     assert store.path not in database_module._SOUND
 
 
-@named("inbox", "auth")
+@pytest.fixture
+def meanwhile(monkeypatch):
+    """Let another thread do its work right before or after the next attempt to empty a log, up to where it would try itself."""
+    def arrange(moment, work):
+        arrived, locks = Event(), database_module._connection_locks
+
+        def run():
+            try:
+                work()
+            finally:
+                arrived.set()
+
+        def locks_of(path):
+            if current_thread() is thread:
+                # Two attempts side by side could fail each other.
+                thread.waits = not locks(path)[1].acquire(blocking=False)
+                if not thread.waits:
+                    locks(path)[1].release()
+                arrived.set()
+            return locks(path)
+
+        def meet():
+            thread.start()
+            assert arrived.wait(60)
+
+        class Cursor(sqlite3.Cursor):
+            def execute(self, sql, *values):
+                first = "wal_checkpoint" in sql and thread.ident is None
+                if first and moment == "before":
+                    meet()
+                result = super().execute(sql, *values)
+                if first and moment == "after":
+                    meet()
+                return result
+
+        thread = Thread(target=run)
+        monkeypatch.setattr(database_module, "_connection_locks", locks_of)
+        monkeypatch.setattr(sqlite3, "Cursor", Cursor)
+        return thread
+
+    return arrange
+
+
+@named(*STORES)
 @pytest.mark.parametrize("moment", ["before", "after"])
-def test_the_last_operation_leaves_an_empty_log_when_another_one_writes_meanwhile(store, running, monkeypatch, moment):
-    """The log of these stores is empty at rest, as after the last connection closes."""
-    empty, others = store._empty_wal, [add]
+def test_of_two_writers_that_end_together_the_last_one_leaves_an_empty_log(store, running, meanwhile, moment):
+    """The message store does so after a removal. The others do as after their last connection closes."""
+    write = remove if store.store_name == "canonical" else add
+    add(store)
+    with store.read(), store.read():
+        pass
+    other = meanwhile(moment, lambda: write(store))
+    write(store)
+    other.join()
+    assert wal(store).stat().st_size == 0 and entries(store) == (0 if write is remove else 3)
 
-    def meanwhile(connection):
-        if moment == "after":
-            emptied = empty(connection)
-        while others:
-            others.pop()(store)
-            assert wal(store).stat().st_size > 0
-        return empty(connection) if moment == "before" else emptied
+
+def test_of_a_removal_and_a_reader_that_end_together_the_last_one_leaves_an_empty_log(store, running, meanwhile):
+    add(store)
+    reader = store.read_snapshot()
+    assert reader.__enter__().execute(COUNT).fetchone()[0] == 1
+    other = meanwhile("after", lambda: reader.__exit__(None, None, None))
+    remove(store)
+    other.join()
+    assert other.waits and wal(store).stat().st_size == 0 and entries(store) == 0 and count(store) == 2
+
+
+@pytest.mark.parametrize("last", ["backup", "failed_operation", "connection_that_is_not_kept"])
+def test_the_log_is_empty_after_a_removal_also_when_the_last_connection_closes(store, running, last):
+    add(store)
+    with pytest.raises(ValueError) if last == "failed_operation" else nullcontext():
+        with _pinned_read_snapshot(store) if last == "backup" else store.read_snapshot() as reader:
+            reader = getattr(reader, "connection", reader)
+            assert reader.execute(COUNT).fetchone()[0] == 1
+            remove(store)
+            assert wal(store).stat().st_size > 0 and count(store) == 2
+            if last == "failed_operation":
+                raise ValueError
+            if last == "connection_that_is_not_kept":
+                reader.create_function("left_over", 0, lambda: 1)
+    assert wal(store).stat().st_size == 0 and count(store) == 1 and entries(store) == 0
+
+
+def test_a_failed_attempt_to_empty_the_log_leaves_it_to_the_next_operation(store, running, failing_close, monkeypatch):
+    """The connection of the attempt is closed, or tried again when that fails too."""
+    class Cursor(sqlite3.Cursor):
+        def execute(self, sql, *values):
+            if "wal_checkpoint" in sql:
+                raise sqlite3.OperationalError("synthetic")
+            return super().execute(sql, *values)
 
     add(store)
+    with monkeypatch.context() as patched:
+        patched.setattr(sqlite3, "Cursor", Cursor)
+        remove(store)
+    assert count(store) == 1 and wal(store).stat().st_size > 0
+    with store.read() as connection:
+        assert count(store) == 1 and connection.execute(COUNT).fetchone()[0] == 0
     assert wal(store).stat().st_size == 0
-    monkeypatch.setattr(store, "_empty_wal", meanwhile)
-    add(store)
-    assert not others and wal(store).stat().st_size == 0 and entries(store) == 3
 
 
-@named("inbox", "auth")
+@named("inbox", "auth", "analytics")
 def test_a_reader_that_ends_last_empties_the_log(store, running):
     add(store)
     with store.read_snapshot() as reader:
@@ -479,22 +680,44 @@ def test_a_reader_that_ends_last_empties_the_log(store, running):
     assert wal(store).stat().st_size == 0 and entries(store) == 2
 
 
+@named("analytics")
+def test_the_log_of_the_analytics_file_stays_while_its_anchor_is_held(store, running):
+    """The scheduler empties it at times of its own then."""
+    store.retain_wal_anchor()
+    add(store)
+    assert entries(store) == 1 and wal(store).stat().st_size > 0
+    store.release_wal_anchor()
+    assert wal(store).stat().st_size == 0
+
+
 def test_removed_rows_leave_the_log_as_soon_as_no_reader_needs_them(store, running):
     add(store)
     assert wal(store).stat().st_size > 0
-    with store.deletion_transaction("account") as connection:
-        connection.execute("DELETE FROM entries")
+    remove(store)
     assert wal(store).stat().st_size == 0
     add(store)
     with store.read_snapshot() as last:
         assert last.execute(COUNT).fetchone()[0] == 1
         with store.read_snapshot() as first:
             assert first.execute(COUNT).fetchone()[0] == 1
-            with store.deletion_transaction("account") as connection:
-                connection.execute("DELETE FROM entries")
+            remove(store)
             assert wal(store).stat().st_size > 0
         assert wal(store).stat().st_size > 0 and last.execute(COUNT).fetchone()[0] == 1
     assert wal(store).stat().st_size == 0 and entries(store) == 0
+
+
+@named(*STORES)
+def test_the_log_stays_bounded_over_many_commits(store, running):
+    """Also beside other open connections, as long as they don't read."""
+    with store.read(), store.read(), store.read():
+        pass
+    largest, written = 0, 60 * 160_000
+    for _ in range(60):
+        with store.transaction() as connection:
+            connection.execute("INSERT INTO entries VALUES (zeroblob(160000))")
+        largest = max(largest, wal(store).stat().st_size)
+    # SQLite starts the log again after the commit that takes it over a thousand pages.
+    assert largest < 1_000 * 4_120 + 2 * 160_000 < written / 2
 
 
 @named(*STORES)

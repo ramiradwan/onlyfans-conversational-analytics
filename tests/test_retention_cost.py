@@ -17,6 +17,7 @@ from app.persistence import database, history, migrations
 from app.persistence.database import CanonicalSQLite, ProjectionsSQLite
 from app.persistence.history import HistoryRepository, ProjectionRepository, StreamKey
 from app.persistence.migrations import MigrationRunner
+from app.persistence.private_files import apply_private_file_security
 from app.persistence.retention import CreatorVaultRetention
 from app.services.retention_maintenance import RetentionMaintenance
 from tests.test_history_v2 import ACCOUNT_ID, INSTALLATION_ID, STREAM_ID, begin, chat, chunk, commit, delta, raw_message
@@ -233,7 +234,7 @@ def _check(db, case, size):
 
 
 def _copy(db, path):
-    shutil.copyfile(db.path, path)
+    apply_private_file_security(shutil.copyfile(db.path, path))
     copy = _store(path)
     copy.track_deletion_fences(frozenset())
     return copy

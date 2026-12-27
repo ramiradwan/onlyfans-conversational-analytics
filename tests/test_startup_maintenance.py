@@ -29,7 +29,7 @@ def snapshot(root):
 
 def auth_store(root):
     database = AuthSQLite(root / "auth.sqlite3")
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute("CREATE TABLE reviewed_marker (value TEXT)")
         connection.execute("INSERT INTO reviewed_marker VALUES ('synthetic-retained-state')")
 
@@ -617,7 +617,7 @@ def _pending_compaction(tmp_path):
     path = tmp_path / store.filename
     db = ProjectionsSQLite(path, key_scope=store.key_scope)
     runner = MigrationRunner(db, migrations_dir=store.catalog)
-    with db.read() as connection:
+    with db.fresh(create=True) as connection:
         runner._ensure_ledger(connection)
         for migration in runner._load_catalog(connection):
             runner._apply(connection, migration)
@@ -1173,7 +1173,7 @@ def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
                 with database.read() as connection:
                     connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
             elif damage == "snapshot":
-                with database.read_snapshot(existing_only=True):
+                with database.read_snapshot(require_wal=True):
                     pass
             else:
                 with ProcessingConnections(database) as connections, database.read(connections=connections):
@@ -1226,7 +1226,7 @@ def test_damage_on_a_directly_opened_connection_is_observed(tmp_path, reader):
     else:
         store = (ProjectionsSQLite if reader in ("question", "search") else CanonicalSQLite)(
             path, encryption_key=b"k" * 32)
-        with store.transaction() as connection:
+        with store.fresh(create=True) as connection:
             connection.execute("CREATE TABLE records(value INTEGER)")
         expected = sqlite_api.DatabaseError
         if reader == "catch_up":
@@ -1300,7 +1300,8 @@ def test_record_omits_unvalidated_and_open_stores(tmp_path):
     for store, path in zip(stores[:3], paths[:3]):
         _owner(store)(path)
     # No migration runner validated this file in the process.
-    _write(paths[3], stores[3], "CREATE TABLE unvalidated(id INTEGER PRIMARY KEY)")
+    with LocalSQLite(paths[3], key_scope=stores[3].key_scope).fresh(create=True) as connection:
+        connection.execute("CREATE TABLE unvalidated(id INTEGER PRIMARY KEY)")
     held = LocalSQLite(paths[2], key_scope=stores[2].key_scope).connect()
     try:
         _recorded(tmp_path, close=True)

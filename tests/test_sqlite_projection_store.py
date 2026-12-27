@@ -1829,8 +1829,8 @@ def _trace_projection_startup(monkeypatch):
     statements = []
     original_connect = ProjectionsDatabase.connect
 
-    def connect(database):
-        connection = original_connect(database)
+    def connect(database, **options):
+        connection = original_connect(database, **options)
         connection.set_trace_callback(
             lambda sql: statements.append((database.path, connection, sql))
         )
@@ -2210,8 +2210,8 @@ def _observe_startup_validation_cache(
 
     def observing(lend):
         @contextmanager
-        def observed_connection(database):
-            with lend(database) as connection:
+        def observed_connection(database, **options):
+            with lend(database, **options) as connection:
                 if database.path != path:
                     yield connection
                     return

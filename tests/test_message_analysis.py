@@ -742,6 +742,26 @@ def test_closing_does_not_wait_for_another_writer(world, monkeypatch):
     check_equal(world)
 
 
+def test_closing_does_not_wait_for_the_check_of_a_removal(world, monkeypatch):
+    """The thread makes it with the waiting time and the end of its other work."""
+    thread, ended = follower(world), []
+    thread._goals["first"] = thread_module.Goal(1, 0)
+    numbers = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400000) SELECT count(*) FROM n"
+
+    def check(rows, messages, *_):
+        thread._stopped.set()
+        for store in (rows, messages):
+            with pytest.raises(database_module.sqlite3.OperationalError, match="interrupted"), store.read() as db:
+                waits = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                db.execute(numbers)
+            ended.append(waits)
+        return False
+
+    monkeypatch.setattr(thread_module, "message_analysis_follows", check)
+    assert not thread._work(world.rows)
+    assert ended == [thread_module.BUSY_MILLISECONDS, world.messages.busy_timeout_ms]
+
+
 def test_a_wait_for_the_rows_ends_while_saves_keep_the_head_ahead_of_them(world, monkeypatch):
     """Also after several waits that ended without it. The erasure worker is told once for each removal."""
     first, told = world.accounts[0], []

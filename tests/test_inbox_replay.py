@@ -1739,7 +1739,7 @@ from app.persistence import database
 original = database.open_encrypted_sqlite
 def observe(path, *args, **options):
     if path == sys.argv[1]:
-        database.ProjectionsSQLite(sys.argv[2], key_scope=database.PROJECTION_KEY_SCOPE).connect(existing_only=True).close()
+        database.ProjectionsSQLite(sys.argv[2], key_scope=database.PROJECTION_KEY_SCOPE).connect(require_wal=True).close()
     return original(path, *args, **options)
 database.open_encrypted_sqlite = observe
 """

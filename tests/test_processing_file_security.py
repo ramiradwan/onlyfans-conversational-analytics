@@ -9,6 +9,7 @@ import pytest
 
 from app.persistence import private_files as files
 from app.persistence.database import SQLiteConfigurationError, LocalSQLite
+from tests.kept_connections import connections_kept
 from tests.test_sqlite_kept_connections import count, initialize, native_opens, residence, truncate
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat, pytest.mark.skipif(os.name != 'nt', reason='Windows security')]
@@ -184,6 +185,33 @@ def test_a_live_permission_change_is_visible_to_a_new_reader(database, restricte
         with pytest.raises(SQLiteConfigurationError):
             with database.read(connections=owner):
                 pytest.fail('loose file accepted')
+
+
+@pytest.mark.parametrize('warm', [False, True])
+@pytest.mark.parametrize('suffix', SUFFIXES)
+def test_borrowing_refuses_loose_permissions_before_use(database, monkeypatch, suffix, warm):
+    path = Path(str(database.path) + suffix)
+    with connections_kept():
+        if warm:
+            with database.read() as db:
+                assert count(db) == 3
+        elif suffix:
+            path.touch()
+        opened = native_opens(database, monkeypatch)
+        _grant(path)
+        with pytest.raises(SQLiteConfigurationError), database.read():
+            pytest.fail('loose file accepted')
+        assert not opened and LocalSQLite.open_connection_count(database.path) == 0
+        if path.exists():
+            with pytest.raises(files.PrivateFileSecurityError):
+                files.private_file_identity(path, repair_permissions=False)
+
+
+def test_a_read_only_inspection_of_the_live_store_opens_private_sidecars(database):
+    with closing(database.open_detached(database.path, read_only=True)) as reader:
+        assert count(reader) == 3
+        for suffix in SUFFIXES:
+            assert files.private_file_identity(Path(str(database.path) + suffix), repair_permissions=False)
 
 
 def test_last_close_revalidates_sidecars_after_concurrent_open(database):

@@ -91,15 +91,15 @@ class MessageAnalysisFollower:
             with self._messages.read_snapshot() as source:
                 head = read_heads(source, account).get(account)
             goal = self._goals[account] = Goal(removal, head.revision if head else 0)
-        while not self._reached(account, goal):
+        while not self._reached(account, goal, self._projections.database, self._messages):
             if monotonic() + FOLLOWS_SECONDS > until or self._stopped.wait(FOLLOWS_SECONDS):
                 return False
         return True
 
-    def _reached(self, account: str, goal: Goal) -> bool:
+    @staticmethod
+    def _reached(account: str, goal: Goal, rows: LocalSQLite | None, messages: LocalSQLite) -> bool:
         # Later saves put the rows behind again, so the goal remembers that they were there.
-        rows = self._projections.database
-        if not goal.reached and rows is not None and message_analysis_follows(rows, self._messages, account, goal.revision):
+        if not goal.reached and rows is not None and message_analysis_follows(rows, messages, account, goal.revision):
             goal.reached = True
             erasure_due.tell()
         return goal.reached
@@ -221,7 +221,7 @@ class MessageAnalysisFollower:
                 continue
             self._tell_disk_full(rows, False)
             for account, goal in tuple(self._goals.items()):
-                self._reached(account, goal)
+                self._reached(account, goal, file, messages)
             self._delay = FAILED_SECONDS
             groups += group is not None
             if groups and (group is None or groups >= CHECKPOINT_GROUPS):

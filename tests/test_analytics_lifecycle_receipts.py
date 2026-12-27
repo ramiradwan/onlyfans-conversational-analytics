@@ -32,7 +32,7 @@ def read_all(reader):
 def test_only_durable_commits_emit_and_identifiers_are_opaque(sink, tmp_path):
     observer, reader = sink
     database = CanonicalSQLite(tmp_path / "canonical.sqlite3")
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute("CREATE TABLE events (value TEXT)")
     with pytest.raises(ValueError):
         with database.transaction() as connection:
@@ -59,8 +59,9 @@ def test_only_durable_commits_emit_and_identifiers_are_opaque(sink, tmp_path):
 def test_observation_error_preserves_commit_and_invalidates_footer(sink, tmp_path):
     observer, reader = sink
     database = CanonicalSQLite(tmp_path / "canonical.sqlite3")
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute("CREATE TABLE events (value INTEGER)")
+    with database.transaction() as connection:
         receipts.begin_canonical(connection, "account", "authorized_agent", "event")
         connection.execute("INSERT INTO events VALUES (1)")
     with database.read() as connection:

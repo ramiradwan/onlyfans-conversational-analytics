@@ -26,6 +26,7 @@ from app.persistence import sqlite_api
 from app.persistence.database import _TrackedConnection
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.factory import open_bridge_repositories
+from app.persistence.private_files import apply_private_file_security
 from app.persistence.retention import CreatorVaultRetention
 from app.services.derived_deletion import DerivedDeletionService
 from app.services.retention_maintenance import RetentionMaintenance
@@ -1345,7 +1346,7 @@ def replaced_file(f):
         db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     database.release_wal_anchor()
     assert database.open_connection_count(database.path) == 0
-    shutil.copyfile(database.path, copy)
+    apply_private_file_security(shutil.copyfile(database.path, copy))
     os.replace(copy, database.path)
 
 

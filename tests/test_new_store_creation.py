@@ -177,7 +177,7 @@ def test_store_with_content_but_no_applied_migration_is_not_new(tmp_path, monkey
         tmp_path / INBOX.filename, key_scope=INBOX.key_scope), MigrationRunner._is_new, []
 
     def fill():
-        with closing(database.connect()) as connection:
+        with database.fresh(create=True) as connection:
             MigrationRunner._ensure_ledger(connection)
             connection.execute(content)
 
@@ -203,7 +203,7 @@ def test_store_with_content_but_no_applied_migration_is_not_new(tmp_path, monkey
 def test_view_in_place_of_the_ledger_is_not_new(tmp_path):
     database = ProjectionsSQLite(tmp_path / INBOX.filename, key_scope=INBOX.key_scope)
     view = "CREATE VIEW schema_migrations AS SELECT 1 AS version,'' AS name,'' AS checksum,'' AS applied_at WHERE 0"
-    with closing(database.connect()) as connection:
+    with database.fresh(create=True) as connection:
         connection.execute(view)
     with pytest.raises(sqlite3.OperationalError, match="is a view"):
         MigrationRunner(database, migrations_dir=INBOX.catalog).run()

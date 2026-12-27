@@ -7,7 +7,7 @@ def publication_heads(database, account, *, now, schedule=None, stage=None, dele
     from app.analytics.opaque_refs import account_ref
 
     ref = account_ref(account)
-    with database.read_snapshot(existing_only=True) as db:
+    with database.read_snapshot(require_wal=True) as db:
         row = db.execute("""
             SELECT s.store_id, g.generation_id, g.witness_sequence,
                    r.publication_id, r.publication_revision, r.complete, r.availability,
