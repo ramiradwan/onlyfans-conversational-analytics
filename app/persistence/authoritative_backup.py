@@ -419,7 +419,7 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                         db.execute('PRAGMA foreign_keys=ON'); db.execute('BEGIN IMMEDIATE')
                         if name=='canonical':
                             restored_at = now or datetime.now(timezone.utc)
-                            _merge_authority(db, *authority)
+                            _merge_authority(db, authority)
                             _queue_projection_reseed(db, now=restored_at)
                             from app.persistence.contributions import reconcile_restored
                             reconcile_restored(db, restored_at)
@@ -454,24 +454,25 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
             audit_crosslinks(a,c,owner.installation_id)
             if resume and chosen['canonical'] != paths['canonical']:
                 # A journal from an older release can name an unreconciled stage.
-                from app.persistence.retention_restore import _read_authority, _require_removal
+                from app.persistence.retention_restore import _read_authority, _require_deletions, _require_removal
                 current = owner.open_current('canonical')
                 try:
-                    _, _, retirements, removals, tombstones = _read_authority(current)
+                    authority = _read_authority(current)
                 finally:
                     current.close()
-                for item in tombstones:
+                _require_deletions(c, authority)
+                for item in authority.tombstones:
                     if not c.execute(
                         """SELECT 1 FROM entity_tombstones WHERE creator_account_id=:creator_account_id
                            AND entity_kind=:entity_kind AND entity_id=:entity_id AND chat_id IS :chat_id
                            AND (retention_utc_us(deleted_at)>retention_utc_us(:deleted_at)
                                 OR (deleted_at=:deleted_at AND stream_epoch=:stream_epoch
-                                    AND source_seq=:source_seq AND event_id IS :event_id))""", item,
+                                    AND source_seq=:source_seq AND event_id IS :event_id))""", dict(item),
                     ).fetchone():
                         raise SQLiteBackupError("restore_tombstone_conflict")
-                for decision in removals:
+                for decision in authority.removals:
                     _require_removal(c, decision)
-                for identity in retirements:
+                for identity in authority.retirements:
                     if not c.execute(
                         'SELECT 1 FROM knowledge_retired_intents WHERE installation_id=?1 AND request_id=?2 '
                         'AND spec_sha256=?3 AND NOT EXISTS (SELECT 1 FROM knowledge_jobs '

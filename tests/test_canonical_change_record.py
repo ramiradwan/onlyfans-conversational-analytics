@@ -1086,7 +1086,7 @@ def _participant_replay_cost(size, *, version=30):
             HistoryRepository._canonical_revision(connection, ACCOUNT, at)
         authority = retention_restore._read_authority(connection)
         with database.transaction():
-            cost = _measure(connection, lambda: retention_restore._merge_authority(connection, *authority))
+            cost = _measure(connection, lambda: retention_restore._merge_authority(connection, authority))
         assert connection.execute("SELECT count(*) FROM account_messages").fetchone()[0] == size
         return cost
 

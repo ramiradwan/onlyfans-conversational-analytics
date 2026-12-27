@@ -1,5 +1,5 @@
 """Matched encrypted snapshots, security compatibility and interrupted restore."""
-from dataclasses import asdict
+from dataclasses import replace
 import hashlib
 
 import pytest
@@ -575,7 +575,7 @@ def test_matched_restore_refuses_unverifiable_retirement(tmp_path, execution, au
         # Simulate a restore staged by the former reader, before the first publication.
         read = retention_restore._read_authority
         with monkeypatch.context() as patch:
-            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:2], [], [], []))
+            patch.setattr(retention_restore, '_read_authority', lambda db: replace(read(db), retirements=()))
 
             def interrupt(*_):
                 raise OSError('interrupted')
@@ -628,7 +628,7 @@ def test_restored_saved_view_respects_later_removal(tmp_path, monkeypatch, resto
             raise OSError('interrupted')
 
         with monkeypatch.context() as patch:
-            patch.setattr(retention_restore, '_read_authority', lambda db: (*read(db)[:3], [], []))
+            patch.setattr(retention_restore, '_read_authority', lambda db: replace(read(db), removals=()))
             patch.setattr(module, '_publish_staged_file', interrupt)
             with pytest.raises(OSError, match='interrupted'):
                 restore_set()
@@ -641,3 +641,64 @@ def test_restored_saved_view_respects_later_removal(tmp_path, monkeypatch, resto
         assert tuple(db.execute("SELECT * FROM findings_selections").fetchone()) == (
             owner.installation_id, 'account', 2, 'removed', None, None, intent, None,
         )
+
+
+@pytest.mark.parametrize("missing", [None, "barriers", "mappings"])
+@pytest.mark.parametrize("previous_cut", [False, True])
+def test_resume_requires_current_deletion_and_chat_cutoffs(tmp_path, monkeypatch, missing, previous_cut):
+    from datetime import datetime, timedelta, timezone
+
+    from app.persistence import retention_restore
+    from app.persistence.history import HistoryRepository
+    from app.persistence.retention import CreatorVaultRetention
+    from tests import test_history_v2 as frames
+
+    owner = make_pair(tmp_path / "live")
+    store = owner.canonical_database
+    history = HistoryRepository(store)
+    account = frames.ACCOUNT_ID
+    now = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    retention = CreatorVaultRetention(store, clock=lambda: now)
+    if previous_cut:
+        key, _ = frames.commit_base_snapshot(history)
+        retention.delete_participant(account, "fan-chat-1")
+    else:
+        placeholder = dict(frames.chat(), record_kind="placeholder", platform_user_id=None,
+                           display_name=None, updated_at=None)
+        key, _ = frames.commit_base_snapshot(history, chats=[placeholder],
+                                             messages=[dict(frames.raw_message("first"), direction="outbound",
+                                                            sender_platform_user_id=account)])
+    # The backup has no current profile. It cannot infer the later owner by itself.
+    now += timedelta(hours=1)
+    sent = dict(frames.raw_message("outbound", sent_at=now.isoformat()), direction="outbound",
+                sender_platform_user_id=account)
+    assert history.commit_delta(key, frames.delta(1, dict(type="message.upsert", message=sent))).status == "accepted"
+    source = tmp_path / "set"
+    create_authoritative_backup(owner, source)
+    assert history.commit_delta(key, frames.delta(2, dict(type="chat.upsert", chat=frames.chat()))).status == "accepted"
+    retention.delete_participant(account, "fan-chat-1")
+
+    def interrupt(*_):
+        raise OSError("interrupted")
+
+    read = retention_restore._read_authority
+    with monkeypatch.context() as patch:
+        if missing:
+            patch.setattr(retention_restore, "_read_authority", lambda db: replace(read(db), **{missing: ()}))
+        patch.setattr(module, "_publish_staged_file", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            restore_authoritative_backup(offline(owner), source, now=now)
+    journal = owner.root / RESTORE_JOURNAL_FILENAME
+    assert journal.exists()
+    if missing:
+        before = [db.path.read_bytes() for db in (owner.auth_database, store)]
+        with pytest.raises(SQLiteBackupError, match="restore_deletion_conflict"):
+            restore_authoritative_backup(offline(owner), source, resume=True, now=now)
+        assert before == [db.path.read_bytes() for db in (owner.auth_database, store)]
+        assert journal.exists()
+    else:
+        restore_authoritative_backup(offline(owner), source, resume=True, now=now)
+        assert not journal.exists()
+    with store.read() as db:
+        assert not db.execute("SELECT 1 FROM account_messages").fetchone()
+        assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes").fetchone()[0] == now.isoformat()

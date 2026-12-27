@@ -342,7 +342,7 @@ def test_every_deletion_authority_reader_is_reviewed(history):
         "persistence/deletion_scope.py": {"covered"},
         "persistence/history.py": {"basis"},
         "persistence/retention.py": {"_expire_messages", "barriers", "_record_barrier", "_deletion_conversations"},
-        "persistence/retention_restore.py": {"_read_authority", "_merge_authority"},
+        "persistence/retention_restore.py": {"_read_authority", "_merge_authority", "_require_deletions"},
     }
 
 
