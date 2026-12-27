@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+
 export const ACTIVATION_SCENARIO_REGISTRY = Object.freeze([
   Object.freeze({
     id: 'AE-01',
@@ -59,4 +61,19 @@ export const ACTIVATION_SCENARIO_REGISTRY = Object.freeze([
 
 export function scenarioById(id) {
   return ACTIVATION_SCENARIO_REGISTRY.find((scenario) => scenario.id === id) ?? null;
+}
+
+// Keep this independent of the steps recorded by the browser test.
+export function assertActivationRuntimeFlow(steps) {
+  assert.deepEqual(steps, [
+    'Start with Preview',
+    'Terms acceptance',
+    'Risk acknowledgment',
+    'Extension automatically validated both choices',
+    'Enable Preview',
+    'Set up Full analytics for Windows',
+    'Test fixture supplied an accepted browser access task',
+    'Test verified the Full disclosure',
+    'Enable Full analytics',
+  ]);
 }

@@ -11,7 +11,7 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { ACTIVATION_SCENARIO_REGISTRY } from './activation-scenarios.mjs';
+import { ACTIVATION_SCENARIO_REGISTRY, assertActivationRuntimeFlow } from './activation-scenarios.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const LOCK_PATH = path.join(ROOT, 'shared/legal/activation-evidence.lock.json');
@@ -151,15 +151,7 @@ if (runtimeProofArgument !== null && await exists(path.resolve(runtimeProofArgum
   assert.equal(runtimeProof.synthetic_instrument_bindings, true);
   assert.equal(runtimeProof.preview_record_preserved, true);
   assert.equal(runtimeProof.distinct_mode_upgrade_event, true);
-  assert.deepEqual(runtimeProof.user_flow, [
-    'Terms acceptance',
-    'Risk acknowledgment',
-    'Activate Software',
-    'Enable Preview',
-    'Review Full analytics',
-    'Accepted Full prominent disclosure',
-    'Enable Full analytics',
-  ]);
+  assertActivationRuntimeFlow(runtimeProof.user_flow);
   const runtimeRelative = 'runtime/runtime-ui-proof.json';
   await mkdir(path.join(outputRoot, 'runtime'), { recursive: true });
   await writeFile(path.join(outputRoot, runtimeRelative), json(runtimeProof), 'utf8');

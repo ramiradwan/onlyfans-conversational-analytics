@@ -195,7 +195,7 @@ test('standalone preview survives pause, deletion, and restart without a local s
 
     await test.step('a clean profile starts off with no optional access or capture scripts', async () => {
       await expect(initialOptions.locator('#mode-label')).toHaveText('Analytics off');
-      await expect(initialOptions.locator('#open-setup')).toHaveText('Continue setup');
+      await expect(initialOptions.locator('#open-setup')).toHaveText('Setup');
       const snapshot = await extensionSnapshot(worker);
       expect(snapshot.state.consentMode).toBe('off');
       expect(snapshot.state.preview.message_observations).toBe(0);
@@ -217,7 +217,8 @@ test('standalone preview survives pause, deletion, and restart without a local s
       await configureSyntheticLegalBindings(worker, setup);
       await completePreModeLegalActions(setup);
       await enablePreviewAnalytics(context, setup, worker);
-      await expect(setup.locator('#mode-label')).toHaveText('Preview on');
+      await expect(setup.locator('#journey-title')).toHaveText('Preview');
+      await expect(setup.locator('#pause')).toBeVisible();
       await expect.poll(async () => (await extensionState(worker)).capturePhase).toBe('preview');
       const snapshot = await extensionSnapshot(worker);
       expect(snapshot.permissions.origins ?? []).toContain(ONLYFANS_ORIGIN_PATTERN);
@@ -244,11 +245,16 @@ test('standalone preview survives pause, deletion, and restart without a local s
       await expect.poll(async () => (await extensionState(worker)).preview.chat_observations)
         .toBe(1);
       await setup.reload({ waitUntil: 'domcontentloaded' });
-      await expect(setup.locator('#messages-count')).toHaveText('0');
-      await expect(setup.locator('#preview-messages-total')).toHaveText('3');
+      await expect(setup.locator('#journey-title')).toHaveText('Last 7 days');
+      await expect(setup.locator('#messages-count')).toHaveText('3');
+      await expect(setup.locator('#preview-chart')).toBeVisible();
+      const days = setup.locator('#preview-days li');
+      await expect(days).toHaveCount(7);
+      await expect(days.last().locator('b')).toHaveText('0');
+      await expect(days.filter({ has: setup.locator(`time[datetime="${platform.activityDay}"]`) }).locator('b')).toHaveText('3');
       await expect(setup.locator('#chats-count')).toHaveText('1');
-      await expect(setup.locator('#preview-inbound-total')).toHaveText('2');
-      await expect(setup.locator('#preview-outbound-total')).toHaveText('1');
+      await expect(setup.locator('#inbound-count')).toHaveText('2');
+      await expect(setup.locator('#outbound-count')).toHaveText('1');
 
       const snapshot = await extensionSnapshot(worker);
       expect(snapshot.state.preview.retention_days).toBe(7);
@@ -290,7 +296,9 @@ test('standalone preview survives pause, deletion, and restart without a local s
       productReloads = await observeProductTabReloads(worker);
       await allowExtensionResources(context, targetExtensionId);
       setup = await openSetup(context, targetExtensionId, pageErrors);
-      await expect(setup.locator('#mode-label')).toHaveText('Preview on');
+      await expect(setup.locator('#preview-summary')).toBeVisible();
+      await expect(setup.locator('#pause')).toBeVisible();
+      expect((await extensionState(worker)).capturePhase).toBe('preview');
       expect((await extensionState(worker)).preview).toEqual(before);
       platformPage = await context.newPage();
       await platformPage.goto('https://onlyfans.com/');
@@ -304,8 +312,8 @@ test('standalone preview survives pause, deletion, and restart without a local s
     await test.step('pause stops forwarding in the same document and subsequent reads do not increase metrics', async () => {
       const documentToken = await platformPage.evaluate(() => globalThis.fixtureDocumentToken);
       await setup.bringToFront();
-      await setup.getByRole('button', { name: 'Pause', exact: true }).click();
-      await expect(setup.locator('#mode-label')).toHaveText('Analytics paused');
+      await setup.locator('#journey-card').getByRole('button', { name: 'Pause', exact: true }).click();
+      await expect(setup.locator('#journey-badge')).toHaveText('Paused');
       await expect.poll(async () => (await extensionState(worker)).capturePhase).toBe('paused');
       const paused = await extensionSnapshot(worker);
       pausedMetrics = paused.state.preview;
@@ -323,7 +331,7 @@ test('standalone preview survives pause, deletion, and restart without a local s
     });
 
     await test.step('Setup resumes and pauses through the real consent controller and Options has no second Pause', async () => {
-      await setup.getByRole('button', { name: 'Resume', exact: true }).click();
+      await setup.locator('#journey-card').getByRole('button', { name: 'Resume', exact: true }).click();
       await expect.poll(async () => (await extensionState(worker)).capturePhase).toBe('preview');
       await expect.poll(async () => (await extensionSnapshot(worker)).scriptIds)
         .toEqual(['ofca-preview-isolated', 'ofca-preview-main']);
@@ -331,8 +339,9 @@ test('standalone preview survives pause, deletion, and restart without a local s
       await expect(options.locator('#pause')).toHaveCount(0);
       await options.close();
       await setup.bringToFront();
-      await setup.getByRole('button', { name: 'Pause', exact: true }).click();
-      await expect(setup.locator('#mode-label')).toHaveText('Analytics paused');
+      await setup.locator('#journey-card').getByRole('button', { name: 'Pause', exact: true }).click();
+      await expect(setup.locator('#journey-badge')).toHaveText('Paused');
+      await expect.poll(async () => (await extensionState(worker)).capturePhase).toBe('paused');
       expect((await extensionSnapshot(worker)).scriptIds).toEqual(['ofca-preview-isolated', 'ofca-preview-main']);
     });
 

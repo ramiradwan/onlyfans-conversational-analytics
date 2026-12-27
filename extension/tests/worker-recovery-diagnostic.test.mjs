@@ -291,6 +291,9 @@ for (const entry of workerEntries) {
     local[DELETE_INTENT_KEY] = deletionIntent();
     const restarted = await workerFixture(entry, { local, session });
     const { workspace } = restarted.worker.onboarding;
+    const status = await restarted.worker.consentController.status();
+    assert.equal(status.onlyfans_permission, false);
+    assert.equal(status.history_permission, false);
     assert.equal(local[DELETE_INTENT_KEY], undefined);
     assert.equal(local[WORKSPACE_STATE_KEY], undefined);
     assert.equal(local[FULL_PRESENTATION_INTENT_KEY], undefined);

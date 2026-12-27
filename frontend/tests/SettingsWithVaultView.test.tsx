@@ -237,6 +237,8 @@ describe('SettingsWithVaultView', () => {
       await act(async () => release());
 
       expect(screen.queryByText('Loading settings…')).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Collection' })).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Browser extension' })).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Connect extension' })).toBeTruthy();
       expect(screen.getByRole('heading', { name: 'Message history' })).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Review offer' })).toBeTruthy();

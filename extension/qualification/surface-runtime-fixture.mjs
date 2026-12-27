@@ -60,7 +60,7 @@ export function installSurfaceFixture(input) {
     phase: state.phase ?? (state.mode === 'full' ? (state.paired ? 'full' : 'identity') : state.mode),
     reload_required: state.reload === true, onlyfans_permission: state.phase !== 'permission_required' && state.permissionGranted !== false,
     local_service_permission: state.localPermissionGranted !== false, history_permission: state.historyPermission === true,
-    history_choice_revision: state.historyChoice ?? null,
+    history_choice_revision: state.historyChoice ?? null, history_disabled: state.historyDisabled === true,
     observer: state.observer ?? { attachment: 'ready', helper: 'none' },
     preview: state.preview ?? { message_observations: 128, chat_observations: 24, inbound_observations: 80, outbound_observations: 48 },
     delivery: { transport_state: state.transport ?? (state.paired ? 'authenticated' : 'disconnected'), browser_tab_sleeping: state.sleeping === true,
@@ -102,6 +102,7 @@ export function installSurfaceFixture(input) {
           }; });
         }
         if (message.type === 'ofca.ui.history-choice') return { ok: true, result: { revision: state.historyChoice ?? null } };
+        if (state.deletePending && message.type === 'ofca.ui.snapshot') return { ok: false, code: 'delete_incomplete' };
         if (message.type === 'ofca.ui.snapshot') return { ok: true, result: { status: status(), legal: legal() } };
         if (message.type === 'ofca.ui.status') return { ok: true, status: status() };
         if (message.type === 'ofca.legal-activation.status') return { ok: true, result: legal() };
@@ -156,12 +157,21 @@ export function installSurfaceFixture(input) {
             state.resume = state.mode; state.mode = 'paused';
           } else if (message.mode === 'resume' && state.mode === 'paused' && state.resume) {
             state.mode = state.resume; state.resume = null;
-          } else if (message.mode === 'revoked') { state.mode = 'revoked'; state.resume = null; }
+          } else if (message.mode === 'revoked') {
+            state.mode = 'revoked'; state.phase = 'revoked'; state.resume = null; state.permissionGranted = false; state.historyPermission = false;
+          }
           else if (state.phase === 'permission_required' && state.permissionGranted && message.mode === state.mode) {
             delete state.phase;
           }
           else return { ok: false, code: 'transition_rejected' };
         }
+        else if (message.type === 'ofca.ui.delete-local-data') {
+          if (state.deleteFailed) { state.deletePending = true; return { ok: false, code: 'delete_failed' }; }
+          if (message.retry && !state.deletePending) return { ok: false, code: 'delete_not_pending' };
+          Object.assign(state, { deletePending: false, mode: 'off', phase: 'off', paired: false, resume: null,
+            permissionGranted: false, historyPermission: false, historyChoice: null, preview: {} });
+        }
+        else if (message.type === 'ofca.ui.clear-preview') state.preview = {};
         else if (message.type === 'ofca.ui.reload-tabs') state.reload = false;
         saveReview();
         if (state.lostResponse === message.type) { delete state.lostResponse; throw Error('fixture_response_lost'); }
@@ -191,9 +201,14 @@ export function installSurfaceFixture(input) {
       if (state.permissionOutcome === 'dismissed' || state.permissionOutcome === 'denied'
         || (state.permissionGranted === false && state.permissionOutcome !== 'granted')) return false;
       state.permissionGranted = true;
+      if (request.permissions?.includes('webRequest')) state.historyPermission = true;
       return true;
     } },
     tabs: { create: async (value) => { calls.push({ type: 'tab', ...value }); return { id: 2 }; } },
+    windows: {
+      getCurrent: async () => ({ id: 12, type: state.handoffPopup ? 'popup' : 'normal' }),
+      remove: async (id) => { calls.push({ type: 'close-window', id }); },
+    },
     storage: { session, onChanged: storageChanged },
   };
   const originalFetch = window.fetch;

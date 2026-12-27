@@ -3,10 +3,80 @@ import test from 'node:test';
 
 import { fullStatus, offStatus, surfaceHarness } from './surface-client-fixture.mjs';
 import { READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mts';
-import { createSurfaceClient } from '../ui/surface-client.mts';
+import { createSurfaceClient, send } from '../ui/surface-client.mts';
+import { UI_SNAPSHOT_MESSAGE_TYPE, UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, UI_CLEAR_PREVIEW_MESSAGE_TYPE,
+  UI_TRANSITION_MESSAGE_TYPE } from '../contracts/browser.mts';
 
 const status = { consent: { mode: 'full', resume_mode: null, consent_epoch: 1 },
   delivery: { transport_state: 'disconnected' }, phase: 'identity', brain_reachable: false };
+
+test('only a companion reply can confirm the browser is unpaired', async t => {
+  const h = surfaceHarness(t);
+  assert.equal(h.client.model.pairing.state, 'unavailable');
+  await h.client.start();
+  assert.equal(h.client.model.pairing.state, 'unavailable');
+  h.fromWorker.deliver({ state: 'unpaired' });
+  assert.equal(h.client.model.pairing.state, 'unpaired');
+});
+
+test('a stale snapshot cannot restore access after incomplete deletion, and only a fresh read recovers it', async t => {
+  const h = surfaceHarness(t);
+  const { client, chromeApi } = h;
+  await client.start();
+  const held = Promise.withResolvers();
+  h.holdStatus(held.promise);
+  const reading = client.refresh();
+  await new Promise(setImmediate);
+  const pending = { ok: false, code: 'delete_incomplete' };
+  chromeApi.runtime.sendMessage = async message => {
+    assert.deepEqual(message, { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE });
+    return pending;
+  };
+  await assert.rejects(client.deleteLocalData(), /delete_incomplete/);
+  chromeApi.runtime.sendMessage = async message => {
+    assert.deepEqual(message, { type: UI_SNAPSHOT_MESSAGE_TYPE });
+    return pending;
+  };
+  const refreshed = client.sync();
+  held.resolve(fullStatus);
+  await Promise.all([reading, refreshed]);
+  assert.deepEqual(h.published, [fullStatus, null]);
+  assert.equal(client.model.status, null);
+  assert.equal(client.model.legal, null);
+  assert.equal(client.model.deletionIncomplete, true);
+  assert.equal(client.model.desktopRuntimeReachable, false);
+  const cleared = { consent: { mode: 'off' }, phase: 'off', onlyfans_permission: false, history_permission: false,
+    delivery: { transport_state: 'disconnected' } };
+  chromeApi.runtime.sendMessage = async message => {
+    assert.deepEqual(message, { type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, retry: true });
+    return { ok: true, status: cleared };
+  };
+  await client.deleteLocalData(true);
+  assert.equal(client.model.status, null);
+  chromeApi.runtime.sendMessage = async () => ({ ok: true, result: { status: cleared, legal: { configured: false } } });
+  await client.sync();
+  assert.equal(client.model.deletionIncomplete, false);
+  assert.equal(client.model.status, cleared);
+});
+
+test('generic failures and missing confirmations never prove deletion, revocation or a Preview clear', async t => {
+  const { client, chromeApi } = surfaceHarness(t);
+  chromeApi.runtime.sendMessage = async () => { throw Error('delete_incomplete'); };
+  await client.start();
+  assert.equal(client.model.deletionIncomplete, false);
+  chromeApi.runtime.sendMessage = async () => ({ ok: true });
+  await assert.rejects(client.deleteLocalData(), /removal_unconfirmed/);
+  await assert.rejects(send({ type: UI_CLEAR_PREVIEW_MESSAGE_TYPE }), /clear_unconfirmed/);
+  const revoke = { type: UI_TRANSITION_MESSAGE_TYPE, mode: 'revoked' };
+  await assert.rejects(send(revoke), /removal_unconfirmed/);
+  for (const permission of ['onlyfans_permission', 'history_permission']) {
+    chromeApi.runtime.sendMessage = async ({ mode = 'off' }) => ({ ok: true, status: {
+      phase: mode, consent: { mode }, onlyfans_permission: false, history_permission: false, [permission]: true,
+    } });
+    await assert.rejects(client.deleteLocalData(), /removal_unconfirmed/);
+    await assert.rejects(send(revoke), /removal_unconfirmed/);
+  }
+});
 
 test('connection recovery exhausts safely and resumes from explicit retry or page wake', async () => {
   const original = {

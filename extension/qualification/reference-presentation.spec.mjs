@@ -54,7 +54,7 @@ for (const name of ['legal_unavailable', 'runtime_unavailable']) {
 
 for (const theme of ['light', 'dark']) {
   for (const [width, scale] of [[1440, 1], [390, 1], [390, 2], [320, 1], [320, 2]]) {
-    test(`exhausted runtime points to desktop help at ${width}px, ${scale * 100}% text, ${theme}`, async ({ page, context }, info) => {
+    test(`exhausted runtime points to the browser toolbar at ${width}px, ${scale * 100}% text, ${theme}`, async ({ page, context }, info) => {
       await page.emulateMedia({ colorScheme: theme });
       await page.setViewportSize({ width, height: 960 });
       await page.addInitScript(size => {
@@ -78,7 +78,9 @@ for (const theme of ['light', 'dark']) {
       await expect(card.locator('[data-support-help]')).toHaveCount(0);
       const titleBefore = await title.boundingBox(), footerBefore = await footer.boundingBox();
       await page.clock.runFor(1800);
-      await expect(body).toHaveText('Open the desktop app for help.');
+      await expect(title).toHaveText('The extension isn’t responding');
+      await expect(body).toHaveText('Open this page again from the browser toolbar.');
+      await expect(page.locator('#runtime-retry')).toBeHidden();
       await expect(card.locator('[data-support-help], a, button, input')).toHaveCount(0);
       await expect(card).not.toContainText(/https?:\/\//);
       expect(await title.boundingBox()).toEqual(titleBefore);
@@ -120,7 +122,8 @@ for (const theme of ['light', 'dark']) {
 for (const [state, action] of [
   [{ ...SURFACE_STATES.runtime_unavailable, portUnavailable: true }, '#runtime-title'],
   [{ ...SURFACE_STATES.legal_unavailable, portUnavailable: true, supportChannels: { telegram: 'https://chat.example.com/help' } }, '#legal-unavailable'],
-  [{ ...SURFACE_STATES.desktop_app_needed, portUnavailable: true, supportChannels: { telegram: 'https://chat.example.com/help' } }, '#open-desktop'],
+  [{ ...SURFACE_STATES.desktop_app_needed, portUnavailable: true, supportChannels: { telegram: 'https://chat.example.com/help' } }, '#open-connection'],
+  [{ ...SURFACE_STATES.desktop_app_needed, supportChannels: { telegram: 'https://chat.example.com/help' } }, '#open-desktop'],
 ]) {
   test(`support stays omitted with an empty projection or the ${action} remedy`, async ({ page }) => {
     await page.clock.install();
@@ -128,8 +131,12 @@ for (const [state, action] of [
     await page.clock.runFor(1800);
     await expect(page.locator(action)).toBeVisible();
     await expect(page.locator('[data-support-help]')).toHaveCount(0);
-    if (action === '#runtime-title') await expect(page.locator('#runtime-body')).toHaveText('Open the desktop app for help.');
+    if (action === '#runtime-title') await expect(page.locator('#runtime-body')).toHaveText('Open this page again from the browser toolbar.');
     if (action === '#legal-unavailable') await expect(page.getByText('Update the extension to continue.')).toBeVisible();
+    if (action === '#open-connection') {
+      await expect(page.locator('#desktop-entry-title')).toHaveText('Can’t check the connection right now.');
+      await expect(page.locator('#open-desktop')).toBeHidden();
+    }
   });
 }
 
@@ -222,10 +229,11 @@ for (const [width, textSize] of [[1440, 16], [390, 16], [320, 32]]) {
           : new Promise(resolve => { window.__finishLaunch = () => resolve({ ok: false }); });
       }, textSize);
       const layout = () => page.locator('#desktop-entry').evaluate(card => {
-        const top = card.getBoundingClientRect().top;
+        const { top, left } = card.getBoundingClientRect();
         return [...card.querySelectorAll('#desktop-entry-title, #desktop-entry-body, #desktop-setup-code, button')].map(node => {
+          if (!node.getClientRects().length) return [node.id, 'hidden'];
           const rect = node.getBoundingClientRect();
-          return [rect.top - top, rect.height];
+          return [node.id, rect.left - left, rect.top - top, rect.width, rect.height];
         });
       });
       const body = page.locator('#desktop-entry-body');
@@ -255,11 +263,11 @@ for (const [width, textSize] of [[1440, 16], [390, 16], [320, 32]]) {
       await expect(body).toHaveText(originalBody);
       expect(await layout()).toEqual(original);
       await page.evaluate(() => window.__finishLaunch());
-      await expect(status).toHaveText('Desktop connection not confirmed');
+      await expect(status).toHaveText('Connection not confirmed');
       await expect(action).toBeEnabled();
       expect(await layout()).toEqual(original);
       await page.evaluate(() => window.__surfaceFixture.change({ mode: 'full', paired: true, reachable: false }));
-      await expect(page.locator('#desktop-entry-title')).toHaveText('Desktop connection not confirmed');
+      await expect(page.locator('#desktop-entry-title')).toHaveText('Connection not confirmed');
       await expect(status).toBeHidden();
       await page.evaluate(() => window.__surfaceFixture.change({ mode: 'preview', paired: false }));
       await page.evaluate(() => window.__surfaceFixture.change({ adopted: true, browserTask: false }));
@@ -274,8 +282,10 @@ for (const [width, textSize] of [[1440, 16], [390, 16], [320, 32]]) {
 
 test('visual review: connection status unavailable has no desktop action or setup-code hint', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.extension_connection_unknown);
-  await expect(page.locator('#desktop-entry-title')).toHaveText('Connection status unavailable');
-  await expect(page.locator('#desktop-entry button:visible')).toHaveCount(0);
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Can’t check the connection right now.');
+  await expect(page.locator('#desktop-entry button:visible')).toHaveText(['Connection details']);
+  await expect(page.locator('#open-desktop')).toBeHidden();
+  await expect(page.locator('#download-desktop')).toBeHidden();
   await expect(page.locator('#desktop-setup-code')).toBeHidden();
   await expect(page.locator('#desktop-icon-mark')).toHaveAttribute('data-icon', 'offline');
 });
@@ -297,8 +307,15 @@ test('visual review: setup readiness uses the approved spot icons and desktop gu
 for (const reauthorization of [false, true]) {
   test(`visual review: paused Preview has one status heading with review ${reauthorization}`, async ({ page }) => {
     await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, mode: 'paused', resume: 'preview', reauthorization });
-    await expect(page.locator('#journey-title')).toHaveText('Analytics paused');
-    await expect(page.locator('#journey-badge')).toBeHidden();
+    if (reauthorization) {
+      await expect(page.locator('#review-notice')).toBeVisible();
+      await page.locator('#not-now-preview').click();
+    }
+    await expect(page.locator('#journey-title')).toHaveText('Last 7 days');
+    await expect(page.locator('#journey-badge')).toHaveText('Paused');
+    await expect(page.locator('#step-summary')).toHaveText('Last 7 days. Paused');
+    await expect(page.locator('#journey-primary')).toHaveText(reauthorization ? 'Review changes' : 'Resume');
+    await expect(page.locator('#pause')).toBeHidden();
   });
 }
 
@@ -318,8 +335,15 @@ for (const width of [1440, 390, 320]) {
         await expect(title).toBeVisible();
         if (name === 'start_choice') {
           await expect(page.locator('#start-choice')).toBeVisible();
-          await expect(page.locator('#start-preview')).toBeVisible();
-          await expect(page.locator('#start-full')).toBeVisible();
+          const preview = page.getByRole('button', { name: 'Start with Preview', exact: true });
+          const full = page.getByRole('button', { name: 'Set up Full analytics', exact: true });
+          await expect(preview).toBeVisible();
+          await expect(full).toBeVisible();
+          const [first, second] = await Promise.all([preview.boundingBox(), full.boundingBox()]);
+          if (width === 1440) {
+            expect(first.y).toBe(second.y);
+            expect(first.x + first.width).toBeLessThan(second.x);
+          } else expect(first.y + first.height).toBeLessThan(second.y);
           await expect(page.locator('#pre-mode')).toBeHidden();
         }
         if (name === 'preview_complete') {
@@ -423,8 +447,10 @@ for (const width of [320, 390]) {
 
 test('Preview waiting does not display a verified icon before observer attachment', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, observer: { attachment: 'checking', helper: 'none' } });
-  await expect(page.locator('#journey-icon .onboarding-icon')).toHaveAttribute('data-icon', 'pending');
-  await expect(page.locator('#journey-title')).toHaveText('Waiting for messages');
+  await expect(page.locator('#journey-icon .onboarding-icon')).toHaveAttribute('data-icon', 'browser');
+  await expect(page.locator('#journey-title')).toHaveText('Last 7 days');
+  await expect(page.locator('#journey-badge')).toHaveText('Not counting');
+  await expect(page.locator('#reopen-background-tab')).toBeHidden();
 });
 
 test('D1 setup shows the admitted state through the persistent entry view', async ({ page }) => {
@@ -459,12 +485,17 @@ for (const [width, scale, theme] of backgroundTabLayoutCases) {
         range.selectNodeContents(count);
         return range.getClientRects().length;
       }));
-      expect(countLines).toEqual([1, 1, 1]);
+      expect(countLines).toEqual([1, 1, 1, 1]);
     }
-    await expect(note).toHaveText('Updates stop if you close the tab the extension opened.');
-    await expect(badge).toHaveText('Counting messages');
+    await expect(note).toHaveText('Keep the OnlyFans tab open.');
+    await expect(badge).toHaveText('Preview');
     await expect(action).toHaveCSS('text-align', 'start');
-    expect((await box('#journey-primary')).x).toBe((await box('#pause')).x);
+    const primary = await box('#journey-primary');
+    const pause = await box('#pause');
+    const heading = await box('#journey-title');
+    expect(primary.y).toBeGreaterThanOrEqual(pause.y + pause.height);
+    if (pause.y < heading.y + heading.height) expect(pause.x).toBeGreaterThanOrEqual(heading.x + heading.width);
+    else expect(primary.x).toBe(pause.x);
     const iconOffset = await note.evaluate((row) => {
       const [icon, copy] = row.children;
       const iconBox = icon.getBoundingClientRect();
@@ -487,15 +518,16 @@ for (const [width, scale, theme] of backgroundTabLayoutCases) {
     const before = [await box('#journey-primary'), await box('#preview-metrics')];
     const badgeBefore = await box('#journey-badge');
     await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', helper: 'closed' } }));
-    await expect(reopen).toHaveText('Reopen creator site tab');
+    await expect(reopen).toHaveText('Reopen OnlyFans tab');
     await expect(reopen).toBeVisible();
     await expect(note).toBeHidden();
-    await expect(badge).toHaveText('Updates stopped');
+    await expect(badge).toHaveText('OnlyFans tab closed');
     await expect(action).toBeFocused();
     const badgeAfter = await box('#journey-badge');
     const delta = badgeAfter.height - badgeBefore.height;
     if (width > 390 || scale === 16) expect(delta).toBe(0);
-    expect([await box('#journey-primary'), await box('#preview-metrics')]).toEqual(before.map(({ y, ...rect }) => ({ ...rect, y: y + delta })));
+    expect(await box('#journey-primary')).toEqual(before[0]);
+    expect(await box('#preview-metrics')).toEqual({ ...before[1], y: before[1].y + delta });
     const closed = await box('#reopen-background-tab');
     expect((await box('.background-tab-row')).height).toBe(closed.height);
     expect(closed.y).toBe(open.y + delta);
@@ -520,7 +552,7 @@ for (const [width, scale, theme] of backgroundTabLayoutCases) {
     await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'ready', helper: 'closed' } }));
     await expect(reopen).toBeHidden();
     await expect(note).toBeHidden();
-    await expect(badge).toHaveText('Counting messages');
+    await expect(badge).toHaveText('Preview');
     expect(await reopenCalls()).toBe(1);
     assertBackgroundTabLayout(openLayout, closedLayout, width, scale);
   });
@@ -544,7 +576,7 @@ test('readiness stays terminal without an owner signal and can recover on a surf
 
 test('the owned comparison displays the admitted code until the original attempt ends', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.pairing_compare);
-  await expect(page.locator('#desktop-entry-title')).toHaveText('Confirm the connection');
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Check this code in the desktop app');
   await expect(page.locator('#desktop-entry-body')).toHaveText('Check that the desktop app shows the same code, then confirm there. Keep this tab open.');
   const code = page.locator('#desktop-comparison-code');
   await expect(code).toHaveText('483 217');
@@ -552,12 +584,14 @@ test('the owned comparison displays the admitted code until the original attempt
   await expect(code).toHaveCSS('font-weight', '700');
   const bodyBounds = await page.locator('#desktop-entry-body').boundingBox();
   const codeBounds = await code.boundingBox();
-  expect(codeBounds.y).toBeGreaterThanOrEqual(bodyBounds.y + bodyBounds.height);
-  expect(codeBounds.y + codeBounds.height).toBeLessThanOrEqual((await page.locator('#open-desktop').boundingBox()).y);
+  const heading = await page.locator('#desktop-entry-title').boundingBox();
+  expect(codeBounds.y).toBeGreaterThanOrEqual(heading.y + heading.height);
+  expect(codeBounds.y + codeBounds.height).toBeLessThanOrEqual(bodyBounds.y);
+  expect(bodyBounds.y + bodyBounds.height).toBeLessThanOrEqual((await page.locator('#open-desktop').boundingBox()).y);
   await page.evaluate(() => window.__surfaceFixture.change({ pairing: 'pairing_failed' }));
   await expect(code).toBeHidden();
   await expect(page.locator('#desktop-entry-title')).toHaveText('Connection didn’t finish');
-  await expect(page.locator('#desktop-entry-body')).toHaveText('Choose Connect extension in the desktop app to start a new connection.');
+  await expect(page.locator('#desktop-entry-body')).toHaveText('In the desktop app, choose “Connect extension” to try again.');
   await expect(page.locator('#open-desktop')).toHaveText('Open desktop app');
   await expect(page.getByRole('button', { name: /try connection|check again/i })).toHaveCount(0);
 });

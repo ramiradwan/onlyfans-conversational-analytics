@@ -25,8 +25,8 @@ import {
 import { renderSetup } from './ui/setup-render.mts';
 
 const VALIDATION_FAILURE = 'The setup check didn’t finish.';
-const DRAFT_FAILURE = 'Your setup choice could not be saved.';
-const SETUP_CHANGED = 'Setup changed. Review the current choices before continuing.';
+const DRAFT_FAILURE = 'We couldn’t confirm whether your choice was saved.';
+const SETUP_CHANGED = 'Your setup changed. Check your choices before you continue.';
 const review = initialReview();
 let failed = false;
 let retired = false;
@@ -95,8 +95,7 @@ function render() {
 function reconcile() {
   if (retired) return;
   render();
-  const status = client.model.status;
-  if (task?.previewValue && status?.observer?.attachment === 'ready' && !status.reload_required && !previewValueShown) {
+  if (task?.previewValue && !previewValueShown) {
     previewValueShown = true;
     element('preview-metrics').dataset.arrive = 'true';
   } else if (!task?.previewValue) delete element('preview-metrics').dataset.arrive;
@@ -144,7 +143,7 @@ async function recordAcknowledgment({ id, field }: typeof acknowledgments[number
   delete review.recording[field];
   const current = client.model.legal?.flow;
   if (current?.transaction_id === transactionId && !current[field]) {
-    page.feedback('That choice could not be confirmed. Try again.', true);
+    page.feedback(DRAFT_FAILURE, true);
   }
   reconcile();
 }
@@ -259,13 +258,15 @@ for (const id of ['open-desktop', 'journey-primary', 'journey-secondary']) {
 }
 page.bind('download-desktop', () => runJourneyAction('install_desktop'));
 page.bind('restore-access', () => restoreAccess(client.model));
-page.bind('reopen-background-tab', () => send({ type: OBSERVER_REOPEN_TYPE }));
+page.bind('open-creator', () => openCreatorAccount());
+for (const id of ['reopen-background-tab', 'reopen-full-tab']) {
+  page.bind(id, () => send({ type: OBSERVER_REOPEN_TYPE }));
+}
 page.bind('pause', () => controlCapture('pause'));
 page.bind('pause-full', () => controlCapture('pause'));
 page.bind('resume-full', () => controlCapture('resume'));
 page.bind('open-options', () => openSurface('options'));
 page.bind('open-connection', () => openSurface('options', 'connection'));
-page.bind('clear-preview', () => openSurface('options', 'data'));
 
 element('preview-metrics').addEventListener('animationend', ({ animationName }) => {
   if (animationName === 'onboarding-arrive') delete element('preview-metrics').dataset.arrive;

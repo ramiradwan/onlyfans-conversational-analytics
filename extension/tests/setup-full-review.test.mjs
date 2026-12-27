@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { payload } from '../test-fixtures/browser-task.mjs';
-import { hasModeAccess, manualPairingAction } from '../ui/presentation.mts';
+import { connectionLabel, helperClosed, hasModeAccess, manualPairingAction } from '../ui/presentation.mts';
 import { fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mts';
 
 const record = { version: 1, route: 'extension', journey_id: '11111111-1111-4111-8111-111111111111',
@@ -31,11 +31,11 @@ const stubs = {
       || (model.status?.consent.mode==='paused' && model.status?.consent.resume_mode==='full'))
       && model.pairing?.desktop_control===true,
     hasModeAccess=fixture.hasModeAccess, manualPairingAction=fixture.manualPairingAction,
-    phaseLabel=()=>'',statusPresentation=()=>({label:'',body:''}),canControlCapture=()=>true,
+    connectionLabel=fixture.connectionLabel,helperClosed=fixture.helperClosed,canControlCapture=()=>true,
     isPreview=model=>model?.consent.mode==='preview',
     needsAgreement=()=>false, modeChoiceAvailable=()=>false;`,
   'dom.mts': `export const element=fixture.element, input=element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
-    export const renderLoading=()=>{},renderJourney=()=>{},renderReadiness=()=>{},renderLegalLinks=()=>{};
+    export const renderLoading=()=>{},renderLegalLinks=()=>{};
     export const createPageActions=()=>({busy:false,lock(){},feedback(){},bind(id,fn){fixture.actions[id]=fn}});`,
   'actions.mts': 'export const requestAnalyticsAccess=async()=>{},transition=()=>{},restoreAccess=()=>{};',
   'creator-navigation.mts': 'export const openCreatorAccount=()=>{};',
@@ -72,7 +72,8 @@ async function initialize(saved, admitted = record, intent = null, options = {})
       desktop_adopted: options.adopted === true, full_review_intent: state.intent });
   }
   const fixture = { model: structuredClone(options.model ?? model), element, actions, hasModeAccess, manualPairingAction,
-    journey: options.journey ?? { id: 'preview_available', title: 'Preview is ready' },
+    connectionLabel, helperClosed,
+    journey: options.journey ?? { id: 'preview_available', title: 'Preview' },
     show(id, visible) { element(id).hidden = !visible; visibility.push([id, visible]); },
     openSurface(surface) { calls.push({ action: 'open', surface }); },
     async send(message) {

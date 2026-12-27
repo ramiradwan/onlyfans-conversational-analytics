@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { auditActivationDisclosures } from '../qualification/legal-binding-literals.mjs';
+import { deriveCustomerJourney } from '../runtime/customer-journey.mts';
+import { assertActivationRuntimeFlow } from '../../tools/legal-evidence/activation-scenarios.mjs';
 
 const html = await readFile(new URL('../setup.html', import.meta.url), 'utf8');
 const script = (await Promise.all(['../setup.mts', '../ui/setup-render.mts', '../ui/actions.mts'].map((file) => readFile(new URL(file, import.meta.url), 'utf8')))).join('\n');
@@ -78,6 +80,25 @@ test('combined mode review retains separate software activation and consent comm
   assert.match(script, /type: LEGAL_CHOOSE_MODE_MESSAGE_TYPE/);
   assert.doesNotMatch(html, /GDPR consent/i);
   assert.doesNotMatch(script, /Full consent saved/);
+});
+
+test('runtime proof distinguishes gestures from automatic validation and synthetic admission', () => {
+  const button = id => html.match(new RegExp(`<button id="${id}"[^>]*>([^<]+)</button>`))[1];
+  const preview = deriveCustomerJourney({ status: { consent: { mode: 'preview' } } }, { setup: true });
+  const steps = [
+    button('start-preview'), 'Terms acceptance', 'Risk acknowledgment',
+    'Extension automatically validated both choices', button('enable-preview'),
+    preview.primaryLabel, 'Test fixture supplied an accepted browser access task',
+    'Test verified the Full disclosure', button('enable-full'),
+  ];
+  assertActivationRuntimeFlow(steps);
+  for (const [index, obsolete] of [[3, 'Activate Software'], [5, 'Review Full analytics'],
+    [7, 'Accepted Full prominent disclosure']]) {
+    assert.throws(() => assertActivationRuntimeFlow(steps.with(index, obsolete)), assert.AssertionError);
+  }
+  for (let i = 0; i < steps.length; i++) {
+    assert.throws(() => assertActivationRuntimeFlow(steps.toSpliced(i, 1)), assert.AssertionError);
+  }
 });
 
 test('vendored schema bytes remain exactly pinned to Legal v2', async () => {

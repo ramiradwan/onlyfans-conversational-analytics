@@ -57,6 +57,7 @@ function event() {
 
 export async function workerFixture(entry, { local = {}, session = {} } = {}) {
   const tabs = new Map();
+  const removed = new Set();
   const accountChange = event(), authorityInvalidated = event();
   const chrome = {
     runtime: {
@@ -65,7 +66,16 @@ export async function workerFixture(entry, { local = {}, session = {} } = {}) {
       onConnectExternal: event(), onMessage: event(), onInstalled: event(), onStartup: event(),
     },
     storage: { local: storage(local), session: storage(session), onChanged: event() },
-    permissions: { async contains() { return true; }, async remove() { return true; }, onAdded: event(), onRemoved: event() },
+    permissions: {
+      async contains({ origins = [], permissions = [] }) {
+        return [...origins, ...permissions].every(value => !removed.has(value));
+      },
+      async remove({ origins = [], permissions = [] }) {
+        for (const value of [...origins, ...permissions]) removed.add(value);
+        return true;
+      },
+      onAdded: event(), onRemoved: event(),
+    },
     alarms: { onAlarm: event(), async create() {}, async get() {} },
     tabs: {
       async query() { return []; }, onUpdated: event(), onRemoved: event(),

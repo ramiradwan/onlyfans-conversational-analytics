@@ -14,11 +14,11 @@ export async function assertSetupTaskGeometry(page) {
         && top >= 0 && top + box.height <= documentHeight + 1;
     };
     return { task: main.dataset.task, requirement: main.dataset.requirement, unresolved: false, headings: headings.length,
+      taskHeadings: headings.filter(node => !node.closest('[data-approved-copy]')).length,
       headingsReachable: headings.every(accessible),
-      controlsReachable: [...main.querySelectorAll('button, a[href], input')].filter(visible).every(accessible),
+      controlsReachable: [...document.querySelectorAll('button, a[href], input')].filter(visible).every(accessible),
       horizontalOverflow: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) > innerWidth + 1,
-      railVisible: visible(document.querySelector('#setup-progress')),
-      fullProgress: document.querySelector('.onboarding-layout').dataset.progress === 'full' };
+      railVisible: Boolean(visible(document.querySelector('#setup-progress'))) };
   });
   if (result.unresolved) {
     assert(result.recovery, 'A setup task must render or show its supported unavailable state');
@@ -26,30 +26,37 @@ export async function assertSetupTaskGeometry(page) {
   }
   assert(result.task, 'Setup must identify its confirmed task');
   assert(result.requirement, 'Setup must identify its confirmed customer requirement');
-  assert(result.headings > 0 && result.headingsReachable, 'Task headings must be reachable through page scrolling');
+  assert.equal(result.taskHeadings, 1, 'Setup must identify one current task');
+  assert(result.headingsReachable, 'Task and disclosure headings must be reachable through page scrolling');
   assert(result.controlsReachable && !result.horizontalOverflow, 'Task actions must remain reachable without horizontal scrolling');
-  assert.equal(Boolean(result.railVisible), result.fullProgress, 'The progress rail must follow the confirmed Full setup task');
+  assert(!result.railVisible, 'Setup must show the current task without a second progress rail');
   return result;
 }
 /** Checks visible task hierarchy separately from the protected disclosure content. */
 export async function inspectTaskCopy(page, fixture) {
   const result = {};
   if (fixture.surface === 'setup') {
-    if (fixture.name === 'preview') assert.equal(await page.locator('#journey-title').innerText(), 'Preview is ready');
-    if (fixture.name === 'full_ready') assert.equal(await page.locator('#open-desktop').innerText(), 'Open desktop app');
+    const name = fixture.sourceName ?? fixture.name;
+    if (name === 'preview') {
+      assert.equal(await page.locator('#journey-title').innerText(), 'Last 7 days');
+      assert.equal(await page.locator('#journey-badge').innerText(), 'Preview');
+      assert(await page.locator('#preview-summary').isVisible());
+    }
+    if (name === 'start_choice') assert(await page.locator('#start-choice').isVisible());
+    if (name === 'full_ready') {
+      assert.equal(await page.locator('#desktop-entry-title').innerText(), 'Full analytics is on');
+      assert.equal(await page.locator('#open-desktop').innerText(), 'Open desktop app');
+    }
     result.geometry = await assertSetupTaskGeometry(page);
-    if (['mode_choice', 'mode_choice_full', 'full_review'].includes(fixture.name)) {
+    if (['mode_choice', 'mode_choice_full', 'full_review'].includes(name)) {
       assert(!await page.locator('#journey-card').isVisible(), 'another task competes with required review');
     }
     assert.equal(await page.locator('#delete-local-data').count(), 0, 'Destructive controls must remain in Options');
     assert.equal(await page.locator('#preview-metrics').isVisible(),
-      ['preview', 'paused', 'preview_complete', 'reload_required'].includes(fixture.name),
+      ['preview', 'paused', 'preview_complete', 'reload_required'].includes(name),
       'Preview counts belong in the persistent ready workspace, outside required review');
-    if (fixture.name === 'preview_complete') assert(!await page.locator('[data-step="connect"]').isVisible());
-    const fullProgress = await page.locator('.onboarding-layout').getAttribute('data-progress') === 'full';
-    assert.equal(await page.locator('#setup-progress').isVisible(), fullProgress, 'The progress rail must follow the confirmed Full setup task');
-    if (fullProgress) assert.equal(await page.locator('#setup-progress [aria-current="step"]').count(), 1, 'Full setup must identify its current task');
-    if (['software_activation', 'software_activation_ready', 'full_handoff', 'pairing_compare'].includes(fixture.name)) {
+    if (name === 'preview_complete') assert(!await page.locator('[data-step="connect"]').isVisible());
+    if (['software_activation', 'software_activation_ready', 'full_handoff', 'pairing_compare'].includes(name)) {
       assert(await page.locator('#desktop-entry').isVisible(), 'Full setup and pairing decisions belong in the desktop app');
       assert(await page.locator('#open-desktop').isEnabled(), 'The admitted workspace must offer desktop return');
       assert.equal(await page.locator('#companion-pairing').count(), 0, 'The retired extension pairing wizard must not return');
@@ -57,7 +64,9 @@ export async function inspectTaskCopy(page, fixture) {
     return result;
   }
   if (fixture.surface === 'options') {
-    assert((await page.locator('#data').innerText()).includes('Messages already stored by the desktop app stay there.'));
+    const data = await page.locator('#data').innerText();
+    assert(data.includes('Messages saved in the desktop app stay there.'));
+    assert(data.includes('Clears counts for every creator account in this browser profile.'));
     return result;
   }
   if (fixture.surface === 'desktop-onboarding' || fixture.surface === 'browser-task') {

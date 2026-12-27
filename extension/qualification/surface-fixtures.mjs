@@ -47,7 +47,7 @@ export async function renderSurfaceState(page, state) {
   const hash = state.hash ?? (state.surface === 'setup' ? 'journey=11111111-1111-4111-8111-111111111111' : '');
   await page.goto(`${SURFACE_FIXTURE_ORIGIN}/${state.surface}.html${hash ? '#' + hash : ''}`, { waitUntil: 'load' });
   await page.waitForFunction(() => document.querySelector('main[data-ready="true"]')
-    || document.querySelector('#runtime-unavailable:not(.hidden)'));
+    || document.querySelector('#delete-recovery:not(.hidden), #runtime-unavailable:not(.hidden)'));
   await page.evaluate(() => document.fonts.ready);
   if (state.dialog) await page.locator('#delete-local-data').click();
 }

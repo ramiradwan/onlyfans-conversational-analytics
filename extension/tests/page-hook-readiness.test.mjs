@@ -16,7 +16,7 @@ import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import { payload } from '../test-fixtures/browser-task.mjs';
 import { assertCaptureContext } from '../runtime/capture-context.mts';
 import { DocumentObserverCoordinator } from '../runtime/document-observer.mts';
-import { statusPresentation } from '../ui/presentation.mts';
+import { statusLabel } from '../ui/presentation.mts';
 import { browserSurface } from '../runtime/browser-surface.mts';
 
 const bundle = (await build({ entryPoints: [fileURLToPath(new URL('../page-hook.mts', import.meta.url))],
@@ -726,8 +726,8 @@ for (const order of ['hook-first', 'url-first']) {
       const status = { consent: nav.consent, phase: 'full', onlyfans_permission: true,
         observer: { attachment: observer.snapshot().attached ? 'ready' : 'hook_not_armed' },
         delivery: { transport_state: 'authenticated' } };
-      assert.equal(statusPresentation({ status, pairing: { state: 'paired' }, desktopRuntimeReachable: true,
-        analysisReadiness: { commercial_authority: 'active', analysis_admission: 'admitted' } }).label, 'Ready');
+      assert.equal(statusLabel({ status, pairing: { state: 'paired' }, desktopRuntimeReachable: true,
+        analysisReadiness: { commercial_authority: 'active', analysis_admission: 'admitted' } }), 'Ready');
       assert.equal(browserSurface({ consent: status, legal: {} }).capture, 'active');
     }
     assert.equal(page.requests(), requests + 3, 'only the page test sends the three capture requests');

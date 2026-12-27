@@ -247,7 +247,14 @@ export class PreviewMetricsStore {
 
   drain() { return this.#barrier(() => undefined); }
   summary() { return this.#barrier(async () => activeSummary((await this.#load()).metrics)); }
-  clear() { return this.#barrier(() => this.storage.remove(KEYS)); }
+  clear() {
+    return this.#barrier(async () => {
+      await this.storage.remove(KEYS);
+      // Check both generations before later observations can create fresh counts.
+      const saved = await this.storage.get(KEYS);
+      if (KEYS.some(key => Object.hasOwn(saved, key))) throw new Error('preview_clear_failed');
+    });
+  }
 
   prune() {
     return this.#barrier(async () => {

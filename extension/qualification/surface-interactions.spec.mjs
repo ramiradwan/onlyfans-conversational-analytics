@@ -21,11 +21,34 @@ test('the reauthorization fixture returns to review for the paused mode', async 
   await expect(page.locator('#enable-preview')).toBeDisabled();
 });
 
+for (const width of [320, 390, 1440]) {
+  test(`Preview keeps Pause and Full setup in place as results arrive at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    const counts = n => ({ message_observations: n, chat_observations: n, inbound_observations: n, outbound_observations: 0 });
+    await renderSurfaceState(page, { ...SURFACE_STATES.preview, preview: counts(0) });
+    const actions = () => page.locator('#pause, #journey-primary').evaluateAll(nodes => nodes.map(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height };
+    }));
+    await expect(page.locator('#open-creator')).toBeVisible();
+    await expect(page.locator('main')).toHaveAttribute('data-requirement', 'preview-start');
+    const before = await actions();
+    for (const n of [1, 99999, Number.MAX_SAFE_INTEGER]) {
+      await page.evaluate(preview => window.__surfaceFixture.change({ preview }), counts(n));
+      await expect(page.locator('#messages-count')).toHaveText(n === Number.MAX_SAFE_INTEGER ? '10M+' : n.toLocaleString('en-US'));
+      await expect(page.locator('main')).toHaveAttribute('data-requirement', 'preview-results');
+      await expect(page.locator('#open-creator')).toBeHidden();
+      expect(await actions()).toEqual(before);
+    }
+  });
+}
+
 test('Preview keeps its status and Full review action visible in the reserved frames', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.preview);
   await expect(page.locator('#journey-title')).toBeVisible();
-  await expect(page.locator('#journey-title')).toHaveText('Preview is ready');
-  await expect(page.locator('#journey-badge')).toHaveText('Counting messages');
+  await expect(page.locator('#journey-title')).toHaveText('Last 7 days');
+  await expect(page.locator('#journey-badge')).toHaveText('Preview');
+  await expect(page.locator('#journey-primary')).toHaveAccessibleName('Set up Full analytics for Windows');
   await expect(page.locator('#journey-primary')).toBeVisible();
   await page.locator('#journey-primary').click();
   await expect(page.locator('#desktop-entry')).toBeVisible();
@@ -34,22 +57,65 @@ test('Preview keeps its status and Full review action visible in the reserved fr
   expect((await calls(page)).filter(call => call.type === 'ofca.ui.open-surface')).toEqual([]);
 });
 
-test('Preview separates the UTC day from seven-day totals and opens settings to clear them', async ({ page }) => {
+test('Preview separates daily counts from seven-day totals and opens Settings without clearing data', async ({ page }) => {
   const day = '2026-03-10';
-  await page.clock.setFixedTime(new Date(day + 'T09:00:00Z'));
-  await renderSurfaceState(page, { ...SURFACE_STATES.preview, preview: {
-    message_observations: 128, inbound_observations: 80, outbound_observations: 48, chat_observations: 24,
-    limited: true, days: [{ day, message_observations: 5, inbound_observations: 3, outbound_observations: 2 }],
-  } });
-  await expect(page.locator('#metrics-range')).toHaveText('Today (UTC)');
-  await expect(page.locator('#preview-metrics dd')).toHaveText(['5', '3', '2']);
-  await expect(page.locator('#preview-period')).toHaveText('Last seven days');
-  await expect(page.locator('#preview-summary dd')).toHaveText(['128', '24', '80', '48']);
-  await expect(page.locator('#preview-limit')).toBeVisible();
-  await page.locator('#clear-preview').click();
+  await page.clock.setFixedTime(new Date(day + 'T00:01:00Z'));
+  const preview = {
+    message_observations: 128, inbound_observations: 80, outbound_observations: 47, chat_observations: 24,
+    unknown_direction_observations: 1, limited: true, days: [
+      { day: '2026-03-04', message_observations: 123, inbound_observations: 77, outbound_observations: 45, unknown_direction_observations: 1 },
+      { day, message_observations: 5, inbound_observations: 3, outbound_observations: 2 },
+    ],
+  };
+  await renderSurfaceState(page, { ...SURFACE_STATES.preview, preview });
+  await expect(page.locator('#journey-title')).toHaveText('Last 7 days');
+  await expect(page.locator('#journey-body')).toContainText('most recent creator account. Each day starts at midnight UTC.');
+  await expect(page.locator('#preview-summary dt')).toHaveText(['messages', 'received', 'sent', 'active chats']);
+  await expect(page.locator('#preview-summary dd')).toHaveText(['128', '80', '47', '24']);
+  await expect(page.locator('#unknown-direction')).toHaveText('Unknown sender for 1 message.');
+  const chart = page.getByRole('list', { name: 'Messages per day' });
+  await expect(chart).toBeVisible();
+  await expect(chart.locator('time')).toHaveText(['Wed', 'Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Tue']);
+  await expect(chart.locator('time').first()).toHaveAttribute('datetime', '2026-03-04');
+  await expect(chart.locator('time').last()).toHaveAttribute('datetime', day);
+  await expect(chart.locator('b')).toHaveText(['123', '0', '0', '0', '0', '0', '5']);
+  const warning = page.locator('#preview-limit');
+  await expect(warning).toBeVisible();
+  await expect(warning).toHaveText('Partial count. Preview reached its limit, so some activity wasn’t counted.');
+  await expect(chart.locator('[data-highest=true]')).toHaveCount(0);
+  await page.evaluate(summary => window.__surfaceFixture.change({ preview: summary }), { ...preview, limited: false });
+  await expect(warning).toBeHidden();
+  await expect(chart.locator('[data-highest=true] time')).toHaveAttribute('datetime', '2026-03-04');
+  await expect(page.locator('#clear-preview')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   expect((await calls(page)).filter(call => call.type !== 'ofca.ui.snapshot')).toEqual([
-    { type: 'ofca.ui.open-surface', surface: 'options', section: 'data' },
+    { type: 'ofca.ui.open-surface', surface: 'options', section: '' },
   ]);
+  await expect(page.locator('#messages-count')).toHaveText('128');
+});
+
+test('Preview shows no invented daily history for legacy or incomplete replies', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-03-10T00:01:00Z'));
+  await renderSurfaceState(page, SURFACE_STATES.preview);
+  await expect(page.locator('#preview-chart')).toBeHidden();
+  await expect(page.locator('#messages-count')).toHaveText('128');
+  await page.evaluate(() => window.__surfaceFixture.change({ preview: {
+    message_observations: 128, inbound_observations: 80, outbound_observations: 48, chat_observations: 24,
+    limited: true, days: [{ day: '2026-03-10', message_observations: 5, inbound_observations: 3, outbound_observations: 2 }],
+  } }));
+  await expect(page.locator('#preview-limit')).toBeVisible();
+  await expect(page.locator('#preview-chart')).toBeHidden();
+  await expect(page.locator('#preview-summary dd')).toHaveText(['128', '80', '48', '24']);
+  await page.evaluate(() => window.__surfaceFixture.change({ preview: { limited: true } }));
+  await expect(page.locator('#preview-summary')).toBeHidden();
+  await expect(page.locator('#preview-limit')).toBeVisible();
+  await expect(page.locator('#open-creator')).toBeHidden();
+  await page.evaluate(() => window.__surfaceFixture.change({ preview: {} }));
+  await expect(page.locator('#preview-limit')).toBeHidden();
+  await expect(page.locator('#open-creator')).toBeVisible();
+  await expect(page.locator('#preview-summary')).toBeHidden();
+  await expect(page.locator('#preview-chart')).toBeHidden();
+  expect(await reviewActions(page)).toEqual([]);
 });
 
 test('an unconfirmed workspace choice waits for explicit retry and never records approvals', async ({ page }) => {
@@ -65,7 +131,7 @@ test('an unconfirmed workspace choice waits for explicit retry and never records
     };
   });
   await page.locator('#start-preview').click();
-  await expect(page.locator('#feedback')).toHaveText('Your setup choice could not be saved.');
+  await expect(page.locator('#feedback')).toHaveText('We couldn’t confirm whether your choice was saved.');
   await expect(page.locator('#mode-choice')).toBeHidden();
   await expect(page.locator('#start-choice')).toBeVisible();
   expect(await page.evaluate(() => window.__saveAttempts)).toBe(1);
@@ -82,13 +148,15 @@ test('Preview keeps supported counts exact and exposes large totals without shif
   await renderSurfaceState(page, SURFACE_STATES.preview);
   await page.evaluate(() => document.fonts.ready);
   const baseline = await page.locator('#pause').boundingBox();
-  const total = page.locator('#preview-messages-total');
+  const total = page.locator('#preview-summary dl > div').first();
   const totalBox = await total.boundingBox();
   const count = page.locator('#messages-count');
   for (const [value, display] of [[20_000, '20,000'], [Number.MAX_SAFE_INTEGER, '10M+'], [3, '3']]) {
-    await page.evaluate(messages => window.__surfaceFixture.change({ preview: { message_observations: messages } }), value);
+    await page.evaluate(messages => window.__surfaceFixture.change({ preview: {
+      message_observations: messages, inbound_observations: messages, outbound_observations: 0, chat_observations: 1,
+    } }), value);
     await expect(count).toHaveText(display);
-    await expect(total).toHaveText(display);
+    await expect(page.locator('#preview-summary dd')).toHaveText([display, display, '0', '1']);
     expect(await total.boundingBox()).toEqual(totalBox);
     const accessible = value === Number.MAX_SAFE_INTEGER ? new Intl.NumberFormat('en-US').format(value) : null;
     expect(await count.getAttribute('aria-label')).toBe(accessible);
@@ -152,7 +220,7 @@ const reviewActions = (page) => page.evaluate(() => window.__surfaceFixture.call
 
 for (const ready of [true, false]) test(`Preview review link switches to Full with ${ready ? 'validated' : 'outstanding'} prerequisites`, async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.software_activation, persistReview: true, permissionGranted: false });
-  await page.getByRole('button', { name: 'Continue with Preview' }).click();
+  await page.getByRole('button', { name: 'Start with Preview' }).click();
   await page.locator('#terms-accepted').check();
   await expect(page.locator('#terms-recorded')).toHaveText('Recorded');
   if (ready) {
@@ -209,7 +277,7 @@ for (const ready of [true, false]) test(`Preview review link switches to Full wi
 test('review navigation and Keep Preview preserve an existing Preview authorization', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, authorizationEventId: 'fixture-preview-receipt' });
   const before = await reviewSnapshot(page);
-  await page.getByRole('button', { name: 'Review Full analytics', exact: true }).click();
+  await page.getByRole('button', { name: 'Set up Full analytics for Windows', exact: true }).click();
   await expect(page.locator('#desktop-entry')).toBeVisible();
   await page.evaluate(() => window.__surfaceFixture.change({ browserTask: true }));
   await expect(page.locator('#full-disclosure')).toBeVisible();
@@ -295,7 +363,7 @@ for (const mode of ['revoked', 'paused']) test(`Not now leaves a Preview re-entr
   await page.locator('#not-now-preview').click();
   await expect(page.locator('#mode-choice')).toBeHidden();
   const reentry = page.locator('#journey-primary');
-  await expect(reentry).toHaveText(mode === 'revoked' ? 'Choose analytics mode' : 'Review changes');
+  await expect(reentry).toHaveText(mode === 'revoked' ? 'Choose how to start' : 'Review changes');
   await expect(reentry).toBeEnabled();
   expect((await reviewSnapshot(page)).consent).toEqual(before.consent);
   await reentry.click();
@@ -374,22 +442,39 @@ for (const { width, height, theme, mode } of [
 ]) test(`consent keyboard order and re-entry at ${width} ${theme}`, async ({ page }, info) => {
   await page.setViewportSize({ width, height });
   await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+  const termsTime = '2026-03-10T09:00:00.000Z', riskTime = '2026-03-10T09:00:15.000Z', choiceTime = '2026-03-10T09:00:30.000Z';
+  await page.clock.setFixedTime(new Date(termsTime));
   await renderSurfaceState(page, { ...SURFACE_STATES.software_activation, browserTask: mode === 'full',
-    persistReview: true, lostResponse: 'ofca.legal-activation.accept-terms', permissionGranted: false, permissionOutcome: 'granted' });
+    persistReview: true, lostResponse: 'ofca.legal-activation.accept-terms', permissionGranted: false,
+    permissionOutcome: 'granted', holdPermission: true });
   if (mode === 'preview') await page.locator('#start-preview').click();
   const enable = page.locator(`#enable-${mode}`);
   await expect(enable).toBeDisabled();
   const disclosure = page.locator(`#${mode}-disclosure`);
   await expect(disclosure).toBeVisible();
-  await expect(disclosure.getByRole('link', { name: 'Extension Privacy Notice' })).toHaveAttribute('href', /\/privacy$/);
-  await expect(disclosure.getByRole('link', { name: 'Creator platform and data risks' })).toHaveAttribute('href', /\/risk$/);
+  const { transaction_id: transactionId } = (await reviewSnapshot(page)).flow;
+  for (const [link, route] of [
+    [disclosure.getByRole('link', { name: 'Extension Privacy Notice' }), 'privacy'],
+    [disclosure.getByRole('link', { name: 'Creator platform and data risks' }), 'risk'],
+    [page.locator('#terms-link'), 'terms'], [page.locator('#risk-link'), 'risk'], [page.locator('#privacy-link'), 'privacy'],
+  ]) {
+    await expect(link).toHaveAttribute('href', `https://legal.example.test/${route}`);
+    await expect(link).toHaveAttribute('target', '_blank');
+    await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  }
   await disclosure.getByRole('link', { name: 'Creator platform and data risks' }).focus();
   await page.keyboard.press('Tab');
   await expect(page.locator('#terms-accepted')).toBeFocused();
   await page.keyboard.press('Space');
   await expect(page.locator('#terms-recorded')).toHaveText('Recorded');
+  const first = await reviewSnapshot(page);
+  expect(first.flow).toMatchObject({ transaction_id: transactionId, terms_event_id: 'fixture-terms', risk_event_id: null });
+  expect((await calls(page)).filter(call => call.type !== 'ofca.ui.snapshot')).toEqual([
+    { type: 'ofca.legal-activation.accept-terms', transactionId, occurredAt: termsTime },
+  ]);
   await page.reload();
   await expect(page.locator('#terms-recorded')).toHaveText('Recorded');
+  expect(await reviewSnapshot(page)).toEqual(first);
   await expect(page.locator('#terms-accepted')).toBeChecked();
   await expect(page.locator('#risk-acknowledged')).not.toBeChecked();
   await expect(enable).toBeDisabled();
@@ -398,9 +483,17 @@ for (const { width, height, theme, mode } of [
     await page.keyboard.press('Tab');
     await expect(page.locator(`#${id}`)).toBeFocused();
   }
+  await page.clock.setFixedTime(new Date(riskTime));
   await page.keyboard.press('Space');
   await expect(page.locator('#risk-recorded')).toHaveText('Recorded');
   await expect(enable).toBeEnabled();
+  const validated = await reviewSnapshot(page);
+  expect(validated.flow).toEqual({ ...first.flow, risk_event_id: 'fixture-risk', stage: 'mode_selection' });
+  expect(validated.consent).toEqual(first.consent);
+  expect((await calls(page)).filter(call => call.type !== 'ofca.ui.snapshot')).toEqual([
+    { type: 'ofca.legal-activation.acknowledge-risk', transactionId, occurredAt: riskTime },
+    { type: 'ofca.legal-activation.activate-software', transactionId },
+  ]);
   for (const id of ['risk-link', `enable-${mode}`]) {
     await page.keyboard.press('Tab');
     await expect(page.locator(`#${id}`)).toBeFocused();
@@ -411,13 +504,23 @@ for (const { width, height, theme, mode } of [
     && (index === 0 || boxes[index - 1].y + boxes[index - 1].height <= box.y))).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: info.outputPath(`${width}-${theme}-${mode}.png`), fullPage: true });
+  await page.clock.setFixedTime(new Date(choiceTime));
   await page.keyboard.press('Enter');
+  await page.waitForFunction(() => typeof window.__releasePermission === 'function');
+  expect((await calls(page)).some(call => call.type.endsWith('choose-mode'))).toBe(false);
+  await page.clock.setFixedTime(new Date('2026-03-10T09:00:45.000Z'));
+  await page.evaluate(() => window.__releasePermission());
   await expect(page.locator('#journey-title')).toBeVisible();
   const messages = await calls(page);
   expect(messages.filter((call) => call.type === 'permission' || call.type.endsWith('choose-mode'))
     .map((call) => call.type)).toEqual(['permission', 'ofca.legal-activation.choose-mode']);
   expect(messages.filter((call) => call.type === 'permission').map((call) => call.userGesture)).toEqual([true]);
-  expect(messages.filter((call) => call.type.endsWith('choose-mode')).map((call) => call.mode)).toEqual([mode]);
+  expect(messages.filter((call) => call.type.endsWith('choose-mode'))).toEqual([
+    { type: 'ofca.legal-activation.choose-mode', mode, transactionId, occurredAt: choiceTime, consentEpoch: first.consent.consent_epoch },
+  ]);
+  const completed = await reviewSnapshot(page);
+  expect(completed.consent).toMatchObject({ mode, authorization_event_id: `fixture-${mode}-receipt` });
+  expect(completed.flow).toEqual({ ...validated.flow, completed_event_id: completed.consent.authorization_event_id });
   expect(messages.some((call) => call.type.endsWith('accept-terms'))).toBe(false);
 });
 
@@ -464,14 +567,15 @@ test('a permission response cannot complete a replaced consent review', async ({
   await page.evaluate(() => window.__surfaceFixture.change({ transactionId: '66666666-6666-4666-8666-666666666666' }));
   await expect.poll(snapshots).toBeGreaterThan(before);
   await page.evaluate(() => window.__releasePermission());
-  await expect(page.locator('#feedback')).toContainText('Setup changed');
+  await expect(page.locator('#feedback')).toHaveText('Your setup changed. Check your choices before you continue.');
   expect((await calls(page)).some((call) => call.type.endsWith('choose-mode'))).toBe(false);
 });
 
 test('Preview finishes setup without pairing or desktop requests', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.mode_choice);
   await page.locator('#enable-preview').click();
-  await expect(page.locator('#journey-title')).toHaveText('Preview is ready');
+  await expect(page.locator('#journey-title')).toHaveText('Last 7 days');
+  await expect(page.locator('#journey-badge')).toHaveText('Preview');
   await expect(page.locator('[data-step="connect"]')).toBeHidden();
   await expect(page.locator('#companion-pairing')).toBeHidden();
   expect((await calls(page)).some((call) => ['pair', 'tab'].includes(call.type))).toBe(false);
@@ -501,7 +605,8 @@ test('Preview counts return after required review or site access without changin
 test('deletion is scoped and cancellation makes no deletion request', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.delete_confirmation);
   const dialog = page.getByRole('dialog');
-  await expect(dialog).toContainText('Messages already stored by the desktop app are not deleted');
+  await expect(dialog).toContainText('Messages the desktop app hasn’t saved may be lost.');
+  await expect(dialog).toContainText('Messages already saved in the app stay there.');
   await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
@@ -511,23 +616,70 @@ test('deletion is scoped and cancellation makes no deletion request', async ({ p
   await expect.poll(async () => (await calls(page)).filter((call) => call.type === 'ofca.ui.delete-local-data').length).toBe(1);
 });
 
+test('a missing workspace reply offers an explicit retry and leaves consent alone', async ({ page }) => {
+  await renderSurfaceState(page, SURFACE_STATES.preview);
+  const before = await reviewSnapshot(page);
+  await page.evaluate(() => {
+    const send = chrome.runtime.sendMessage;
+    window.__workspaceReads = 0;
+    chrome.runtime.sendMessage = message => {
+      if (message.type === 'ofca.workspace.v1' && message.action === 'snapshot' && ++window.__workspaceReads === 1) {
+        return Promise.resolve(undefined);
+      }
+      return send(message);
+    };
+    window.__surfaceFixture.change({ browserTask: false });
+  });
+  await expect(page.locator('#runtime-body')).toHaveText('Your setup couldn’t be loaded.');
+  await expect(page.locator('#preview-metrics')).toBeHidden();
+  await expect(page.locator('#runtime-retry')).toBeEnabled();
+  expect(await page.evaluate(() => window.__workspaceReads)).toBe(1);
+  await page.locator('#runtime-retry').click();
+  await expect(page.locator('#preview-metrics')).toBeVisible();
+  await expect(page.locator('#runtime-unavailable')).toBeHidden();
+  await expect(page.locator('#runtime-retry')).toBeHidden();
+  expect(await page.evaluate(() => window.__workspaceReads)).toBe(2);
+  expect(await reviewSnapshot(page)).toEqual(before);
+  expect(await reviewActions(page)).toEqual([]);
+});
+
 test('losing runtime access hides the desktop handoff and offers recovery', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.pairing_compare);
   await expect(page.locator('#desktop-entry')).toBeVisible();
   await page.evaluate(() => { window.__surfaceFixture.change({ runtimeUnavailable: true }); window.dispatchEvent(new Event('focus')); });
   await expect(page.locator('#runtime-unavailable')).toBeVisible();
-  await expect(page.locator('#runtime-title')).toHaveText('Can’t check the extension right now');
+  await expect(page.locator('#runtime-title')).toHaveText('The extension isn’t responding');
+  await expect(page.locator('#runtime-body')).toHaveText('Open this page again from the browser toolbar.');
   await expect(page.locator('#desktop-entry')).toBeHidden();
   await expect(page.locator('#runtime-retry')).toBeHidden();
   await page.evaluate(() => window.__surfaceFixture.change({ runtimeUnavailable: false }));
   await expect(page.locator('#runtime-unavailable')).toBeHidden();
 });
 
-test('status badge and next action reflect a confirmed sleeping browser tab', async ({ page }) => {
+test('a sleeping browser tab pauses updates without claiming the tab was closed', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.full_tab_sleeping, surface: 'setup' });
-  await expect(page.locator('#full-status-title')).toHaveText('Browser tab paused');
-  await expect(page.locator('#analysis-status')).not.toHaveText('Ready');
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Updates paused');
+  await expect(page.locator('#step-summary')).toHaveText('Updates paused');
+  await expect(page.locator('#desktop-entry')).toHaveAttribute('data-journey-state', 'full_unavailable');
+  await expect(page.locator('#open-desktop')).toHaveAttribute('data-action', 'open_creator_account');
+  await expect(page.locator('#full-tab')).toBeHidden();
+  await expect(page.locator('#reopen-full-tab')).toBeHidden();
   await expect(page.locator('#desktop-entry')).toBeVisible();
+});
+
+test('only a confirmed closed Full tab offers to reopen it', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.full_ready, observer: { attachment: 'checking', helper: 'none' } });
+  const reopen = page.locator('#reopen-full-tab');
+  await expect(reopen).toBeHidden();
+  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', helper: 'closed' } }));
+  await expect(page.locator('#full-status-body')).toHaveText('The tab the extension opened is closed.');
+  await expect(reopen).toBeVisible();
+  expect(await reviewActions(page)).toEqual([]);
+  await reopen.click();
+  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'ready', helper: 'closed' } }));
+  await expect(reopen).toBeHidden();
+  await expect(page.locator('#full-status-body')).toHaveText('Keep the OnlyFans tab open.');
+  expect(await reviewActions(page)).toEqual([{ type: 'ofca.ui.reopen-background-tab' }]);
 });
 
 test('the setup sleeping action focuses the existing creator site tab', async ({ page }) => {
@@ -537,16 +689,18 @@ test('the setup sleeping action focuses the existing creator site tab', async ({
     chrome.tabs.update = async (id, update) => { window.__surfaceFixture.calls.push({ type: 'activate-tab', id, ...update }); };
   });
   await expect(page.locator('#desktop-entry-title')).toHaveText('Updates paused');
-  await expect(page.locator('#desktop-entry-body')).toHaveText('Your browser paused the creator site tab.');
+  await expect(page.locator('#desktop-entry-body')).toHaveText('Your browser paused the OnlyFans tab. Open it to continue.');
   expect((await calls(page)).some(({ type }) => ['activate-tab', 'tab'].includes(type))).toBe(false);
-  await page.getByRole('button', { name: 'Open creator account', exact: true }).click();
+  await page.getByRole('button', { name: 'Open OnlyFans', exact: true }).click();
   expect((await calls(page)).filter(({ type }) => ['activate-tab', 'tab'].includes(type))).toEqual([{ type: 'activate-tab', id: 5, active: true }]);
 });
 
 test('the workspace keeps its Full summary, primary action and disclosure', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.full_ready);
-  await expect(page.locator('#full-status-title')).toHaveText('Ready');
-  await expect(page.locator('#full-status-body')).toHaveText('Keep your creator tab open so new messages can arrive.');
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Full analytics is on');
+  await expect(page.locator('#desktop-status')).toHaveText('Connected');
+  await expect(page.locator('#full-status-title')).toHaveText('OnlyFans tab');
+  await expect(page.locator('#full-status-body')).toHaveText('Keep the OnlyFans tab open.');
   const action = page.locator('#open-desktop');
   await expect(action).toHaveText('Open desktop app');
   await expect(page.locator('footer')).toContainText('Use only with a creator account you are authorized to analyze.');
@@ -563,18 +717,21 @@ test('the workspace keeps its Full summary, primary action and disclosure', asyn
 
 test('unknown extension connection does not ask for another creator sign-in', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.extension_connection_unknown, surface: 'setup' });
-  await expect(page.locator('#full-status-title')).toHaveText('Status unavailable');
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Can’t check the connection right now.');
+  await expect(page.locator('#desktop-status')).toBeEmpty();
   await expect(page.locator('#desktop-entry')).toBeVisible();
   await expect(page.locator('main')).not.toContainText('Sign in to your creator account');
+  await page.locator('#open-connection').click();
+  expect(await reviewActions(page)).toEqual([{ type: 'ofca.ui.open-surface', surface: 'options', section: 'connection' }]);
 });
 
 test('consent revocation shows analytics off without restoring it automatically', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.full_access_revoked);
-  await expect(page.locator('#journey-title')).toHaveText('Analytics off');
+  await expect(page.locator('#journey-title')).toHaveText('Analytics is off');
   await expect(page.locator('#journey-badge')).toHaveText('');
   await expect(page.locator('#journey-icon .onboarding-icon')).toHaveAttribute('data-icon', 'pause');
   await expect(page.locator('#mode-choice')).toBeHidden();
-  await expect(page.locator('#journey-primary')).toHaveText('Choose analytics mode');
+  await expect(page.locator('#journey-primary')).toHaveText('Choose how to start');
   await expect(page.locator('#journey-primary')).toHaveAttribute('data-action', 'choose_mode');
   expect((await calls(page)).some(call => call.type === 'permission')).toBe(false);
 });
@@ -584,7 +741,12 @@ test('refused permission preserves the blocked state and never claims readiness'
   await expect(page.locator('#access-card')).toBeVisible();
   await page.locator('#restore-access').click();
   await expect(page.locator('#feedback')).toContainText('Site access was not allowed');
-  await expect(page.locator('#journey-badge')).toHaveText('Needs access');
+  await expect(page.locator('#access-title')).toHaveText('Allow access to onlyfans.com');
+  await expect(page.locator('#access-body')).toHaveText('Preview needs access to count your messages.');
+  await expect(page.locator('#step-summary')).toHaveText('Allow access to onlyfans.com');
+  await expect(page.locator('#restore-access')).toBeEnabled();
+  await expect(page.locator('#preview-metrics')).toBeHidden();
+  expect((await calls(page)).filter(call => call.type === 'permission').map(call => call.userGesture)).toEqual([true]);
   expect((await calls(page)).some((call) => call.type === 'ofca.ui.transition')).toBe(false);
 });
 
@@ -595,14 +757,14 @@ test('Full handoff keeps one nonvisual status announcement as runtime facts chan
   await expect(announcement).toHaveAttribute('aria-live', 'polite');
   await expect(announcement).toHaveAttribute('aria-atomic', 'true');
   await expect(announcement).toHaveClass(/visually-hidden/);
-  await expect(announcement).toHaveText('Continue in the desktop app. Activation needed.');
+  await expect(announcement).toHaveText('Set up Full analytics');
   await page.evaluate(() => {
     window.__announcementChanges = 0;
     new MutationObserver(() => { window.__announcementChanges++; })
       .observe(document.querySelector('#step-summary'), { childList: true, characterData: true, subtree: true });
     window.__surfaceFixture.change({ commercial: 'active', ready: true });
   });
-  await expect(announcement).toHaveText('Continue in the desktop app. Ready.');
+  await expect(announcement).toHaveText('Full analytics is on');
   await expect(page.locator('#desktop-entry')).toBeVisible();
   const initial = await page.evaluate(() => window.__announcementChanges);
   await page.evaluate(() => window.__surfaceFixture.change({}));
@@ -615,14 +777,14 @@ test('workspace announces a changed connection status only once', async ({ page 
   await expect(announcement).toHaveAttribute('role', 'status');
   await expect(announcement).toHaveAttribute('aria-live', 'polite');
   await expect(announcement).toHaveAttribute('aria-atomic', 'true');
-  await expect(announcement).toHaveText(/Ready/);
+  await expect(announcement).toHaveText('Full analytics is on');
   await page.evaluate(() => {
     window.__workspaceAnnouncements = 0;
     new MutationObserver(() => { window.__workspaceAnnouncements++; })
       .observe(document.querySelector('#step-summary'), { childList: true, characterData: true, subtree: true });
     window.__surfaceFixture.change({ reachable: false });
   });
-  await expect(announcement).toContainText('Not connected');
+  await expect(announcement).toHaveText('Connection not confirmed');
   const changes = await page.evaluate(() => window.__workspaceAnnouncements);
   await page.evaluate(() => window.__surfaceFixture.change({}));
   await expect.poll(async () => page.evaluate(() => window.__workspaceAnnouncements)).toBe(changes);
@@ -630,8 +792,8 @@ test('workspace announces a changed connection status only once', async ({ page 
 
 test('workspace reports an unavailable status without claiming reconnection is still running', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.runtime_unavailable, surface: 'setup' });
-  await expect(page.locator('#runtime-title')).toHaveText('Can’t check the extension right now');
-  await expect(page.locator('#runtime-body')).toHaveText('The app can’t connect right now.');
+  await expect(page.locator('#runtime-title')).toHaveText('The extension isn’t responding');
+  await expect(page.locator('#runtime-body')).toHaveText('Open this page again from the browser toolbar.');
   await expect(page.locator('#runtime-retry')).toBeHidden();
 });
 
@@ -656,9 +818,13 @@ test('options describes reconnection only while the current port recovery is run
 test('workspace uses pause and resume commands without changing the selected mode', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.preview, surface: 'setup' });
   await page.locator('#pause').click();
-  await expect(page.locator('#mode-label')).toHaveText('Analytics paused');
+  await expect(page.locator('#journey-badge')).toHaveText('Paused');
+  await expect(page.locator('#journey-primary')).toHaveText('Resume');
+  expect((await reviewSnapshot(page)).consent).toMatchObject({ mode: 'paused', resume_mode: 'preview' });
   await page.locator('#journey-primary').click();
-  await expect(page.locator('#mode-label')).toHaveText('Preview on');
+  await expect(page.locator('#journey-badge')).toHaveText('Preview');
+  await expect(page.locator('#pause')).toBeVisible();
+  expect((await reviewSnapshot(page)).consent).toMatchObject({ mode: 'preview', resume_mode: null });
   expect((await calls(page)).filter((call) => call.type === 'ofca.ui.transition').map((call) => call.mode))
     .toEqual(['pause', 'resume']);
 });
@@ -779,11 +945,14 @@ test('the compact setup window for the desktop app shows only its task', async (
 test('Full controls return only after offline ownership is confirmed', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.desktop_controlled_paused);
   await expect(page.locator('#desktop-entry')).toBeVisible();
-  await expect(page.locator('#full-status-body')).toHaveText('Pause and resume from the desktop app.');
+  await expect(page.locator('#desktop-control-note')).toHaveText('Resume in the desktop app.');
+  await expect(page.locator('#desktop-control-note')).toBeVisible();
   await expect(page.locator('#open-desktop')).toHaveAttribute('data-action', 'open_desktop');
   await expect(page.locator('#resume-full')).toBeHidden();
   await page.evaluate(() => window.__surfaceFixture.change({ desktopControl: false, pairing: 'unavailable' }));
-  await expect(page.locator('#full-status-body')).toHaveText('New messages are not collected until you resume.');
+  await expect(page.locator('#desktop-control-note')).toBeHidden();
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Full analytics is paused');
+  await expect(page.locator('#desktop-status')).toHaveText('Can’t check the connection right now.');
   await expect(page.locator('#resume-full')).toBeHidden();
   expect((await calls(page)).filter((call) => call.type === 'ofca.ui.transition')).toEqual([]);
   await page.evaluate(() => window.__surfaceFixture.change({ pairing: 'paired', reachable: false }));
@@ -806,7 +975,7 @@ test('extension settings opens an independent comparison page from Connection de
   await page.setViewportSize({ width: 320, height: 640 });
   await renderSurfaceState(page, { ...SURFACE_STATES.connection, paired: false, reachable: false });
   await page.evaluate(() => { document.documentElement.style.fontSize = '32px'; });
-  await expect(page.getByRole('button', { name: 'Continue setup' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Setup', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Connection details' }).click();
   const dialog = page.getByRole('dialog', { name: 'Connection details' });
   const start = dialog.getByRole('button', { name: 'Open code comparison' });
@@ -852,26 +1021,28 @@ test('settings tracks the separate desktop history choice, including withdrawal 
   const action = page.locator('#history');
   const status = page.locator('#history-status');
   await expect(action).toBeHidden();
-  await expect(status).toBeEmpty();
+  await expect(status).toHaveText('Browser access not allowed.');
   await page.evaluate(() => window.__surfaceFixture.change({ historyChoice: 'choice-A' }));
   await expect(action).toBeVisible();
   await page.evaluate(() => window.__surfaceFixture.change({ historyPermission: true }));
   await expect(status).toHaveText('Browser access allowed.');
   await expect(action).toBeHidden();
-  await page.evaluate(() => window.__surfaceFixture.change({ historyChoice: null }));
-  await expect(status).toBeEmpty();
+  await page.evaluate(() => window.__surfaceFixture.change({ historyChoice: null, historyDisabled: true }));
+  await expect(status).toHaveText('Off in the desktop app. Browser access allowed.');
+  await page.evaluate(() => window.__surfaceFixture.change({ historyDisabled: false }));
+  await expect(status).toHaveText('Browser access allowed.');
   await expect(action).toBeHidden();
 });
 
 test('options history permission uses the approved copy and preserves denied access state', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.connection, hash: 'history', historyChoice: 'choice-A', permissionGranted: false });
-  await expect(page.locator('#history-status')).toHaveText('You turned on message history in the desktop app. Allow the extension to read your older messages.');
+  await expect(page.locator('#history-status')).toHaveText('You turned on message history in the desktop app. The extension needs permission to request older chats and messages from OnlyFans.');
   await expect(page.locator('#history')).toHaveText('Allow browser access');
   await expect(page.locator('#history')).toBeVisible();
   await expect(page.locator('#history-row')).not.toHaveClass(/reserved-empty/u);
   await page.locator('#history').click();
   await expect(page.locator('#feedback')).toContainText('Message history access was not allowed');
-  await expect(page.locator('#history-status')).toHaveText('You turned on message history in the desktop app. Allow the extension to read your older messages.');
+  await expect(page.locator('#history-status')).toHaveText('You turned on message history in the desktop app. The extension needs permission to request older chats and messages from OnlyFans.');
   const permission = (await calls(page)).find(call => call.type === 'permission');
   expect(permission.request).toEqual({ permissions: ['webRequest'], origins: ['https://onlyfans.com/*'] });
   expect(permission.userGesture).toBe(true);
@@ -904,7 +1075,7 @@ for (const width of [1440, 390]) {
     await page.evaluate(() => window.__releaseInitialRequest());
     await rendering;
     await expect(state).not.toHaveAttribute('aria-busy', 'true');
-    await expect(status).toHaveText('You turned on message history in the desktop app. Allow the extension to read your older messages.');
+    await expect(status).toHaveText('You turned on message history in the desktop app. The extension needs permission to request older chats and messages from OnlyFans.');
   });
 }
 
@@ -921,6 +1092,19 @@ for (const [name, state] of [['connection', SURFACE_STATES.connection], ['manage
   });
 }
 
+for (const width of [320, 1280]) {
+  test(`a delivery gap is readable alongside the desktop action at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await renderSurfaceState(page, { ...SURFACE_STATES.connection, reachable: true, delivery: { missing_message_count: 1 } });
+    const button = page.locator('#open-dashboard');
+    const status = page.locator('#brain-status');
+    await expect(button).toBeVisible();
+    await expect(status).toHaveText('Some messages may be missing from the desktop app.');
+    const bounds = await button.boundingBox();
+    expect((await status.boundingBox()).y).toBeGreaterThanOrEqual(bounds.y + bounds.height);
+  });
+}
+
 test('pending delivery gives an action only while there is time to sync', async ({ page }) => {
   const update = delivery => page.evaluate(value => window.__surfaceFixture.change({ delivery: value }), delivery);
   const status = page.locator('#brain-status');
@@ -929,7 +1113,10 @@ test('pending delivery gives an action only while there is time to sync', async 
   await renderSurfaceState(page, { ...SURFACE_STATES.connection, hash: '', reachable: false,
     transport: 'disconnected', delivery: { pending_entries: 2, pending_expires_at: now + 86_400_000 } });
   await expect(status).toHaveText(/Open the desktop app before .+ to finish syncing\./);
-  await expect(page.locator('#open-dashboard')).toBeVisible();
+  await expect(page.locator('#open-dashboard')).toBeHidden();
+  await expect(page.locator('#open-dashboard')).toBeDisabled();
+  await update({ pending_entries: 1, pending_expires_at: now + 30_000, missing_message_count: 1 });
+  await expect(status).toHaveText('Open the desktop app now to finish syncing. Some messages may be missing from the desktop app.');
   await update({ pending_entries: 1, pending_expires_at: now + 30_000 });
   await expect(status).toHaveText('Open the desktop app now to finish syncing.');
   await update({ pending_entries: 1, pending_expires_at: now });
@@ -1037,7 +1224,7 @@ for (const width of [320, 390, 600]) {
       const loaded = await boxes();
       expect.soft(loaded, 'loading to loaded').toEqual(loading);
       await page.evaluate(() => window.__surfaceFixture.change({ reachable: false }));
-      await expect(page.locator('#delivery-status')).toHaveText('Not connected');
+      await expect(page.locator('#delivery-status')).toHaveText('Connection not confirmed');
       expect.soft(await boxes(), 'connection loss').toEqual(loaded);
       await page.evaluate(() => window.__surfaceFixture.change({ reachable: true }));
       await expect(page.locator('#analysis-status')).toHaveText('Ready');
@@ -1169,22 +1356,25 @@ for (const width of [320, 390, 600]) {
 }
 
 for (const width of [1280, 390, 320]) {
-  test(`options notice band holds the loading line at ${width}px and the frames keep their place`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 900 });
-    const rendering = renderSurfaceState(page, { ...SURFACE_STATES.manage, initialRequestHold: 'ofca.ui.snapshot' });
-    await page.waitForFunction(() => typeof window.__releaseInitialRequest === 'function');
-    await expect(page.locator('#loading')).toBeVisible();
-    const band = await page.locator('.reserved-notice').boundingBox();
-    const loading = await page.locator('#loading').boundingBox();
-    expect(Math.abs(loading.y - band.y)).toBeLessThan(0.5);
-    expect(Math.abs(loading.height - band.height)).toBeLessThan(0.5);
-    const frameTops = () => page.locator('.options-frame').evaluateAll((frames) => frames.map((frame) => frame.getBoundingClientRect().top));
-    const before = await frameTops();
-    await page.evaluate(() => window.__releaseInitialRequest());
-    await rendering;
-    await expect(page.locator('#loading')).toBeHidden();
-    expect(await frameTops()).toEqual(before);
-  });
+  for (const state of ['manage', 'connection']) {
+    test(`options notice band holds the loading line at ${width}px and the visible frames keep their place in ${state}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      const rendering = renderSurfaceState(page, { ...SURFACE_STATES[state], initialRequestHold: 'ofca.ui.snapshot' });
+      await page.waitForFunction(() => typeof window.__releaseInitialRequest === 'function');
+      await expect(page.locator('#loading')).toBeVisible();
+      const band = await page.locator('.reserved-notice').boundingBox();
+      const loading = await page.locator('#loading').boundingBox();
+      expect(Math.abs(loading.y - band.y)).toBeLessThan(0.5);
+      expect(Math.abs(loading.height - band.height)).toBeLessThan(0.5);
+      const frameTops = () => page.locator('.options-frame:visible').evaluateAll((frames) => frames.map((frame) => frame.getBoundingClientRect().top + window.scrollY));
+      const before = await frameTops();
+      await page.evaluate(() => window.__releaseInitialRequest());
+      await rendering;
+      await expect(page.locator('#loading')).toBeHidden();
+      expect(before).toHaveLength(3);
+      expect(await frameTops()).toEqual(before);
+    });
+  }
 }
 
 test('only the admitted task presents Full consent and permission actions', async ({ page }) => {
@@ -1229,8 +1419,9 @@ test('a failed workspace command reports the failure without a generic retry ins
 
 test('unavailable workspace activation keeps its connection route and never offers a retry', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.full_ready, commercial: 'unavailable', ready: false });
-  await expect(page.locator('#full-status-title')).toHaveText('Needs attention');
-  await expect(page.locator('#full-status-body')).toHaveText('Activation could not be checked.');
+  await expect(page.locator('#desktop-entry')).toHaveAttribute('data-journey-state', 'activation_unavailable');
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Can’t check Full analytics right now');
+  await expect(page.locator('#desktop-status')).toHaveText('Connected');
   await expect(page.getByRole('button', { name: 'Check again', exact: true })).toHaveCount(0);
   await expect(page.locator('#desktop-entry')).toBeVisible();
   await page.locator('#open-connection').click();
@@ -1243,14 +1434,176 @@ test('workspace readiness follows connection loss without leaving a stale ready 
   await renderSurfaceState(page, SURFACE_STATES.full_ready);
   await expect(page.locator('#ready-details')).toBeVisible();
   await expect(page.locator('#desktop-status')).toHaveText('Connected');
-  await expect(page.locator('#delivery-status')).toHaveText('Connected');
-  await expect(page.locator('#activation-status')).toHaveText('Active');
-  await expect(page.locator('#analysis-status')).toHaveText('Ready');
+  await expect(page.locator('#desktop-entry')).toHaveAttribute('data-journey-state', 'full_ready');
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Full analytics is on');
+  await expect(page.locator('#desktop-entry-body')).toHaveText('Insights appear in the desktop app.');
   await page.evaluate(() => {
     window.__surfaceFixture.change({ reachable: false });
     window.dispatchEvent(new Event('focus'));
   });
+  await expect(page.locator('#desktop-entry')).toHaveAttribute('data-journey-state', 'desktop_app_unavailable');
+  await expect(page.locator('#desktop-entry-title')).toHaveText('Connection not confirmed');
+  await expect(page.locator('#desktop-status')).toBeEmpty();
+  await expect(page.locator('#desktop-entry-body')).toHaveText('Open the desktop app to finish connecting.');
+  await page.evaluate(() => window.__surfaceFixture.change({ paired: false }));
   await expect(page.locator('#desktop-status')).toHaveText('Not connected');
+  await expect(page.locator('#desktop-entry')).toHaveAttribute('data-journey-state', 'desktop_app_needed');
+  await expect(page.locator('#desktop-entry-title')).not.toHaveText('Full analytics is on');
+});
+
+test('settings opens only configured support destinations on request', async ({ page }) => {
+  const supportChannels = { telegram: 'https://chat.example.com/support', tiktok: 'http://example.com/', unknown: 'https://other.example.com/' };
+  await renderSurfaceState(page, { ...SURFACE_STATES.manage, supportChannels });
+  const links = page.locator('#support a');
+  await expect(links).toHaveCount(1);
+  await expect(links).toHaveText('Telegram');
+  await expect(links).toHaveAttribute('href', supportChannels.telegram);
+  await expect(links).toHaveAttribute('target', '_blank');
+  await expect(links).toHaveAttribute('rel', 'noopener noreferrer');
+  expect(page.context().pages()).toHaveLength(1);
+});
+
+test('setup sends an incomplete deletion to Settings instead of suggesting a reload', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.start_choice, deletePending: true });
+  await expect(page.locator('#runtime-title')).toHaveText('Some extension data may remain');
+  await expect(page.locator('#runtime-body')).toHaveText('Open Settings to retry deletion.');
+  await expect(page.locator('#runtime-retry')).toBeHidden();
+  await page.locator('#open-options').click();
+  expect(await calls(page)).toContainEqual({ type: 'ofca.ui.open-surface', surface: 'options', section: '' });
+});
+
+test('settings can retry incomplete deletion after reload without another confirmation', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.manage, deleteFailed: true });
+  await expect(page.locator('#support')).toBeHidden();
+  await page.locator('#delete-local-data').click();
+  await expect(page.locator('#confirm-body')).toContainText('Messages the desktop app hasn’t saved may be lost.');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#delete-local-data')).toBeFocused();
+  await page.locator('#delete-local-data').click();
+  await page.locator('#confirm-action').click();
+  await expect(page.locator('#retry-deletion')).toBeVisible();
+  await expect(page.locator('#feedback')).not.toHaveText('Extension data deleted.');
+  await expect(page.locator('#capture')).toBeHidden();
+  const next = await page.context().newPage();
+  try {
+    await renderSurfaceState(next, { ...SURFACE_STATES.manage, deletePending: true });
+    await expect(next.locator('#delete-warning')).toBeFocused();
+    await next.locator('#retry-deletion').click();
+    await expect(next.locator('#feedback')).toHaveText('Extension data deleted.');
+    await expect(next.locator('#retry-deletion')).toBeHidden();
+    expect((await calls(next)).filter(item => item.type === 'ofca.ui.delete-local-data'))
+      .toEqual([{ type: 'ofca.ui.delete-local-data', retry: true }]);
+  } finally { await next.close(); }
+});
+
+test('settings clear names all accounts and leaves Preview enabled', async ({ page }) => {
+  await renderSurfaceState(page, SURFACE_STATES.manage);
+  await expect(page.locator('.settings-row').filter({ has: page.locator('#clear-preview') })).toContainText('every creator account in this browser profile');
+  await page.locator('#clear-preview').click();
+  await expect(page.locator('#feedback')).toHaveText('Preview counts cleared.');
+  await expect(page.locator('#mode-label')).toHaveText('Preview on');
+  expect((await calls(page)).filter(item => item.type === 'ofca.ui.clear-preview')).toHaveLength(1);
+});
+
+for (const popup of [true, false]) {
+  test(`history permission closes only the recorded handoff popup (popup=${popup})`, async ({ page }) => {
+    await renderSurfaceState(page, { ...SURFACE_STATES.connection, historyChoice: 'choice-A', hash: 'history', handoffPopup: popup });
+    await page.evaluate(() => chrome.storage.session.set({ desktop_handoff_window_v1: { window_id: 12, url: location.href } }));
+    const closes = async () => (await calls(page)).filter(item => item.type === 'close-window');
+    expect(await closes()).toEqual([]);
+    await page.locator('#history').click();
+    await expect(page.locator('#history-status')).toHaveText('Browser access allowed.');
+    if (popup) await expect.poll(closes).toEqual([{ type: 'close-window', id: 12 }]);
+    await page.evaluate(() => window.__surfaceFixture.change({ ready: false }));
+    await expect(page.locator('#history')).toBeHidden();
+    expect(await closes()).toHaveLength(popup ? 1 : 0);
+  });
+}
+
+test('settings never reports a lost removal reply as confirmed', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.manage, lostResponse: 'ofca.ui.transition' });
+  await page.locator('#revoke').click();
+  await expect(page.locator('#confirm-title')).toHaveText('Remove browser access to OnlyFans?');
+  await page.locator('#confirm-action').click();
+  await expect(page.locator('#feedback')).toHaveText('We couldn’t confirm the change. Check Settings before trying again.');
+  await expect(page.locator('#site-access')).toHaveText('Not allowed');
+  await expect(page.locator('#revoke')).toBeHidden();
+  expect((await calls(page)).filter(item => item.type === 'ofca.ui.transition'))
+    .toEqual([{ type: 'ofca.ui.transition', mode: 'revoked' }]);
+});
+
+test('settings can remove access left behind while analytics is off', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.manage, mode: 'revoked', historyPermission: true });
+  await expect(page.locator('#mode-label')).toHaveText('Analytics is off');
+  await expect(page.locator('#site-access')).toHaveText('Allowed');
+  await page.locator('#revoke').click();
+  await page.locator('#confirm-action').click();
+  await expect(page.locator('#feedback')).toHaveText('Browser access removed.');
+  await expect(page.locator('#site-access')).toHaveText('Not allowed');
+  await expect(page.locator('#history-status')).toHaveText('Browser access not allowed.');
+});
+
+test('settings identifies and removes a remaining message history permission', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await renderSurfaceState(page, { ...SURFACE_STATES.manage, mode: 'revoked', permissionGranted: false, historyPermission: true });
+  await expect(page.locator('#site-access')).toContainText('Message history permission is still granted.');
+  await expect(page.locator('#history-status')).toHaveText('Site access is required.');
+  await page.getByRole('button', { name: 'Remove browser access' }).click();
+  await expect(page.locator('#confirm-body')).toContainText('site and message history permissions');
+  await page.locator('#confirm-action').click();
+  await expect(page.locator('#feedback')).toHaveText('Browser access removed.');
+  await expect(page.locator('#revoke')).toBeHidden();
+});
+
+test('turning off analytics with no permissions does not claim to remove access', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.manage, phase: 'permission_required', permissionGranted: false });
+  await page.getByRole('button', { name: 'Turn off analytics' }).click();
+  await expect(page.locator('#confirm-title')).toHaveText('Turn off analytics?');
+  await page.locator('#confirm-action').click();
+  await expect(page.locator('#feedback')).toHaveText('Analytics turned off.');
+});
+
+test('the history handoff needs both permissions before it can return', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.connection, historyChoice: 'choice-A', hash: 'history',
+    permissionGranted: false, historyPermission: true, permissionOutcome: 'granted' });
+  await expect(page.locator('#history')).toBeVisible();
+  expect((await calls(page)).some(item => item.type === 'close-window')).toBe(false);
+  await page.locator('#history').click();
+  await expect(page.locator('#history-status')).toHaveText('Browser access allowed.');
+  expect((await calls(page)).filter(item => item.type === 'permission')).toHaveLength(1);
+});
+
+test('settings disconnects the browser without removing site access or deleting data', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.connection, reachable: false });
+  await expect(page.locator('#open-dashboard')).toBeHidden();
+  await expect(page.locator('#manage-desktop-data')).toBeHidden();
+  await page.locator('#forget-companion').click();
+  await expect(page.locator('#confirm-title')).toHaveText('Forget the desktop app?');
+  await page.locator('#confirm-action').click();
+  await expect(page.locator('#feedback')).toHaveText('This browser is disconnected from the desktop app.');
   await expect(page.locator('#delivery-status')).toHaveText('Not connected');
-  await expect(page.locator('#analysis-status')).toHaveText('Not ready');
+  await expect(page.locator('#site-access')).toHaveText('Allowed');
+  expect((await calls(page)).filter(item => ['ofca.ui.transition', 'ofca.ui.delete-local-data'].includes(item.type))).toEqual([]);
+});
+
+for (const granted of [true, false]) {
+  test(`history handoff returns to settings after permission response (granted=${granted})`, async ({ page }) => {
+    await renderSurfaceState(page, { ...SURFACE_STATES.connection, historyChoice: 'choice-A', hash: 'history', permissionGranted: granted });
+    await page.locator('#history').click();
+    await expect(page.locator(granted ? '#history-status' : '#feedback')).toContainText(granted ? 'Browser access allowed.' : 'not allowed');
+    await page.getByRole('link', { name: 'Go to Settings' }).click();
+    await expect(page.locator('#capture')).toBeVisible();
+    await expect(page.locator('#data')).toBeVisible();
+    await expect(page.locator('#history-settings')).toBeHidden();
+    expect((await calls(page)).filter(item => item.type === 'permission')).toHaveLength(1);
+    expect((await calls(page)).some(item => item.type === 'close-window')).toBe(false);
+  });
+}
+
+test('settings reports a live desktop control connection while Full is paused', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.connection_desktop_controlled, mode: 'paused', resume: 'full', transport: 'disconnected' });
+  await expect(page.locator('#delivery-status')).toHaveText('Connected');
+  await expect(page.locator('#analysis-status')).toHaveText('Paused');
+  await expect(page.locator('#brain-status')).toBeEmpty();
+  await expect(page.locator('#open-dashboard')).toBeEnabled();
 });

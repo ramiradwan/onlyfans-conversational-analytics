@@ -336,28 +336,23 @@ export default function SettingsWithVaultView({
           </Box>
 
           <Stack data-visual="settings-content" spacing={3.5} sx={{ minWidth: 0, maxWidth: 840, width: '100%' }}>
-            <Stack spacing={1.25}>
-              <Typography component="h2" variant="subtitle2" sx={{ color: 'text.secondary', px: 0.5 }}>
-                Collection
-              </Typography>
-              <SettingsSurface elevation={0}>
-                <Box id="browser-extension" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
-                  <ReservedSection grow id="settings-browser" size={{ xs: 0, sm: 0 }} title="Browser extension" label="Loading…">
-                    <CompanionPairingControls api={pairingApi} browserApi={browserApi} onboarding={onboardingApi} />
-                  </ReservedSection>
-                </Box>
-                <Box id="message-history" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
-                  <ReservedSection grow id="settings-history" size={{ xs: 0, sm: 0 }} title="Message history" label="Loading…">
-                    <SettingsView key={transport.creatorAccountId}
-                      api={historyApi}
-                      browserApi={browserApi}
-                      desktopApi={onboardingApi}
-                      onStatusLabelChange={setHistorySummary}
-                    />
-                  </ReservedSection>
-                </Box>
-              </SettingsSurface>
-            </Stack>
+            <SettingsSurface elevation={0}>
+              <Box id="browser-extension" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
+                <ReservedSection grow id="settings-browser" size={{ xs: 0, sm: 0 }} title="Browser extension" label="Loading…">
+                  <CompanionPairingControls api={pairingApi} browserApi={browserApi} onboarding={onboardingApi} />
+                </ReservedSection>
+              </Box>
+              <Box id="message-history" data-settings-section tabIndex={-1} sx={sectionAnchorSx}>
+                <ReservedSection grow id="settings-history" size={{ xs: 0, sm: 0 }} title="Message history" label="Loading…">
+                  <SettingsView key={transport.creatorAccountId}
+                    api={historyApi}
+                    browserApi={browserApi}
+                    desktopApi={onboardingApi}
+                    onStatusLabelChange={setHistorySummary}
+                  />
+                </ReservedSection>
+              </Box>
+            </SettingsSurface>
 
             <Stack spacing={1.25}>
               <Typography component="h2" variant="subtitle2" sx={{ color: 'text.secondary', px: 0.5 }}>

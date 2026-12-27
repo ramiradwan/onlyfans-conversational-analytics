@@ -114,6 +114,7 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
       });
     },
   };
+  let permission = true;
   const chromeApi = {
     runtime: { id: 'synthetic', onMessage: event() },
     storage: { local: {
@@ -121,7 +122,8 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
       async set(update) { Object.assign(local, structuredClone(update)); },
       async remove(keys) { for (const key of keys) delete local[key]; },
     }, onChanged: event() },
-    permissions: { onAdded: event(), onRemoved: event(), async contains() { return true; }, async remove() { return true; } },
+    permissions: { onAdded: event(), onRemoved: event(), async contains() { return permission; },
+      async remove() { permission = false; return true; } },
     scripting: {
       async executeScript({ world, files, func, args }) {
         if (!hookContext || !bridgeContext) return [];
@@ -204,6 +206,7 @@ async function harness({ initialMode = 'full', document = true, bridgeFirst = fa
   await restart();
   if (document) await install();
   return { get controller() { return controller; }, window, delivered, posts, messages, scripts, local, restart, install,
+    restorePermission() { permission = true; },
     installBridge,
     invalidateBridge(keepId = false) {
       // The old isolated world still sees window messages after losing its runtime.
@@ -478,6 +481,7 @@ for (const transition of ['revoked', 'off']) {
     await flush(); socket.emit('stopped'); await flush();
     assert.equal(h.hook, undefined);
     assert.deepEqual(h.captureIds(), []);
+    h.restorePermission();
     if (['off', 'revoked'].includes(transition)) await h.controller.setMode('full');
     assert.equal((await h.controller.status()).reload_required, false);
   });

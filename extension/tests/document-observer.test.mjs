@@ -38,6 +38,40 @@ test('attaches to an existing user document without navigation; reads cached sta
   assert.equal(f.observer.snapshot().tabs[0].status.mode, 'full');
   assert.equal(f.calls.some(([type]) => type === 'update'), false);
 });
+test('Preview attachment excludes a frozen or discarded tab even with a cached active report', async () => {
+  const f = fixture();
+  await f.observer.configure('preview');
+  const tab = f.browserTabs.get(7);
+  const update = change => f.api.tabs.onUpdated.emit(7, change, Object.assign(tab, change));
+  assert.equal(f.observer.snapshot().attached, true);
+  const calls = f.calls.length;
+  update({ frozen: true });
+  const frozen = f.observer.snapshot();
+  assert.equal(frozen.tabs[0].status.active, true);
+  assert.equal(frozen.attached, false);
+  assert.equal(f.calls.length, calls);
+  update({ frozen: false });
+  await f.observer.drain();
+  assert.equal(f.observer.snapshot().attached, true);
+  update({ discarded: true });
+  const discarded = f.observer.snapshot();
+  assert.equal(discarded.tabs[0].status.active, true);
+  assert.equal(discarded.attached, false);
+  assert.equal(f.scans(), 1);
+});
+
+test('a second active Preview tab keeps attachment available while the first is frozen', async () => {
+  const f = fixture();
+  f.browserTabs.set(8, { ...f.browserTabs.get(7), id: 8 });
+  await f.observer.configure('preview');
+  for (const [id, attached] of [[7, true], [8, false]]) {
+    const tab = f.browserTabs.get(id);
+    tab.frozen = true;
+    f.api.tabs.onUpdated.emit(id, { frozen: true }, tab);
+    assert.equal(f.observer.snapshot().attached, attached);
+  }
+});
+
 test('same-document status proof repairs navigation without complete and rejects another sender', async () => {
   const f = fixture(); f.observer.start(); await f.observer.configure('full');
   const sender = { id: 'fixture', frameId: 0, tab: { id: 7 }, url: 'https://onlyfans.com/my/profile',

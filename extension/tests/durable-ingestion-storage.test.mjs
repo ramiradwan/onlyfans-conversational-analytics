@@ -134,7 +134,7 @@ for (const variant of [
         indexedDb,
         chromeApi: { storage: {
           local: { async get() { return {}; }, async remove() {} },
-          session: { async clear() {} },
+          session: { async clear() {}, async get() { return {}; } },
         } },
       });
       assert.deepEqual(result, { deleted_databases: 1 });

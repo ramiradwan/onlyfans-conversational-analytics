@@ -509,8 +509,9 @@ def test_a_self_consistent_package_still_has_to_pass_the_audit(
     """
 
     entries = _store_entries(packaged_release["bytes"])
+    # Break the audited Preview control without depending on its display copy.
     workspace = entries["setup.html"].replace(
-        b"Observed in this browser", b"Observed in this browsel", 1
+        b'id="messages-count"', b'id="messages-total"', 1
     )
     assert workspace != entries["setup.html"]
     entries["setup.html"] = workspace

@@ -472,7 +472,10 @@ export class DocumentObserverCoordinator {
 
   snapshot() {
     const tabs = [...this.tabs.values()];
-    return { tabs, drops: { ...this.dropTotals }, drop_sources: Object.fromEntries(this.dropDocuments), attached: tabs.some((tab) => tab.status?.active === true && tab.status.mode === this.mode),
+    // Lifecycle updates can leave the last active report cached while a tab cannot run.
+    const attached = tabs.some(tab => !tab.frozen && !tab.discarded
+      && tab.status?.active === true && tab.status.mode === this.mode);
+    return { tabs, drops: { ...this.dropTotals }, drop_sources: Object.fromEntries(this.dropDocuments), attached,
       helper: this.helper?.closed ? 'closed' as const : this.helper?.tab_id != null ? 'open' as const : 'none' as const };
   }
 }

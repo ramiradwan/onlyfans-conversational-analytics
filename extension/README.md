@@ -8,7 +8,7 @@ Conversation Analytics is a Chromium MV3 extension for creator-visible OnlyFans 
 
 - Collection is off until the user enables it and grants access to OnlyFans.
 - Preview mode records aggregate activity observations without storing message text or platform identifiers.
-- The persistent setup tab shows rolling seven-day metrics labelled “Observed in this browser.”
+- Preview shows the last seven UTC days for the most recent creator account. It counts messages that loaded in this browser and flags partial counts.
 - Preview can be paused and resumed in the extension. The desktop dashboard controls Full analytics while connected. The workspace offers Full pause and resume only after the worker confirms the desktop is offline. Extension data and optional permissions can be deleted in extension settings.
 - The preview remains functional when the optional local analytics service is not installed.
 

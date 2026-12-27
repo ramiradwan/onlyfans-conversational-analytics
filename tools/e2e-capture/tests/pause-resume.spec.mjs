@@ -233,8 +233,9 @@ test('soft pause survives worker replacement and resumes the existing socket wit
       summary: () => readBrainSummary(context), platform, context, brain, failureContext: 'capture',
     });
     await capture('pause');
-    await expect(controls.locator('#mode-label'), 'wait for paused Full after pause')
-      .toHaveText('Analytics paused', { timeout: 8_000 });
+    await expect(controls.locator('#desktop-entry-title'), 'wait for paused Full after pause')
+      .toHaveText('Full analytics is paused', { timeout: 8_000 });
+    await expect(controls.locator('#desktop-control-note')).toHaveText('Resume in the desktop app.');
     await expect(controls.locator('#resume-full')).toBeHidden();
     expect(await setupConsent(controls, 'read paused consent')).toEqual({ mode: 'paused', reload: false });
     platform.sendPauseProbe('paused-probe');
@@ -248,8 +249,8 @@ test('soft pause survives worker replacement and resumes the existing socket wit
     controls = await openSetup(context, id, errors);
     await expect(controls.locator('main'), 'wait for setup after worker replacement')
       .toHaveAttribute('data-ready', 'true', { timeout: 8_000 });
-    await expect(controls.locator('#mode-label'), 'wait for paused Full after worker replacement')
-      .toHaveText('Analytics paused', { timeout: 8_000 });
+    await expect(controls.locator('#desktop-entry-title'), 'wait for paused Full after worker replacement')
+      .toHaveText('Full analytics is paused', { timeout: 8_000 });
     await expect(controls.locator('#resume-full')).toBeHidden();
     expect(await setupConsent(controls, 'read paused consent after worker replacement'))
       .toEqual({ mode: 'paused', reload: false });
@@ -258,6 +259,8 @@ test('soft pause survives worker replacement and resumes the existing socket wit
       const ready = await desktopOwnsControl(controls);
       return ready && (await readBrainSummary(context)).browser?.capture === 'paused';
     }, { timeout: 30_000, message: 'wait for replacement paused browser control admission' }).toBe(true);
+    await expect(controls.locator('#desktop-control-note')).toBeVisible();
+    await expect(controls.locator('#desktop-control-note')).toHaveText('Resume in the desktop app.');
     await capture('resume');
     await expect.poll(() => setupConsent(controls, 'read resumed consent'),
       { timeout: 8_000, message: 'wait for Full consent after resume' })
