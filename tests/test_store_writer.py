@@ -161,7 +161,7 @@ def test_saves_wait_for_the_removal_and_keep_their_order(program, removal, asked
         commit_fixture_snapshot(extension, session, hello)
         monkeypatch.setattr(transport_manager, "send_agent", noted)
         answer = removal.start(impatient=True)
-        for seq in (11, 12):
+        for seq in (1, 2):
             extension.send_json(save(seq, session, hello))
         asked("ingest_delta")
         assert answers(program)
@@ -170,7 +170,7 @@ def test_saves_wait_for_the_removal_and_keep_their_order(program, removal, asked
         frames = [extension.receive_json() for _ in range(2)]
         assert answer.result(TEST_WAIT_SECONDS).status_code == 200
     assert [frame["type"] for frame in frames] == ["ingest.ack"] * 2
-    assert told == [(11, True), (12, True)]
+    assert told == [(1, True), (2, True)]
     assert not message_exists("removed")
 
 
@@ -190,7 +190,7 @@ def test_saves_go_on_while_a_removal_is_cleaned_up(program, monkeypatch):
         answer = program.pool.submit(post_command, program.client, REMOVE, csrf=creator_csrf())
         try:
             assert cleaning.wait(TEST_WAIT_SECONDS)
-            extension.send_json(save(11, session, hello))
+            extension.send_json(save(1, session, hello))
             assert extension.receive_json()["type"] == "ingest.ack"
             assert not answer.done()
         finally:
@@ -206,7 +206,7 @@ def test_a_save_whose_connection_was_replaced_while_it_waited_is_refused(program
         with program.client.websocket_connect(AGENT) as second:
             second.send_json(hello)
             asked("_admit_agent", 2)
-            first.send_json(save(11, session, hello))
+            first.send_json(save(1, session, hello))
             asked("ingest_delta")
             assert not answer.done()
             removal.release()
@@ -215,7 +215,7 @@ def test_a_save_whose_connection_was_replaced_while_it_waited_is_refused(program
             assert (refused["payload"]["code"], refused["payload"]["retryable"]) == ("stale_fence", False)
             assert second.receive_json()["type"] == "agent.session"
         assert answer.result(TEST_WAIT_SECONDS).status_code == 200
-    assert not message_exists("saved-11")
+    assert not message_exists("saved-1")
 
 
 @pytest.mark.parametrize("kind", REPORTS)
@@ -317,12 +317,13 @@ def test_a_save_that_outlives_its_connection_reaches_the_list(program, monkeypat
         return ingest(lease, payload)
 
     async def exercise():
-        extension, hello = Connection(), fixture("agent.hello")
+        extension = Connection()
         serving = asyncio.create_task(transport_ws._agent_socket(extension))
         extension.send_json(hello)
         session = await extension.receive_json()
         assert session["type"] == "agent.session"
-        extension.send_json(save(11, session, hello))
+        assert session["payload"]["resume_action"] == "resume"
+        extension.send_json(save(1, session, hello))
         assert await asyncio.to_thread(committing.wait, TEST_WAIT_SECONDS)
         extension.left = True
         released.set()
@@ -335,7 +336,7 @@ def test_a_save_that_outlives_its_connection_reaches_the_list(program, monkeypat
         commit_fixture_snapshot(extension, session, hello)
     monkeypatch.setattr(transport_manager, "ingest_delta", held)
     program.client.portal.call(exercise)
-    assert message_exists("saved-11")
+    assert message_exists("saved-1")
 
 
 @pytest.mark.parametrize("outcome", ["cancelled", "failed"])
