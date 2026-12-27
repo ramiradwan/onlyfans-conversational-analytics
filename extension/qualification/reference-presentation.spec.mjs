@@ -490,7 +490,12 @@ for (const [width, scale, theme] of backgroundTabLayoutCases) {
     await expect(note).toHaveText('Keep the OnlyFans tab open.');
     await expect(badge).toHaveText('Preview');
     await expect(action).toHaveCSS('text-align', 'start');
-    expect((await box('#journey-primary')).x).toBe((await box('#pause')).x);
+    const primary = await box('#journey-primary');
+    const pause = await box('#pause');
+    const heading = await box('#journey-title');
+    expect(primary.y).toBeGreaterThanOrEqual(pause.y + pause.height);
+    if (pause.y < heading.y + heading.height) expect(pause.x).toBeGreaterThanOrEqual(heading.x + heading.width);
+    else expect(primary.x).toBe(pause.x);
     const iconOffset = await note.evaluate((row) => {
       const [icon, copy] = row.children;
       const iconBox = icon.getBoundingClientRect();
@@ -521,7 +526,8 @@ for (const [width, scale, theme] of backgroundTabLayoutCases) {
     const badgeAfter = await box('#journey-badge');
     const delta = badgeAfter.height - badgeBefore.height;
     if (width > 390 || scale === 16) expect(delta).toBe(0);
-    expect([await box('#journey-primary'), await box('#preview-metrics')]).toEqual(before.map(({ y, ...rect }) => ({ ...rect, y: y + delta })));
+    expect(await box('#journey-primary')).toEqual(before[0]);
+    expect(await box('#preview-metrics')).toEqual({ ...before[1], y: before[1].y + delta });
     const closed = await box('#reopen-background-tab');
     expect((await box('.background-tab-row')).height).toBe(closed.height);
     expect(closed.y).toBe(open.y + delta);

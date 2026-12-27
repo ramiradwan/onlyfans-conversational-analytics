@@ -51,10 +51,10 @@ export function assertBackgroundTabLayout(open, closed, width, size) {
   const rowDelta = closed.boxes.row.height - open.boxes.row.height;
   const cardDelta = badgeDelta + rowDelta;
   const narrow = width <= 390 && size === 32;
-  for (const key of ['header', 'settings', 'icon', 'title']) {
+  for (const key of ['header', 'settings', 'icon', 'title', 'pause', 'primary']) {
     assert.deepEqual(closed.boxes[key], open.boxes[key], key);
   }
-  for (const key of ['body', 'metrics', 'pause', 'primary', 'row']) {
+  for (const key of ['body', 'metrics', 'row']) {
     const { x, y, width, height } = open.boxes[key];
     assert.deepEqual(closed.boxes[key], { x, y: y + badgeDelta, width, height: height + (key === 'row' ? rowDelta : 0) }, key);
   }

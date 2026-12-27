@@ -6,6 +6,7 @@ import {
   hasModeAccess, manualPairingAction, canControlCapture, desktopOwnsCapture, connectionLabel, helperClosed,
   isPreview, type Journey,
 } from './presentation.mts';
+import { hasPreviewActivity } from './setup-requirement.mts';
 import { previewDays } from './preview-counts.mts';
 import type { LaunchState } from './desktop-launch.mts';
 import type { SetupWorkspace } from './setup-choice.mts';
@@ -163,7 +164,7 @@ function renderPreview(model: ReadyModel, task: SetupTask) {
   const summary = status.preview;
   const paused = status.consent.mode === 'paused';
   const closed = !paused && helperClosed(status);
-  const activity = summary?.message_observations > 0 || summary?.chat_observations > 0;
+  const activity = paused ? hasPreviewActivity(status) : task.previewValue;
   const inactive = status.observer?.attachment !== 'ready' || status.reload_required || status.phase !== 'preview';
   const badge = paused ? 'Paused' : closed ? 'OnlyFans tab closed' : inactive ? 'Not counting' : activity ? 'Preview' : '';
   text('journey-title', activity ? 'Last 7 days' : 'Preview');

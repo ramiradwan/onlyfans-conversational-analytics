@@ -62,8 +62,6 @@
       </div>
       <dl class="connection-grid">
         <div><dt>Connection</dt><dd class="options-state"><span id="delivery-status"></span><span class="reserved-empty" aria-hidden="true">Can’t check the connection right now.</span></dd></div>
-        <div><dt>Full activation</dt><dd class="options-state"><span id="activation-status"></span><span class="reserved-empty" aria-hidden="true">Needs attention</span></dd></div>
-        <div><dt>Analysis</dt><dd class="options-state"><span id="analysis-status"></span><span class="reserved-empty" aria-hidden="true">Waiting for activation</span></dd></div>
       </dl>
       <div class="settings-row" id="history-row">
         <div><h3 id="history-title" tabindex="-1">Message history</h3><p class="options-state"><span id="history-status"></span><span class="reserved-empty" aria-hidden="true">Browser access not allowed.</span></p></div>
@@ -75,7 +73,10 @@
         <button id="forget-companion" class="text-button hidden">Forget the desktop app</button>
       </div>
       <dialog id="connection-details-dialog" aria-labelledby="connection-details-title" aria-describedby="capture-health"><h2 id="connection-details-title">Connection details</h2>
-        <dl class="connection-grid"><div><dt>Updates waiting to send</dt><dd class="options-state"><span id="pending-count">Unknown</span><span class="reserved-empty" aria-hidden="true">9,007,199,254,740,991</span></dd></div></dl>
+        <dl class="connection-grid">
+        <div><dt>Full activation</dt><dd class="options-state"><span id="activation-status"></span><span class="reserved-empty" aria-hidden="true">Needs attention</span></dd></div>
+        <div><dt>Analysis</dt><dd class="options-state"><span id="analysis-status"></span><span class="reserved-empty" aria-hidden="true">Waiting for activation</span></dd></div>
+        <div><dt>Updates waiting to send</dt><dd class="options-state"><span id="pending-count">Unknown</span><span class="reserved-empty" aria-hidden="true">9,007,199,254,740,991</span></dd></div></dl>
         <p class="fine-print options-state"><span id="capture-health"></span><span class="reserved-empty" aria-hidden="true">Full analytics could not start. Open the desktop app.</span><span class="reserved-empty" aria-hidden="true">9,007,199,254,740,991 updates could not be recorded.</span><span class="reserved-empty storage-warning" aria-hidden="true">Your data is still saved here, but this version can’t read it. Use a new browser profile to continue.</span></p>
         <p class="fine-print options-state"><span id="history-health"></span><span class="reserved-empty" aria-hidden="true">Your browser paused the creator site. Open the tab to continue.</span><span class="reserved-empty" aria-hidden="true">Message history needs attention in the desktop app.</span></p>
         <form method="dialog">

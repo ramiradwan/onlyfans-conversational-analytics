@@ -4,6 +4,10 @@ import type { SurfaceModel } from './surface-client.mts';
 
 export type SetupView = 'desktop' | 'start' | 'consent' | 'access' | 'journey';
 
+export function hasPreviewActivity(status: SurfaceModel['status']) {
+  return Boolean(status && (status.preview?.message_observations > 0 || status.preview?.chat_observations > 0));
+}
+
 /** Group status changes that describe the same visible setup requirement. */
 export function setupRequirement({ model, view, selected, journey }: {
   model: SurfaceModel; view: SetupView; selected: ActiveMode | null; journey: Journey;
@@ -33,7 +37,9 @@ export function setupRequirement({ model, view, selected, journey }: {
       return 'analysis';
     case 'activation_active': return 'analysis';
     case 'full_ready': return 'analytics-ready';
-    case 'preview_available': return 'preview';
+    // Opening conversations and reading the first results have different actions.
+    // Once results exist, further count changes stay in the same view.
+    case 'preview_available': return hasPreviewActivity(status) ? 'preview-results' : 'preview-start';
     case 'paused': return 'paused';
     case 'analytics_off': return 'analytics-off';
   }

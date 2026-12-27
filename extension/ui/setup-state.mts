@@ -82,8 +82,7 @@ export function setupTask(model: ReadyModel, workspace: SetupWorkspace, review: 
     access: 'access-title', journey: 'journey-title' }[view];
   const validationFailed = view === 'consent' && legal.flow.stage !== 'mode_selection'
     && review.validation?.transactionId === legal.flow.transaction_id && review.validation.phase === 'failed';
-  const previewValue = journey.id === 'preview_available' && view === 'journey'
-    && (status.preview?.message_observations > 0 || status.preview?.chat_observations > 0);
+  const previewValue = requirement === 'preview-results';
   return { view, task, heading, requirement, reviewMode, journey, fullWorkspace, browserAccessReady,
     validationFailed, previewValue };
 }

@@ -553,7 +553,6 @@ body[data-surface="options"] footer .options-state > a { grid-area: 1 / 1; }
 .reserved-notice #loading { margin: 0; }
 body[data-surface="options"] header { margin-bottom: 0; }
 body[data-surface="options"] .reserved-notice { margin-bottom: 4px; }
-main[data-connection-details="false"] [data-reserved-region="options-connection"],
 main:not([data-permission-handoff="true"]) #history-settings { display: none; }
 .desktop-action { display: grid; align-items: center; justify-items: end; max-width: 100%; }
 .desktop-action > * { grid-area: 1 / 1; }
@@ -716,11 +715,23 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 #journey-card[data-composition="value"] :is(#journey-icon, #journey-title) { margin: 0; }
 #journey-card[data-composition="value"] #journey-badge { margin: 12px 0 0; }
 #journey-card[data-composition="value"] #journey-body { margin: 12px 0 0; }
+#journey-card[data-composition="value"] #pause { grid-row: 2; }
+#journey-card[data-composition="value"] .journey-actions { grid-row: 3; }
+#journey-card:has(#preview-summary:not(.hidden)) .background-tab-row { order: 2; }
 #journey-card:has(#preview-summary:not(.hidden)) #journey-body {
-  grid-row: 4; font-size: var(--dipsy-static-label-size); color: var(--dipsy-color-text-secondary);
+  order: 1; font-size: var(--dipsy-static-label-size); color: var(--dipsy-color-text-secondary);
 }
 .onboarding-workspace #pause { width: fit-content; max-width: 100%; margin-top: 16px; }
 #journey-card[data-composition="value"] .journey-actions { margin-top: 8px; }
+@container onboarding-layout (min-width: 22rem) {
+  .onboarding-workspace #journey-card[data-composition="value"]:has(#pause:not(.hidden)) {
+    grid-template-columns: 40px minmax(0, 1fr) max-content;
+  }
+  #journey-card[data-composition="value"] #pause {
+    grid-area: 1 / 3; justify-self: end; margin-top: 0;
+  }
+  #journey-card[data-composition="value"]:has(#pause:not(.hidden)) .journey-actions { grid-row: 2; }
+}
 #open-creator { margin-top: 16px; }
 .onboarding-workspace #preview-metrics { border: 0; box-shadow: none; }
 #preview-summary dl {

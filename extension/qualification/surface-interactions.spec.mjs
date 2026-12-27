@@ -21,6 +21,28 @@ test('the reauthorization fixture returns to review for the paused mode', async 
   await expect(page.locator('#enable-preview')).toBeDisabled();
 });
 
+for (const width of [320, 390, 1440]) {
+  test(`Preview keeps Pause and Full setup in place as results arrive at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    const counts = n => ({ message_observations: n, chat_observations: n, inbound_observations: n, outbound_observations: 0 });
+    await renderSurfaceState(page, { ...SURFACE_STATES.preview, preview: counts(0) });
+    const actions = () => page.locator('#pause, #journey-primary').evaluateAll(nodes => nodes.map(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height };
+    }));
+    await expect(page.locator('#open-creator')).toBeVisible();
+    await expect(page.locator('main')).toHaveAttribute('data-requirement', 'preview-start');
+    const before = await actions();
+    for (const n of [1, 99999, Number.MAX_SAFE_INTEGER]) {
+      await page.evaluate(preview => window.__surfaceFixture.change({ preview }), counts(n));
+      await expect(page.locator('#messages-count')).toHaveText(n === Number.MAX_SAFE_INTEGER ? '10M+' : n.toLocaleString('en-US'));
+      await expect(page.locator('main')).toHaveAttribute('data-requirement', 'preview-results');
+      await expect(page.locator('#open-creator')).toBeHidden();
+      expect(await actions()).toEqual(before);
+    }
+  });
+}
+
 test('Preview keeps its status and Full review action visible in the reserved frames', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.preview);
   await expect(page.locator('#journey-title')).toBeVisible();
@@ -1349,9 +1371,8 @@ for (const width of [1280, 390, 320]) {
       await page.evaluate(() => window.__releaseInitialRequest());
       await rendering;
       await expect(page.locator('#loading')).toBeHidden();
-      // Preview has no desktop connection card. Its data card fills the second loading slot.
       expect(before).toHaveLength(3);
-      expect(await frameTops()).toEqual(state === 'manage' ? before.slice(0, 2) : before);
+      expect(await frameTops()).toEqual(before);
     });
   }
 }

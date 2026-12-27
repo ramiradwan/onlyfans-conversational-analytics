@@ -69,7 +69,7 @@ test('paused Full reports the desktop connection independently of activation and
   }
   m.status.consent.resume_mode = 'preview';
   assert.deepEqual(presentation.readinessLabels(m), {
-    connection: 'Not in use', activation: 'Not in use', analysis: 'Not in use',
+    connection: 'Not connected', activation: 'Not checked', analysis: 'Not in use',
   });
 });
 
