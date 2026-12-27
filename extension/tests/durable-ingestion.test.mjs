@@ -240,14 +240,19 @@ test('resume restarts a lost upload before newer deltas can overtake its snapsho
 test('resume finishes an interrupted build at its original sequence before replay', async () => {
   const h = await harness();
   await h.outbox.enqueue(chat());
-  const building = await h.outbox.createSnapshot();
   await h.outbox.enqueue(message);
+  const building = await h.outbox.createSnapshot();
+  const changed = { ...message, message: { ...message.message, text: 'Changed' } };
+  await h.outbox.enqueue(changed);
+  await h.outbox.enqueue(changed);
   await connect(h);
   const sent = h.sockets[0].sent.map(JSON.parse).slice(1);
   assert.deepEqual(sent.map(({ payload }) => payload.frame_kind), ['begin']);
   assert.equal(sent[0].payload.snapshot_id, building.snapshot_id);
-  assert.equal(sent[0].payload.through_seq, 1);
+  assert.equal(sent[0].payload.through_seq, 2);
   assert.equal((await h.outbox.currentSnapshotManifest()).state, 'ready');
+  assert.deepEqual((await h.outbox.snapshotChunkFrame(1)).records, [{ tombstone: false, message: message.message }]);
+  assert.deepEqual((await h.outbox.entries()).filter(e => e.source_seq > building.through_seq).map(e => e.change), [changed]);
 });
 
 test('resume skips an upload already covered by the server checkpoint', async () => {

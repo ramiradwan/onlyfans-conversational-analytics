@@ -117,6 +117,9 @@ def decide_message_update(existing: dict[str, Any] | None, incoming: dict[str, A
         return "replace", {"message_id": message_id, "chat_id": existing["chat_id"], "tombstone": True}
     if material_equal(existing, incoming):
         return "noop", clone(existing)
+    identity = ("chat_id", "sender_platform_user_id", "sent_at", "direction")
+    if incoming["text"] != existing["text"] and all(existing[k] == incoming[k] for k in identity):
+        return "replace", incoming
     raise ModelError(f"Message {message_id} has conflicting immutable material")
 
 

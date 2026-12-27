@@ -56,10 +56,20 @@ test('enrichment is order independent, conflicts persist and opaque IDs cannot c
   assert.deepEqual(conflict.observation.reply, ['conflict']);
   assert.equal(conflict.observation.is_from_queue, 'conflict');
   assert.equal(mergeMessage(conflict, first).action, 'noop');
-  assert.throws(() => mergeMessage(joined, { ...second, text: 'different' }), /immutable/);
+  const different = { ...second, text: 'different' };
+  assert.deepEqual(mergeMessage(joined, different), { action: 'replace', value: different });
   const removed = mergeMessage(joined, { message_id: 'source', tombstone: true }).value;
   assert.equal(Object.hasOwn(removed, 'observation'), false);
   assert.throws(() => mergeMessage(removed, second), /resurrected/);
+});
+
+test('a change timestamp alone enriches the observation once and never selects a wording', () => {
+  const first = withEvidence(rich);
+  const second = withEvidence({ ...rich, changed_at: '2026-01-02T03:04:06.000Z' });
+  const result = mergeMessage(first, second);
+  assert.equal(result.action, 'replace');
+  assert.deepEqual(result.value, withEvidence({ ...rich, changed_at: 'conflict' }));
+  assert.equal(mergeMessage(result.value, second).action, 'noop');
 });
 
 for (const [label, Outbox] of [['packaged', DurableIngestOutbox], ['authoring', AuthoringOutbox]]) {
