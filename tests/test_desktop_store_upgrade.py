@@ -362,9 +362,12 @@ def test_closed_reading_keeps_its_proof_and_finds_an_unlisted_chat_before_admiss
     assert version(root, CANONICAL) == 42
     with history.database.read() as db:
         assert not reading(db, account).complete
+        applied_at, = db.execute("SELECT applied_at FROM schema_migrations WHERE version=42").fetchone()
+        assert db.execute("SELECT updated_at FROM account_coverage_heads WHERE creator_account_id=?",
+                          (account,)).fetchone()[0] == applied_at
         assert [tuple(row) for row in db.execute(
-            "SELECT work_kind,conversation_id FROM projection_work WHERE canonical_revision>?", (before,)
-        )] == [("coverage", "omitted")]
+            "SELECT work_kind,conversation_id,created_at FROM projection_work WHERE canonical_revision>?", (before,)
+        )] == [("coverage", "omitted", applied_at)]
         assert [tuple(row) for row in db.execute(
             "SELECT scope,scope_key FROM canonical_change_record WHERE revision>?", (before,)
         )] == [("conversation", "omitted")]

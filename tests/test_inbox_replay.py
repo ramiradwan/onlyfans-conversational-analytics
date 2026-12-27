@@ -498,14 +498,15 @@ if phase.startswith("commit-"):
     if phase == "commit-after" and result.status == "accepted":
         halt()
 elif phase.startswith("migration-"):
-    original = _TrackedConnection.executescript
-    def trace(self, script):
+    from app.persistence.migrations import MigrationRunner
+    original = MigrationRunner._apply
+    def trace(connection, migration):
         def observe(query):
             if phase[10:] in ' '.join(query.split()):
                 halt()
-        self.set_trace_callback(observe)
-        return original(self, script)
-    _TrackedConnection.executescript = trace
+        connection.set_trace_callback(observe)
+        return original(connection, migration)
+    MigrationRunner._apply = staticmethod(trace)
     ProjectionRepository.open_database(root / 'inbox.sqlite3')
     if phase == 'migration-done':
         halt()

@@ -45,10 +45,10 @@ SELECT h.creator_account_id,g.generation_id,a.chat_id
 INSERT INTO coverage_members(creator_account_id,generation_id,conversation_id)
 SELECT creator_account_id,generation_id,chat_id FROM missing_members;
 UPDATE account_coverage_heads SET coverage_revision=coverage_revision+1,
-       updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+       updated_at=:applied_at
 WHERE creator_account_id IN (SELECT creator_account_id FROM missing_members);
 INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,conversation_id,created_at)
-SELECT creator_account_id,h.canonical_revision+1,'coverage',m.chat_id,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+SELECT creator_account_id,h.canonical_revision+1,'coverage',m.chat_id,:applied_at
   FROM missing_members m JOIN account_heads h USING(creator_account_id);
 DROP TABLE missing_members;
 
