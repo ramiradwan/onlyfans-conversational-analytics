@@ -596,10 +596,12 @@ async def build_analytics_update(
     creator_account_id: str,
     start_date: datetime | None,
     end_date: datetime | None,
+    runtime: AnalyticsRuntime | None = None,
     *,
     source: CanonicalReadModelSource | None = None,
 ) -> AnalyticsUpdate:
-    runtime = analytics_runtime() if source is None else analytics_runtime(source)
+    if runtime is None:
+        runtime = analytics_runtime() if source is None else analytics_runtime(source)
     try:
         return await _analytics_update(runtime, creator_account_id, start_date, end_date, source)
     except ProjectionUnavailable as error:
@@ -617,6 +619,8 @@ async def _analytics_update(runtime, creator_account_id, start_date, end_date, s
         summary=True)
     if result is not None:
         return result
+    if runtime.pipeline.message_analysis is not None:
+        raise ProjectionUnavailable(availability="building")
     projection = await active_projection(creator_account_id, source=source)
     result = _analytics_update_from_projection(projection, start_date, end_date)
     first = projection.creator_metrics.active_from

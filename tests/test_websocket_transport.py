@@ -2016,7 +2016,7 @@ def test_only_changed_heads_need_a_session_check(monkeypatch, reader, source):
         read_snapshot=nullcontext, deletion_pending_in=lambda *_: False)))
     monkeypatch.setattr(transport_ws, "connection_runtime_policy", policy)
     monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
-    monkeypatch.setattr(dependencies, "require_analytics_account", lambda _: None)
+    monkeypatch.setattr(dependencies, "require_analytics_account", lambda _, **options: None)
     monkeypatch.setattr(source, sample)
     transport_ws._guard_pairing_reader(socket, binding)
     read = getattr(socket.state, reader)
@@ -2065,11 +2065,11 @@ def rows(monkeypatch):
         read_snapshot=nullcontext, deletion_pending_in=lambda *_: False)))
     monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=actor))
     monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
-    monkeypatch.setattr(dependencies, "require_analytics_account", lambda _: None)
+    monkeypatch.setattr(dependencies, "require_analytics_account", lambda _, **options: None)
     monkeypatch.setattr("app.analytics.publication_events.publication_heads",
         lambda *args, **options: dict(metrics="of a projection", findings=world.findings))
     transport_ws._guard_pairing_reader(socket, binding)
-    world.read, world.state = socket.state.publication_reader, socket.state
+    world.read, world.state, world.pipeline = socket.state.publication_reader, socket.state, scheduler.pipeline
     return world
 
 
@@ -2129,6 +2129,48 @@ def test_a_count_names_the_removals_that_it_reflects(rows):
     rows.counting = removed_while_counting
     rows.clock += 1
     assert rows.read(known)["counting"]["removals"] == rows.removals - 1 > 1
+
+
+@pytest.mark.asyncio
+async def test_summary_catch_up_reaches_a_waiting_page_during_report_cleanup(rows, tmp_path, monkeypatch):
+    from app.analytics.database import ProjectionsDatabase
+    from app.api import dependencies
+    from fastapi import HTTPException
+
+    def check(account, *, scoped=False):
+        if not scoped:
+            raise HTTPException(503)
+
+    monkeypatch.setattr(dependencies, "require_analytics_account", check)
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    db = ProjectionsDatabase(tmp_path / "analytics.sqlite3")
+    events = []
+    socket = RecordingWebSocket("analytics", events)
+    socket.state = rows.state
+    socket.state.publication_path = db.path
+    binding = await manager.bind_bridge(socket, principal_id="reader", creator_account_id=DEV_ACCOUNT_ID,
+        bridge_session_id=uuid4(), capabilities=["bridge.lifetime", "startup.ready", "analytics.heads"])
+    binding.marker = "boot.scope"
+    rows.answering = False
+
+    def frames():
+        return [event["payload"] for _, _, event in events if event["type"] == "system.state"]
+
+    try:
+        await manager.watch_startup(binding, unchanging(inbox="starting", findings="starting", analytics="ready"))
+        await wait_for_test_state(frames)
+        assert frames()[-1]["publications"] == {"findings": "1"}
+        rows.answering = True
+        rows.clock += 1
+        db.wake_observers()
+        await wait_for_test_state(lambda: len(frames()) == 2)
+        assert frames()[-1]["publications"] == {"metrics": "10100", "findings": "1"}
+        assert frames()[-1]["startup"]["findings"] == "starting"
+        # A change of reader must not expose a generation under the row-only check.
+        rows.pipeline.message_analysis = None
+        assert rows.read(rows_only=True) is None
+    finally:
+        await manager.disconnect_bridge(binding.connection_id)
 
 
 @pytest.mark.asyncio

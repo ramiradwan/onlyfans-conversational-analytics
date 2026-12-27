@@ -12,6 +12,7 @@
 - Amended: 2026-12-19 (order derived messages by stable source coordinates).
 - Amended: 2026-12-24 (remove an unusable inbox or analytics file once its replacement is open).
 - Amended: 2026-12-24 (analysis rows without activation, ADR 0061).
+- Amended: 2026-12-27 (Summary during cleanup, ADR 0061).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -225,6 +226,10 @@ This removes suffix changes to graph records and prefix scans on point reads. Co
 ### 2026-12-24 Analysis rows without activation
 
 ADR 0061 adds a row per analyzed message to the analytics store, with sums that change with each row. These rows follow the canonical revisions. They have no generation, publication epoch or witness, and a reader compares positions instead. The rules for generations stay in force until their last reader has moved to the rows. The step that removes the generations replaces the section on analytics projection activation.
+
+### 2026-12-27 Summary during cleanup
+
+After a removal commits, the Summary may answer from current analysis rows while cleanup continues in other stores. [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) defines the checks. The rules for generations, saved data, questions, findings and deletion acknowledgements stay in force.
 
 ## Consequences
 

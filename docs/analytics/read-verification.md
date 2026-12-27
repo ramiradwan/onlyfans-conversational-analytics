@@ -38,7 +38,9 @@ A page that advertises `bridge.heartbeat` learns in `bridge.session` at which in
 
 `retrying` beside an `unavailable` analysis state says that the program tries again by itself. A refused read says the same with `Retry-After`. Without it, only a restart of the program can help.
 
-A raised deletion fence of the analysis, a storage failure or a closing scheduler is reported without waiting for running checks. The scheduler owns their workers, takes no request slot for them and waits for them when it closes. A deletion changes the number of removals, so every connection sends a state for it, also when the deletion is already over. A deletion's inbox replay does not hold the analysis state.
+After a deletion or expiry commits, the Summary can answer from current analysis rows even while the saved report waits for cleanup. If the rows lag, the read still waits at most one second. A page that had to wait for a new marker receives it when the rows catch up. The saved report keeps its separate readiness check.
+
+A deletion fence for a generation, a storage failure or a closing scheduler is reported without waiting for running checks. The scheduler owns their workers, takes no request slot for them and waits for them when it closes. A deletion changes the number of removals, so every connection sends a state for it, also when the deletion is already over. A deletion's inbox replay does not hold the analysis state.
 
 The state of the saved report is separate from both. It waits for the open store and for unfinished removals, never for a build or for these checks. The names in a state reach back over at most 64 removals and 100 conversations, and not beyond a removal whose conversations are unknown. When a state brings a new number and its names do not reach back to the number that the page knew, the page withdraws all results that can hold a removed message, also the Summary and open questions. The [report contract](../adr/0057-optional-local-nlp-contracts.md#2026-12-23-one-fans-subjects-during-removals) describes what a client may keep.
 

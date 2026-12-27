@@ -1986,8 +1986,10 @@ class InMemoryTransportManager:
             known = (None, None) if repair or removals != state.removals else last_heads
             force, repair, removals = repair, False, state.removals
             heads, delays = None, []
-            if reader and state.findings == "ready":
-                heads = await asyncio.to_thread(reader, known[0])
+            if reader and (state.findings == "ready" or state.analytics == "ready"):
+                # The Summary may catch up before the saved report can be read.
+                read = reader if state.findings == "ready" else partial(reader, rows_only=True)
+                heads = await asyncio.to_thread(read, known[0])
                 delays += [page.publication_delay, page.publication_wait]
             if binding.model:
                 cut = binding.model, *page.model_stage()

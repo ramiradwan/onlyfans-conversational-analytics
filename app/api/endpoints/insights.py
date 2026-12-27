@@ -25,6 +25,7 @@ from app.api.dependencies import (
     account_bound_to_session,
     get_analytics_account_session,
     get_scoped_analytics_session,
+    require_analytics_account,
 )
 from app.security.runtime_policy import RuntimePolicy
 from app.models.insights import (
@@ -109,6 +110,18 @@ def _request_context(
     return account_id, _timestamp(start_date), _timestamp(end_date)
 
 
+def _summary_session(policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
+    # Use the same runtime for the deletion check and the read. A follower can still be
+    # cleaning up old rows when the active reader uses generations.
+    try:
+        runtime = insights_service.analytics_runtime()
+    except AnalyticsError as error:
+        raise _analytics_http_error(error) from error
+    if runtime.pipeline.message_analysis is None:
+        require_analytics_account(account_bound_to_session(policy, None))
+    return policy, runtime
+
+
 @router.get(
     "/full",
     response_model=AnalyticsUpdate,
@@ -119,17 +132,14 @@ async def get_full_analytics(
     start_date: str | None = Query(None),
     end_date: str | None = Query(None),
     creator_account_id: str | None = Query(None),
-    policy: RuntimePolicy = Depends(
-        get_analytics_account_session, scope="function"
-    ),
+    session=Depends(_summary_session, scope="function"),
 ) -> AnalyticsUpdate:
+    policy, runtime = session
     try:
         account_id, start, end = _request_context(
             policy, creator_account_id, start_date, end_date
         )
-        return await insights_service.build_analytics_update(
-            account_id, start, end
-        )
+        return await insights_service.build_analytics_update(account_id, start, end, runtime)
     except AnalyticsError as error:
         raise _analytics_http_error(error) from error
 

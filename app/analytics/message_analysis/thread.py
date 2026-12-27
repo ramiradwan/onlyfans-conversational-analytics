@@ -129,13 +129,18 @@ class MessageAnalysisFollower:
                                    admitted=self._admitted) as state:
             cut = publication_cut(state.messages, account)
             answer = consume(state)
-        with self._messages.read_snapshot() as source:
-            if cut is None or publication_cut(source, account) != cut:
-                # A message was removed while the answer was put together, so it is made again.
-                raise MessageAnalysisUnavailable("behind")
+        if not self._same_removals(account, cut):
+            raise MessageAnalysisUnavailable("behind")
         if state.oldest <= microseconds(self._clock() - RESULT_RETENTION):
             raise MessageAnalysisUnavailable("expired")
         return answer
+
+    def _same_removals(self, account: str, cut: tuple | None) -> bool:
+        # A removal can have raised its fence while both files still show the old revision.
+        if cut is None or self._messages.committing_deletion == account:
+            return False
+        with self._messages.read_snapshot() as source:
+            return publication_cut(source, account) == cut
 
     def heads(self, account: str, known: dict[str, Any] | None) -> dict[str, Any]:
         """What tells a page that the rows have moved. While they can't answer, the ``known`` state stands, or no marker is told."""
@@ -150,12 +155,17 @@ class MessageAnalysisFollower:
                 heads["counting"]["removals"] = removals
         return dict(heads, disk_full=self._disk_full)
 
-    def days(self, account: str, start: datetime | None, end: datetime | None) -> list[date]:
+    def days(self, account: str, start: datetime | None, end: datetime | None) -> list[date] | None:
         """The first and the last UTC day of a period with messages that are counted, or will be. None of the rows are read."""
+        if self._messages.committing_deletion == account:
+            return None
         oldest = self._clock() - RESULT_RETENTION
         start = oldest if start is None else max(start, oldest)
         with self._messages.read_snapshot() as source:
+            cut = publication_cut(source, account)
             edges = [message_day(source, account, start, end, order) for order in ("ASC", "DESC")]
+        if not self._same_removals(account, cut):
+            return None
         return [day for day in edges if day is not None]
 
     @cached_property

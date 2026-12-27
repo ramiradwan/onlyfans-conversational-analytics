@@ -654,7 +654,7 @@ def _guard_pairing_reader(websocket, binding):
                 except sqlite3.Error:
                     return False
 
-            def read_publications(known=None):
+            def read_publications(known=None, *, rows_only=False):
                 from app.api.activation import require_activated_runtime
                 from app.api.dependencies import account_bound_to_session, require_analytics_account
                 from app.api.security import get_authenticated_runtime_policy
@@ -665,7 +665,7 @@ def _guard_pairing_reader(websocket, binding):
                 def sample(known=None):
                     scheduler = getattr(websocket.app.state, "analytics_scheduler", None)
                     database = scheduler and getattr(scheduler.pipeline.projections, "database", None)
-                    if database is None:
+                    if database is None or (rows_only and scheduler.pipeline.message_analysis is None):
                         return None
                     account = binding.creator_account_id
                     canonical = transport_manager.canonical_database
@@ -695,7 +695,8 @@ def _guard_pairing_reader(websocket, binding):
                 try:
                     require_activated_runtime()
                     policy = get_authenticated_runtime_policy(admission)
-                    require_analytics_account(account_bound_to_session(policy, binding.creator_account_id))
+                    account = account_bound_to_session(policy, binding.creator_account_id)
+                    require_analytics_account(account, scoped=rows_only)
                     heads = sample(known)
                     if websocket.state.publication_wait is None:
                         websocket.state.rows_told = monotonic()
