@@ -16,7 +16,6 @@ pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat, py
 @pytest.mark.windows_production
 @pytest.mark.skipif(os.name != "nt", reason="Windows owner and token semantics")
 def test_private_objects_belong_to_user_even_when_created_elevated(tmp_path):
-    import ctypes
     from app.persistence import private_files as files
 
     directory = tmp_path / "private-user-root"
@@ -29,9 +28,7 @@ def test_private_objects_belong_to_user_even_when_created_elevated(tmp_path):
     assert files._windows_acl_is_owner_only(directory)
     assert files.private_file_identity(target, repair_permissions=False)[1] == identity
 
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    assert files._windows_user_sid(advapi, kernel).startswith("S-1-")
+    assert files._windows_user_sid().startswith("S-1-")
     # The ACL verifier compares both the owner and sole full-control ACE with
     # TokenUser. An Administrators-only object must not satisfy that contract.
     assert target.read_bytes() == b"original protected fixture"
@@ -133,7 +130,7 @@ def test_elevated_creation_is_writable_without_elevation_and_admin_state_is_not_
                 assert advapi.GetTokenInformation(token, 1, user, size.value, ctypes.byref(size))
                 owner = ctypes.cast(user, ctypes.POINTER(ctypes.c_void_p)).contents
                 assert advapi.SetTokenInformation(restricted, 4, ctypes.byref(owner), ctypes.sizeof(owner))
-                user_sid = files._windows_user_sid(advapi, kernel)
+                user_sid = files._windows_user_sid()
                 assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     f"D:(A;;GA;;;{user_sid})(A;;GA;;;SY)", 1, ctypes.byref(descriptor), None)
                 present, defaulted, dacl = ctypes.c_int(), ctypes.c_int(), ctypes.c_void_p()
@@ -159,7 +156,7 @@ def test_elevated_creation_is_writable_without_elevation_and_admin_state_is_not_
         advapi.GetSidSubAuthority.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         advapi.GetSidSubAuthority.restype = ctypes.POINTER(ctypes.c_uint32)
         assert advapi.GetSidSubAuthority(integrity_sid, 0).contents.value == 8192
-        user_sid = files._windows_user_sid(advapi, kernel)
+        user_sid = files._windows_user_sid()
         directory = tmp_path / "user-owned"
         directory.mkdir()
         files.apply_private_directory_security(directory)
@@ -185,7 +182,7 @@ def test_elevated_creation_is_writable_without_elevation_and_admin_state_is_not_
 
         assert advapi.ImpersonateLoggedOnUser(medium)
         try:
-            assert files._windows_user_sid(advapi, kernel) == user_sid
+            assert files._windows_user_sid() == user_sid
             assert files.private_file_identity(target, repair_permissions=False) == original_identity
             assert target.read_bytes() == b"original protected fixture"
             with target.open("ab") as handle:
@@ -291,6 +288,50 @@ def test_private_file_checks_have_bounded_memory(tmp_path: Path, combined: bool)
     assert growth["private_bytes"] < 4 * 1024 * 1024, growth
     assert growth["traced_bytes"] < 4 * 1024 * 1024, growth
 
+
+
+@pytest.mark.windows_production
+@pytest.mark.skipif(os.name != "nt", reason="Windows native file checks")
+@pytest.mark.parametrize("cold", [False, True], ids=["warm", "first-use"])
+def test_private_file_checks_reuse_bindings_but_query_each_thread(tmp_path, monkeypatch, cold):
+    from concurrent.futures import ThreadPoolExecutor
+    import ctypes
+    from threading import Barrier, get_ident
+    from app.persistence import private_files as files
+
+    path = tmp_path / "private.bin"
+    path.write_bytes(b"fixture")
+    files.apply_private_file_security(path)
+    identity = files.private_file_identity(path, repair_permissions=False)
+    load, user = ctypes.WinDLL, files._windows_user_sid
+    loads, observations = [], []
+
+    def track_load(name, *args, **kwargs):
+        loads.append((name, kwargs.get("use_last_error")))
+        return load(name, *args, **kwargs)
+
+    def track_user():
+        observations.append(get_ident())
+        return user()
+
+    if cold:
+        monkeypatch.setattr(files, "_windows_libraries", None)
+    monkeypatch.setattr(ctypes, "WinDLL", track_load)
+    monkeypatch.setattr(files, "_windows_user_sid", track_user)
+    barrier = Barrier(4)
+
+    def check():
+        barrier.wait(timeout=10)
+        for _ in range(3):
+            assert files.private_file_identity(path, repair_permissions=False) == identity
+        return get_ident()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        workers = [pool.submit(check) for _ in range(4)]
+        threads = {worker.result() for worker in workers}
+    assert len(threads) == 4
+    assert {thread: observations.count(thread) for thread in threads} == dict.fromkeys(threads, 3)
+    assert sorted(loads) == ([("advapi32", True), ("kernel32", True)] if cold else [])
 
 
 def test_already_private_acl_is_checked_each_time_without_rewriting(tmp_path, monkeypatch):
