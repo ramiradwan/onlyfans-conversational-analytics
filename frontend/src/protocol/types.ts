@@ -222,7 +222,7 @@ export interface AgentHelloPayload {
   )[];
   extension_version: string;
   agent_stream_id: UUID;
-  delivery_contract: 'confirmed-baseline-v1';
+  delivery_contract: 'confirmed-baseline-v2';
   last_acknowledged_source_seq: number;
   applied_config_revision: string | null;
 }
@@ -354,7 +354,11 @@ export interface IngestDeltaPayload {
   agent_stream_id: UUID;
   source_seq: number;
   acquisition_origin: 'passive' | 'signer';
-  change: RawIngestChange;
+  change: RawIngestChange | {
+    type: 'delivery.gap';
+    reason: 'expired' | 'too_large';
+    discard_coverage_through_seq: number;
+  };
 }
 
 export interface IngestAckPayload {

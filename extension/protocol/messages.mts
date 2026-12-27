@@ -16,7 +16,7 @@ import {
   nullable,
   object,
   rawChat,
-  rawIngestChange,
+  deliveryChange,
   rawMessage,
   string,
   uuid,
@@ -122,10 +122,14 @@ const deltaShape = object({
   agent_stream_id: uuid,
   source_seq: integer(1),
   acquisition_origin: literal('passive', 'signer'),
-  change: rawIngestChange,
+  change: deliveryChange,
 }, {check_id: nullable(uuid)});
 function delta(value: unknown, path: string): asserts value is Validated<typeof deltaShape> {
   const payload = validated(deltaShape, value, path);
+  if (payload.change.type === 'delivery.gap'
+    && ('check_id' in payload || payload.change.discard_coverage_through_seq < payload.source_seq)) {
+    throw new ProtocolValidationError(path, 'invalid gap in delivery');
+  }
   if (!validDeltaSource(payload)) {
     throw new ProtocolValidationError(`${path}.acquisition_origin`, 'message observation source differs');
   }

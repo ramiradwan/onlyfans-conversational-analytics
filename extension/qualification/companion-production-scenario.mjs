@@ -157,7 +157,7 @@ export async function exercise() {
       payload: {
         auth_ticket: socket.authTicket, agent_installation_id: installation,
         requested_creator_account_id: account, capabilities: ['capture.chats'], extension_version: '2.0.3',
-        agent_stream_id: crypto.randomUUID(), delivery_contract: 'confirmed-baseline-v1', last_acknowledged_source_seq: 0, applied_config_revision: null,
+        agent_stream_id: crypto.randomUUID(), delivery_contract: 'confirmed-baseline-v2', last_acknowledged_source_seq: 0, applied_config_revision: null,
       },
     }));
   });

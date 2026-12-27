@@ -266,12 +266,19 @@ export const coverageEvidence = discriminated({
   }),
 });
 
-const changeShape = discriminated({
+const observedChanges = {
   'chat.upsert': object({ type: literal('chat.upsert'), chat: rawChat }),
   'chat.delete': object({ type: literal('chat.delete'), chat_id: nonEmptyString }),
   'message.upsert': object({ type: literal('message.upsert'), message: rawMessage }),
   'message.delete': object({ type: literal('message.delete'), message_id: nonEmptyString, chat_id: nonEmptyString }),
   'coverage.observed': object({ type: literal('coverage.observed'), evidence: coverageEvidence }),
+};
+const changeShape = discriminated(observedChanges);
+export const deliveryChange = discriminated({
+  ...observedChanges,
+  'delivery.gap': object({
+    type: literal('delivery.gap'), reason: literal('expired', 'too_large'), discard_coverage_through_seq: integer(1),
+  }),
 });
 
 export type RawIngestChange = Validated<typeof changeShape>;

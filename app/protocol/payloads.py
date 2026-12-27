@@ -35,7 +35,7 @@ class AgentHelloPayload(StrictModel):
     capabilities: Annotated[list[AgentCapabilityToken], Field(min_length=1, max_length=32)]
     extension_version: NonEmptyString
     agent_stream_id: UUID
-    delivery_contract: Literal["confirmed-baseline-v1"]
+    delivery_contract: Literal["confirmed-baseline-v2"]
     last_acknowledged_source_seq: NonNegativeInt
     applied_config_revision: str | None
 
@@ -222,10 +222,15 @@ class IngestDeltaPayload(StrictModel):
     source_seq: Annotated[int, Field(gt=0)]
     acquisition_origin: Literal["passive", "signer"]
     change: RawIngestChange
-    check_id: UUID | None = None
+    check_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
-    def observation_origin(self) -> "IngestDeltaPayload":
+    def validate_change(self) -> "IngestDeltaPayload":
+        if self.change.type == "delivery.gap":
+            if "check_id" in self.model_fields_set:
+                raise ValueError("a delivery gap cannot count towards a check")
+            if self.change.discard_coverage_through_seq < self.source_seq:
+                raise ValueError("the coverage fence must include the missing delivery")
         if self.change.type == "message.upsert" and self.change.message.observation is not None:
             sources = self.change.message.observation.sources
             if len(sources) != 1 or (sources[0] == "authenticated-history") != (self.acquisition_origin == "signer"):
