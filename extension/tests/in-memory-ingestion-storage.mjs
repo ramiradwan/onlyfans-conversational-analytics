@@ -6,6 +6,7 @@ const clone = (value) => structuredClone(value);
 const PRIMARY_KEYS = Object.freeze({
   [INGESTION_STORES.meta]: null,
   [INGESTION_STORES.outbox]: 'source_seq',
+  [INGESTION_STORES.pendingBodies]: 'source_seq',
   [INGESTION_STORES.chats]: 'chat_id',
   [INGESTION_STORES.messages]: 'message_id',
   [INGESTION_STORES.coverageEvidence]: 'evidence_key',
@@ -105,6 +106,7 @@ export class InMemoryIngestionStorage {
     };
 
     const handle = Object.freeze({
+      wasSwept: async () => false,
       messageComparison: async (id, field, value) => {
         store(INGESTION_STORES.messages);
         return createHmac('sha256', this.#comparisonKey).update(JSON.stringify([id, field, value])).digest('base64');
@@ -121,11 +123,11 @@ export class InMemoryIngestionStorage {
       getAllKeys(storeName) {
         return [...store(storeName).keys()].sort(compareKeys).map(clone);
       },
-      getAllKeysFromIndex(storeName, indexName, key) {
+      getAllKeysFromIndex(storeName, indexName, key, limit) {
         return [...store(storeName)]
           .filter(([, value]) => value[indexName] === key)
           .map(([primary]) => clone(primary))
-          .sort(compareKeys);
+          .sort(compareKeys).slice(0, limit);
       },
       getPage(storeName, { afterKey = null, limit = 100 } = {}) {
         return [...store(storeName)]

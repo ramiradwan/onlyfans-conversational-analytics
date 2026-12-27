@@ -2,14 +2,14 @@
 import { createSignerReleaseFixture } from '../tests/signer-release-fixture.mjs';
 import { TRAVERSAL_ACCOUNT, TRAVERSAL_TIME, TRAVERSAL_KEY,
   nativeTraversalBody, traversalConfiguration } from '../tests/signer-traversal-scenario.mjs';
-import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
+import { createReadOnlyIndexedDbIngestionStorage, expirePendingBodies } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { createAccountSigningPersistence } from '../transport/agent-runtime-core.mts';
 import { reserveSignerRecovery } from '../transport/signer-refresh-budget.mts';
 
 const realStorage = createReadOnlyIndexedDbIngestionStorage(indexedDB, {
-  databaseName: 'synthetic-signer-worker-recovery', encryptionKey: TRAVERSAL_KEY,
+  creatorAccountId: TRAVERSAL_ACCOUNT, installationId: 'synthetic-signer-worker-recovery', encryptionKey: TRAVERSAL_KEY,
 });
 let pausePageCommit = false;
 let enteredPageCommit = false;
@@ -47,10 +47,11 @@ let coordinator;
 async function snapshot() {
   const jobs = await outbox.historyJobs();
   const material = await realStorage.runTransaction('readonly',
-    ['chats', 'messages', 'coverage_evidence', 'outbox'], async (tx) => ({
+    ['chats', 'messages', 'coverage_evidence', 'outbox', 'pending_bodies'], async (tx) => ({
       chats: (await tx.getAll('chats')).sort((a, b) => a.chat_id.localeCompare(b.chat_id)),
       messages: (await tx.getAll('messages')).sort((a, b) => a.message_id.localeCompare(b.message_id)),
       evidence: (await tx.getAll('coverage_evidence')).sort((a, b) => a.source_seq - b.source_seq),
+      bodies: (await tx.getAll('pending_bodies')).sort((a, b) => a.source_seq - b.source_seq),
       outbox: (await tx.getAll('outbox')).sort((a, b) => a.source_seq - b.source_seq),
     }));
   return { identity: outbox.identityState(), jobs, ...material, cursors, reloads: f.calls.reloads, documentId: f.currentDocument() };
@@ -78,7 +79,20 @@ onmessage = async ({ data }) => {
       postMessage({ stage: 'refresh-budget-result', blocked, reloads: f.calls.reloads });
       return;
     }
+    if (data.action === 'sweep') {
+      postMessage({ stage: 'swept', ...await expirePendingBodies(indexedDB, data.now) });
+      return;
+    }
     await outbox.initialize();
+    if (data.action === 'confirm') {
+      await outbox.acknowledge(data.seq);
+      postMessage({ stage: 'confirmed', snapshot: await snapshot() });
+      return;
+    }
+    if (data.action === 'replay') {
+      postMessage({ stage: 'replay', entries: await outbox.entries() });
+      return;
+    }
     if (data.action === 'cancel-after-callback') {
       const controller = new AbortController();
       let callbackReturned = false;

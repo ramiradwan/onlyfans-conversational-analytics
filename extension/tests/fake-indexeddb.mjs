@@ -147,27 +147,29 @@ class FakeObjectStore {
   index(name) {
     const keyPath = this.schema.indexes.get(name);
     if (keyPath === undefined) throw new Error(`Unknown index ${name}`);
+    const ordered = (range) => [...this.schema.records]
+      .map(([primaryKey, value]) => [value?.[keyPath], primaryKey, value])
+      .filter(([indexKey]) => indexKey !== undefined && (
+        range?.lower === undefined
+        || compareKeys(indexKey, range.lower) > (range.lowerOpen ? 0 : -1)
+      ))
+      .sort(([leftIndex, leftPrimary], [rightIndex, rightPrimary]) => (
+        compareKeys(leftIndex, rightIndex) || compareKeys(leftPrimary, rightPrimary)
+      ));
     return Object.freeze({
-      getAllKeys: (key) => this.transaction.request(() => [...this.schema.records]
+      getAllKeys: (key, limit) => this.transaction.request(() => [...this.schema.records]
         .filter(([, value]) => value?.[keyPath] === key)
         .map(([primaryKey]) => clone(primaryKey))
-        .sort(compareKeys)),
-      openCursor: (range = undefined) => {
-        const rows = [...this.schema.records]
-          .map(([primaryKey, value]) => [value?.[keyPath], primaryKey, value])
-          .filter(([indexKey]) => (
-            range?.lower === undefined
-            || compareKeys(indexKey, range.lower) > (range.lowerOpen ? 0 : -1)
-          ))
-          .sort(([leftIndex, leftPrimary], [rightIndex, rightPrimary]) => (
-            compareKeys(leftIndex, rightIndex) || compareKeys(leftPrimary, rightPrimary)
-          ));
-        return cursorRequest(this.transaction, rows, ([indexKey, primaryKey, value]) => ({
-          key: clone(indexKey),
-          primaryKey: clone(primaryKey),
-          value: clone(value),
-        }));
-      },
+        .sort(compareKeys).slice(0, limit)),
+      openCursor: range => cursorRequest(this.transaction, ordered(range), ([indexKey, primaryKey, value]) => ({
+        key: clone(indexKey),
+        primaryKey: clone(primaryKey),
+        value: clone(value),
+      })),
+      openKeyCursor: range => cursorRequest(this.transaction, ordered(range), ([indexKey, primaryKey]) => ({
+        key: clone(indexKey),
+        primaryKey: clone(primaryKey),
+      })),
     });
   }
 }
@@ -331,6 +333,7 @@ export class FakeIndexedDb {
     };
     queueMicrotask(() => {
       let state = this.databaseStates.get(name);
+      const creating = !state;
       if (!state) {
         state = { version: 0, stores: new Map() };
         this.databaseStates.set(name, state);
@@ -363,6 +366,7 @@ export class FakeIndexedDb {
           target: request,
         });
         if (request.error) {
+          if (creating) this.databaseStates.delete(name);
           request.onerror?.({ target: request });
           return;
         }

@@ -1,3 +1,4 @@
+import { MAX_COMPANION_MESSAGE_BYTES } from './companion-fragments.mts';
 import { agentHelloMessage } from '../contracts/hello.mts';
 import { LOCAL_SERVICE_WS } from './local-service-endpoints.mts';
 import {
@@ -79,6 +80,7 @@ function recoverableRotationFailure(error: unknown) {
 const CONNECTING = 0;
 const OPEN = 1;
 // Leave room in the companion channel's eight-record queue for control RPCs.
+const frameEncoder = new TextEncoder();
 const MAX_IN_FLIGHT_DELTAS = 4;
 export const LEASE_EXPIRED_CLOSE_CODE = 4001;
 
@@ -297,7 +299,9 @@ export class ReadOnlyAgentWebSocketClient {
         agent_stream_id: this.identity.agentStreamId,
       });
     }
-    return 'change' in delta ? this.captureDelta(delta.change, delta.event_id) : this.captureDelta(delta);
+    if (!('change' in delta)) return this.captureDelta(delta);
+    if (delta.change.type === 'delivery.gap') throw new Error('Only the outbox may report a missing delivery');
+    return this.captureDelta(delta.change, delta.event_id);
   }
 
   async captureDelta(change: RawIngestChange, eventId: string | null = null) {
@@ -334,31 +338,46 @@ export class ReadOnlyAgentWebSocketClient {
     }
     const controls = this.connectionContext();
     const flush = (async () => {
-      controls.assertCurrent();
-      // In-flight deltas form the contiguous prefix after the checkpoint.
-      // Read only the open slots, so a one-event ACK decrypts one new event.
-      const slots = MAX_IN_FLIGHT_DELTAS - this.sentSourceSeqs.size;
-      if (slots <= 0) return;
-      const after = Math.max(this.identity.lastAcknowledgedSourceSeq, ...this.sentSourceSeqs);
-      const entries = typeof outbox.entriesPage === 'function'
-        ? await outbox.entriesPage(after, slots)
-        : await outbox.entries();
-      controls.assertCurrent();
-      for (const item of entries) {
-        if (this.syncRequired) return;
-        if (item.source_seq <= this.identity.lastAcknowledgedSourceSeq || this.sentSourceSeqs.has(item.source_seq)) continue;
-        if (this.sentSourceSeqs.size >= MAX_IN_FLIGHT_DELTAS) return;
-        const sent = this.sendBound('ingest.delta', {
-          event_id: item.event_id,
-          source_seq: item.source_seq,
-          acquisition_origin: item.acquisition_origin ?? 'passive',
-          ...(item.check_id === undefined ? {} : { check_id: item.check_id }),
-          change: item.change,
-          agent_installation_id: this.identity.agentInstallationId,
-          agent_stream_id: this.identity.agentStreamId,
-        });
-        if (!sent) return;
-        this.sentSourceSeqs.add(item.source_seq);
+      // Read only the open slots. An ACK freeing one slot should decrypt one event.
+      // A deletion or a durable gap can invalidate an already loaded page.
+      while (this.sentSourceSeqs.size < MAX_IN_FLIGHT_DELTAS) {
+        controls.assertCurrent();
+        const revision = outbox.deletionRevision;
+        const after = Math.max(this.identity.lastAcknowledgedSourceSeq, ...this.sentSourceSeqs);
+        const slots = MAX_IN_FLIGHT_DELTAS - this.sentSourceSeqs.size;
+        const entries = typeof outbox.entriesPage === 'function'
+          ? await outbox.entriesPage(after, slots)
+          : await outbox.entries();
+        controls.assertCurrent();
+        if (revision !== outbox.deletionRevision) continue;
+        let reload = false;
+        for (const item of entries) {
+          if (this.syncRequired || this.sentSourceSeqs.size >= MAX_IN_FLIGHT_DELTAS) return;
+          if (item.source_seq <= this.identity.lastAcknowledgedSourceSeq || this.sentSourceSeqs.has(item.source_seq)) continue;
+          const frame = this.encodeBound('ingest.delta', {
+            event_id: item.event_id,
+            source_seq: item.source_seq,
+            acquisition_origin: item.acquisition_origin ?? 'passive',
+            ...(item.check_id === undefined ? {} : { check_id: item.check_id }),
+            change: item.change,
+            agent_installation_id: this.identity.agentInstallationId,
+            agent_stream_id: this.identity.agentStreamId,
+          });
+          if (frame === null || !this.socket) return;
+          if (item.change.type === 'message.upsert') {
+            const oversized = frameEncoder.encode(frame).byteLength > MAX_COMPANION_MESSAGE_BYTES;
+            const expired = item.expires_at !== undefined && item.expires_at <= outbox.now();
+            if (oversized || expired) {
+              await outbox.replaceWithGap(item, expired ? 'expired' : 'too_large');
+              controls.assertCurrent();
+              reload = true;
+              break;
+            }
+          }
+          this.socket.send(frame);
+          this.sentSourceSeqs.add(item.source_seq);
+        }
+        if (!reload) return;
       }
     })();
     this.flushPromise = flush;
@@ -412,7 +431,14 @@ export class ReadOnlyAgentWebSocketClient {
   }
 
   protected sendBound(type: AgentToBrainMessage['type'], payload: object, correlationId: string | null = null) {
-    if (this.stopped || this.signal?.aborted || !this.session || !this.socket || this.socket.readyState !== OPEN) return false;
+    const encoded = this.encodeBound(type, payload, correlationId);
+    if (encoded === null || !this.socket) return false;
+    this.socket.send(encoded);
+    return true;
+  }
+
+  private encodeBound(type: AgentToBrainMessage['type'], payload: object, correlationId: string | null = null) {
+    if (this.stopped || this.signal?.aborted || !this.session || !this.socket || this.socket.readyState !== OPEN) return null;
     const document = {
       type,
       protocol_version: '2',
@@ -425,9 +451,7 @@ export class ReadOnlyAgentWebSocketClient {
         creator_account_id: this.session.creator_account_id,
       },
     };
-    const validated = this.parseOutbound(document);
-    this.socket.send(JSON.stringify(validated));
-    return true;
+    return JSON.stringify(this.parseOutbound(document));
   }
 
   openSocket() {

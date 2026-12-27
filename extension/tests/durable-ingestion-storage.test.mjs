@@ -35,10 +35,12 @@ function storage(indexedDb, creatorAccountId) {
 
 // Pinned to the v5 database from before the two implementations were combined.
 const PARTITION_HASH = '185a8532f9060018bbd29fc0752441d6dcd0c18dac2a4115e5c6c878a70fc561';
-const V6 = {
+const V7 = {
   __ofca_encryption_key_check: [null, {}],
+  __ofca_expired_pending: [null, {}],
   meta: [null, {}],
   outbox: ['source_seq', {}],
+  pending_bodies: ['source_seq', { expires_at: ['expires_at', false], chat_id: ['chat_id', false], message_id: ['message_id', false] }],
   chats: ['chat_id', {}],
   messages: ['message_id', { chat_id: ['chat_id', false] }],
   coverage_evidence: ['evidence_key', { last_source_seq: ['last_source_seq', true] }],
@@ -84,13 +86,13 @@ for (const variant of [
     name: 'store', Outbox: ReadOnlyOutbox, adapter: readOnly, create: readOnly.createReadOnlyIndexedDbIngestionStorage,
     prefix: 'conversation-analytics-read-only-encrypted-account-v1',
     legacy: 'conversation-analytics-read-only-account-v1',
-    stores: V6,
+    stores: V7,
   },
   {
     name: 'authoring', Outbox: DurableIngestOutbox, adapter: authoring, create: authoring.createIndexedDbIngestionStorage,
     prefix: 'onlyfans-agent-encrypted-account-v1',
     legacy: 'onlyfans-agent-account-v2',
-    stores: { ...V6, command_results: ['key', {}] },
+    stores: { ...V7, command_results: ['key', {}] },
   },
 ]) {
   const { name, adapter, create, Outbox } = variant;
@@ -106,7 +108,7 @@ for (const variant of [
   }
 
   test(`${name} keeps the v5 database name and partition boundaries`, async () => {
-    assert.equal(adapter.INGESTION_DATABASE_VERSION, 6);
+    assert.equal(adapter.INGESTION_DATABASE_VERSION, 7);
     assert.equal(adapter.LEGACY_INGESTION_DATABASE_NAME_PREFIX, variant.legacy);
     assert.equal(adapter.INGESTION_DATABASE_NAME_PREFIX, variant.prefix);
     assert.equal(await adapter.accountDatabaseName(ACCOUNT_A, 'brain-installation'), databaseName);
@@ -115,13 +117,15 @@ for (const variant of [
   });
 
   for (const [source, priorVersion] of [
-    [databaseName, 2], [databaseName, 5], [`${variant.legacy}-old-installation`, 1],
+    [databaseName, 2], [databaseName, 5], [databaseName, 6], [`${variant.legacy}-old-installation`, 1],
     [`${variant.prefix}-different-account`, 5],
   ]) {
     test(`${name} refuses v${priorVersion} in ${source} unchanged until a deliberate full reset`, async () => {
       const indexedDb = new FakeIndexedDb();
       await seedOldDatabase(indexedDb, source, priorVersion);
       const before = structuredClone(indexedDb.databaseStates);
+      assert.deepEqual(await adapter.expirePendingBodies(indexedDb), { removed: 0, nextExpiry: null });
+      assert.deepEqual(indexedDb.databaseStates, before);
       for (let attempt = 0; attempt < 2; attempt++) {
         await assert.rejects(worker(indexedDb).initialize(), { code: 'incompatible_ingestion_storage' });
         assert.deepEqual(indexedDb.databaseStates, before);
@@ -137,19 +141,35 @@ for (const variant of [
       assert.equal(indexedDb.databaseStates.size, 0);
       assert.equal((await worker(indexedDb).initialize()).last_source_seq, 0);
       const fresh = indexedDb.databaseStates.get(databaseName);
-      assert.equal(fresh.version, 6);
+      assert.equal(fresh.version, 7);
       assert.deepEqual(schema(fresh), variant.stores);
       for (const store of fresh.stores.values()) assert.equal(store.records.has('old'), false);
       await assert.rejects(seedOldDatabase(indexedDb, databaseName, priorVersion), /newer than requested/);
     });
   }
 
-  test(`${name} builds the exact v6 stores and indexes and reopens without upgrading`, async () => {
+  test(`${name} cleanup does not recreate a partition cleared after enumeration`, async () => {
+    const indexedDb = new FakeIndexedDb();
+    await worker(indexedDb).initialize();
+    const listed = await indexedDb.databases();
+    assert.equal(listed.length, 1);
+    const result = await adapter.expirePendingBodies({
+      databases: async () => {
+        await new Promise(resolve => { indexedDb.deleteDatabase(databaseName).onsuccess = resolve; });
+        return listed;
+      },
+      open: indexedDb.open.bind(indexedDb),
+    });
+    assert.deepEqual(result, { removed: 0, nextExpiry: null });
+    assert.deepEqual(await indexedDb.databases(), []);
+  });
+
+  test(`${name} builds the exact v7 stores and indexes and reopens without upgrading`, async () => {
     const indexedDb = new FakeIndexedDb();
     const first = worker(indexedDb);
     const identity = await first.initialize();
     const database = indexedDb.databaseStates.get(databaseName);
-    assert.equal(database.version, 6);
+    assert.equal(database.version, 7);
     assert.deepEqual(schema(database), variant.stores);
     const item = await first.enqueue(chat, id(), 'passive');
     assert.equal(item.source_seq, 1);

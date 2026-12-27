@@ -66,15 +66,18 @@ for (const [name, Outbox, storageFactory] of variants) {
     assert.ok(finalJobs.every((job) => job.authorized_platform_creator_id === TRAVERSAL_CREATOR));
     assert.deepEqual(finalJobs.filter((job) => job.kind === 'conversation').map((job) => job.conversation_id).sort(), TRAVERSAL_CHAT_IDS);
     assert.ok(finalJobs.filter((job) => job.kind === 'conversation').every((job) => job.phase === 'complete'));
-    await finalStorage.runTransaction('readonly', ['chats', 'messages', 'coverage_evidence', 'outbox'], async (tx) => {
+    await finalStorage.runTransaction('readonly', ['chats', 'messages', 'coverage_evidence', 'outbox', 'pending_bodies'], async (tx) => {
       assert.deepEqual((await tx.getAll('chats')).map((chat) => chat.chat_id).sort(), TRAVERSAL_CHAT_IDS);
       const messages = (await tx.getAll('messages')).sort((left, right) => left.message_id.localeCompare(right.message_id));
       assert.deepEqual(messages.map((message) => message.message_id), TRAVERSAL_MESSAGE_IDS);
       const rows = await tx.getAll('outbox');
       for (const receipt of messages) {
         const item = rows.find(row => row.source_seq === receipt.last_source_seq);
-        assert.equal(item.change.type, 'message.upsert');
-        const { event_kind, ...material } = item.change.message;
+        assert.deepEqual(item.change, { type: 'message.pending', message_id: receipt.message_id, chat_id: receipt.chat_id });
+        const body = await tx.get('pending_bodies', item.source_seq);
+        assert.equal(body.expires_at, item.expires_at);
+        assert.equal(body.change.type, 'message.upsert');
+        const { event_kind, ...material } = body.change.message;
         assert.deepEqual(material, expectedTraversalMessage(receipt.message_id));
         assert.equal('text' in receipt || 'event_kind' in receipt, false);
         assert.ok(receipt.event_kind_mac);
@@ -86,8 +89,10 @@ for (const [name, Outbox, storageFactory] of variants) {
       const evidence = (await tx.getAll('coverage_evidence')).map((row) => row.evidence);
       assert.deepEqual(evidence.filter((row) => row.type === 'conversation.history_started')
         .map((row) => row.conversation_id).sort(), TRAVERSAL_CHAT_IDS);
-      assert.equal(rows.filter((row) => row.change.type === 'message.upsert').length, 5, 'overlap does not allocate duplicate source transitions');
-      assert.equal(JSON.stringify(rows).includes('msg1.'), false, 'opaque cursors never enter ingestion frames');
+      const bodies = await tx.getAll('pending_bodies');
+      assert.equal(rows.filter((row) => row.change.type === 'message.pending').length, 5, 'overlap does not allocate duplicate source transitions');
+      assert.equal(bodies.length, 5);
+      assert.equal(JSON.stringify([rows, bodies]).includes('msg1.'), false, 'opaque cursors never enter ingestion frames');
     });
     assert.deepEqual(cursors.filter((row) => row.conversationId === '101').map((row) => row.cursor), [null, 'msg1.101.899', 'msg1.101.898']);
     assert.equal(f.calls.reloads, 1, 'reconstruction retains the current account signing generation');

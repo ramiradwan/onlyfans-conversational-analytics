@@ -66,6 +66,7 @@ export interface RuntimeOptions<Rows extends IngestionRows = IngestionRows> exte
   captureState?: CatchupCoordinatorOptions['captureState'];
   onConfigurationChanged?: () => void;
   onHistoryStateChanged?: () => void;
+  onPendingExpiry?: (expiresAt: number) => void;
   onStartupError?: (error: unknown) => void;
 }
 
@@ -129,6 +130,7 @@ export function composeAgentRuntime<Rows extends IngestionRows>(options: Runtime
       signal.throwIfAborted();
       const rawStorage = ingestionStorageFactory({
         creatorAccountId,
+        ...(options.onPendingExpiry && { onPendingExpiry: options.onPendingExpiry }),
         ...(binding.installationId && { installationId: binding.installationId }),
         ...(binding.storageKey && { encryptionKey: binding.storageKey }),
       });

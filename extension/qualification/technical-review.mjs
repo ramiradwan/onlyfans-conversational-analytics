@@ -22,7 +22,7 @@ const worlds = {
 };
 
 const permissionOwners = {
-  alarms: ['runtime/consent-controller.mts', 'runtime/browser-auth.mts', 'runtime/signing-parameters.mts'],
+  alarms: ['runtime/pending-expiry.mts', 'runtime/consent-controller.mts', 'runtime/browser-auth.mts', 'runtime/signing-parameters.mts'],
   scripting: ['runtime/content-attachment.mts', 'runtime/desktop-port.mts'],
   storage: ['runtime/consent-controller.mts', 'runtime/preview-metrics.mts', 'runtime/onboarding-workspace-store.mts'],
   unlimitedStorage: ['transport/read-only-indexeddb-ingestion-storage.mts'],

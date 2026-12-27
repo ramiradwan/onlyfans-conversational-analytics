@@ -1003,15 +1003,12 @@ test('canary ignores recent heads and attributes all probe pages only to its che
   }
   const client = Object.create(ReadOnlyAgentWebSocketClient.prototype);
   const sent = [];
-  Object.assign(client, { outbox: r.outbox, syncRequired: false, session: {}, socket: { readyState: 1 },
+  Object.assign(client, { outbox: r.outbox, syncRequired: false,
+    session: { creator_account_id: TRAVERSAL_ACCOUNT, connection_id: crypto.randomUUID(), fencing_token: 'fixture' },
+    socket: { readyState: 1, send(frame) { sent.push(parseAgentToBrainMessage(JSON.parse(frame)).payload); } },
+    idFactory: () => crypto.randomUUID(),
     flushPromise: null, identity: { agentInstallationId: crypto.randomUUID(), agentStreamId: crypto.randomUUID(), lastAcknowledgedSourceSeq: 0 },
     sentSourceSeqs: new Set(), connectionContext: () => ({ assertCurrent() {} }),
-    sendBound(type, payload) {
-      parseAgentToBrainMessage({ type, protocol_version: '2', message_id: crypto.randomUUID(), correlation_id: null,
-        payload: { ...payload, creator_account_id: TRAVERSAL_ACCOUNT, connection_id: crypto.randomUUID(), fencing_token: 'fixture' } });
-      sent.push(payload);
-      return true;
-    },
   });
   while (client.identity.lastAcknowledgedSourceSeq < r.outbox.identityState().last_source_seq) {
     await client.flushOutbox();
