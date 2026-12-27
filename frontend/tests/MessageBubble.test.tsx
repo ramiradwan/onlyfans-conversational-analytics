@@ -29,6 +29,21 @@ function renderBubble(text: string, sentiment?: MessageView['sentiment']) {
 afterEach(() => cleanup());
 
 describe('MessageBubble mark', () => {
+  it('keeps the version notice with its message and outside the highlighted text', () => {
+    const saved = message('First text');
+    const { getByRole, getAllByRole } = render(<ThemeProvider theme={theme}><ul>
+      <MessageBubble message={saved} />
+      <MessageBubble message={{ ...saved, message_id: 'second', direction: 'outbound', stored_version_kept: true }}
+        marked={{ messageId: 'second', words: 'text', span: { start: 6, end: 10 } }} />
+    </ul></ThemeProvider>);
+    const note = getByRole('note');
+    const [, marked] = getAllByRole('article');
+    expect(marked.contains(note)).toBe(true);
+    expect(note.textContent).toBeTruthy();
+    expect(marked.querySelector('p')?.textContent).toBe(saved.text);
+    expect(marked.querySelector('mark')?.textContent).toBe('text');
+  });
+
   const marked = (text: string, words: string, start = text.indexOf(words)) => {
     const { container, unmount } = render(<ThemeProvider theme={theme}><ul>
       <MessageBubble message={message(text)} marked={{ messageId: 'message-1', words, span: { start, end: start + words.length } }} />

@@ -304,7 +304,7 @@ test('a contradiction retries once on a version change and never restarts the in
   for (const version of ['1', '1', '2', '2']) {
     const history = r.history(q => {
       calls.push(q.operation);
-      return page(q.operation, [{ ...message('first'), text: 'Different synthetic material' }]);
+      return page(q.operation, [{ ...message('first'), sender_platform_user_id: 'other' }]);
     }, { extensionVersion: version });
     await history.wake();
     history.stop();
@@ -678,7 +678,7 @@ test('a queued check cannot erase a later refusal or spend a second request on i
     if (q.operation === 'conversations') return page(q.operation, list);
     if (q.parameters.conversationId !== '101') return page(q.operation, []);
     return q.parameters.query.cursor === null ? page(q.operation, [message('recent')], 'next')
-      : page(q.operation, [{ ...message('first'), text: 'Different synthetic material' }]);
+      : page(q.operation, [{ ...message('first'), sender_platform_user_id: 'other' }]);
   };
   const r = await rig({ budget: 1, existing, list, read });
   await r.passive(message('first'));
@@ -1034,15 +1034,52 @@ for (const reason of ['paused', 'consent_needed', 'account_mismatch', 'tab_froze
   });
 }
 
+test('a changed head allows the rest of the page through on the initial reading and catch-up', async () => {
+  const head = message('m101');
+  const list = [conversation('101', head.sent_at)];
+  const initial = [{ ...head, text: 'Second' }, message('one'), message('two')];
+  const later = [{ ...head, text: 'Third' }, message('three'), message('four')];
+  const r = await rig({ initial: true, list, messages: { '101': later } });
+  await r.passive(head);
+  const history = r.history(({ operation }) => {
+    if (operation === 'identity') return { success: true, operation, data: { id: '9001' } };
+    return page(operation, operation === 'conversations' ? list : initial);
+  });
+  await history.wake();
+  assert.equal((await r.evidence('generation.closed')).length, 1);
+  assert.equal((await r.evidence('conversation.head_reconciled'))[0].reconciled_through, stamp());
+  const sent = async () => (await r.outbox.entries()).filter(e => e.change.message)
+    .map(({ change: { message: m } }) => [m.message_id, m.text]);
+  const expected = items => items.map(m => [m.id, m.text]);
+  assert.deepEqual(await sent(), expected([head, ...initial]));
+  await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+
+  for (const changes of [later, []]) {
+    r.grant.check_id = crypto.randomUUID();
+    await r.coordinator.wake();
+    assert.equal((await r.job()).phase, 'completed');
+    assert.equal((await r.evidence('check.chat_reconciled')).length, 1);
+    assert.deepEqual(await sent(), expected(changes));
+    await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+    r.clock += 60_000;
+  }
+  const { chunk_count: count } = await r.outbox.prepareSnapshot();
+  const records = [];
+  for (let i = 0; i < count; i++) records.push(...(await r.outbox.snapshotChunkFrame(i)).records);
+  const saved = records.flatMap(row => row.message ?? []);
+  assert.deepEqual(saved.map(m => m.message_id).sort(), ['four', 'm101', 'one', 'three', 'two']);
+  assert.equal(saved.find(m => m.message_id === 'm101').text, 'Third');
+});
+
 test('a failed chat loses head proof once and the check finishes for the others', async () => {
   const r = await rig({ list: [conversation('101'), conversation('102')], messages: {
-    '101': [{ ...message('conflict'), text: 'Different synthetic material' }], '102': [message('missed', '102')],
+    '101': [{ ...message('conflict'), sender_platform_user_id: 'other' }], '102': [message('missed', '102')],
   } });
   await r.passive(message('conflict'));
   await r.coordinator.wake();
   assert.deepEqual(r.calls.map(call => call.chat), [undefined, '101', '102']);
   assert.deepEqual(await r.ids(), ['conflict', 'missed']);
-  assert.equal(r.storage.stores.get('messages').get('conflict').text, 'Synthetic');
+  assert.equal(r.storage.stores.get('messages').get('conflict').sender_platform_user_id, '101');
   assert.equal((await r.evidence('check.abandoned')).length, 0);
   assert.equal((await r.evidence('check.completed')).length, 1);
   assert.equal((await r.evidence('check.inventory_closed'))[0].changed, 1);

@@ -581,12 +581,11 @@ def test_missing_inventory_members_are_owed_before_close_and_survive_snapshot_re
     [
         ("chat_id", "chat-2"),
         ("sender_platform_user_id", "fan-other"),
-        ("text", "changed"),
         ("sent_at", "2026-07-19T10:00:01Z"),
         ("direction", "outbound"),
     ],
 )
-def test_message_material_is_immutable_for_every_field(field: str, replacement: str) -> None:
+def test_changed_text_cannot_mask_an_identity_change(field: str, replacement: str) -> None:
     repositories = create_canonical_repositories("memory")
     key, _ = commit_base_snapshot(
         repositories.history,
@@ -594,6 +593,7 @@ def test_message_material_is_immutable_for_every_field(field: str, replacement: 
         messages=[raw_message("message-1", "chat-1")],
     )
     conflicting = raw_message("message-1", "chat-1")
+    conflicting["text"] = "changed"
     conflicting[field] = replacement
     with pytest.raises(InvariantViolation, match="immutable message identifier"):
         repositories.history.commit_delta(
@@ -606,11 +606,141 @@ def test_message_material_is_immutable_for_every_field(field: str, replacement: 
     assert repositories.history.checkpoint(key) == 0
 
 
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_changed_text_keeps_first_message_and_both_following_messages(monkeypatch, snapshot):
+    from datetime import datetime
+    from tests.test_message_observations import observation
+
+    monkeypatch.setattr("app.persistence.history.utc_now", lambda: datetime.fromisoformat("2026-07-19T11:00:00Z"))
+    repositories = create_canonical_repositories("memory")
+    history, projection = repositories.history, repositories.projection
+    context = {"conversation_id": "chat-1", "account_id": ACCOUNT_ID}
+    first = dict(raw_message("message-1"), observation=observation(), event_kind={"context": context, "v": 1})
+    key, _ = commit_base_snapshot(history, messages=[first])
+    projection.catch_up(ACCOUNT_ID)
+
+    def original():
+        with repositories.database.read() as db:
+            return tuple(db.execute("SELECT * FROM account_messages WHERE message_id='message-1'").fetchone()), \
+                tuple(db.execute("SELECT * FROM message_observations WHERE message_id='message-1'").fetchone())
+
+    before = original()
+    edited = dict(first, text="alternate", observation=observation(media_count=3),
+                  event_kind={"context": context, "v": 2})
+    records = [edited, raw_message("message-2"), raw_message("message-3")]
+    if snapshot:
+        key, sid = commit_base_snapshot(history, stream_id=uuid4(), messages=records)
+        assert history.commit_snapshot(key, commit(sid, 2, stream_id=key.agent_stream_id)).status == "duplicate"
+    else:
+        for seq, record in enumerate(records, 1):
+            event = delta(seq, {"type": "message.upsert", "message": record})
+            assert history.commit_delta(key, event).status == "accepted"
+            assert history.commit_delta(key, event).status == "duplicate"
+        assert history.checkpoint(key) == 3
+
+    revision = history.account_revision(ACCOUNT_ID)
+    commit_base_snapshot(history, stream_id=uuid4(), messages=[dict(edited, text="another")])
+    assert history.account_revision(ACCOUNT_ID) == revision
+    assert original() == before
+    with repositories.database.read() as db:
+        rows = db.execute("SELECT entity_id,reason,existing_hash,incoming_hash FROM entity_conflicts").fetchall()
+        assert len(rows) == 1
+        assert tuple(rows[0][:2]) == ("message-1", "stored_version_kept")
+        assert rows[0][2] != rows[0][3]
+        assert all(value.startswith("sha256:") and len(value) == 71 for value in rows[0][2:])
+        assert not db.execute("SELECT 1 FROM snapshot_message_records").fetchone()
+        assert not db.execute("SELECT 1 FROM raw_ingest_events WHERE event_json LIKE '%alternate%'").fetchone()
+
+    projection.catch_up(ACCOUNT_ID)
+    items, *_ = projection.message_page(ACCOUNT_ID, "chat-1", limit=3, cursor=lambda: (None, None, None))
+    assert [(item["text"], item.get("stored_version_kept", False)) for item in items] == [
+        ("message-1", True), ("message-2", False), ("message-3", False),
+    ]
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_only_first_mark_refreshes_the_open_page(monkeypatch, snapshot):
+    from datetime import datetime
+
+    monkeypatch.setattr("app.persistence.history.utc_now", lambda: datetime.fromisoformat("2026-07-19T11:00:00Z"))
+    repositories = create_canonical_repositories("memory")
+    history, projection = repositories.history, repositories.projection
+    key, _ = commit_base_snapshot(history)
+    projection.catch_up(ACCOUNT_ID)
+    before = history.account_revision(ACCOUNT_ID)
+    edited = dict(raw_message("message-1"), text="alternate")
+    if snapshot:
+        commit_base_snapshot(history, stream_id=uuid4(), messages=[edited])
+    else:
+        assert history.commit_delta(key, delta(1, {"type": "message.upsert", "message": edited})).status == "accepted"
+    with repositories.database.read() as db:
+        pending = db.execute("SELECT conversation_id,message_ids FROM projection_work WHERE completed_at IS NULL").fetchall()
+        assert [tuple(row) for row in pending] == [("chat-1", '["message-1"]')]
+    assert projection.catch_up(ACCOUNT_ID) == {"view_revision": before[1] + 1}
+    page = projection.message_page(ACCOUNT_ID, "chat-1", limit=1, cursor=lambda: (None, None, None))
+    assert page[0][0]["stored_version_kept"] and page[4]["projected_revision"] == before[0] + 1
+    again = delta(1 if snapshot else 2, {"type": "message.upsert", "message": dict(edited, text="another")})
+    result = history.commit_delta(key, again)
+    assert result.status == "accepted" and result.canonical_revision is None
+    assert projection.catch_up(ACCOUNT_ID) is None
+
+
+def test_snapshot_does_not_acknowledge_a_disputed_body_left_in_staging():
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    commit_base_snapshot(history)
+    stream, sid = uuid4(), uuid4()
+    key = StreamKey(ACCOUNT_ID, INSTALLATION_ID, stream)
+    edited = dict(raw_message("message-1"), text="alternate")
+    history.begin_snapshot(key, begin(sid, stream_id=stream, chunks=1, chats=0))
+    history.add_snapshot_chunk(key, chunk(sid, 0, "message", [dict(tombstone=False, message=edited)], stream_id=stream))
+    with repositories.database.transaction() as db:
+        db.execute("CREATE TRIGGER blocked BEFORE DELETE ON snapshot_message_records BEGIN SELECT RAISE(IGNORE); END")
+    with pytest.raises(InvariantViolation, match="conflict was not recorded"):
+        history.commit_snapshot(key, commit(sid, 1, stream_id=stream))
+    assert history.checkpoint(key) is None
+    with repositories.database.transaction() as db:
+        assert not db.execute("SELECT 1 FROM entity_conflicts").fetchone()
+        db.execute("DROP TRIGGER blocked")
+    assert history.commit_snapshot(key, commit(sid, 1, stream_id=stream)).status == "accepted"
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize("kind", ["chat", "message"])
+def test_tombstones_retire_marks_and_later_replays_cannot_restore_them(kind, snapshot):
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    key, _ = commit_base_snapshot(history)
+    edited = {"type": "message.upsert", "message": dict(raw_message("message-1"), text="alternate")}
+    assert history.commit_delta(key, delta(1, edited)).status == "accepted"
+    ids = {"chat_id": "chat-1"}
+    if kind == "message":
+        ids["message_id"] = "message-1"
+    if snapshot:
+        stream, sid = uuid4(), uuid4()
+        other = StreamKey(ACCOUNT_ID, INSTALLATION_ID, stream)
+        history.begin_snapshot(other, begin(sid, stream_id=stream, chunks=1,
+                                            chats=int(kind == "chat"), messages=int(kind == "message")))
+        history.add_snapshot_chunk(other, chunk(sid, 0, kind, [{"tombstone": True, **ids}], stream_id=stream))
+        assert history.commit_snapshot(other, commit(sid, 1, stream_id=stream)).status == "accepted"
+    else:
+        assert history.commit_delta(key, delta(2, {"type": f"{kind}.delete", **ids})).status == "accepted"
+    replay = delta(2 if snapshot else 3, edited)
+    if kind == "chat":
+        with pytest.raises(InvariantViolation, match="deleted chat"):
+            history.commit_delta(key, replay)
+    else:
+        assert history.commit_delta(key, replay).status == "accepted"
+    with history.database.read() as db:
+        assert not db.execute("SELECT 1 FROM entity_conflicts").fetchone()
+        assert not db.execute("SELECT 1 FROM raw_ingest_events WHERE event_json LIKE '%alternate%'").fetchone()
+
+
 def test_delta_entity_conflict_is_durable_and_idempotent() -> None:
     repositories = create_canonical_repositories("memory")
     key, _ = commit_base_snapshot(repositories.history)
     conflicting = raw_message("message-1")
-    conflicting["text"] = "conflicting"
+    conflicting["direction"] = "outbound"
     for _ in range(2):
         with pytest.raises(InvariantViolation, match="immutable message identifier"):
             repositories.history.commit_delta(
@@ -638,7 +768,7 @@ def test_snapshot_entity_conflict_is_durable_and_idempotent() -> None:
     repair_key = StreamKey(ACCOUNT_ID, INSTALLATION_ID, repair_stream)
     snapshot_id = uuid4()
     conflicting = raw_message("message-1")
-    conflicting["text"] = "conflicting"
+    conflicting["direction"] = "outbound"
     history.begin_snapshot(
         repair_key,
         begin(snapshot_id, stream_id=repair_stream, chats=1, messages=1),

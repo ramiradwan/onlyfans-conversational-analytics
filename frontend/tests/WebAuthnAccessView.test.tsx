@@ -126,7 +126,10 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
       '/api/v1/desktop/session': { role: 'desktop', stage: 'runtime', generation: nativeGeneration, csrf_token: 'A'.repeat(43) },
       '/api/v1/saved-data/login/begin': { windows_hello: true },
       '/api/v1/saved-data/login/windows-hello': { csrf_token: 'saved-session', expires_in: 60 },
-      '/api/v1/saved-data/view': { messages: [{ id: 'fixture', text: 'A saved message', sent_at: '' }], next: null, deletion_pending: false },
+      '/api/v1/saved-data/view': { messages: [
+        { id: 'fixture', text: 'A saved message', sent_at: '', stored_version_kept: true },
+        { id: 'neighbor', text: 'Another saved message', sent_at: '' },
+      ], next: null, deletion_pending: false },
       '/api/v1/saved-data/lock': {},
     };
     if (!Object.hasOwn(replies, path)) throw Error('Unexpected request');
@@ -143,7 +146,10 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     expect(getComputedStyle(screen.getByText('Opening your saved data…')).visibility).toBe('hidden');
     await opened();
   }
-  expect(await screen.findByText('A saved message')).toBeTruthy();
+  const saved = await screen.findByText('A saved message');
+  const messages = screen.getByRole('list', { name: 'Saved messages' });
+  expect(within(messages).getByRole('note').closest('li')).toBe(saved.closest('li'));
+  expect(within(messages).getByText('Another saved message')).toBeTruthy();
   if (action === 'startup') {
     fireEvent.click(screen.getByRole('button', { name: 'View saved metrics' }));
     expect(await screen.findByText('Getting your analytics ready…')).toBeTruthy();

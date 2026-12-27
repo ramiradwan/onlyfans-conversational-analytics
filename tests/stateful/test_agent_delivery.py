@@ -527,6 +527,9 @@ def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() ->
         identifier = driver.create_snapshot()["result"]["snapshot_id"]
         # A newer live update must be represented by a preserved old snapshot record.
         driver.capture(chat(1, updated=2, name="Changed"))
+        changed = message(1, text="New wording")
+        driver.capture(changed)
+        assert driver.capture(changed)["result"] is None
         withdrawn = coverage("conversation.head_reconciled")
         withdrawn["evidence"].update(reconciled_through=None, unread_reason="refused")
         driver.capture(withdrawn)
@@ -537,6 +540,9 @@ def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() ->
         assert {chunk["entity_kind"] for chunk in state["chunks"]} == {"chat", "message", "coverage_evidence"}
         records = next(chunk["records"] for chunk in state["chunks"] if chunk["entity_kind"] == "coverage_evidence")
         assert coverage("conversation.head_reconciled")["evidence"] in records
+        messages = next(chunk["records"] for chunk in state["chunks"] if chunk["entity_kind"] == "message")
+        assert messages == [{"tombstone": False, "message": message(1)["message"]}]
+        assert state["outbox"][-2]["change"] == changed
         assert state["outbox"][-1]["change"] == withdrawn
         frames = driver.connect("fence-snapshot", resume_action="snapshot_required", pending_snapshot_id=None)
         sent = normalized_frames(frames)
@@ -911,7 +917,7 @@ class Deletion(General):
 
 settings.register_profile("agent_tier_a_general", max_examples=5, stateful_step_count=10, deadline=None)
 settings.register_profile("agent_tier_a_deletion", max_examples=4, stateful_step_count=10, deadline=None)
-settings.register_profile("dev", max_examples=3, stateful_step_count=6, deadline=None)
-settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "dev"))
+settings.register_profile("agent_dev", max_examples=3, stateful_step_count=6, deadline=None)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "agent_dev"))
 TestAgentDeliveryGeneral = General.TestCase
 TestAgentDeliveryDeletion = Deletion.TestCase

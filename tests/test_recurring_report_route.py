@@ -1146,10 +1146,10 @@ def test_conversation_subjects_first_creator_message(env, tmp_path, monkeypatch,
 
         materialize = canonical_source._transaction_message
 
-        def invalid_source(account, location, row):
+        def invalid_source(account, location, row, **metadata):
             if location.message_id == 'first':
                 row = (*tuple(row)[:6], 'x' * 129, *tuple(row)[7:])
-            return materialize(account, location, row)
+            return materialize(account, location, row, **metadata)
 
         monkeypatch.setattr(canonical_source, '_transaction_message', invalid_source)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):

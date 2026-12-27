@@ -465,6 +465,8 @@ def test_one_sender_does_not_own_another_participants_messages(history, owner):
     other = dict(frames.raw_message("other", sent_at="2026-07-19T11:00:02Z"), sender_platform_user_id="other")
     key, _ = frames.commit_base_snapshot(history, chats=[chat], messages=[frames.raw_message("target"), other,
                                                                         outbound("sent")])
+    frames.commit_base_snapshot(history, stream_id=uuid4(), chats=[chat], messages=[
+        dict(m, text="alternate") for m in (frames.raw_message("target"), other, outbound("sent"))])
     remove(history, "participant")
     send(history, key, 1, frames.raw_message("target"))
     check(history, ["other", "sent"])
@@ -473,6 +475,7 @@ def test_one_sender_does_not_own_another_participants_messages(history, owner):
     check(history, ["other", "returned", "sent"])
     with history.database.read() as db:
         assert not db.execute("SELECT 1 FROM participant_deletion_chat_scopes").fetchone()
+        assert {r[0] for r in db.execute("SELECT entity_id FROM entity_conflicts")} == {"other", "sent"}
         from app.analytics.query_canonical import CanonicalQuestionScope
         from app.analytics.query_execution import QuestionBudget, QuestionLimits
 
@@ -491,6 +494,8 @@ def test_restore_keeps_both_the_message_and_its_later_event(history, tmp_path, k
     key, _ = frames.commit_base_snapshot(history)
     send(history, key, 1, frames.raw_message("old", sent_at=BEFORE))
     send(history, key, 2, frames.raw_message("new", sent_at=AFTER))
+    send(history, key, 3, dict(frames.raw_message("old", sent_at=BEFORE), text="alternate"))
+    send(history, key, 4, dict(frames.raw_message("new", sent_at=AFTER), text="alternate"))
     backup = tmp_path / "later.db"
     backup_canonical_database(history.database, backup)
     current = create_canonical_repositories("sqlite", canonical_path=tmp_path / "other" / "store.db").history
@@ -500,7 +505,8 @@ def test_restore_keeps_both_the_message_and_its_later_event(history, tmp_path, k
     check(current, ["new"])
     with current.database.read() as db:
         assert [r[0] for r in db.execute(
-            "SELECT scope_key FROM raw_event_references WHERE scope_kind='message'")] == ["new"]
+            "SELECT scope_key FROM raw_event_references WHERE scope_kind='message'")] == ["new", "new"]
+        assert [r[0] for r in db.execute("SELECT entity_id FROM entity_conflicts")] == ["new"]
 
 
 @pytest.mark.parametrize("kind", ["account", "conversation", "participant", "message"])

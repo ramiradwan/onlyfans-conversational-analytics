@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import json
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -336,7 +336,11 @@ class Harness:
         unstarted = self.stream("unstarted")
         self.frame(self.chat("unstarted", key=unstarted, source_seq=1), "commit_delta", "A06", key=unstarted)
         message = self.message("a7-message", "base"); self.frame(message, "commit_delta")
-        self.frame(self.message("a7-message", "base", text="changed"), "commit_delta", "A07"); self._recover("a7", "A07")
+        edited = self.message("a7-message", "base", text="changed")
+        assert self.frame(edited, "commit_delta", "A07").disposition == "accepted"
+        changed_sender = replace(self.message("a7-message", "base"), sender_platform_user_id="other")
+        assert self.frame(changed_sender, "commit_delta", "A07").disposition == "rejected"
+        self._recover("a7", "A07")
         self.frame(self.chat("base", fan="different"), "commit_delta", "A08"); self._recover("a8", "A08")
         self.frame(self.chat("base", name="same-time-conflict", updated_at="2026-07-19T10:00:00+00:00"), "commit_delta", "A09"); self._recover("a9", "A09")
         self.frame(self.message("orphan", "missing"), "commit_delta", "A10"); self._recover("a10", "A10")
@@ -930,14 +934,17 @@ def test_snapshot_older_chat_does_not_replace_newer_canonical_chat() -> None:
     assert harness.adapter.observe_state(stream).active_chats["base"]["display_name"] == "newer"
 
 
-def test_snapshot_changed_existing_message_is_rejected_without_mutation() -> None:
+@pytest.mark.parametrize("direction,expected", [("inbound", "accepted"), ("outbound", "rejected")])
+def test_snapshot_changed_text_preserves_identity(direction, expected) -> None:
     harness = Harness("snapshot-message-conflict")
     harness.frame(harness.message("immutable", "base", text="first"), "commit_delta", "D06")
     stream, snapshot = harness.stream("message-conflict"), harness.new_id("message-conflict")
     harness.frame(ModelSnapshotBeginCommand(snapshot, 1, 1, 0, 1, 0), "begin_snapshot", key=stream)
-    harness.frame(ModelSnapshotChunkCommand(snapshot, 0, "message", [message_record("immutable", "base")]), "add_snapshot_chunk", key=stream)
+    record = message_record("immutable", "base")
+    record["message"]["direction"] = direction
+    harness.frame(ModelSnapshotChunkCommand(snapshot, 0, "message", [record]), "add_snapshot_chunk", key=stream)
     outcome = harness.frame(ModelSnapshotCommitCommand(snapshot, 1), "commit_snapshot", key=stream)
-    assert outcome.disposition == "rejected"
+    assert outcome.disposition == expected
     assert harness.adapter.observe_state(stream).active_messages["immutable"]["text"] == "first"
 
 

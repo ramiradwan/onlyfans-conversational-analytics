@@ -10,7 +10,6 @@ from app.analytics.evidence_context import read_reply_target
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.persistence import sqlite_api
 from app.persistence.factory import create_canonical_repositories
-from app.persistence.history import InvariantViolation
 from app.persistence.retention import CreatorVaultRetention
 from tests.test_durable_ingestion import ACCOUNT, commit_seed, delta, identity, payload
 
@@ -138,18 +137,17 @@ def test_sparse_enrichment_commutes_without_text_work(history, first, second, re
 
 def test_conflicts_are_sticky_and_cannot_override_content(history):
     send(history, 11)
-    before = current_text_inputs(history)
     send(history, 12, observation=observation())
-    with pytest.raises(InvariantViolation, match="immutable"):
-        send(history, 13, text="different", observation=observation(reply=["ref", "elsewhere"]))
+    send(history, 13, text="different", observation=observation(reply=["ref", "elsewhere"]))
     assert stored(history)[0] == observation()
-    snapshot(history, 13, observation=observation(reply=["ref", "elsewhere"], media_count=2,
+    before = current_text_inputs(history)
+    snapshot(history, 14, observation=observation(reply=["ref", "elsewhere"], media_count=2,
         is_from_queue=True, changed_at="2026-07-19T10:03:00.000Z"))
-    send(history, 14, observation=observation())
+    send(history, 15, observation=observation())
     assert stored(history)[0] == observation(reply=["conflict"], media_count="conflict",
         is_from_queue="conflict", changed_at="conflict")
     assert current_text_inputs(history) == before
-    send(history, 15, message_id="target")
+    send(history, 16, message_id="target")
     assert resolve(history) is None
 
 
@@ -171,6 +169,17 @@ def test_observation_write_failure_rolls_back_message_and_checkpoint(history):
     event["change"]["message"]["observation"]["reply"] = ["ref", "another"]
     assert repo.commit_delta(key, payload("ingest.delta", event)).status == "rejected"
     assert stored(history)[0] == observation()
+
+
+@pytest.mark.parametrize("ingest", [send, snapshot])
+def test_changed_time_alone_does_not_mark_the_message(history, ingest):
+    send(history, 11, observation=observation())
+    with history[0].database.transaction() as db:
+        db.execute("UPDATE account_messages SET upstream_updated_at='2026-07-19T10:01:00Z'")
+    assert ingest(history, 12, observation=observation(changed_at="2026-07-19T10:02:00.000Z")) is None
+    with history[0].database.read() as db:
+        assert not db.execute("SELECT 1 FROM entity_conflicts").fetchone()
+    assert stored(history)[0]["changed_at"] == "conflict"
 
 
 def test_distinct_missing_states_and_opaque_targets(history):
@@ -251,6 +260,7 @@ def test_redacted_replay_cannot_enrich_a_new_lifecycle(history):
 def test_observations_follow_canonical_erasure_and_do_not_recreate_records(history, scope):
     send(history, 11, observation=observation())
     send(history, 12, message_id="target")
+    send(history, 13, text="changed")
     assert resolve(history) is not None
     retention = CreatorVaultRetention(history[0].database, clock=lambda: NOW)
     if scope == "expiry":
@@ -264,5 +274,7 @@ def test_observations_follow_canonical_erasure_and_do_not_recreate_records(histo
     else:
         retention.delete_message(ACCOUNT, "message-1" if scope == "source" else "target")
     assert resolve(history) is None
+    with history[0].database.read() as db:
+        assert db.execute("SELECT count(*) FROM entity_conflicts").fetchone()[0] == int(scope == "target")
     if scope != "target":
         assert stored(history) is None

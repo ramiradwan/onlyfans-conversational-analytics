@@ -212,14 +212,24 @@ describe('Conversation questions', () => {
     expect(screen.queryByRole('option', { name: /Pricing discussions/ })).toBeNull();
   });
   it('shows paginated results and opens source text and the saved conversation', async () => {
-    setup(); await run();
+    const page = thread();
+    page.items[0].text = evidence().text;
+    page.items.push({ ...page.items[0], message_id: 'another', text: 'Synthetic saved conversation', stored_version_kept: true });
+    const { api, update } = setup({}, vi.fn(async () => page));
+    await run();
     expect(screen.getByRole('table', { name: 'Conversation question results' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
     const dialog = await screen.findByRole('dialog');
     await within(dialog).findByText(evidence().text);
     expect(dialog.querySelector('img')).toBeNull();
+    expect(within(dialog).queryByRole('note')).toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Open conversation' }));
-    await within(dialog).findByText('Synthetic saved conversation');
+    const neighbor = await within(dialog).findByText('Synthetic saved conversation');
+    expect(within(dialog).getByRole('note').closest('li')).toBe(neighbor.closest('li'));
+    vi.mocked(api.evidence).mockResolvedValue({ ...evidence(), stored_version_kept: true });
+    act(() => update({ ...context(), viewRevision: 8 }));
+    await waitFor(() => expect(within(dialog).getAllByRole('note')).toHaveLength(3));
+    expect(within(dialog).getByRole('blockquote').textContent).toBe(evidence().text);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });

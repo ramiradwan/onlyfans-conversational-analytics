@@ -24,6 +24,7 @@ from app.onboarding.admission_routes import GENERATION, authorize_desktop_passke
 from app.persistence.account_passkey import AccountPasskeyBindings
 from app.persistence.archive_export import CreatorVaultExporter
 from app.persistence.auth import AuthenticationStateError, SavedDataOwner, SQLiteAuthenticationStore
+from app.persistence.history import mark_stored_versions
 from app.persistence.retention import RetentionPolicyError, account_kept_days, due_until
 from app.security.account_passkey_windows import WindowsHelloRefused
 from app.security.activation_gate import REQUIRED_GRANTS, current_activation
@@ -260,9 +261,11 @@ def view(request: Request, after: str = Query("", max_length=2048),
                   AND p.vault_enabled=1 AND m.message_id>? AND retention_utc_us(m.sent_at)>?
                 ORDER BY m.message_id LIMIT 51
             """, (account, after, due)).fetchall()
+            messages = [dict(row) for row in rows[:50]]
+            mark_stored_versions(db, account, messages, key="id")
             head = _archive_head(db, account)
         from hashlib import sha256
-        return {"revision": sha256(repr(head).encode()).hexdigest(), "messages": [dict(row) for row in rows[:50]],
+        return {"revision": sha256(repr(head).encode()).hexdigest(), "messages": messages,
                 "next": rows[49]["id"] if len(rows) > 50 else None, "deletion_pending": bool(head and head[-1])}
 
 

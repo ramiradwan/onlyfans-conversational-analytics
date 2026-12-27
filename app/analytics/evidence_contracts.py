@@ -36,11 +36,12 @@ class EvidenceMessage(QuestionRecord):
     stream_epoch: Count
     source_sequence: Count
     source_state_token: Annotated[StrictStr, Field(max_length=128)] | None = Field(default=None, repr=False)
+    stored_version_kept: bool = Field(default=False, strict=True)
 
     def reference(self, span: SourceSpan | None = None) -> QuestionEvidence:
         """Describe this exact message version without copying its text."""
 
-        payload = self.model_dump(mode="json", exclude={"source_revision", "source_state_token"})
+        payload = self.model_dump(mode="json", exclude={"source_revision", "source_state_token", "stored_version_kept"})
         encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True,
                              separators=(",", ":")).encode("utf-8")
         digest = hashlib.sha256(b"ofca:evidence-message:v1\0" + encoded).hexdigest()
@@ -63,6 +64,7 @@ class ResolvedEvidence(QuestionRecord):
     direction: Literal["inbound", "outbound"]
     checked_at: Instant
     browser_span: SourceSpan | None = None
+    stored_version_kept: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
 
 class EvidenceContextRequest(ReportRequest):
@@ -77,6 +79,7 @@ class EvidenceContextItem(QuestionRecord):
     text: Annotated[StrictStr, Field(max_length=MAX_EVIDENCE_TEXT_CHARS, repr=False)]
     direction: Literal["inbound", "outbound"]
     browser_span: SourceSpan | None = None
+    stored_version_kept: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
 
 class ResolvedEvidenceContext(QuestionRecord):

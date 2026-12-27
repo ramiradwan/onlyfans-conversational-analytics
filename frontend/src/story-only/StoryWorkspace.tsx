@@ -552,6 +552,7 @@ function vaultApi(journey: StoryJourneyName): CreatorVaultApi {
 const storyMessageApi: MessageApi = {
   async getPage({ conversationId }): Promise<MessagePageResponse> {
     const fan = FANS.find(([id]) => `${id}-conversation` === conversationId) ?? FANS[0];
+    const showNotice = new URLSearchParams(location.search).get('state') === 'stored-version-kept';
     const base = Date.parse(AS_OF);
     const lines: Array<['inbound' | 'outbound', string]> = [
       ['inbound', 'Hey! Loved the post from this morning.'],
@@ -572,6 +573,7 @@ const storyMessageApi: MessageApi = {
         sent_at: new Date(base - (lines.length - index) * 9 * 60_000).toISOString(),
         direction,
         sentiment: index === lines.length - 1 ? fan[4] : 'neutral',
+        ...(showNotice && index === (fan === FANS[1] ? 3 : 2) && { stored_version_kept: true }),
       })),
       older_cursor: null,
       has_older_stored_items: false,

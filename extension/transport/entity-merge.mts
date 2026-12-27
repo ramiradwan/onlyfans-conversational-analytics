@@ -121,7 +121,7 @@ export function mergeChat(existing: ChatMaterial | null | undefined, incoming: C
   );
 }
 
-/** Applies the immutable account-level message merge contract. */
+/** Keep the last wording for deduplication. Brain owns the stored text. */
 export function mergeMessage(existing: MessageMaterial | null | undefined, incoming: MessageMaterial): MergeResult<MessageMaterial> {
   const incomingId = requireEntityId(incoming, 'message_id', 'Message');
   if (existing === null || existing === undefined) {
@@ -162,9 +162,11 @@ export function mergeMessage(existing: MessageMaterial | null | undefined, incom
       value: nextTombstone,
     };
   }
-  const { event_kind: existingKind, observation: prior, ...existingRecord } = existing;
-  const { event_kind: incomingKind, observation: next, ...incomingRecord } = incoming;
+  const { text: existingText, event_kind: existingKind, observation: prior, ...existingRecord } = existing;
+  const { text: incomingText, event_kind: incomingKind, observation: next, ...incomingRecord } = incoming;
   if (normalizedMaterialEqual(existingRecord, incomingRecord)) {
+    // Keep evidence for different wordings separate, including in a repair snapshot.
+    if (existingText !== incomingText) return { action: 'replace', value: clone(incoming) };
     const observation = mergeObservation(prior, next);
     if ((incomingKind == null || normalizedMaterialEqual(existingKind, incomingKind))
       && normalizedMaterialEqual(prior, observation)) {

@@ -10,6 +10,7 @@ import type { FindingsState, FindingsStore } from '../../store/findingsStore';
 import { StatusLine } from '../ui/ReservedRegion';
 import { ResultSlot } from '../ui/ResultSlot';
 import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
+import { StoredVersionNote } from '../ui/StoredVersionNote';
 
 function showCitation(view: HTMLElement, row: HTMLElement, jump = false) {
   if (jump) row.focus({ preventScroll: true });
@@ -110,6 +111,7 @@ export function MentionEvidenceDialog({ state, actions, conversations, onExited 
             {!state.sourceContext && <Box component="blockquote" sx={{ m: 0, p: 2, borderLeft: 3, borderColor: 'divider', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
               {span ? <>{source.text.slice(0, span.start)}<mark>{source.text.slice(span.start, span.end)}</mark>{source.text.slice(span.end)}</> : source.text || 'This message has no text.'}
             </Box>}
+            {!state.sourceContext && source.stored_version_kept && <StoredVersionNote />}
             {state.sourceContext && <Stack spacing={2} aria-label="Surrounding saved messages">
               <Typography variant="h6">Surrounding saved messages</Typography>
               <Typography variant="body2">
@@ -126,12 +128,14 @@ export function MentionEvidenceDialog({ state, actions, conversations, onExited 
                   <Button onClick={() => jumpToMessage(original.current)}>Go to original message</Button>}
                 {index === reply && <Button onClick={() => jumpToMessage(citation.current)}>Back to reply</Button>}
                 <Typography sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.browser_span ? <>{item.text.slice(0, item.browser_span.start)}<mark>{item.text.slice(item.browser_span.start, item.browser_span.end)}</mark>{item.text.slice(item.browser_span.end)}</> : item.text || 'This message has no text.'}</Typography>
+                {item.stored_version_kept && <StoredVersionNote />}
               </Box>)}
               {reply != null && typeof reply === 'object' && <Box ref={original} tabIndex={-1}
                 sx={{ p: 2, border: 1, borderColor: 'divider' }}>
                 <Typography variant="subtitle2">The message this replied to</Typography>
                 <Typography variant="body2">{reply.direction === 'inbound' ? 'Received' : 'Sent'} · {formatMessageTime(reply.reference.sent_at)}</Typography>
                 <Typography sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{reply.text || 'This message has no text.'}</Typography>
+                {reply.stored_version_kept && <StoredVersionNote />}
                 <Button onClick={() => jumpToMessage(citation.current)}>Back to reply</Button>
               </Box>}
             </Stack>}

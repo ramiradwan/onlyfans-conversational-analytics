@@ -246,7 +246,7 @@ export const messageView = object({
   sent_at: isoDateTime,
   direction: literal('inbound', 'outbound'),
   sentiment: literal('positive', 'neutral', 'negative', 'unknown'),
-});
+}, { stored_version_kept: boolean });
 
 export const conversationCoverage = object({
   status: literal('unknown', 'partial', 'complete'),

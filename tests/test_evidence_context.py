@@ -83,6 +83,36 @@ def save_reference(db, reply, *, owner=ACCOUNT, message_id=LOCATION.message_id):
                (owner, message_id, json.dumps(observation), NOW.isoformat()))
 
 
+def test_saved_quote_and_context_use_live_notices_without_changing_the_reference(stored):
+    with stored.database.transaction() as db:
+        insert(db, 'original', (NOW - timedelta(hours=2)).isoformat())
+        insert(db, 'neighbor', (NOW - timedelta(minutes=45)).isoformat())
+        save_reference(db, ['ref', 'original'])
+    resolver, ref, source = prepared(stored, span=SourceSpan(start=1, end=2))
+    plan = context_plan(ref, before=0, include_reply=True)
+    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=5000))
+    assert 'stored_version_kept' not in resolver.resolve(policy(), ref).model_dump()
+    with stored.database.read_snapshot() as db:
+        page = evidence_context.neighbors(db, source, ACCOUNT, LOCATION, plan, NOW, budget)
+    with stored.database.transaction() as db:
+        db.executemany("""INSERT INTO entity_conflicts(creator_account_id,entity_kind,entity_id,reason,
+            existing_hash,incoming_hash,stream_epoch,source_seq,observed_at) VALUES (?,?,?,?,'first','other',1,2,?)""",
+            [(account, kind, message, reason, NOW.isoformat()) for account, kind, message, reason in (
+                (ACCOUNT, 'message', LOCATION.message_id, 'stored_version_kept'),
+                (ACCOUNT, 'message', 'original', 'stored_version_kept'),
+                ('other', 'message', 'neighbor', 'stored_version_kept'),
+                (ACCOUNT, 'chat', 'neighbor', 'stored_version_kept'),
+                (ACCOUNT, 'message', 'neighbor', 'other'))])
+    with stored.database.read_snapshot() as db:
+        result = evidence_context.verify_neighbors(db, ACCOUNT, plan, page, NOW, budget)
+    assert [item.stored_version_kept for item in result.items] == [True, False]
+    assert result.reply_to.stored_version_kept
+    quote = resolver.resolve(policy(), ref)
+    assert quote.reference == ref and quote.text == TEXT and quote.browser_span == SourceSpan(start=1, end=3)
+    assert quote.model_dump()['stored_version_kept'] is True
+    assert source.read_evidence_message(ACCOUNT, LOCATION, budget, incoming_participant=True).stored_version_kept
+
+
 def test_context_links_only_an_independently_stored_original_and_reuses_visible_rows(stored):
     with stored.database.transaction() as db:
         insert(db, 'original', (NOW - timedelta(hours=2)).isoformat())

@@ -7,12 +7,16 @@ import { useSavedResults, useStartupMessage } from '../../hooks/useStartupMessag
 import type { QuestionState, QuestionStore } from '../../store/questionStore';
 import { ResultSlot } from '../ui/ResultSlot';
 import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
+import { StoredVersionNote } from '../ui/StoredVersionNote';
 
 export function QuestionSourceDialog({ state, actions }: { state: QuestionState; actions: QuestionStore['actions'] }) {
   const { startup: analytics, renewing } = useSavedResults('analytics', Boolean(state.source), state.sourceLoading);
   const inbox = useStartupMessage('inbox');
   const interrupted = useInterrupted();
   const { source, thread, threadPhase } = state;
+  // The quote and its copy in the open page can be checked at different times.
+  const matching = thread?.items.find(item => item.message_id === source?.location.message_id);
+  const quoteKept = source?.stored_version_kept || matching?.stored_version_kept;
   const phaseMessage = !state.canRun ? analytics ?? state.message : threadPhase === 'messages' ? inbox ?? 'Loading saved messages…' : analytics ?? 'Opening message…';
   return (
     <Dialog open={state.sourceLoading || source !== null || state.sourceError !== null} onClose={actions.closeSource} fullWidth maxWidth="md"
@@ -29,6 +33,7 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
           <Box component="blockquote" sx={{ m: 0, p: 2, borderLeft: 3, borderColor: 'divider', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
             {source.text || 'This message has no text.'}
           </Box>
+          {quoteKept && <StoredVersionNote />}
           <Button variant="outlined" onClick={() => void actions.openConversation()} disabled={interrupted || threadPhase !== null} sx={{ alignSelf: 'flex-start' }}>
             <Box component="span" sx={{ display: 'grid' }}>
               <Box component="span" aria-hidden={Boolean(thread)} sx={{ gridArea: '1 / 1', visibility: thread ? 'hidden' : 'visible' }}>Open conversation</Box>
@@ -46,6 +51,7 @@ export function QuestionSourceDialog({ state, actions }: { state: QuestionState;
                   {message.direction === 'inbound' ? 'Received' : 'Sent'} · {formatMessageTime(message.sent_at)}
                 </Typography>
                 <Typography sx={{ whiteSpace: 'pre-wrap' }}>{message.text || 'This message has no text.'}</Typography>
+                {(message === matching ? quoteKept : message.stored_version_kept) && <StoredVersionNote />}
               </Box>)}
             </Stack>
             {thread.items.length === 0 && <Typography>No messages are available on this page.</Typography>}

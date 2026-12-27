@@ -31,7 +31,7 @@ from app.persistence.managed_recovery import migration_backups_dir, remove_set_a
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.persistence.message_observations import observe_message, observe_snapshot
 from app.persistence.deletion_scope import was_deleted
-from app.persistence.retention import RetentionPolicyError, account_kept_days, due_until
+from app.persistence.retention import RetentionPolicyError, account_kept_days, due_until, purge_message_conflicts
 from app.persistence.catchup import CatchupLedger, CatchupEvidenceError
 
 
@@ -45,6 +45,19 @@ def _json(value: Any) -> str:
 
 def _hash(value: Any) -> str:
     return "sha256:" + hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def mark_stored_versions(connection, account_id, items, *, key="message_id") -> None:
+    """Mark only the messages in this page, including marks made after projection."""
+    marked = {row[0] for row in connection.execute(
+        """SELECT entity_id FROM entity_conflicts WHERE creator_account_id=?
+           AND entity_kind='message' AND entity_id IN (SELECT value FROM json_each(?))
+           AND reason='stored_version_kept'""",
+        (account_id, _json([item[key] for item in items])),
+    )}
+    for item in items:
+        if item[key] in marked:
+            item["stored_version_kept"] = True
 
 
 def _iso(value: datetime | str) -> str:
@@ -623,12 +636,13 @@ class HistoryRepository:
         self, connection: sqlite3.Connection, account_id: str, message: dict[str, Any],
         epoch: int, source_seq: int, event_id: str | None, now: str,
         check_id: str | None = None,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
+        """Return whether the view changed and whether to discard the incoming body."""
         if self._tombstoned(connection, account_id, "message", message["message_id"]):
-            return False
+            return False, True
         if was_deleted(connection, account_id, message["chat_id"], participant=message["sender_platform_user_id"],
                        at=message["sent_at"], message=message["message_id"]):
-            return False
+            return False, True
         parent = connection.execute(
             "SELECT is_deleted FROM account_chats WHERE creator_account_id=? AND chat_id=?",
             (account_id, message["chat_id"]),
@@ -647,22 +661,31 @@ class HistoryRepository:
             clean.pop("event_kind", None)
         content_hash = _hash(clean)
         row = connection.execute(
-            """SELECT content_hash,upstream_updated_at,is_deleted,chat_id,sender_platform_user_id,
-                      text,sent_at,direction,event_kind_json FROM account_messages
+            """SELECT content_hash,is_deleted,chat_id,sender_platform_user_id,
+                      sent_at,direction,text,event_kind_json FROM account_messages
                WHERE creator_account_id=? AND message_id=?""",
             (account_id, message["message_id"]),
         ).fetchone()
         if row is not None:
-            if row[2] or row[0] == content_hash:
-                return False
-            core = (message['chat_id'], message['sender_platform_user_id'], message['text'],
-                    message['sent_at'], message['direction'])
-            if tuple(row[3:8]) != core or row[1] != message.get('upstream_updated_at'):
+            if row[1]:
+                return False, True
+            core = (message["chat_id"], message["sender_platform_user_id"], message["sent_at"], message["direction"])
+            if tuple(row[2:6]) != core:
                 raise InvariantViolation("immutable message identifier has conflicting content")
-            if clean.get('event_kind') is None:
-                return False
-            if row[8] == _json(clean['event_kind']):
-                return False
+            if row[6] != message["text"]:
+                marked = connection.execute(
+                    """INSERT INTO entity_conflicts(
+                           creator_account_id,entity_kind,entity_id,existing_hash,incoming_hash,
+                           stream_epoch,source_seq,observed_at,reason
+                       ) SELECT ?1,'message',?2,?3,?4,?5,?6,?7,'stored_version_kept'
+                         WHERE NOT EXISTS (SELECT 1 FROM entity_conflicts
+                           WHERE creator_account_id=?1 AND entity_kind='message' AND entity_id=?2
+                             AND reason='stored_version_kept')""",
+                    (account_id, message["message_id"], row[0], content_hash, epoch, source_seq, now),
+                )
+                return bool(marked.rowcount), True
+            if clean.get("event_kind") is None or row[7] == _json(clean["event_kind"]):
+                return False, False
         stored = connection.execute(
             """INSERT INTO account_messages(
                    creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,direction,
@@ -670,9 +693,7 @@ class HistoryRepository:
                    winning_event_id,is_deleted,updated_at,event_kind_json
                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
                ON CONFLICT(creator_account_id,message_id) DO UPDATE SET
-                   chat_id=excluded.chat_id,sender_platform_user_id=excluded.sender_platform_user_id,
-                   text=excluded.text,sent_at=excluded.sent_at,direction=excluded.direction,
-                   upstream_updated_at=excluded.upstream_updated_at,content_hash=excluded.content_hash,
+                   content_hash=excluded.content_hash,
                    winning_stream_epoch=excluded.winning_stream_epoch,
                    winning_source_seq=excluded.winning_source_seq,
                    winning_event_id=excluded.winning_event_id,is_deleted=0,updated_at=excluded.updated_at,
@@ -686,7 +707,7 @@ class HistoryRepository:
         if not stored.rowcount:
             raise InvariantViolation("message was not stored")
         self.catchup.attribute_insert(connection, account_id, check_id, message["sent_at"])
-        return True
+        return True, False
 
     @staticmethod
     def _add_missing_members(connection, account_id, conversation_id, now):
@@ -763,6 +784,10 @@ class HistoryRepository:
         ).rowcount
         if existing is not None and not removed and not restoring:
             return False
+        if removed and not restoring:
+            purge_message_conflicts(connection, account_id,
+                f"SELECT message_id FROM account_messages WHERE creator_account_id=? AND {key}=?",
+                account_id, entity_id)
         connection.execute(
             """INSERT INTO entity_tombstones(
                    creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,source_seq,event_id,deleted_at
@@ -985,9 +1010,9 @@ class HistoryRepository:
                   AND t.entity_kind='message' AND t.entity_id=s.message_id
                 WHERE s.creator_account_id=? AND s.agent_installation_id=?
                   AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=0
-                  AND t.entity_id IS NULL AND m.is_deleted=0 AND (m.chat_id<>s.chat_id OR m.sender_platform_user_id<>s.sender_platform_user_id
-                       OR m.text<>s.text OR m.sent_at<>s.sent_at OR m.direction<>s.direction
-                       OR m.upstream_updated_at IS NOT s.upstream_updated_at)
+                  AND t.entity_id IS NULL AND m.is_deleted=0
+                  AND (m.chat_id<>s.chat_id OR m.sender_platform_user_id<>s.sender_platform_user_id
+                       OR m.sent_at<>s.sent_at OR m.direction<>s.direction)
                 LIMIT 1""",
             scope,
         ).fetchone()
@@ -996,7 +1021,12 @@ class HistoryRepository:
 
         connection.execute(
             """CREATE TEMP TABLE snapshot_changed_messages AS
-               SELECT s.chat_id,s.message_id,s.is_tombstone AS erase,m.message_id IS NULL AS missing
+               SELECT s.chat_id,s.message_id,s.is_tombstone AS erase,m.message_id IS NULL AS missing,
+                      s.rowid AS staged,
+                      CASE WHEN m.text<>s.text THEN CASE WHEN EXISTS (
+                          SELECT 1 FROM entity_conflicts WHERE creator_account_id=s.creator_account_id
+                          AND entity_kind='message' AND entity_id=s.message_id AND reason='stored_version_kept'
+                      ) THEN 'repeat' ELSE 'new' END END AS mark
                  FROM snapshot_message_records s
                  LEFT JOIN account_messages m
                    ON m.creator_account_id=s.creator_account_id AND m.message_id=s.message_id
@@ -1007,9 +1037,34 @@ class HistoryRepository:
                   AND s.agent_stream_id=? AND s.snapshot_id=?
                   AND ((s.is_tombstone=1 AND (t.entity_id IS NULL OR m.is_deleted=0))
                     OR (s.is_tombstone=0 AND t.entity_id IS NULL AND (m.message_id IS NULL
-                        OR (m.is_deleted=0 AND s.event_kind_json IS NOT NULL
-                            AND m.event_kind_json IS NOT s.event_kind_json))))""", scope,
+                        OR (m.is_deleted=0 AND (m.text<>s.text OR (s.event_kind_json IS NOT NULL
+                            AND m.event_kind_json IS NOT s.event_kind_json))))))""", scope,
         )
+        expected, disputed, marks = connection.execute(
+            """SELECT count(*) FILTER (WHERE erase=0 AND missing=1), count(mark), count(*) FILTER (WHERE mark='new')
+               FROM snapshot_changed_messages"""
+        ).fetchone()
+        if disputed:
+            # Only a new mark needs a page refresh. Both new and repeated disputes
+            # must leave staging before any event kind or observation is merged.
+            marked = connection.execute(
+                """INSERT INTO entity_conflicts(
+                       creator_account_id,entity_kind,entity_id,existing_hash,incoming_hash,
+                       stream_epoch,source_seq,observed_at,reason
+                   ) SELECT s.creator_account_id,'message',s.message_id,m.content_hash,s.content_hash,
+                            ?,?,?,'stored_version_kept'
+                     FROM snapshot_changed_messages x
+                     CROSS JOIN snapshot_message_records s ON s.rowid=x.staged
+                     CROSS JOIN account_messages m ON m.creator_account_id=s.creator_account_id AND m.message_id=x.message_id
+                     WHERE x.mark='new'""", (epoch, source_seq, now),
+            )
+            discarded = connection.execute(
+                """DELETE FROM snapshot_message_records WHERE rowid IN
+                   (SELECT staged FROM snapshot_changed_messages WHERE mark IS NOT NULL)"""
+            )
+            if marked.rowcount != marks or discarded.rowcount != disputed:
+                raise InvariantViolation("snapshot message conflict was not recorded")
+            connection.execute("DELETE FROM snapshot_changed_messages WHERE mark='repeat'")
         stored = connection.execute(
             """INSERT INTO account_messages(
                    creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,
@@ -1024,9 +1079,6 @@ class HistoryRepository:
                   AND s.agent_stream_id=? AND s.snapshot_id=? AND x.erase=0 AND x.missing=1""",
             (account_id, epoch, source_seq, now, *scope),
         )
-        expected = connection.execute(
-            "SELECT count(*) FROM snapshot_changed_messages WHERE erase=0 AND missing=1"
-        ).fetchone()[0]
         if stored.rowcount != expected:
             raise InvariantViolation("snapshot message was not stored")
         connection.execute(
@@ -1055,6 +1107,11 @@ class HistoryRepository:
                     SELECT message_id FROM snapshot_changed_messages WHERE erase=1
                 )""", (now, account_id),
         )
+        purge_message_conflicts(connection, account_id,
+            """SELECT message_id FROM snapshot_changed_messages WHERE erase=1
+               UNION ALL SELECT m.message_id FROM snapshot_changed_chats x
+               CROSS JOIN account_messages m ON m.creator_account_id=? AND m.chat_id=x.chat_id
+               WHERE x.erase=1""", account_id)
         observe_snapshot(connection, scope, now)
         return bool(connection.execute(
             "SELECT EXISTS(SELECT 1 FROM snapshot_changed_chats) OR EXISTS(SELECT 1 FROM snapshot_changed_messages)"
@@ -1076,7 +1133,7 @@ class HistoryRepository:
         with self.database.transaction() as connection:
             existing = connection.execute(
                 f"""SELECT content_hash FROM {table}
-                    WHERE creator_account_id=? AND {id_column}=?""",
+                    WHERE creator_account_id=? AND {id_column}=? AND is_deleted=0""",
                 (key.creator_account_id, entity_id),
             ).fetchone()
             epoch = connection.execute(
@@ -1189,7 +1246,8 @@ class HistoryRepository:
                     WHERE s.creator_account_id=? AND s.agent_installation_id=?
                       AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=0
                       AND t.entity_id IS NULL AND m.is_deleted=0
-                      AND m.content_hash<>s.content_hash""",
+                      AND (m.chat_id<>s.chat_id OR m.sender_platform_user_id<>s.sender_platform_user_id
+                           OR m.sent_at<>s.sent_at OR m.direction<>s.direction)""",
                 common,
             )
 
@@ -1585,17 +1643,10 @@ class HistoryRepository:
             if payload.source_seq != checkpoint + 1:
                 return IngestResult("gap", checkpoint, code="sequence_gap", retryable=True,
                                     detail=f"expected source sequence {checkpoint + 1}")
-            connection.execute(
-                """INSERT INTO raw_ingest_events(
-                       creator_account_id,agent_installation_id,agent_stream_id,event_id,source_seq,
-                       origin,observed_at,fingerprint,event_json,committed_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (*key.sql(), str(payload.event_id), payload.source_seq, payload.acquisition_origin,
-                 now, fingerprint, _json(document), now),
-            )
             change = document["change"]
             kind = change["type"]
             changed = False
+            discard_body = False
             conversation_id: str | None = None
             if kind == "chat.upsert":
                 changed = self._merge_chat(connection, key.creator_account_id, change["chat"], epoch,
@@ -1612,9 +1663,15 @@ class HistoryRepository:
                                               str(payload.event_id), now)
             elif kind == "message.upsert":
                 conversation_id = change["message"]["chat_id"]
-                changed = self._merge_message(connection, key.creator_account_id, change["message"], epoch,
-                                              payload.source_seq, str(payload.event_id), now, document.get("check_id"))
-                observe_message(connection, key, str(payload.event_id), change["message"], now)
+                changed, discard_body = self._merge_message(
+                    connection, key.creator_account_id, change["message"], epoch,
+                    payload.source_seq, str(payload.event_id), now, document.get("check_id"),
+                )
+                if discard_body:
+                    # The deletion triggers use the original scope and time, including on restore.
+                    scope = {name: change["message"][name] for name in
+                             ("message_id", "chat_id", "sender_platform_user_id", "sent_at")}
+                    document = {"body_discarded": True, "change": {"type": kind, "message": scope}}
             elif kind == "message.delete":
                 conversation_id = change["chat_id"]
                 changed = self._delete_entity(connection, key.creator_account_id, "message",
@@ -1632,6 +1689,16 @@ class HistoryRepository:
                     changed = self._apply_coverage(connection, key.creator_account_id, change["evidence"], now)
             else:
                 raise InvariantViolation(f"unsupported ingest change {kind}")
+            connection.execute(
+                """INSERT INTO raw_ingest_events(
+                       creator_account_id,agent_installation_id,agent_stream_id,event_id,source_seq,
+                       origin,observed_at,fingerprint,event_json,committed_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (*key.sql(), str(payload.event_id), payload.source_seq, payload.acquisition_origin,
+                 now, fingerprint, _json(document), now),
+            )
+            if kind == "message.upsert" and not discard_body:
+                observe_message(connection, key, str(payload.event_id), change["message"], now)
             revision = None
             if changed:
                 revision = self._canonical_revision(connection, key.creator_account_id, now)
@@ -3324,6 +3391,8 @@ class ProjectionRepository:
             connection.rollback()
             with self.canonical.database.shared_reads():
                 coverage = self.canonical.conversation_coverage(account_id, conversation_id)
+                with self.canonical.database.read() as canonical:
+                    mark_stored_versions(canonical, account_id, items)
                 if prepare is not None:
                     prepare(items, has_more, generation)
                 revision, current = self._projection_authority(account_id, require_replay=True)

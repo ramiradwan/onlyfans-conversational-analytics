@@ -430,13 +430,8 @@ class HistoryAnalyticsSource:
         budget.check()
         if row is None:
             return None
-        return EvidenceMessage(
-            account_id=account_id, location=location, source_revision=row[0],
-            text=row[1], sent_at=row[2], direction=row[3], sender_id=row[4],
-            upstream_updated_at=row[5], content_hash=row[6],
-            stream_epoch=row[7], source_sequence=row[8],
-            source_state_token=source_state_token,
-        )
+        return _transaction_message(account_id, location, row, source_state_token=source_state_token,
+                                    stored_version_kept=bool(row["stored_version_kept"]))
 
     def evidence_context_locations(self, db, account_id, location, before, after, budget, *, cutoff, now, report=None):
         """Seek UTC time buckets, then order bounded candidates at full precision."""
@@ -754,24 +749,31 @@ def read_transaction_evidence(connection, account_id, location, budget, *, exclu
     budget.check()
     if row is None:
         return None
+    kept = bool(row["stored_version_kept"])
     if distinguish_unreadable:
         if row[1] is not None:
             try:
-                return _transaction_message(account_id, location, row)
+                return _transaction_message(account_id, location, row, stored_version_kept=kept)
             except ValidationError:
                 pass
         return UnreadableEvidence(direction=row[3], sender_id=row[4])
-    return _transaction_message(account_id, location, row)
+    return _transaction_message(account_id, location, row, stored_version_kept=kept)
 
 
-def _transaction_message(account_id, location, row):
+def _transaction_message(account_id, location, row, *, source_state_token=None, stored_version_kept=False):
     return EvidenceMessage(account_id=account_id, location=location, source_revision=row[0],
         text=row[1], sent_at=row[2], direction=row[3], sender_id=row[4],
+        source_state_token=source_state_token, stored_version_kept=stored_version_kept,
         upstream_updated_at=row[5], content_hash=row[6], stream_epoch=row[7], source_sequence=row[8])
 
 
 _EVIDENCE_COLUMNS = """h.canonical_revision,m.text,m.sent_at,m.direction,
     m.sender_platform_user_id,m.upstream_updated_at,m.content_hash,m.winning_stream_epoch,m.winning_source_seq"""
+# Only the live lookup needs the notice. Keep it out of the positional inputs to the analysis scans.
+_LIVE_EVIDENCE_COLUMNS = _EVIDENCE_COLUMNS + """, EXISTS (
+    SELECT 1 FROM entity_conflicts AS e WHERE e.creator_account_id=m.creator_account_id
+    AND e.entity_kind='message' AND e.entity_id=m.message_id AND e.reason='stored_version_kept'
+) AS stored_version_kept"""
 _EVIDENCE_TABLES = """account_messages AS m
     JOIN account_heads AS h ON h.creator_account_id=m.creator_account_id
     JOIN account_chats AS c ON c.creator_account_id=m.creator_account_id AND c.chat_id=m.chat_id"""
@@ -848,15 +850,14 @@ def incoming_participant_times(connection, account_id, locations):
     if not locations or len(locations) > 64:
         raise ValueError("incoming_evidence_page_limit")
     return {(row["chat_id"], row["message_id"]): datetime.fromisoformat(row["sent_at"])
-            for row in _evidence_page(connection, account_id, locations, times_only=True)}
+            for row in _evidence_page(connection, account_id, locations, columns="m.sent_at,m.sender_platform_user_id")}
 
 
-def _evidence_page(connection, account_id, requested, *, times_only=False, incoming_only=True, ordinary_only=False):
+def _evidence_page(connection, account_id, requested, *, columns=_EVIDENCE_COLUMNS, incoming_only=True, ordinary_only=False):
     from app.analytics.query_facts import imported_history_kind
 
     placeholders = ",".join("(?,?)" for _ in requested)
     params = [part for key in requested for part in key]
-    columns = "m.sent_at,m.sender_platform_user_id" if times_only else _EVIDENCE_COLUMNS
     participant = "m.direction='inbound' AND length(trim(m.sender_platform_user_id))>0 AND m.sender_platform_user_id=c.platform_user_id"
     restriction = f"AND {participant}" if incoming_only else ""
     if ordinary_only:
@@ -881,9 +882,9 @@ def _read_evidence_row(connection, account_id, location, *, exclude_system, inco
                        distinguish_unreadable=False, ordinary_only=False):
     if incoming_participant:
         return next(_evidence_page(connection, account_id, [(location.conversation_id, location.message_id)],
-                                   ordinary_only=ordinary_only), None)
+                                   columns=_LIVE_EVIDENCE_COLUMNS, ordinary_only=ordinary_only), None)
     kind_column = ",m.event_kind_json" if exclude_system else ""
-    columns = _EVIDENCE_COLUMNS
+    columns = _LIVE_EVIDENCE_COLUMNS
     restriction = f'AND {_EVIDENCE_TEXT_BOUNDS}'
     if distinguish_unreadable:
         columns = columns.replace('m.text', f'CASE WHEN {_EVIDENCE_TEXT_BOUNDS} THEN m.text END')

@@ -44,7 +44,8 @@ describe('revision-bound REST services', () => {
         projection_generation: 'generation-1',
         read_revision: 3,
         generated_at: '2026-07-19T12:00:00Z',
-        items: [],
+        items: [{ message_id: 'first', text: 'Saved text', sent_at: '2026-07-19T11:00:00Z',
+          direction: 'inbound', sentiment: 'neutral', stored_version_kept: true }],
         older_cursor: null,
         has_older_stored_items: false,
         conversation_coverage: {
@@ -75,6 +76,7 @@ describe('revision-bound REST services', () => {
     expect(result.conversation_id).toBe('chat/one');
     expect(result.projection_generation).toBe('generation-1');
     expect(result.read_revision).toBe(3);
+    expect(result.items[0].stored_version_kept).toBe(true);
     expect(result.older_cursor).toBeNull();
     expect(result.has_older_stored_items).toBe(false);
   });

@@ -68,13 +68,18 @@ test('equal-version chat conflict and platform identity conflict fail explicitly
   );
 });
 
-test('messages are immutable and tombstones cannot be revived', () => {
+test('message text follows the last observation without relaxing identity or tombstones', () => {
   const existing = message();
   assert.equal(mergeMessage(existing, { ...existing, origin: 'signer' }).action, 'noop');
-  assert.throws(
-    () => mergeMessage(existing, message({ text: 'Changed' })),
-    (error) => error instanceof InvariantViolation && error.code === 'material_conflict',
-  );
+  const changed = message({ text: '' });
+  assert.deepEqual(mergeMessage(existing, changed), { action: 'replace', value: changed });
+  assert.equal(mergeMessage(changed, changed).action, 'noop');
+  assert.deepEqual(mergeMessage(changed, existing), { action: 'replace', value: existing });
+  assert.throws(() => mergeMessage(existing, { ...changed, message_id: 'other' }), { code: 'identity_conflict' });
+  for (const mismatch of [{ chat_id: 'other' }, { sender_platform_user_id: 'other' },
+    { direction: 'outbound' }, { sent_at: '2026-07-18T10:01:01Z' }]) {
+    assert.throws(() => mergeMessage(existing, { ...changed, ...mismatch }), { code: 'material_conflict' });
+  }
   const deleted = mergeMessage(existing, { message_id: 'message-1', tombstone: true }).value;
   assert.equal(deleted.tombstone, true);
   assert.throws(

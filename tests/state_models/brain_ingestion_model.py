@@ -54,8 +54,14 @@ class ModelMessage:
     text: str
     sent_at: str
     direction: str
-    content_fingerprint: str
     is_deleted: bool = False
+    stored_version_kept: bool = False
+
+    def observe_text(self, text: str) -> bool:
+        if self.stored_version_kept or self.text == text:
+            return False
+        self.stored_version_kept = True
+        return True
 
 
 @dataclass(slots=True)
@@ -417,7 +423,6 @@ class PureBrainIngestionModel:
                 if existing is not None and not existing.is_deleted and (
                     existing.chat_id != chat_id
                     or existing.sender_platform_user_id != message["sender_platform_user_id"]
-                    or existing.text != message["text"]
                     or existing.sent_at != (_canonical_time(message["sent_at"]) or message["sent_at"])
                     or existing.direction != message["direction"]
                 ):
@@ -742,7 +747,6 @@ class PureBrainIngestionModel:
                         if ("message", message_id) in self._tombstones:
                             continue
                         existing = self.messages.get(message_id)
-                        fp = _model_hash(m)
                         if existing is None:
                             self.messages[message_id] = ModelMessage(
                                 message_id=message_id,
@@ -751,10 +755,11 @@ class PureBrainIngestionModel:
                                 text=m["text"],
                                 sent_at=_canonical_time(m["sent_at"]) or m["sent_at"],
                                 direction=m["direction"],
-                                content_fingerprint=fp,
                                 is_deleted=False,
                             )
                             changed = True
+                        elif not existing.is_deleted:
+                            changed |= existing.observe_text(m["text"])
             elif kind == "coverage_evidence":
                 for rec in records:
                     changed |= self._apply_coverage(rec)
@@ -953,21 +958,24 @@ class PureBrainIngestionModel:
                 )
 
             existing = self.messages.get(cmd.message_id)
-            msg_fp = _model_hash(cmd.message_content_dict())
             if existing is not None and not existing.is_deleted:
-                if existing.content_fingerprint != msg_fp:
+                if (existing.chat_id != cmd.chat_id or existing.sender_platform_user_id != cmd.sender_platform_user_id
+                        or existing.sent_at != _canonical_time(cmd.sent_at) or existing.direction != cmd.direction):
                     return ModelTransitionOutcome(
                         disposition="rejected",
                         committed_source_seq=checkpoint,
                         code="invariant_failed",
                         error_message="immutable message identifier has conflicting content",
                     )
+                marked = existing.observe_text(cmd.text)
+                if marked:
+                    self.canonical_revision += 1
                 self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
                 self.checkpoints[key] = cmd.source_seq
                 return ModelTransitionOutcome(
                     disposition="accepted",
                     committed_source_seq=cmd.source_seq,
-                    canonical_revision=None,
+                    canonical_revision=self.canonical_revision if marked else None,
                 )
             else:
                 self.messages[cmd.message_id] = ModelMessage(
@@ -977,7 +985,6 @@ class PureBrainIngestionModel:
                     text=cmd.text,
                     sent_at=_canonical_time(cmd.sent_at) or cmd.sent_at,
                     direction=cmd.direction,
-                    content_fingerprint=msg_fp,
                     is_deleted=False,
                 )
                 self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)

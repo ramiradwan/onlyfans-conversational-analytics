@@ -8,6 +8,13 @@ function response() { return { schema_version: 'analytics-evidence-context.v2', 
   items: [{ reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
   has_earlier_stored_items: true, has_later_stored_items: false }; }
 describe('saved evidence context contract', () => {
+  it('allows the notice to arrive after the quote and rejects non-boolean notices', () => {
+    const page = response();
+    const marked = { ...page, items: [{ ...page.items[0], stored_version_kept: true }] };
+    expect(parseEvidenceContext(marked, request, source).items[0].stored_version_kept).toBe(true);
+    expect(() => parseEvidenceContext({ ...page, items: [{ ...page.items[0], stored_version_kept: 'yes' }] },
+      request, source)).toThrow();
+  });
   it('accepts only requested, same-conversation, distinct, unquoted originals', () => {
     const plan = { ...request, include_reply: true };
     const target = { ...response().items[0], browser_span: null, reference: { ...reference, span: null,

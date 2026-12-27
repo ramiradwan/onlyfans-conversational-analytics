@@ -84,6 +84,7 @@ export const evidenceResponse = z.object({
     message_id: z.string().min(1).max(512) }).strict(),
   text: z.string().max(131072), direction: z.enum(['inbound', 'outbound']),
   checked_at: instant, browser_span: span.nullable(),
+  stored_version_kept: z.boolean().optional(),
 }).strict();
 export type SourceEvidence = z.infer<typeof evidenceResponse>;
 export const questionCatalog = z.object({ questions: z.array(z.object({

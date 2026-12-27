@@ -87,10 +87,20 @@ def test_saved_owner_can_view_export_delete_beyond_grace(workspace, monkeypatch)
     assert client.post("/api/v1/webauthn/login/begin", headers=csrf).status_code == 403
     prepare = {"external_key": "51b95f39-20aa-4373-ad82-52d00c377818", "expected_profile_sha256": "0" * 64}
     assert client.post("/api/v1/nlp/previews", headers=csrf, json=prepare).status_code == 401
-    assert client.post(api + "/view", headers=csrf).json()["messages"][0]["text"] == "OFF-04 synthetic archive item"
+    original, neighbor = client.post(api + "/view", headers=csrf).json()["messages"]
+    assert original["text"] == "OFF-04 synthetic archive item"
+    assert set(original) == set(neighbor) == {"id", "text", "sent_at"}
+    with saved_data.transport_manager.canonical_database.transaction() as db:
+        db.execute("""INSERT INTO entity_conflicts(creator_account_id,entity_kind,entity_id,reason,
+            existing_hash,incoming_hash,stream_epoch,source_seq,observed_at)
+            VALUES (?,'message',?,'stored_version_kept','first','other',1,2,?)""",
+            (ACCOUNT_ID, original["id"], clock[0].isoformat()))
+    assert client.post(api + "/view", headers=csrf).json()["messages"] == [
+        {**original, "stored_version_kept": True}, neighbor]
     export = client.post(api + "/export", headers=csrf)
     assert "attachment" in export.headers["content-disposition"]
     assert export.json()["messages"][0]["text"] == "OFF-04 synthetic archive item"
+    assert "stored_version_kept" not in export.json()["messages"][0]
     assert client.post(api + "/delete", headers=csrf).status_code == 200
     assert client.post(api + "/export", headers=csrf).json()["messages"] == []
     monkeypatch.setattr(saved_data, "_sessions", SavedDataSessions())

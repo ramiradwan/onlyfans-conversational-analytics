@@ -293,6 +293,11 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
             "UPDATE account_heads SET canonical_revision=canonical_revision+1 WHERE creator_account_id=?",
             (account,),
         )
+    connection.execute(
+        """DELETE FROM entity_conflicts AS c WHERE entity_kind='message' AND NOT EXISTS (
+               SELECT 1 FROM account_messages m WHERE m.creator_account_id=c.creator_account_id
+               AND m.message_id=c.entity_id AND m.is_deleted=0)"""
+    )
     finish_canonical_change_record(connection, restored=True)
     return removed or bool(changed_accounts)
 

@@ -355,6 +355,7 @@ class TextAnalysisPreviewService:
         )
         budget.check()
         return ResolvedEvidence(reference=reference, location=member.location.model_dump(), text=source.text,
+            stored_version_kept=source.stored_version_kept,
             direction=source.direction, checked_at=self.authentication._clock(), browser_span=browser_span)
 
     def _saved_reference_in(self, auth_db, db, output):

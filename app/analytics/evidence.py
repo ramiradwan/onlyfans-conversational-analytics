@@ -287,9 +287,9 @@ class EvidenceResolver:
                         end=len(message.text[:ref.span.end].encode("utf-16-le")) // 2,
                     )
                 if report_read is None:
-                    current = self._read_exact(account, ref, entry.location, budget)
+                    message = self._read_exact(account, ref, entry.location, budget)
                     self._check_store(entry, account, budget)
-                    if entry.source_state_token is not None and current.source_state_token != entry.source_state_token:
+                    if entry.source_state_token is not None and message.source_state_token != entry.source_state_token:
                         raise EvidenceUnavailable()
             except EvidenceUnavailable:
                 if report_read is None:
@@ -304,6 +304,7 @@ class EvidenceResolver:
             budget.check()
             return ResolvedEvidence(reference=ref, location=entry.location,
                                     text=message.text, direction=message.direction,
+                                    stored_version_kept=message.stored_version_kept,
                                     checked_at=checked_at, browser_span=browser_span)
 
     @contextmanager
