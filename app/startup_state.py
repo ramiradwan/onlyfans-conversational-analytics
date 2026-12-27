@@ -104,7 +104,10 @@ class _Account(Listeners):
         named = history.database.named_removals(account) if history else {"removals": 0}
         # The saved report needs the open store and no unfinished removal. It does not wait for a rebuild.
         states = dict(inbox=inbox.readiness(account), findings=findings.readiness(account))
-        scheduler = scheduler if states["findings"] == "ready" else None
+        # Only the Summary can use current rows before the other stores finish cleanup.
+        rows = scheduler and scheduler.pipeline.message_analysis
+        if states["findings"] != "ready" and not (rows and rows.opened and findings.readiness() == "ready"):
+            scheduler = None
         analytics = scheduler.startup_readiness(account) if scheduler else states["findings"]
         if history and (history.database.committing_deletion == account
                         or history.database.named_removals(account) != named):
@@ -112,8 +115,7 @@ class _Account(Listeners):
             self.state = None
             return
         scheduler = scheduler if scheduler and not scheduler.closed else None
-        rows = scheduler and scheduler.pipeline.message_analysis
-        if rows is None:
+        if not scheduler or rows is None:
             analytics = self.summary.read(analytics, scheduler, named["removals"])
         elif rows.opened:
             # The rows tell what they haven't counted yet.

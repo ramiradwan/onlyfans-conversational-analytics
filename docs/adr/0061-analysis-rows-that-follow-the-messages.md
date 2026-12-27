@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-24
 - Amended: 2026-12-25 (the Summary reads the rows).
+- Amended: 2026-12-27 (Summary during cleanup).
 - Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), section "Analytics projection activation", once the last step below is done
 
 ## Decision
@@ -51,6 +52,12 @@ An answer is put together from one state of the messages. After that the removal
 The follower counts from the newest message on, so a period can be answered as soon as every message in it is counted. Until all messages are counted, `system.state` names the first UTC day from which on every message is counted, and the tone and the number of messages of each day since then. With them it names the number of removals that they reflect, and a page leaves out days that are older than a removal it knows of. It shows the others at once. It shows averages, topics and changes only when every message of its period is counted, so no value it has shown is corrected afterwards. A message whose analysis failed counts as counted and lowers the coverage.
 
 `system.state` also carries a marker that moves with the rows. It is left out until the rows have answered once, because a marker without days means that every message is counted. A page is told of at most one change in 0.75 seconds. It reads again when the marker has moved or its period has become complete, one read at a time. Only a read that failed is repeated, after growing pauses.
+
+### 2026-12-27 Summary during cleanup
+
+Only the Summary and its change marker may use the rows before cleanup finishes. A removal that is still committing holds the answer, since both snapshots can still show the previous revision. Once the removal commits, matching the epoch, revision and mark proves that the rows include it. The closing check still rejects an answer overtaken by a removal.
+
+The active reader determines which check applies. A follower can still be removing old rows while generations answer. In that case the Summary waits for cleanup as before.
 
 ## Related
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from app.api.security import get_runtime_policy
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.services import retention_maintenance
 from app.services.derived_deletion import DerivedDeletionService
+from app.startup_state import StartupStates
 from tests.message_analysis_fixture import World, stored_rows
 from tests.test_analytics_evidence import policy
 from tests.test_message_analysis import runtime, wait_until  # noqa: F401
@@ -145,6 +147,110 @@ def test_the_clean_up_goes_on_when_the_analytics_file_can_be_opened(world, runti
     passes = len(maintained)
     projections.ensure_ready()
     wait_until(lambda: len(maintained) > passes)
+
+
+@pytest.fixture
+def stores(world, monkeypatch):
+    world.messages.track_deletion_fences(frozenset())
+    messages, findings = bootstrap.StartupStore("storage_unavailable"), bootstrap.StartupStore("analytics_unavailable")
+    messages.value = findings.value = world.history
+    findings.account_fenced = world.messages.deletion_fenced
+    monkeypatch.setattr(bootstrap, "canonical_store", messages)
+    monkeypatch.setattr(bootstrap, "analytics_source", findings)
+    return messages, messages, findings
+
+
+@pytest.mark.parametrize(("way", "enabled"), [("command", True), ("sweep", True), ("command", False)])
+def test_only_current_rows_answer_the_summary_during_cleanup(world, runtime, client, stores, monkeypatch, way, enabled):  # noqa: F811
+    """No worker acknowledges the removal, even when the rows have caught up."""
+    configured = composed(runtime, enabled)
+    states = StartupStates(lambda: (*stores, configured.scheduler))
+    if enabled:
+        assert counts_oldest(world, full(client)[1])
+    else:
+        monkeypatch.setattr("app.services.insights_service.build_analytics_update",
+                            lambda *args: pytest.fail("A generation read passed the deletion fence"))
+    if way == "command":
+        world.retention.delete_message("first", "oldest")
+    else:
+        world.now += timedelta(minutes=11)
+        assert world.retention.enforce("first", now=world.now) == ["oldest"]
+    assert not is_stored(world) and has_row(world)
+    assert full(client)[0] == 503
+    world.follow()
+    assert not has_row(world) and world.messages.deletion_fenced("first")
+    assert client.get("/api/v1/insights/questions").status_code == 503
+    assert client.get("/api/v1/insights/findings/publication").status_code == 503
+    status, answer = full(client)
+    assert status == (200 if enabled else 503)
+    if enabled:
+        assert not counts_oldest(world, answer)
+    state = client.portal.call(states.read, "first")
+    assert state.findings == "starting"
+    assert state.analytics == ("ready" if enabled else "starting")
+    if enabled:
+        assert client.get("/api/v1/insights/full", params={"creator_account_id": "other"}).status_code == 403
+        stores[2].failed = True
+        assert full(client)[0] == 503
+        assert client.portal.call(states.read, "first").analytics == "unavailable"
+
+
+def test_closed_runtime_at_summary_selection_returns_the_analytics_error(client, stores, monkeypatch):  # noqa: F811
+    from app.analytics.errors import ProjectionCoordinatorClosed
+
+    def closed():
+        raise ProjectionCoordinatorClosed()
+
+    monkeypatch.setattr("app.services.insights_service.analytics_runtime", closed)
+    status, answer = full(client)
+    assert status == 503
+    assert answer["detail"] == {"code": ProjectionCoordinatorClosed.code, "message": ProjectionCoordinatorClosed.public_message,
+                                "availability": "unavailable"}
+
+
+def test_a_second_removal_during_a_refusal_withholds_the_days(world, runtime, client, stores, monkeypatch):  # noqa: F811
+    from app.analytics.message_analysis import thread
+
+    composed(runtime, True)
+    with world.messages.read() as db:
+        other = db.execute("SELECT message_id FROM account_messages WHERE creator_account_id='first' "
+                           "AND message_id!='oldest' AND is_deleted=0 LIMIT 1").fetchone()[0]
+    world.retention.delete_message("first", other)
+    assert world.messages.deletion_fenced("first")
+    read_day = thread.message_day
+
+    def remove_after_first_day(source, account, start, end, order):
+        day = read_day(source, account, start, end, order)
+        if order == "ASC":
+            assert day == world.oldest.date()
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(world.retention.delete_message, account, "oldest").result()
+        return day
+
+    monkeypatch.setattr(thread, "message_day", remove_after_first_day)
+    status, answer = full(client)
+    assert not is_stored(world)
+    assert status == 503 and "days" not in answer["detail"]
+
+
+def test_a_removal_that_has_not_committed_holds_the_summary(world, runtime, client, stores, monkeypatch):  # noqa: F811
+    """The old rows and the committed messages still agree behind the pre-commit fence."""
+    configured = composed(runtime, True)
+    transaction = world.messages.transaction
+    assert counts_oldest(world, full(client)[1])
+
+    @contextmanager
+    def before_commit():
+        with transaction() as db:
+            yield db
+            assert world.messages.deletion_fenced("first")
+            assert world.messages.committing_deletion == "first"
+            status, answer = full(client)
+            assert status == 503 and "days" not in answer["detail"]
+            assert not configured.message_analysis.heads("first", None).get("metrics")
+
+    monkeypatch.setattr(world.messages, "transaction", before_commit)
+    world.retention.delete_message("first", "oldest")
 
 
 def test_no_answer_counts_a_removed_message_while_saves_arrive(world, runtime, client, maintained):  # noqa: F811
