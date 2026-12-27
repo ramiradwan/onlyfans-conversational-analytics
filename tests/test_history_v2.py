@@ -409,6 +409,35 @@ def test_restore_withdraws_proof_before_repair_and_replays_pending_events_in_ord
     assert history.coverage(ACCOUNT_ID)["status"] == "complete"
 
 
+def test_rejected_snapshot_records_only_the_chat_with_a_different_identity() -> None:
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    commit_base_snapshot(history, chats=[chat(), chat("chat-2"), chat("chat-3")])
+    stream, sid = uuid4(), uuid4()
+    key = StreamKey(ACCOUNT_ID, INSTALLATION_ID, stream)
+    incoming = [
+        dict(chat(), display_name="renamed"),
+        dict(chat("chat-2"), platform_user_id="other"),
+        dict(chat("chat-3"), display_name="newer", updated_at="2026-07-19T10:01:00Z"),
+    ]
+    records = [dict(tombstone=False, chat=item) for item in incoming]
+    history.begin_snapshot(key, begin(sid, stream_id=stream, chunks=1, chats=3, messages=0))
+    history.add_snapshot_chunk(key, chunk(sid, 0, "chat", records, stream_id=stream))
+    with pytest.raises(InvariantViolation, match="chat platform identity"):
+        history.commit_snapshot(key, commit(sid, 1, stream_id=stream))
+
+    with repositories.database.read() as db:
+        conflicts = db.execute("SELECT entity_kind,entity_id FROM entity_conflicts").fetchall()
+        assert [tuple(row) for row in conflicts] == [("chat", "chat-2")]
+        chats = db.execute("SELECT chat_id,platform_user_id,display_name FROM account_chats ORDER BY chat_id")
+        assert [tuple(row) for row in chats] == [
+            ("chat-1", "fan-chat-1", "chat-1"),
+            ("chat-2", "fan-chat-2", "chat-2"),
+            ("chat-3", "fan-chat-3", "chat-3"),
+        ]
+        assert not db.execute("SELECT 1 FROM ingest_checkpoints WHERE agent_stream_id=?", (str(stream),)).fetchone()
+
+
 def test_snapshot_commit_rejects_checkpoint_change_after_begin() -> None:
     repositories = create_canonical_repositories("memory")
     key, _ = commit_base_snapshot(repositories.history)

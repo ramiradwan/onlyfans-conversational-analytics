@@ -741,10 +741,9 @@ class HistoryRepository:
             elif incoming_full:
                 existing_time = datetime.fromisoformat(row[2])
                 incoming_time = datetime.fromisoformat(chat["updated_at"])
-                if incoming_time < existing_time:
+                # Activity time does not order display name changes.
+                if incoming_time <= existing_time:
                     return False
-                if incoming_time == existing_time:
-                    raise InvariantViolation("chat version has conflicting content")
                 should_write = True
             else:
                 return False
@@ -999,21 +998,6 @@ class HistoryRepository:
         ).fetchone()
         if platform_conflict is not None:
             raise InvariantViolation("chat platform identity conflicts with canonical identity")
-        chat_version_conflict = connection.execute(
-            """SELECT 1
-                 FROM snapshot_chat_records s
-                 JOIN account_chats c
-                   ON c.creator_account_id=s.creator_account_id AND c.chat_id=s.chat_id
-                WHERE s.creator_account_id=? AND s.agent_installation_id=?
-                  AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=0
-                  AND c.is_deleted=0 AND c.record_kind='full' AND s.record_kind='full'
-                  AND c.upstream_updated_at=s.upstream_updated_at
-                  AND c.content_hash<>s.content_hash
-                LIMIT 1""",
-            scope,
-        ).fetchone()
-        if chat_version_conflict is not None:
-            raise InvariantViolation("chat version has conflicting content")
 
         connection.execute("DROP TABLE IF EXISTS temp.snapshot_changed_chats")
         connection.execute("DROP TABLE IF EXISTS temp.snapshot_changed_messages")
@@ -1037,7 +1021,7 @@ class HistoryRepository:
                           c.is_deleted=0 AND c.content_hash<>s.content_hash AND (
                               (c.record_kind='placeholder' AND s.record_kind='full') OR
                               (c.record_kind='full' AND s.record_kind='full'
-                               AND s.upstream_updated_at>c.upstream_updated_at)
+                               AND retention_utc_us(s.upstream_updated_at)>retention_utc_us(c.upstream_updated_at))
                           )
                       )
                   )""",
@@ -1367,13 +1351,9 @@ class HistoryRepository:
                        ON c.creator_account_id=s.creator_account_id AND c.chat_id=s.chat_id
                     WHERE s.creator_account_id=? AND s.agent_installation_id=?
                       AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=0
-                      AND c.is_deleted=0 AND c.content_hash<>s.content_hash
-                      AND (
-                          (c.platform_user_id IS NOT NULL AND s.platform_user_id IS NOT NULL
-                           AND c.platform_user_id<>s.platform_user_id) OR
-                          (c.record_kind='full' AND s.record_kind='full'
-                           AND c.upstream_updated_at=s.upstream_updated_at)
-                      )""",
+                      AND c.is_deleted=0 AND c.platform_user_id IS NOT NULL
+                      AND s.platform_user_id IS NOT NULL
+                      AND c.platform_user_id<>s.platform_user_id""",
                 common,
             )
             connection.execute(

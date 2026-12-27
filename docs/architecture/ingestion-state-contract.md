@@ -251,16 +251,16 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Persistent/restart expectation:** Rollback preserves identity integrity.
 - **Protected invariant:** Invariant pairing between chat ID and platform user identity.
 
-#### Entry A09: Chat content conflict at equal timestamp
+#### Entry A09: Chat display name changes at the same activity time
 - **Classification:** `normative behavior`
-- **Stimulus:** `ingest.delta` full chat where `upstream_updated_at == existing.upstream_updated_at` but `content_hash != existing.content_hash`.
-- **Precondition:** Full chat exists with matching timestamp.
-- **Expected disposition:** Exception `InvariantViolation("chat version has conflicting content")`.
-- **Expected state mutation:** Transaction rollback.
-- **Expected non-mutation:** Checkpoint does not advance; existing row preserved.
+- **Stimulus:** A full chat arrives in a delta or snapshot with a different display name and the same upstream activity time.
+- **Precondition:** The stored full chat is live and has the same chat ID and platform user ID.
+- **Expected disposition:** `accepted`.
+- **Expected state mutation:** Record the delivery and advance the checkpoint.
+- **Expected non-mutation:** The name change alone leaves the canonical chat and revision unchanged.
 - **Retryability:** `False`.
-- **Persistent/restart expectation:** No mutation.
-- **Protected invariant:** Deterministic resolution; conflicting mutations at identical timestamp rejected.
+- **Persistent/restart expectation:** The saved name survives restart and replay. A later activity time allows a new name.
+- **Protected invariant:** A name change cannot block later deliveries or replace the chat's identity.
 
 #### Entry A10: Message referencing unknown or deleted parent chat
 - **Classification:** `normative behavior`
