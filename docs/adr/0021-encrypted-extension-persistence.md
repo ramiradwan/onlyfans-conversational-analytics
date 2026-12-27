@@ -18,7 +18,7 @@ the origin of the extension recorded with the pairing, one of the two that
 [ADR 0050](0050-desktop-onboarding-and-browser-tasks.md) accepts. The storage
 key stays derived from that extension's identity.
 
-Storage amendment (2026-12-27). Version 6 keeps the encrypted database name.
+Storage amendment (2026-12-27). Version 7 keeps the encrypted database name.
 Before opening a partition, Agent checks for previous development formats.
 An incompatible database blocks startup and stays untouched. A clean browser
 profile can start independently. The existing explicit reset deletes extension
@@ -57,7 +57,17 @@ bootstrap, the key check does not match, a ciphertext or routing envelope fails
 authentication, Web Crypto is unavailable or the profile is incompatible.
 There is no plaintext fallback.
 
-Only the encrypted outbox stores message text. For each message ID, Agent
+The encrypted outbox references a separate encrypted body by source sequence.
+Only that body stores pending text. The authenticated reference carries the
+original deadline. The body exposes its sequence and expiry for cleanup.
+A browser alarm and worker startup can therefore remove expired bodies across
+accounts without the desktop key. Each bounded transaction records only the
+sequence and deadline of a removed body until Agent resolves the delivery.
+If the clock moves back, Agent can distinguish this completed removal from
+an unexpected missing body by comparing the marker with its reference.
+The delivery path checks the deadline again before sending.
+
+For each message ID, Agent
 compares immutable fields, exact text and the normalized event kind using
 separate HMAC-SHA256 tags under the database-bound comparison key. The input
 binds the ID and the field being compared. Neither arbitrary kind data nor
@@ -90,7 +100,7 @@ the additive counts-only aggregate with a bounded local keyed deduplication inde
 - Copied extension storage cannot be opened by a different Windows user/device.
   There is no portable extension-data export.
 - Account-scoped database names, encrypted lookup tokens, store names, record
-  counts, ciphertext sizes, and clear sequence ordering remain observable at
+  counts, ciphertext sizes, expiry times and sequence ordering remain observable at
   rest; content and private identifiers do not.
 - Encryption does not protect data from an authorized running extension, the
   local Brain after unlock, or compromise of the unlocked Windows user session.
