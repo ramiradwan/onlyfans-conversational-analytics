@@ -44,7 +44,7 @@
     </section></div>
     <div data-reserved-region="options-connection" data-region-role="scroll" class="options-frame"><section data-region-content aria-labelledby="connection-title" id="connection" class="hidden">
       <h2 id="connection-title" tabindex="-1">Desktop app</h2>
-      <p class="options-state"><span id="brain-status">Checking…</span><span class="reserved-empty" aria-hidden="true">Open the desktop app to manage your analysis and stored messages.</span></p>
+      <p class="options-state"><span id="brain-status" role="status">Checking…</span><span class="reserved-empty" aria-hidden="true">Open the desktop app to manage your analysis and stored messages.</span></p>
       <dl class="connection-grid">
         <div><dt>Desktop connection</dt><dd class="options-state"><span id="delivery-status"></span><span class="reserved-empty" aria-hidden="true">Not connected</span></dd></div>
         <div><dt>Full activation</dt><dd class="options-state"><span id="activation-status"></span><span class="reserved-empty" aria-hidden="true">Needs attention</span></dd></div>
@@ -55,8 +55,8 @@
       <div class="settings-row" id="history-row"><div><h3 id="history-title" tabindex="-1">Message history</h3><p class="options-state"><span id="history-status"></span><span class="reserved-empty" aria-hidden="true">You turned on message history in the desktop app. Allow the extension to read your older messages.</span></p></div><button id="history" class="secondary outlined hidden">Allow browser access</button></div>
       <button id="open-connection-details" class="text-button">Connection details</button>
       <dialog id="connection-details-dialog" aria-labelledby="connection-details-title" aria-describedby="capture-health"><h2 id="connection-details-title">Connection details</h2>
-        <dl class="connection-grid"><div><dt>Updates waiting to send</dt><dd class="options-state"><span id="pending-count">0</span><span class="reserved-empty" aria-hidden="true">9,007,199,254,740,991</span></dd></div></dl>
-        <p class="fine-print options-state"><span id="capture-health"></span><span class="reserved-empty" aria-hidden="true">Full analytics could not start. Open the desktop app.</span><span class="reserved-empty" aria-hidden="true">9,007,199,254,740,991 updates could not be recorded.</span><span class="reserved-empty storage-warning" aria-hidden="true">This version can’t read older test data. It’s still saved here. Use a new browser profile.</span></p>
+        <dl class="connection-grid"><div><dt>Updates waiting to send</dt><dd class="options-state"><span id="pending-count">Unknown</span><span class="reserved-empty" aria-hidden="true">9,007,199,254,740,991</span></dd></div></dl>
+        <p class="fine-print options-state"><span id="capture-health"></span><span class="reserved-empty" aria-hidden="true">Full analytics could not start. Open the desktop app.</span><span class="reserved-empty" aria-hidden="true">9,007,199,254,740,991 updates could not be recorded.</span><span class="reserved-empty storage-warning" aria-hidden="true">Your data is still saved here, but this version can’t read it. Use a new browser profile to continue.</span></p>
         <p class="fine-print options-state"><span id="history-health"></span><span class="reserved-empty" aria-hidden="true">Your browser paused the creator site. Open the tab to continue.</span><span class="reserved-empty" aria-hidden="true">Message history needs attention in the desktop app.</span></p>
         <form method="dialog">
           <button id="open-code-comparison" class="secondary outlined hidden" type="button">Open code comparison</button>

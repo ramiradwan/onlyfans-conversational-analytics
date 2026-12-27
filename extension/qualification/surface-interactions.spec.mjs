@@ -921,6 +921,29 @@ for (const [name, state] of [['connection', SURFACE_STATES.connection], ['manage
   });
 }
 
+test('pending delivery gives an action only while there is time to sync', async ({ page }) => {
+  const update = delivery => page.evaluate(value => window.__surfaceFixture.change({ delivery: value }), delivery);
+  const status = page.locator('#brain-status');
+  const now = Date.parse('2026-12-27T13:00:00Z');
+  await page.clock.setFixedTime(new Date(now));
+  await renderSurfaceState(page, { ...SURFACE_STATES.connection, hash: '', reachable: false,
+    transport: 'disconnected', delivery: { pending_entries: 2, pending_expires_at: now + 86_400_000 } });
+  await expect(status).toHaveText(/Open the desktop app before .+ to finish syncing\./);
+  await expect(page.locator('#open-dashboard')).toBeVisible();
+  await update({ pending_entries: 1, pending_expires_at: now + 30_000 });
+  await expect(status).toHaveText('Open the desktop app now to finish syncing.');
+  await update({ pending_entries: 1, pending_expires_at: now });
+  await expect(status).toHaveText('Some messages may be missing from the desktop app.');
+  await update({ pending_entries: 0, missing_message_count: 1 });
+  await expect(status).toHaveText('Some messages may be missing from the desktop app.');
+  await update({ pending_entries: null });
+  await expect(status).not.toContainText('missing');
+  await page.locator('#open-connection-details').click();
+  await expect(page.locator('#pending-count')).toHaveText('Unknown');
+  await update({ pending_entries: 0 });
+  await expect(page.locator('#pending-count')).toHaveText('0');
+});
+
 for (const width of [320, 390, 600]) {
   for (const scale of [1.25, 1.5, 2]) {
     test(`connection details status slots stay fixed at ${width}px and ${scale * 100}% text`, async ({ page }) => {
@@ -953,7 +976,7 @@ for (const width of [320, 390, 600]) {
         [{ startup_error_code: 'startup_failed', capture_drop_counts: {} },
           'Full analytics could not start. Open the desktop app.'],
         [{ startup_error_code: 'incompatible_ingestion_storage', capture_drop_counts: {} },
-          'This version can’t read older test data. It’s still saved here. Use a new browser profile.'],
+          'Your data is still saved here, but this version can’t read it. Use a new browser profile to continue.'],
       ];
       const historyStates = [
         [{ browser_tab_sleeping: false, history_error_code: null }, ''],
