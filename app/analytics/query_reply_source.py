@@ -4,7 +4,6 @@ from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.query_contracts import utc_instant
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
-from app.analytics.source_coverage import question_coverage
 from app.analytics.query_facts import imported_history_kind
 
 # SQLite's date index is a coarse filter; Python verifies exact source instants.
@@ -75,6 +74,6 @@ def reply_conversations(scope, question, budget):
             elif at == newest:
                 latest.append(row)
         rows = {str(row['message_id']): row for row in [selected, *latest]}
-        coverage = question_coverage(scope.coverage.conversation(chat), question)
+        coverage = scope.conversation_coverage(chat, question)
         yield QuestionConversation(ref, tuple(message(row, chat) for row in rows.values()), coverage)
     scope.check(budget)

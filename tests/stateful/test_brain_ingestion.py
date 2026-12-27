@@ -553,6 +553,19 @@ class BrainIngestionStateMachine(RuleBasedStateMachine):
         )
         self.coverage_step = 6
 
+    @precondition(lambda self: self.coverage_step == 6)
+    @rule(outcome=st.sampled_from(("retry", "refused", "gone", "read")))
+    def replace_head_after_close(self, outcome: str) -> None:
+        evidence = {"generation_id": self.coverage_generation, "conversation_id": "base",
+                    "reconciled_through": "2026-07-19T13:00:00Z" if outcome == "read" else None}
+        if outcome in ("refused", "gone"):
+            evidence["unread_reason"] = outcome
+        self.harness.frame(
+            ModelCoverageObservedCommand(self.harness.new_id("event"), self.harness.next_seq(),
+                                         "conversation.head_reconciled", evidence),
+            "commit_delta", "D09",
+        )
+
     @precondition(lambda self: self.pending_snapshot_id is None)
     @rule()
     def begin_staged_snapshot(self) -> None:
@@ -835,6 +848,8 @@ def test_generated_rules_cover_separate_snapshot_and_coverage_transitions() -> N
     machine.coverage_history_started()
     machine.coverage_head_reconciled()
     machine.coverage_generation_closed()
+    for outcome in ("retry", "refused", "gone", "read"):
+        machine.replace_head_after_close(outcome)
     machine.begin_staged_snapshot()
     machine.duplicate_staged_snapshot_begin()
     machine.conflicting_staged_snapshot_begin()

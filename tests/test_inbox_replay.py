@@ -498,14 +498,15 @@ if phase.startswith("commit-"):
     if phase == "commit-after" and result.status == "accepted":
         halt()
 elif phase.startswith("migration-"):
-    original = _TrackedConnection.executescript
-    def trace(self, script):
+    from app.persistence.migrations import MigrationRunner
+    original = MigrationRunner._apply
+    def trace(connection, migration):
         def observe(query):
             if phase[10:] in ' '.join(query.split()):
                 halt()
-        self.set_trace_callback(observe)
-        return original(self, script)
-    _TrackedConnection.executescript = trace
+        connection.set_trace_callback(observe)
+        return original(connection, migration)
+    MigrationRunner._apply = staticmethod(trace)
     ProjectionRepository.open_database(root / 'inbox.sqlite3')
     if phase == 'migration-done':
         halt()
@@ -1565,7 +1566,7 @@ def test_window_coverage_counts_track_member_writes_and_rollback(tmp_path, event
         db.execute("""INSERT INTO coverage_generations VALUES (?,?,?,?,'discovering',NULL,NULL,NULL)""",
                    (ACCOUNT, "first", "consent", NOW.isoformat()))
         db.execute("INSERT INTO account_coverage_heads VALUES (?,?,NULL,1,?)", (ACCOUNT, "first", NOW.isoformat()))
-        db.execute("INSERT INTO coverage_members VALUES (?,?,?,NULL,NULL,NULL)", (ACCOUNT, "first", "a"))
+        db.execute("INSERT INTO coverage_members VALUES (?,?,?,NULL,NULL,NULL,NULL)", (ACCOUNT, "first", "a"))
     def counts(db):
         return tuple(db.execute("SELECT total,complete FROM inbox_coverage_counts WHERE creator_account_id=?",
                                 (ACCOUNT,)).fetchone())
@@ -1573,7 +1574,7 @@ def test_window_coverage_counts_track_member_writes_and_rollback(tmp_path, event
         assert counts(db) == (1, 0)
         db.execute("SAVEPOINT edit")
         if event == "insert":
-            db.execute("INSERT INTO coverage_members VALUES (?,?,?,?,NULL,?)", (ACCOUNT, "first", "b", "x", "y"))
+            db.execute("INSERT INTO coverage_members VALUES (?,?,?,?,NULL,?,NULL)", (ACCOUNT, "first", "b", "x", "y"))
             assert counts(db) == (2, 1)
         elif event == "update":
             db.execute("UPDATE coverage_members SET history_started_at='x',head_reconciled_through='y'")

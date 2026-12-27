@@ -219,12 +219,25 @@ describe('AppBar freshness authority', () => {
     const base = state({ catchupFreshness });
     base.agent!.browser = { capture: 'active', site_access: 'granted', history_permission: 'granted', legal_review_required: false, reported_at: AS_OF };
     expect(getStatusPresentation(base).label).toBe('Up to date');
+    const daily = { ...catchupFreshness, proven_until: AS_OF, unreadable_chats: 0, check_id: base.agent!.connection_id };
+    expect(getStatusPresentation({ ...base, catchupFreshness: daily }).label).toBe('Up to date');
+    const partial = { ...daily, reason: 'chats_unreadable' as const, unreadable_chats: 1 };
+    expect(getStatusPresentation({ ...base, catchupFreshness: partial })).toMatchObject({
+      label: '1 chat incomplete', detail: 'Other chats are up to date. No action needed.',
+    });
+    expect(getStatusPresentation({ ...base, catchupFreshness: { ...partial, unreadable_chats: 2 } }).label).toBe('2 chats incomplete');
     for (const patch of [
       { projection: { ...base.projection, canonical_revision: 9 } },
       { liveFreshness: { ...base.liveFreshness, status: 'unknown' as const } },
       { liveFreshness: { ...base.liveFreshness, expires_at: AS_OF } },
       { agent: null }, { agent: { ...base.agent!, applied_config_revision: null } },
       { catchupFreshness: { ...catchupFreshness, uncertain_since: AS_OF } },
+      { catchupFreshness: { ...catchupFreshness, check_id: daily.check_id } },
+      { catchupFreshness: { ...daily, uncertain_since: AS_OF } },
+      { catchupFreshness: { ...partial, uncertain_since: AS_OF } },
+      { catchupFreshness: { ...partial, unreadable_chats: 0 } },
+      { catchupFreshness: { ...partial, reason: null } },
+      { catchupFreshness: { ...daily, status: 'behind' as const, reason: 'check_incomplete' as const } },
       { catchupFreshness: { ...catchupFreshness, observing_since: null } },
       { catchupFreshness: { ...catchupFreshness, last_closed_at: null } },
     ]) expect(getStatusPresentation({ ...base, ...patch }).label).toBe('Catching up');

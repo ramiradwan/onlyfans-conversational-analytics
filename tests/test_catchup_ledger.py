@@ -16,7 +16,7 @@ from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import InvariantViolation
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from test_history_v2 import (
-    ACCOUNT_ID, INSTALLATION_ID, STREAM_ID, authorize_history, begin, chunk,
+    ACCOUNT_ID, INSTALLATION_ID, STREAM_ID, authorize_history, begin, chat, chunk,
     commit, commit_base_snapshot, delta, identity, message, raw_message,
 )
 from tests.kept_connections import connections_kept
@@ -67,6 +67,9 @@ def _make_rig(tmp_path, monkeypatch, start):
                   (ACCOUNT_ID, generation, "consent-1", start.isoformat(), start.isoformat(), start.isoformat()))
         c.execute("UPDATE account_coverage_heads SET active_generation_id=?,last_complete_generation_id=? WHERE creator_account_id=?",
                   (generation, generation, ACCOUNT_ID))
+        c.execute("""INSERT INTO coverage_members(creator_account_id,generation_id,conversation_id,
+                     history_started_at,head_reconciled_through) VALUES (?,?,'chat-1',?,?)""",
+                  (ACCOUNT_ID, generation, start.isoformat(), start.isoformat()))
     ledger = h.catchup
     ledger.admit(ACCOUNT_ID, installation=str(INSTALLATION_ID), stream=str(STREAM_ID),
                  supported=True, now=clock.now)
@@ -128,9 +131,9 @@ def evidence(r, check, evidence_type, **fields):
     return r.h.commit_delta(r.key, payload)
 
 
-def finish(r, check, *, heads=None, final=None):
+def finish(r, check, *, heads=None, final=None, scanned=1, **inventory):
     if check["kind"] == "catch_up":
-        evidence(r, check, "check.inventory_closed", strategy="timestamp", scanned=0, changed=0, movers=0)
+        evidence(r, check, "check.inventory_closed", strategy="timestamp", scanned=scanned, changed=0, movers=0, **inventory)
     fields = dict(kind=check["kind"], final_source_seq=r.h.checkpoint(r.key) if final is None else final,
                   pages_read=1, counts=dict(list=1, messages=0, probes=0))
     if heads is not None:
@@ -167,6 +170,170 @@ def test_admission_never_closes_seeded_gap(rig):
     r.l.admit(ACCOUNT_ID, installation=str(INSTALLATION_ID), stream=str(STREAM_ID), supported=True, now=START)
     assert state(r)["status"] == "behind"
     current(r)
+
+
+def head_evidence(r, through, **fields):
+    generation = r.h.coverage(ACCOUNT_ID)["generation_id"]
+    return evidence(r, {"check_id": generation}, "conversation.head_reconciled",
+                    conversation_id="chat-1", reconciled_through=through, **fields)
+
+
+def test_withdrawal_survives_restart_and_a_completed_check_only_proves_the_other_chats(rig):
+    r = rig
+    current(r)
+    head_evidence(r, None)
+    assert (state(r)["status"], state(r)["reason"]) == ("behind", "check_incomplete")
+    assert r.h.coverage(ACCOUNT_ID, status_only=True)["status"] == "partial"
+    r.l.restart(now=START)
+    r.clock.now = START + timedelta(hours=1)
+    r.l.admit(ACCOUNT_ID, installation=str(INSTALLATION_ID), stream=str(STREAM_ID), supported=True, now=r.clock.now)
+    r.l.report(ACCOUNT_ID, report(r.clock.now, 2), now=r.clock.now)
+    assert r.l.begin(ACCOUNT_ID, request(include_owed_chats=True, coverage_generation_id=str(uuid4())),
+                     now=r.clock.now)["reason"] == "history_incomplete"
+    check = grant(r, include_owed_chats=True, coverage_generation_id=r.h.coverage(ACCOUNT_ID)["generation_id"])
+    assert check["owed_chats"] == [{"conversation_id": "chat-1", "platform_user_id": "fan-chat-1"}]
+    revision = r.h.account_revision(ACCOUNT_ID)
+    finish(r, check, scanned=0, omitted_chat_count=0)
+    assert r.h.account_revision(ACCOUNT_ID) == revision
+    assert state(r)["proven_until"] == (r.clock.now - timedelta(minutes=2)).isoformat()
+    assert state(r)["reason"] == "check_incomplete"
+    head_evidence(r, None, unread_reason="refused")
+    refused = state(r)
+    assert (refused["status"], refused["reason"], refused["unreadable_chats"]) == ("current", "chats_unreadable", 1)
+    assert r.h.coverage(ACCOUNT_ID)["phase"] == "complete" and r.h.coverage(ACCOUNT_ID)["status"] == "partial"
+    head_evidence(r, None, unread_reason="gone")
+    assert state(r)["reason"] is None and state(r)["unreadable_chats"] == 0
+    assert r.h.coverage(ACCOUNT_ID)["status"] == "complete" and r.h.coverage(ACCOUNT_ID)["discovered_conversations"] == 0
+    assert r.h.conversation_coverage(ACCOUNT_ID, "chat-1")["status"] == "partial"
+    head_evidence(r, r.clock.now.isoformat())
+    assert r.h.coverage(ACCOUNT_ID)["complete_conversations"] == 1
+    assert r.h.conversation_coverage(ACCOUNT_ID, "chat-1")["status"] == "complete"
+    assert state(r)["status"] == "current" and state(r)["reason"] is None
+
+
+@pytest.mark.parametrize("legacy,blind", [(False, False), (False, True), (True, False)])
+def test_catchup_proof_is_bounded_by_the_grant_and_requires_omission_evidence(rig, legacy, blind):
+    r = rig
+    earlier = START - timedelta(hours=2)
+    with r.h.database.transaction() as c:
+        c.execute("UPDATE coverage_generations SET as_of=?", (earlier.isoformat(),))
+    if blind:
+        r.l.report(ACCOUNT_ID, report(START, 2, observing=False, reason="hook_not_armed"), now=START)
+    check = grant(r, include_owed_chats=not legacy)
+    assert ("owed_chats" in check) is not legacy
+    assert check["uncertain_since"] == earlier.isoformat()
+    assert state(r)["proven_until"] == earlier.isoformat()
+    r.clock.now += timedelta(seconds=40)
+    finish(r, check, **({} if legacy else {"omitted_chat_count": 0}))
+    expected = earlier if legacy else START - timedelta(minutes=2)
+    assert state(r)["proven_until"] == expected.isoformat()
+    assert bool(row(r)["gap_open"]) is blind
+    advance(r, 601, seq=3)
+    assert grant(r, include_owed_chats=True)["uncertain_since"] == expected.isoformat()
+    evidence(r, {"check_id": str(uuid4())}, "generation.started", as_of=START.isoformat(),
+             authorization_revision="consent-1")
+    assert row(r)["active_check_id"] is None and row(r)["confirmed_through"] is None
+    assert state(r)["proven_until"] is None
+
+
+def test_omitted_chat_must_have_its_own_reconciled_source_fence(rig):
+    r = rig
+    advance(r, 601)
+    check = grant(r, include_owed_chats=True)
+    with pytest.raises(InvariantViolation, match="lacks reconciled inventory"):
+        finish(r, check, scanned=0, omitted_chat_count=1)
+    assert state(r)["proven_until"] == START.isoformat()
+    evidence(r, check, "check.chat_reconciled", chat_id="chat-1", target_head={}, reached="boundary",
+             final_source_seq=r.h.checkpoint(r.key))
+    finish(r, check, scanned=0, omitted_chat_count=1)
+    assert state(r)["proven_until"] == (r.clock.now - timedelta(minutes=2)).isoformat()
+
+
+def test_omitted_chat_repaired_during_a_check_still_counts_in_the_inventory(rig):
+    r = rig
+    advance(r, 3600)
+    check = grant(r, include_owed_chats=True)
+    head_evidence(r, None)
+    head_evidence(r, r.clock.now.isoformat())
+    finish(r, check, scanned=0, omitted_chat_count=1, omitted_deferred_count=1)
+    assert state(r)["status"] == "current"
+    assert state(r)["proven_until"] == (r.clock.now - timedelta(minutes=2)).isoformat()
+
+
+@pytest.mark.parametrize("target", ["stored", "missing", "expired", "tombstone", "deleted"])
+def test_named_target_must_be_accounted_for_before_advancing_proof(rig, target):
+    from app.persistence.retention import CreatorVaultRetention
+
+    r = rig
+    advance(r, 3600)
+    check = grant(r, include_owed_chats=True)
+    sent = START - timedelta(days=31) if target == "expired" else START
+    if target in {"stored", "deleted"}:
+        r.h.commit_delta(r.key, delta(1, {"type": "message.upsert",
+                                         "message": raw_message("target", sent_at=sent.isoformat())}))
+    if target == "deleted":
+        CreatorVaultRetention(r.h.database, clock=lambda: r.clock.now).delete_message(ACCOUNT_ID, "target")
+    if target == "tombstone":
+        r.h.commit_delta(r.key, delta(1, {"type": "message.delete", "message_id": "target", "chat_id": "chat-1"}))
+    evidence(r, check, "check.chat_reconciled", chat_id="chat-1",
+             target_head={"message_id": "target", "sent_at": sent.isoformat()},
+             reached="history_start", final_source_seq=r.h.checkpoint(r.key))
+    evidence(r, check, "check.inventory_closed", strategy="timestamp", scanned=1, changed=1,
+             movers=0, omitted_chat_count=0)
+    completed = evidence(r, check, "check.completed", kind="catch_up", pages_read=2,
+                         counts=dict(list=1, messages=1, probes=0), final_source_seq=r.h.checkpoint(r.key))
+    assert completed.status == "accepted"
+    if target == "missing":
+        assert state(r)["proven_until"] == START.isoformat()
+        assert state(r)["status"] == "behind" and state(r)["check_id"] is None
+        assert r.l.begin(ACCOUNT_ID, request(), now=r.clock.now)["reason"] == "grant_interval"
+        for seq in range(3, 13):
+            advance(r, 60, seq)
+        retry = grant(r, include_owed_chats=True)
+        assert retry["kind"] == "catch_up" and retry["uncertain_since"] == START.isoformat()
+        r.h.commit_delta(r.key, delta(r.h.checkpoint(r.key) + 1, {
+            "type": "message.upsert", "message": raw_message("target", sent_at=sent.isoformat())}))
+        finish(r, retry, omitted_chat_count=0)
+    assert state(r)["status"] == "current"
+    assert state(r)["proven_until"] == (r.clock.now - timedelta(minutes=2)).isoformat()
+
+
+@pytest.mark.parametrize("scanned", [0, 1])
+def test_a_chat_read_after_the_grant_does_not_change_its_expected_inventory(rig, scanned):
+    r = rig
+    advance(r, 601)
+    check = grant(r, include_owed_chats=True)
+    generation = {"check_id": r.h.coverage(ACCOUNT_ID)["generation_id"]}
+    assert r.h.commit_delta(r.key, delta(1, {"type": "chat.upsert", "chat": chat("later")})).status == "accepted"
+    evidence(r, generation, "conversation.history_started", conversation_id="later",
+             observed_at=r.clock.now.isoformat(), earliest_observed_at=None)
+    evidence(r, generation, "conversation.head_reconciled", conversation_id="later", reconciled_through=r.clock.now.isoformat())
+    assert r.h.coverage(ACCOUNT_ID)["complete_conversations"] == 2
+    finish(r, check, scanned=scanned, omitted_chat_count=0)
+    expected = r.clock.now - timedelta(minutes=2) if scanned else START
+    assert state(r)["proven_until"] == expected.isoformat()
+
+
+def test_unusable_list_with_no_gap_stays_behind_until_a_completed_check(rig):
+    r = rig
+    check = canary(r)
+    evidence(r, check, "check.abandoned", reason="cursor_invalid")
+    assert state(r)["reason"] == "check_incomplete"
+    assert r.l.begin(ACCOUNT_ID, request(), now=START)["result"] == "not_needed"
+
+
+@pytest.mark.parametrize("hours,opted_in,kind", [(23, True, "canary"), (24, True, "catch_up"), (24, False, "canary")])
+def test_due_hourly_check_becomes_a_daily_catchup_for_capable_agents(rig, hours, opted_in, kind):
+    r = rig
+    current(r)
+    with r.h.database.transaction() as c:
+        c.execute("UPDATE message_catchup SET last_closed_at=?,next_canary_at=?",
+                  ((START - timedelta(hours=hours)).isoformat(), START.isoformat()))
+    check = grant(r, include_owed_chats=opted_in)
+    assert check["kind"] == kind and state(r)["status"] == "current"
+    finish(r, check, omitted_chat_count=0)
+    assert state(r)["status"] == "current"
+    assert (row(r)["confirmed_through"] is not None) == (kind == "catch_up")
 
 
 @pytest.mark.parametrize("trigger,cause", [
@@ -335,7 +502,7 @@ def test_grant_preconditions(rig, condition, reason):
     elif condition == "history":
         with r.h.database.transaction() as c:
             c.execute("UPDATE account_coverage_heads SET last_complete_generation_id=NULL")
-            c.execute("UPDATE coverage_generations SET state='partial'")
+            c.execute("UPDATE coverage_generations SET state='partial',inventory_ended_at=NULL")
     elif condition == "config":
         req["config_revision"] = "not-applied"
     elif condition == "active":
@@ -362,6 +529,25 @@ def test_ten_minute_rule_applies_only_to_new_grants(rig):
     assert grant(r)["check_id"] != check["check_id"]
 
 
+def test_late_renewal_retains_its_boundary_and_reconciled_chats_after_restart(rig):
+    r = rig
+    check = grant(r, include_owed_chats=True)
+    evidence(r, check, "check.chat_reconciled", chat_id="chat-1", target_head={}, reached="boundary",
+             final_source_seq=r.h.checkpoint(r.key))
+    r.l.restart(now=START)
+    r.clock.now += timedelta(hours=1)
+    worker = str(uuid4())
+    r.l.admit(ACCOUNT_ID, installation=str(INSTALLATION_ID), stream=str(STREAM_ID), supported=True, now=r.clock.now)
+    r.l.report(ACCOUNT_ID, report(r.clock.now, worker_instance_id=worker), now=r.clock.now)
+    assert state(r)["status"] == "behind"
+    resumed = grant(r, include_owed_chats=True, active_check_id=check["check_id"], worker_instance_id=worker)
+    assert resumed["resume"] and resumed["check_id"] == check["check_id"]
+    assert resumed["granted_at"] == check["granted_at"] and resumed["uncertain_since"] == check["uncertain_since"]
+    finish(r, resumed, scanned=0, omitted_chat_count=1)
+    assert state(r)["status"] == "behind"
+    assert row(r)["gap_open"] == 1
+
+
 def test_cap_suspends_lease_and_resumes_next_day(rig):
     r = rig
     check = grant(r)
@@ -371,7 +557,7 @@ def test_cap_suspends_lease_and_resumes_next_day(rig):
     r.clock.now += timedelta(seconds=301)
     r.l.expire(now=r.clock.now)
     assert row(r)["active_check_id"] == check["check_id"]
-    r.clock.now = START + timedelta(days=1)
+    r.clock.now = START + timedelta(days=1, hours=3)
     r.l.heartbeat(ACCOUNT_ID, now=r.clock.now)
     r.l.report(ACCOUNT_ID, report(r.clock.now, 3), now=r.clock.now)
     renewed = grant(r, trigger="renew", active_check_id=check["check_id"])
@@ -379,12 +565,14 @@ def test_cap_suspends_lease_and_resumes_next_day(rig):
     assert renewed["page_budget"] == 200
 
 
-def test_lease_expiry_abandons_without_closing(rig):
+def test_lease_expiry_keeps_progress_until_replaced(rig):
     r = rig
     check = grant(r)
     r.clock.now += timedelta(seconds=301)
     r.l.expire(now=r.clock.now)
-    assert row(r)["active_check_id"] is None and row(r)["gap_open"]
+    assert row(r)["active_check_id"] == check["check_id"] and row(r)["gap_open"]
+    advance(r, 300)
+    assert grant(r)["check_id"] != check["check_id"]
     with r.h.database.read() as c:
         saved = c.execute("SELECT state,reason FROM message_checks WHERE check_id=?", (check["check_id"],)).fetchone()
     assert tuple(saved) == ("abandoned", "lease_expired")
@@ -417,6 +605,7 @@ def test_stale_report_opens_gap_at_last_observing_report(rig):
     ({"chat_id": "chat-1", "head_message_id": "message-1"}, False),
     ({"chat_id": "chat-1", "head_message_id": "missing"}, True),
     ({"chat_id": "chat-1", "head_sent_at": "2026-09-28T12:00:00Z"}, True),
+    ({"chat_id": "chat-1", "head_message_id": "expired", "head_sent_at": "2026-07-28T12:00:00Z"}, False),
     ({"chat_id": "chat-1", "head_message_id": "missing", "head_sent_at": "2026-09-29T00:00:00Z"}, False),
 ])
 def test_canary_head_evaluation(rig, head, mismatch):
@@ -709,7 +898,7 @@ async def _check_channel_rotation(r, *, hours, observer=None):
             applied_config_revision="config-history-1", capabilities=["history.catchup.v1"], now=r.clock.now)
     lease = await admit()
     current(r)
-    canaries = 0
+    checks = []
     for minute in range(1, hours * 60 + 1):
         r.clock.now = start + timedelta(minutes=minute)
         r.l.heartbeat(ACCOUNT_ID, now=r.clock.now)
@@ -720,15 +909,15 @@ async def _check_channel_rotation(r, *, hours, observer=None):
             assert row(r, observer)["observing"] == 1
             assert state(r)["status"] == "current"
             lease = await admit()
-        result = r.l.begin(ACCOUNT_ID, request(), now=r.clock.now)
+        result = r.l.begin(ACCOUNT_ID, request(include_owed_chats=True), now=r.clock.now)
         if result["result"] == "granted":
-            assert result["kind"] == "canary"
-            finish(r, result, heads=[])
-            canaries += 1
+            assert state(r)["status"] == "current"
+            checks.append(result["kind"])
+            finish(r, result, omitted_chat_count=0)
         observed = row(r, observer)
         assert observed["observing"] == 1 and not observed["gap_open"]
         assert state(r)["status"] == "current"
-    assert canaries == hours
+    assert checks == ["canary"] * min(hours, 23) + (["catch_up"] if hours == 24 else [])
     await manager.disconnect_agent(lease.connection_id)
     last_heartbeat = r.clock.now
     r.clock.now += timedelta(seconds=61)
@@ -815,8 +1004,8 @@ async def test_catchup_tick_never_decodes_summaries_or_crosses_a_fence(rig, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("negotiated", [False, True])
-async def test_window_snapshot_and_negotiated_freshness(rig, negotiated):
+@pytest.mark.parametrize("negotiated,progress", [(False, False), (True, False), (True, True)])
+async def test_window_snapshot_and_negotiated_freshness(rig, negotiated, progress):
     from app.transport.manager import InMemoryTransportManager
     r = rig
     manager = InMemoryTransportManager(r.repos)
@@ -824,13 +1013,17 @@ async def test_window_snapshot_and_negotiated_freshness(rig, negotiated):
     async def send_text(raw):
         documents.append(json.loads(raw))
     socket = SimpleNamespace(send_text=send_text)
+    capabilities = ["state.catchup_freshness"] if negotiated else []
+    if progress:
+        capabilities.append("state.catchup_freshness.v2")
     await manager.bind_bridge(socket, principal_id="test", creator_account_id=ACCOUNT_ID,
-        bridge_session_id=uuid4(), capabilities=["state.catchup_freshness"] if negotiated else [])
+        bridge_session_id=uuid4(), capabilities=capabilities)
     await manager.send_bridge(socket, "state.snapshot", manager.projection.window_snapshot(ACCOUNT_ID))
     assert "correlation_id" in documents[-1] and documents[-1]["correlation_id"] is None
     payload = documents[-1]["payload"]
     fields = {"window", "creator_account_id", "view_revision", "generated_at", "conversations", "analytics", "coverage", "projection", "live_freshness"}
     assert set(payload) == fields | ({"catchup_freshness"} if negotiated else set())
+    assert ("proven_until" in payload.get("catchup_freshness", {})) is progress
     assert payload["live_freshness"]["status"] != "current"
     await manager.send_bridge(socket, "state.delta", {
         "creator_account_id": ACCOUNT_ID, "view_revision": 1, "committed_at": START.isoformat(),
@@ -838,6 +1031,10 @@ async def test_window_snapshot_and_negotiated_freshness(rig, negotiated):
                     {"type": "catchup_freshness.replace", "catchup_freshness": state(r)}],
     })
     assert any(c["type"] == "catchup_freshness.replace" for c in documents[-1]["payload"]["changes"]) is negotiated
+    if negotiated:
+        value = documents[-1]["payload"]["changes"][-1]["catchup_freshness"]
+        assert ("unreadable_chats" in value) is progress
+        assert ("proven_until" in value) is progress
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -928,7 +1125,7 @@ def test_an_unfinished_history_is_read_without_a_write(rig):
     with r.h.database.transaction() as c:
         c.execute("UPDATE message_catchup SET last_closed_at=NULL")
         c.execute("UPDATE account_coverage_heads SET last_complete_generation_id=NULL")
-        c.execute("UPDATE coverage_generations SET state='partial'")
+        c.execute("UPDATE coverage_generations SET state='partial',inventory_ended_at=NULL")
     wakes = []
     with r.h.database.observe_commits(lambda: wakes.append(1)):
         assert state(r)["status"] == "never_checked"
@@ -936,7 +1133,7 @@ def test_an_unfinished_history_is_read_without_a_write(rig):
         r.l.expire(now=START)
         assert not wakes
     with r.h.database.transaction() as c:
-        c.execute("UPDATE coverage_generations SET state='complete'")
+        c.execute("UPDATE coverage_generations SET inventory_ended_at=?", (START.isoformat(),))
     assert state(r)["status"] == "behind"
     r.l.expire(now=START)
     assert row(r)["last_closed_at"] == START.isoformat()

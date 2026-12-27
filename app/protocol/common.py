@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal, Union
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 PROTOCOL_VERSION = "2"
 MAX_SNAPSHOT_RECORDS_PER_CHUNK = 100
@@ -190,7 +190,14 @@ class CoverageConversationHeadReconciled(StrictModel):
     type: Literal["conversation.head_reconciled"]
     generation_id: UUID
     conversation_id: NonEmptyString
-    reconciled_through: Timestamp
+    reconciled_through: Timestamp | None
+    unread_reason: Literal["refused", "gone"] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def withdrawal_only(self):
+        if "unread_reason" in self.model_fields_set and (self.reconciled_through is not None or self.unread_reason is None):
+            raise ValueError("unread_reason requires withdrawn head evidence")
+        return self
 
 
 class CoverageGenerationClosed(StrictModel):
@@ -232,6 +239,17 @@ class CheckInventoryClosed(StrictModel):
     scanned: NonNegativeInt
     changed: NonNegativeInt
     movers: NonNegativeInt
+    omitted_chat_count: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
+    omitted_deferred_count: NonNegativeInt = Field(default=0, exclude_if=lambda value: value == 0)
+
+    @model_validator(mode="after")
+    def explicit_count(self):
+        if "omitted_chat_count" in self.model_fields_set and self.omitted_chat_count is None:
+            raise ValueError("omitted_chat_count must be a count")
+        if "omitted_deferred_count" in self.model_fields_set and (
+                self.omitted_chat_count is None or self.omitted_deferred_count > self.omitted_chat_count):
+            raise ValueError("deferred omitted chats must be part of the omitted inventory")
+        return self
 
 
 class CheckCompleted(StrictModel):
@@ -353,7 +371,7 @@ class CatchupFreshness(StrictModel):
         "user_paused", "consent_needed", "extension_offline", "no_onlyfans_tab",
         "onlyfans_sleeping", "account_changed", "applying_settings", "capture_off",
         "extension_outdated", "catch_up", "canary", "awaiting_check", "daily_cap",
-        "check_incomplete", "not_observing",
+        "check_incomplete", "not_observing", "chats_unreadable",
     ] | None
     gap_epoch: NonNegativeInt
     uncertain_since: Timestamp | None
@@ -361,6 +379,25 @@ class CatchupFreshness(StrictModel):
     last_closed_at: Timestamp | None
     observing_since: Timestamp | None
     evaluated_at: Timestamp
+    proven_until: Timestamp | None = None
+    unreadable_chats: NonNegativeInt | None = None
+
+    @model_validator(mode="after")
+    def progress_fields(self):
+        if self.unreadable_chats is None:
+            if self.model_fields_set & {"unreadable_chats", "proven_until"} or self.reason == "chats_unreadable":
+                raise ValueError("reading progress requires an unreadable chat count")
+        elif "proven_until" not in self.model_fields_set:
+            raise ValueError("reading progress requires a cutoff")
+        return self
+
+    @model_serializer(mode="wrap")
+    def negotiated_progress(self, serialize):
+        value = serialize(self)
+        if self.unreadable_chats is None:
+            value.pop("unreadable_chats", None)
+            value.pop("proven_until", None)
+        return value
 
 
 class AnalyticsRange(StrictModel):

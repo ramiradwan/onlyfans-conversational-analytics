@@ -298,6 +298,7 @@ def test_projection_and_graph_survive_restart_with_exact_completed_witness(
         assert tuple(watermark.pop("cut")) == publication_cut(db, "account-a")
         assert watermark.pop("source_schema") == db.execute("PRAGMA schema_version").fetchone()[0]
     assert watermark.pop("removals") == []
+    assert watermark.pop("reading") == {"complete": False, "confirmed_through": None}
     assert watermark == {
         "source_rows": 1,
         "view_revision": expected_identity.revision,

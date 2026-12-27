@@ -41,7 +41,7 @@ test('independent inventory keeps whole page sequences and covers all groups wit
   const [freshness] = freshnessCases;
   const edges = freshness.observations.filter(value => value.startsWith('edge:'));
   const overlays = freshness.observations.filter(value => value.startsWith('overlay:'));
-  assert.equal(new Set(edges).size, 342); assert.equal(new Set(overlays).size, 26);
+  assert.equal(new Set(edges).size, 380); assert.equal(new Set(overlays).size, 27);
   for (const edge of edges) {
     const [, from, to] = edge.split(':');
     assert(edges.includes(`edge:${to}:${from}`));

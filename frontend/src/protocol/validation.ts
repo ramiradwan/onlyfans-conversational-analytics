@@ -185,7 +185,7 @@ export const coverageEvidence = discriminated({
   'check.inventory_closed': object({
     type: literal('check.inventory_closed'), generation_id: uuid,
     strategy: literal('timestamp', 'probe', 'mixed'), scanned: integer(0), changed: integer(0), movers: integer(0),
-  }),
+  }, { omitted_chat_count: integer(0) }),
   'check.completed': discriminatedBy('kind', {
     catch_up: object({type: literal('check.completed'), generation_id: uuid, kind: literal('catch_up'),
       final_source_seq: integer(0), pages_read: integer(0), counts: checkCounts}),
@@ -218,12 +218,13 @@ export const coverageEvidence = discriminated({
     earliest_observed_at: nullable(isoDateTime),
     observed_at: isoDateTime,
   }),
-  'conversation.head_reconciled': object({
-    type: literal('conversation.head_reconciled'),
-    generation_id: uuid,
-    conversation_id: nonEmptyString,
-    reconciled_through: isoDateTime,
-  }),
+  'conversation.head_reconciled': (value, path) => {
+    const withdrawn = record(value, path).reconciled_through === null;
+    object({
+      type: literal('conversation.head_reconciled'), generation_id: uuid,
+      conversation_id: nonEmptyString, reconciled_through: nullable(isoDateTime),
+    }, withdrawn ? { unread_reason: literal('refused', 'gone') } : {})(value, path);
+  },
   'generation.closed': object({
     type: literal('generation.closed'),
     generation_id: uuid,
@@ -328,10 +329,10 @@ export const catchupFreshness = object({
   status: literal('paused', 'checking', 'never_checked', 'behind', 'current'),
   reason: nullable(literal('user_paused', 'consent_needed', 'extension_offline', 'no_onlyfans_tab',
     'onlyfans_sleeping', 'account_changed', 'applying_settings', 'capture_off', 'extension_outdated',
-    'catch_up', 'canary', 'awaiting_check', 'daily_cap', 'check_incomplete', 'not_observing')),
+    'catch_up', 'canary', 'awaiting_check', 'daily_cap', 'check_incomplete', 'not_observing', 'chats_unreadable')),
   gap_epoch: integer(0), uncertain_since: nullable(isoDateTime), check_id: nullable(uuid),
   last_closed_at: nullable(isoDateTime), observing_since: nullable(isoDateTime), evaluated_at: isoDateTime,
-});
+}, { unreadable_chats: integer(0), proven_until: nullable(isoDateTime) });
 
 export const stateChange = discriminated({
   'catchup_freshness.replace': object({type: literal('catchup_freshness.replace'), catchup_freshness: catchupFreshness}),
@@ -392,12 +393,13 @@ export const historyCheckBeginRequest = object({
   ...catchupAuth, operation: literal('history.check.begin'), request_id: uuid, worker_instance_id: uuid,
   trigger: literal('admission', 'tab_runnable', 'observing', 'alarm', 'renew'), config_revision: nonEmptyString,
   head_evidence: literal('none', 'timestamp', 'full'), active_check_id: nullable(uuid),
-});
+}, { include_owed_chats: boolean, coverage_generation_id: nullable(uuid) });
 export const historyCheckBeginResponse = discriminatedBy('result', {
   not_needed: object({result: literal('not_needed')}),
   deferred: object({result: literal('deferred'), retry_after_seconds: integer(1),
     reason: literal('grant_interval', 'daily_cap', 'not_runnable', 'history_incomplete', 'check_active')}),
   granted: object({result: literal('granted'), check_id: uuid, kind: literal('catch_up', 'canary'), gap_epoch: integer(0),
     uncertain_since: nullable(isoDateTime), granted_at: isoDateTime, blind: boolean, page_budget: integer(1),
-    lease_expires_at: isoDateTime, resume: boolean}),
+    lease_expires_at: isoDateTime, resume: boolean},
+    {owed_chats: array(object({conversation_id: nonEmptyString, platform_user_id: nullable(nonEmptyString)}), 0, 100)}),
 });

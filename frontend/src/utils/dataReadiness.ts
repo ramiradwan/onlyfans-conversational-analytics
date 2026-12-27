@@ -3,6 +3,7 @@ import type {
   AgentStatePayload,
   AnalyticsMetric,
   BrowserSurfacePayload,
+  CatchupFreshness,
   HistoricalCoverage,
   ProjectionState,
 } from '../protocol';
@@ -38,13 +39,20 @@ export function collectionOn(browser: BrowserSurfacePayload | null | undefined):
   return browser?.capture === 'active' && browser.site_access === 'granted' && !browser.legal_review_required;
 }
 
+/** A routine check can run without a gap. A current status can exclude specific chats. */
+export function currentCheck(check: CatchupFreshness | null | undefined): check is CatchupFreshness {
+  return check?.status === 'current' && check.uncertain_since === null && Boolean(check.last_closed_at && check.observing_since)
+    && (check.check_id === null || check.unreadable_chats !== undefined)
+    && (check.reason === null ? !check.unreadable_chats
+      : check.reason === 'chats_unreadable' && (check.unreadable_chats ?? 0) > 0);
+}
+
 export function messagesCurrent(state: Pick<BridgeTransportState, 'projection' | 'liveFreshness' | 'readModelState'
   | 'connection' | 'viewRevision'> & Partial<Pick<BridgeTransportState, 'catchupFreshness' | 'creatorAccountId'>>
   & { agent: (ConfigurationRevisions & Partial<AgentStatePayload>) | null }) {
   const { agent, catchupFreshness: check, liveFreshness: live, projection } = state;
   return state.viewRevision !== null && state.connection === 'connected' && state.readModelState === 'realtime'
-    && check?.status === 'current' && check.reason === null && check.check_id === null && check.uncertain_since === null
-    && Boolean(check.last_closed_at && check.observing_since) && live.status === 'current' && live.pending_count === 0
+    && currentCheck(check) && live.status === 'current' && live.pending_count === 0
     && Boolean(live.last_observed_at && live.expires_at && Date.parse(live.expires_at) > Date.now())
     && projection.status === 'current' && projection.projected_revision >= projection.canonical_revision
     && agent?.status === 'connected' && Boolean(agent.connection_id) && agent.creator_account_id === state.creatorAccountId
@@ -133,9 +141,9 @@ export function humanizeCoverageReason(reason: string | null, whenAbsent: string
     ? COVERAGE_REASON_TEXT[reason] : whenAbsent;
 }
 
-/** The inventory is frozen only when the owner enters backfill. */
+/** Report progress only while there is a known total and more history to read. */
 export function coverageProgressPercent(coverage: HistoricalCoverage): number | null {
-  if (coverage.status === 'complete') return 100;
+  if (coverage.phase === 'complete') return coverage.status === 'complete' ? 100 : null;
   const total = coverage.discovered_conversations;
   if (coverage.phase !== 'backfilling' || total === null || total <= 0
     || coverage.complete_conversations >= total) return null;
@@ -143,7 +151,14 @@ export function coverageProgressPercent(coverage: HistoricalCoverage): number | 
 }
 
 export function coverageProgressLabel(coverage: HistoricalCoverage): string {
-  if (coverage.status === 'complete') return coverage.discovered_conversations === null ? 'History saved.' : `History saved for ${new Intl.NumberFormat('en-US').format(coverage.complete_conversations)} ${coverage.complete_conversations === 1 ? 'chat' : 'chats'}`;
+  if (coverage.phase === 'complete') {
+    const total = coverage.discovered_conversations;
+    if (coverage.status !== 'complete' && !coverage.complete_conversations) return 'Some messages may be missing';
+    if (total === null) return coverage.status === 'complete' ? 'History saved' : 'History incomplete';
+    const format = new Intl.NumberFormat('en-US').format;
+    const count = coverage.status === 'complete' ? format(total) : `${format(coverage.complete_conversations)} of ${format(total)}`;
+    return `History saved for ${count} ${total === 1 ? 'chat' : 'chats'}`;
+  }
   if (coverage.phase === 'paused') return 'History paused';
   if (coverage.phase === 'blocked') return 'History needs attention';
   if (coverage.phase === 'not_started') return 'History not started';

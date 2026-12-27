@@ -1,5 +1,6 @@
 import { historyOwnerRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import type { AgentStatePayload, HistoricalCoverage, HistorySettings } from '../protocol';
+import { coverageProgressLabel } from './dataReadiness';
 import { SOFTWARE_UPDATE_REQUIRED_TEXT } from './statusCopy';
 
 export interface HistoryPresentation {
@@ -17,10 +18,11 @@ export function presentHistory(settings: HistorySettings, agent: AgentStatePaylo
   if (settings.desired_state === 'paused') return settings.effective_state === 'paused'
     ? { label: 'Paused', detail: 'Older messages are not being added.', tone: 'default' }
     : { label: 'Pausing', detail: 'Waiting for the extension to confirm the pause.', tone: 'info' };
-  if (coverage.status === 'complete') return {
-    label: 'Saved', detail: coverage.discovered_conversations === null ? 'Available history is saved.'
-      : `History saved for ${new Intl.NumberFormat().format(coverage.complete_conversations)} ${coverage.complete_conversations === 1 ? 'chat' : 'chats'}.`, tone: 'success',
-  };
+  if (coverage.phase === 'complete') {
+    const detail = `${coverageProgressLabel(coverage)}.`;
+    return coverage.status === 'complete' ? { label: 'Saved', detail, tone: 'success' }
+      : { label: 'Incomplete', detail, tone: 'default' };
+  }
   if (!agent) return { label: 'Not checked', detail: 'Waiting for the browser extension.', tone: 'default' };
   if (agent.status !== 'connected') return {
     label: 'Not connected', detail: 'History collection is waiting for the browser extension to connect.', tone: 'warning',

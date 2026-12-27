@@ -196,6 +196,28 @@ export function rawMessage(value: unknown, path: string): asserts value is RawMe
 
 const checkCounts = object({list: integer(0), messages: integer(0), probes: integer(0)});
 const checkHead = object({chat_id: nonEmptyString}, {head_message_id: nullable(nonEmptyString), head_sent_at: nullable(isoDateTime)});
+const headShape = object({
+  type: literal('conversation.head_reconciled'), generation_id: uuid, conversation_id: nonEmptyString,
+  reconciled_through: nullable(isoDateTime),
+}, { unread_reason: literal('refused', 'gone') });
+const reconciledHead: Validator<Validated<typeof headShape>> = (value, path) => {
+  const head = validated(headShape, value, path);
+  if (head.reconciled_through !== null && head.unread_reason !== undefined) {
+    throw new ProtocolValidationError(path, 'a reconciled conversation cannot be unreadable');
+  }
+};
+
+const inventoryShape = object({
+  type: literal('check.inventory_closed'), generation_id: uuid,
+  strategy: literal('timestamp', 'probe', 'mixed'), scanned: integer(0), changed: integer(0), movers: integer(0),
+}, { omitted_chat_count: integer(0), omitted_deferred_count: integer(0) });
+const closedInventory: Validator<Validated<typeof inventoryShape>> = (value, path) => {
+  const inventory = validated(inventoryShape, value, path);
+  if (inventory.omitted_deferred_count !== undefined
+    && (inventory.omitted_chat_count === undefined || inventory.omitted_deferred_count > inventory.omitted_chat_count)) {
+    throw new ProtocolValidationError(path, 'deferred conversations must be included in the omitted count');
+  }
+};
 
 export const coverageEvidence = discriminated({
   'check.chat_reconciled': object({
@@ -203,10 +225,7 @@ export const coverageEvidence = discriminated({
     target_head: object({}, {message_id: nullable(nonEmptyString), sent_at: nullable(isoDateTime)}),
     reached: literal('boundary', 'history_start'), final_source_seq: integer(0),
   }),
-  'check.inventory_closed': object({
-    type: literal('check.inventory_closed'), generation_id: uuid,
-    strategy: literal('timestamp', 'probe', 'mixed'), scanned: integer(0), changed: integer(0), movers: integer(0),
-  }),
+  'check.inventory_closed': closedInventory,
   'check.completed': discriminatedBy('kind', {
     catch_up: object({type: literal('check.completed'), generation_id: uuid, kind: literal('catch_up'),
       final_source_seq: integer(0), pages_read: integer(0), counts: checkCounts}),
@@ -239,12 +258,7 @@ export const coverageEvidence = discriminated({
     earliest_observed_at: nullable(isoDateTime),
     observed_at: isoDateTime,
   }),
-  'conversation.head_reconciled': object({
-    type: literal('conversation.head_reconciled'),
-    generation_id: uuid,
-    conversation_id: nonEmptyString,
-    reconciled_through: isoDateTime,
-  }),
+  'conversation.head_reconciled': reconciledHead,
   'generation.closed': object({
     type: literal('generation.closed'),
     generation_id: uuid,
@@ -295,10 +309,10 @@ export const catchupFreshness = object({
   status: literal('paused', 'checking', 'never_checked', 'behind', 'current'),
   reason: nullable(literal('user_paused', 'consent_needed', 'extension_offline', 'no_onlyfans_tab',
     'onlyfans_sleeping', 'account_changed', 'applying_settings', 'capture_off', 'extension_outdated',
-    'catch_up', 'canary', 'awaiting_check', 'daily_cap', 'check_incomplete', 'not_observing')),
+    'catch_up', 'canary', 'awaiting_check', 'daily_cap', 'check_incomplete', 'not_observing', 'chats_unreadable')),
   gap_epoch: integer(0), uncertain_since: nullable(isoDateTime), check_id: nullable(uuid),
   last_closed_at: nullable(isoDateTime), observing_since: nullable(isoDateTime), evaluated_at: isoDateTime,
-});
+}, { unreadable_chats: integer(0), proven_until: nullable(isoDateTime) });
 
 const utcDay: Validator<string> = (value, path) => {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)
@@ -325,14 +339,16 @@ export const historyCheckBeginRequest = object({
   ...catchupAuth, operation: literal('history.check.begin'), request_id: uuid, worker_instance_id: uuid,
   trigger: literal('admission', 'tab_runnable', 'observing', 'alarm', 'renew'), config_revision: nonEmptyString,
   head_evidence: literal('none', 'timestamp', 'full'), active_check_id: nullable(uuid),
-});
+}, { include_owed_chats: boolean, coverage_generation_id: uuid });
 export const historyCheckBeginResponse = discriminatedBy('result', {
   not_needed: object({result: literal('not_needed')}),
   deferred: object({result: literal('deferred'), retry_after_seconds: integer(1),
     reason: literal('grant_interval', 'daily_cap', 'not_runnable', 'history_incomplete', 'check_active')}),
   granted: object({result: literal('granted'), check_id: uuid, kind: literal('catch_up', 'canary'), gap_epoch: integer(0),
     uncertain_since: nullable(isoDateTime), granted_at: isoDateTime, blind: boolean, page_budget: integer(1),
-    lease_expires_at: isoDateTime, resume: boolean}),
+    lease_expires_at: isoDateTime, resume: boolean}, {
+    owed_chats: array(object({ conversation_id: nonEmptyString, platform_user_id: nullable(nonEmptyString) }), 0, 100),
+  }),
 });
 
 export type RawChat = Validated<typeof rawChat>;

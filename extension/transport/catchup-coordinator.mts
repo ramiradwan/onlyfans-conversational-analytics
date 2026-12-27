@@ -10,17 +10,18 @@ import type { CanonicalConversation } from 'local-authenticated-read-connector/b
 import type { CaptureStateReportRequest, HistoryCheckBeginRequest, CoverageEvidence } from '../protocol/read-only-validation.mts';
 import type { DurableIngestOutbox } from './read-only-durable-outbox.mts';
 import type { CommitPageOptions } from './ingestion-types.mts';
-import type { HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';
+import { conversationJob, latestInventories, type HistoryAcquisitionCoordinator } from './read-only-history-coordinator.mts';
 import type {
   AcquisitionConfig, AcquisitionSession, AcquisitionSigner, CaptureReport, CaptureState, CatchupJob,
-  EnabledPolicy, WakeTrigger,
+  EnabledPolicy, WakeTrigger, InventoryJob, ConversationJob,
 } from './acquisition-types.mts';
 
 type CatchupSession = AcquisitionSession & { config_auth_ticket: string; agent_installation_id: string };
 type RpcRequest = CaptureStateReportRequest | HistoryCheckBeginRequest;
 type BeginRequest = Omit<HistoryCheckBeginRequest, 'operation' | 'protocol_version' | 'auth_ticket' | 'agent_installation_id' | 'creator_account_id'>;
 export interface CatchupCoordinatorOptions {
-  outbox: Pick<DurableIngestOutbox, 'commitPage' | 'saveHistoryJob' | 'historyJob' | 'identityState' | 'updateAcquisitionState'>;
+  outbox: Pick<DurableIngestOutbox, 'commitPage' | 'saveHistoryJob' | 'historyJob' | 'identityState'
+    | 'historyJobsPage' | 'conversationJobs' | 'chatIds' | 'updateAcquisitionState'>;
   signer: AcquisitionSigner;
   configuration: () => AcquisitionConfig | null;
   session: () => CatchupSession | null;
@@ -34,7 +35,7 @@ export interface CatchupCoordinatorOptions {
 }
 
 const ACTIVE = 'catchup:active';
-type CheckPage = Pick<CommitPageOptions, 'changes' | 'evidence'> & { patch?: Partial<CatchupJob>; cursor?: string | null };
+type CheckPage = Pick<CommitPageOptions, 'changes' | 'evidence' | 'repair' | 'spawnJobs'> & { patch?: Partial<CatchupJob>; cursor?: string | null };
 type AbandonReason = Extract<CoverageEvidence, { type: 'check.abandoned' }>['reason'];
 type TerminalJob = CatchupJob & { phase: 'completed' | 'abandoned' };
 
@@ -66,23 +67,34 @@ function pageTarget(job: CatchupJob) {
 }
 
 const hasHead = (value: CanonicalConversation) => Boolean(value.head_message_id || value.head_sent_at);
+// A read still waiting for its first page covers the latest messages itself.
+// Once it advances its cursor, a later catch-up must cover the newer interval.
+const owed = (job: ConversationJob | undefined, canary: boolean) => !job || job.phase === 'failed'
+  || (job.phase !== 'complete' && (canary || job.cursor === null));
 
 export function coordinateAcquisition(history: HistoryAcquisitionCoordinator, catchup: CatchupCoordinator) {
   let running: Promise<void> | null = null;
-  const pending: WakeTrigger[] = [];
-  const queue = (trigger: WakeTrigger) => {
+  const pending: (WakeTrigger | 'resume')[] = [];
+  const queue = (trigger: WakeTrigger | 'resume') => {
     if (running && trigger === 'alarm') return running;
     if (!pending.includes(trigger)) pending.push(trigger);
     if (running) return running;
     running = (async () => {
       while (pending.length > 0) {
         const next = pending.shift();
+        if (next === 'resume') {
+          await catchup.onIngestAcknowledged();
+          continue;
+        }
         await catchup.wake(next);
-        await history.wake();
+        if (next !== 'renew') await history.wake();
       }
     })().finally(() => { running = null; });
     return running;
   };
+  // Timer and acknowledgement continuations can also change a conversation
+  // job. They must wait for the reading's in-flight page to finish first.
+  catchup.scheduleWake = queue;
   return {
     catchup,
     initial: history,
@@ -109,7 +121,7 @@ export function coordinateAcquisition(history: HistoryAcquisitionCoordinator, ca
       return catchup.requestCaptureStateReport?.(options) ?? Promise.resolve();
     },
     onIngestAcknowledged() {
-      const resume = () => catchup.onIngestAcknowledged?.();
+      const resume = () => catchup.pendingTriggers?.length ? queue('resume') : Promise.resolve();
       return running ? running.then(resume) : resume();
     },
     cancelCurrent(reason?: unknown) { catchup.cancelCurrent(); return history.cancelCurrent(reason); },
@@ -143,6 +155,8 @@ export class CatchupCoordinator {
   stopped = false;
   renewed: string | null = null;
   renewTimer?: number;
+  scheduleWake: (trigger: 'resume' | 'renew') => Promise<void> = trigger =>
+    trigger === 'resume' ? this.onIngestAcknowledged() : this.wake(trigger);
 
   constructor({ outbox, signer, configuration, session, rpc, captureState, workerInstanceId = crypto.randomUUID(),
     clock = Date.now, delay = ms => new Promise<void>(resolve => setTimeout(resolve, ms)), dailyCap = 1000,
@@ -218,7 +232,7 @@ export class CatchupCoordinator {
       this.controller = new AbortController();
       await this.#report(await this.captureState());
     })().finally(() => { this.reporting = null; });
-    return this.reporting.then(() => this.#ensureRunning());
+    return this.reporting.then(() => this.pendingTriggers.length ? this.scheduleWake('resume') : undefined);
   }
 
   // The program stops trusting an old report, so the alarm sends an unchanged state too.
@@ -401,6 +415,14 @@ export class CatchupCoordinator {
   }
 
   async #begin(job: CatchupJob | null, trigger: WakeTrigger): Promise<CatchupJob | null> {
+    const expected = this.#identity();
+    const policy = this.#policy();
+    const { open, closed } = await latestInventories(this.outbox, policy, inventory => {
+      if (expected !== this.#identity() || (inventory && inventory.creator_account_id !== this.session()?.creator_account_id)) {
+        throw failure('authorization_changed');
+      }
+    });
+    if (open || closed?.boundary !== 'inventory_end') return null;
     const active = terminal(job) ? null : job.check_id;
     const control = await this.allowance.update(saved => { saved.begin_request_id ??= crypto.randomUUID(); });
     const requestId = active && job ? job.request_id : control.begin_request_id;
@@ -408,7 +430,9 @@ export class CatchupCoordinator {
     if (!requestId || !config) throw failure('authorization_changed');
     const response = await this.#rpc('history.check.begin', { request_id: requestId,
       worker_instance_id: this.workerInstanceId, trigger: active ? 'renew' : trigger,
-      config_revision: config.config_revision, head_evidence: 'none', active_check_id: active });
+      config_revision: config.config_revision, head_evidence: 'none', active_check_id: active,
+      include_owed_chats: true, coverage_generation_id: closed.generation_id });
+    await this.#assert(expected);
     if (!('result' in response)) throw failure('rpc_ack');
     if (response.result !== 'granted') {
       await this.allowance.update(state => { state.check_not_before = this.clock() + (response.result === 'deferred' ? response.retry_after_seconds : 60) * 1000;
@@ -417,36 +441,53 @@ export class CatchupCoordinator {
     }
     if (job?.check_id === response.check_id && terminal(job)) return null;
     const lease = { grant: response, gap_epoch: response.gap_epoch, lease_token: this.leaseToken,
+      coverage_generation_id: closed.generation_id,
       grant_used: 0, renew_at: this.clock() + (Date.parse(response.lease_expires_at) - this.clock()) / 2 };
     if (job?.check_id !== response.check_id) {
       const session = this.session();
-      const policy = this.#policy();
       if (!session) throw failure('authorization_changed');
       job = { ...lease, job_id: ACTIVE, kind: 'catchup', schema_version: 1, check_id: response.check_id,
         generation_id: response.check_id, request_id: requestId, phase: 'inventory',
         account_epoch: this.outbox.identityState().account_epoch, creator_account_id: session.creator_account_id,
         authorization_revision: policy.consent_revision,
         authorized_platform_creator_id: policy.authorized_platform_creator_id,
-        cursor: null, boundary: null, seen_cursors: [], seen: [], queue: [], frozen: {}, passive_heads: {},
-        changed: 0, movers: 0, mover_passes: 0, counts: { list: 0, messages: 0, probes: 0 },
+        cursor: null, boundary: null, seen_cursors: [], seen: [], queue: [], frozen: {},
+        changed: 0, movers: 0, omitted_chat_count: 0, counts: { list: 0, messages: 0, probes: 0 },
         heads: [], strategies: [], final_source_seq: 0, retries: 0,
         B: Date.parse(response.uncertain_since ?? response.granted_at) - 900_000 };
     } else {
       job = { ...job, ...lease };
     }
-    await this.outbox.saveHistoryJob(job);
+    await this.outbox.saveHistoryJob(job, () => this.#assert(expected));
+    if (response.owed_chats?.length) {
+      job = await this.#addOwedChats(job, closed, expected);
+    }
     await this.allowance.update(saved => { saved.begin_request_id = null; saved.check_not_before = 0; });
     this.renewed = job.check_id;
     clearTimeout(this.renewTimer);
-    this.renewTimer = setTimeout(() => { void this.wake('renew'); }, Math.max(1, job.renew_at - this.clock()));
+    this.renewTimer = setTimeout(() => { void this.scheduleWake('renew').catch(() => undefined); }, Math.max(1, job.renew_at - this.clock()));
     // Node's test timers can be released without cancelling a browser alarm.
     if (canUnref(this.renewTimer)) this.renewTimer.unref();
     return job;
   }
 
-  async #commit(job: CatchupJob, { changes = [], evidence = [], patch = {}, cursor = job.cursor }: CheckPage = {}, expected: string | null = null) {
+  async #addOwedChats(job: CatchupJob, inventory: InventoryJob, expected: string) {
+    const owedChats = job.grant.owed_chats ?? [];
+    const existing = await this.outbox.conversationJobs(inventory.generation_id, owedChats.map(chat => chat.conversation_id));
+    const missing = owedChats.filter(chat => !existing.has(chat.conversation_id));
+    if (!missing.length) return job;
+    return this.#commit(job, {
+      changes: missing.map(chat => ({ type: 'chat.upsert', chat: { chat_id: chat.conversation_id, record_kind: 'placeholder',
+        platform_user_id: null, display_name: null, updated_at: null } })),
+      evidence: missing.map(chat => ({ type: 'inventory.member', generation_id: inventory.generation_id, conversation_id: chat.conversation_id })),
+      spawnJobs: missing.map(chat => conversationJob(inventory, { chat_id: chat.conversation_id,
+        platform_user_id: chat.platform_user_id, updated_at: null }, this.leaseToken)),
+    }, expected);
+  }
+
+  async #commit(job: CatchupJob, { patch = {}, cursor = job.cursor, ...page }: CheckPage = {}, expected: string | null = null) {
     const result = await this.outbox.commitPage({ jobId: ACTIVE, expectedAccountEpoch: job.account_epoch,
-      expectedLeaseToken: this.leaseToken, checkId: job.check_id, changes, evidence,
+      expectedLeaseToken: this.leaseToken, checkId: job.check_id, ...page,
       nextCursor: cursor, jobPatch: patch,
       ...(expected === null ? {} : { validateAuthorization: () => this.#assert(expected),
         signal: this.controller.signal, assertCurrent: () => this.controller.signal.throwIfAborted() }) });
@@ -461,48 +502,52 @@ export class CatchupCoordinator {
       patch: { phase: 'abandoned' } });
   }
 
-  // Finish only if the transaction sees no new arrivals outside the inventory.
-  // Otherwise the next wake picks up their durable heads before closing.
-  async #queueMoversOrFinish(job: CatchupJob, expected: string) {
-    const movers = Object.keys(job.passive_heads).filter(id => !job.seen.includes(id) && !job.frozen[id]);
-    if (job.grant.kind === 'catch_up' && movers.length) {
-      if (job.mover_passes >= 3) {
-        await this.#abandon(job, 'retry_exhausted');
-        return false;
-      }
-      job.mover_passes++;
-      for (const id of movers) {
-        job.queue.push(id);
-        const target = job.passive_heads[id];
-        if (!target) throw failure('invalid_check_state');
-        job.frozen[id] = { target, cursor: null, seen_cursors: [], probe: false };
-      }
-      job.movers += movers.length;
-      await this.outbox.saveHistoryJob(job);
-      return true;
+  async #addOmitted(job: CatchupJob, generation: string) {
+    const seen = new Set(job.seen);
+    const omitted = (await this.outbox.chatIds()).filter(id => !seen.has(id));
+    const jobs = await this.outbox.conversationJobs(generation, omitted);
+    job.omitted_chat_count = jobs.size;
+    job.omitted_deferred_count = jobs.size;
+    for (const [id, chat] of jobs) {
+      if (owed(chat, false)) continue;
+      job.queue.push(id);
+      job.frozen[id] = { target: {}, counterparty_id: chat.counterparty_id, cursor: null, seen_cursors: [], probe: true };
+      job.omitted_deferred_count--;
     }
+  }
 
+  async #handoff(job: CatchupJob, id: string, generation: string, expected: string) {
+    const conversation = (await this.outbox.conversationJobs(generation, [id])).get(id);
+    if (!conversation || job.queue[0] !== id) throw failure('invalid_check_state');
+    job.queue.shift();
+    if (job.grant.kind === 'catch_up') {
+      if (job.seen.includes(id)) job.changed--;
+      else if (job.omitted_chat_count) job.omitted_deferred_count = (job.omitted_deferred_count ?? 0) + 1;
+      else job.movers--;
+    }
+    const since = job.grant.uncertain_since === null ? Date.parse(conversation.as_of) : job.B;
+    return this.#commit(job, {
+      repair: { conversation, since },
+      patch: { queue: job.queue, changed: job.changed, movers: job.movers, retries: 0, retry_at: null,
+        ...(job.omitted_deferred_count !== undefined ? { omitted_deferred_count: job.omitted_deferred_count } : {}) },
+    }, expected);
+  }
+
+  async #finish(job: CatchupJob, expected: string) {
     const evidence: NonNullable<CheckPage['evidence']> = [];
     if (job.grant.kind === 'catch_up') evidence.push({
       type: 'check.inventory_closed', generation_id: job.check_id,
       strategy: job.strategies.length > 1 ? 'mixed' : job.strategies[0] ?? 'probe',
       scanned: job.seen.length, changed: job.changed, movers: job.movers,
+      ...(job.omitted_chat_count !== undefined ? { omitted_chat_count: job.omitted_chat_count } : {}),
+      ...(job.omitted_deferred_count ? { omitted_deferred_count: job.omitted_deferred_count } : {}),
     });
-    evidence.push((seq, current) => {
-      if (job.grant.kind === 'catch_up' && Object.keys(current.passive_heads ?? {})
-        .some(id => !job.seen.includes(id) && !job.frozen[id])) throw failure('mover_pending');
-      return {
-        type: 'check.completed', generation_id: job.check_id, kind: job.grant.kind,
-        final_source_seq: seq, pages_read: Object.values(job.counts).reduce((a, b) => a + b, 0), counts: job.counts,
-        ...(job.grant.kind === 'canary' ? { heads: job.heads } : {}),
-      };
-    });
-    try {
-      await this.#commit(job, { evidence, patch: { phase: 'completed' } }, expected);
-    } catch (error) {
-      if (errorCode(error) !== 'mover_pending') throw error;
-    }
-    return false;
+    evidence.push(seq => ({
+      type: 'check.completed', generation_id: job.check_id, kind: job.grant.kind,
+      final_source_seq: seq, pages_read: Object.values(job.counts).reduce((a, b) => a + b, 0), counts: job.counts,
+      ...(job.grant.kind === 'canary' ? { heads: job.heads } : {}),
+    }));
+    await this.#commit(job, { evidence, patch: { phase: 'completed' } }, expected);
   }
 
   async #run(trigger: WakeTrigger): Promise<{ wait_for_ack: true; trigger: WakeTrigger } | undefined> {
@@ -519,12 +564,15 @@ export class CatchupCoordinator {
     await this.#report(state);
     let job = await this.#activeJob();
     const expected = this.#identity();
-    try { await this.#assert(expected); }
-    catch {
-      if (this.controller.signal.aborted || this.signer.paused) return;
-      if (job?.lease_token === this.leaseToken) await this.#abandon(job, state.reason === 'paused' ? 'paused' : 'authorization_changed');
-      return;
+    const binding = this.#policy();
+    if (!terminal(job) && (job.account_epoch !== this.outbox.identityState().account_epoch
+      || job.creator_account_id !== this.session()?.creator_account_id
+      || job.authorization_revision !== binding.consent_revision
+      || job.authorized_platform_creator_id !== binding.authorized_platform_creator_id)) job = null;
+    if (state.reason === 'account_mismatch' && job?.lease_token === this.leaseToken) {
+      await this.#abandon(job, 'account_changed');
     }
+    await this.#assert(expected);
     if (terminal(job) && job && this.outbox.identityState().acknowledged_source_seq < job.final_source_seq) {
       return ['admission', 'observing', 'tab_runnable'].includes(trigger)
         ? { wait_for_ack: true, trigger } : undefined;
@@ -536,7 +584,7 @@ export class CatchupCoordinator {
       if (!job) return;
     }
     const deadline = this.clock() + 20_000;
-    const timer = setTimeout(() => this.controller.abort(), 20_000);
+    const timer = setTimeout(() => this.controller.abort(failure('check_timeout')), 20_000);
     try {
       while (!terminal(job) && this.clock() < deadline) {
         await this.#assert(expected);
@@ -545,11 +593,23 @@ export class CatchupCoordinator {
           job = await this.#begin(job, 'renew');
           if (!job) break;
         }
-        if (job.phase === 'messages' && job.queue.length === 0 && !await this.#queueMoversOrFinish(job, expected)) break;
+        const generation = job.coverage_generation_id;
+        if (!generation) throw failure('invalid_check_state');
+        if (job.phase === 'messages' && job.queue.length === 0) {
+          await this.#finish(job, expected);
+          break;
+        }
         if (this.clock() < (job.retry_at ?? 0)) break;
         if (job.grant_used >= job.grant.page_budget) break;
         const target = pageTarget(job);
         const inventory = target.operation === 'conversations';
+        if (!inventory) {
+          const current = (await this.outbox.conversationJobs(generation, [target.chatId])).get(target.chatId);
+          if (current && owed(current, job.grant.kind === 'canary')) {
+            job = await this.#handoff(job, target.chatId, generation, expected);
+            continue;
+          }
+        }
         const probe = !inventory && target.chat.probe && target.cursor === null;
         const category = inventory ? job.grant.kind === 'canary' ? 'canary_list' : 'catchup_list' : 'catchup_messages';
         const policy = this.#policy();
@@ -582,7 +642,8 @@ export class CatchupCoordinator {
           const result = await awaitWithAbort(this.signer.read(request), signal);
           await this.#assert(expected);
           if (result?.response?.failure_code === 'operator_paused') throw failure('operator_paused');
-          if (result?.success !== true) throw Object.assign(failure('read_failed'), { retryAfter: result?.response?.retry_after_ms });
+          if (result?.success !== true) throw Object.assign(failure(result?.response?.status === 429 ? 'rate_limited' : 'read_failed'),
+            { retryAfter: result?.response?.retry_after_ms });
           if (result.operation !== target.operation) throw failure('cursor_invalid');
           const data = result.data;
           if (!data || !Array.isArray(data.items) || data.items.length > policy.page_size
@@ -612,23 +673,33 @@ export class CatchupCoordinator {
               job.list_anchor = anchor.id;
             }
           }
-          const current = await this.#activeJob();
-          if (!current) throw failure('invalid_check_state');
-          job.passive_heads = current.passive_heads;
           if (data.continuation !== null) seen.push(data.continuation);
           const context = { observedAt: new Date(this.clock()).toISOString(), creatorPlatformId: policy.authorized_platform_creator_id };
           let changes;
           const evidence: NonNullable<CheckPage['evidence']> = [];
+          const spawnJobs: ConversationJob[] = [];
           if (result.operation === 'conversations') {
-            changes = result.data.items.map(item => {
-              const material = { ...item };
-              delete material.head_message_id;
-              delete material.head_sent_at;
-              return normalizeSignerConversation(material, context);
-            });
-            for (const item of result.data.items) {
+            changes = result.data.items.map(item => normalizeSignerConversation(item, context));
+            const jobs = await this.outbox.conversationJobs(generation, result.data.items.map(item => item.id));
+            let reading;
+            for (const [index, item] of result.data.items.entries()) {
               if (job.seen.includes(item.id)) continue;
               job.seen.push(item.id);
+              const prior = jobs.get(item.id);
+              if (owed(prior, job.grant.kind === 'canary')) {
+                // Only catch-ups advance the interval a later repair must prove.
+                // A canary can discover a chat, but adds no proof to an existing job.
+                if (item.head_message_id && (!prior || job.grant.kind === 'catch_up')) {
+                  reading ??= await this.outbox.historyJob(`${generation}:inventory`);
+                  const chat = changes[index]?.chat;
+                  if (reading?.kind !== 'inventory' || !chat) throw failure('invalid_check_state');
+                  const spawned = conversationJob(reading, chat, this.leaseToken);
+                  spawned.required_heads = [item.head_message_id];
+                  spawnJobs.push(spawned);
+                  if (!prior) evidence.push({ type: 'inventory.member', generation_id: generation, conversation_id: item.id });
+                }
+                continue;
+              }
               const known = hasHead(item);
               if (job.grant.kind === 'canary') {
                 if (known) {
@@ -647,7 +718,10 @@ export class CatchupCoordinator {
               const strategy = known ? 'timestamp' : 'probe';
               if (!job.strategies.includes(strategy)) job.strategies.push(strategy);
             }
-            if (data.continuation === null || job.grant.kind === 'canary') job.phase = 'messages';
+            if (data.continuation === null || job.grant.kind === 'canary') {
+              job.phase = 'messages';
+              if (job.grant.kind === 'catch_up' && job.omitted_chat_count !== undefined) await this.#addOmitted(job, generation);
+            }
           } else {
             if (inventory) throw failure('invalid_check_state');
             const { chat, chatId } = target;
@@ -667,11 +741,18 @@ export class CatchupCoordinator {
             }
             chat.cursor = data.continuation;
           }
-          job = await this.#commit(job, { changes, evidence,
+          job = await this.#commit(job, { changes, evidence, spawnJobs,
             cursor: inventory ? nextCursor : job.cursor, patch: { ...job, retries: 0, retry_at: null, parameter_wait: null } }, expected);
         } catch (error) {
           job = await this.#activeJob();
-          if (!job || this.controller.signal.aborted) break;
+          if (terminal(job)) break;
+          if (this.controller.signal.aborted) {
+            if (!inventory && errorCode(this.controller.signal.reason) === 'check_timeout' && !this.stopped) {
+              this.controller = new AbortController();
+              await this.#handoff(job, target.chatId, generation, expected);
+            }
+            break;
+          }
           const code = errorCode(error);
           if (code === 'operator_paused') {
             this.pause();
@@ -680,12 +761,20 @@ export class CatchupCoordinator {
             notifyHistoryStateChanged(this.onStateChanged);
             return;
           }
-          if (code === 'paused' || code === 'account_changed' || code === 'authorization_changed' || code === 'cursor_invalid') {
+          if (code === 'paused' || code === 'authorization_changed') break;
+          if (code === 'account_changed' || (inventory && code === 'cursor_invalid')) {
             await this.#abandon(job, code); break;
+          }
+          if (!inventory && code !== 'rate_limited') {
+            job = await this.#handoff(job, target.chatId, generation, expected);
+            if (policy.request_interval_ms > 0) await this.delay(policy.request_interval_ms);
+            continue;
           }
           const invariant = ['material_conflict', 'identity_conflict', 'tombstone_revive', 'evidence_conflict'].includes(code);
           job.retries++;
-          if (job.retries > (invariant ? 1 : policy.retry_limit)) { await this.#abandon(job, 'retry_exhausted'); break; }
+          if (code !== 'rate_limited' && job.retries > (invariant ? 1 : policy.retry_limit)) {
+            await this.#abandon(job, 'retry_exhausted'); break;
+          }
           const retryAfter = error && typeof error === 'object' && 'retryAfter' in error && typeof error.retryAfter === 'number' ? error.retryAfter : 0;
           job.retry_at = this.clock() + Math.min(3_600_000, Math.max(1000 * 2 ** (job.retries - 1), retryAfter));
           await this.outbox.saveHistoryJob(job);

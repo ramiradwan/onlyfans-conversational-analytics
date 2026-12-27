@@ -25,7 +25,7 @@ AgentCapability = Literal[
 AgentCapabilityToken = Annotated[
     str, Field(strict=True, max_length=64, pattern=r"^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$")
 ]
-BridgeCapability = Literal["state.snapshot", "state.delta", "presence.state", "message.page", "state.catchup_freshness", "companion.checkpoint", "bridge.heartbeat", "bridge.lifetime", "session.remaining", "startup.ready", "inbox.search", "inbox.window", "analytics.heads", "report.progress", "model.progress", "storage.heads", "text_analysis.heads"]
+BridgeCapability = Literal["state.snapshot", "state.delta", "presence.state", "message.page", "state.catchup_freshness", "state.catchup_freshness.v2", "companion.checkpoint", "bridge.heartbeat", "bridge.lifetime", "session.remaining", "startup.ready", "inbox.search", "inbox.window", "analytics.heads", "report.progress", "model.progress", "storage.heads", "text_analysis.heads"]
 
 
 class AgentHelloPayload(StrictModel):

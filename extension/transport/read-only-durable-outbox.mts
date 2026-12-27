@@ -6,7 +6,7 @@ import {
 } from './entity-merge.mts';
 import { inventoryChatMaterial } from './inventory-chat-normalization.mts';
 import { assertDeliveryFresh, DELIVERY_RECEIPT_SCHEMA, DELIVERY_RECEIPT_RETENTION_MS } from './delivery-acceptance-core.mts';
-import type { CoverageEvidence, RawIngestChange } from '../protocol/read-only-validation.mts';
+import type { CoverageEvidence, RawChat, RawIngestChange } from '../protocol/read-only-validation.mts';
 import type { AgentConfigDocumentResponse } from '../protocol/types.mts';
 import type { CatchupControl, HistoryJob } from './acquisition-types.mts';
 import type {
@@ -190,19 +190,22 @@ async function applyCoverageEvidence(
   const existing = await tx.get(INGESTION_STORES.coverageEvidence, key);
   if (existing !== undefined) {
     if (exactlyEqual(existing.evidence, evidence)) return { action: 'noop', key };
-    throw new InvariantViolation(
+    if (evidence.type !== 'conversation.head_reconciled') throw new InvariantViolation(
       'evidence_conflict',
       `Coverage evidence ${key} was reused with conflicting material`,
     );
+    await preserveSnapshotOverride(tx, meta, 'coverage_evidence', key, existing);
   }
   await tx.put(INGESTION_STORES.coverageEvidence, {
     evidence_key: key,
     evidence,
-    last_source_seq: sourceSeq,
+    // Keep a replaceable head in its original snapshot slot, even across a
+    // partially built chunk. The delta still carries its own new sequence.
+    last_source_seq: existing?.last_source_seq ?? sourceSeq,
     last_origin: origin,
   });
-  meta.entity_counts.coverage_evidence += 1;
-  return { action: 'insert', key };
+  if (existing === undefined) meta.entity_counts.coverage_evidence += 1;
+  return { action: existing === undefined ? 'insert' : 'replace', key };
 }
 
 async function applyEntityChange(
@@ -238,16 +241,6 @@ async function appendChange(
   tx: IngestionTransaction, meta: IngestionMeta, change: RawIngestChange,
   origin: Origin, eventId: string, checkId: string | null = null,
 ): Promise<OutboxItem | null> {
-  if (origin === 'passive' && change.type === 'message.upsert') {
-    const active = await tx.get(INGESTION_STORES.historyJobs, 'catchup:active');
-    if (active?.kind === 'catchup' && !['completed', 'abandoned'].includes(active.phase)) {
-      active.passive_heads ??= {};
-      active.passive_heads[change.message.chat_id] = {
-        message_id: change.message.message_id, sent_at: change.message.sent_at,
-      };
-      await tx.put(INGESTION_STORES.historyJobs, active);
-    }
-  }
   const candidateSeq = meta.last_source_seq + 1;
   const merged = await applyEntityChange(tx, meta, change, candidateSeq, origin);
   if (merged.action === 'noop') return null;
@@ -285,6 +278,13 @@ type JobIdentity = Partial<Record<typeof JOB_IDENTITY_FIELDS[number], string | n
 
 function sameHistoryJob(left: JobIdentity, right: JobIdentity) {
   return JOB_IDENTITY_FIELDS.every(field => left[field] === right[field]);
+}
+
+// A terminal page proves a boundary, not the presence of the named head.
+// The same transaction sees prior pages, the current page and known removals.
+async function requireHead(tx: IngestionTransaction, chatId: string, messageId: string) {
+  const message = await tx.get(INGESTION_STORES.messages, messageId);
+  if (message?.chat_id !== chatId) throw new InvariantViolation('missing_head', 'Listed message is missing');
 }
 
 export interface OutboxOptions {
@@ -535,11 +535,7 @@ export class DurableIngestOutbox {
         if (!meta) throw new Error('Stored account-partitioned Agent state is missing');
         if (job.account_epoch !== meta.account_epoch) throw new Error('History job account epoch is stale');
         if (validateAuthorization !== null) await validateAuthorization();
-        const saved = await tx.get(INGESTION_STORES.historyJobs, job.job_id);
         const next = clone(job);
-        if (next.kind === 'catchup' && saved?.kind === 'catchup' && saved.check_id === next.check_id) {
-          next.passive_heads = { ...next.passive_heads, ...saved.passive_heads };
-        }
         await tx.put(INGESTION_STORES.historyJobs, next);
         if (this.invalidated) throw new Error('Account partition was invalidated');
         return clone(next);
@@ -629,7 +625,7 @@ export class DurableIngestOutbox {
     );
   }
 
-  async hasChatOutsideHistoryGeneration(generationId: string) {
+  async chatsOutsideHistoryGeneration(generationId: string) {
     await this.initialize();
     const generation = assertNonEmptyString(generationId, 'history generation_id');
     return this.storage.runTransaction(
@@ -637,6 +633,7 @@ export class DurableIngestOutbox {
       [INGESTION_STORES.chats, INGESTION_STORES.historyJobs],
       async (tx) => {
         let afterKey: string | null = null;
+        const missing: RawChat[] = [];
         while (true) {
           const page: { key: string; value: EntityEnvelope<ChatMaterial> }[] = await tx.getPage(
             INGESTION_STORES.chats, { afterKey, limit: 100 },
@@ -651,13 +648,25 @@ export class DurableIngestOutbox {
               member === undefined
               || member.kind !== 'conversation'
               || member.generation_id !== generation
-            ) return true;
+            ) missing.push(row.value);
           }
-          if (page.length < 100) return false;
+          if (page.length < 100) return missing;
           afterKey = last(page).key;
         }
       },
     );
+  }
+
+  async conversationJobs(generationId: string, ids: string[]) {
+    await this.initialize();
+    return this.storage.runTransaction('readonly', [INGESTION_STORES.historyJobs], async tx => {
+      const jobs = new Map<string, Extract<HistoryJob, { kind: 'conversation' }>>();
+      for (const id of ids) {
+        const job = await tx.get(INGESTION_STORES.historyJobs, `${generationId}:conversation:${id}`);
+        if (job?.kind === 'conversation' && job.generation_id === generationId) jobs.set(id, job);
+      }
+      return jobs;
+    });
   }
 
   async chatIds() {
@@ -719,6 +728,7 @@ export class DurableIngestOutbox {
     boundary = null,
     jobPatch = {},
     spawnJobs = [],
+    repair,
     checkId = null,
     validateAuthorization = null,
     signal = null,
@@ -756,8 +766,14 @@ export class DurableIngestOutbox {
             if (item !== null) appended.push(item);
           }
           const materialSequence = meta.last_source_seq;
+          if (job.kind === 'conversation' && 'phase' in jobPatch && jobPatch.phase === 'complete') {
+            for (const id of job.required_heads ?? []) await requireHead(tx, job.conversation_id, id);
+          }
           for (const rawEvidence of evidence) {
             const itemEvidence = typeof rawEvidence === 'function' ? rawEvidence(materialSequence, job) : rawEvidence;
+            if (itemEvidence.type === 'check.chat_reconciled' && itemEvidence.target_head.message_id) {
+              await requireHead(tx, itemEvidence.chat_id, itemEvidence.target_head.message_id);
+            }
             const item = await appendChange(
               tx,
               meta,
@@ -769,10 +785,37 @@ export class DurableIngestOutbox {
             if (item !== null) appended.push(item);
           }
           if (this.invalidated) throw new Error('Account partition was invalidated');
+          if (repair) {
+            const current = await tx.get(INGESTION_STORES.historyJobs, repair.conversation.job_id);
+            if (job.kind !== 'catchup' || current?.kind !== 'conversation'
+              || !sameHistoryJob(current, repair.conversation) || current.account_epoch !== meta.account_epoch
+              || current.generation_id !== job.coverage_generation_id || job.queue[0] !== current.conversation_id
+              || current.authorization_revision !== job.authorization_revision
+              || current.authorized_platform_creator_id !== job.authorized_platform_creator_id) {
+              throw new InvariantViolation('history_job_conflict', 'Check no longer owns the conversation');
+            }
+            const target = job.frozen[current.conversation_id]?.target.message_id;
+            if (target) current.required_heads = [...new Set([...(current.required_heads ?? []), target])];
+            // A queued page can outlive a refusal by the reading. Retain its
+            // evidence, retry schedule and version fence together.
+            if (current.phase !== 'failed') {
+              const item = await appendChange(tx, meta, { type: 'coverage.observed', evidence: {
+                type: 'conversation.head_reconciled', generation_id: current.generation_id,
+                conversation_id: current.conversation_id, reconciled_through: null,
+              } }, 'signer', this.idFactory(), checkId);
+              if (item) appended.push(item);
+              current.repair_since = current.phase === 'complete' ? repair.since
+                : current.repair_since == null ? null : Math.min(current.repair_since, repair.since);
+              current.phase = 'history';
+              current.lease_token = job.lease_token;
+              current.cursor = current.boundary = null;
+              current.head_reconciled = false;
+            }
+            await tx.put(INGESTION_STORES.historyJobs, current);
+          }
           const nextJob = clone(job);
           Object.assign(nextJob, clone(jobPatch), {
-            ...(job.kind === 'catchup' ? { final_source_seq: meta.last_source_seq,
-              passive_heads: job.passive_heads ?? {} } : {}),
+            ...(job.kind === 'catchup' ? { final_source_seq: meta.last_source_seq } : {}),
             cursor: nextCursor,
             boundary,
             committed_pages: (job.committed_pages ?? 0) + 1,
@@ -791,6 +834,10 @@ export class DurableIngestOutbox {
                 'history_job_conflict',
                 `History job ${spawned.job_id} was reused with conflicting state`,
               );
+            } else if (existingSpawn.kind === 'conversation' && existingSpawn.phase !== 'complete'
+              && spawned.kind === 'conversation' && spawned.required_heads?.length) {
+              existingSpawn.required_heads = [...new Set([...(existingSpawn.required_heads ?? []), ...spawned.required_heads])];
+              await tx.put(INGESTION_STORES.historyJobs, existingSpawn);
             }
           }
           if (validateAuthorization !== null) await validateAuthorization();

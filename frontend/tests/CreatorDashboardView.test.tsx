@@ -874,6 +874,24 @@ describe('CreatorDashboardView', () => {
     expect(overview().queryByRole('progressbar')).toBeNull();
   });
 
+  it('ends progress while keeping totals partial for an unreadable chat', async () => {
+    const data = snapshot({ analyticsView: analytics([1, 19, 11, 8], 'synced_subset'),
+      coverage: { ...COMPLETE_COVERAGE, status: 'partial', discovered_conversations: 2, complete_as_of: null } });
+    data.catchup_freshness = { ...data.catchup_freshness!, reason: 'chats_unreadable', unreadable_chats: 1, proven_until: AS_OF };
+    const store = readyStore(data);
+    store.setAgent({ ...store.getState().agent!, browser: COLLECTION_ON });
+    await renderDashboard(store);
+    expect(store.getState().messagesVerified).toBe(true);
+    expectStat('Messages', '19+');
+    expect(overview().queryByRole('progressbar')).toBeNull();
+    act(() => { store.applySnapshot({ ...data, view_revision: 2, coverage: { ...data.coverage, phase: 'repairing' },
+      catchup_freshness: { ...data.catchup_freshness!, status: 'behind', reason: 'check_incomplete', unreadable_chats: 0 } }); });
+    expect(overview().queryByRole('progressbar')).toBeNull();
+    act(() => { store.applySnapshot({ ...data, view_revision: 3, conversations: [], analytics: analytics([0, 0, 0, 0], 'synced_subset') }); });
+    expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
+    expect(screen.queryByText('No messages to show yet')).toBeNull();
+  });
+
   it('keeps the place of the progress when the last chat is saved', async () => {
     const coverage: HistoricalCoverage = { ...COMPLETE_COVERAGE, status: 'partial', phase: 'backfilling',
       discovered_conversations: 4, complete_conversations: 2, complete_as_of: null };

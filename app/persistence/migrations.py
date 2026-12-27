@@ -748,24 +748,21 @@ class MigrationRunner:
     def _apply(connection: sqlite3.Connection, migration: Migration) -> None:
         """Commit one migration, or run it in the transaction the caller already holds."""
         creating = connection.in_transaction
-        name = migration.name.replace("'", "''")
-        checksum = migration.checksum.replace("'", "''")
-        applied_at = datetime.now(timezone.utc).isoformat().replace("'", "''")
-        script = f"""
-        {migration.sql}
-        INSERT INTO schema_migrations(version, name, checksum, applied_at)
-        VALUES ({migration.version}, '{name}', '{checksum}', '{applied_at}');
-        PRAGMA user_version = {migration.version};
-        """
+        # A migration can bind its writes to the same application clock as its ledger entry.
+        applied_at = datetime.now(timezone.utc).isoformat()
         try:
-            if creating:
-                for statement in sqlite3.script_statements(script):
-                    connection.execute(statement)
-            else:
-                connection.executescript(f"BEGIN IMMEDIATE;{script}")
+            if not creating:
+                connection.execute("BEGIN IMMEDIATE")
+            for statement in sqlite3.script_statements(migration.sql):
+                connection.execute(statement, {"applied_at": applied_at})
+            connection.execute(
+                "INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (?,?,?,?)",
+                (migration.version, migration.name, migration.checksum, applied_at),
+            )
+            connection.execute(f"PRAGMA user_version = {migration.version}")
             if migration.name == "canonical_change_record":
                 MigrationRunner._validate_change_record(connection, migration)
-            elif migration.name == "deletion_scope":
+            elif migration.name in ("deletion_scope", "reading_progress"):
                 from app.persistence.database import finish_canonical_change_record
                 finish_canonical_change_record(connection)
             elif migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):

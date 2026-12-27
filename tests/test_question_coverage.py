@@ -49,9 +49,9 @@ def covered(stored):
     ({}, NOW-timedelta(microseconds=1), False, "complete"),
     ({}, NOW+timedelta(microseconds=1), False, "partial"),
     ({}, NOW, True, "partial"),
-    ({"state": "backfilling"}, NOW, False, "partial"),
-    ({"state": "partial"}, NOW, False, "partial"),
-    ({"state": "superseded"}, NOW, False, "partial"),
+    ({"state": "backfilling"}, NOW, False, "complete"),
+    ({"state": "partial"}, NOW, False, "complete"),
+    ({"state": "superseded"}, NOW, False, "complete"),
     ({"inventory_ended_at": None}, NOW, False, "partial"),
     ({"closed_at": None}, NOW, False, "partial"),
     ({"history_started_at": None}, NOW, False, "partial"),
@@ -338,6 +338,216 @@ def test_catchup_current_does_not_extend_historical_completeness(covered):
             gap_open=0,observing=1,last_closed_at=excluded.last_closed_at""", (ACCOUNT, NOW.isoformat()))
     assert source.analytics_snapshot(ACCOUNT).identity == before.identity
     assert {item.coverage for item in facts(covered, question(cutoff=NOW+timedelta(seconds=1)))} == {"partial"}
+
+
+def test_pre_upgrade_catalog_keeps_its_original_cutoff(tmp_path):
+    from app.analytics.query_publication import reading
+    from tests.test_canonical_migration_lineages import ACCOUNT as account, _historical_database
+
+    database, _ = _historical_database(tmp_path, "main")
+    with database.transaction() as db:
+        seed_coverage(db, account, ["chat"], NOW)
+        progress = reading(db, account)
+        assert not progress.complete and progress.confirmed_through is None
+        evidence = AcquisitionCoverage(db, account).conversation("chat")
+        assert question_coverage(evidence, question(), progress.confirmed_through) == "complete"
+        assert question_coverage(evidence, question(cutoff=NOW + timedelta(seconds=1)),
+                                 progress.confirmed_through) == "partial"
+
+
+def test_only_completed_catchup_with_omission_evidence_extends_question_cutoff(tmp_path, monkeypatch):
+    from tests.test_catchup_ledger import ACCOUNT_ID, _make_rig, advance, canary, finish, grant
+
+    r = _make_rig(tmp_path, monkeypatch, NOW)
+    with r.h.database.transaction() as db:
+        db.execute("UPDATE coverage_generations SET as_of=?", ((NOW - timedelta(hours=2)).isoformat(),))
+        db.execute("UPDATE account_messages SET sent_at=?", ((NOW - timedelta(hours=1)).isoformat(),))
+    revision = r.h.account_revision(ACCOUNT_ID)
+
+    def answer(cutoff=NOW):
+        budget = QuestionBudget(QuestionLimits())
+        with r.h.database.read() as db:
+            scope = CanonicalQuestionScope(db, ACCOUNT_ID, budget)
+            return no_later_creator_reply(scope, question(cutoff=cutoff), None, budget).coverage.history
+
+    check = canary(r)  # closes the first gap without evidence about omitted chats
+    assert answer() == "partial"
+    finish(r, check, heads=[{"chat_id": "chat-1", "head_message_id": "missing"}])
+    assert answer() == "partial"
+    advance(r, 601)
+    check = grant(r, include_owed_chats=True)
+    assert check["kind"] == "catch_up" and answer() == "partial"
+    finish(r, check, omitted_chat_count=0)
+    through = r.clock.now - timedelta(minutes=2)
+    assert answer(through) == "complete"
+    assert answer(through + timedelta(microseconds=1)) == "partial"
+    assert r.h.account_revision(ACCOUNT_ID) == revision
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("ready", ["indexed"], indirect=True)
+def test_activity_cursor_rejects_lost_proof_on_the_same_publication(ready):
+    from app.analytics.query_cursor import StaleQuestionCursor
+    from tests.activity_question_fixture import seed_activity_inbox
+    from tests.test_analytics_evidence import policy
+    from tests.test_analytics_query_endpoints import SOURCE_NOW
+
+    account = "activity-coverage"
+    through = SOURCE_NOW - timedelta(days=1)
+    plan = QuestionPlan(question="participant_activity_decline.v1", timezone="UTC",
+        start=through-timedelta(days=14), end=through, cutoff=through, page_size=1)
+    with ready.stored.database.transaction() as db:
+        seed_activity_inbox(db, account, through)
+        db.execute("UPDATE coverage_generations SET as_of=? WHERE creator_account_id=?",
+                   ((through-timedelta(hours=1)).isoformat(), account))
+    ready.pipeline.project_account(account)
+    with ready.stored.database.transaction() as db:
+        db.execute("INSERT INTO message_catchup(creator_account_id,confirmed_through) VALUES (?,?)",
+                   (account, through.isoformat()))
+    first = ready.resources.execute(policy(account), plan)
+    assert first.next_cursor and first.page.total_matching_conversations == 2
+    continuation = plan.model_copy(update={"cursor": first.next_cursor})
+    with ready.stored.database.transaction() as db:
+        db.execute("UPDATE message_catchup SET confirmed_through=? WHERE creator_account_id=?",
+                   (SOURCE_NOW.isoformat(), account))
+    second = ready.resources.execute(policy(account), continuation)
+    assert second.question.snapshot == first.question.snapshot
+    assert (len(second.page.rows), second.page.total_matching_conversations) == (1, 2)
+    with ready.stored.database.transaction() as db:
+        db.execute("""INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,
+            text,sent_at,direction,content_hash,winning_stream_epoch,winning_source_seq,updated_at)
+            VALUES (?,'late-note','meadow','meadow','Fictional',?,'inbound','synthetic',1,21,?)""",
+            (account, SOURCE_NOW.isoformat(), SOURCE_NOW.isoformat()))
+    with pytest.raises(StaleQuestionCursor):
+        ready.resources.execute(policy(account), continuation)
+    refreshed = ready.resources.execute(policy(account), plan)
+    assert refreshed.question.snapshot == first.question.snapshot
+    assert refreshed.page.total_matching_conversations == 0
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("ready", ["indexed"], indirect=True)
+def test_published_proof_follows_only_an_unchanged_source(ready):
+    from tests.test_analytics_evidence import policy
+    from tests.test_analytics_query_endpoints import SOURCE_NOW, _append_reply, plan
+
+    earlier = SOURCE_NOW - timedelta(hours=2)
+    recorded = SOURCE_NOW - timedelta(minutes=30)
+    with ready.stored.database.transaction() as db:
+        seed_coverage(db, ACCOUNT, CHATS, earlier, state="partial")
+        db.execute("INSERT INTO message_catchup(creator_account_id,confirmed_through) VALUES (?,?)",
+                   (ACCOUNT, recorded.isoformat()))
+    ready.pipeline.project_account(ACCOUNT)
+
+    def answer(through, **filters):
+        return ready.resources.execute(policy(), plan(
+            end=through.isoformat(), cutoff=through.isoformat(), filters=filters))
+
+    first = answer(SOURCE_NOW)
+    assert first.page.coverage.history == "partial"
+    with ready.stored.database.transaction() as db:
+        db.execute("UPDATE message_catchup SET confirmed_through=? WHERE creator_account_id=?",
+                   (SOURCE_NOW.astimezone(timezone(timedelta(hours=-3))).isoformat(), ACCOUNT))
+    assert not ready.pipeline.project_account(ACCOUNT).changed
+    current = answer(SOURCE_NOW)
+    assert current.question.snapshot == first.question.snapshot
+    assert current.page.coverage.history == "complete"
+    assert [row.coverage for row in current.page.rows] == ["complete", "complete"]
+    with ready.stored.database.transaction() as db:
+        _append_reply(db)
+    for filters in ({}, {"conversation_ref": conversation_ref(ACCOUNT, CHATS[0])}):
+        behind = answer(SOURCE_NOW, **filters)
+        assert behind.question.snapshot.source_revision == first.question.snapshot.source_revision
+        assert behind.page.coverage.history == "partial"
+        assert {row.coverage for row in behind.page.rows} == {"partial"}
+        assert answer(recorded, **filters).page.coverage.history == "complete"
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("ready", ["indexed", "scan"], indirect=True)
+def test_unread_chat_outside_window_affects_account_but_not_other_chats(ready):
+    from tests.test_analytics_evidence import policy
+    from tests.test_analytics_query_endpoints import SOURCE_NOW, plan
+
+    def answer(**filters):
+        return ready.resources.execute(policy(), plan(cutoff=SOURCE_NOW.isoformat(), filters=filters)).page
+
+    def publish():
+        ready.pipeline.project_account(ACCOUNT)
+        with ready.stores.database.read() as db:
+            return dict(db.execute("SELECT chat_key,row_id FROM analysis_metrics WHERE valid_to IS NULL"))
+
+    with ready.stored.database.transaction() as db:
+        seed_coverage(db, ACCOUNT, CHATS, SOURCE_NOW)
+    original = publish()
+    assert answer().coverage.history == "complete"
+    with ready.stored.database.transaction() as db:
+        db.execute("""INSERT INTO account_chats(creator_account_id,chat_id,record_kind,platform_user_id,
+            content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at)
+            VALUES (?,'late','full','other','synthetic',1,1,0,?)""", (ACCOUNT, SOURCE_NOW.isoformat()))
+        db.execute("""INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,
+            text,sent_at,direction,content_hash,winning_stream_epoch,winning_source_seq,updated_at)
+            VALUES (?,'late-note','late','other','Earlier note',?,'inbound','synthetic',1,2,?)""",
+            (ACCOUNT, (SOURCE_NOW-timedelta(days=2)).isoformat(), SOURCE_NOW.isoformat()))
+        db.execute("""INSERT INTO coverage_members(creator_account_id,generation_id,conversation_id,unread_reason)
+            VALUES (?,'synthetic-coverage','late','refused')""", (ACCOUNT,))
+    extended = publish()
+    assert extended.keys() - original.keys() == {"late"}
+    assert original.items() <= extended.items()
+    page = answer()
+    assert page.coverage.history == "partial"
+    assert [row.coverage for row in page.rows] == ["complete", "complete"]
+    assert answer(conversation_ref=conversation_ref(ACCOUNT, CHATS[0])).coverage.history == "complete"
+    with ready.stored.database.transaction() as db:
+        db.execute("UPDATE coverage_members SET unread_reason='gone' WHERE conversation_id='late'")
+    assert publish() == extended
+    assert answer().coverage.history == "complete"
+    gone = ready.resources.execute(policy(), plan(start=(SOURCE_NOW-timedelta(days=3)).isoformat(),
+        cutoff=SOURCE_NOW.isoformat(), filters={"conversation_ref": conversation_ref(ACCOUNT, "late")}))
+    assert gone.page.coverage.history == "partial"
+
+
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("ready", ["indexed"], indirect=True)
+def test_upgrade_verifies_the_old_partial_index_then_repairs_only_one_chat(ready, monkeypatch):
+    from app.analytics.sqlite_projection_store import recompute_generation
+    from tests.test_analytics_evidence import policy
+    from tests.test_analytics_query_endpoints import SOURCE_NOW, plan
+
+    def answer():
+        return ready.resources.execute(policy(), plan(cutoff=SOURCE_NOW.isoformat()))
+
+    def verify(result):
+        generation = result.question.snapshot.generation_id
+        with ready.stores.database.read() as db:
+            recompute_generation(db, generation)
+            recompute_generation(db, generation, materialize_projection=False)
+            return dict(db.execute("SELECT chat_key,row_id FROM analysis_metrics WHERE valid_to IS NULL"))
+
+    with ready.stored.database.transaction() as db:
+        seed_coverage(db, ACCOUNT, CHATS, SOURCE_NOW, state="partial")
+        db.execute("UPDATE coverage_members SET head_reconciled_through=NULL WHERE conversation_id=?", (CHATS[1],))
+    stage = ready.pipeline.projections.stage_built_artifact
+
+    def previous_version(artifact, **kwargs):
+        kwargs.pop("reading")
+        return stage(artifact, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ready.pipeline.projections, "stage_built_artifact", previous_version)
+        ready.pipeline.publish_candidate(ready.pipeline.build_candidate(ACCOUNT, full_rebuild=True))
+    before = answer()
+    assert before.page.coverage.history == "partial"
+    original = verify(before)
+    with ready.stored.database.transaction() as db:
+        db.execute("UPDATE coverage_members SET head_reconciled_through=? WHERE conversation_id=?",
+                   (SOURCE_NOW.isoformat(), CHATS[1]))
+    assert answer().page.coverage.history == "partial"
+    ready.pipeline.project_account(ACCOUNT)
+    after = answer()
+    assert after.page.coverage.history == "complete"
+    repaired = verify(after)
+    assert {key for key in original if repaired[key] != original[key]} == {CHATS[1]}
 
 
 def test_missing_coverage_tracking_refuses_prepared_questions(covered):

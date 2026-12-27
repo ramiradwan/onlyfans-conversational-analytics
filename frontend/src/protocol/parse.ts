@@ -55,6 +55,7 @@ const bridgeCapability = literal(
   'bridge.heartbeat',
   'message.page',
   'state.catchup_freshness',
+  'state.catchup_freshness.v2',
   'companion.checkpoint',
   'bridge.lifetime', 'session.remaining', 'startup.ready', 'inbox.search', 'inbox.window', 'analytics.heads', 'report.progress', 'model.progress', 'storage.heads', 'text_analysis.heads',
 );

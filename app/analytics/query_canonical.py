@@ -12,6 +12,7 @@ from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.query_contracts import utc_instant
 from app.analytics.query_execution import QuestionLimitExceeded
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
+from app.analytics.query_publication import reading
 from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
 from app.analytics.query_facts import imported_history_kind
 from app.persistence.deletion_scope import covered
@@ -34,6 +35,16 @@ class CanonicalQuestionScope:
     @cached_property
     def coverage(self):
         return AcquisitionCoverage(self.connection, self.account, consume=self.budget.consume)
+
+    @cached_property
+    def reading(self):
+        self.budget.consume()
+        return reading(self.connection, self.account, publication=getattr(self, "pinned", None),
+                       recorded=getattr(self, "recorded_reading", None))
+
+    def conversation_coverage(self, chat, question):
+        through = self.reading.confirmed_through
+        return question_coverage(self.coverage.conversation(chat), question, through)
 
     def check(self, budget):
         budget.check()
@@ -119,7 +130,7 @@ class CanonicalQuestionScope:
                     "participant" if record["sender_platform_user_id"] == record["platform_user_id"] else "unknown")
                 messages.append(QuestionMessage(ref, at, role,
                     imported_history_kind(record['event_kind_json'], chat)))
-            coverage = question_coverage(self.coverage.conversation(chat), question)
+            coverage = self.conversation_coverage(chat, question)
             if coverage == "complete" and (chat in gaps or None in gaps):
                 coverage = "partial"
             yield QuestionConversation(cref, tuple(messages), coverage, has_removed_activity=chat in gaps)
@@ -336,7 +347,7 @@ def published_conversations(scope, question, budget):
                 reference = opaque("m1", key)
                 scope.locations[reference] = (ref, rowid, version)
                 messages.append(QuestionMessage(reference, at, role, kind))
-            status = question_coverage(coverage, question)
+            status = question_coverage(coverage, question, scope.reading.confirmed_through)
             if status == "complete" and (ref in removed or None in gaps):
                 status = "partial"
             yield QuestionConversation(ref, tuple(reversed(messages)), status, ref in removed)

@@ -26,3 +26,27 @@ it('keeps the default strict parser on old shapes', () => {
     expect(() => protocol.parseBrainToBridgeMessage(newValue)).toThrow();
   }
 });
+
+it('allows a reason only when a chat loses its coverage', () => {
+  const delta = JSON.parse(readFileSync(resolve(root, 'evidence-1.json'), 'utf8'));
+  const inventory = delta.payload.change.evidence;
+  inventory.omitted_chat_count = 0;
+  expect(protocol.parseAgentToBrainMessage(delta)).toBeTruthy();
+  inventory.omitted_chat_count = -1;
+  expect(() => protocol.parseAgentToBrainMessage(delta)).toThrow();
+  const head = { type: 'conversation.head_reconciled', generation_id: inventory.generation_id,
+    conversation_id: 'a', reconciled_through: null, unread_reason: 'gone' };
+  delta.payload.change.evidence = head;
+  expect(protocol.parseAgentToBrainMessage(delta)).toBeTruthy();
+  delta.payload.change.evidence = { ...head, reconciled_through: '2026-09-29T00:00:00Z' };
+  expect(() => protocol.parseAgentToBrainMessage(delta)).toThrow();
+});
+
+it('limits the chats requested with a check grant', () => {
+  const grant = JSON.parse(readFileSync(resolve(root, 'history.check.granted.json'), 'utf8'));
+  const request = JSON.parse(readFileSync(resolve(root, 'history.check.begin.json'), 'utf8'));
+  expect(protocol.parseHistoryCheckBeginRequest({ ...request, include_owed_chats: true, coverage_generation_id: grant.check_id })).toBeTruthy();
+  const owed_chats = Array.from({ length: 100 }, (_, id) => ({ conversation_id: String(id), platform_user_id: null }));
+  expect(protocol.parseHistoryCheckBeginResponse({ ...grant, owed_chats })).toBeTruthy();
+  expect(() => protocol.parseHistoryCheckBeginResponse({ ...grant, owed_chats: [...owed_chats, owed_chats[0]] })).toThrow();
+});

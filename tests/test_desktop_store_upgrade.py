@@ -251,7 +251,7 @@ def test_messages_keep_their_row_numbers_and_get_their_analysis(tmp_path):
     before = numbers()
     assert len(before) < before[-1][0]
     admit(root)
-    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (41, 53) and numbers() == before
+    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (42, 53) and numbers() == before
     world.catalogs = None, None
     world.open(root)
     world.follow()
@@ -319,7 +319,7 @@ def test_next_start_completes_the_state_a_failed_update_left(sealed_publications
     assert len(failed) == 1
     # Canonical storage is migrated, analytics storage is untouched and the intent is on disk.
     assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "intent"
-    assert version(desktop, CANONICAL) == 41 and contents(desktop, ANALYTICS) == before
+    assert version(desktop, CANONICAL) == 42 and contents(desktop, ANALYTICS) == before
     if installed:
         release(monkeypatch, tmp_path, "0.7.6")
     admit(desktop)
@@ -331,6 +331,55 @@ def test_next_start_completes_the_state_a_failed_update_left(sealed_publications
     with opened(desktop, ANALYTICS) as db:
         totals = [json.loads(row[0]) for row in db.execute("SELECT window_totals FROM analysis_publications")]
     assert sorted(total[9]["all_model"] for total in totals) == [False, True]
+
+
+@pytest.mark.parametrize("old_state,reason", [("complete", None), ("superseded", "new_conversation_discovered")])
+def test_closed_reading_keeps_its_proof_and_finds_an_unlisted_chat_before_admission(tmp_path, old_state, reason):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.analytics.query_publication import reading
+    from app.persistence.history import HistoryRepository
+    from tests import test_history_v2 as frames
+
+    root = tmp_path / "desktop"
+    root.mkdir()
+    seed(root, CANONICAL, 41, tmp_path)
+    history = HistoryRepository(CanonicalSQLite(root / CANONICAL.filename))
+    key, _ = frames.commit_base_snapshot(history, chats=[frames.chat(), frames.chat("omitted")])
+    account, generation = key.creator_account_id, str(uuid4())
+    now = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    at = now.isoformat()
+    with history.database.transaction() as db:
+        db.execute("INSERT INTO coverage_generations VALUES (?,?,?,?,?,?,?,?)",
+                   (account, generation, "consent-1", at, old_state, at, at, reason))
+        db.execute("INSERT INTO coverage_members VALUES (?,?,'chat-1',?,NULL,?)", (account, generation, at, at))
+        db.execute("UPDATE account_coverage_heads SET active_generation_id=?,last_complete_generation_id=?",
+                   (generation, generation))
+    before = history.account_revision(account)[0]
+    install(root)
+    admit(root)
+    assert version(root, CANONICAL) == 42
+    with history.database.read() as db:
+        assert not reading(db, account).complete
+        applied_at, = db.execute("SELECT applied_at FROM schema_migrations WHERE version=42").fetchone()
+        assert db.execute("SELECT updated_at FROM account_coverage_heads WHERE creator_account_id=?",
+                          (account,)).fetchone()[0] == applied_at
+        assert [tuple(row) for row in db.execute(
+            "SELECT work_kind,conversation_id,created_at FROM projection_work WHERE canonical_revision>?", (before,)
+        )] == [("coverage", "omitted", applied_at)]
+        assert [tuple(row) for row in db.execute(
+            "SELECT scope,scope_key FROM canonical_change_record WHERE revision>?", (before,)
+        )] == [("conversation", "omitted")]
+    coverage = history.coverage(account)
+    assert coverage["generation_id"] == generation and coverage["as_of"] == at
+    assert coverage["status"] == "partial" and coverage["phase"] == "repairing"
+    assert (coverage["complete_conversations"], coverage["discovered_conversations"]) == (1, 2)
+    history.catchup.admit(account, installation=str(frames.INSTALLATION_ID), stream=str(frames.STREAM_ID),
+                          supported=True, now=now)
+    assert history.coverage(account) == coverage
+    assert history.account_revision(account)[0] == before + 1
+    assert history.checkpoint(key) == 0
 
 
 def test_delete_all_upgrade_resets_lost_receipts_and_preserves_a_valid_first_upload(tmp_path):
@@ -371,7 +420,7 @@ def test_delete_all_upgrade_resets_lost_receipts_and_preserves_a_valid_first_upl
         dict(tombstone=False, message=newer)], stream_id=lost.agent_stream_id)).status == "accepted"
     install(root)
     admit(root)
-    assert version(root, CANONICAL) == 41
+    assert version(root, CANONICAL) == 42
     assert history.checkpoint(key) is None and history.pending_snapshot(key) is None
     assert history.pending_snapshot(lost) is None
     assert history.pending_snapshot(first) == (first_id, 1)

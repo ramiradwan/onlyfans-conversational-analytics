@@ -460,9 +460,9 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       const liveFreshness = { ...snapshot.live_freshness };
       const catchupFreshness = snapshot.catchup_freshness ? { ...snapshot.catchup_freshness } : null;
       const conversations = snapshot.conversations.map(cloneConversation);
-      const conversationIds = new Set(conversations.map(({ conversation_id }) => conversation_id));
+      const byId = new Map(conversations.map(chat => [chat.conversation_id, chat]));
       const messagePages: Record<string, ConversationMessageState> = {};
-      if (window?.selected) conversationIds.add(window.selected.conversation_id);
+      if (window?.selected) byId.set(window.selected.conversation_id, window.selected);
       const sameProjectionActivation = window
         ? window.generation !== null && window.generation === state.window?.generation
         : state.viewRevision === snapshot.view_revision && state.projection.projected_revision === projection.projected_revision;
@@ -474,11 +474,17 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       if (!sameProjectionActivation || removal) messageProjectionEpoch += 1;
 
       for (const [conversationId, kept] of Object.entries(state.messagePages)) {
-        if (!conversationIds.has(conversationId)) continue;
+        const chat = byId.get(conversationId);
+        if (!chat) continue;
         // Without names, a removal can concern every conversation.
         const lost = !removed || conversationId in removed;
         // Messages that waited for their replacement before still do.
-        const page = removal && !lost && kept.removals === state.removals ? { ...kept, removals } : kept;
+        // A refusal or its recovery can arrive without replacing the cached messages.
+        const updated = kept.conversationCoverage.reason_code !== chat.coverage.reason_code
+          || kept.conversationCoverage.status !== chat.coverage.status || kept.conversationCoverage.boundary !== chat.coverage.boundary;
+        const page = updated || removal && !lost && kept.removals === state.removals
+          ? { ...kept, conversationCoverage: cloneCoverage(chat.coverage),
+            ...(removal && !lost && kept.removals === state.removals && { removals }) } : kept;
         if (
           sameProjectionActivation && !lost &&
           (page.projection?.projected_revision === projection.projected_revision ||
@@ -490,7 +496,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
           messagePages[conversationId] = awaitPage(conversationId, page);
         }
       }
-      if (reading && window?.generation && conversationIds.has(reading.conversationId) && !messagePages[reading.conversationId]) {
+      if (reading && window?.generation && byId.has(reading.conversationId) && !messagePages[reading.conversationId]) {
         messagePages[reading.conversationId] = { ...emptyMessagePage(), reading: placeIn(reading.conversationId) };
       }
       messageCacheOrder = messageCacheOrder.filter((id) => id in messagePages);
@@ -615,7 +621,8 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
         reading = merged.has(reading.messageId) ? { ...reading, opening: false } : undefined;
       }
       const place = mode === 'replace' ? placeIn(page.conversation_id) : undefined;
-      const newest = conversationOf(page.conversation_id)?.latest_message?.message_id;
+      const chat = conversationOf(page.conversation_id);
+      const newest = chat?.latest_message?.message_id;
       let hasNewerUncachedItems = mode === 'prepend' ? Boolean(current?.hasNewerUncachedItems)
         : Boolean(place) && !(newest && merged.has(newest));
       const limit = messageLimit(page.conversation_id);
@@ -635,7 +642,9 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
         reading: place,
         hasOlderStoredItems: page.has_older_stored_items,
         hasNewerUncachedItems,
-        conversationCoverage: { ...page.conversation_coverage },
+        // A page requested before the snapshot can arrive after it.
+        conversationCoverage: cloneCoverage(chat && (chat.coverage.reason_code === 'chat_unreadable'
+          || page.conversation_coverage.reason_code === 'chat_unreadable') ? chat.coverage : page.conversation_coverage),
         projection: { ...page.projection },
         projectionGeneration: page.projection_generation,
         readRevision: page.read_revision,

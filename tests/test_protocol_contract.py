@@ -144,6 +144,41 @@ def test_catchup_and_old_shape_fixtures(fixture):
     assert adapter.validate_json(document) is not None
 
 
+def test_new_agent_progress_fields_are_bounded_and_legacy_frames_stay_unchanged():
+    from app.protocol.common import CheckInventoryClosed, CoverageConversationHeadReconciled
+    from app.protocol.config import HistoryCheckBeginRequest, HistoryCheckGranted
+
+    root = FIXTURE_ROOT / "catchup"
+    begin = json.loads((root / "history.check.begin.json").read_text(encoding="utf-8"))
+    grant = json.loads((root / "history.check.granted.json").read_text(encoding="utf-8"))
+    assert "owed_chats" not in HistoryCheckGranted.model_validate_json(json.dumps(grant)).model_dump()
+    begin.update(include_owed_chats=True, coverage_generation_id=grant["check_id"])
+    assert HistoryCheckBeginRequest.model_validate_json(json.dumps(begin)).include_owed_chats
+    owed = [{"conversation_id": str(i), "platform_user_id": None} for i in range(101)]
+    HistoryCheckGranted.model_validate_json(json.dumps(dict(grant, owed_chats=owed[:100])))
+    with pytest.raises(ValidationError):
+        HistoryCheckGranted.model_validate_json(json.dumps(dict(grant, owed_chats=owed)))
+    head = dict(type="conversation.head_reconciled", generation_id=grant["check_id"], conversation_id="c",
+                reconciled_through=None)
+    for fields in ({}, {"unread_reason": "gone"}, {"unread_reason": "refused"}):
+        document = {**head, **fields}
+        assert CoverageConversationHeadReconciled.model_validate_json(json.dumps(document)).model_dump(mode="json") == document
+    for fields in ({"unread_reason": None}, {"unread_reason": "other"},
+                   {"reconciled_through": grant["granted_at"], "unread_reason": "refused"}):
+        with pytest.raises(ValidationError):
+            CoverageConversationHeadReconciled.model_validate_json(json.dumps({**head, **fields}))
+    inventory = dict(type="check.inventory_closed", generation_id=grant["check_id"], strategy="timestamp",
+                     scanned=0, changed=0, movers=0)
+    assert "omitted_chat_count" not in CheckInventoryClosed.model_validate_json(json.dumps(inventory)).model_dump()
+    for invalid in (False, None, -1, 0.1, "0"):
+        with pytest.raises(ValidationError):
+            CheckInventoryClosed.model_validate_json(json.dumps(dict(inventory, omitted_chat_count=invalid)))
+    for fields in ({"omitted_deferred_count": 1}, {"omitted_chat_count": 0, "omitted_deferred_count": 1},
+                   {"omitted_chat_count": 1, "omitted_deferred_count": -1}):
+        with pytest.raises(ValidationError):
+            CheckInventoryClosed.model_validate_json(json.dumps({**inventory, **fields}))
+
+
 @pytest.mark.parametrize("capability", ["history.catchup.v1", "signing.parameters.v1"])
 def test_config_applied_accepts_each_negotiated_capability(capability: str) -> None:
     document = json.loads((FIXTURE_ROOT / "catchup" / "config.applied.json").read_text(encoding="utf-8"))

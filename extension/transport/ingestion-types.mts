@@ -2,7 +2,7 @@ import type { CoverageEvidence, RawChat, RawIngestChange, RawMessage } from '../
 import type {
   AgentConfigDocumentResponse, IngestAckPayload, IngestDeltaPayload, SnapshotChatRecord, SnapshotMessageRecord,
 } from '../protocol/types.mts';
-import type { HistoryJob } from './acquisition-types.mts';
+import type { ConversationJob, HistoryJob } from './acquisition-types.mts';
 
 export interface TransactionGuard {
   signal?: AbortSignal | null;
@@ -89,6 +89,7 @@ export interface CommitPageOptions extends TransactionGuard {
   boundary?: HistoryJob['boundary'] | null;
   jobPatch?: Partial<HistoryJob>;
   spawnJobs?: HistoryJob[];
+  repair?: { conversation: ConversationJob; since: number };
   checkId?: string | null;
   validateAuthorization?: ValidateAuthorization | null;
 }

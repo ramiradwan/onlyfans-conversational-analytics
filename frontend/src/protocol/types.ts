@@ -41,7 +41,8 @@ export type CoverageEvidence =
       type: 'conversation.head_reconciled';
       generation_id: UUID;
       conversation_id: string;
-      reconciled_through: IsoDateTime;
+      reconciled_through: IsoDateTime | null;
+      unread_reason?: 'refused' | 'gone';
     }
   | { type: 'generation.closed'; generation_id: UUID; closed_at: IsoDateTime };
 
@@ -250,7 +251,7 @@ export interface BridgeHelloPayload {
   auth_ticket: string;
   bridge_session_id: UUID;
   requested_creator_account_id: string;
-  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'companion.checkpoint' | 'bridge.heartbeat' | 'bridge.lifetime' | 'session.remaining' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads' | 'text_analysis.heads')[];
+  capabilities: ('state.snapshot' | 'state.delta' | 'presence.state' | 'message.page' | 'state.catchup_freshness' | 'state.catchup_freshness.v2' | 'companion.checkpoint' | 'bridge.heartbeat' | 'bridge.lifetime' | 'session.remaining' | 'startup.ready' | 'inbox.search' | 'inbox.window' | 'analytics.heads' | 'report.progress' | 'model.progress' | 'storage.heads' | 'text_analysis.heads')[];
   client_version: string;
   last_view_revision: number | null;
 }
@@ -709,7 +710,9 @@ export interface CatchupFreshness {
   status: 'paused' | 'checking' | 'never_checked' | 'behind' | 'current';
   reason: 'user_paused' | 'consent_needed' | 'extension_offline' | 'no_onlyfans_tab' |
     'onlyfans_sleeping' | 'account_changed' | 'applying_settings' | 'capture_off' |
-    'extension_outdated' | 'catch_up' | 'canary' | 'awaiting_check' | 'daily_cap' | 'check_incomplete' | 'not_observing' | null;
+    'extension_outdated' | 'catch_up' | 'canary' | 'awaiting_check' | 'daily_cap' | 'check_incomplete' | 'not_observing' | 'chats_unreadable' | null;
+  unreadable_chats?: number;
+  proven_until?: IsoDateTime | null;
   gap_epoch: number; uncertain_since: IsoDateTime | null; check_id: UUID | null;
   last_closed_at: IsoDateTime | null; observing_since: IsoDateTime | null; evaluated_at: IsoDateTime;
 }
@@ -717,7 +720,7 @@ export interface CheckHead { chat_id: string; head_message_id?: string | null; h
 export interface CheckCounts { list: number; messages: number; probes: number }
 export type CheckEvidence =
   | {type: 'check.chat_reconciled'; generation_id: UUID; chat_id: string; target_head: {message_id?: string | null; sent_at?: IsoDateTime | null}; reached: 'boundary' | 'history_start'; final_source_seq: number}
-  | {type: 'check.inventory_closed'; generation_id: UUID; strategy: 'timestamp' | 'probe' | 'mixed'; scanned: number; changed: number; movers: number}
+  | {type: 'check.inventory_closed'; generation_id: UUID; strategy: 'timestamp' | 'probe' | 'mixed'; scanned: number; changed: number; movers: number; omitted_chat_count?: number}
   | {type: 'check.completed'; generation_id: UUID; kind: 'catch_up'; final_source_seq: number; pages_read: number; counts: CheckCounts}
   | {type: 'check.completed'; generation_id: UUID; kind: 'canary'; final_source_seq: number; pages_read: number; counts: CheckCounts; heads?: CheckHead[]}
   | {type: 'check.abandoned'; generation_id: UUID; reason: 'account_changed' | 'authorization_changed' | 'paused' | 'cursor_invalid' | 'retry_exhausted' | 'storage_lost'};
@@ -738,8 +741,11 @@ export interface HistoryCheckBeginRequest extends CatchupRequest {
   operation: 'history.check.begin'; request_id: UUID; worker_instance_id: UUID;
   trigger: 'admission' | 'tab_runnable' | 'observing' | 'alarm' | 'renew'; config_revision: string;
   head_evidence: 'none' | 'timestamp' | 'full'; active_check_id: UUID | null;
+  include_owed_chats?: boolean;
+  coverage_generation_id?: UUID | null;
 }
 export type HistoryCheckBeginResponse = {result: 'not_needed'} |
   {result: 'deferred'; retry_after_seconds: number; reason: 'grant_interval' | 'daily_cap' | 'not_runnable' | 'history_incomplete' | 'check_active'} |
   {result: 'granted'; check_id: UUID; kind: 'catch_up' | 'canary'; gap_epoch: number; uncertain_since: IsoDateTime | null;
-   granted_at: IsoDateTime; blind: boolean; page_budget: number; lease_expires_at: IsoDateTime; resume: boolean};
+   granted_at: IsoDateTime; blind: boolean; page_budget: number; lease_expires_at: IsoDateTime; resume: boolean;
+   owed_chats?: {conversation_id: string; platform_user_id: string | null}[]};

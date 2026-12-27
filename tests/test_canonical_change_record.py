@@ -26,7 +26,7 @@ from app.persistence.backup import backup_canonical_database
 from app.persistence.database import (
     CanonicalSQLite, finish_canonical_change_record, open_encrypted_sqlite, read_canonical_changes,
 )
-from app.persistence.history import HistoryRepository
+from app.persistence.history import HistoryRepository, _unread_reason_column
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner, load_migration_catalog
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
@@ -71,14 +71,14 @@ def _render_query(argument, parts):
     if isinstance(argument, ast.Name):
         return parts[argument.id]
     if isinstance(argument, ast.JoinedStr):
-        return "".join(part.value if isinstance(part, ast.Constant) else parts[part.value.id]
+        return "".join(part.value if isinstance(part, ast.Constant) else parts[ast.unparse(part.value)]
                        for part in argument.values)
     if isinstance(argument, ast.BinOp) and isinstance(argument.op, ast.Add):
         return _render_query(argument.left, parts) + _render_query(argument.right, parts)
     raise AssertionError(f"Unsupported query expression {ast.unparse(argument)}")
 
 
-def _queries(source, *, inbox=False):
+def _queries(source, connection, *, inbox=False):
     tree = ast.parse(source)
     scopes = [tree] if not inbox else [
         node for cls in tree.body if isinstance(cls, ast.ClassDef)
@@ -104,6 +104,8 @@ def _queries(source, *, inbox=False):
                     and lead.value.lstrip().upper().startswith(("SELECT", "WITH"))):
                 continue
             parts = SQL_PARTS | ({"placeholders": "(?,?)"} if "WITH requested" in lead.value else {})
+            if inbox:
+                parts["_unread_reason_column(canonical_connection)"] = _unread_reason_column(connection)
             if isinstance(scope, ast.Module) and "{columns}{kind_column}" in ast.unparse(argument):
                 parts |= {"kind_column": ",m.event_kind_json"}
             sql = _render_query(argument, parts).strip()
@@ -134,7 +136,7 @@ def _inputs(connection, *, scratch_source=None):
             source = (ROOT / path).read_text(encoding="utf-8")
             if scratch_source is not None and path.endswith("/source_snapshot.py"):
                 source = scratch_source.read_text(encoding="utf-8")
-            for sql in _queries(source, inbox=path.endswith("/history.py")):
+            for sql in _queries(source, connection, inbox=path.endswith("/history.py")):
                 named = set(re.findall(r":(account|start|end|limit)\b", sql))
                 bindings = dict.fromkeys(named) if named else (None,) * sql.count("?")
                 connection.execute("EXPLAIN " + sql, bindings).fetchall()
@@ -246,7 +248,7 @@ def _question_snapshot(database):
         actual = read_facts()
         members = {}
         for chat_id, *coverage in connection.execute("""SELECT conversation_id,generation_id,history_started_at,
-                earliest_observed_at,head_reconciled_through FROM coverage_members WHERE creator_account_id=?
+                earliest_observed_at,head_reconciled_through,unread_reason FROM coverage_members WHERE creator_account_id=?
                 ORDER BY generation_id,conversation_id""", (ACCOUNT,)):
             members.setdefault(chat_id, []).append(tuple(coverage))
 
@@ -920,6 +922,7 @@ def test_removal_gap_scope(database, case):
     ("edit", {("conversation", "first")}),
     ("rename", {("conversation", "first")}),
     ("coverage", {("conversation", "first")}),
+    ("unread_reason", {("conversation", "first")}),
     ("delete_message", {("conversation", "first"), ("account", "")}),
     ("retention", {("conversation", "second"), ("account", "")}),
     ("participant", {("conversation", "first"), ("conversation", "second"), ("account", "")}),
@@ -930,6 +933,9 @@ def test_ordinary_write_exact_scopes(database, operation, expected):
     with database.transaction() as connection:
         seed_coverage(connection, ACCOUNT, ("first", "second"), CLOCK, generation="original")
         seed_coverage(connection, ACCOUNT, ("first", "second"), CLOCK, generation="next")
+        if operation == "unread_reason":
+            connection.execute("""UPDATE coverage_members SET head_reconciled_through=NULL
+                                  WHERE generation_id='next' AND conversation_id='first'""")
         if operation == "rename":
             _message(connection, "second", "recent", at=(CLOCK - timedelta(days=1)).isoformat())
     with database.read_snapshot() as connection:
@@ -953,6 +959,9 @@ def test_ordinary_write_exact_scopes(database, operation, expected):
                 connection.execute("UPDATE account_chats SET display_name='revised' WHERE chat_id='first'")
             elif operation == "coverage":
                 connection.execute("UPDATE coverage_members SET history_started_at=NULL WHERE generation_id='next' AND conversation_id='first'")
+            elif operation == "unread_reason":
+                connection.execute("""UPDATE coverage_members SET unread_reason='refused'
+                                      WHERE generation_id='next' AND conversation_id='first'""")
             else:
                 connection.execute("UPDATE account_coverage_heads SET active_generation_id='original'")
     with database.read_snapshot() as connection:

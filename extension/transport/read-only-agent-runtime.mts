@@ -187,6 +187,7 @@ export function composeAgentRuntime<Rows extends IngestionRows>(options: Runtime
           signal,
         });
         history = historyCoordinatorFactory({
+          extensionVersion,
           outbox: durableOutbox,
           signer: lazySigner,
           configuration: () => configuration.activeDocument,

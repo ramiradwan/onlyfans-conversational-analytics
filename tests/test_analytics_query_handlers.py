@@ -11,6 +11,7 @@ from app.analytics.query_contracts import QuestionEvidence, QuestionPlan, Questi
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline, pricing_discussions
+from app.analytics.query_publication import Reading
 from tests.state_models.analytics_question_cases import instant, load_cases
 
 pytestmark = [pytest.mark.ci_tier('fast')]
@@ -23,6 +24,7 @@ def sha(value):
 class FixtureFacts:
     def __init__(self, case):
         self.case = case
+        self.reading = Reading(complete=case["coverage"] == "complete")
         self.references = {}
 
     def conversations(self, question, budget):
@@ -112,7 +114,8 @@ def test_activity_compares_participant_counts_only(earlier, recent, expected):
                                retention_cutoff_exclusive=start-timedelta(days=1), selection_clipped_by_retention=False)
 
     def answer(values, coverage="complete"):
-        session = SimpleNamespace(conversations=lambda q,b: [QuestionConversation(cref, tuple(values), coverage)],
+        session = SimpleNamespace(reading=Reading(complete=coverage == "complete"),
+            conversations=lambda q,b: [QuestionConversation(cref, tuple(values), coverage)],
             evidence=lambda m,b: (QuestionEvidence(account_ref=aref, conversation_ref=cref, message_ref=m.message_ref,
                 source_revision=1, source_version_digest=sha("source"), sent_at=m.sent_at), None))
         return participant_activity_decline(session, resolved, None, QuestionBudget(QuestionLimits()))

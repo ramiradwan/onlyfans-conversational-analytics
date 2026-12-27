@@ -145,6 +145,15 @@ class ProgressStream:
         return None
 
 
+def bridge_freshness(value, binding):
+    if "state.catchup_freshness.v2" in binding.capabilities:
+        return value
+    legacy = {key: item for key, item in value.items() if key not in {"unreadable_chats", "proven_until"}}
+    if legacy["reason"] == "chats_unreadable":
+        legacy.update(status="behind", reason="check_incomplete")
+    return legacy
+
+
 def frame_text(adapter: Any, message_type: str, payload: dict[str, Any], correlation_id: UUID | str | None = None) -> str:
     """Return one validated protocol frame as it is sent."""
     document: dict[str, Any] = {
@@ -1599,15 +1608,18 @@ class InMemoryTransportManager:
         if message_type == "state.snapshot":
             payload.pop("catchup_freshness", None)
             if negotiated:
-                payload["catchup_freshness"] = self.catchup.state(binding.creator_account_id, now=utc_now())
+                payload["catchup_freshness"] = bridge_freshness(self.catchup.state(binding.creator_account_id, now=utc_now()), binding)
             if binding is not None:
                 # The initial read and a repair can overlap. Record both parts before a direct send
                 # can yield, even for a page that uses the original revision on the wire.
                 binding.data_revision = payload["view_revision"]
                 binding.listed = payload.get("removals")
         elif message_type == "state.delta":
-            payload["changes"] = [change for change in payload["changes"]
-                if negotiated or change["type"] != "catchup_freshness.replace"]
+            payload["changes"] = [
+                {**change, "catchup_freshness": bridge_freshness(change["catchup_freshness"], binding)}
+                if change["type"] == "catchup_freshness.replace" else change
+                for change in payload["changes"] if negotiated or change["type"] != "catchup_freshness.replace"
+            ]
             if not payload["changes"]:
                 return {}
         if (binding is not None and message_type in {"state.snapshot", "state.delta"}

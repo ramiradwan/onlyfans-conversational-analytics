@@ -182,7 +182,14 @@ class AnalyticsQuestionService:
                 if not retry and snapshot.derived_at > now:
                     raise QuestionResultInvalid()
                 self._check_snapshot(snapshot, account, acquired)
-                snapshot_digest = digest(snapshot.model_dump(mode="json"))
+                # The same publication can gain or lose proof at this cutoff.
+                # A later confirmation beyond it still gives the same answer.
+                through = session.reading.confirmed_through
+                snapshot_digest = digest({
+                    "snapshot": snapshot.model_dump(mode="json"),
+                    "complete": session.reading.complete,
+                    "confirmed": through is not None and utc_instant(through) >= cutoff,
+                })
                 if cursor and (
                     cursor.snapshot_digest != snapshot_digest
                     or cursor.definition_digest != registration.definition_digest

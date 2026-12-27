@@ -1,3 +1,4 @@
+import { currentCheck } from './dataReadiness';
 import type { CatchupFreshness } from '../protocol';
 import type { BridgeConnectionState } from '../store/transportStore';
 
@@ -52,7 +53,7 @@ export const noStatus: FreshnessPresentation = { label: '', title: '', sentence:
 const behind: Record<string, string> = {
   awaiting_check: 'A check is scheduled and starts automatically.',
   daily_cap: 'Today’s checks are used up. The next check runs tomorrow.',
-  check_incomplete: 'The last check didn’t finish. It retries automatically.',
+  check_incomplete: 'The app hasn’t finished checking your messages.',
   not_observing: 'The extension is not currently observing new messages.',
 };
 
@@ -69,16 +70,21 @@ export function presentFreshness({ freshness, bridge, interrupted, first, snapsh
   };
   if (freshness.status === 'checking') {
     return { label: 'Checking messages', title: 'Checking messages', icon: 'ring-active', tone: 'checking',
-      sentence: freshness.reason === 'canary' ? 'Running the routine hourly check.' : freshness.reason === 'catch_up' ? 'Recovering messages that arrived while collection was paused.' : 'Checking for missed messages.' };
+      sentence: freshness.reason === 'canary' ? 'Running the routine hourly check.' : 'Looking for messages the app may have missed.' };
   }
   if (freshness.status === 'behind') {
     const date = freshness.uncertain_since && formatSlotDateTime(freshness.uncertain_since, now, timeZone);
-    if (!date) return unknown;
+    if (!date) return freshness.reason === 'check_incomplete' ? { ...unknown, sentence: behind.check_incomplete } : unknown;
     return { label: `Behind since ${date}`, title: 'Messages may be missing', sentence: behind[freshness.reason ?? ''] ?? behind.awaiting_check,
       icon: 'dot', tone: 'attention', ...(freshness.reason === 'not_observing' ? { action: creator } : {}) };
   }
-  if (freshness.status === 'current' && freshness.last_closed_at && freshness.observing_since && freshness.uncertain_since === null && freshness.check_id === null) return { label: 'Up to date', title: 'Up to date', sentence: 'Messages are current while the browser is observing them.', icon: 'dot', tone: 'settled' };
-  return unknown;
+  if (!currentCheck(freshness)) return unknown;
+  const count = freshness.unreadable_chats;
+  if (count) {
+    const label = count === 1 ? '1 chat incomplete' : `${new Intl.NumberFormat('en-US').format(count)} chats incomplete`;
+    return { label, title: label, sentence: 'Other chats are up to date. No action needed.', icon: 'dot', tone: 'unknown' };
+  }
+  return { label: 'Up to date', title: 'Up to date', sentence: 'Messages are current while the browser is observing them.', icon: 'dot', tone: 'settled' };
 }
 
 export function freshnessRows(freshness: CatchupFreshness | null | undefined, now: Date, timeZone: string) {

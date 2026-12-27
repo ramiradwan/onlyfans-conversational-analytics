@@ -125,6 +125,7 @@ def _assert_canonical_witness(repositories, database: ProjectionsDatabase) -> No
         "cut": list(cut),
         "source_schema": schema,
         "removals": [],
+        "reading": {"complete": False, "confirmed_through": None},
         "source_rows": 1,
         "view_revision": generation.canonical_revision,
     }

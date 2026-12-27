@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-27 (repair individual conversations in the active reading).
 - Amended: 2026-12-27 (ordinary delivery after a creator deletion).
 - Amended: 2026-12-24 (readers leave out expired messages before their removal).
 - Amended: 2026-12-22 (stream membership tables removed).
@@ -76,7 +77,13 @@ Agent advances an upstream continuation only after `commitPage` atomically store
 
 An inventory page may establish membership using an already committed full chat when only its display name differs at the same upstream activity timestamp. Profile labels have no independent version in this contract. Agent retains the stored label inside the page transaction rather than submitting a conflicting metadata update. This applies only to inventory jobs and requires matching chat identity, platform identity, record kind and activity time, with no other differing fields. It neither rewrites existing entities nor allocates a chat transition; membership evidence and message jobs still commit atomically. A greater upstream version can update the label normally. Ordinary chat deltas, message immutability, tombstones, account/lease checks and Brain's strict equal-version conflict rule remain unchanged.
 
-Coverage uses typed `coverage.observed` changes for `generation.started`, `inventory.member`, `inventory.ended`, `conversation.history_started`, `conversation.head_reconciled`, and `generation.closed`. No event contains a digest or trusted completion flag. Brain freezes membership at inventory end and derives complete coverage only when every frozen member has valid history-start and head-reconciliation evidence covering the generation `as_of`. Closing with missing evidence yields partial coverage. A newly discovered conversation invalidates current completeness and starts a new generation while retaining the prior `complete_as_of`.
+Coverage uses typed `coverage.observed` changes for `generation.started`, `inventory.member`, `inventory.ended`, `conversation.history_started`, `conversation.head_reconciled`, and `generation.closed`. No event contains a digest or trusted completion flag.
+
+The active generation includes the listed conversations and stored conversations outside the list, excluding deleted and imported chats. After the inventory ends and the generation closes, Brain still accepts members and evidence for this generation. A new conversation needs its own reading. It leaves the original cutoff and closing time intact.
+
+Brain derives complete coverage from a closed generation with a finished inventory. Each member needs evidence of the start of its history and a reconciled head through `as_of`. Missing evidence makes coverage partial. A null `reconciled_through` withdraws head evidence until a successful reading replaces it. Only a chat classified as gone is excluded from the count. Its own history still needs evidence. [ADR 0044](0044-message-catch-up-and-freshness.md) describes how subsequent checks extend the proven interval.
+
+Agent keeps the original position of each head in the snapshot scan. If the head changes during a snapshot, the snapshot contains the previous value and a later delta carries the replacement under its own sequence.
 
 ### Bounded snapshot repair
 
@@ -140,7 +147,7 @@ The HMAC-authenticated cursor binds account, conversation, projection generation
 
 History consent and desired state use `GET /api/v1/settings/history`, `PUT /api/v1/settings/history`, and `DELETE /api/v1/settings/history/consent`. Mutation requires creator authority, CSRF protection, and optimistic `If-Match`; operators are read-only. Desired and Agent-applied revisions remain distinct.
 
-Bridge reports acquisition coverage, projection readiness, and live freshness independently. “Up to date” is possible only when acquisition is complete, projection covers the close revision, live freshness is current, and desired/effective configuration is aligned. Partial analytics state their synchronized-subset basis, range, sample size, as-of time, and projection revision; lifetime claims require complete applicable coverage.
+Bridge reports acquisition coverage, projection readiness, and live freshness independently. “Up to date” requires complete acquisition, projection through the close revision, current live freshness and aligned desired and effective configuration. When only unreadable conversations remain, the interface gives their count and limits the claim to the other conversations. Account coverage remains partial. Partial analytics state their synchronized subset, range, sample size, cutoff and projection revision. Lifetime claims require complete applicable coverage.
 
 ## Security and extension packaging
 

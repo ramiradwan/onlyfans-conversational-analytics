@@ -1,5 +1,5 @@
 import { Alert, Box, Button, MenuItem, Stack, TableBody, TableCell, TableContainer, TableRow, TextField, Typography } from '@mui/material';
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useStore } from 'zustand';
 
 import { QuestionSourceDialog } from './QuestionSourceDialog';
@@ -44,10 +44,13 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   const [openedAt] = useState(() => new Date());
   const [chosenTime, setChosenTime] = useState<{ account: string | null; value: string } | null>(null);
   const [validation, setValidation] = useState<string | null>(null);
-  const { creatorAccountId, coverage } = transport.getState();
-  const coverageTime = coverage.as_of ? new Date(coverage.as_of) : openedAt;
+  const { creatorAccountId } = transport.getState();
+  const cutoff = useSyncExternalStore(transport.subscribe, () => {
+    const { catchupFreshness, coverage } = transport.getState();
+    return catchupFreshness?.proven_until ?? coverage.as_of;
+  });
   const through = chosenTime && chosenTime.account === creatorAccountId
-    ? chosenTime.value : localMinute(coverageTime);
+    ? chosenTime.value : localMinute(cutoff ? new Date(cutoff) : openedAt);
   const activity = question === 'participant_activity_decline.v1';
   useEffect(() => {
     const sync: TransportListener = changes => questions.actions.setContext(transport.getState(), changes);
@@ -78,6 +81,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
     if (busy || interrupted) return;
     try {
       const plan = activity ? makeActivityPlan(through) : makeQuestionPlan(question, dates.start, dates.end);
+      if (activity) setChosenTime({ account: creatorAccountId, value: through });
       setValidation(null);
       void questions.actions.run(plan);
     } catch (error) { setValidation(error instanceof Error ? error.message : 'Choose a valid date range.'); }

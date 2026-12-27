@@ -279,7 +279,7 @@ class PureBrainIngestionModel:
             if generation_id in self._coverage_generations:
                 return False
             self._last_complete_as_of = self.coverage["complete_as_of"] or self._last_complete_as_of
-            self._coverage_generations[generation_id] = {"as_of": evidence["as_of"], "state": "discovering", "inventory_ended": None, "closed": None, "reason": None}
+            self._coverage_generations[generation_id] = {"as_of": evidence["as_of"], "inventory_ended": None, "closed": None}
             self.coverage = {"status":"partial", "phase":"discovering", "generation_id":generation_id, "as_of":evidence["as_of"], "discovered_conversations":0, "complete_conversations":0, "complete_as_of":self._last_complete_as_of, "reason":None}
             return True
         generation = self._coverage_generations.get(generation_id)
@@ -296,39 +296,52 @@ class PureBrainIngestionModel:
         elif kind == "inventory.ended":
             if generation["inventory_ended"] is not None:
                 return False
-            generation["inventory_ended"] = evidence["observed_at"]; generation["state"] = "backfilling"
+            generation["inventory_ended"] = evidence["observed_at"]
+            for chat in self.active_chats():
+                self._coverage_members.setdefault((generation_id, chat), {"history": None, "head": None, "earliest": None})
         elif kind == "conversation.history_started":
             member = self._coverage_members.get(member_key)
             if member is None or member["history"] is not None:
                 return False
-            member["history"] = evidence["observed_at"]; member["earliest"] = evidence.get("earliest_observed_at")
+            member.update(history=evidence["observed_at"], earliest=evidence.get("earliest_observed_at"))
         elif kind == "conversation.head_reconciled":
-            member = self._coverage_members.get(member_key)
-            if member is None or member["head"] is not None:
+            member = self._coverage_members[member_key]
+            if (member["head"], member.get("reason")) == (evidence["reconciled_through"], evidence.get("unread_reason")):
                 return False
-            member["head"] = evidence["reconciled_through"]
+            member.update(head=evidence["reconciled_through"], reason=evidence.get("unread_reason"))
         elif kind == "generation.closed":
             if generation["closed"] is not None:
                 return False
-            complete = generation["inventory_ended"] is not None and all(m["history"] is not None and m["head"] is not None for (g, _), m in self._coverage_members.items() if g == generation_id)
-            generation["closed"] = evidence["closed_at"]; generation["state"] = "complete" if complete else "partial"; generation["reason"] = None if complete else ("inventory_not_frozen" if generation["inventory_ended"] is None else "conversation_evidence_missing")
-            if complete:
-                self._last_complete_as_of = generation["as_of"]
+            generation["closed"] = evidence["closed_at"]
         else:
             raise ValueError(f"unsupported coverage evidence {kind}")
-        members = [m for (g, _), m in self._coverage_members.items() if g == generation_id]
-        complete_count = sum(m["history"] is not None and m["head"] is not None for m in members)
-        state = generation["state"]
-        self.coverage = {"status":"complete" if state == "complete" else "partial", "phase":{"discovering":"discovering","backfilling":"backfilling","complete":"complete","partial":"blocked"}[state], "generation_id":generation_id, "as_of":generation["as_of"], "discovered_conversations":len(members), "complete_conversations":complete_count, "complete_as_of":self._last_complete_as_of, "reason":generation["reason"]}
+        self._refresh_coverage(generation_id)
         return True
 
-    def _invalidate_complete_coverage_for_chat(self, chat_id: str) -> None:
+    def _refresh_coverage(self, generation_id):
+        generation = self._coverage_generations[generation_id]
+        members = [m for (g, _), m in self._coverage_members.items()
+                   if g == generation_id and m.get("reason") != "gone"]
+        missing = [m for m in members if m["history"] is None or m["head"] is None]
+        status, reason = "partial", None
+        if not generation["closed"]:
+            phase = "backfilling" if generation["inventory_ended"] else "discovering"
+        elif not generation["inventory_ended"]:
+            phase, reason = "blocked", "inventory_not_frozen"
+        elif missing:
+            phase = "complete" if all(m.get("reason") == "refused" for m in missing) else "repairing"
+            reason = "conversation_evidence_missing"
+        else:
+            status = phase = "complete"
+            self._last_complete_as_of = generation["as_of"]
+        self.coverage.update(status=status, phase=phase, reason=reason, discovered_conversations=len(members),
+                             complete_conversations=len(members) - len(missing), complete_as_of=self._last_complete_as_of)
+
+    def _include_chat(self, chat_id: str) -> None:
         generation_id = self.coverage["generation_id"]
-        generation = None if generation_id is None else self._coverage_generations.get(generation_id)
-        if generation is None or generation["state"] != "complete" or (str(generation_id), chat_id) in self._coverage_members:
-            return
-        generation["state"] = "superseded"; generation["reason"] = "new_conversation_discovered"
-        self.coverage["status"] = "partial"; self.coverage["phase"] = "repairing"; self.coverage["reason"] = "new_conversation_discovered"
+        if generation_id is not None and self._coverage_generations[generation_id]["inventory_ended"]:
+            self._coverage_members.setdefault((generation_id, chat_id), {"history": None, "head": None, "earliest": None})
+            self._refresh_coverage(generation_id)
 
     def active_chats(self) -> dict[str, ModelChat]:
         return {k: v for k, v in self.chats.items() if not v.is_deleted}
@@ -696,7 +709,7 @@ class PureBrainIngestionModel:
                                 content_fingerprint=fp,
                                 is_deleted=False,
                             )
-                            self._invalidate_complete_coverage_for_chat(chat_id)
+                            self._include_chat(chat_id)
                             changed = True
                         elif not existing.is_deleted:
                             incoming_at = _canonical_time(c.get("updated_at"))
@@ -910,7 +923,7 @@ class PureBrainIngestionModel:
                     content_fingerprint=_model_hash(cmd.chat_content_dict()),
                     is_deleted=False,
                 )
-                self._invalidate_complete_coverage_for_chat(cmd.chat_id)
+                self._include_chat(cmd.chat_id)
                 self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
                 self.checkpoints[key] = cmd.source_seq
                 self.canonical_revision += 1

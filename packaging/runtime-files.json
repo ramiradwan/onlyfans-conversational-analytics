@@ -117,7 +117,8 @@
         "0038_storage_heads.sql": "5f1d89c34007dfe2f5560c3584ad07831c12c4907de68dfbbf8ce9719511c855",
         "0039_stream_membership_removed.sql": "5f06ee9a0bc6c46ee835da3f446a484701f231d2c4e52616feb24eb361031e56",
         "0040_canonical_revision_marks.sql": "9d46833d79915b62461ee7c7865f2e2de462fa13dc9ca85bfdbbb37b316570dc",
-        "0041_deletion_scope.sql": "d2624d91a49a05f1765a5024fb8207aa642ed0f720bab3a048084516d80e1d08"
+        "0041_deletion_scope.sql": "d2624d91a49a05f1765a5024fb8207aa642ed0f720bab3a048084516d80e1d08",
+        "0042_reading_progress.sql": "ef5afdedc18bdc5da5b63c0b936fbd9bdcd52f9b2922084558362fc4351ffe97"
       }
     },
     {

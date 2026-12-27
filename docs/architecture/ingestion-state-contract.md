@@ -155,10 +155,10 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "coverage.observed"`.
 - **Precondition:** Valid stream checkpoint; evidence conforms to `CoverageEvidence` union.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** `coverage_generations`, `coverage_members`, or `account_coverage_heads` updated according to evidence subtype (`generation.started`, `inventory.member`, etc.); checkpoint advanced; canonical revision incremented if coverage state mutated.
-- **Expected non-mutation:** Chat and message content tables unmutated.
+- **Expected state mutation:** Update the generation, members or active coverage head according to the evidence. The active generation accepts late members and evidence after closing. A null `reconciled_through` withdraws that member's head evidence. A subsequent reconciliation restores it and clears any unread reason. Advance the checkpoint and increment the canonical revision if coverage changed.
+- **Expected non-mutation:** Preserve chat and message content, the original cutoff and the closing time of a closed generation.
 - **Retryability:** `False`.
-- **Persistent/restart expectation:** Coverage heads and member sets persist.
+- **Persistent/restart expectation:** Coverage heads, membership and withdrawn evidence persist. Derive completeness from the current members on each read.
 - **Protected invariant:** Historical acquisition coverage tracking; distinct provenance tracking.
 
 ### 2.3 Delta anomalies, invariants, and rejections

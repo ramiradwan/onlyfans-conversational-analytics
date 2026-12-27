@@ -22,6 +22,7 @@ from app.analytics.errors import ProjectionUnavailable
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
 from app.analytics.query_handlers import no_later_creator_reply, pricing_discussions
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
+from app.analytics.query_publication import Reading
 from app.persistence.database import keep_connections
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, RuntimePolicy
 
@@ -205,6 +206,9 @@ class SQLiteExchangeTarget:
 
 
 class ExchangeFactsSession:
+    # Exchange facts describe retained conversations without an inventory proof.
+    reading = Reading()
+
     def __init__(self, bundle, current):
         self.bundle, self.current = bundle, current
         self.snapshot = bundle.snapshot

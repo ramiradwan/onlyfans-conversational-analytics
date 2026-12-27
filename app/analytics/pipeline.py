@@ -525,8 +525,10 @@ class AnalyticsPipeline:
                         publication["predecessor"] = current.generation_id
                     if getattr(account, "question_db", None) is not None:
                         from app.analytics.query_canonical import capture_removals
+                        from app.analytics.query_publication import reading
 
                         publication["removals"] = capture_removals(account.question_db, creator_account_id)
+                        publication["reading"] = vars(reading(account.question_db, creator_account_id))
                         if getattr(source_proof, "cut", None):
                             publication["source_identity_proof"] = source_proof
                 check_cancelled(cancellation_check)

@@ -82,7 +82,6 @@ interface NonPageRow {
 }
 interface NonCheckRow {
   check_id?: never;
-  passive_heads?: never;
 }
 
 // This row shares the history store but carries no page lease or cursor.
@@ -147,6 +146,7 @@ export interface InventoryJob extends GenerationJob {
   kind: 'inventory';
   phase: 'start' | 'inventory' | 'conversations' | 'closed' | 'failed';
   recent_window_days: number;
+  lookup_exhausted?: boolean;
 }
 
 export interface ConversationJob extends GenerationJob {
@@ -156,6 +156,11 @@ export interface ConversationJob extends GenerationJob {
   counterparty_id: string | null;
   earliest_observed_at: string | null;
   head_reconciled: boolean;
+  required_heads?: string[];
+  repair_since?: number | null;
+  repair_head_at?: string | null;
+  refused_version?: string | null;
+  gone_only?: boolean;
   last_activity_at: string | null;
   recent_priority: boolean;
 }
@@ -165,7 +170,7 @@ export interface FrozenConversation {
   target: Head;
   cursor: string | null;
   seen_cursors: string[];
-  counterparty_id?: string;
+  counterparty_id?: string | null;
   probe: boolean;
 }
 
@@ -180,10 +185,11 @@ export interface CatchupJob extends PageJob {
   seen: string[];
   queue: string[];
   frozen: Record<string, FrozenConversation>;
-  passive_heads: Record<string, Head>;
+  coverage_generation_id?: string;
   changed: number;
   movers: number;
-  mover_passes: number;
+  omitted_chat_count?: number;
+  omitted_deferred_count?: number;
   counts: { list: number; messages: number; probes: number };
   heads: { chat_id: string; head_message_id?: string; head_sent_at?: string }[];
   strategies: ('timestamp' | 'probe')[];

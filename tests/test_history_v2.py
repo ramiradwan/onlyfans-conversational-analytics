@@ -370,6 +370,56 @@ def test_closed_coverage_generation_replays_idempotently_in_repair_snapshot() ->
     }
 
 
+def test_snapshot_replays_a_replaced_head_before_history_and_both_views_keep_the_refusal(monkeypatch):
+    from datetime import datetime, timedelta
+
+    at = "2026-07-19T10:01:00Z"
+    now = datetime.fromisoformat(at)
+    monkeypatch.setattr("app.persistence.history.utc_now", lambda: now)
+    repositories = create_canonical_repositories("memory")
+    history, projection = repositories.history, repositories.projection
+    key, _ = commit_base_snapshot(history)
+    authorize_history(history)
+    generation, snapshot = str(uuid4()), uuid4()
+    head = {"type": "conversation.head_reconciled", "conversation_id": "chat-1", "generation_id": generation}
+    evidence = [
+        {"type": "generation.started", "generation_id": generation, "as_of": at, "authorization_revision": "consent-1"},
+        {"type": "inventory.member", "generation_id": generation, "conversation_id": "chat-1"},
+        {"type": "inventory.ended", "generation_id": generation, "observed_at": at},
+        {**head, "reconciled_through": None, "unread_reason": "refused"},
+        {"type": "conversation.history_started", "generation_id": generation, "conversation_id": "chat-1",
+         "earliest_observed_at": at, "observed_at": at},
+        {"type": "generation.closed", "generation_id": generation, "closed_at": at},
+    ]
+    assert history.begin_snapshot(key, begin(snapshot, chunks=1, chats=0, messages=0, coverage=len(evidence))).status == "accepted"
+    assert history.add_snapshot_chunk(key, chunk(snapshot, 0, "coverage_evidence", evidence)).status == "accepted"
+    assert history.commit_snapshot(key, commit(snapshot, 1)).status == "accepted"
+
+    def check_views(reason):
+        projection.catch_up(ACCOUNT_ID)
+        summary = projection.window_snapshot(ACCOUNT_ID)["conversations"][0]
+        page = projection.message_page(ACCOUNT_ID, "chat-1", limit=10, cursor=lambda: (None, None, None))
+        assert summary["coverage"]["reason_code"] == page[3]["reason_code"] == reason
+
+    check_views("chat_unreadable")
+    history.commit_delta(key, delta(1, {"type": "coverage.observed", "evidence": {**head, "reconciled_through": at}}))
+    check_views(None)
+    history.commit_delta(key, delta(2, {"type": "coverage.observed", "evidence": evidence[3]}))
+    check_views("chat_unreadable")
+    history.commit_delta(key, delta(3, {"type": "coverage.observed", "evidence": {**head, "reconciled_through": None}}))
+    check_views("head_not_reconciled")
+    history.commit_delta(key, delta(4, {"type": "coverage.observed", "evidence": evidence[3]}))
+    check_views("chat_unreadable")
+    now += timedelta(days=31)
+    expired = projection.window_snapshot(ACCOUNT_ID)["conversations"][0]["coverage"]
+    assert expired["boundary"] is None and expired["reason_code"] == "chat_unreadable"
+    check_views("chat_unreadable")
+    history.commit_delta(key, delta(5, {"type": "coverage.observed", "evidence": {
+        **head, "reconciled_through": now.isoformat(),
+    }}))
+    check_views("not_observed")
+
+
 def test_generation_start_requires_current_applied_consent_and_config() -> None:
     repositories = create_canonical_repositories("memory")
     key, _ = commit_base_snapshot(repositories.history)
@@ -394,7 +444,7 @@ def test_generation_start_requires_current_applied_consent_and_config() -> None:
     assert repositories.history.coverage(ACCOUNT_ID)["status"] == "unknown"
 
 
-def test_conversation_coverage_requires_inventory_to_be_frozen() -> None:
+def test_conversation_coverage_requires_inventory_end() -> None:
     repositories = create_canonical_repositories("memory")
     history = repositories.history
     key, _ = commit_base_snapshot(history)
@@ -409,7 +459,7 @@ def test_conversation_coverage_requires_inventory_to_be_frozen() -> None:
     observed(2, {"type": "inventory.member", "conversation_id": "chat-1"})
     early = {"type": "conversation.head_reconciled", "conversation_id": "chat-1",
              "reconciled_through": "2026-07-19T10:01:00Z"}
-    with pytest.raises(InvariantViolation, match="conversation evidence requires frozen inventory"):
+    with pytest.raises(InvariantViolation, match="conversation evidence requires inventory end"):
         observed(3, early)
     assert history.checkpoint(key) == 2
     assert history.coverage(ACCOUNT_ID)["phase"] == "discovering"
@@ -480,8 +530,50 @@ def test_new_nonmember_chat_invalidates_complete_coverage_but_retains_complete_a
     invalidated = history.coverage(ACCOUNT_ID)
     assert invalidated["status"] == "partial"
     assert invalidated["phase"] == "repairing"
-    assert invalidated["reason"] == "new_conversation_discovered"
+    assert invalidated["reason"] == "conversation_evidence_missing"
+    assert invalidated["discovered_conversations"] == 2
+    assert invalidated["complete_conversations"] == 1
     assert invalidated["complete_as_of"] == complete["complete_as_of"]
+    for sequence, item in enumerate((evidence[1], evidence[3], evidence[4]), len(evidence) + 2):
+        history.commit_delta(key, delta(sequence, {
+            "type": "coverage.observed", "evidence": {**item, "conversation_id": "chat-new"},
+        }))
+    assert history.coverage(ACCOUNT_ID) == {**complete, "discovered_conversations": 2, "complete_conversations": 2}
+    with history.database.read() as c:
+        assert tuple(c.execute("SELECT state,as_of,closed_at FROM coverage_generations").fetchone()) == (
+            "complete", evidence[0]["as_of"], evidence[-1]["closed_at"])
+
+
+def test_missing_inventory_members_are_owed_before_close_and_survive_snapshot_replay():
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    key, _ = commit_base_snapshot(history)
+    authorize_history(history)
+    generation = str(uuid4())
+
+    def observe(kind, **fields):
+        return history.commit_delta(key, delta(history.checkpoint(key) + 1, {
+            "type": "coverage.observed", "evidence": {"type": kind, "generation_id": generation, **fields},
+        }))
+
+    at = "2026-07-19T10:01:00Z"
+    observe("generation.started", as_of=at, authorization_revision="consent-1")
+    observe("inventory.ended", observed_at=at)
+    assert history.coverage(ACCOUNT_ID)["discovered_conversations"] == 1
+    history.commit_delta(key, delta(3, {"type": "chat.upsert", "chat": chat("before-close")}))
+    observe("generation.closed", closed_at=at)
+    assert history.coverage(ACCOUNT_ID)["status"] == "partial"
+    assert history.coverage(ACCOUNT_ID)["discovered_conversations"] == 2
+    for name in ("before-close", "chat-1"):
+        observe("conversation.history_started", conversation_id=name, earliest_observed_at=None, observed_at=at)
+        observe("conversation.head_reconciled", conversation_id=name, reconciled_through=at)
+    assert history.coverage(ACCOUNT_ID)["status"] == "complete"
+    commit_base_snapshot(history, stream_id=uuid4(), chats=[chat("new-snapshot")],
+                         messages=[raw_message("new-message", "new-snapshot")])
+    assert history.coverage(ACCOUNT_ID)["discovered_conversations"] == 3
+    assert history.coverage(ACCOUNT_ID)["status"] == "partial"
+    with history.database.read() as c:
+        assert tuple(c.execute("SELECT state,as_of,closed_at FROM coverage_generations").fetchone()) == ("partial", at, at)
 
 
 @pytest.mark.parametrize(
