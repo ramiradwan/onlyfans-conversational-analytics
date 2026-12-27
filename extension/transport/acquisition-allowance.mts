@@ -15,6 +15,14 @@ interface Reservation {
   checkOnly?: boolean;
   requirePageCapacity?: boolean;
 }
+// A restored account needs fresh grants and a new inventory. Keep all request
+// debits, retry delays and unreported counters across the restart.
+export function resetForRecovery(state: CatchupControl) {
+  state.recovering = true;
+  state.history_pending = false;
+  state.begin_request_id = null;
+}
+
 interface AllowanceOptions {
   outbox: { updateAcquisitionState(work: Update): Promise<CatchupControl> };
   clock?: () => number;
@@ -44,6 +52,8 @@ export class AcquisitionAllowance {
     let allowed = false;
     await this.update(state => {
       const now = this.clock();
+      if (now < (state.recovery_not_before ?? 0)) return;
+      delete state.recovery_not_before;
       const minute = Math.floor(now / 60_000);
       const day = new Date(now).toISOString().slice(0, 10);
       state.days ??= {};
@@ -51,13 +61,14 @@ export class AcquisitionAllowance {
       if (state.minute !== minute) { state.minute = minute; state.used = 0; }
       state.used ??= 0;
       const page = category !== 'identity';
+      const chargeDaily = automatic || state.recovering === true;
       const reserveHistory = automatic && state.history_pending === true
         && now - (state.history_at ?? 0) >= 300_000 ? 1 : 0;
       if ((page || requirePageCapacity) && state.used >= Math.max(0, limit - reserveHistory)) return;
-      if (automatic && daily.automatic >= this.dailyCap) return;
+      if (chargeDaily && daily.automatic >= this.dailyCap) return;
       if (checkOnly) { allowed = true; return; }
       if (page) state.used++;
-      if (automatic) daily.automatic++;
+      if (chargeDaily) daily.automatic++;
       if (category.startsWith('history_')) state.history_at = now;
       daily.requests[category]++;
       if (retry) daily.requests.retries++;

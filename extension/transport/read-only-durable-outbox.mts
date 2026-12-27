@@ -4,20 +4,21 @@ import {
   mergeChat,
   mergeMessage,
 } from './entity-merge.mts';
+import { resetForRecovery } from './acquisition-allowance.mts';
 import { inventoryChatMaterial } from './inventory-chat-normalization.mts';
 import { assertDeliveryFresh, DELIVERY_RECEIPT_SCHEMA, DELIVERY_RECEIPT_RETENTION_MS } from './delivery-acceptance-core.mts';
 import type { CoverageEvidence, RawChat, RawIngestChange } from '../protocol/read-only-validation.mts';
 import type { AgentConfigDocumentResponse } from '../protocol/types.mts';
 import type { CatchupControl, HistoryJob } from './acquisition-types.mts';
 import type {
-  ChatMaterial, CommitPageOptions, DeliveryInput, DeliveryResult, EntityEnvelope, EntityKind, IngestionMeta,
+  ChatMaterial, CommitPageOptions, DeliveryInput, DeliveryResult, EntityEnvelope, IngestionMeta,
   IngestionStorage, IngestionTransaction, Material, MessageMaterial, Origin, OutboxItem, SnapshotChunk, SnapshotManifest,
   SnapshotProgress, SnapshotRecord, TransactionGuard, ValidateAuthorization,
 } from './ingestion-types.mts';
 
 const clone = <T,>(value: T) => structuredClone(value);
 
-export const INGESTION_STATE_VERSION = 2;
+export const INGESTION_STATE_VERSION = 3;
 export const INGESTION_META_KEY = 'state';
 export const APPLIED_CONFIG_KEY = 'active';
 export const SNAPSHOT_MAX_FRAME_BYTES = 524_288;
@@ -37,11 +38,12 @@ export const INGESTION_STORES = Object.freeze({
   deliveryReceipts: 'delivery_receipts',
   snapshotManifests: 'snapshot_manifests',
   snapshotChunks: 'snapshot_chunks',
-  snapshotOverrides: 'snapshot_overrides',
+  confirmedChats: 'confirmed_chats',
+  recoveryGaps: 'recovery_gaps',
   credentials: 'credentials',
 });
 
-const SNAPSHOT_KINDS = Object.freeze(['chat', 'message', 'coverage_evidence'] as const);
+const SNAPSHOT_KINDS = Object.freeze(['chat', 'message'] as const);
 const STORE_FOR_KIND = Object.freeze({
   chat: INGESTION_STORES.chats,
   message: INGESTION_STORES.messages,
@@ -81,6 +83,7 @@ function emptyMeta(creatorAccountId: string, agentStreamId: string): IngestionMe
     account_epoch: 1,
     last_source_seq: 0,
     acknowledged_source_seq: 0,
+    recovery_floor_seq: 0,
     applied_config_revision: null,
     outbox_count: 0,
     entity_counts: { chats: 0, messages: 0, coverage_evidence: 0 },
@@ -100,6 +103,9 @@ function validateMeta(meta: IngestionMeta, creatorAccountId: string) {
     || !Number.isSafeInteger(meta.acknowledged_source_seq)
     || meta.acknowledged_source_seq < 0
     || meta.acknowledged_source_seq > meta.last_source_seq
+    || !Number.isSafeInteger(meta.recovery_floor_seq)
+    || meta.recovery_floor_seq < 0
+    || meta.recovery_floor_seq > meta.acknowledged_source_seq
     || !Number.isSafeInteger(meta.outbox_count)
     || meta.outbox_count < 0
   ) {
@@ -136,50 +142,31 @@ function evidenceKey(evidence: CoverageEvidence) {
   }
 }
 
-function snapshotOverrideKey(kind: EntityKind, id: string) {
-  return `${kind}:${id}`;
-}
-
 function snapshotChunkKey(snapshotId: string, chunkIndex: number) {
   return `${snapshotId}:${String(chunkIndex).padStart(8, '0')}`;
 }
 
-function snapshotRecord(envelope: EntityEnvelope): SnapshotRecord {
-  const material = materialFromEnvelope<Material>(envelope);
-  if (material === null) throw new Error('Snapshot record is missing');
-  if ('evidence' in material) return clone(material.evidence);
-  if (!('message_id' in material)) {
-    return material.tombstone === true
-      ? { tombstone: true, chat_id: material.chat_id }
-      : { tombstone: false, chat: material };
+function snapshotRecord(row: ChatMaterial | EntityEnvelope<MessageMaterial>, through: number): SnapshotRecord | null {
+  if ('message_id' in row) {
+    if (row.tombstone !== true || row.last_source_seq > through) return null;
+    return { tombstone: true, message_id: row.message_id, chat_id: row.chat_id };
   }
-  return material.tombstone === true
-    ? { tombstone: true, message_id: material.message_id, chat_id: material.chat_id }
-    : { tombstone: false, message: material };
+  return row.tombstone === true ? { tombstone: true, chat_id: row.chat_id } : { tombstone: false, chat: row };
 }
 
-async function preserveSnapshotOverride(
-  tx: IngestionTransaction, meta: IngestionMeta, kind: EntityKind, id: string, existing: EntityEnvelope | undefined,
-) {
-  const pending = meta.pending_snapshot;
-  if (
-    pending === null
-    || pending.state !== 'building'
-    || existing === undefined
-    || existing === null
-    || existing.last_source_seq > pending.through_seq
-  ) return;
-  const key = snapshotOverrideKey(kind, id);
-  const saved = await tx.get(INGESTION_STORES.snapshotOverrides, key);
-  if (saved === undefined) {
-    await tx.put(INGESTION_STORES.snapshotOverrides, {
-      key,
-      snapshot_id: pending.snapshot_id,
-      kind,
-      entity_id: id,
-      envelope: clone(existing),
-    });
+function requireRecoveryScan(meta: IngestionMeta) {
+  const snapshot = meta.pending_snapshot;
+  if (snapshot?.state === 'building' && snapshot.rollback_checkpoint !== undefined) {
+    throw new InvariantViolation('recovery_in_progress', 'Waiting for the restored checkpoint scan');
   }
+}
+
+async function adjustMissingCount(tx: IngestionTransaction, chatId: string, delta: number) {
+  const gap = await tx.get(INGESTION_STORES.recoveryGaps, chatId);
+  const count = (gap?.missing_count ?? 0) + delta;
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid missing message count');
+  if (count === 0 && !gap?.refused_version) await tx.delete(INGESTION_STORES.recoveryGaps, chatId);
+  else await tx.put(INGESTION_STORES.recoveryGaps, { ...gap, chat_id: chatId, missing_count: count });
 }
 
 async function applyCoverageEvidence(
@@ -194,14 +181,11 @@ async function applyCoverageEvidence(
       'evidence_conflict',
       `Coverage evidence ${key} was reused with conflicting material`,
     );
-    await preserveSnapshotOverride(tx, meta, 'coverage_evidence', key, existing);
   }
   await tx.put(INGESTION_STORES.coverageEvidence, {
     evidence_key: key,
     evidence,
-    // Keep a replaceable head in its original snapshot slot, even across a
-    // partially built chunk. The delta still carries its own new sequence.
-    last_source_seq: existing?.last_source_seq ?? sourceSeq,
+    last_source_seq: sourceSeq,
     last_origin: origin,
   });
   if (existing === undefined) meta.entity_counts.coverage_evidence += 1;
@@ -224,10 +208,21 @@ async function applyEntityChange(
     result = mergeChat(existingMaterial, entity.value);
   } else {
     if (existingMaterial && !('message_id' in existingMaterial)) throw new Error('Invalid stored message');
-    result = mergeMessage(existingMaterial, entity.value);
+    // A pending enrichment can depend on evidence the app lost in a restore.
+    // Track the first contributor to each wording, separate from the latest
+    // delivery that can prove the message exists.
+    const since = existingMaterial && !existingMaterial.tombstone
+      ? existingMaterial.evidence_since_seq ?? existing?.last_source_seq : undefined;
+    const missing = existingMaterial?.tombstone !== true && existingMaterial?.missing === true;
+    const resetObservation = missing || (since !== undefined && since <= meta.recovery_floor_seq);
+    result = await mergeMessage(existingMaterial, entity.value, tx, resetObservation);
+    if (missing) await adjustMissingCount(tx, result.value.chat_id, -1);
+    if (!resetObservation && since !== undefined && existingMaterial && !existingMaterial.tombstone
+      && !result.value.tombstone && result.value.wording_mac === existingMaterial.wording_mac) {
+      result.value.evidence_since_seq = since;
+    }
   }
   if (result.action === 'noop') return result;
-  await preserveSnapshotOverride(tx, meta, entity.kind, entity.id, existing);
   await tx.put(storeName, {
     ...clone(result.value),
     last_source_seq: sourceSeq,
@@ -242,6 +237,20 @@ async function appendChange(
   origin: Origin, eventId: string, checkId: string | null = null,
 ): Promise<OutboxItem | null> {
   const candidateSeq = meta.last_source_seq + 1;
+  if (change.type === 'coverage.observed') {
+    const evidence = change.evidence;
+    // Neither reaching the oldest visible page nor losing access to a chat
+    // proves that a missing message in the middle was recovered.
+    if (evidence.type === 'conversation.history_started'
+      || (evidence.type === 'conversation.head_reconciled' && evidence.unread_reason === 'gone')) {
+      requireRecoveryScan(meta);
+      const gap = await tx.get(INGESTION_STORES.recoveryGaps, evidence.conversation_id);
+      if (gap?.missing_count) {
+        if (evidence.type === 'conversation.history_started') return null;
+        change = { ...change, evidence: { ...evidence, unread_reason: 'refused' } };
+      }
+    }
+  }
   const merged = await applyEntityChange(tx, meta, change, candidateSeq, origin);
   if (merged.action === 'noop') return null;
   const item = {
@@ -282,9 +291,121 @@ function sameHistoryJob(left: JobIdentity, right: JobIdentity) {
 
 // A terminal page proves a boundary, not the presence of the named head.
 // The same transaction sees prior pages, the current page and known removals.
-async function requireHead(tx: IngestionTransaction, chatId: string, messageId: string) {
+async function requireHead(tx: IngestionTransaction, meta: IngestionMeta, chatId: string, messageId: string) {
   const message = await tx.get(INGESTION_STORES.messages, messageId);
-  if (message?.chat_id !== chatId) throw new InvariantViolation('missing_head', 'Listed message is missing');
+  if (message?.chat_id !== chatId || (!message.tombstone && message.last_source_seq <= meta.recovery_floor_seq)) {
+    throw new InvariantViolation('missing_head', 'Listed message is missing');
+  }
+}
+
+async function clearSnapshot(tx: IngestionTransaction, meta: IngestionMeta) {
+  if (!meta.pending_snapshot) return;
+  await tx.clear(INGESTION_STORES.snapshotChunks);
+  await tx.clear(INGESTION_STORES.snapshotManifests);
+  meta.pending_snapshot = null;
+}
+
+async function startSnapshot(
+  tx: IngestionTransaction, meta: IngestionMeta, snapshotId: string,
+  through = meta.acknowledged_source_seq, recovering = false, rollbackCheckpoint?: number,
+) {
+  const snapshot = {
+    snapshot_id: snapshotId,
+    through_seq: through,
+    ...(recovering ? { discard_coverage_through_seq: meta.last_source_seq } : {}),
+    ...(rollbackCheckpoint !== undefined ? { rollback_checkpoint: rollbackCheckpoint } : {}),
+    state: 'building' as const,
+  };
+  meta.pending_snapshot = { ...snapshot, next_expected_chunk_index: 0 };
+  const manifest: SnapshotManifest = {
+    ...snapshot,
+    scan_kind_index: 0,
+    scan_after_key: null,
+    next_chunk_index: 0,
+    chunk_count: null,
+    record_counts: { chats: 0, messages: 0, coverage_evidence: 0 },
+  };
+  await tx.put(INGESTION_STORES.snapshotManifests, manifest);
+  return manifest;
+}
+
+function validateCheckpoint(meta: IngestionMeta, committed: number) {
+  if (!Number.isSafeInteger(committed) || committed < 0 || committed > meta.last_source_seq) {
+    throw new Error('Acknowledgment exceeds the locally recorded source sequence');
+  }
+}
+
+// Advance the confirmed chat view and remove exactly the committed prefix in
+// one transaction. Each queued replacement remains independent until then.
+async function advanceCheckpoint(tx: IngestionTransaction, meta: IngestionMeta, committed: number) {
+  while (meta.acknowledged_source_seq < committed) {
+    const page = await tx.getPage(INGESTION_STORES.outbox, {
+      afterKey: meta.acknowledged_source_seq, limit: Math.min(100, committed - meta.acknowledged_source_seq),
+    });
+    if (!page.length) throw new Error('Missing committed delivery');
+    for (const { key, value } of page) {
+      if (key !== meta.acknowledged_source_seq + 1 || value.source_seq !== key) {
+        throw new Error('Noncontiguous committed delivery');
+      }
+      const entity = entityForChange(value.change);
+      if (entity.kind === 'chat') await tx.put(INGESTION_STORES.confirmedChats, entity.value);
+      await tx.delete(INGESTION_STORES.outbox, key);
+      meta.acknowledged_source_seq = key;
+      meta.outbox_count--;
+    }
+  }
+}
+
+async function acquisitionControl(tx: IngestionTransaction, meta: IngestionMeta): Promise<CatchupControl> {
+  const state = await tx.get(INGESTION_STORES.historyJobs, 'catchup:control')
+    ?? { job_id: 'catchup:control', kind: 'catchup_control', schema_version: 1, account_epoch: meta.account_epoch };
+  if (state.kind !== 'catchup_control') throw new Error('Invalid acquisition control row');
+  state.account_epoch = meta.account_epoch;
+  return state;
+}
+
+function retryDeadline(job: HistoryJob) {
+  if (job.kind === 'catchup_control') return 0;
+  const wait = job.parameter_wait?.next_attempt_at ?? 0;
+  if (job.kind === 'signing_dependency') return wait;
+  if (job.kind === 'catchup') {
+    return job.phase === 'completed' || job.phase === 'abandoned' ? 0 : Math.max(wait, job.retry_at ?? 0);
+  }
+  if (job.phase === 'complete') return 0;
+  // A closed inventory may still be waiting to retry discovery or a lookup.
+  return Math.max(wait, Date.parse(job.next_attempt_at ?? '') || 0);
+}
+
+async function resetHistory(tx: IngestionTransaction, meta: IngestionMeta) {
+  const state = await acquisitionControl(tx, meta);
+  let afterKey: string | null = null;
+  let deadline = state.recovery_not_before ?? 0;
+  while (true) {
+    const page: { key: string; value: HistoryJob }[] = await tx.getPage(
+      INGESTION_STORES.historyJobs, { afterKey, limit: 100 },
+    );
+    for (const { value } of page) {
+      if (value.account_epoch !== meta.account_epoch) continue;
+      deadline = Math.max(deadline, retryDeadline(value));
+      if (value.kind === 'conversation' && value.refused_version) {
+        const chat_id = value.conversation_id;
+        const gap = await tx.get(INGESTION_STORES.recoveryGaps, chat_id);
+        await tx.put(INGESTION_STORES.recoveryGaps, {
+          chat_id, missing_count: gap?.missing_count ?? 0, refused_version: value.refused_version,
+        });
+      }
+    }
+    if (page.length < 100) break;
+    afterKey = last(page).key;
+  }
+  if (deadline > 0) state.recovery_not_before = deadline;
+  meta.account_epoch++;
+  state.account_epoch = meta.account_epoch;
+  resetForRecovery(state);
+  await tx.clear(INGESTION_STORES.historyJobs);
+  await tx.put(INGESTION_STORES.historyJobs, state);
+  await tx.clear(INGESTION_STORES.coverageEvidence);
+  meta.entity_counts.coverage_evidence = 0;
 }
 
 export interface OutboxOptions {
@@ -293,13 +414,13 @@ export interface OutboxOptions {
   idFactory?: () => string;
 }
 
-/** Account-partitioned durable truth/outbox and bounded snapshot builder. */
+/** Pending deliveries, comparison records and confirmed baselines for one account. */
 export class DurableIngestOutbox {
   readonly creatorAccountId: string;
   readonly storage: IngestionStorage;
   readonly idFactory: () => string;
   meta: IngestionMeta | null = null;
-  private initializing: Promise<Omit<IngestionMeta, 'version'>> | null = null;
+  private initializing: Promise<Omit<IngestionMeta, 'version' | 'recovery_floor_seq'>> | null = null;
   private writeChain = Promise.resolve();
   protected invalidated = false;
 
@@ -401,8 +522,8 @@ export class DurableIngestOutbox {
       assertCurrent();
       const committed = await this.storage.runTransaction('readwrite', [
         INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.chats,
-        INGESTION_STORES.messages, INGESTION_STORES.historyJobs, INGESTION_STORES.coverageEvidence,
-        INGESTION_STORES.snapshotOverrides, INGESTION_STORES.deliveryReceipts,
+        INGESTION_STORES.messages, INGESTION_STORES.recoveryGaps, INGESTION_STORES.historyJobs, INGESTION_STORES.coverageEvidence,
+        INGESTION_STORES.deliveryReceipts,
       ], async (tx) => {
         assertCurrent();
         const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
@@ -448,9 +569,8 @@ export class DurableIngestOutbox {
           INGESTION_STORES.meta,
           INGESTION_STORES.outbox,
           INGESTION_STORES.chats,
-          INGESTION_STORES.messages, INGESTION_STORES.historyJobs,
+          INGESTION_STORES.messages, INGESTION_STORES.recoveryGaps, INGESTION_STORES.historyJobs,
           INGESTION_STORES.coverageEvidence,
-          INGESTION_STORES.snapshotOverrides,
         ],
         async (tx) => {
           const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
@@ -481,9 +601,8 @@ export class DurableIngestOutbox {
           INGESTION_STORES.meta,
           INGESTION_STORES.outbox,
           INGESTION_STORES.chats,
-          INGESTION_STORES.messages, INGESTION_STORES.historyJobs,
+          INGESTION_STORES.messages, INGESTION_STORES.recoveryGaps, INGESTION_STORES.historyJobs,
           INGESTION_STORES.coverageEvidence,
-          INGESTION_STORES.snapshotOverrides,
         ],
         async (tx) => {
           const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
@@ -510,12 +629,8 @@ export class DurableIngestOutbox {
       [INGESTION_STORES.meta, INGESTION_STORES.historyJobs], async tx => {
         const meta = await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY);
         if (!meta) throw new Error('Stored account-partitioned Agent state is missing');
-        const state: HistoryJob = await tx.get(INGESTION_STORES.historyJobs, 'catchup:control')
-          ?? { job_id: 'catchup:control', kind: 'catchup_control', schema_version: 1,
-            account_epoch: meta.account_epoch };
+        const state = await acquisitionControl(tx, meta);
         if (this.invalidated) throw new Error('Account epoch changed');
-        if (state.kind !== 'catchup_control') throw new Error('Invalid acquisition control row');
-        state.account_epoch = meta.account_epoch;
         await work(state);
         await tx.put(INGESTION_STORES.historyJobs, state);
         return clone(state);
@@ -742,14 +857,15 @@ export class DurableIngestOutbox {
           INGESTION_STORES.outbox,
           INGESTION_STORES.chats,
           INGESTION_STORES.messages,
+          INGESTION_STORES.recoveryGaps,
           INGESTION_STORES.coverageEvidence,
           INGESTION_STORES.historyJobs,
-          INGESTION_STORES.snapshotOverrides,
         ],
         async (tx) => {
           if (validateAuthorization !== null) await validateAuthorization();
           const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
           if (meta.account_epoch !== expectedAccountEpoch) throw new Error('Account epoch changed');
+          requireRecoveryScan(meta);
           const job = await tx.get(INGESTION_STORES.historyJobs, jobId);
           if (job === undefined || job.lease_token !== expectedLeaseToken) {
             throw new Error('History job lease is stale');
@@ -767,12 +883,12 @@ export class DurableIngestOutbox {
           }
           const materialSequence = meta.last_source_seq;
           if (job.kind === 'conversation' && 'phase' in jobPatch && jobPatch.phase === 'complete') {
-            for (const id of job.required_heads ?? []) await requireHead(tx, job.conversation_id, id);
+            for (const id of job.required_heads ?? []) await requireHead(tx, meta, job.conversation_id, id);
           }
           for (const rawEvidence of evidence) {
             const itemEvidence = typeof rawEvidence === 'function' ? rawEvidence(materialSequence, job) : rawEvidence;
             if (itemEvidence.type === 'check.chat_reconciled' && itemEvidence.target_head.message_id) {
-              await requireHead(tx, itemEvidence.chat_id, itemEvidence.target_head.message_id);
+              await requireHead(tx, meta, itemEvidence.chat_id, itemEvidence.target_head.message_id);
             }
             const item = await appendChange(
               tx,
@@ -822,13 +938,31 @@ export class DurableIngestOutbox {
             updated_at: new Date().toISOString(),
           });
           await tx.put(INGESTION_STORES.historyJobs, nextJob);
+          if (nextJob.kind === 'inventory' && nextJob.phase === 'closed' && nextJob.boundary === 'inventory_end') {
+            const control = await tx.get(INGESTION_STORES.historyJobs, 'catchup:control');
+            if (control?.kind === 'catchup_control' && control.recovering) {
+              delete control.recovering;
+              await tx.put(INGESTION_STORES.historyJobs, control);
+            }
+          }
           for (const spawned of spawnJobs) {
             if (spawned.account_epoch !== meta.account_epoch) {
               throw new Error('Spawned history job account epoch is stale');
             }
             const existingSpawn = await tx.get(INGESTION_STORES.historyJobs, spawned.job_id);
             if (existingSpawn === undefined) {
-              await tx.put(INGESTION_STORES.historyJobs, clone(spawned));
+              const next = clone(spawned);
+              if (next.kind === 'conversation' && meta.account_epoch > 1) {
+                const gap = await tx.get(INGESTION_STORES.recoveryGaps, next.conversation_id);
+                if (gap?.refused_version) {
+                  next.phase = 'failed';
+                  next.refused_version = gap.refused_version;
+                  delete gap.refused_version;
+                  if (gap.missing_count) await tx.put(INGESTION_STORES.recoveryGaps, gap);
+                  else await tx.delete(INGESTION_STORES.recoveryGaps, gap.chat_id);
+                }
+              }
+              await tx.put(INGESTION_STORES.historyJobs, next);
             } else if (!sameHistoryJob(existingSpawn, spawned)) {
               throw new InvariantViolation(
                 'history_job_conflict',
@@ -854,70 +988,100 @@ export class DurableIngestOutbox {
     });
   }
 
-  async createSnapshot(snapshotId = this.idFactory()) {
-    await this.initialize();
+  /** Reconcile an authoritative checkpoint before allowing any more deltas. */
+  async reconcileCheckpoint(
+    committed: number,
+    { snapshotRequired = false, stagedId = null, refusedCoverage = false, advertised }: {
+      snapshotRequired?: boolean; stagedId?: string | null; refusedCoverage?: boolean; advertised?: number;
+    } = {},
+    controls: TransactionGuard = {},
+  ) {
     return this.queueMutation(async () => {
-      const result = await this.storage.runTransaction(
-        'readwrite',
-        [
-          INGESTION_STORES.meta,
-          INGESTION_STORES.snapshotManifests,
-          INGESTION_STORES.snapshotChunks,
-          INGESTION_STORES.snapshotOverrides,
-        ],
-        async (tx) => {
-          const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
-          if (meta.pending_snapshot !== null) {
-            const existing = await tx.get(
-              INGESTION_STORES.snapshotManifests,
-              meta.pending_snapshot.snapshot_id,
-            );
-            if (existing === undefined) throw new Error('Pending snapshot manifest is missing');
-            return { manifest: existing, meta };
+      const result = await this.storage.runTransaction('readwrite', [
+        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.confirmedChats,
+        INGESTION_STORES.historyJobs, INGESTION_STORES.coverageEvidence, INGESTION_STORES.recoveryGaps,
+        INGESTION_STORES.snapshotManifests, INGESTION_STORES.snapshotChunks,
+      ], async tx => {
+        controls.assertCurrent?.();
+        const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
+        validateCheckpoint(meta, committed);
+        // An old socket can close after its acknowledgement transaction commits
+        // but before its caller updates the identity used to send the next hello.
+        if (advertised !== undefined && advertised !== meta.acknowledged_source_seq) {
+          return { meta, rebind: true };
+        }
+        const rollback = committed < meta.acknowledged_source_seq;
+        await advanceCheckpoint(tx, meta, committed);
+        const pending = meta.pending_snapshot;
+        const resumeRefusal = !rollback && pending?.snapshot_id === stagedId && pending.through_seq === committed + 1;
+        const refusal = refusedCoverage || resumeRefusal;
+        if (refusal) {
+          const refused = await tx.get(INGESTION_STORES.outbox, committed + 1);
+          if (rollback || refused?.change.type !== 'coverage.observed') {
+            throw new Error('Expected the next pending event to be refused coverage');
           }
-          await tx.clear(INGESTION_STORES.snapshotChunks);
-          await tx.clear(INGESTION_STORES.snapshotOverrides);
-          const manifest: SnapshotManifest = {
-            snapshot_id: snapshotId,
-            through_seq: meta.last_source_seq,
-            state: 'building',
-            scan_kind_index: 0,
-            scan_after_key: null,
-            next_chunk_index: 0,
-            chunk_count: null,
-            record_counts: { chats: 0, messages: 0, coverage_evidence: 0 },
-          };
-          meta.pending_snapshot = {
-            snapshot_id: snapshotId,
-            through_seq: manifest.through_seq,
-            state: 'building',
-            next_expected_chunk_index: 0,
-          };
-          await tx.put(INGESTION_STORES.snapshotManifests, manifest);
-          await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
-          if (this.invalidated) throw new Error('Account partition was invalidated');
+        }
+        const through = meta.acknowledged_source_seq + (refusal ? 1 : 0);
+        const repair = rollback || refusal;
+        const required = snapshotRequired || stagedId !== null || repair;
+        // A vanished refusal upload must be proved again by replaying the
+        // original delta. Only a matching stage can resume that exception.
+        if (!required || pending?.through_seq !== through
+          || pending.rollback_checkpoint !== (rollback ? committed : undefined)
+          || repair !== (pending.discard_coverage_through_seq !== undefined)) {
+          await clearSnapshot(tx, meta);
+        }
+        if (required && !meta.pending_snapshot) {
+          if (rollback) meta.recovery_floor_seq = meta.acknowledged_source_seq;
+          if (repair) await resetHistory(tx, meta);
+          await startSnapshot(tx, meta, this.idFactory(), through, repair, rollback ? committed : undefined);
+        }
+        await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
+        if (this.invalidated) throw new Error('Account partition was invalidated');
+        controls.assertCurrent?.();
+        return { meta, rebind: false };
+      }, controls);
+      this.meta = clone(result.meta);
+      return { ...this.identityState(), rebind: result.rebind };
+    });
+  }
+
+  async createSnapshot(snapshotId = this.idFactory(), controls: TransactionGuard = {}) {
+    return this.queueMutation(async () => {
+      const result = await this.storage.runTransaction('readwrite', [
+        INGESTION_STORES.meta, INGESTION_STORES.snapshotManifests,
+      ], async tx => {
+        controls.assertCurrent?.();
+        const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
+        if (meta.pending_snapshot) {
+          const manifest = await tx.get(INGESTION_STORES.snapshotManifests, meta.pending_snapshot.snapshot_id);
+          if (!manifest) throw new Error('Pending snapshot manifest is missing');
           return { manifest, meta };
-        },
-      );
+        }
+        const manifest = await startSnapshot(tx, meta, snapshotId);
+        await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
+        if (this.invalidated) throw new Error('Account partition was invalidated');
+        return { manifest, meta };
+      }, controls);
       this.meta = clone(result.meta);
       return clone(result.manifest);
     });
   }
 
-  async buildNextSnapshotChunk() {
+  async buildNextSnapshotChunk(controls: TransactionGuard = {}) {
     return this.queueMutation(async () => {
       const result = await this.storage.runTransaction(
         'readwrite',
         [
           INGESTION_STORES.meta,
-          INGESTION_STORES.chats,
+          INGESTION_STORES.confirmedChats,
           INGESTION_STORES.messages,
-          INGESTION_STORES.coverageEvidence,
+          INGESTION_STORES.recoveryGaps,
           INGESTION_STORES.snapshotManifests,
           INGESTION_STORES.snapshotChunks,
-          INGESTION_STORES.snapshotOverrides,
         ],
         async (tx) => {
+          controls.assertCurrent?.();
           const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
           if (meta.pending_snapshot === null) throw new Error('No pending snapshot');
           const manifest = await tx.get(
@@ -929,37 +1093,28 @@ export class DurableIngestOutbox {
 
           const kind = SNAPSHOT_KINDS[manifest.scan_kind_index];
           if (kind === undefined) throw new Error('Invalid snapshot scan position');
-          const page = kind === 'coverage_evidence'
-            ? await tx.getPageFromIndex(
-                STORE_FOR_KIND[kind],
-                COVERAGE_SOURCE_SEQUENCE_INDEX,
-                {
-                  afterIndexKey: typeof manifest.scan_after_key === 'number' ? manifest.scan_after_key : null,
-                  limit: SNAPSHOT_MAX_RECORDS,
-                },
-              )
-            : await tx.getPage(STORE_FOR_KIND[kind], {
-                afterKey: typeof manifest.scan_after_key === 'string' ? manifest.scan_after_key : null,
-                limit: SNAPSHOT_MAX_RECORDS,
-              });
+          const store = kind === 'chat' ? INGESTION_STORES.confirmedChats : INGESTION_STORES.messages;
+          const page = await tx.getPage(store, {
+            afterKey: manifest.scan_after_key, limit: SNAPSHOT_MAX_RECORDS,
+          });
           const records: SnapshotRecord[] = [];
+          const missingByChat = new Map<string, number>();
           let consumedKey = manifest.scan_after_key;
           for (const row of page) {
-            const override = await tx.get(
-              INGESTION_STORES.snapshotOverrides,
-              snapshotOverrideKey(kind, row.key),
-            );
-            const scanKey = 'indexKey' in row ? row.indexKey : row.key;
-            const envelope = override?.snapshot_id === manifest.snapshot_id
-              ? override.envelope
-              : row.value.last_source_seq <= manifest.through_seq
-                ? row.value
-                : null;
-            if (envelope === null) {
-              consumedKey = scanKey;
+            const record = snapshotRecord(row.value, manifest.through_seq);
+            if (!record) {
+              // Mark each live receipt only once, even on overlapping restores.
+              // A newer pending delta already carries the wording for replay.
+              const receipt = row.value;
+              if (manifest.rollback_checkpoint !== undefined && 'message_id' in receipt && !receipt.tombstone
+                && !receipt.missing && receipt.last_source_seq > manifest.rollback_checkpoint
+                && receipt.last_source_seq <= manifest.through_seq) {
+                await tx.put(INGESTION_STORES.messages, { ...receipt, missing: true });
+                missingByChat.set(receipt.chat_id, (missingByChat.get(receipt.chat_id) ?? 0) + 1);
+              }
+              consumedKey = row.key;
               continue;
             }
-            const record = snapshotRecord(envelope);
             if (encodedBytes(record) > SNAPSHOT_MAX_RECORD_BYTES) {
               throw new InvariantViolation(
                 'snapshot_record_oversize',
@@ -971,9 +1126,10 @@ export class DurableIngestOutbox {
               break;
             }
             records.push(record);
-            consumedKey = scanKey;
+            consumedKey = row.key;
           }
 
+          for (const [chatId, count] of missingByChat) await adjustMissingCount(tx, chatId, count);
           let chunk: SnapshotChunk | null = null;
           if (records.length > 0) {
             chunk = {
@@ -989,7 +1145,7 @@ export class DurableIngestOutbox {
           }
           manifest.scan_after_key = consumedKey;
           const end = page.at(-1);
-          const consumedWholePage = end === undefined || consumedKey === ('indexKey' in end ? end.indexKey : end.key);
+          const consumedWholePage = end === undefined || consumedKey === end.key;
           if (consumedWholePage && page.length < SNAPSHOT_MAX_RECORDS) {
             manifest.scan_kind_index += 1;
             manifest.scan_after_key = null;
@@ -998,28 +1154,28 @@ export class DurableIngestOutbox {
             manifest.state = 'ready';
             manifest.chunk_count = manifest.next_chunk_index;
             meta.pending_snapshot.state = 'ready';
-            await tx.clear(INGESTION_STORES.snapshotOverrides);
           }
           if (this.invalidated) throw new Error('Account partition was invalidated');
           await tx.put(INGESTION_STORES.snapshotManifests, manifest);
           await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
           return { manifest, chunk, meta };
         },
+        controls,
       );
       this.meta = clone(result.meta);
       return { manifest: clone(result.manifest), chunk: clone(result.chunk) };
     });
   }
 
-  async prepareSnapshot(snapshotId = this.idFactory()) {
-    let manifest = await this.createSnapshot(snapshotId);
+  async prepareSnapshot(snapshotId = this.idFactory(), controls: TransactionGuard = {}) {
+    let manifest = await this.createSnapshot(snapshotId, controls);
     while (manifest.state !== 'ready') {
-      ({ manifest } = await this.buildNextSnapshotChunk());
+      ({ manifest } = await this.buildNextSnapshotChunk(controls));
     }
     return manifest;
   }
 
-  async snapshotBeginFrame() {
+  async snapshotBeginFrame(replaces: string | null = null) {
     await this.initialize();
     const manifest = await this.currentSnapshotManifest();
     if (manifest?.state !== 'ready' || manifest.chunk_count === null) throw new Error('Snapshot chunks are not finalized');
@@ -1027,6 +1183,9 @@ export class DurableIngestOutbox {
       frame_kind: 'begin' as const,
       snapshot_id: manifest.snapshot_id,
       through_seq: manifest.through_seq,
+      ...(replaces !== null ? { replaces_snapshot_id: replaces } : {}),
+      ...(manifest.discard_coverage_through_seq !== undefined
+        ? { discard_coverage_through_seq: manifest.discard_coverage_through_seq } : {}),
       chunk_count: manifest.chunk_count,
       record_counts: clone(manifest.record_counts),
       max_frame_bytes: SNAPSHOT_MAX_FRAME_BYTES,
@@ -1085,75 +1244,43 @@ export class DurableIngestOutbox {
     controls: TransactionGuard = {},
   ) {
     return this.queueMutation(async () => {
-      const result = await this.storage.runTransaction(
-        'readwrite',
-        [
-          INGESTION_STORES.meta,
-          INGESTION_STORES.outbox,
-          INGESTION_STORES.snapshotManifests,
-          INGESTION_STORES.snapshotChunks,
-          INGESTION_STORES.snapshotOverrides,
-        ],
-        async (tx) => {
-          const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
-          if (!Number.isSafeInteger(committedSourceSeq) || committedSourceSeq > meta.last_source_seq) {
-            throw new Error('Acknowledgment exceeds the locally recorded source sequence');
+      const meta = await this.storage.runTransaction('readwrite', [
+        INGESTION_STORES.meta, INGESTION_STORES.outbox, INGESTION_STORES.confirmedChats,
+        INGESTION_STORES.snapshotManifests, INGESTION_STORES.snapshotChunks,
+      ], async tx => {
+        const state = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
+        validateCheckpoint(state, committedSourceSeq);
+        if (snapshotProgress !== null) {
+          if (snapshotId !== snapshotProgress.snapshot_id || state.pending_snapshot?.snapshot_id !== snapshotId) {
+            throw new Error('Snapshot acknowledgement identity does not match');
           }
-          let snapshotAcknowledged = false;
-          if (snapshotProgress !== null) {
-            if (
-              snapshotId !== snapshotProgress.snapshot_id
-              || meta.pending_snapshot?.snapshot_id !== snapshotProgress.snapshot_id
-            ) throw new Error('Snapshot acknowledgement identity does not match');
-            meta.pending_snapshot.next_expected_chunk_index =
-              snapshotProgress.next_expected_chunk_index;
-            if (snapshotProgress.committed) {
-              const manifest = await tx.get(
-                INGESTION_STORES.snapshotManifests,
-                snapshotProgress.snapshot_id,
-              );
-              if (manifest?.state !== 'ready' || manifest.chunk_count === null || committedSourceSeq < manifest.through_seq) {
-                throw new Error('Snapshot commit acknowledgement does not cover the manifest');
-              }
-              for (let index = 0; index < manifest.chunk_count; index += 1) {
-                await tx.delete(
-                  INGESTION_STORES.snapshotChunks,
-                  snapshotChunkKey(manifest.snapshot_id, index),
-                );
-              }
-              await tx.delete(INGESTION_STORES.snapshotManifests, manifest.snapshot_id);
-              await tx.clear(INGESTION_STORES.snapshotOverrides);
-              meta.pending_snapshot = null;
-              snapshotAcknowledged = true;
+          const manifest = await tx.get(INGESTION_STORES.snapshotManifests, snapshotId);
+          const next = snapshotProgress.next_expected_chunk_index;
+          if (manifest?.state !== 'ready' || manifest.chunk_count === null || !Number.isSafeInteger(next)
+            || next < 0 || next > manifest.chunk_count) throw new Error('Invalid snapshot progress');
+          state.pending_snapshot.next_expected_chunk_index = next;
+          if (snapshotProgress.committed) {
+            if (committedSourceSeq !== manifest.through_seq) {
+              throw new Error('Snapshot commit acknowledgement does not cover the manifest');
             }
+            await clearSnapshot(tx, state);
+            await advanceCheckpoint(tx, state, committedSourceSeq);
           }
-
-          const newCheckpoint = Math.max(meta.acknowledged_source_seq, committedSourceSeq);
-          if (snapshotProgress === null || snapshotProgress.committed) {
-            let after: number | null = null;
-            while (true) {
-              const page: { key: number; value: OutboxItem }[] = await tx.getPage(
-                INGESTION_STORES.outbox, { afterKey: after, limit: 100 },
-              );
-              const removable = page.filter(({ key }) => key <= newCheckpoint);
-              for (const row of removable) await tx.delete(INGESTION_STORES.outbox, row.key);
-              meta.outbox_count -= removable.length;
-              if (page.length < 100 || last(page).key > newCheckpoint) break;
-              after = last(page).key;
-            }
-            meta.acknowledged_source_seq = newCheckpoint;
+        } else {
+          if (snapshotId !== null || state.pending_snapshot && committedSourceSeq > state.acknowledged_source_seq) {
+            throw new Error('Expected a snapshot commit acknowledgement');
           }
-          await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
-          if (this.invalidated) throw new Error('Account partition was invalidated');
-          return { meta, snapshotAcknowledged, committedSourceSeq: meta.acknowledged_source_seq };
-        },
-        controls,
-      );
-      controls.assertCurrent?.();
-      this.meta = clone(result.meta);
+          await advanceCheckpoint(tx, state, committedSourceSeq);
+        }
+        await tx.put(INGESTION_STORES.meta, state, INGESTION_META_KEY);
+        if (this.invalidated) throw new Error('Account partition was invalidated');
+        controls.assertCurrent?.();
+        return state;
+      }, controls);
+      this.meta = clone(meta);
       return {
-        snapshotAcknowledged: result.snapshotAcknowledged,
-        committedSourceSeq: result.committedSourceSeq,
+        snapshotAcknowledged: snapshotProgress?.committed === true,
+        committedSourceSeq: meta.acknowledged_source_seq,
       };
     });
   }

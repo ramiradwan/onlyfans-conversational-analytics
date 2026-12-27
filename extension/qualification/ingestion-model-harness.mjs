@@ -13,7 +13,7 @@ const { version: extensionVersion } = JSON.parse(await readFile(new URL('../mani
 const KEY = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 const stores = [INGESTION_STORES.outbox, INGESTION_STORES.chats, INGESTION_STORES.messages,
   INGESTION_STORES.coverageEvidence, INGESTION_STORES.snapshotManifests,
-  INGESTION_STORES.snapshotChunks, INGESTION_STORES.snapshotOverrides];
+  INGESTION_STORES.snapshotChunks, INGESTION_STORES.confirmedChats];
 const indexedDb = new FakeIndexedDb();
 let serial = 0;
 const id = () => `70000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`;
@@ -109,7 +109,7 @@ async function state() {
   return { identity: outbox.identityState(), outbox: values[INGESTION_STORES.outbox].sort((a,b) => a.source_seq-b.source_seq),
     chats: values[INGESTION_STORES.chats], messages: values[INGESTION_STORES.messages],
     coverage: values[INGESTION_STORES.coverageEvidence], manifests: values[INGESTION_STORES.snapshotManifests],
-    chunks: values[INGESTION_STORES.snapshotChunks], overrides: values[INGESTION_STORES.snapshotOverrides], transport: structuredClone(transport) };
+    chunks: values[INGESTION_STORES.snapshotChunks], confirmed_chats: values[INGESTION_STORES.confirmedChats], transport: structuredClone(transport) };
 }
 async function run(command) {
   switch (command.operation) {
@@ -126,17 +126,20 @@ async function run(command) {
     case 'ack': {
       if (!client?.session) return await outbox.acknowledge(command.committed_source_seq, command.snapshot_id ?? null, command.snapshot_progress ?? null);
       const pendingBefore=outbox.identityState().pending_snapshot;
-      await client.receive({
-        type: 'ingest.ack', protocol_version: '2', message_id: id(),
-        payload: {
-          connection_id: client.session.connection_id, creator_account_id: ACCOUNT,
-          agent_stream_id: outbox.identityState().agent_stream_id,
-          snapshot_id: command.snapshot_id ?? null,
-          committed_source_seq: command.committed_source_seq,
-          snapshot_progress: command.snapshot_progress ?? null,
-        },
-      }, 'ACK');
-      transport = { ...transport, ...observedTransport(transport.fence) };
+      try {
+        await client.receive({
+          type: 'ingest.ack', protocol_version: '2', message_id: id(),
+          payload: {
+            connection_id: client.session.connection_id, creator_account_id: ACCOUNT,
+            agent_stream_id: outbox.identityState().agent_stream_id,
+            snapshot_id: command.snapshot_id ?? null,
+            committed_source_seq: command.committed_source_seq,
+            snapshot_progress: command.snapshot_progress ?? null,
+          },
+        }, 'ACK');
+      } finally {
+        transport = { ...transport, ...observedTransport(transport.fence) };
+      }
       return { committedSourceSeq:outbox.identityState().acknowledged_source_seq,
         snapshotAcknowledged:Boolean(command.snapshot_progress?.committed && pendingBefore?.snapshot_id === command.snapshot_id && outbox.identityState().pending_snapshot === null) };
     }
@@ -158,7 +161,7 @@ async function run(command) {
           expected_next_source_seq: outbox.identityState().acknowledged_source_seq + 1,
           pending_snapshot_id: command.pending_snapshot_id ?? null,
           next_expected_chunk_index: command.next_expected_chunk_index ?? 0,
-          snapshot: { include_chats: true, include_messages: true, include_coverage_evidence: true, max_frame_bytes: 524288, max_records_per_chunk: 100 },
+          snapshot: { include_chats: true, include_messages: true, include_coverage_evidence: false, max_frame_bytes: 524288, max_records_per_chunk: 100 },
         },
       }, 'sync.required');
       transport = { ...transport, ...observedTransport(transport.fence) };

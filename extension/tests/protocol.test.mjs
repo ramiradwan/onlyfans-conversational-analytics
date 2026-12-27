@@ -61,6 +61,24 @@ test('all 17 Agent-relevant operation fixtures pass dependency-free validation',
   }
 });
 
+test('a recovery baseline must exclude stale proof and cover its whole gap', () => {
+  const frame = readJson(`${fixtureRoot}/ingest.snapshot.json`);
+  const begin = frame.payload;
+  begin.through_seq = 100;
+  begin.record_counts.coverage_evidence = 1;
+  begin.discard_coverage_through_seq = begin.through_seq + 1;
+  assert.equal(isAgentToBrainMessage(frame), false);
+  begin.record_counts.coverage_evidence = 0;
+  begin.chunk_count = 2;
+  begin.replaces_snapshot_id = crypto.randomUUID();
+  assert.equal(isAgentToBrainMessage(frame), true);
+  begin.discard_coverage_through_seq = begin.through_seq - 1;
+  assert.equal(isAgentToBrainMessage(frame), false);
+  begin.discard_coverage_through_seq = begin.through_seq;
+  begin.replaces_snapshot_id = begin.snapshot_id;
+  assert.equal(isAgentToBrainMessage(frame), false);
+});
+
 test('all invalid fixtures are rejected by the Agent protocol surface', () => {
   const invalidRoot = `${fixtureRoot}/invalid`;
   const fixtures = readdirSync(invalidRoot).filter((name) => name.endsWith('.json'));

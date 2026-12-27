@@ -68,9 +68,12 @@ function render(model: SurfaceModel) {
   const forgettable = model.pairing.state === 'paired' && model.connectionRecovery === 'idle' && status.capture_control_owner === 'offline';
   show('forget-companion', forgettable);
   element('forget-companion').closest('.settings-row')?.classList.toggle('reserved-empty', !forgettable);
-  text('pending-count', new Intl.NumberFormat().format(status.delivery?.pending_entries ?? 0));
+  const incompatible = status.delivery?.startup_error_code === 'incompatible_ingestion_storage';
+  text('pending-count', incompatible ? 'Unknown' : new Intl.NumberFormat().format(status.delivery?.pending_entries ?? 0));
   const drops = Object.values(status.delivery?.capture_drop_counts ?? {}).reduce((sum, count) => sum + (Number.isSafeInteger(count) ? count : 0), 0);
-  text('capture-health', status.delivery?.startup_error_code ? 'Full analytics could not start. Open the desktop app.'
+  element('capture-health').classList.toggle('storage-warning', incompatible);
+  text('capture-health', incompatible ? 'This version can’t read older test data. It’s still saved here. Use a new browser profile.'
+    : status.delivery?.startup_error_code ? 'Full analytics could not start. Open the desktop app.'
     : drops ? `${new Intl.NumberFormat().format(drops)} updates could not be recorded.` : 'No capture issues reported.');
   text('history-health', status.delivery?.history_error_code === 'operator_paused' ? 'Message history is paused.'
     : status.delivery?.browser_tab_sleeping

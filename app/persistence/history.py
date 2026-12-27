@@ -341,20 +341,86 @@ class HistoryRepository:
             (*key.sql(), sequence, now),
         )
 
-    def begin_snapshot(self, key: StreamKey, payload: Any) -> IngestResult:
-        self._require_stream_identity(key, payload)
-        now = _iso(utc_now())
-        fingerprint = _hash(
-            {
-                "through_seq": payload.through_seq,
-                "chunk_count": payload.chunk_count,
-                "record_counts": payload.record_counts.model_dump(mode="json"),
-                "max_frame_bytes": payload.max_frame_bytes,
-            }
+    @staticmethod
+    def _latest_recovery(connection, key):
+        # Older backup catalogs can still be opened for projection and upgrade.
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 43:
+            return None
+        return connection.execute(
+            """SELECT through_seq,reason,snapshot_id,discard_coverage_through_seq
+                 FROM ingest_recovery
+                WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
+                ORDER BY through_seq DESC LIMIT 1""", key.sql(),
+        ).fetchone()
+
+    def _invalidate_reading(self, connection, account, now):
+        connection.execute(
+            """UPDATE coverage_generations SET state='superseded',reason_code='conversation_evidence_missing'
+                WHERE creator_account_id=? AND generation_id IN (
+                    SELECT active_generation_id FROM account_coverage_heads WHERE creator_account_id=?)""",
+            (account, account),
         )
+        connection.execute(
+            """UPDATE account_coverage_heads SET active_generation_id=NULL,last_complete_generation_id=NULL,
+                      coverage_revision=coverage_revision+1,updated_at=? WHERE creator_account_id=?""",
+            (now, account),
+        )
+        self.catchup.reading_changed(connection, account, now)
+
+    def require_recovery(self, key: StreamKey, through: int, reason: Literal["rollback", "refused_coverage"]) -> bool:
+        """Withdraw proof before requesting a repair, even if the agent never replies."""
+        now = _iso(utc_now())
+        with self.database.transaction() as connection:
+            checkpoint = self._current_checkpoint(connection, key) or 0
+            if through <= checkpoint:
+                return False
+            if reason == "refused_coverage" and through != checkpoint + 1:
+                raise InvariantViolation("only the next coverage event can be refused")
+            self._ensure_stream(connection, key, now)
+            inserted = connection.execute(
+                """INSERT INTO ingest_recovery(creator_account_id,agent_installation_id,agent_stream_id,
+                          first_seq,through_seq,reason) VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(creator_account_id,agent_installation_id,agent_stream_id,through_seq)
+                   DO UPDATE SET first_seq=excluded.first_seq,reason=excluded.reason,snapshot_id=NULL,
+                                 discard_coverage_through_seq=NULL
+                   WHERE excluded.reason='rollback' AND (reason<>'rollback' OR first_seq<>excluded.first_seq)""",
+                (*key.sql(), checkpoint + 1, through, reason),
+            )
+            if not inserted.rowcount:
+                return False
+            account = key.creator_account_id
+            self._invalidate_reading(connection, account, now)
+            revision = self._canonical_revision(connection, account, now)
+            connection.execute(
+                """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,created_at)
+                   VALUES (?,?,'coverage',?)""", (account, revision, now),
+            )
+            return True
+
+    @staticmethod
+    def _require_staged_position(recovery, checkpoint, snapshot_id, through, *, agent_baseline):
+        """A lease can resume staged work only at its authorized delivery position."""
+        if recovery and recovery["through_seq"] > checkpoint:
+            expected = checkpoint if recovery["discard_coverage_through_seq"] is None else recovery["through_seq"]
+            if recovery["snapshot_id"] != str(snapshot_id) or expected != through:
+                raise InvariantViolation("snapshot does not match the outstanding repair")
+        elif agent_baseline and through != checkpoint:
+            raise InvariantViolation("an ordinary baseline must use the committed checkpoint")
+
+    def begin_snapshot(self, key: StreamKey, payload: Any, *, agent_baseline: bool = False) -> IngestResult:
+        self._require_stream_identity(key, payload)
+        if agent_baseline and payload.record_counts.coverage_evidence:
+            raise InvariantViolation("delivery baselines cannot supply coverage evidence")
+        now = _iso(utc_now())
+        fingerprint = _hash(payload.model_dump(
+            mode="json", exclude_none=True,
+            include={"through_seq", "chunk_count", "record_counts", "max_frame_bytes",
+                     "replaces_snapshot_id", "discard_coverage_through_seq"},
+        ))
         with self.database.transaction() as connection:
             self._ensure_stream(connection, key, now)
             starting_checkpoint = self._current_checkpoint(connection, key)
+            checkpoint = starting_checkpoint or 0
             existing = connection.execute(
                 """SELECT begin_fingerprint,next_chunk_index,state,through_seq FROM snapshot_uploads
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
@@ -368,8 +434,11 @@ class HistoryRepository:
                         snapshot_id=payload.snapshot_id, code="chunk_conflict",
                         detail="snapshot begin was reused with different metadata",
                     )
+                if existing[2] == "staging" and agent_baseline:
+                    self._require_staged_position(self._latest_recovery(connection, key), checkpoint,
+                                                  payload.snapshot_id, existing[3], agent_baseline=True)
                 return IngestResult(
-                    "duplicate", self._current_checkpoint(connection, key) or 0,
+                    "duplicate", checkpoint,
                     snapshot_id=payload.snapshot_id,
                     next_expected_chunk_index=int(existing[1]),
                     snapshot_committed=existing[2] == "committed",
@@ -380,11 +449,41 @@ class HistoryRepository:
                      AND state='staging' LIMIT 1""",
                 key.sql(),
             ).fetchone()
-            if pending is not None:
+            if pending is None and payload.replaces_snapshot_id is not None:
+                # Deletion can retire the offered upload while the extension
+                # prepares its replacement. Rebind before choosing a baseline.
+                return IngestResult.missing_upload(starting_checkpoint or 0, payload.replaces_snapshot_id)
+            if pending is not None and UUID(pending[0]) != payload.replaces_snapshot_id:
                 return IngestResult(
-                    "rejected", self._current_checkpoint(connection, key) or 0,
+                    "rejected", starting_checkpoint or 0,
                     snapshot_id=payload.snapshot_id, code="invariant_failed",
-                    detail=f"snapshot {pending[0]} is already pending",
+                    detail="replacement does not identify the pending snapshot",
+                )
+            recovery = self._latest_recovery(connection, key)
+            discard = payload.discard_coverage_through_seq
+            if recovery and recovery["through_seq"] > checkpoint:
+                # If the agent lost a staged refusal manifest, first replace
+                # that upload at the checkpoint. Replaying the refused delta
+                # will then request the same one-event repair again.
+                replace_only = pending is not None and recovery["reason"] == "refused_coverage" and discard is None
+                expected = checkpoint if replace_only else recovery["through_seq"]
+                if payload.through_seq != expected or (discard is None and not replace_only):
+                    raise InvariantViolation("repair must cover exactly the missing or refused sequence range")
+                connection.execute(
+                    """UPDATE ingest_recovery SET snapshot_id=?,discard_coverage_through_seq=?
+                        WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=? AND through_seq=?""",
+                    (str(payload.snapshot_id), discard, *key.sql(), recovery["through_seq"]),
+                )
+            elif discard is not None:
+                raise InvariantViolation("no repair is pending")
+            elif (agent_baseline or pending is not None) and payload.through_seq != checkpoint:
+                raise InvariantViolation("an ordinary baseline must use the committed checkpoint")
+            if pending is not None:
+                # Cascades only to this upload's chunks and staged entities.
+                connection.execute(
+                    """DELETE FROM snapshot_uploads WHERE creator_account_id=? AND agent_installation_id=?
+                         AND agent_stream_id=? AND snapshot_id=? AND state='staging'""",
+                    (*key.sql(), pending[0]),
                 )
             connection.execute(
                 """INSERT INTO snapshot_uploads(
@@ -404,7 +503,7 @@ class HistoryRepository:
                 snapshot_id=payload.snapshot_id, next_expected_chunk_index=0,
             )
 
-    def add_snapshot_chunk(self, key: StreamKey, payload: Any) -> IngestResult:
+    def add_snapshot_chunk(self, key: StreamKey, payload: Any, *, agent_baseline: bool = False) -> IngestResult:
         self._require_stream_identity(key, payload)
         if len(_json(payload.model_dump(mode="json")).encode("utf-8")) > 512 * 1024:
             raise InvariantViolation("snapshot frame exceeds 512 KiB")
@@ -413,7 +512,8 @@ class HistoryRepository:
         fingerprint = _hash({"entity_kind": payload.entity_kind, "records": records})
         with self.database.transaction() as connection:
             upload = connection.execute(
-                """SELECT chunk_count,next_chunk_index,state,last_entity_kind FROM snapshot_uploads
+                """SELECT chunk_count,next_chunk_index,state,last_entity_kind,through_seq,expected_coverage_evidence
+                     FROM snapshot_uploads
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
                      AND snapshot_id=?""",
                 (*key.sql(), str(payload.snapshot_id)),
@@ -421,6 +521,14 @@ class HistoryRepository:
             checkpoint = self._current_checkpoint(connection, key) or 0
             if upload is None:
                 return IngestResult.missing_upload(checkpoint, payload.snapshot_id)
+            recovery = self._latest_recovery(connection, key)
+            if agent_baseline and upload[2] == "staging":
+                self._require_staged_position(recovery, checkpoint, payload.snapshot_id, upload[4], agent_baseline=True)
+            if agent_baseline or recovery:
+                if upload[5] or payload.entity_kind == "coverage_evidence":
+                    raise InvariantViolation("delivery baselines cannot supply coverage evidence")
+                if payload.entity_kind == "message" and any(not item["tombstone"] for item in records):
+                    raise InvariantViolation("delivery baselines cannot restore message bodies")
             existing = connection.execute(
                 """SELECT fingerprint FROM snapshot_chunks
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
@@ -1251,14 +1359,14 @@ class HistoryRepository:
                 common,
             )
 
-    def commit_snapshot(self, key: StreamKey, payload: Any) -> IngestResult:
+    def commit_snapshot(self, key: StreamKey, payload: Any, *, agent_baseline: bool = False) -> IngestResult:
         try:
-            return self._commit_snapshot(key, payload)
+            return self._commit_snapshot(key, payload, agent_baseline=agent_baseline)
         except InvariantViolation as error:
             self._record_snapshot_conflicts(key, str(payload.snapshot_id), str(error))
             raise
 
-    def _commit_snapshot(self, key: StreamKey, payload: Any) -> IngestResult:
+    def _commit_snapshot(self, key: StreamKey, payload: Any, *, agent_baseline: bool) -> IngestResult:
         self._require_stream_identity(key, payload)
         now = _iso(utc_now())
         with self.database.deletion_transaction(key.creator_account_id) as connection:
@@ -1301,7 +1409,25 @@ class HistoryRepository:
                 return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
                                     next_expected_chunk_index=int(upload[2]), code="snapshot_incomplete",
                                     detail="snapshot chunks or record counts are incomplete")
-            if connection.execute("PRAGMA user_version").fetchone()[0] >= 41:
+            through_seq = int(upload[0])
+            if through_seq < checkpoint:
+                return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
+                                    code="invariant_failed", detail="snapshot through_seq is behind checkpoint")
+            recovery = self._latest_recovery(connection, key)
+            self._require_staged_position(recovery, checkpoint, payload.snapshot_id, through_seq,
+                                          agent_baseline=agent_baseline)
+            if agent_baseline:
+                # Restart can expose staging written outside this lease. Only
+                # deletion markers count, including after a retention sweep.
+                markers = connection.execute(
+                    """SELECT count(*) FROM snapshot_message_records
+                        WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
+                          AND snapshot_id=? AND is_tombstone=1""", (*key.sql(), str(payload.snapshot_id)),
+                ).fetchone()[0]
+                if upload[5] or markers != upload[7]:
+                    return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
+                                        code="invariant_failed", detail="staging contains non-baseline records")
+            elif connection.execute("PRAGMA user_version").fetchone()[0] >= 41:
                 accounted = connection.execute(
                     """SELECT omitted_messages+(SELECT count(*) FROM snapshot_message_records
                            WHERE creator_account_id=?1 AND agent_installation_id=?2
@@ -1313,10 +1439,6 @@ class HistoryRepository:
                 if accounted != upload[7]:
                     return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
                                         code="snapshot_incomplete", detail="staged messages are incomplete")
-            through_seq = int(upload[0])
-            if through_seq < checkpoint:
-                return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
-                                    code="invariant_failed", detail="snapshot through_seq is behind checkpoint")
             epoch = self._ensure_stream(connection, key, now)
             changed = self._merge_staged_snapshot_entities(
                 connection,
@@ -1645,6 +1767,17 @@ class HistoryRepository:
                                     detail=f"expected source sequence {checkpoint + 1}")
             change = document["change"]
             kind = change["type"]
+            recovery = self._latest_recovery(connection, key)
+            if recovery and recovery["through_seq"] > checkpoint:
+                if recovery["reason"] == "refused_coverage" and kind == "coverage.observed":
+                    raise InvariantViolation("coverage repair is pending")
+                return IngestResult("gap", checkpoint, code="sequence_gap", retryable=True,
+                                    detail="a recovery snapshot is required before deltas")
+            # Events already queued at repair still have their original IDs and
+            # sequence numbers. Commit the observations without their old proof.
+            stale = recovery is not None and payload.source_seq <= recovery["discard_coverage_through_seq"]
+            if stale:
+                document.pop("check_id", None)
             changed = False
             discard_body = False
             conversation_id: str | None = None
@@ -1677,6 +1810,8 @@ class HistoryRepository:
                 changed = self._delete_entity(connection, key.creator_account_id, "message",
                                               change["message_id"], conversation_id, epoch,
                                               payload.source_seq, str(payload.event_id), now)
+            elif kind == "coverage.observed" and stale:
+                document = {"coverage_discarded": True, "change": {"type": kind}}
             elif kind == "coverage.observed":
                 conversation_id = change["evidence"].get("conversation_id")
                 if change["evidence"]["type"].startswith("check."):
@@ -1776,14 +1911,19 @@ class HistoryRepository:
             desired = None if settings is None else settings[0]
             effective = None if settings is None else settings[1]
             if head is None or head[0] is None:
+                recovering = connection.execute("PRAGMA user_version").fetchone()[0] >= 43 and connection.execute(
+                    "SELECT 1 FROM ingest_recovery WHERE creator_account_id=? LIMIT 1", (account_id,)
+                ).fetchone() is not None
                 phase = "paused" if desired == "paused" else "not_started"
-                reason = None
+                reason = "conversation_evidence_missing" if recovering else None
                 if desired == "revoked":
                     reason = "consent_revoked"
                 elif desired == "running" and effective != "running":
                     reason = "configuration_not_applied"
+                elif recovering and desired == "running":
+                    phase = "repairing"
                 return {
-                    "status": "unknown", "phase": phase, "generation_id": None,
+                    "status": "partial" if recovering else "unknown", "phase": phase, "generation_id": None,
                     "as_of": None, "discovered_conversations": None,
                     "complete_conversations": 0, "complete_as_of": None,
                     "reason": reason,

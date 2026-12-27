@@ -85,7 +85,7 @@ def normalize_state(value: dict) -> dict:
     for chunk in normalized["chunks"]:
         # Record order is not part of chunk semantics.
         chunk["records"].sort(key=lambda item: json.dumps(item, sort_keys=True))
-    normalized["overrides"].sort(key=lambda item: item["key"])
+    normalized["confirmed_chats"].sort(key=lambda item: item["chat_id"])
     transport = normalized["transport"]
     transport.pop("frames", None)
     transport.pop("connection_id", None)
@@ -132,6 +132,8 @@ def oracle(model: AgentDeliveryModel, reply: dict, *, before: dict, expected_res
     if expected_frames is not None:
         assert normalized_frames(reply) == expected_frames
     if expected_error is not None:
+        if expected_error[1].startswith("AgentWebSocketClient rejected ACK:"):
+            before["transport"].update(connected=False, sync_required=True)
         assert normalize_state(reply["state"]) == normalize_state(before)
         assert (reply["error"]["code"], reply["error"]["message"]) == expected_error
     elif expected_result is not ...:
@@ -270,7 +272,11 @@ class Driver:
             expected = self.model.acknowledge(committed, snapshot_id_value, snapshot)
         except ModelError as error:
             reply = self.harness.command("ack", committed_source_seq=committed, snapshot_id=snapshot_id_value, snapshot_progress=snapshot)
-            oracle(self.model, reply, before=before, expected_error=model_error_expectation(error, client_ack=self.model.connected), expected_frames=self.expected_frames)
+            expected_error = model_error_expectation(error, client_ack=self.model.connected)
+            if self.model.connected:
+                self.model.connected = False
+                self.model.sync_required = True
+            oracle(self.model, reply, before=before, expected_error=expected_error, expected_frames=self.expected_frames)
         else:
             reply = self.harness.command("ack", committed_source_seq=committed, snapshot_id=snapshot_id_value, snapshot_progress=snapshot)
             # The real websocket ACK wrapper exposes committedSourceSeq; its durable
@@ -311,6 +317,8 @@ class Driver:
         with pytest.raises(ModelError) as failure:
             self.model.acknowledge(self.model.last_source_seq, wrong, progress)
         reply = self.harness.command("ack", committed_source_seq=self.model.last_source_seq, snapshot_id=wrong, snapshot_progress=progress)
+        self.model.connected = False
+        self.model.sync_required = True
         oracle(self.model, reply, before=before, expected_error=model_error_expectation(failure.value, client_ack=True), expected_frames=self.expected_frames)
         self._record_trace(["AG04", "AG07"])
         return reply
@@ -377,18 +385,20 @@ class Driver:
     def sync_required(self) -> dict:
         self.metrics["sync_required_operations"] += 1
         before = self.model.state()
+        already_uploading = self.model.sync_required
         self.model.require_sync()
         pending = self.model.pending_snapshot
         assert pending is not None
-        manifest = self.model.manifests[pending["snapshot_id"]]
-        index = pending["next_expected_chunk_index"]
-        if index < manifest["chunk_count"]:
-            chunk = next(chunk for chunk in self.model.chunks if chunk["chunk_index"] == index)
-            payload = {key: value for key, value in chunk.items() if key != "key"} | {"frame_kind": "chunk"}
-            payload["records"].sort(key=lambda item: json.dumps(item, sort_keys=True))
-        else:
-            payload = {"frame_kind": "commit", "snapshot_id": pending["snapshot_id"], "chunk_count": manifest["chunk_count"]}
-        self.expected_frames.append({"type": "ingest.snapshot", "payload": payload})
+        if not already_uploading:
+            manifest = self.model.manifests[pending["snapshot_id"]]
+            index = pending["next_expected_chunk_index"]
+            if index < manifest["chunk_count"]:
+                chunk = next(chunk for chunk in self.model.chunks if chunk["chunk_index"] == index)
+                payload = {key: value for key, value in chunk.items() if key != "key"} | {"frame_kind": "chunk"}
+                payload["records"].sort(key=lambda item: json.dumps(item, sort_keys=True))
+            else:
+                payload = {"frame_kind": "commit", "snapshot_id": pending["snapshot_id"], "chunk_count": manifest["chunk_count"]}
+            self.expected_frames.append({"type": "ingest.snapshot", "payload": payload})
         reply = self.harness.command("sync_required", pending_snapshot_id=pending["snapshot_id"], next_expected_chunk_index=pending["next_expected_chunk_index"])
         oracle(self.model, reply, before=before, expected_result=self.model.transport_result(), expected_frames=self.expected_frames)
         self._record_trace(["AG07"])
@@ -399,6 +409,9 @@ class Driver:
         self.metrics["partial_snapshot_restart_operations"] += 1
         if self.model.pending_snapshot is None:
             self.capture(chat(20)); self.parent_message(message(20), chat(20, placeholder=True))
+            self.capture(message_delete(20))
+            self.connect(f"{prefix}-confirm")
+            self.acknowledge(self.model.last_source_seq)
             build_ready_snapshot(self)
         pending = self.model.pending_snapshot
         assert pending is not None and pending["state"] == "ready"
@@ -406,13 +419,13 @@ class Driver:
         manifest = self.model.manifests[identifier]
         assert manifest["chunk_count"] >= 2
         self.connect(f"{prefix}-begin", resume_action="snapshot_required")
-        self.acknowledge(self.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": 0, "committed": False})
+        self.acknowledge(self.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": 0, "committed": False})
         self.restart()
         self.connect(f"{prefix}-resume", resume_action="snapshot_required", pending_snapshot_id=identifier, next_expected_chunk_index=1)
-        for index in range(1, manifest["chunk_count"]):
-            self.acknowledge(self.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
-        self.acknowledge(self.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": manifest["chunk_count"], "committed": False})
-        self.acknowledge(self.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": manifest["chunk_count"], "committed": True})
+        for index in range(2, manifest["chunk_count"]):
+            self.acknowledge(self.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
+        self.acknowledge(self.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": manifest["chunk_count"], "committed": False})
+        self.acknowledge(self.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": manifest["chunk_count"], "committed": True})
 
     def disconnect(self) -> dict:
         before = self.model.state(); self.model.connected = False
@@ -514,7 +527,7 @@ def test_persisted_minimized_frame_failure_is_rejected_by_shared_oracle() -> Non
         driver.close()
 
 
-def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() -> None:
+def test_ag05_ag06_snapshot_confirmed_baseline_concurrent_suffix_and_cleanup() -> None:
     driver = Driver()
     try:
         # Zero snapshot creates an exact zero-chunk manifest.
@@ -522,10 +535,12 @@ def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() ->
         assert driver.harness.command("read")["state"]["manifests"][0]["chunk_count"] == 0
         driver.acknowledge(0, snapshot={"snapshot_id": zero, "next_expected_chunk_index": 0, "committed": True})
         driver.capture(chat(1, updated=1)); driver.parent_message(message(1), chat(1, placeholder=True))
+        driver.capture(message_delete(2, chat_number=1))
         for kind in ("generation.started", "inventory.member", "inventory.ended", "conversation.history_started", "conversation.head_reconciled", "generation.closed"):
             driver.capture(coverage(kind))
+        driver.acknowledge(driver.model.last_source_seq)
         identifier = driver.create_snapshot()["result"]["snapshot_id"]
-        # A newer live update must be represented by a preserved old snapshot record.
+        # Live updates stay in the suffix, separate from the confirmed baseline.
         driver.capture(chat(1, updated=2, name="Changed"))
         changed = message(1, text="New wording")
         driver.capture(changed)
@@ -537,11 +552,11 @@ def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() ->
         while driver.model.pending_snapshot and driver.model.pending_snapshot["state"] != "ready": driver.build_snapshot()
         state = driver.harness.command("read")["state"]
         assert state["manifests"][0]["snapshot_id"] == identifier
-        assert {chunk["entity_kind"] for chunk in state["chunks"]} == {"chat", "message", "coverage_evidence"}
-        records = next(chunk["records"] for chunk in state["chunks"] if chunk["entity_kind"] == "coverage_evidence")
-        assert coverage("conversation.head_reconciled")["evidence"] in records
-        messages = next(chunk["records"] for chunk in state["chunks"] if chunk["entity_kind"] == "message")
-        assert messages == [{"tombstone": False, "message": message(1)["message"]}]
+        records = {chunk["entity_kind"]: chunk["records"] for chunk in state["chunks"]}
+        assert records == {
+            "chat": [{"tombstone": False, "chat": chat(1, updated=1)["chat"]}],
+            "message": [{"tombstone": True, "message_id": "message-2", "chat_id": "chat-1"}],
+        }
         assert state["outbox"][-2]["change"] == changed
         assert state["outbox"][-1]["change"] == withdrawn
         frames = driver.connect("fence-snapshot", resume_action="snapshot_required", pending_snapshot_id=None)
@@ -550,8 +565,9 @@ def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() ->
         # AG07: ACK progress drives real client chunk/commit sending, and final ACK cleans staging.
         count = state["manifests"][0]["chunk_count"]
         for index in range(count):
-            driver.acknowledge(driver.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
-        driver.acknowledge(driver.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": True})
+            driver.acknowledge(driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
+        driver.acknowledge(driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": False})
+        driver.acknowledge(driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": True})
         assert driver.harness.command("read")["state"]["chunks"] == []
     finally:
         driver.close()
@@ -564,16 +580,18 @@ def test_ag07_sync_required_receive_path_and_ag08_reconnect_fence() -> None:
         driver.capture(chat())
         initial = driver.connect("fence-1")
         assert initial["state"]["transport"]["replay"] == [1]
+        driver.acknowledge(1)
         build_ready_snapshot(driver)
         reply = driver.sync_required()
         assert reply["state"]["transport"]["sync_required"]
         assert normalized_frames(reply)[-1]["payload"]["frame_kind"] == "chunk"
         # This is the same live AgentWebSocketClient: close schedules a callback,
-        # the controllable scheduler runs it, then the new fence restarts the upload.
-        reconnect = driver.same_client_reconnect("fence-2", committed=0)
+        # a current checkpoint with no stage retires the obsolete upload.
+        reconnect = driver.same_client_reconnect("fence-2", committed=1)
         assert reconnect["state"]["transport"]["fence"] == "fence-2"
         assert reconnect["state"]["transport"]["replay"] == []
-        assert [frame["payload"]["frame_kind"] for frame in normalized_frames(reconnect)] == ["begin"]
+        assert normalized_frames(reconnect) == []
+        assert reconnect["state"]["identity"]["pending_snapshot"] is None
         # The scheduler may retain a heartbeat, but no reconnect may remain queued.
         assert reconnect["state"]["transport"]["scheduled_callbacks"] == 0
     finally:
@@ -587,12 +605,12 @@ def test_resume_finishes_a_build_then_replays_only_changes_after_a_covered_snaps
         identifier = driver.create_snapshot()["result"]["snapshot_id"]
         driver.capture(chat(2))
         driver.restart()
-        resumed = driver.connect("fence-build", committed=0)
+        resumed = driver.connect("fence-build", committed=0, resume_action="snapshot_required")
         assert resumed["state"]["identity"]["pending_snapshot"]["state"] == "ready"
         assert resumed["state"]["transport"]["replay"] == []
         begin, = normalized_frames(resumed)
         assert begin["payload"]["snapshot_id"] == identifier
-        assert begin["payload"]["through_seq"] == 1
+        assert begin["payload"]["through_seq"] == 0
         assert [item["source_seq"] for item in resumed["state"]["outbox"]] == [1, 2]
 
         # A later handshake can confirm a commit whose ACK never arrived.
@@ -605,14 +623,17 @@ def test_resume_finishes_a_build_then_replays_only_changes_after_a_covered_snaps
         driver.close()
 
 
-def test_sync_required_after_snapshot_begin_emits_a_new_requested_chunk() -> None:
+def test_session_and_sync_required_start_only_one_upload() -> None:
     driver = Driver()
     try:
-        driver.capture(chat()); identifier = build_ready_snapshot(driver)
+        driver.capture(chat()); driver.acknowledge(1); identifier = build_ready_snapshot(driver)
         begun = driver.connect("fence-sync-begin", resume_action="snapshot_required")
         before = normalized_frames(begun)
         reply = driver.sync_required()
         after = normalized_frames(reply)
+        assert after == before
+        confirmed = driver.acknowledge(1, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": 0, "committed": False})
+        after = normalized_frames(confirmed)
         assert len(after) == len(before) + 1
         assert after[-1]["payload"]["frame_kind"] == "chunk"
         assert after[-1]["payload"]["snapshot_id"] == identifier
@@ -653,6 +674,7 @@ def test_snapshot_bounded_oracle_handles_zero_small_101_and_oversize_records() -
         for number in range(101):
             reply = node.command("capture", change=chat(number + 10), event_id=event_id(10_000 + number))
             assert reply["ok"]
+        assert node.command("ack", committed_source_seq=101)["ok"]
         ready = node.command("snapshot_prepare", snapshot_id=snapshot_id(501))
         chunks = ready["state"]["chunks"]
         chat_chunks = [chunk for chunk in chunks if chunk["entity_kind"] == "chat"]
@@ -663,15 +685,17 @@ def test_snapshot_bounded_oracle_handles_zero_small_101_and_oversize_records() -
     with harness() as node:
         # This size crosses the packing target without exceeding the frame limit.
         for number in range(51):
-            reply = node.command("capture", change=message(number + 200, text="x" * 9_000), event_id=event_id(30_000 + number))
+            reply = node.command("capture", change=chat(number + 200, name="x" * 9_000), event_id=event_id(30_000 + number))
             assert reply["ok"]
+        assert node.command("ack", committed_source_seq=51)["ok"]
         ready = node.command("snapshot_prepare", snapshot_id=snapshot_id(503))
-        message_chunks = [chunk for chunk in ready["state"]["chunks"] if chunk["entity_kind"] == "message"]
-        assert len(message_chunks) == 2
-        assert all(len(json.dumps({"records": chunk["records"]}, separators=(",", ":")).encode("utf-8")) <= 458_752 for chunk in message_chunks)
+        packed = ready["state"]["chunks"]
+        assert len(packed) == 2
+        assert all(len(json.dumps({"records": chunk["records"]}, separators=(",", ":")).encode("utf-8")) <= 458_752 for chunk in packed)
     with harness() as node:
-        oversized = message(99, text="x" * 393_217)
+        oversized = chat(99, name="x" * 393_217)
         assert node.command("capture", change=oversized, event_id=event_id(20_000))["ok"]
+        assert node.command("ack", committed_source_seq=1)["ok"]
         failed = node.command("snapshot_prepare", snapshot_id=snapshot_id(502))
         assert not failed["ok"] and failed["error"]["code"] == "snapshot_record_oversize"
         assert failed["state"]["chunks"] == []
@@ -752,7 +776,7 @@ def test_named_agent_semantic_falsifiers_fail_shared_oracle() -> None:
         with pytest.raises(AssertionError):
             oracle(driver.model, BrokenDeletionClosure().command(deleted), before=driver.model.state())
 
-        replay = driver.connect("fence-frame", committed=0)
+        replay = driver.connect("fence-frame", committed=1)
         with pytest.raises(AssertionError):
             oracle(driver.model, BrokenReplayFramePayload().command(replay), before=driver.model.state(), expected_frames=driver.expected_frames)
 
@@ -804,6 +828,7 @@ class General(RuleBasedStateMachine):
         identifier = build_ready_snapshot(self.driver)
         count = self.driver.model.manifests[identifier]["chunk_count"]
         self.driver.connect("fence-generated-zero", resume_action="snapshot_required")
+        self.driver.acknowledge(0, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": False})
         self.driver.acknowledge(0, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": True})
         self.driver.disconnect(); self.driver.restart(); self.driver.connect("fence-generated-resume")
         # Both generated profiles exercise an inbound sync.required followed by
@@ -845,7 +870,7 @@ class General(RuleBasedStateMachine):
             self.driver.acknowledge(checkpoint)
 
     @rule()
-    def snapshot_live_override_and_resume(self) -> None:
+    def snapshot_live_suffix_and_resume(self) -> None:
         if self.driver.model.pending_snapshot is None:
             self.driver.create_snapshot()
         if self.driver.model.pending_snapshot and self.driver.model.pending_snapshot["state"] == "building":
@@ -866,8 +891,9 @@ class General(RuleBasedStateMachine):
         manifest = self.driver.model.manifests[identifier]
         self.driver.connect(f"fence-snapshot-{self.driver.operation_number}", resume_action="snapshot_required")
         for index in range(manifest["chunk_count"]):
-            self.driver.acknowledge(self.driver.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
-        self.driver.acknowledge(self.driver.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": manifest["chunk_count"], "committed": True})
+            self.driver.acknowledge(self.driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
+        self.driver.acknowledge(self.driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": manifest["chunk_count"], "committed": False})
+        self.driver.acknowledge(self.driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": manifest["chunk_count"], "committed": True})
         self.driver.disconnect(); self.driver.restart(); self.driver.connect(f"fence-resume-{self.driver.operation_number}")
 
     @rule()
@@ -896,19 +922,21 @@ class Deletion(General):
         self.driver.parent_message(message(), chat(1, placeholder=True)); self.driver.capture(chat_delete()); self.driver.capture(message_delete())
         # Guaranteed deletion adversary: snapshot/transport cleanup, storage
         # reconstruction, new-fence reconnect, then stale resurrection/retry.
+        self.driver.acknowledge(self.driver.model.last_source_seq)
         identifier = build_ready_snapshot(self.driver)
         count = self.driver.model.manifests[identifier]["chunk_count"]
         self.driver.connect("fence-delete-snapshot", resume_action="snapshot_required")
         for index in range(count):
-            self.driver.acknowledge(self.driver.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
-        self.driver.acknowledge(self.driver.model.last_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": True})
+            self.driver.acknowledge(self.driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": index, "committed": False})
+        self.driver.acknowledge(self.driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": False})
+        self.driver.acknowledge(self.driver.model.acknowledged_source_seq, snapshot={"snapshot_id": identifier, "next_expected_chunk_index": count, "committed": True})
         self.driver.disconnect(); self.driver.restart(); self.driver.connect("fence-delete-replay")
         self.driver.capture(chat()); self.driver.capture(message()); self.driver.capture(chat_delete()); self.driver.capture(message_delete())
         self.driver.partial_snapshot_restart("fence-delete-partial")
         identifier = build_ready_snapshot(self.driver)
         self.driver.connect("fence-delete-sync", resume_action="snapshot_required")
         self.driver.sync_required()
-        self.driver.same_client_reconnect("fence-delete-sync-next", committed=0)
+        self.driver.same_client_reconnect("fence-delete-sync-next")
 
     @rule()
     def stale_reappearance_and_delete_retry(self) -> None:

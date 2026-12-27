@@ -73,7 +73,7 @@ test('pre-mode recovery leaves a fresh profile empty and reads existing acknowle
   const { indexedDb, store } = harness();
   store.indexedDb = {
     open: indexedDb.open.bind(indexedDb),
-    async databases() { return [...indexedDb.databases.keys()].map(name => ({ name })); },
+    async databases() { return [...indexedDb.databaseStates.keys()].map(name => ({ name })); },
   };
   const readAcknowledgments = () => Promise.all(['terms', 'risk'].map(key => store.preModeEvent(INITIAL_TX, key)));
   assert.deepEqual(await readAcknowledgments(), [null, null]);
@@ -101,7 +101,7 @@ test('reopened audit preserves unscoped v1 records alongside current records wit
   legacy.schema = 'ofca-mode-legal-evidence/v1';
   delete legacy.authorization_scope;
   await store.close();
-  const database = indexedDb.databases.get(ACTIVATION_EVIDENCE_DATABASE_NAME);
+  const database = indexedDb.databaseStates.get(ACTIVATION_EVIDENCE_DATABASE_NAME);
   database.stores.get(ACTIVATION_EVIDENCE_STORE).records.set(legacy.record_key, structuredClone(legacy));
 
   const current = await store.recordModeChoice({

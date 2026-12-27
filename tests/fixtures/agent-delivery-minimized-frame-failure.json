@@ -37,6 +37,7 @@
       }
     ],
     "chunks": [],
+    "confirmed_chats": [],
     "coverage": [],
     "identity": {
       "account_epoch": 1,
@@ -72,7 +73,6 @@
         "source_seq": 1
       }
     ],
-    "overrides": [],
     "transport": {
       "connected": true,
       "connection_id": "60000000-0000-4000-8000-000000000004",
@@ -168,6 +168,7 @@
       }
     ],
     "chunks": [],
+    "confirmed_chats": [],
     "coverage": [],
     "identity": {
       "account_epoch": 1,
@@ -203,7 +204,6 @@
         "source_seq": 1
       }
     ],
-    "overrides": [],
     "transport": {
       "connected": true,
       "fence": "fence-failure",

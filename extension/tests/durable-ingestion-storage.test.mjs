@@ -6,6 +6,7 @@ import { DurableIngestOutbox as ReadOnlyOutbox } from '../transport/read-only-du
 import * as authoring from '../transport/indexeddb-ingestion-storage.mts';
 import * as readOnly from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { isAgentToBrainMessage } from '../protocol/index.mts';
+import { clearExtensionLocalData } from '../runtime/local-data.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
 const ACCOUNT_A = 'creator-account-a';
@@ -34,7 +35,7 @@ function storage(indexedDb, creatorAccountId) {
 
 // Pinned to the v5 database from before the two implementations were combined.
 const PARTITION_HASH = '185a8532f9060018bbd29fc0752441d6dcd0c18dac2a4115e5c6c878a70fc561';
-const V5 = {
+const V6 = {
   __ofca_encryption_key_check: [null, {}],
   meta: [null, {}],
   outbox: ['source_seq', {}],
@@ -46,7 +47,8 @@ const V5 = {
   config: ['key', {}],
   snapshot_manifests: ['snapshot_id', {}],
   snapshot_chunks: ['key', {}],
-  snapshot_overrides: ['key', {}],
+  confirmed_chats: ['chat_id', {}],
+  recovery_gaps: ['chat_id', {}],
   credentials: ['key', {}],
 };
 
@@ -59,11 +61,12 @@ function schema(database) {
   ]));
 }
 
-async function createV2(indexedDb, databaseName) {
+async function seedOldDatabase(indexedDb, databaseName, version) {
+  const stores = ['messages', 'outbox', 'snapshot_manifests', 'snapshot_chunks', 'snapshot_overrides'];
   await new Promise((resolve, reject) => {
-    const request = indexedDb.open(databaseName, 2);
+    const request = indexedDb.open(databaseName, version);
     request.onupgradeneeded = () => {
-      request.result.createObjectStore('coverage_evidence', { keyPath: 'evidence_key' });
+      for (const name of stores) request.result.createObjectStore(name);
     };
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
@@ -71,6 +74,9 @@ async function createV2(indexedDb, databaseName) {
       resolve();
     };
   });
+  for (const name of stores) {
+    indexedDb.databaseStates.get(databaseName).stores.get(name).records.set('old', { text: 'synthetic marker' });
+  }
 }
 
 for (const variant of [
@@ -78,13 +84,13 @@ for (const variant of [
     name: 'store', Outbox: ReadOnlyOutbox, adapter: readOnly, create: readOnly.createReadOnlyIndexedDbIngestionStorage,
     prefix: 'conversation-analytics-read-only-encrypted-account-v1',
     legacy: 'conversation-analytics-read-only-account-v1',
-    stores: V5,
+    stores: V6,
   },
   {
     name: 'authoring', Outbox: DurableIngestOutbox, adapter: authoring, create: authoring.createIndexedDbIngestionStorage,
     prefix: 'onlyfans-agent-encrypted-account-v1',
     legacy: 'onlyfans-agent-account-v2',
-    stores: { ...V5, command_results: ['key', {}] },
+    stores: { ...V6, command_results: ['key', {}] },
   },
 ]) {
   const { name, adapter, create, Outbox } = variant;
@@ -100,7 +106,7 @@ for (const variant of [
   }
 
   test(`${name} keeps the v5 database name and partition boundaries`, async () => {
-    assert.equal(adapter.INGESTION_DATABASE_VERSION, 5);
+    assert.equal(adapter.INGESTION_DATABASE_VERSION, 6);
     assert.equal(adapter.LEGACY_INGESTION_DATABASE_NAME_PREFIX, variant.legacy);
     assert.equal(adapter.INGESTION_DATABASE_NAME_PREFIX, variant.prefix);
     assert.equal(await adapter.accountDatabaseName(ACCOUNT_A, 'brain-installation'), databaseName);
@@ -108,42 +114,69 @@ for (const variant of [
     assert.notEqual(await adapter.accountDatabaseName(ACCOUNT_A, 'other-installation'), databaseName);
   });
 
-  for (const priorVersion of [0, 2]) {
-    test(`${name} builds the exact v5 stores and indexes from v${priorVersion} and reopens without upgrading`, async () => {
+  for (const [source, priorVersion] of [
+    [databaseName, 2], [databaseName, 5], [`${variant.legacy}-old-installation`, 1],
+    [`${variant.prefix}-different-account`, 5],
+  ]) {
+    test(`${name} refuses v${priorVersion} in ${source} unchanged until a deliberate full reset`, async () => {
       const indexedDb = new FakeIndexedDb();
-      if (priorVersion === 2) await createV2(indexedDb, databaseName);
-      const first = worker(indexedDb);
-      const identity = await first.initialize();
-      const database = indexedDb.databases.get(databaseName);
-      assert.equal(database.version, 5);
-      assert.deepEqual(schema(database), variant.stores);
-      const item = await first.enqueue(chat, id(), 'passive');
-      assert.equal(item.source_seq, 1);
-      const config = { config_revision: 'config-2', creator_account_id: ACCOUNT_A };
-      await first.saveAppliedConfig(config);
-      const commands = { version: 1, records: {}, pending_command_ids: [] };
-      if (name === 'authoring') await first.saveCommandState(commands);
-      else {
-        assert.equal('loadCommandState' in first, false);
-        assert.equal('saveCommandState' in first, false);
+      await seedOldDatabase(indexedDb, source, priorVersion);
+      const before = structuredClone(indexedDb.databaseStates);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await assert.rejects(worker(indexedDb).initialize(), { code: 'incompatible_ingestion_storage' });
+        assert.deepEqual(indexedDb.databaseStates, before);
       }
-      const restarted = worker(indexedDb);
-      const state = await restarted.initialize();
-      assert.equal(state.agent_stream_id, identity.agent_stream_id);
-      assert.equal(state.last_source_seq, 1);
-      assert.equal(state.applied_config_revision, config.config_revision);
-      assert.deepEqual(await restarted.loadAppliedConfig(), config);
-      if (name === 'authoring') assert.deepEqual(await restarted.loadCommandState(), commands);
-      assert.deepEqual(await restarted.entries(), [item]);
-      assert.deepEqual(await restarted.chatIds(), [chat.chat.chat_id]);
-      await restarted.acknowledge(1);
-      const recovered = worker(indexedDb);
-      assert.equal((await recovered.initialize()).acknowledged_source_seq, 1);
-      assert.deepEqual(await recovered.entries(), []);
-      assert.deepEqual(schema(database), variant.stores);
-      assert.equal(indexedDb.databases.size, 1);
+      const result = await clearExtensionLocalData({
+        indexedDb,
+        chromeApi: { storage: {
+          local: { async get() { return {}; }, async remove() {} },
+          session: { async clear() {} },
+        } },
+      });
+      assert.deepEqual(result, { deleted_databases: 1 });
+      assert.equal(indexedDb.databaseStates.size, 0);
+      assert.equal((await worker(indexedDb).initialize()).last_source_seq, 0);
+      const fresh = indexedDb.databaseStates.get(databaseName);
+      assert.equal(fresh.version, 6);
+      assert.deepEqual(schema(fresh), variant.stores);
+      for (const store of fresh.stores.values()) assert.equal(store.records.has('old'), false);
+      await assert.rejects(seedOldDatabase(indexedDb, databaseName, priorVersion), /newer than requested/);
     });
   }
+
+  test(`${name} builds the exact v6 stores and indexes and reopens without upgrading`, async () => {
+    const indexedDb = new FakeIndexedDb();
+    const first = worker(indexedDb);
+    const identity = await first.initialize();
+    const database = indexedDb.databaseStates.get(databaseName);
+    assert.equal(database.version, 6);
+    assert.deepEqual(schema(database), variant.stores);
+    const item = await first.enqueue(chat, id(), 'passive');
+    assert.equal(item.source_seq, 1);
+    const config = { config_revision: 'config-2', creator_account_id: ACCOUNT_A };
+    await first.saveAppliedConfig(config);
+    const commands = { version: 1, records: {}, pending_command_ids: [] };
+    if (name === 'authoring') await first.saveCommandState(commands);
+    else {
+      assert.equal('loadCommandState' in first, false);
+      assert.equal('saveCommandState' in first, false);
+    }
+    const restarted = worker(indexedDb);
+    const state = await restarted.initialize();
+    assert.equal(state.agent_stream_id, identity.agent_stream_id);
+    assert.equal(state.last_source_seq, 1);
+    assert.equal(state.applied_config_revision, config.config_revision);
+    assert.deepEqual(await restarted.loadAppliedConfig(), config);
+    if (name === 'authoring') assert.deepEqual(await restarted.loadCommandState(), commands);
+    assert.deepEqual(await restarted.entries(), [item]);
+    assert.deepEqual(await restarted.chatIds(), [chat.chat.chat_id]);
+    await restarted.acknowledge(1);
+    const recovered = worker(indexedDb);
+    assert.equal((await recovered.initialize()).acknowledged_source_seq, 1);
+    assert.deepEqual(await recovered.entries(), []);
+    assert.deepEqual(schema(database), variant.stores);
+    assert.equal(indexedDb.databaseStates.size, 1);
+  });
 
   test(`${name} advances the persisted epoch and rejects stale worker mutations`, async () => {
     const indexedDb = new FakeIndexedDb();
@@ -186,6 +219,7 @@ test('unknown message deletes retain their parent through restart and snapshot r
   assert.equal(restarted.identityState().last_source_seq, 1);
   assert.deepEqual(await restarted.entries(), [item]);
 
+  await restarted.acknowledge(1);
   const manifest = await restarted.prepareSnapshot(id());
   assert.equal(manifest.record_counts.messages, 1);
   const frame = await restarted.snapshotChunkFrame(0);
@@ -230,5 +264,5 @@ test('overlapping platform IDs remain isolated in separate account databases', a
   }, id(), 'signer');
   assert.equal((await a.entries())[0].change.chat.display_name, 'Alex');
   assert.equal((await b.entries())[0].change.chat.display_name, 'Different account');
-  assert.equal(indexedDb.databases.size, 2);
+  assert.equal(indexedDb.databaseStates.size, 2);
 });

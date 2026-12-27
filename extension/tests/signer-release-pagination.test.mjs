@@ -70,18 +70,22 @@ for (const [name, Outbox, storageFactory] of variants) {
       assert.deepEqual((await tx.getAll('chats')).map((chat) => chat.chat_id).sort(), TRAVERSAL_CHAT_IDS);
       const messages = (await tx.getAll('messages')).sort((left, right) => left.message_id.localeCompare(right.message_id));
       assert.deepEqual(messages.map((message) => message.message_id), TRAVERSAL_MESSAGE_IDS);
-      for (const message of messages) {
-        const { last_source_seq, last_origin, event_kind, ...material } = message;
-        assert.deepEqual(material, expectedTraversalMessage(message.message_id));
+      const rows = await tx.getAll('outbox');
+      for (const receipt of messages) {
+        const item = rows.find(row => row.source_seq === receipt.last_source_seq);
+        assert.equal(item.change.type, 'message.upsert');
+        const { event_kind, ...material } = item.change.message;
+        assert.deepEqual(material, expectedTraversalMessage(receipt.message_id));
+        assert.equal('text' in receipt || 'event_kind' in receipt, false);
+        assert.ok(receipt.event_kind_mac);
         assert.equal(event_kind.schema, 'connector-history-kind/v1');
         assert.equal(event_kind.kind, 'unknown');
         assert.equal(event_kind.context.account_id, TRAVERSAL_CREATOR);
-        assert.equal(event_kind.context.conversation_id, message.chat_id);
+        assert.equal(event_kind.context.conversation_id, receipt.chat_id);
       }
       const evidence = (await tx.getAll('coverage_evidence')).map((row) => row.evidence);
       assert.deepEqual(evidence.filter((row) => row.type === 'conversation.history_started')
         .map((row) => row.conversation_id).sort(), TRAVERSAL_CHAT_IDS);
-      const rows = await tx.getAll('outbox');
       assert.equal(rows.filter((row) => row.change.type === 'message.upsert').length, 5, 'overlap does not allocate duplicate source transitions');
       assert.equal(JSON.stringify(rows).includes('msg1.'), false, 'opaque cursors never enter ingestion frames');
     });

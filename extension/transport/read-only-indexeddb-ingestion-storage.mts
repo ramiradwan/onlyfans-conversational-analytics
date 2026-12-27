@@ -11,7 +11,7 @@ import { scheduleIndexedDbRequests } from './indexeddb-transaction-scheduler.mts
 
 export const LEGACY_INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-read-only-account-v1';
 export const INGESTION_DATABASE_NAME_PREFIX = 'conversation-analytics-read-only-encrypted-account-v1';
-export const INGESTION_DATABASE_VERSION = 5;
+export const INGESTION_DATABASE_VERSION = 6;
 
 export type Protection = 'hmac' | 'clear' | 'history-job';
 export interface StoreSpec {
@@ -26,7 +26,7 @@ type StoreLayout<Rows> = {
   };
 };
 type KeyRangeFactory = Pick<typeof IDBKeyRange, 'lowerBound'>;
-export type DatabaseFactory = Pick<IDBFactory, 'open'> & { keyRangeFactory?: KeyRangeFactory };
+export type DatabaseFactory = Pick<IDBFactory, 'open' | 'databases'> & { keyRangeFactory?: KeyRangeFactory };
 export type RawTransaction = ReturnType<typeof transactionHandle>;
 export type RawStorage = ReturnType<typeof createRawStorage>;
 type NativeTransaction = IDBTransaction & { __ofca_hold_for_async_work?: () => () => void };
@@ -97,8 +97,13 @@ export const STORE_SPECS = Object.freeze({
     primaryProtection: 'hmac',
     indexes: Object.freeze({}),
   }),
-  [INGESTION_STORES.snapshotOverrides]: Object.freeze({
-    primaryField: 'key',
+  [INGESTION_STORES.recoveryGaps]: Object.freeze({
+    primaryField: 'chat_id',
+    primaryProtection: 'hmac',
+    indexes: Object.freeze({}),
+  }),
+  [INGESTION_STORES.confirmedChats]: Object.freeze({
+    primaryField: 'chat_id',
     primaryProtection: 'hmac',
     indexes: Object.freeze({}),
   }),
@@ -140,30 +145,33 @@ function requestResult<T>(request: IDBRequest<T>) {
   });
 }
 
+function incompatibleStorage() {
+  return Object.assign(new Error('Incompatible extension data. A clean profile is required.'), {
+    code: 'incompatible_ingestion_storage',
+  });
+}
+
 function openDatabase(indexedDb: DatabaseFactory, databaseName: string, schema: Schema) {
   return new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDb.open(databaseName, INGESTION_DATABASE_VERSION);
     let settled = false;
 
     request.onupgradeneeded = (event) => {
-      const database = request.result;
-      if (!database.objectStoreNames.contains(ENCRYPTION_KEY_CHECK_STORE)) {
-        database.createObjectStore(ENCRYPTION_KEY_CHECK_STORE);
+      // Earlier formats can contain message bodies outside the queue. Leave them
+      // untouched until the user deliberately clears the extension's local data.
+      if (event.oldVersion !== 0) {
+        if (!request.transaction) throw new Error('Missing IndexedDB upgrade transaction');
+        request.transaction.abort();
+        settled = true;
+        reject(incompatibleStorage());
+        return;
       }
+      const database = request.result;
+      database.createObjectStore(ENCRYPTION_KEY_CHECK_STORE);
       for (const [name, spec] of Object.entries(schema)) {
-        let store;
-        if (!database.objectStoreNames.contains(name)) {
-          store = database.createObjectStore(name, spec.primaryField === null ? {} : { keyPath: spec.primaryField });
-        } else if (name === INGESTION_STORES.coverageEvidence && event.oldVersion < 3) {
-          if (!request.transaction) throw new Error('Missing IndexedDB upgrade transaction');
-          store = request.transaction.objectStore(name);
-        } else {
-          continue;
-        }
+        const store = database.createObjectStore(name, spec.primaryField === null ? {} : { keyPath: spec.primaryField });
         for (const index of Object.keys(spec.indexes)) {
-          if (!store.indexNames.contains(index)) {
-            store.createIndex(index, index, { unique: index === COVERAGE_SOURCE_SEQUENCE_INDEX });
-          }
+          store.createIndex(index, index, { unique: index === COVERAGE_SOURCE_SEQUENCE_INDEX });
         }
       }
     };
@@ -301,7 +309,7 @@ function transactionHandle(
  * service worker retaining a live connection between wakes.
  */
 function createRawStorage(
-  indexedDb: DatabaseFactory, prefix: string, schema: Schema,
+  indexedDb: DatabaseFactory, prefix: string, legacyPrefix: string, schema: Schema,
   {
     creatorAccountId,
     installationId,
@@ -317,6 +325,7 @@ function createRawStorage(
   const resolvedName = databaseName === null
     ? partitionName(prefix, creatorAccountId, installationId, cryptoApi)
     : Promise.resolve(databaseName);
+  let checkedProfile = false;
 
   return Object.freeze({
     databaseName: resolvedName,
@@ -336,6 +345,16 @@ function createRawStorage(
       if (typeof work !== 'function') throw new Error('IndexedDB transaction work is required');
 
       const openedName = await resolvedName;
+      if (!checkedProfile) {
+        // Earlier development databases can belong to a different account
+        // or installation. Check names and versions without opening them.
+        const databases = await indexedDb.databases();
+        if (databases.some(({ name, version }) => name?.startsWith(`${legacyPrefix}-`)
+          || (name?.startsWith(`${prefix}-`) && version !== INGESTION_DATABASE_VERSION))) {
+          throw incompatibleStorage();
+        }
+        checkedProfile = true;
+      }
       const database = await openDatabase(indexedDb, openedName, schema);
       let active = true;
       let transaction: NativeTransaction | undefined;
@@ -392,7 +411,7 @@ function createRawStorage(
 }
 
 export function createAccountStorage<Rows extends IngestionRows>(
-  indexedDb: DatabaseFactory, options: StorageOptions, prefix: string, schema: StoreLayout<Rows>,
+  indexedDb: DatabaseFactory, options: StorageOptions, prefix: string, legacyPrefix: string, schema: StoreLayout<Rows>,
 ): AccountStorage<Rows> {
   const {
     encryptionKey,
@@ -402,7 +421,7 @@ export function createAccountStorage<Rows extends IngestionRows>(
   if (encryptionKey === undefined || encryptionKey === null) {
     throw new Error('Full-mode encryption key is required');
   }
-  const raw = createRawStorage(indexedDb, prefix, schema, options);
+  const raw = createRawStorage(indexedDb, prefix, legacyPrefix, schema, options);
   return createEncryptedIndexedDbStorage(raw, {
     encryptionKey,
     databaseName: raw.databaseName,
@@ -416,5 +435,6 @@ export function createReadOnlyIndexedDbIngestionStorage(
   indexedDb: DatabaseFactory = globalThis.indexedDB,
   options: StorageOptions = {},
 ) {
-  return createAccountStorage<IngestionRows>(indexedDb, options, INGESTION_DATABASE_NAME_PREFIX, STORE_SPECS);
+  return createAccountStorage<IngestionRows>(indexedDb, options, INGESTION_DATABASE_NAME_PREFIX,
+    LEGACY_INGESTION_DATABASE_NAME_PREFIX, STORE_SPECS);
 }

@@ -222,6 +222,7 @@ export interface AgentHelloPayload {
   )[];
   extension_version: string;
   agent_stream_id: UUID;
+  delivery_contract: 'confirmed-baseline-v1';
   last_acknowledged_source_seq: number;
   applied_config_revision: string | null;
 }
@@ -287,7 +288,7 @@ export interface SyncRequiredPayload {
   snapshot: {
     include_chats: true;
     include_messages: true;
-    include_coverage_evidence: true;
+    include_coverage_evidence: false;
     max_records_per_chunk: 100;
     max_frame_bytes: 524288;
   };
@@ -314,6 +315,8 @@ export type IngestSnapshotPayload =
   | (SnapshotIdentity & {
       frame_kind: 'begin';
       through_seq: number;
+      replaces_snapshot_id?: string;
+      discard_coverage_through_seq?: number;
       chunk_count: number;
       record_counts: { chats: number; messages: number; coverage_evidence: number };
       max_frame_bytes: 524288;

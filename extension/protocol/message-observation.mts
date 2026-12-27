@@ -1,5 +1,5 @@
 import { isRecord } from '../contracts/values.mts';
-// The same bounded metadata travels on live changes and snapshot records.
+// Live changes carry bounded observations. The local receipt reconciles them.
 // Only the passive subset may cross the page boundary.
 const FIELDS = ['v', 'sources', 'basis', 'media_count', 'is_from_queue', 'changed_at', 'reply'];
 const SOURCES = ['authenticated-history', 'passive-history', 'passive-message'] as const;
@@ -58,7 +58,7 @@ export function isPassiveObservation(value: unknown, messageId: string): value i
     && value.sources.length === 1 && value.sources[0] !== 'authenticated-history';
 }
 
-// Each delta describes a single acquisition. Only snapshots combine sources.
+// Each delta describes a single acquisition, even after the receipt combines sources.
 export function validDeltaSource({ change, acquisition_origin: origin }: {
   change: { type: string; message?: { observation?: MessageObservation } };
   acquisition_origin: 'signer' | 'passive';

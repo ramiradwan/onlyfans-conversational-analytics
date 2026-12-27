@@ -35,6 +35,7 @@ class AgentHelloPayload(StrictModel):
     capabilities: Annotated[list[AgentCapabilityToken], Field(min_length=1, max_length=32)]
     extension_version: NonEmptyString
     agent_stream_id: UUID
+    delivery_contract: Literal["confirmed-baseline-v1"]
     last_acknowledged_source_seq: NonNegativeInt
     applied_config_revision: str | None
 
@@ -115,7 +116,7 @@ class AgentHeartbeatPayload(StrictModel):
 class SnapshotRequirements(StrictModel):
     include_chats: Literal[True]
     include_messages: Literal[True]
-    include_coverage_evidence: Literal[True]
+    include_coverage_evidence: Literal[False]
     max_records_per_chunk: Literal[100]
     max_frame_bytes: Literal[524288]
 
@@ -152,6 +153,22 @@ class IngestSnapshotBeginPayload(SnapshotIdentity):
     chunk_count: NonNegativeInt
     record_counts: SnapshotRecordCounts
     max_frame_bytes: Literal[524288]
+    replaces_snapshot_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    discard_coverage_through_seq: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_repair(self) -> "IngestSnapshotBeginPayload":
+        for field in ("replaces_snapshot_id", "discard_coverage_through_seq"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        if self.replaces_snapshot_id == self.snapshot_id:
+            raise ValueError("replacement requires a new snapshot ID")
+        if self.discard_coverage_through_seq is not None:
+            if self.discard_coverage_through_seq < self.through_seq:
+                raise ValueError("coverage cutoff is behind the repair checkpoint")
+            if self.record_counts.coverage_evidence:
+                raise ValueError("repair snapshots cannot supply coverage evidence")
+        return self
 
 
 class IngestSnapshotChunkPayload(SnapshotIdentity):

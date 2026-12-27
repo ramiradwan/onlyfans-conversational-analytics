@@ -95,12 +95,11 @@ async function snapshotBurst() {
       display_name: 'Qualification fixture', updated_at: '2026-08-29T09:00:00Z' },
   }] }));
   const large = envelope({ frame_kind: 'chunk', chunk_index: 1, entity_kind: 'message', records: [0, 1].map((index) => ({
-    tombstone: false, message: { message_id: `qualification-message-${index}`, chat_id: 'qualification-chat',
-      sender_platform_user_id: 'qualification-peer', text: '', sent_at: '2026-08-29T09:00:00Z', direction: 'inbound' },
+    tombstone: true, message_id: String(index), chat_id: 'qualification-chat',
   })) });
   const padding = 524_288 - new TextEncoder().encode(JSON.stringify(large)).length;
-  large.payload.records[0].message.text = 'x'.repeat(Math.floor(padding / 2));
-  large.payload.records[1].message.text = 'x'.repeat(padding - Math.floor(padding / 2));
+  large.payload.records[0].message_id += 'x'.repeat(Math.floor(padding / 2));
+  large.payload.records[1].message_id += 'x'.repeat(padding - Math.floor(padding / 2));
   if (new TextEncoder().encode(JSON.stringify(large)).length !== 524_288) throw new Error('qualification_size_invalid');
   await acknowledged(large);
   const committed = await acknowledged(envelope({ frame_kind: 'commit', chunk_count: 2 }));
@@ -158,7 +157,7 @@ export async function exercise() {
       payload: {
         auth_ticket: socket.authTicket, agent_installation_id: installation,
         requested_creator_account_id: account, capabilities: ['capture.chats'], extension_version: '2.0.3',
-        agent_stream_id: crypto.randomUUID(), last_acknowledged_source_seq: 0, applied_config_revision: null,
+        agent_stream_id: crypto.randomUUID(), delivery_contract: 'confirmed-baseline-v1', last_acknowledged_source_seq: 0, applied_config_revision: null,
       },
     }));
   });

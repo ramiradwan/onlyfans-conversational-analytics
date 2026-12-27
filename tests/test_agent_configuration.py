@@ -46,8 +46,13 @@ def reset_transport(inner_protocol_app) -> None:
     transport_manager.reset()
 
 
-def agent_handshake(socket, hello: dict | None = None) -> tuple[dict, dict]:
-    hello = deepcopy(hello or fixture("agent.hello"))
+def agent_handshake(socket, *, applied_revision: str | None = None) -> tuple[dict, dict]:
+    hello = fixture("agent.hello")
+    # These sessions have never delivered a message. The example's checkpoint
+    # would start backup recovery and publish unrelated readiness changes.
+    hello["payload"]["last_acknowledged_source_seq"] = 0
+    if applied_revision is not None:
+        hello["payload"]["applied_config_revision"] = applied_revision
     socket.send_json(hello)
     session = socket.receive_json()
     assert session["type"] == "agent.session"
@@ -212,15 +217,14 @@ def test_config_drift_stays_degraded_for_stale_report_and_clears_on_confirmation
             bridge.receive_json()
 
         with client.websocket_connect("/__test__/agent-protocol") as agent:
-            hello = fixture("agent.hello")
-            hello["payload"]["applied_config_revision"] = BOOTSTRAP_CONFIG_REVISION
-            _, session = agent_handshake(agent, hello)
+            _, session = agent_handshake(agent, applied_revision=BOOTSTRAP_CONFIG_REVISION)
             connected = bridge.receive_json()
             assert connected["type"] == "agent.state"
             assert connected["payload"]["degraded_reason"] is None
 
             published = publish_a_change()
             drift = bridge.receive_json()
+            assert drift["type"] == "agent.state"
             assert drift["payload"]["required_config_revision"] == PUBLISHED_CONFIG_REVISION
             assert drift["payload"]["applied_config_revision"] == BOOTSTRAP_CONFIG_REVISION
             assert drift["payload"]["degraded_reason"] is not None

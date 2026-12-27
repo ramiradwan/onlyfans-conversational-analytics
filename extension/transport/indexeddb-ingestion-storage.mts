@@ -24,5 +24,6 @@ export function createIndexedDbIngestionStorage(
   indexedDb: DatabaseFactory = globalThis.indexedDB,
   options: StorageOptions = {},
 ) {
-  return createAccountStorage<AuthoringRows>(indexedDb, options, INGESTION_DATABASE_NAME_PREFIX, AUTHORING_STORE_SPECS);
+  return createAccountStorage<AuthoringRows>(indexedDb, options, INGESTION_DATABASE_NAME_PREFIX,
+    LEGACY_INGESTION_DATABASE_NAME_PREFIX, AUTHORING_STORE_SPECS);
 }

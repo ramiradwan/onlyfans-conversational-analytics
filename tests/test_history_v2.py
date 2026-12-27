@@ -220,6 +220,108 @@ def test_snapshot_progress_survives_restart_and_conflicting_commit_replay_reject
     assert conflict.code == "chunk_conflict"
 
 
+def test_restore_withdraws_proof_before_repair_and_replays_pending_events_in_order(tmp_path):
+    def reopen():
+        return create_canonical_repositories(
+            "sqlite", canonical_path=tmp_path / "canonical.sqlite3", projection_path=tmp_path / "projection.sqlite3"
+        )
+
+    repositories = reopen()
+    history = repositories.history
+    key, _ = commit_base_snapshot(history)
+    authorize_history(history)
+    at = "2026-07-19T10:01:00Z"
+
+    def reading(generation):
+        return [dict(type="coverage.observed", evidence=dict(generation_id=generation, **item)) for item in (
+            dict(type="generation.started", as_of=at, authorization_revision="consent-1"),
+            dict(type="inventory.ended", observed_at=at),
+            dict(type="conversation.history_started", conversation_id="chat-1", earliest_observed_at=None, observed_at=at),
+            dict(type="conversation.head_reconciled", conversation_id="chat-1", reconciled_through=at),
+            dict(type="generation.closed", closed_at=at),
+        )]
+
+    for sequence in range(1, 66):
+        history.commit_delta(key, delta(sequence, dict(type="chat.upsert", chat=chat())))
+    for sequence, item in enumerate(reading(str(uuid4())), 66):
+        history.commit_delta(key, delta(sequence, item))
+    assert history.coverage(ACCOUNT_ID)["status"] == "complete"
+    repositories.projection.catch_up(ACCOUNT_ID)
+    assert repositories.projection.window_snapshot(ACCOUNT_ID)["coverage"]["status"] == "complete"
+    assert history.checkpoint(key) == 70
+    check = uuid4()
+    with history.database.transaction() as db:
+        db.execute("""UPDATE message_catchup SET active_check_id=?,gap_open=0,confirmed_through=?
+                       WHERE creator_account_id=?""", (str(check), at, ACCOUNT_ID))
+        db.execute("""INSERT INTO message_checks(check_id,creator_account_id,kind,epoch,granted_at,blind,lease_expires_at,state)
+                      VALUES (?,?,'catch_up',1,?,0,?,'active')""", (str(check), ACCOUNT_ID, at, at))
+
+    old, repair = uuid4(), uuid4()
+    old_begin = begin(old, chunks=1, chats=0).model_copy(update=dict(through_seq=70))
+    assert history.begin_snapshot(key, old_begin).status == "accepted"
+    history.add_snapshot_chunk(key, chunk(old, 0, "message", [dict(tombstone=False, message=raw_message("obsolete"))]))
+    assert history.require_recovery(key, 100, "rollback")
+    assert not history.require_recovery(key, 100, "rollback")
+    assert history.coverage(ACCOUNT_ID)["complete_as_of"] is None
+    assert history.coverage(ACCOUNT_ID)["phase"] == "repairing"
+    repositories.projection.catch_up(ACCOUNT_ID)
+    projected = repositories.projection.window_snapshot(ACCOUNT_ID)
+    assert projected["coverage"]["status"] == "partial"
+    assert projected["conversations"][0]["coverage"]["boundary"] is None
+    assert history.catchup.state(ACCOUNT_ID)["proven_until"] is None
+    with history.database.read() as db:
+        assert tuple(db.execute("SELECT first_seq,through_seq FROM ingest_recovery").fetchone()) == (71, 100)
+        assert tuple(db.execute("SELECT active_check_id,gap_open,confirmed_through FROM message_catchup").fetchone()) == (None, 1, None)
+        assert db.execute("SELECT state FROM message_checks").fetchone()[0] == "abandoned"
+    with pytest.raises(InvariantViolation, match="outstanding repair"):
+        history.commit_snapshot(key, commit(old, 1))
+    start = begin(repair, chunks=1, chats=0).model_copy(update=dict(
+        replaces_snapshot_id=old, through_seq=100, discard_coverage_through_seq=107))
+    assert history.begin_snapshot(key, start.model_copy(update=dict(replaces_snapshot_id=uuid4()))).status == "rejected"
+    for fields in (dict(through_seq=101), dict(discard_coverage_through_seq=None)):
+        with pytest.raises(InvariantViolation, match="repair must cover"):
+            history.begin_snapshot(key, start.model_copy(update=fields))
+    assert history.pending_snapshot(key) == (old, 1)
+    assert history.begin_snapshot(key, start).status == "accepted"
+    assert history.begin_snapshot(key, start).status == "duplicate"
+    assert history.commit_snapshot(key, commit(old, 1)).upload_missing
+    with pytest.raises(InvariantViolation, match="message bodies"):
+        history.add_snapshot_chunk(key, chunk(repair, 0, "message", [dict(tombstone=False, message=raw_message("bad"))]))
+    history.add_snapshot_chunk(key, chunk(repair, 0, "message", [
+        dict(tombstone=True, message_id="message-1", chat_id="chat-1")]))
+    history = reopen().history
+    assert not history.require_recovery(key, 100, "rollback")
+    assert history.resume_state(key) == (70, (repair, 1))
+    assert history.commit_delta(key, delta(71, dict(type="chat.upsert", chat=chat()))).status == "gap"
+    assert history.commit_snapshot(key, commit(repair, 1)).committed_source_seq == 100
+    history = reopen().history
+    assert not history.require_recovery(key, 100, "rollback")
+    assert history.resume_state(key) == (100, None)
+    pending = delta(101, dict(type="message.upsert", message=raw_message("pending"))).model_copy(update=dict(check_id=check))
+    assert history.commit_delta(key, pending).status == "accepted"
+    assert history.commit_delta(key, pending).status == "duplicate"
+    for sequence, item in enumerate(reading(str(uuid4())), 102):
+        assert history.commit_delta(key, delta(sequence, item)).status == "accepted"
+    stale_check = dict(type="check.completed", generation_id=str(check), kind="catch_up",
+                       final_source_seq=106, pages_read=1, counts=dict(list=1, messages=0, probes=0))
+    assert history.commit_delta(key, delta(107, dict(type="coverage.observed", evidence=stale_check))).status == "accepted"
+    assert history.catchup.state(ACCOUNT_ID)["proven_until"] is None
+    history.commit_delta(key, delta(108, dict(type="message.upsert", message=raw_message("message-1"))))
+    with history.database.read() as db:
+        assert [row[0] for row in db.execute("SELECT message_id FROM account_messages WHERE is_deleted=0")] == ["pending"]
+        assert db.execute("SELECT COUNT(*) FROM snapshot_message_records").fetchone()[0] == 0
+        assert "check_id" not in json.loads(db.execute("SELECT event_json FROM raw_ingest_events WHERE source_seq=101").fetchone()[0])
+    assert history.coverage(ACCOUNT_ID)["generation_id"] is None
+    assert history.coverage(ACCOUNT_ID)["status"] == "partial"
+    # A new, authorized reading that only reached the head still lacks a boundary.
+    started, ended, boundary, head, closed = reading(str(uuid4()))
+    for sequence, item in enumerate((started, ended, head, closed), 109):
+        history.commit_delta(key, delta(sequence, item))
+    assert history.coverage(ACCOUNT_ID)["status"] == "partial"
+    history.commit_delta(key, delta(113, boundary))
+    assert history.coverage(ACCOUNT_ID)["status"] == "complete"
+
+
 def test_snapshot_commit_rejects_checkpoint_change_after_begin() -> None:
     repositories = create_canonical_repositories("memory")
     key, _ = commit_base_snapshot(repositories.history)

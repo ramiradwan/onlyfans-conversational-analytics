@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -49,7 +49,8 @@ const PRIMARY_KEYS = Object.freeze({
   [INGESTION_STORES.deliveryReceipts]: 'delivery_id',
   [INGESTION_STORES.snapshotManifests]: 'snapshot_id',
   [INGESTION_STORES.snapshotChunks]: 'key',
-  [INGESTION_STORES.snapshotOverrides]: 'key',
+  [INGESTION_STORES.confirmedChats]: 'chat_id',
+  [INGESTION_STORES.recoveryGaps]: 'chat_id',
   [INGESTION_STORES.credentials]: 'key',
 });
 
@@ -87,9 +88,14 @@ class QualificationStorage {
     return path.join(this.chunkDirectory, `${safe}.json`);
   }
 
-  seed(meta, chat, messages) {
+  seed(meta, chat, messages, pending) {
     this.stores.get(INGESTION_STORES.meta).set(INGESTION_META_KEY, clone(meta));
     this.stores.get(INGESTION_STORES.chats).set(chat.chat_id, clone(chat));
+    const { last_source_seq, last_origin, ...confirmed } = chat;
+    this.stores.get(INGESTION_STORES.confirmedChats).set(chat.chat_id, confirmed);
+    const outbox = this.stores.get(INGESTION_STORES.outbox);
+    for (const item of pending) outbox.set(item.source_seq, item);
+    this.orderedKeys.set(INGESTION_STORES.outbox, [...outbox.keys()]);
     const messageStore = this.stores.get(INGESTION_STORES.messages);
     const keys = [];
     for (const message of messages) {
@@ -97,7 +103,7 @@ class QualificationStorage {
       keys.push(message.message_id);
     }
     this.orderedKeys.set(INGESTION_STORES.chats, [chat.chat_id]);
-    this.orderedKeys.set(INGESTION_STORES.messages, keys);
+    this.orderedKeys.set(INGESTION_STORES.messages, keys.sort());
     this.orderedKeys.set(INGESTION_STORES.coverageEvidence, []);
   }
 
@@ -232,40 +238,50 @@ try {
     updated_at: chat.updated_at,
   } });
 
+  // Exercise a full-sized deletion baseline alongside a full-sized live suffix.
+  // The adapter seeds both maps directly so the measured heap excludes setup.
   const messages = [];
+  const pending = [];
+  const pendingOracle = createHash('sha256');
+  const checkpoint = MESSAGE_COUNT + 1;
   for (let index = 0; index < MESSAGE_COUNT; index += 1) {
+    const id = String(index).padStart(6, '0');
+    const deletion = { tombstone: true, message_id: `removed-${id}`, chat_id: chat.chat_id };
+    messages.push({ ...deletion, last_source_seq: index + 2, last_origin: 'signer' });
+    hashRecord(oracle, deletion);
+
     const message = {
-      message_id: `message-${String(index).padStart(6, '0')}`,
+      message_id: `message-${id}`,
       chat_id: chat.chat_id,
       sender_platform_user_id: index % 2 === 0 ? 'fan-1' : 'creator-1',
       text: `qualification-message-${index}`,
       sent_at: new Date(Date.parse('2020-01-01T00:00:00Z') + index * 1_000).toISOString(),
       direction: index % 2 === 0 ? 'inbound' : 'outbound',
-      last_source_seq: 1,
-      last_origin: 'signer',
     };
-    messages.push(message);
-    hashRecord(oracle, { tombstone: false, message: {
-      message_id: message.message_id,
-      chat_id: message.chat_id,
-      sender_platform_user_id: message.sender_platform_user_id,
-      text: message.text,
-      sent_at: message.sent_at,
-      direction: message.direction,
-    } });
+    const source_seq = checkpoint + index + 1;
+    const item = { source_seq, event_id: `50000000-0000-4000-8000-${id.padStart(12, '0')}`,
+      acquisition_origin: 'signer', change: { type: 'message.upsert', message } };
+    pending.push(item);
+    hashRecord(pendingOracle, item);
+    const { text, ...identity } = message;
+    const tag = value => createHmac('sha256', 'fixture').update(JSON.stringify(value)).digest('base64');
+    messages.push({ message_id: message.message_id, chat_id: chat.chat_id, last_source_seq: source_seq,
+      last_origin: 'signer', immutable_mac: tag(identity), wording_mac: tag(text), event_kind_mac: null });
   }
   storage.seed({
     version: INGESTION_STATE_VERSION,
     creator_account_id: ACCOUNT_ID,
     agent_stream_id: STREAM_ID,
     account_epoch: 1,
-    last_source_seq: 1,
-    acknowledged_source_seq: 0,
+    last_source_seq: checkpoint + MESSAGE_COUNT,
+    acknowledged_source_seq: checkpoint,
+    recovery_floor_seq: 0,
     applied_config_revision: 'qualification-config',
-    outbox_count: 0,
-    entity_counts: { chats: 1, messages: MESSAGE_COUNT, coverage_evidence: 0 },
+    outbox_count: MESSAGE_COUNT,
+    entity_counts: { chats: 1, messages: 2 * MESSAGE_COUNT, coverage_evidence: 0 },
     pending_snapshot: null,
-  }, chat, messages);
+  }, chat, messages, pending);
+  pending.length = 0;
   messages.length = 0;
 
   globalThis.gc();
@@ -276,6 +292,7 @@ try {
   const actual = createHash('sha256');
 
   let manifest = await durable.createSnapshot(SNAPSHOT_ID);
+  let pages = 0;
   while (manifest.state !== 'ready') {
     const result = await durable.buildNextSnapshotChunk();
     manifest = result.manifest;
@@ -292,7 +309,7 @@ try {
       observedRecords += result.chunk.records.length;
       for (const record of result.chunk.records) hashRecord(actual, record);
     }
-    if (manifest.next_chunk_index % 25 === 0) {
+    if (++pages % 50 === 0) {
       globalThis.gc();
       peakHeapAfterGc = Math.max(peakHeapAfterGc, process.memoryUsage().heapUsed);
     }
@@ -308,6 +325,18 @@ try {
   globalThis.gc();
   peakHeapAfterGc = Math.max(peakHeapAfterGc, process.memoryUsage().heapUsed);
 
+  assert.equal(manifest.through_seq, checkpoint);
+  const suffix = createHash('sha256');
+  let cursor = checkpoint;
+  while (cursor < checkpoint + MESSAGE_COUNT) {
+    const page = await durable.entriesPage(cursor);
+    assert.ok(page.length > 0 && page.length <= SNAPSHOT_MAX_RECORDS);
+    for (const item of page) {
+      assert.equal(item.source_seq, ++cursor);
+      hashRecord(suffix, item);
+    }
+  }
+  assert.equal(suffix.digest('hex'), pendingOracle.digest('hex'));
   assert.equal(manifest.record_counts.chats, 1);
   assert.equal(manifest.record_counts.messages, MESSAGE_COUNT);
   assert.equal(observedRecords, MESSAGE_COUNT + 1);
@@ -323,6 +352,7 @@ try {
 
   process.stdout.write(`${JSON.stringify({
     messages: MESSAGE_COUNT,
+    pending: MESSAGE_COUNT,
     chunks: manifest.chunk_count,
     max_frame_bytes: maxFrameBytes,
     maximum_page_records: storage.maxPageSize,

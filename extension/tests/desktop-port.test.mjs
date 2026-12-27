@@ -261,7 +261,7 @@ test('replacement without a prior saved-pin presentation and a stale replacement
 test('delayed replacement transaction cannot forget a pin after the task deadline', async t => {
   const indexedDB = new FakeIndexedDb(), store = await openPairingStore({ indexedDB, name: 'desktop-replacement-expiry' });
   t.after(() => store.close());
-  const root = indexedDB.databases.get('desktop-replacement-expiry').stores.get('state').records.get('root');
+  const root = indexedDB.databaseStates.get('desktop-replacement-expiry').stores.get('state').records.get('root');
   root.pin = { pairingId: 'saved-pin', identity: { installation_id: 'saved-installation' } };
   const h = harness(t); h.value.task.purpose = 'browser.pairing-confirmation';
   h.value.creator_account_id = h.next.creator_account_id = 'creator-test'; h.next.state = 'ready';

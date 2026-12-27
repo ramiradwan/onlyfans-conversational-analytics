@@ -1,10 +1,14 @@
-import { mergeObservation } from '../protocol/message-observation.mts';
-import type { CoverageEvidence, RawIngestChange } from '../protocol/read-only-validation.mts';
-import type { ChatMaterial, MessageMaterial } from './ingestion-types.mts';
+import { isMessageObservation, mergeObservation } from '../protocol/message-observation.mts';
+import type { CoverageEvidence, RawIngestChange, RawMessage } from '../protocol/read-only-validation.mts';
+import type {
+  ChatMaterial, IngestionTransaction, MessageMaterial, MessageReceipt, MessageTombstone,
+} from './ingestion-types.mts';
 
 type MergeResult<T> = { action: 'insert' | 'replace' | 'noop'; value: T };
+type MessageInput = (RawMessage & { tombstone?: false }) | MessageTombstone;
+type Comparison = Pick<IngestionTransaction, 'messageComparison'>;
 type Entity = { kind: 'chat'; id: string; value: ChatMaterial }
-  | { kind: 'message'; id: string; value: MessageMaterial }
+  | { kind: 'message'; id: string; value: MessageInput }
   | { kind: 'coverage_evidence'; id: null; value: CoverageEvidence };
 
 export class InvariantViolation extends Error {
@@ -48,7 +52,7 @@ function requireEntityId<Key extends 'chat_id' | 'message_id'>(entity: Record<Ke
   return value;
 }
 
-function messageTombstone(entity: MessageMaterial, fallbackChatId: string | null = null) {
+function messageTombstone(entity: MessageTombstone, fallbackChatId: string | null = null) {
   const messageId = requireEntityId(entity, 'message_id', 'Message tombstone');
   const chatId = entity?.chat_id ?? fallbackChatId;
   if (typeof chatId !== 'string' || chatId.length === 0) {
@@ -121,13 +125,34 @@ export function mergeChat(existing: ChatMaterial | null | undefined, incoming: C
   );
 }
 
-/** Keep the last wording for deduplication. Brain owns the stored text. */
-export function mergeMessage(existing: MessageMaterial | null | undefined, incoming: MessageMaterial): MergeResult<MessageMaterial> {
+async function messageReceipt(message: RawMessage, tx: Comparison): Promise<MessageReceipt> {
+  const { text, event_kind, observation: evidence, ...immutable } = message;
+  const message_id = message.message_id;
+  const chat_id = requireEntityId(message, 'chat_id', 'Message');
+  const observation = evidence === undefined ? undefined : clone(evidence);
+  if (typeof text !== 'string' || (observation !== undefined && !isMessageObservation(observation, message_id))) {
+    throw new InvariantViolation('invalid_entity', 'Invalid message text or observation');
+  }
+  const [immutable_mac, wording_mac, event_kind_mac] = await Promise.all([
+    tx.messageComparison(message_id, 'immutable', canonical(immutable)),
+    tx.messageComparison(message_id, 'wording', text),
+    event_kind == null ? null : tx.messageComparison(message_id, 'event_kind', canonical(event_kind)),
+  ]);
+  return {
+    message_id, chat_id, immutable_mac, wording_mac, event_kind_mac,
+    ...(observation === undefined ? {} : { observation }),
+  };
+}
+
+/** Only the queued change needs the original wording and kind. */
+export async function mergeMessage(
+  existing: MessageMaterial | null | undefined, incoming: MessageInput, tx: Comparison, resetObservation = false,
+): Promise<MergeResult<MessageMaterial>> {
   const incomingId = requireEntityId(incoming, 'message_id', 'Message');
   if (existing === null || existing === undefined) {
     return {
       action: 'insert',
-      value: clone(incoming.tombstone === true ? messageTombstone(incoming) : incoming),
+      value: incoming.tombstone === true ? messageTombstone(incoming) : await messageReceipt(incoming, tx),
     };
   }
   const existingId = requireEntityId(existing, 'message_id', 'Stored message');
@@ -162,25 +187,22 @@ export function mergeMessage(existing: MessageMaterial | null | undefined, incom
       value: nextTombstone,
     };
   }
-  const { text: existingText, event_kind: existingKind, observation: prior, ...existingRecord } = existing;
-  const { text: incomingText, event_kind: incomingKind, observation: next, ...incomingRecord } = incoming;
-  if (normalizedMaterialEqual(existingRecord, incomingRecord)) {
-    // Keep evidence for different wordings separate, including in a repair snapshot.
-    if (existingText !== incomingText) return { action: 'replace', value: clone(incoming) };
-    const observation = mergeObservation(prior, next);
-    if ((incomingKind == null || normalizedMaterialEqual(existingKind, incomingKind))
-      && normalizedMaterialEqual(prior, observation)) {
-      return { action: 'noop', value: clone(existing) };
-    }
-    const value = { ...existing };
-    if (incomingKind != null) value.event_kind = incomingKind;
-    if (observation) value.observation = observation;
-    return { action: 'replace', value: clone(value) };
+  const receipt = await messageReceipt(incoming, tx);
+  if (existing.immutable_mac !== receipt.immutable_mac) {
+    throw new InvariantViolation(
+      'material_conflict',
+      `Message ${incomingId} has conflicting immutable material`,
+    );
   }
-  throw new InvariantViolation(
-    'material_conflict',
-    `Message ${incomingId} has conflicting immutable material`,
-  );
+  // Evidence applies to one wording and may have been lost in a restore.
+  if (resetObservation || existing.wording_mac !== receipt.wording_mac) return { action: 'replace', value: receipt };
+  receipt.event_kind_mac ??= existing.event_kind_mac;
+  const observation = mergeObservation(existing.observation, receipt.observation);
+  if (receipt.event_kind_mac === existing.event_kind_mac && normalizedMaterialEqual(existing.observation, observation)) {
+    return { action: 'noop', value: clone(existing) };
+  }
+  if (observation) receipt.observation = clone(observation);
+  return { action: 'replace', value: receipt };
 }
 
 export function entityForChange(change: RawIngestChange): Entity {

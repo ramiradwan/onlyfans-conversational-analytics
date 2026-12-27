@@ -119,6 +119,7 @@ class AgentLease:
     status: Literal["connected", "stale", "disconnected"] = "connected"
     refused_coverage_seq: int | None = None
     pending_snapshot_id: UUID | None = None
+    acknowledged_source_seq: int = 0
 
 
 class ProgressStream:
@@ -836,6 +837,8 @@ class InMemoryTransportManager:
                 previous.status = "disconnected"
             self.active_agents[creator_account_id] = lease
             self.agent_connections[lease.connection_id] = lease
+            if lease.acknowledged_source_seq:
+                self.history.require_recovery(self.stream_key(lease), lease.acknowledged_source_seq, "rollback")
             self.catchup.admit(creator_account_id, installation=str(lease.agent_installation_id),
                 stream=str(lease.agent_stream_id), supported=catchup, now=lease.last_heartbeat_at)
         return config_record
@@ -851,6 +854,7 @@ class InMemoryTransportManager:
         config_auth_ticket: str = DEV_AGENT_AUTH_TICKET,
         applied_config_revision: str | None,
         capabilities: list[str] | tuple[str, ...] = (),
+        acknowledged_source_seq: int = 0,
         now: datetime | None = None,
     ) -> AgentLease:
         lease = AgentLease(
@@ -864,6 +868,7 @@ class InMemoryTransportManager:
             config_auth_ticket=config_auth_ticket,
             applied_config_revision=applied_config_revision,
             last_heartbeat_at=now or utc_now(),
+            acknowledged_source_seq=acknowledged_source_seq,
         )
         try:
             config_record = await self.canonical_database.writer.run(
@@ -1042,16 +1047,22 @@ class InMemoryTransportManager:
     def ingest_snapshot(self, lease: AgentLease, payload: Any) -> IngestResult:
         key = self.stream_key(lease)
         if payload.frame_kind == "begin":
-            return self.history.begin_snapshot(key, payload)
+            return self.history.begin_snapshot(key, payload, agent_baseline=True)
         if payload.frame_kind == "chunk":
-            return self.history.add_snapshot_chunk(key, payload)
+            return self.history.add_snapshot_chunk(key, payload, agent_baseline=True)
         if payload.frame_kind == "commit":
-            return self.history.commit_snapshot(key, payload)
+            return self.history.commit_snapshot(key, payload, agent_baseline=True)
         raise InvariantViolation(f"unsupported snapshot frame {payload.frame_kind!r}")
 
     @_guard_agent_write
     def ingest_delta(self, lease: AgentLease, payload: Any) -> IngestResult:
-        return self.history.commit_delta(self.stream_key(lease), payload)
+        key = self.stream_key(lease)
+        try:
+            return self.history.commit_delta(key, payload)
+        except InvariantViolation:
+            if payload.change.type == "coverage.observed":
+                self.history.require_recovery(key, payload.source_seq, "refused_coverage")
+            raise
 
     async def _run_projection_worker(self, account_id: str) -> dict[str, Any] | None:
         latest = None

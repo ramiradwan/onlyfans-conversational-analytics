@@ -94,6 +94,8 @@ export interface CatchupControl extends NonPageRow, NonCheckRow {
   minute?: number;
   used?: number;
   history_pending?: boolean;
+  recovering?: boolean;
+  recovery_not_before?: number;
   history_at?: number;
   rpc_not_before?: number;
   rpc_failures?: number;

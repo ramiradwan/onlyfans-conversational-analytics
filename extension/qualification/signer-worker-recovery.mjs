@@ -144,12 +144,16 @@ try {
   assert.ok(conversations.every((job) => job.phase === 'complete'));
   assert.deepEqual(final.chats.map((chat) => chat.chat_id), TRAVERSAL_CHAT_IDS);
   assert.deepEqual(final.messages.map((message) => message.message_id), TRAVERSAL_MESSAGE_IDS);
-  for (const message of final.messages) {
-    const { last_source_seq, last_origin, event_kind, ...material } = message;
-    assert.deepEqual(material, expectedTraversalMessage(message.message_id));
+  for (const receipt of final.messages) {
+    const item = final.outbox.find(row => row.source_seq === receipt.last_source_seq);
+    assert.equal(item.change.type, 'message.upsert');
+    const { event_kind, ...material } = item.change.message;
+    assert.deepEqual(material, expectedTraversalMessage(receipt.message_id));
+    assert.equal('text' in receipt || 'event_kind' in receipt, false);
+    assert.ok(receipt.event_kind_mac);
     assert.equal(event_kind.schema, 'connector-history-kind/v1');
     assert.equal(event_kind.kind, 'unknown');
-    assert.equal(event_kind.context.conversation_id, message.chat_id);
+    assert.equal(event_kind.context.conversation_id, receipt.chat_id);
   }
   assert.deepEqual(final.evidence.map((row) => row.evidence)
     .filter((row) => row.type === 'conversation.history_started')

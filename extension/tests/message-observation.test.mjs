@@ -46,35 +46,44 @@ test('the shared message validator enforces bounds and refuses untrusted nested 
   }
 });
 
-test('enrichment is order independent, conflicts persist and opaque IDs cannot collide with state words', () => {
+function comparison() {
+  const storage = new InMemoryIngestionStorage();
+  return (existing, incoming) => storage.runTransaction('readwrite', ['messages'],
+    tx => mergeMessage(existing, incoming, tx));
+}
+
+test('enrichment is order independent, conflicts persist and opaque IDs cannot collide with state words', async () => {
+  const merge = comparison();
   const first = withEvidence({ ...sparse, reply: ['ref', 'null'] });
   const second = withEvidence({ ...rich, reply: ['absent'] });
-  const joined = mergeMessage(first, second).value;
-  assert.deepEqual(joined, mergeMessage(second, first).value);
+  const joined = (await merge((await merge(null, first)).value, second)).value;
+  assert.deepEqual(joined, (await merge((await merge(null, second)).value, first)).value);
   assert.deepEqual(joined.observation.reply, first.observation.reply);
-  const conflict = mergeMessage(joined, withEvidence({ ...rich, is_from_queue: true })).value;
+  const conflict = (await merge(joined, withEvidence({ ...rich, is_from_queue: true }))).value;
   assert.deepEqual(conflict.observation.reply, ['conflict']);
   assert.equal(conflict.observation.is_from_queue, 'conflict');
-  assert.equal(mergeMessage(conflict, first).action, 'noop');
+  assert.equal((await merge(conflict, first)).action, 'noop');
   const different = { ...second, text: 'different' };
-  assert.deepEqual(mergeMessage(joined, different), { action: 'replace', value: different });
-  const removed = mergeMessage(joined, { message_id: 'source', tombstone: true }).value;
+  assert.deepEqual(await merge(joined, different), { action: 'replace', value: (await merge(null, different)).value });
+  const removed = (await merge(joined, { message_id: 'source', tombstone: true })).value;
   assert.equal(Object.hasOwn(removed, 'observation'), false);
-  assert.throws(() => mergeMessage(removed, second), /resurrected/);
+  await assert.rejects(merge(removed, second), /resurrected/);
 });
 
-test('a change timestamp alone enriches the observation once and never selects a wording', () => {
-  const first = withEvidence(rich);
+test('a change timestamp alone enriches the observation once and never selects a wording', async () => {
+  const merge = comparison();
+  const { value: first } = await merge(null, withEvidence(rich));
   const second = withEvidence({ ...rich, changed_at: '2026-01-02T03:04:06.000Z' });
-  const result = mergeMessage(first, second);
+  const result = await merge(first, second);
   assert.equal(result.action, 'replace');
-  assert.deepEqual(result.value, withEvidence({ ...rich, changed_at: 'conflict' }));
-  assert.equal(mergeMessage(result.value, second).action, 'noop');
+  assert.deepEqual(result.value, { ...first, observation: { ...rich, changed_at: 'conflict' } });
+  assert.equal((await merge(result.value, second)).action, 'noop');
 });
 
 for (const [label, Outbox] of [['packaged', DurableIngestOutbox], ['authoring', AuthoringOutbox]]) {
-  test(`${label} outbox preserves one enriched record through snapshot and repeated delivery`, async () => {
-    const box = new Outbox({ storage: new InMemoryIngestionStorage(), creatorAccountId: 'owner' });
+  test(`${label} outbox reconciles observations locally and excludes them from repair`, async () => {
+    const storage = new InMemoryIngestionStorage();
+    const box = new Outbox({ storage, creatorAccountId: 'owner' });
     await box.initialize();
     await box.enqueue({ type: 'chat.upsert', chat: { chat_id: 'thread', record_kind: 'placeholder',
       platform_user_id: null, display_name: null, updated_at: null } });
@@ -97,11 +106,12 @@ for (const [label, Outbox] of [['packaged', DurableIngestOutbox], ['authoring', 
     const { message: record } = entries[1].change;
     const bytes = Buffer.byteLength(JSON.stringify(record)) - Buffer.byteLength(JSON.stringify(message));
     assert.ok(bytes > 0 && bytes <= 512);
+    await box.acknowledge(box.identityState().last_source_seq);
     const { chunk_count: count } = await box.prepareSnapshot();
     const records = [];
     for (let i = 0; i < count; i++) records.push(...(await box.snapshotChunkFrame(i)).records);
-    assert.deepEqual(records.filter(row => row.message).map(row => row.message), [
-      withEvidence({ ...rich, basis: 'flag', sources: ['authenticated-history', 'passive-message'] }),
-    ]);
+    assert.equal(records.some(row => row.message), false);
+    assert.deepEqual(storage.stores.get('messages').get('source').observation,
+      { ...rich, basis: 'flag', sources: ['authenticated-history', 'passive-message'] });
   });
 }

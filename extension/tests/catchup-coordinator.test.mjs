@@ -314,6 +314,37 @@ test('a contradiction retries once on a version change and never restarts the in
   assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).unread_reason, 'refused');
 });
 
+test('a fresh inventory after restore cannot retry a contradiction on the same version', async () => {
+  const r = await rig({ list: [] });
+  await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '101', record_kind: 'full',
+    platform_user_id: '101', display_name: null, updated_at: stamp() } });
+  await r.passive(message('first'));
+  const attempts = [];
+  const wake = async version => {
+    const history = r.history(q => {
+      if (q.operation === 'identity') return { success: true, operation: q.operation, data: { id: '9001' } };
+      if (q.operation === 'conversations') return page(q.operation, [conversation('101')]);
+      attempts.push(version);
+      return page(q.operation, [{ ...message('first'), sender_platform_user_id: 'other' }]);
+    }, { extensionVersion: version });
+    await history.wake();
+    history.stop();
+    r.clock += 86_400_000;
+  };
+  await wake('1');
+  const confirmed = r.outbox.identityState().last_source_seq;
+  await r.outbox.acknowledge(confirmed);
+  await r.outbox.reconcileCheckpoint(0);
+  const manifest = await r.outbox.prepareSnapshot();
+  await r.outbox.acknowledge(confirmed, manifest.snapshot_id, { snapshot_id: manifest.snapshot_id,
+    next_expected_chunk_index: manifest.chunk_count, committed: true });
+  await wake('1');
+  assert.deepEqual(attempts, ['1']);
+  await wake('2');
+  await wake('2');
+  assert.deepEqual(attempts, ['1', '2']);
+});
+
 test('a failed check leaves the earliest missing interval to the reading across restarts', async () => {
   const r = await rig({ list: [conversation('101'), conversation('102')], read: q => {
     if (q.operation === 'conversations') return page(q.operation, [conversation('101'), conversation('102')]);
@@ -1066,9 +1097,9 @@ test('a changed head allows the rest of the page through on the initial reading 
   const { chunk_count: count } = await r.outbox.prepareSnapshot();
   const records = [];
   for (let i = 0; i < count; i++) records.push(...(await r.outbox.snapshotChunkFrame(i)).records);
-  const saved = records.flatMap(row => row.message ?? []);
-  assert.deepEqual(saved.map(m => m.message_id).sort(), ['four', 'm101', 'one', 'three', 'two']);
-  assert.equal(saved.find(m => m.message_id === 'm101').text, 'Third');
+  assert.equal(records.some(row => row.message), false);
+  assert.deepEqual(await r.ids(), ['four', 'm101', 'one', 'three', 'two']);
+  assert.equal(Object.hasOwn(r.storage.stores.get('messages').get('m101'), 'text'), false);
 });
 
 test('a failed chat loses head proof once and the check finishes for the others', async () => {
@@ -1076,10 +1107,11 @@ test('a failed chat loses head proof once and the check finishes for the others'
     '101': [{ ...message('conflict'), sender_platform_user_id: 'other' }], '102': [message('missed', '102')],
   } });
   await r.passive(message('conflict'));
+  const original = r.storage.stores.get('messages').get('conflict');
   await r.coordinator.wake();
   assert.deepEqual(r.calls.map(call => call.chat), [undefined, '101', '102']);
   assert.deepEqual(await r.ids(), ['conflict', 'missed']);
-  assert.equal(r.storage.stores.get('messages').get('conflict').sender_platform_user_id, '101');
+  assert.deepEqual(r.storage.stores.get('messages').get('conflict'), original);
   assert.equal((await r.evidence('check.abandoned')).length, 0);
   assert.equal((await r.evidence('check.completed')).length, 1);
   assert.equal((await r.evidence('check.inventory_closed'))[0].changed, 1);

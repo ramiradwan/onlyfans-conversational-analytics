@@ -71,6 +71,32 @@ def parse_valid_fixture(path: Path) -> object:
 VALID_FIXTURES = sorted(path for path in FIXTURE_ROOT.glob("*.json"))
 
 
+def test_delivery_contract_is_required_even_when_resuming_a_current_checkpoint():
+    frame = json.loads((FIXTURE_ROOT / "agent.hello.json").read_text(encoding="utf-8"))
+    assert frame["payload"].pop("delivery_contract") == "confirmed-baseline-v1"
+    with pytest.raises(ValidationError):
+        AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(frame))
+    frame["payload"]["delivery_contract"] = "unknown"
+    with pytest.raises(ValidationError):
+        AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(frame))
+
+
+def test_repair_metadata_is_explicit_and_never_admits_snapshot_coverage():
+    frame = json.loads((FIXTURE_ROOT / "ingest.snapshot.json").read_text(encoding="utf-8"))
+    begin = frame["payload"]
+    begin["record_counts"]["coverage_evidence"] = 0
+    begin.update(through_seq=100, discard_coverage_through_seq=101,
+                 replaces_snapshot_id="40000000-0000-4000-8000-000000000002")
+    assert AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(frame)).payload.discard_coverage_through_seq == 101
+    for invalid in (
+        dict(discard_coverage_through_seq=99), dict(discard_coverage_through_seq=None),
+        dict(replaces_snapshot_id=None), dict(replaces_snapshot_id=begin["snapshot_id"]),
+        dict(record_counts=dict(begin["record_counts"], coverage_evidence=1)),
+    ):
+        with pytest.raises(ValidationError):
+            AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(dict(frame, payload=dict(begin, **invalid))))
+
+
 @pytest.mark.parametrize("fixture", VALID_FIXTURES, ids=lambda path: path.stem)
 def test_every_operation_has_a_valid_golden_fixture(fixture: Path) -> None:
     assert len(VALID_FIXTURES) == 27
