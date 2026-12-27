@@ -7,6 +7,7 @@ import hashlib
 import os
 import stat
 from pathlib import Path
+from threading import Lock
 
 
 class PrivateFileSecurityError(RuntimeError):
@@ -112,28 +113,54 @@ def sync_directory(path: str | Path) -> None:
             os.close(descriptor)
 
 
-def _sid_string(sid: object, advapi32: object, kernel32: object) -> str:
-    import ctypes
-
-    convert = advapi32.ConvertSidToStringSidW
-    convert.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
-    convert.restype = ctypes.c_int
-    value = ctypes.c_wchar_p()
-    if not convert(sid, ctypes.byref(value)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    local_free = kernel32.LocalFree
-    local_free.argtypes = [ctypes.c_void_p]
-    local_free.restype = ctypes.c_void_p
-    try:
-        return str(value.value)
-    finally:
-        local_free(ctypes.cast(value, ctypes.c_void_p))
+# Fixed ABI layouts: do not create a new cached pointer type per observation.
+class _WindowsFileTime(ctypes.Structure):
+    _fields_ = [('low', ctypes.c_uint32), ('high', ctypes.c_uint32)]
 
 
-def _windows_user_sid(advapi32: object, kernel32: object) -> str:
-    """Read TokenUser, never the elevated token's Administrators default owner."""
-    import ctypes
+class _WindowsFileInformation(ctypes.Structure):
+    _fields_ = [('attributes', ctypes.c_uint32), ('creation', _WindowsFileTime),
+                ('access', _WindowsFileTime), ('write', _WindowsFileTime),
+                ('volume', ctypes.c_uint32), ('size_high', ctypes.c_uint32),
+                ('size_low', ctypes.c_uint32), ('links', ctypes.c_uint32),
+                ('index_high', ctypes.c_uint32), ('index_low', ctypes.c_uint32)]
 
+
+class _WindowsSecurityAttributes(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint32),
+        ("descriptor", ctypes.c_void_p),
+        ("inherit_handle", ctypes.c_int),
+    ]
+
+
+class _WindowsAcl(ctypes.Structure):
+    _fields_ = [
+        ("AclRevision", ctypes.c_ubyte),
+        ("Sbz1", ctypes.c_ubyte),
+        ("AclSize", ctypes.c_ushort),
+        ("AceCount", ctypes.c_ushort),
+        ("Sbz2", ctypes.c_ushort),
+    ]
+
+
+class _WindowsAceHeader(ctypes.Structure):
+    _fields_ = [
+        ("AceType", ctypes.c_ubyte),
+        ("AceFlags", ctypes.c_ubyte),
+        ("AceSize", ctypes.c_ushort),
+    ]
+
+
+_windows_libraries = None
+_windows_lock = Lock()
+
+
+def _configure_token_calls(advapi32, kernel32) -> None:
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+    advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
     kernel32.GetCurrentThread.restype = ctypes.c_void_p
     kernel32.GetCurrentProcess.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -152,6 +179,80 @@ def _windows_user_sid(advapi32: object, kernel32: object) -> str:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     advapi32.GetTokenInformation.restype = ctypes.c_int
+
+
+def _load_windows_dlls():
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _configure_token_calls(advapi32, kernel32)
+    # A null security-attributes pointer opens an existing file. Sidecar creation passes a descriptor.
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_WindowsSecurityAttributes),
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WindowsFileInformation)]
+    kernel32.GetFileInformationByHandle.restype = ctypes.c_int
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+    # The five outputs are the owner, group, DACL, SACL and descriptor.
+    out = ctypes.POINTER(ctypes.c_void_p)
+    security_args = (ctypes.c_int, ctypes.c_uint32, out, out, out, out, out)
+    advapi32.GetNamedSecurityInfoW.argtypes = [ctypes.c_wchar_p, *security_args]
+    advapi32.GetNamedSecurityInfoW.restype = ctypes.c_uint32
+    advapi32.GetSecurityInfo.argtypes = [ctypes.c_void_p, *security_args]
+    advapi32.GetSecurityInfo.restype = ctypes.c_uint32
+    advapi32.GetSecurityDescriptorControl.restype = ctypes.c_int
+    advapi32.GetAce.restype = ctypes.c_int
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = ctypes.c_int
+    advapi32.GetSecurityDescriptorOwner.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int),
+    ]
+    advapi32.GetSecurityDescriptorOwner.restype = ctypes.c_int
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
+    return advapi32, kernel32
+
+
+def _windows_dlls():
+    """Publish the complete signatures once. Handles, tokens and results remain per call."""
+    global _windows_libraries
+    if _windows_libraries is None:
+        with _windows_lock:
+            if _windows_libraries is None:
+                _windows_libraries = _load_windows_dlls()
+    return _windows_libraries
+
+
+def _sid_string(sid: object, advapi32: object, kernel32: object) -> str:
+    value = ctypes.c_wchar_p()
+    if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(value)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return str(value.value)
+    finally:
+        kernel32.LocalFree(ctypes.cast(value, ctypes.c_void_p))
+
+
+def _windows_user_sid() -> str:
+    """Read TokenUser, never the elevated token's Administrators default owner."""
+    advapi32, kernel32 = _windows_dlls()
     token = ctypes.c_void_p()
     if not advapi32.OpenThreadToken(kernel32.GetCurrentThread(), 0x0008, True,
                                     ctypes.byref(token)):
@@ -179,22 +280,11 @@ def _windows_user_sid(advapi32: object, kernel32: object) -> str:
 
 def _windows_private_descriptor(advapi: object, user_sid: str) -> ctypes.c_void_p:
     """Allocate the owner-only descriptor. Its caller releases it with LocalFree."""
-    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
-                        ctypes.POINTER(ctypes.c_uint32)]
-    convert.restype = ctypes.c_int
     descriptor = ctypes.c_void_p()
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
     if not convert(f"O:{user_sid}D:P(A;;FA;;;{user_sid})", 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
     return descriptor
-
-
-class _WindowsSecurityAttributes(ctypes.Structure):
-    _fields_ = [
-        ("length", ctypes.c_uint32),
-        ("descriptor", ctypes.c_void_p),
-        ("inherit_handle", ctypes.c_int),
-    ]
 
 
 def create_private_windows_wal_files(database: Path) -> None:
@@ -216,24 +306,17 @@ def create_private_windows_wal_files(database: Path) -> None:
     if not missing:
         return
 
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    create = kernel.CreateFileW
-    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                       ctypes.POINTER(_WindowsSecurityAttributes), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    create.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    kernel.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel.LocalFree.restype = ctypes.c_void_p
+    advapi, kernel = _windows_dlls()
     try:
-        descriptor = _windows_private_descriptor(advapi, _windows_user_sid(advapi, kernel))
+        descriptor = _windows_private_descriptor(advapi, _windows_user_sid())
         try:
             attributes = _WindowsSecurityAttributes(ctypes.sizeof(_WindowsSecurityAttributes), descriptor, False)
             for path in missing:
                 # GENERIC_WRITE, share read/write/delete, CREATE_NEW, FILE_ATTRIBUTE_NORMAL.
                 # Never replace or truncate an existing SQLite file.
-                handle = create(str(path), 0x40000000, 1 | 2 | 4, ctypes.byref(attributes), 1, 0x80, None)
+                handle = kernel.CreateFileW(
+                    str(path), 0x40000000, 1 | 2 | 4, ctypes.byref(attributes), 1, 0x80, None,
+                )
                 if handle == wintypes.HANDLE(-1).value:
                     error = ctypes.get_last_error()
                     if error == 80:  # ERROR_FILE_EXISTS
@@ -248,28 +331,10 @@ def create_private_windows_wal_files(database: Path) -> None:
 
 
 def _set_windows_owner_only_acl(path: Path) -> None:
-    import ctypes
-
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    local_free = kernel32.LocalFree
-    local_free.argtypes = [ctypes.c_void_p]
-    local_free.restype = ctypes.c_void_p
-    get_security = advapi32.GetNamedSecurityInfoW
-    get_security.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_int,
-        ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    get_security.restype = ctypes.c_uint32
+    advapi32, kernel32 = _windows_dlls()
     owner = ctypes.c_void_p()
     descriptor = ctypes.c_void_p()
-    result = get_security(
+    result = advapi32.GetNamedSecurityInfoW(
         str(path),
         1,
         0x00000001,
@@ -284,41 +349,18 @@ def _set_windows_owner_only_acl(path: Path) -> None:
     try:
         owner_sid = _sid_string(owner, advapi32, kernel32)
     finally:
-        local_free(descriptor)
+        kernel32.LocalFree(descriptor)
 
-    user_sid = _windows_user_sid(advapi32, kernel32)
+    user_sid = _windows_user_sid()
     if owner_sid not in (user_sid, "S-1-5-32-544"):
         raise OSError("private object belongs to another Windows owner")
 
-    get_dacl = advapi32.GetSecurityDescriptorDacl
-    get_dacl.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int),
-    ]
-    get_dacl.restype = ctypes.c_int
-    get_owner = advapi32.GetSecurityDescriptorOwner
-    get_owner.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-                         ctypes.POINTER(ctypes.c_int)]
-    get_owner.restype = ctypes.c_int
-    set_security = advapi32.SetNamedSecurityInfoW
-    set_security.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_int,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    set_security.restype = ctypes.c_uint32
     private_descriptor = _windows_private_descriptor(advapi32, user_sid)
     try:
         present = ctypes.c_int()
         defaulted = ctypes.c_int()
         dacl = ctypes.c_void_p()
-        if not get_dacl(
+        if not advapi32.GetSecurityDescriptorDacl(
             private_descriptor,
             ctypes.byref(present),
             ctypes.byref(dacl),
@@ -328,10 +370,11 @@ def _set_windows_owner_only_acl(path: Path) -> None:
         if not present.value or not dacl.value:
             raise OSError("private DACL was not created")
         user_owner = ctypes.c_void_p()
-        if not get_owner(private_descriptor, ctypes.byref(user_owner),
-                         ctypes.byref(defaulted)):
+        if not advapi32.GetSecurityDescriptorOwner(
+            private_descriptor, ctypes.byref(user_owner), ctypes.byref(defaulted)
+        ):
             raise ctypes.WinError(ctypes.get_last_error())
-        result = set_security(
+        result = advapi32.SetNamedSecurityInfoW(
             str(path),
             1,
             (0x00000001 if owner_sid != user_sid else 0) | 0x00000004 | 0x80000000,
@@ -343,49 +386,12 @@ def _set_windows_owner_only_acl(path: Path) -> None:
         if result:
             raise ctypes.WinError(result)
     finally:
-        local_free(private_descriptor)
+        kernel32.LocalFree(private_descriptor)
 
 
 def _windows_acl_is_owner_only(path: Path, *, handle=None) -> bool:
-    import ctypes
-
-    class Acl(ctypes.Structure):
-        _fields_ = [
-            ("AclRevision", ctypes.c_ubyte),
-            ("Sbz1", ctypes.c_ubyte),
-            ("AclSize", ctypes.c_ushort),
-            ("AceCount", ctypes.c_ushort),
-            ("Sbz2", ctypes.c_ushort),
-        ]
-
-    class AceHeader(ctypes.Structure):
-        _fields_ = [
-            ("AceType", ctypes.c_ubyte),
-            ("AceFlags", ctypes.c_ubyte),
-            ("AceSize", ctypes.c_ushort),
-        ]
-
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    local_free = kernel32.LocalFree
-    local_free.argtypes = [ctypes.c_void_p]
-    local_free.restype = ctypes.c_void_p
+    advapi32, kernel32 = _windows_dlls()
     get_security = advapi32.GetNamedSecurityInfoW if handle is None else advapi32.GetSecurityInfo
-    get_security.argtypes = [
-        ctypes.c_wchar_p if handle is None else ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    get_security.restype = ctypes.c_uint32
-    get_control = advapi32.GetSecurityDescriptorControl
-    get_control.restype = ctypes.c_int
-    get_ace = advapi32.GetAce
-    get_ace.restype = ctypes.c_int
     owner = ctypes.c_void_p()
     dacl = ctypes.c_void_p()
     descriptor = ctypes.c_void_p()
@@ -404,17 +410,17 @@ def _windows_acl_is_owner_only(path: Path, *, handle=None) -> bool:
     try:
         control = ctypes.c_ushort()
         revision = ctypes.c_uint32()
-        if not get_control(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+        if not advapi32.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
             raise ctypes.WinError(ctypes.get_last_error())
         if not dacl.value or not control.value & 0x1000:
             return False
-        acl = Acl.from_address(dacl.value)
+        acl = _WindowsAcl.from_address(dacl.value)
         if acl.AceCount != 1:
             return False
         ace = ctypes.c_void_p()
-        if not get_ace(dacl, 0, ctypes.byref(ace)):
+        if not advapi32.GetAce(dacl, 0, ctypes.byref(ace)):
             raise ctypes.WinError(ctypes.get_last_error())
-        header = AceHeader.from_address(ace.value)
+        header = _WindowsAceHeader.from_address(ace.value)
         mask = ctypes.c_uint32.from_address(ace.value + 4).value
         ace_sid = ctypes.c_void_p(ace.value + 8)
         return bool(
@@ -422,10 +428,10 @@ def _windows_acl_is_owner_only(path: Path, *, handle=None) -> bool:
             and mask & 0x001F01FF == 0x001F01FF
             and _sid_string(ace_sid, advapi32, kernel32)
             == _sid_string(owner, advapi32, kernel32)
-            == _windows_user_sid(advapi32, kernel32)
+            == _windows_user_sid()
         )
     finally:
-        local_free(descriptor)
+        kernel32.LocalFree(descriptor)
 
 
 
@@ -496,36 +502,14 @@ def private_file_identity(path: str | Path, *, missing_ok: bool = False,
         raise PrivateFileSecurityError('private file identity/security could not be verified') from error
 
 
-# Fixed ABI layouts: do not create a new cached pointer type per observation.
-class _WindowsFileTime(ctypes.Structure):
-    _fields_ = [('low', ctypes.c_uint32), ('high', ctypes.c_uint32)]
-
-class _WindowsFileInformation(ctypes.Structure):
-    _fields_ = [('attributes', ctypes.c_uint32), ('creation', _WindowsFileTime),
-                ('access', _WindowsFileTime), ('write', _WindowsFileTime),
-                ('volume', ctypes.c_uint32), ('size_high', ctypes.c_uint32),
-                ('size_low', ctypes.c_uint32), ('links', ctypes.c_uint32),
-                ('index_high', ctypes.c_uint32), ('index_low', ctypes.c_uint32)]
-
-
 def _windows_private_file_observation(path: Path, *, missing_ok: bool = False, require_single_link: bool = False):
-    import ctypes
-
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    create = kernel.CreateFileW
-    create.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
-                       ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
-    create.restype = ctypes.c_void_p
-    close = kernel.CloseHandle
-    close.argtypes = [ctypes.c_void_p]; close.restype = ctypes.c_int
-    info = kernel.GetFileInformationByHandle
-    info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WindowsFileInformation)]
-    info.restype = ctypes.c_int
+    _, kernel = _windows_dlls()
     # READ_CONTROL | FILE_READ_ATTRIBUTES; share read/write/delete; OPEN_EXISTING.
     # OPEN_REPARSE_POINT prevents following a changed final path component. No
     # backup privilege, file creation, priority boost or cache hint is requested.
-    handle = create(str(path), 0x00020000 | 0x0080, 1 | 2 | 4,
-                    None, 3, 0x00200000, None)
+    handle = kernel.CreateFileW(
+        str(path), 0x00020000 | 0x0080, 1 | 2 | 4, None, 3, 0x00200000, None,
+    )
     if handle == ctypes.c_void_p(-1).value:
         error = ctypes.get_last_error()
         if missing_ok and error in (2, 3):
@@ -533,7 +517,7 @@ def _windows_private_file_observation(path: Path, *, missing_ok: bool = False, r
         raise ctypes.WinError(error)
     try:
         metadata = _WindowsFileInformation()
-        if not info(handle, ctypes.byref(metadata)):
+        if not kernel.GetFileInformationByHandle(handle, ctypes.byref(metadata)):
             raise ctypes.WinError(ctypes.get_last_error())
         if metadata.attributes & (0x400 | 0x10):
             raise OSError('private file cannot be a reparse point or directory')
@@ -542,5 +526,5 @@ def _windows_private_file_observation(path: Path, *, missing_ok: bool = False, r
             raise OSError('Multiple names for private file')
         return identity, _windows_acl_is_owner_only(path, handle=handle)
     finally:
-        if not close(handle):
+        if not kernel.CloseHandle(handle):
             raise ctypes.WinError(ctypes.get_last_error())

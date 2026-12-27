@@ -78,7 +78,7 @@ def restricted():
 def _grant(path):
     api, kernel = _api()
     descriptor = c.c_void_p()
-    user = files._windows_user_sid(api, kernel)
+    user = files._windows_user_sid()
     assert api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         f'D:P(A;;FA;;;{user})(A;;FA;;;{SID})', 1, c.byref(descriptor), None)
     try:
