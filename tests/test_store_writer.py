@@ -290,6 +290,53 @@ def test_an_extension_that_connects_while_the_settings_wait_gets_the_whole_chang
     assert answer.result(TEST_WAIT_SECONDS).status_code == 200
 
 
+@pytest.mark.parametrize("during", ["resume", "session"])
+def test_settings_changed_while_the_session_opens_reach_the_extension_in_order(program, monkeypatch, during):
+    waiting, release = Event(), Event()
+    resume, send = transport_manager.resume_state_for, transport_manager.send_agent
+
+    async def hold():
+        waiting.set()
+        assert await asyncio.to_thread(release.wait, TEST_WAIT_SECONDS)
+
+    async def held_resume(lease):
+        await hold()
+        return await resume(lease)
+
+    async def held_session(socket, kind, payload, **kwargs):
+        if kind == "agent.session":
+            await hold()
+        return await send(socket, kind, payload, **kwargs)
+
+    if during == "resume":
+        monkeypatch.setattr(transport_manager, "resume_state_for", held_resume)
+    else:
+        monkeypatch.setattr(transport_manager, "send_agent", held_session)
+
+    with program.client.websocket_connect(AGENT) as extension:
+        extension.send_json(fixture("agent.hello"))
+        try:
+            assert waiting.wait(TEST_WAIT_SECONDS)
+            headers = {"If-Match": "0", "X-CSRF-Token": creator_csrf()}
+            assert program.client.put(SETTINGS, json=PAUSE, headers=headers).status_code == 200
+            latest = transport_manager.required_config_document(DEV_ACCOUNT_ID)
+            assert latest.config_revision != REQUIRED_CONFIG_REVISION
+        finally:
+            release.set()
+        session = extension.receive_json()
+        assert session["type"] == "agent.session"
+        assert extension.receive_json()["type"] == "sync.required"
+        if during == "resume":
+            assert session["payload"]["required_config_revision"] == latest.config_revision
+        else:
+            assert session["payload"]["required_config_revision"] == REQUIRED_CONFIG_REVISION
+            notice = extension.receive_json()
+            assert notice["type"] == "config.available"
+            assert notice["payload"]["connection_id"] == session["payload"]["connection_id"]
+            assert notice["payload"]["required_config_revision"] == latest.config_revision
+            assert notice["payload"]["digest"] == latest.digest
+
+
 def test_a_save_that_outlives_its_connection_reaches_the_list(program, monkeypatch):
     """The answer has nobody to go to, so nothing after it can bring the message to the list."""
     committing, released, ingest = Event(), Event(), transport_manager.ingest_delta

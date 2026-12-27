@@ -370,6 +370,7 @@ def test_history_publication_survives_a_closed_agent_notification(closed_transpo
             config_auth_ticket="test-config-ticket",
             applied_config_revision=BOOTSTRAP_CONFIG_REVISION,
             last_heartbeat_at=datetime.now(timezone.utc),
+            push_state="ready",
         )
         transport_manager.active_agents[DEV_ACCOUNT_ID] = lease
         request = {
@@ -424,6 +425,7 @@ def test_config_notification_does_not_hide_unexpected_failures(monkeypatch, fail
             config_auth_ticket="test-config-ticket",
             applied_config_revision=BOOTSTRAP_CONFIG_REVISION,
             last_heartbeat_at=datetime.now(timezone.utc),
+            push_state="ready",
         )
         with pytest.raises(failure, match="unexpected notification failure"):
             asyncio.run(transport_manager.signal_config_available(DEV_ACCOUNT_ID))

@@ -120,6 +120,8 @@ class AgentLease:
     refused_coverage_seq: int | None = None
     pending_snapshot_id: UUID | None = None
     acknowledged_source_seq: int = 0
+    # Admission fences the old writer before the new socket has its session.
+    push_state: Literal["opening", "config_pending", "ready"] = "opening"
 
 
 class ProgressStream:
@@ -1169,6 +1171,8 @@ class InMemoryTransportManager:
             return None, None, "agent_superseded"
         if lease.status != "connected":
             return None, None, f"agent_{lease.status}"
+        if lease.push_state != "ready":
+            return None, None, "agent_unavailable"
         return (
             lease,
             CommandDeliveryTarget(
@@ -2233,11 +2237,30 @@ class InMemoryTransportManager:
         # dashboard leaves "configuration=pending" without waiting for a reconnect.
         await self.broadcast_system_state(lease.creator_account_id)
 
+    async def complete_agent_handshake(self, lease: AgentLease, announced_revision: str) -> None:
+        """Allow pushes after the session and any initial snapshot request."""
+        if not self.is_current_fence(lease):
+            return
+        pending = lease.push_state == "config_pending"
+        lease.push_state = "ready"
+        if pending:
+            await self._send_config_available(lease, announced_revision)
+
     async def signal_config_available(self, account_id: str) -> bool:
         lease = self.active_agents.get(account_id)
         if lease is None or lease.status == "disconnected":
             return False
-        document = self.required_config_document(account_id)
+        if lease.push_state != "ready":
+            # The session may already name this revision. Coalesce changes until
+            # its send finishes without making the settings request wait for it.
+            lease.push_state = "config_pending"
+            return False
+        return await self._send_config_available(lease)
+
+    async def _send_config_available(self, lease: AgentLease, announced_revision: str | None = None) -> bool:
+        document = self.required_config_document(lease.creator_account_id)
+        if document.config_revision == announced_revision:
+            return False
         try:
             await self.send_agent(
                 lease.websocket,

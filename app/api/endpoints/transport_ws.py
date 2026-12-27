@@ -568,6 +568,7 @@ async def _agent_socket(websocket: WebSocket, *, authenticate=None) -> None:
         if resume_action == "snapshot_required" and transport_manager.is_current_fence(lease):
             await _require_snapshot(websocket, lease, "missing_checkpoint" if checkpoint is None else "local_reset",
                                     checkpoint, pending_snapshot)
+        await transport_manager.complete_agent_handshake(lease, required_config.config_revision)
         while True:
             raw = await websocket.receive_text()
             raw_document = _safe_document(raw)
@@ -1166,7 +1167,7 @@ async def deliver_command(
 ) -> UUID | None:
     """Validate and deliver a command envelope to the fenced Agent."""
     lease = transport_manager.active_agents.get(account_id)
-    if lease is None or lease.status == "disconnected":
+    if lease is None or lease.status == "disconnected" or lease.push_state != "ready":
         return None
     resolved_command_id = command_id or uuid4()
     await transport_manager.send_agent(
