@@ -29,6 +29,7 @@ from app.persistence.auth import (
 from app.persistence.factory import create_canonical_repositories
 from app.transport import DEV_ACCOUNT_ID, DEV_AGENT_AUTH_TICKET
 from app.transport.manager import (
+    AgentLease,
     HEARTBEAT_INTERVAL_SECONDS,
     LEASE_EXPIRED_CLOSE_CODE,
     LEASE_TIMEOUT_SECONDS,
@@ -2114,8 +2115,10 @@ async def test_a_projected_record_reaches_the_page_as_one_snapshot(monkeypatch):
         is_current_fence=lambda _: True, ingest_delta=lambda *_: outcomes.pop(0), send_agent=record("ack"),
         schedule_projection=lambda _: calls.append("projection"), broadcast_catchup=record("freshness"),
         canonical_database=SimpleNamespace(writer=StoreWriter())))
-    lease = SimpleNamespace(connection_id=uuid4(), creator_account_id=DEV_ACCOUNT_ID, agent_stream_id=uuid4(),
-        agent_installation_id=uuid4(), fencing_token=1, principal_id="agent")
+    lease = AgentLease(websocket=None, principal_id="agent", creator_account_id=DEV_ACCOUNT_ID,
+                       connection_id=uuid4(), fencing_token="token", agent_installation_id=uuid4(),
+                       agent_stream_id=uuid4(), config_auth_ticket="test", applied_config_revision=None,
+                       last_heartbeat_at=utc_now())
     message = SimpleNamespace(type="ingest.delta", message_id=uuid4(), payload=lease)
     assert await transport_ws._handle_agent_message(None, lease, message)
     assert calls == ["ack", "projection", "analytics"]
@@ -2146,3 +2149,88 @@ async def test_checkpoint_samples_view_after_concurrent_freshness_update():
         assert events[-1][2]["payload"]["view_revision"] == 12
     finally:
         await manager.disconnect_bridge(binding.connection_id)
+
+
+def test_live_coverage_repair_is_bounded_and_new_messages_resume():
+    with TestClient(app) as client, client.websocket_connect("/__test__/agent-protocol") as agent:
+        hello, session = agent_handshake(agent)
+        _, ack = commit_fixture_snapshot(agent, session, hello)
+        checkpoint = ack["payload"]["committed_source_seq"]
+
+        def send(sequence, change):
+            delta = bind_agent_payload(fixture("ingest.delta"), session, hello)
+            delta.update(message_id=str(uuid4()))
+            delta["payload"].update(event_id=str(uuid4()), source_seq=sequence, change=change)
+            agent.send_json(delta)
+
+        def unknown(sequence):
+            send(sequence, dict(type="coverage.observed", evidence=dict(type="inventory.member",
+                generation_id=str(uuid4()), conversation_id="chat-1")))
+
+        def repair(through):
+            begin = bind_agent_payload(fixture("ingest.snapshot"), session, hello)
+            begin["payload"].update(snapshot_id=str(uuid4()), through_seq=through, chunk_count=0,
+                                    record_counts=dict(chats=0, messages=0, coverage_evidence=0))
+            agent.send_json(begin)
+            assert agent.receive_json()["type"] == "ingest.ack"
+            for name in ("through_seq", "record_counts", "max_frame_bytes"):
+                begin["payload"].pop(name)
+            begin["message_id"] = str(uuid4())
+            begin["payload"]["frame_kind"] = "commit"
+            agent.send_json(begin)
+            assert agent.receive_json()["payload"]["committed_source_seq"] == through
+
+        # The extension can already have four requests outstanding. A gap
+        # rejection would independently start a second snapshot.
+        for index in range(1, 5):
+            unknown(checkpoint + index)
+        assert agent.receive_json()["type"] == "ingest.rejected"
+        request = agent.receive_json()
+        assert request["type"] == "sync.required"
+        assert request["payload"]["reason"] == "invariant_failed"
+        assert request["payload"]["expected_next_source_seq"] == checkpoint + 1
+        for _ in range(3):
+            assert agent.receive_json()["payload"]["code"] == "invariant_failed"
+        repair(checkpoint + 4)
+        for offset in range(20):
+            unknown(checkpoint + 5 + offset)
+            assert agent.receive_json()["payload"]["code"] == "invariant_failed"
+        # A refused message or snapshot cannot request another repair.
+        send(checkpoint + 5, dict(type="message.upsert", message=dict(message_id="bad", chat_id="missing",
+            sender_platform_user_id="fan-1", text="sample", sent_at="2026-07-19T10:01:00Z", direction="inbound")))
+        assert agent.receive_json()["type"] == "ingest.rejected"
+        send(checkpoint + 5, dict(type="message.upsert", message=dict(message_id="later", chat_id="chat-1",
+            sender_platform_user_id="fan-1", text="sample", sent_at="2026-07-19T10:02:00Z", direction="inbound")))
+        assert agent.receive_json()["type"] == "ingest.ack"
+        with transport_manager.canonical_database.read() as db:
+            assert db.execute("SELECT 1 FROM account_messages WHERE message_id='later'").fetchone()
+        bad = bind_agent_payload(fixture("ingest.snapshot"), session, hello)
+        for name in ("through_seq", "record_counts", "max_frame_bytes"):
+            bad["payload"].pop(name)
+        bad["payload"].update(frame_kind="commit", snapshot_id=str(uuid4()))
+        agent.send_json(bad)
+        assert agent.receive_json()["type"] == "ingest.rejected"
+        unknown(checkpoint + 6)
+        assert agent.receive_json()["type"] == "ingest.rejected"
+        assert agent.receive_json()["type"] == "sync.required"
+
+
+@pytest.mark.asyncio
+async def test_resume_state_rereads_the_fence_after_leaving_the_event_loop(monkeypatch):
+    from threading import get_ident
+
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    lease = AgentLease(websocket=None, principal_id="agent", creator_account_id=DEV_ACCOUNT_ID,
+                       connection_id=uuid4(), fencing_token="token", agent_installation_id=uuid4(),
+                       agent_stream_id=uuid4(), config_auth_ticket="test", applied_config_revision=None,
+                       last_heartbeat_at=utc_now())
+    manager.active_agents[DEV_ACCOUNT_ID] = lease
+    loop_thread = get_ident()
+
+    def superseded(key):
+        assert get_ident() != loop_thread
+        manager.active_agents.pop(DEV_ACCOUNT_ID)
+        return 12, (uuid4(), 1)
+
+    monkeypatch.setattr(manager.history, "resume_state", superseded)
+    assert await manager.resume_state_for(lease) is None

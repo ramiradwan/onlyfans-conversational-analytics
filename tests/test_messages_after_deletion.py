@@ -331,3 +331,40 @@ def test_every_deletion_authority_reader_is_reviewed(history):
         "persistence/retention.py": {"_expire_messages", "barriers", "_record_barrier"},
         "persistence/retention_restore.py": {"_read_authority", "_merge_authority"},
     }
+
+
+@pytest.mark.parametrize("state,expected", [
+    ("paused", True), ("paused_after_start", True), ("not_applied", True),
+    ("renewed", False), ("revoked", False), ("unknown", False),
+])
+def test_snapshot_recovers_messages_independently_of_history_authority(history, state, expected):
+    key, _ = frames.commit_base_snapshot(history)
+    frames.authorize_history(history)
+    generation = str(uuid4())
+    start = dict(type="generation.started", generation_id=generation, as_of=AFTER, authorization_revision="consent-1")
+    member = dict(type="inventory.member", generation_id=generation, conversation_id=CHAT)
+    if state == "paused_after_start":
+        assert history.commit_delta(key, frames.delta(1, dict(type="coverage.observed", evidence=start))).status == "accepted"
+    with history.database.transaction() as db:
+        if state.startswith("paused"):
+            db.execute("UPDATE history_settings SET desired_state='paused',effective_state='paused'")
+        if state == "not_applied":
+            db.execute("UPDATE history_settings SET effective_state='not_applied',effective_config_revision=NULL")
+        if state == "revoked":
+            db.execute("UPDATE history_settings SET desired_state='revoked',consent_revision=NULL")
+        if state == "renewed":
+            db.execute("UPDATE history_settings SET consent_revision='consent-2'")
+    evidence = [member] if state in ("unknown", "paused_after_start") else [start, member]
+    sid, stream = uuid4(), uuid4()
+    key = frames.StreamKey(ACCOUNT, frames.INSTALLATION_ID, stream)
+    assert history.begin_snapshot(key, frames.begin(
+        sid, stream_id=stream, chats=0, coverage=len(evidence))).status == "accepted"
+    for index, (kind, records) in enumerate([
+        ("message", [dict(tombstone=False, message=frames.raw_message("new", sent_at=AFTER))]),
+        ("coverage_evidence", evidence),
+    ]):
+        assert history.add_snapshot_chunk(key, frames.chunk(sid, index, kind, records, stream_id=stream)).status == "accepted"
+    assert history.commit_snapshot(key, frames.commit(sid, 2, stream_id=stream)).status == "accepted"
+    check(history, ["message-1", "new"])
+    with history.database.read() as db:
+        assert bool(db.execute("SELECT 1 FROM coverage_members").fetchone()) is expected

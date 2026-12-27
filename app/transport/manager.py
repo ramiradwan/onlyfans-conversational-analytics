@@ -104,6 +104,16 @@ def authorized_account_ids() -> frozenset[str]:
 
 
 @dataclass(slots=True)
+class CoverageRepair:
+    """One repair until a live delta commits, including frames already in flight."""
+    waiting: bool = True
+    refused_sequence: int | None = None
+
+    def blocks(self, sequence: int) -> bool:
+        return self.waiting or (self.refused_sequence is not None and sequence > self.refused_sequence)
+
+
+@dataclass(slots=True)
 class AgentLease:
     websocket: WebSocket
     principal_id: str
@@ -117,6 +127,7 @@ class AgentLease:
     last_heartbeat_at: datetime
     lease_timeout_seconds: int = LEASE_TIMEOUT_SECONDS
     status: Literal["connected", "stale", "disconnected"] = "connected"
+    coverage_repair: CoverageRepair | None = None
 
 
 class ProgressStream:
@@ -1022,11 +1033,10 @@ class InMemoryTransportManager:
             lease.creator_account_id, lease.agent_installation_id, lease.agent_stream_id
         )
 
-    def checkpoint_for(self, lease: AgentLease) -> int | None:
-        return self.history.checkpoint(self.stream_key(lease))
-
-    def pending_snapshot_for(self, lease: AgentLease) -> tuple[UUID, int] | None:
-        return self.history.pending_snapshot(self.stream_key(lease))
+    async def resume_state_for(self, lease: AgentLease):
+        """Read without holding the writer and recheck the socket before replying."""
+        state = await asyncio.to_thread(self.history.resume_state, self.stream_key(lease))
+        return state if self.is_current_fence(lease) else None
 
     @_guard_agent_write
     def ingest_snapshot(self, lease: AgentLease, payload: Any) -> IngestResult:

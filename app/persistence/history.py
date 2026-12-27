@@ -205,22 +205,22 @@ class HistoryRepository:
 
     def checkpoint(self, key: StreamKey) -> int | None:
         with self.database.read() as connection:
-            row = connection.execute(
-                """SELECT committed_source_seq FROM ingest_checkpoints
-                   WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?""",
-                key.sql(),
-            ).fetchone()
-            return None if row is None else int(row[0])
+            return self._current_checkpoint(connection, key)
 
     def pending_snapshot(self, key: StreamKey) -> tuple[UUID, int] | None:
-        with self.database.read() as connection:
+        return self.resume_state(key)[1]
+
+    def resume_state(self, key: StreamKey) -> tuple[int | None, tuple[UUID, int] | None]:
+        """Resume from a checkpoint and upload observed together."""
+        with self.database.read_snapshot() as connection:
+            checkpoint = self._current_checkpoint(connection, key)
             row = connection.execute(
                 """SELECT snapshot_id, next_chunk_index FROM snapshot_uploads
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
                      AND state='staging' ORDER BY created_at DESC LIMIT 1""",
                 key.sql(),
             ).fetchone()
-            return None if row is None else (UUID(row[0]), int(row[1]))
+            return checkpoint, None if row is None else (UUID(row[0]), int(row[1]))
 
     def account_has_pending_snapshot(self, account_id: str) -> bool:
         with self.database.read() as connection:
@@ -1288,7 +1288,7 @@ class HistoryRepository:
                 if evidence["type"].startswith("check."):
                     self.catchup.apply_evidence(connection, key.creator_account_id, evidence, now, snapshot=True)
                     continue
-                if self._apply_coverage(connection, key.creator_account_id, evidence, now):
+                if self._apply_coverage(connection, key.creator_account_id, evidence, now, snapshot=True):
                     coverage_scopes.add(evidence.get("conversation_id"))
             revision = None
             if changed or coverage_scopes:
@@ -1362,10 +1362,23 @@ class HistoryRepository:
                                 canonical_revision=revision)
 
     def _apply_coverage(
-        self, connection: sqlite3.Connection, account_id: str, evidence: dict[str, Any], now: str
+        self, connection: sqlite3.Connection, account_id: str, evidence: dict[str, Any], now: str, *, snapshot=False,
     ) -> bool:
         kind = evidence["type"]
         generation_id = str(evidence["generation_id"])
+        if snapshot:
+            # Recover only a reading under the current consent. Its evidence
+            # may predate a pause or the application of the latest settings.
+            revision = connection.execute(
+                """SELECT h.consent_revision,g.authorization_revision
+                   FROM history_settings h LEFT JOIN coverage_generations g
+                     ON g.creator_account_id=h.creator_account_id AND g.generation_id=?
+                   WHERE h.creator_account_id=? AND h.authorized_platform_creator_id IS NOT NULL
+                     AND h.consent_revision IS NOT NULL AND h.desired_state IN ('running','paused')""",
+                (generation_id, account_id),
+            ).fetchone()
+            if revision is None or revision[0] != evidence.get("authorization_revision", revision[1]):
+                return False
         if kind == "generation.started":
             existing = connection.execute(
                 """SELECT authorization_revision,as_of FROM coverage_generations
@@ -1376,25 +1389,13 @@ class HistoryRepository:
                 if existing[0] != evidence["authorization_revision"] or existing[1] != evidence["as_of"]:
                     raise InvariantViolation("coverage generation identity was reused")
                 return False
-            authorization = connection.execute(
-                """SELECT consent_revision,authorized_platform_creator_id,
-                          desired_state,effective_state,required_config_revision,
-                          effective_config_revision,settings_revision,
-                          effective_settings_revision
-                     FROM history_settings WHERE creator_account_id=?""",
-                (account_id,),
-            ).fetchone()
-            if (
-                authorization is None
-                or authorization[0] != evidence["authorization_revision"]
-                or authorization[1] is None
-                or authorization[2] != "running"
-                or authorization[3] != "running"
-                or authorization[4] is None
-                or authorization[4] != authorization[5]
-                or authorization[7] is None
-                or int(authorization[6]) != int(authorization[7])
-            ):
+            if not snapshot and connection.execute(
+                """SELECT 1 FROM history_settings WHERE creator_account_id=? AND consent_revision=?
+                    AND authorized_platform_creator_id IS NOT NULL AND desired_state='running'
+                    AND effective_state='running' AND required_config_revision=effective_config_revision
+                    AND effective_settings_revision=settings_revision""",
+                (account_id, evidence["authorization_revision"]),
+            ).fetchone() is None:
                 raise InvariantViolation(
                     "coverage generation is not authorized by the current applied consent/config"
                 )

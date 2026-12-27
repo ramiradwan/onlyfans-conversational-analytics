@@ -330,6 +330,28 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Persistent/restart expectation:** Migration 0041 resets receipts for streams with broad deletions. A first upload can resume if it depends on no old receipt and every received message is accounted for and admissible. Restore reconciles the greatest cutoff with current deletion authority.
 - **Protected invariant:** A reader with an older snapshot cannot publish an erased inbox page. The last reader releases the log for cleanup.
 
+#### Entry D02: Snapshot coverage under current consent
+- **Classification:** `normative behavior`
+- **Stimulus:** A repair snapshot includes reading evidence.
+- **Precondition:** The reading starts in the snapshot or is known to the account.
+- **Expected disposition:** Accept evidence for current consent even during a pause or while settings take effect. Skip evidence of unknown readings and readings without matching consent.
+- **Expected state mutation:** Commit the other valid records with their checkpoint.
+- **Expected non-mutation:** Skipped evidence confers no coverage. Live delivery still requires applied authorization.
+- **Retryability:** An identical committed snapshot is a duplicate.
+- **Persistent/restart expectation:** Only accepted evidence can establish coverage after restart.
+- **Protected invariant:** A stale reading cannot prevent recovery of messages or certify coverage.
+
+#### Entry D03: Refused live coverage
+- **Classification:** `normative behavior`
+- **Stimulus:** A live coverage delta fails a coverage invariant.
+- **Precondition:** The connection owns the active stream.
+- **Expected disposition:** Send `ingest.rejected` followed by one `sync.required` with reason `invariant_failed`. Refuse already queued dependent deltas while waiting for that snapshot.
+- **Expected state mutation:** A committed snapshot resumes delivery. The next accepted live delta permits another repair request.
+- **Expected non-mutation:** A refusal advances no checkpoint. Refused messages and snapshot frames do not request repair.
+- **Retryability:** Repeated refusals without progress do not start more uploads.
+- **Persistent/restart expectation:** The request belongs to one connection. Reconnection checks the durable checkpoint and staging again.
+- **Protected invariant:** Missing evidence cannot cause an endless series of repair requests.
+
 #### Entry N01: Valid snapshot begin frame
 - **Classification:** `normative behavior`
 - **Stimulus:** `ingest.snapshot` with `frame_kind == "begin"`, `through_seq >= checkpoint`, expected record counts, `chunk_count >= 0`.

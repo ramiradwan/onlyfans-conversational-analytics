@@ -41,6 +41,7 @@ from app.transport.manager import (
     HEARTBEAT_INTERVAL_SECONDS,
     LEASE_TIMEOUT_SECONDS,
     AgentLease,
+    CoverageRepair,
     AuthenticationError,
     AuthorizationError,
     BridgeBinding,
@@ -260,6 +261,33 @@ async def _handle_agent_message(websocket: WebSocket, lease: AgentLease, message
     return False
 
 
+async def _require_snapshot(websocket, lease, reason, checkpoint, pending_snapshot):
+    await transport_manager.send_agent(
+        websocket,
+        "sync.required",
+        {
+            "connection_id": str(lease.connection_id),
+            "creator_account_id": lease.creator_account_id,
+            "reason": reason,
+            "expected_agent_stream_id": str(lease.agent_stream_id),
+            "expected_next_source_seq": (checkpoint or 0) + 1,
+            "pending_snapshot_id": (
+                None if pending_snapshot is None else str(pending_snapshot[0])
+            ),
+            "next_expected_chunk_index": (
+                0 if pending_snapshot is None else pending_snapshot[1]
+            ),
+            "snapshot": {
+                "include_chats": True,
+                "include_messages": True,
+                "include_coverage_evidence": True,
+                "max_records_per_chunk": 100,
+                "max_frame_bytes": MAX_SNAPSHOT_FRAME_BYTES,
+            },
+        },
+    )
+
+
 async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: Any) -> bool:
     if message.type == "agent.heartbeat":
         await transport_manager.heartbeat(lease, message.payload.applied_config_revision)
@@ -284,7 +312,14 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
         return True
 
     if message.type in {"ingest.snapshot", "ingest.delta"}:
-        ingest = transport_manager.ingest_snapshot if message.type == "ingest.snapshot" else transport_manager.ingest_delta
+        live = message.type == "ingest.delta"
+        repair = lease.coverage_repair
+        if live and repair and repair.blocks(message.payload.source_seq):
+            # Other frames can already be in flight. They depend on the refused
+            # sequence. A gap response would start another repair for each one.
+            return await _invalid_ingest(websocket, lease, message.model_dump(mode="json"),
+                                         code="invariant_failed", detail="Coverage repair is pending")
+        ingest = transport_manager.ingest_delta if live else transport_manager.ingest_snapshot
         try:
             outcome = await transport_manager.canonical_database.writer.run(ingest, lease, message.payload)
         except (InvariantViolation, sqlite3.IntegrityError, ValueError) as error:
@@ -298,6 +333,15 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
                 code="stale_fence" if isinstance(error, AuthorizationError) else "invariant_failed",
                 detail=str(error) or "Canonical ingestion invariant failed",
             )
+            if live and isinstance(error, InvariantViolation) and message.payload.change.type == "coverage.observed":
+                if repair is None:
+                    lease.coverage_repair = CoverageRepair()
+                    state = await transport_manager.resume_state_for(lease)
+                    if state is None:
+                        return False
+                    await _require_snapshot(websocket, lease, "invariant_failed", *state)
+                else:
+                    repair.refused_sequence = message.payload.source_seq
             return True
 
         if outcome.status in {"gap", "rejected"}:
@@ -314,6 +358,11 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
             )
             return True
 
+        if live and outcome.status == "accepted":
+            lease.coverage_repair = None
+        elif outcome.snapshot_committed and repair:
+            repair.waiting = False
+            repair.refused_sequence = None
         snapshot_progress = None
         if message.type == "ingest.snapshot":
             snapshot_progress = {
@@ -463,8 +512,10 @@ async def _agent_socket(websocket: WebSocket, *, authenticate=None) -> None:
             applied_config_revision=hello.payload.applied_config_revision,
             capabilities=hello.payload.capabilities,
         )
-        checkpoint = transport_manager.checkpoint_for(lease)
-        pending_snapshot = transport_manager.pending_snapshot_for(lease)
+        state = await transport_manager.resume_state_for(lease)
+        if state is None:
+            return
+        checkpoint, pending_snapshot = state
         resume_action = (
             "resume"
             if checkpoint is not None
@@ -501,35 +552,9 @@ async def _agent_socket(websocket: WebSocket, *, authenticate=None) -> None:
             correlation_id=hello.message_id,
         )
 
-        if resume_action == "snapshot_required":
-            await transport_manager.send_agent(
-                websocket,
-                "sync.required",
-                {
-                    "connection_id": str(lease.connection_id),
-                    "creator_account_id": account_id,
-                    "reason": (
-                        "missing_checkpoint"
-                        if checkpoint is None
-                        else "local_reset"
-                    ),
-                    "expected_agent_stream_id": str(lease.agent_stream_id),
-                    "expected_next_source_seq": (checkpoint or 0) + 1,
-                    "pending_snapshot_id": (
-                        None if pending_snapshot is None else str(pending_snapshot[0])
-                    ),
-                    "next_expected_chunk_index": (
-                        0 if pending_snapshot is None else pending_snapshot[1]
-                    ),
-                    "snapshot": {
-                        "include_chats": True,
-                        "include_messages": True,
-                        "include_coverage_evidence": True,
-                        "max_records_per_chunk": 100,
-                        "max_frame_bytes": MAX_SNAPSHOT_FRAME_BYTES,
-                    },
-                },
-            )
+        if resume_action == "snapshot_required" and transport_manager.is_current_fence(lease):
+            await _require_snapshot(websocket, lease, "missing_checkpoint" if checkpoint is None else "local_reset",
+                                    checkpoint, pending_snapshot)
         while True:
             raw = await websocket.receive_text()
             raw_document = _safe_document(raw)
