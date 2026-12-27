@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.analytics.graph_analysis_delta import publication
 from app.analytics.validation_receipt import (
     MAX_RECEIPTS, ValidationReceipts, content_stamp,
 )
@@ -52,8 +53,7 @@ def test_advance_rejects_another_generations_coverage_and_receipt(fixture):
     graph = store._active_analysis[3]
     with store.database.transaction() as db:
         current = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
-        owner = db.execute("SELECT * FROM analysis_publications WHERE generation_id=?",
-                           (current["generation_id"],)).fetchone()
+        owner = publication(db, current)
         expected = results.compute(db, owner, graph, projection, lambda: None)
         assert expected[1] == owner["reply_index"] and expected[1] != foreign
         assert len(foreign) == len(expected[1])
@@ -124,7 +124,8 @@ def test_reply_index_without_totals_is_never_accepted(fixture, monkeypatch, path
         from app.analytics import publication_results
 
         with store.database.read() as db:
-            owner = db.execute("SELECT * FROM analysis_publications WHERE generation_id=?", (generation,)).fetchone()
+            row = db.execute("SELECT * FROM projection_generations WHERE generation_id=?", (generation,)).fetchone()
+            owner = publication(db, row)
             with pytest.raises(ValueError, match="analysis_publication_results_invalid"):
                 publication_results.verify(db, owner, projection, lambda: None)
     elif path in ("startup", "sealed_startup"):
