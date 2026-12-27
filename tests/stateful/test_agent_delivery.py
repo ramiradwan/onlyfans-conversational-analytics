@@ -527,10 +527,17 @@ def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() ->
         identifier = driver.create_snapshot()["result"]["snapshot_id"]
         # A newer live update must be represented by a preserved old snapshot record.
         driver.capture(chat(1, updated=2, name="Changed"))
+        withdrawn = coverage("conversation.head_reconciled")
+        withdrawn["evidence"].update(reconciled_through=None, unread_reason="refused")
+        driver.capture(withdrawn)
+        driver.capture(withdrawn)
         while driver.model.pending_snapshot and driver.model.pending_snapshot["state"] != "ready": driver.build_snapshot()
         state = driver.harness.command("read")["state"]
         assert state["manifests"][0]["snapshot_id"] == identifier
         assert {chunk["entity_kind"] for chunk in state["chunks"]} == {"chat", "message", "coverage_evidence"}
+        records = next(chunk["records"] for chunk in state["chunks"] if chunk["entity_kind"] == "coverage_evidence")
+        assert coverage("conversation.head_reconciled")["evidence"] in records
+        assert state["outbox"][-1]["change"] == withdrawn
         frames = driver.connect("fence-snapshot", resume_action="snapshot_required", pending_snapshot_id=None)
         sent = normalized_frames(frames)
         assert sent[0]["type"] == "ingest.snapshot" and sent[0]["payload"]["frame_kind"] == "begin"
@@ -814,6 +821,14 @@ class General(RuleBasedStateMachine):
     @rule(kind=st.sampled_from(("generation.started", "inventory.member", "inventory.ended", "conversation.history_started", "conversation.head_reconciled", "generation.closed")))
     def coverage_progression(self, kind: str) -> None:
         self.driver.capture(coverage(kind))
+
+    @rule(reason=st.sampled_from((None, "refused", "gone")))
+    def withdraw_head(self, reason: str | None) -> None:
+        change = coverage("conversation.head_reconciled")
+        change["evidence"]["reconciled_through"] = None
+        if reason is not None:
+            change["evidence"]["unread_reason"] = reason
+        self.driver.capture(change)
 
     @rule()
     def meaningful_ack_or_lost_ack_retry(self) -> None:

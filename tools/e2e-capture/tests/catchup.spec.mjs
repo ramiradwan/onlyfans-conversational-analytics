@@ -195,8 +195,10 @@ for (const enabled of [true, false]) {
         expect(reads).toBeGreaterThan(3);
       }
       const grants = () => brain.catchupEvents().filter(({ event }) => event === 'granted').length;
+      const initial = await summary();
       const before = { ...structuredClone(platform.requestCounts), grants: grants(),
-        connectionToken: (await summary()).connectionToken };
+        connectionToken: initial.connectionToken, generation: initial.coverage.generation_id };
+      expect(before.generation).toBeTruthy();
       await page.close();
       await terminateExtensionWorker(context, worker);
       const now = new Date().toISOString();
@@ -235,14 +237,17 @@ for (const enabled of [true, false]) {
         await withCatchupDiagnostics(() => {
           expect(grants() - before.grants).toBe(1);
           expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(Math.max(1, Math.ceil((3 - 1) / 99)));
-          expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(3);
+          // Catch-up reads the two known chats. The reader adds only the new one.
+          expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(2);
+          expect(platform.requestCounts.history_messages - before.history_messages).toBe(1);
+          expect(platform.requestCounts.history_list - before.history_list).toBe(0);
         }, { summary, platform, context, brain });
-        // Discovery of the third conversation supersedes the first history inventory.
         await poll(async () => {
           const state = await summary();
           return state.coverage.status === 'complete' && state.projection.status === 'current'
             && state.conversationCount === 3 && state.messageCount === 5;
         }, true, 60_000);
+        expect((await summary()).coverage.generation_id).toBe(before.generation);
         expect(windows.length).toBeGreaterThan(1);
         for (const sample of windows) expect(sample.rows).toBe(Math.min(50, sample.total));
         await expect(paging.getByRole('article').first()).toBeVisible();

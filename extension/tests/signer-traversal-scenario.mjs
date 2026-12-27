@@ -6,6 +6,20 @@ export const TRAVERSAL_CHAT_IDS = ['101', '102', '103'];
 export const TRAVERSAL_MESSAGE_IDS = ['897', '898', '899', '900', '901'];
 export const TRAVERSAL_KEY = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 
+export async function closedInventory(outbox) {
+  const generation = crypto.randomUUID();
+  const config = traversalConfiguration();
+  const inventory = {
+    job_id: `${generation}:inventory`, generation_id: generation, kind: 'inventory', phase: 'closed',
+    as_of: TRAVERSAL_TIME, cursor: null, boundary: 'inventory_end', retry_count: 0,
+    account_epoch: outbox.identityState().account_epoch, lease_token: crypto.randomUUID(),
+    creator_account_id: config.creator_account_id, authorization_revision: config.history_acquisition.consent_revision,
+    authorized_platform_creator_id: TRAVERSAL_CREATOR, recent_window_days: 30,
+  };
+  await outbox.saveHistoryJob(inventory);
+  return inventory;
+}
+
 const conversation = (id) => ({ id, withUser: { id, name: `Synthetic ${id}` },
   updatedAt: '2026-09-10T12:00:00.000Z' });
 const message = (id, chatId = '101', sender = chatId) => ({

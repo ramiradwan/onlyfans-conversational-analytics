@@ -235,6 +235,36 @@ test('worker death during snapshot chunk construction rolls back scan and resume
   }
 });
 
+test('a head replacement during snapshot construction stays in its original slot and preserves the snapshot', async () => {
+  const storage = new InMemoryIngestionStorage();
+  const worker = outbox(storage);
+  await worker.initialize();
+  const generation = id();
+  const heads = Array.from({ length: 101 }, (_, index) => ({
+    type: 'conversation.head_reconciled', generation_id: generation, conversation_id: String(index),
+    reconciled_through: '2026-07-19T08:00:00Z',
+  }));
+  const save = evidence => worker.enqueue({ type: 'coverage.observed', evidence }, id(), 'signer');
+  for (const head of heads) await save(head);
+  const snapshot = await worker.createSnapshot(id());
+  await worker.buildNextSnapshotChunk();
+  await worker.buildNextSnapshotChunk();
+  assert.equal((await worker.buildNextSnapshotChunk()).chunk.records.length, 100);
+  for (const index of [0, 100]) {
+    const withdrawn = { ...heads[index], reconciled_through: null, unread_reason: 'refused' };
+    assert.ok((await save(withdrawn)).source_seq > snapshot.through_seq);
+    assert.equal(await save(withdrawn), null);
+  }
+  const later = outbox(storage);
+  await later.initialize();
+  const manifest = await later.prepareSnapshot(snapshot.snapshot_id);
+  assert.equal(manifest.record_counts.coverage_evidence, 101);
+  assert.deepEqual((await later.snapshotChunkFrame(1)).records, [heads[100]]);
+  const current = await later.coverageEvidenceForGeneration(generation);
+  assert.equal(current.length, 101);
+  assert.equal(current.filter(head => head.unread_reason === 'refused').length, 2);
+});
+
 test('coverage snapshot uses source chronology across reversed generations and worker restart', async () => {
   const indexedDb = new FakeIndexedDb();
   const databaseName = 'coverage-source-order-restart';
@@ -1348,7 +1378,7 @@ test('an inventory that never freezes closes as blocked coverage and rediscovers
   assert.equal(jobs.length, 2, 'rediscovery resumes once the bounded delay elapses');
 });
 
-test('recent_window_days prioritizes recent conversations and a new chat opens a new generation', async () => {
+test('recent_window_days prioritizes recent conversations and a named arrival joins the same generation', async () => {
   const durable = outbox();
   const state = await durable.initialize();
   let inventoryReads = 0;
@@ -1415,8 +1445,9 @@ test('recent_window_days prioritizes recent conversations and a new chat opens a
   await coordinator.wake();
   const starts = (await durable.entries())
     .filter((entry) => entry.change.evidence?.type === 'generation.started');
-  assert.equal(starts.length, 2);
-  assert.equal(inventoryReads, 2);
+  assert.equal(starts.length, 1);
+  assert.equal(inventoryReads, 1);
+  assert.deepEqual(messageOrder, ['z-recent', 'a-old', 'new-chat']);
 });
 
 test('nullable conversation timestamps and message directions preserve the canonical contract', () => {

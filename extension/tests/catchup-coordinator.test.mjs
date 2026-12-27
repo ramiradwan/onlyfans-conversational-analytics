@@ -3,9 +3,9 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
-import { traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
+import { closedInventory, traversalConfiguration, TRAVERSAL_ACCOUNT } from './signer-traversal-scenario.mjs';
 import { normalizeSignerMessage } from '../transport/read-only-signer-normalization.mts';
-import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
+import { conversationJob, HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { coordinateAcquisition } from '../transport/catchup-coordinator.mts';
 import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { parseAgentToBrainMessage } from '../protocol/read-only.mts';
@@ -27,7 +27,8 @@ const observing = () => ({ observing: true, reason: 'ok', runnable: true,
   drops: { expired: 0, rejected: 0 } });
 
 async function rig({ list = [conversation('101')], messages = { '101': [message('m101')] },
-  kind = 'catch_up', budget = 50, cap = 1000, read, rpc, Outbox = DurableIngestOutbox, storage = new InMemoryIngestionStorage() } = {}) {
+  kind = 'catch_up', budget = 50, cap = 1000, read, rpc, existing = list, initial = false,
+  Outbox = DurableIngestOutbox, storage = new InMemoryIngestionStorage() } = {}) {
   const { CatchupCoordinator } = await import('../transport/catchup-coordinator.mts');
   const outbox = new Outbox({ storage, creatorAccountId: TRAVERSAL_ACCOUNT });
   await outbox.initialize();
@@ -36,8 +37,17 @@ async function rig({ list = [conversation('101')], messages = { '101': [message(
     session: { creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: 'synthetic-config-v1',
       config_auth_ticket: 'synthetic', agent_installation_id: crypto.randomUUID() } };
   r.grant = { result: 'granted', check_id: crypto.randomUUID(), kind, gap_epoch: 1,
+    owed_chats: [],
     uncertain_since: stamp(), granted_at: stamp(), blind: false, page_budget: 200,
     lease_expires_at: stamp(300_000), resume: false };
+  if (!initial) {
+    r.inventory = await closedInventory(outbox);
+    for (const chat of existing) {
+      const job = conversationJob(r.inventory, { chat_id: chat.id, platform_user_id: chat.platform_user_id,
+        updated_at: chat.updated_at }, r.inventory.lease_token);
+      await outbox.saveHistoryJob({ ...job, phase: 'complete', head_reconciled: true, boundary: 'history_start' });
+    }
+  }
   r.create = (workerInstanceId = crypto.randomUUID()) => new CatchupCoordinator({ outbox, clock: () => r.clock, dailyCap: cap,
     configuration: () => r.config, session: () => r.session, captureState: async () => r.state,
     workerInstanceId, delay: async () => {},
@@ -62,6 +72,9 @@ async function rig({ list = [conversation('101')], messages = { '101': [message(
   r.ids = async () => [...storage.stores.get('messages').keys()].sort();
   r.passive = (value) => outbox.enqueue(normalizeSignerMessage(value, {
     observedAt: stamp(), creatorPlatformId: '9001', conversationId: value.chat_id }));
+  r.history = (read, options = {}) => new HistoryAcquisitionCoordinator({ outbox, clock: () => r.clock,
+    configuration: () => r.config, session: () => r.session, now: () => new Date(r.clock).toISOString(),
+    delay: async () => {}, signer: { read }, ...options });
   return r;
 }
 
@@ -98,6 +111,399 @@ function listen(r, options = {}) {
   };
 }
 const reportsOf = r => r.rpcs.filter(value => value.operation === 'capture.state.report');
+
+test('250 chats use the exact initial, quiet, interrupted catch-up and single-arrival budgets', async () => {
+  const list = Array.from({ length: 250 }, (_, i) => conversation(String(1000 + i), stamp(-1_800_000)));
+  const read = q => {
+    if (q.operation === 'identity') return { success: true, operation: q.operation, data: { id: '9001' } };
+    if (q.operation === 'message-page') {
+      const id = q.parameters.conversationId;
+      return page(q.operation, [message(`m${id}`, id)]);
+    }
+    const offset = Number(q.parameters.query.cursor);
+    return page(q.operation, list.slice(offset, offset + 100), offset + 100 < list.length ? String(offset + 100) : null);
+  };
+  const r = await rig({ initial: true, budget: 2, read });
+  const history = () => r.history(q => {
+    r.calls.push({ operation: q.operation, chat: q.parameters.conversationId });
+    return read(q);
+  });
+  const assertRequests = (identity, inventory, messages) => {
+    const calls = r.calls.splice(0);
+    assert.deepEqual(['identity', 'conversations', 'message-page'].map(op => calls.filter(c => c.operation === op).length),
+      [identity, inventory, messages]);
+    assert.equal(new Set(calls.filter(c => c.chat).map(c => c.chat)).size, messages);
+  };
+  const acknowledge = () => r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+  const first = history();
+  for (let minute = 0; minute < 127; minute++) {
+    await first.wake();
+    r.clock += 60_000;
+    await acknowledge();
+  }
+  assertRequests(1, 3, 250);
+  first.stop();
+  await history().wake();
+  assertRequests(0, 0, 0);
+
+  for (let hour = 1; hour <= 24; hour++) {
+    r.clock += 3_600_000;
+    r.grant.check_id = crypto.randomUUID();
+    r.grant.kind = hour === 24 ? 'catch_up' : 'canary';
+    await r.coordinator.wake();
+    if (hour === 24) { r.clock += 60_000; await r.coordinator.wake(); }
+    assert.equal((await r.job()).phase, 'completed');
+    await acknowledge();
+  }
+  assertRequests(0, 26, 0);
+
+  for (const chat of list.slice(0, 50)) chat.head_sent_at = stamp();
+  r.grant.check_id = crypto.randomUUID();
+  for (let minute = 0; minute < 27; minute++) {
+    r.clock += 60_000;
+    if (minute === 12) {
+      r.coordinator.stop();
+      r.clock += 3_600_000;
+      r.coordinator = r.create();
+    }
+    await r.coordinator.wake();
+    await acknowledge();
+  }
+  assert.equal((await r.job()).phase, 'completed');
+  assert.ok(r.rpcs.some(req => req.trigger === 'renew' && req.active_check_id === r.grant.check_id));
+  assertRequests(0, 3, 50);
+  r.coordinator.stop();
+
+  const later = history();
+  for (const [id, listed, expected] of [['new', true, 1], ['omitted', false, 3]]) {
+    await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: id, record_kind: 'placeholder',
+      platform_user_id: null, display_name: null, updated_at: null } });
+    if (listed) list.unshift(conversation(id));
+    for (let i = 0; i < 2; i++) { r.clock += 60_000; await later.wake(); }
+    assertRequests(0, expected, 1);
+    assert.equal((await r.evidence('conversation.history_started')).at(-1).conversation_id, id);
+    assert.equal((await r.evidence('generation.started')).length, 0);
+  }
+  later.stop();
+});
+
+test('an hour offline after 20 minutes preserves all 37 finished conversations', async () => {
+  const r = await rig({ initial: true, budget: 2 });
+  let minute = 0;
+  const reads = { identity: 0, conversations: 0, failed: 0, messages: 0 };
+  const complete = new Set();
+  const history = r.history(q => {
+    if (q.operation === 'identity') {
+      reads.identity++;
+      return { success: true, operation: q.operation, data: { id: '9001' } };
+    }
+    if (q.operation === 'conversations') {
+      reads.conversations++;
+      const offset = Number(q.parameters.query.cursor);
+      return page(q.operation, Array.from({ length: Math.min(100, 250 - offset) }, (_, i) =>
+        conversation(String(1000 + offset + i))), offset < 200 ? String(offset + 100) : null);
+    }
+    if (minute >= 20 && minute < 80) {
+      reads.failed++;
+      return { success: false, response: { failure_code: 'network_error' } };
+    }
+    complete.add(q.parameters.conversationId);
+    reads.messages++;
+    return page(q.operation, []);
+  });
+  r.config.history_acquisition.retry_limit = 3;
+  for (; minute < 240; minute++) {
+    r.clock = START + minute * 60_000;
+    if (minute === 20 || minute === 80) assert.equal(complete.size, 37);
+    try { await history.wake(); }
+    catch (error) {
+      assert.ok(minute >= 20 && minute < 80);
+      assert.match(error.message, /history read failed/);
+    }
+    await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+    if (complete.size === 250) break;
+  }
+  assert.equal(complete.size, 250);
+  // A quick failure ends the wake. A delayed failure leaves room for a
+  // second request in 36 of the 60 offline minutes.
+  assert.deepEqual(reads, { identity: 1, conversations: 3, failed: 96, messages: 250 });
+});
+
+test('a chat known only to the companion is read by ID once, under the same authorization', async () => {
+  const r = await rig({ list: [] });
+  r.grant.owed_chats = [{ conversation_id: 'room', platform_user_id: 'peer' }];
+  await r.coordinator.wake();
+  const request = r.rpcs.find(item => item.operation === 'history.check.begin');
+  assert.equal(request.include_owed_chats, true);
+  assert.equal(request.coverage_generation_id, r.inventory.generation_id);
+  assert.deepEqual(r.calls.map(call => call.operation), ['conversations']);
+  const calls = [];
+  const history = r.history(q => {
+    calls.push([q.operation, q.parameters.conversationId, q.counterpartyId]);
+    return page(q.operation, [{ ...message('restored', 'room'), sender_platform_user_id: 'peer' }]);
+  });
+  await history.wake();
+  await history.wake();
+  assert.deepEqual(calls, [['message-page', 'room', 'peer']]);
+  assert.deepEqual(await r.ids(), ['restored']);
+  assert.equal((await r.evidence('conversation.history_started')).length, 1);
+  assert.equal((await r.evidence('inventory.member')).length, 1);
+  assert.equal((await r.evidence('generation.started')).length, 0);
+});
+
+for (const [statuses, verdict] of [[[404, 410], 'gone'], [[410, 403], 'refused'], [[503], 'refused']]) {
+  test(`one chat with HTTP ${statuses} has four quick attempts, bounded daily retries and recovery`, async () => {
+    const r = await rig({ list: [], budget: 2 });
+    r.config.history_acquisition.retry_limit = 3;
+    await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: 'missing', record_kind: 'full',
+      platform_user_id: 'peer', display_name: null, updated_at: stamp() } });
+    const attempts = [];
+    let restored = false;
+    const read = q => {
+      attempts.push([q.operation, q.parameters.conversationId, q.parameters.query.cursor]);
+      return restored ? page(q.operation, [])
+        : { success: false, response: { status: statuses[(attempts.length - 1) % statuses.length] } };
+    };
+    const job = () => r.outbox.historyJob(`${r.inventory.generation_id}:conversation:missing`);
+    const run = async () => {
+      const history = r.history(read);
+      if (attempts.length < 3) await assert.rejects(history.wake(), /history read failed/);
+      else await history.wake();
+      history.stop();
+    };
+    for (let i = 0; i < 4; i++) {
+      r.clock = START + i * 60_000;
+      await run();
+    }
+    assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).unread_reason, verdict);
+    for (const delay of [4, 8, 16, 32, 64, 128, 256, 512, 1024, 1440]) {
+      const before = attempts.length;
+      const retryAt = Date.parse((await job()).next_attempt_at);
+      assert.equal(retryAt - r.clock, delay * 60_000);
+      r.clock = retryAt - 1;
+      await run();
+      assert.equal(attempts.length, before);
+      if (delay === 1024) assert.equal(before, 12, 'first 24 hours');
+      if (delay === 1440) { assert.equal(before, 13, 'next 24 hours'); restored = true; }
+      r.clock = retryAt;
+      await run();
+      assert.equal(attempts.length, before + 1);
+    }
+    assert.equal((await job()).phase, 'complete');
+    assert.deepEqual(attempts, Array(14).fill(['message-page', 'missing', null]));
+    assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).reconciled_through, new Date(r.clock).toISOString());
+  });
+}
+
+test('a contradiction retries once on a version change and never restarts the inventory', async () => {
+  const r = await rig({ list: [] });
+  await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '101', record_kind: 'full',
+    platform_user_id: '101', display_name: null, updated_at: stamp() } });
+  await r.passive(message('first'));
+  const calls = [];
+  for (const version of ['1', '1', '2', '2']) {
+    const history = r.history(q => {
+      calls.push(q.operation);
+      return page(q.operation, [{ ...message('first'), text: 'Different synthetic material' }]);
+    }, { extensionVersion: version });
+    await history.wake();
+    history.stop();
+    r.clock += 86_400_000;
+  }
+  assert.deepEqual(calls, ['message-page', 'message-page']);
+  assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).unread_reason, 'refused');
+});
+
+test('a failed check leaves the earliest missing interval to the reading across restarts', async () => {
+  const r = await rig({ list: [conversation('101'), conversation('102')], read: q => {
+    if (q.operation === 'conversations') return page(q.operation, [conversation('101'), conversation('102')]);
+    if (q.parameters.conversationId === '101') return { success: false, response: { status: 403 } };
+    return page(q.operation, [message('found', '102')]);
+  } });
+  await r.coordinator.wake();
+  assert.deepEqual(await r.ids(), ['found']);
+  const id = `${r.inventory.generation_id}:conversation:101`;
+  assert.equal((await r.outbox.historyJob(id)).repair_since, START - 900_000);
+  assert.equal((await r.evidence('check.completed')).length, 1);
+  await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+  r.coordinator.stop();
+  r.coordinator = r.create();
+  r.clock += 3_600_000;
+  r.grant = { ...r.grant, check_id: crypto.randomUUID(), kind: 'canary', granted_at: stamp(3_600_000) };
+  await r.coordinator.wake();
+  assert.equal(r.calls.filter(call => call.chat === '101').length, 1, 'canary must leave an owed chat alone');
+  r.config.history_acquisition.pages_per_wake = 1;
+  const calls = [];
+  const read = q => {
+    calls.push(q.parameters.query.cursor);
+    return q.parameters.query.cursor === null ? page(q.operation, [message('recent')], 'older')
+      : page(q.operation, [message('missed'), message('prior', '101', -900_001)], 'earlier');
+  };
+  for (const phase of ['history', 'complete']) {
+    r.clock += 60_000;
+    const history = r.history(read);
+    await history.wake();
+    history.stop();
+    assert.equal((await r.outbox.historyJob(id)).phase, phase);
+    assert.equal((await r.evidence('conversation.head_reconciled')).length, phase === 'history' ? 0 : 1);
+  }
+  assert.deepEqual(calls, [null, 'older']);
+  assert.deepEqual(await r.ids(), ['found', 'missed', 'prior', 'recent']);
+  assert.equal((await r.evidence('conversation.history_started')).length, 0);
+  assert.equal((await r.evidence('conversation.head_reconciled'))[0].reconciled_through, new Date(r.clock - 60_000).toISOString());
+});
+
+test('a timed-out conversation yields to the next conversation after the quick attempts', async () => {
+  const r = await rig({ list: [] });
+  r.config.history_acquisition.retry_limit = 3;
+  for (const id of ['101', '102']) await r.outbox.enqueue({ type: 'chat.upsert', chat: {
+    chat_id: id, record_kind: 'full', updated_at: stamp(), display_name: null, platform_user_id: id,
+  } });
+  let deadline;
+  const calls = [];
+  const history = r.history(q => {
+    calls.push(q.parameters.conversationId);
+    if (q.parameters.conversationId === '101') {
+      deadline();
+      return new Promise(() => {});
+    }
+    return page(q.operation, []);
+  }, { setTimeoutImpl: callback => { deadline = callback; return 1; }, clearTimeoutImpl() {} });
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(history.wake(), { code: 'history_run_deadline' });
+    r.clock += 60_000;
+  }
+  await history.wake();
+  assert.deepEqual(calls, ['101', '101', '101', '101', '102']);
+  assert.equal((await r.evidence('conversation.history_started'))[0].conversation_id, '102');
+  assert.equal((await r.evidence('conversation.head_reconciled'))[0].unread_reason, 'refused');
+});
+
+test('a chat arriving before the reading closes joins that same inventory', async () => {
+  const r = await rig({ initial: true, budget: 1 });
+  const calls = [];
+  const history = r.history(q => {
+    calls.push(q.parameters.conversationId ?? q.operation);
+    if (q.operation === 'identity') return { success: true, operation: q.operation, data: { id: '9001' } };
+    return page(q.operation, q.operation === 'conversations' ? [conversation('101')] : []);
+  });
+  await history.wake();
+  await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '102', record_kind: 'full',
+    platform_user_id: '102', display_name: null, updated_at: stamp() } });
+  for (let minute = 1; minute <= 3; minute++) { r.clock += 60_000; await history.wake(); }
+  assert.deepEqual(calls, ['identity', 'conversations', '101', '102']);
+  const [closed] = await r.evidence('generation.closed');
+  assert.deepEqual((await r.evidence('inventory.member')).map(e => e.generation_id), [closed.generation_id, closed.generation_id]);
+  assert.equal((await r.evidence('conversation.history_started')).length, 2);
+});
+
+test('a previous worker’s failed job starts at the head without repeating completed chats', async () => {
+  const r = await rig({ list: [conversation('101'), conversation('102')] });
+  const saved = await r.outbox.historyJob(`${r.inventory.generation_id}:conversation:101`);
+  await r.outbox.saveHistoryJob({ ...saved, phase: 'failed', cursor: 'obsolete', boundary: null, retry_count: 4 });
+  const calls = [];
+  const history = r.history(q => {
+    calls.push([q.parameters.conversationId, q.parameters.query.cursor]);
+    return page(q.operation, []);
+  });
+  await history.wake();
+  assert.deepEqual(calls, [['101', null]]);
+  assert.equal((await r.outbox.historyJob(saved.job_id)).phase, 'complete');
+  assert.equal((await r.evidence('conversation.history_started')).length, 1);
+});
+
+test('a missing list entry falls back to its own ID after malformed lookup responses', async () => {
+  const r = await rig({ list: [] });
+  await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '102', record_kind: 'placeholder',
+    platform_user_id: null, display_name: null, updated_at: null } });
+  const calls = [];
+  const history = r.history(q => {
+    calls.push(q.parameters.conversationId ?? q.operation);
+    return page(q.operation, q.operation === 'conversations' ? [null] : []);
+  });
+  await assert.rejects(history.wake());
+  r.clock += 60_000;
+  await history.wake();
+  assert.deepEqual(calls, ['conversations', 'conversations', '102']);
+  assert.equal((await r.evidence('conversation.history_started'))[0].conversation_id, '102');
+  assert.equal((await r.evidence('inventory.ended')).length, 0);
+});
+
+for (const reason of ['no_onlyfans_tab', 'tab_frozen', 'paused']) {
+  test(`${reason} waits across a lease expiry and continues from the next chat`, async () => {
+    const r = await rig({ budget: 2, list: [conversation('101'), conversation('102')],
+      messages: { '101': [message('first')], '102': [message('second', '102')] } });
+    await r.coordinator.wake();
+    r.state = { ...r.state, reason, observing: false, runnable: false };
+    r.clock += 3_600_000;
+    await r.coordinator.wake();
+    assert.equal((await r.job()).phase, 'messages');
+    r.state = observing();
+    await r.coordinator.wake();
+    assert.deepEqual(r.calls.map(call => call.chat), [undefined, '101', '102']);
+    assert.equal((await r.evidence('check.completed'))[0].generation_id, r.grant.check_id);
+    assert.equal((await r.evidence('check.abandoned')).length, 0);
+  });
+}
+
+test('a rate limit waits without handing off or exhausting the chat', async () => {
+  const r = await rig({ read: (q, r) => {
+    if (q.operation === 'conversations') return page(q.operation, [conversation('101')]);
+    if (r.calls.length < 4) return { success: false, response: { status: 429, retry_after_ms: 120_000 } };
+    return page(q.operation, []);
+  } });
+  for (let i = 0; i <= 4; i++) { await r.coordinator.wake(); r.clock += 60_000; }
+  assert.equal(r.calls.length, 4);
+  assert.equal((await r.evidence('conversation.head_reconciled')).length, 0);
+  assert.equal((await r.evidence('check.completed')).length, 1);
+});
+
+test('half-lease renewal waits for the older history page before handing the chat back', async t => {
+  const timer = globalThis.setTimeout;
+  let renew;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+    if (delay === 150_000) renew = callback;
+    return timer(callback, delay, ...args);
+  });
+  let attempts = 0;
+  const r = await rig({ existing: [], budget: 1, read: q => {
+    if (q.operation === 'conversations') return page(q.operation, [conversation('101')]);
+    return { success: false, response: { status: ++attempts === 1 ? 429 : 503, retry_after_ms: 150_000 } };
+  } });
+  await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '101', record_kind: 'full',
+    platform_user_id: '101', display_name: null, updated_at: stamp() } });
+  const history = r.history(async q => {
+    if (q.parameters.query.cursor === null) return page(q.operation, [message('recent')], 'previous');
+    r.clock += 1000;
+    renew();
+    await r.coordinator.running;
+    assert.equal(attempts, 1, 'renewal cannot run during the older page');
+    return page(q.operation, [message('older', '101', -400_000)]);
+  });
+  r.clock -= 60_000;
+  await history.wake();
+  r.clock += 60_000;
+  r.config.history_acquisition.pages_per_wake = 2;
+  await r.coordinator.wake();
+  assert.equal((await r.job()).retry_at, START + 150_000);
+  const prior = await r.outbox.historyJob(`${r.inventory.generation_id}:conversation:101`);
+  r.clock += 149_000;
+  const both = coordinateAcquisition(history, r.coordinator);
+  await both.wake();
+  assert.deepEqual(await r.ids(), ['older', 'recent']);
+  assert.equal(attempts, 2);
+  assert.equal((await r.job()).phase, 'completed');
+  const job = await r.outbox.historyJob(`${r.inventory.generation_id}:conversation:101`);
+  assert.equal(job.phase, 'history');
+  assert.equal(job.cursor, null);
+  assert.equal(job.head_reconciled, false);
+  assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).reconciled_through, null);
+  await assert.rejects(r.outbox.commitPage({
+    jobId: job.job_id, expectedAccountEpoch: job.account_epoch, expectedLeaseToken: prior.lease_token,
+    jobPatch: { phase: 'complete', head_reconciled: true },
+  }), /lease is stale/);
+  both.stop();
+});
 
 test('a provider pause stops catch-up without a retry or cursor commit', async () => {
   const r = await rig({ read: async () => ({ success: false, response: { failure_code: 'operator_paused' } }) });
@@ -147,7 +553,7 @@ test('ties, missing heads and new chats have exact budgets and frozen heads', as
 });
 
 test('catch-up binds observations to the inventory peer independently of the conversation ID', async () => {
-  const r = await rig({ read: async (request) => {
+  const r = await rig({ existing: [{ ...conversation('room'), platform_user_id: 'peer' }], read: async (request) => {
     if (request.operation === 'conversations') {
       assert.equal(Object.hasOwn(request, 'historyEvidence'), false);
       return page(request.operation, [{ ...conversation('room'), platform_user_id: 'peer' }]);
@@ -165,7 +571,7 @@ test('catch-up binds observations to the inventory peer independently of the con
 
 test('internal gap below a stored newest message is read to boundary', async () => {
   const r = await rig({ read: async (q) => q.operation === 'conversations'
-    ? page(q.operation, [conversation('101', stamp(-60_000))])
+    ? page(q.operation, [{ ...conversation('101', stamp(-60_000)), head_message_id: 'top' }])
     : q.parameters.query.cursor === null ? page(q.operation, [message('top')], 'older')
       : page(q.operation, [message('gap', '101', -300_000), message('old', '101', -900_001)]) });
   await r.passive(message('top'));
@@ -175,23 +581,183 @@ test('internal gap below a stored newest message is read to boundary', async () 
   assert.equal((await r.evidence('check.chat_reconciled'))[0].reached, 'boundary');
 });
 
-test('mover omitted during scan is reconciled', async () => {
-  const r = await rig({ read: async (q, r) => {
-    if (q.operation === 'conversations') {
-      await r.passive(message('live', '102', 1));
-      return page(q.operation, [conversation('101', stamp(-900_001))]);
-    }
-    assert.equal(q.historyEvidence, 'connector-history/v1');
-    assert.equal(Object.hasOwn(q, 'counterpartyId'), false);
-    return page(q.operation, [message('live', '102', 1), message('missed', '102')]);
-  } });
+test('a listed head missing from a terminal page stays owed across handoff and retries', async () => {
+  const r = await rig({ list: [conversation('101', stamp(-300_000))],
+    messages: { '101': [message('old', '101', -4_500_000)] } });
+  r.grant.uncertain_since = stamp(-3_600_000);
   await r.coordinator.wake();
-  assert.deepEqual(await r.ids(), ['live', 'missed']);
-  assert.equal(r.calls.length, 2);
-  assert.equal((await r.evidence('check.inventory_closed'))[0].movers, 1);
+  assert.equal((await r.evidence('check.chat_reconciled')).length, 0);
+  assert.equal((await r.evidence('check.inventory_closed'))[0].changed, 0);
+  assert.equal((await r.evidence('conversation.head_reconciled'))[0].reconciled_through, null);
+  let restored = false;
+  const read = q => page(q.operation, [message(restored ? 'm101' : 'old')]);
+  await assert.rejects(r.history(read).wake(), { code: 'missing_head' });
+  r.clock += 60_000;
+  await r.history(read).wake();
+  assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).unread_reason, 'refused');
+  restored = true;
+  r.clock += 240_000;
+  await r.history(read).wake();
+  assert.deepEqual(await r.ids(), ['m101']);
+  assert.ok((await r.evidence('conversation.head_reconciled')).at(-1).reconciled_through);
 });
 
-test('mover arriving at the completion transaction prevents premature closure', async () => {
+test('a failed chat owes the heads from later catch-ups, without accumulating hourly probes', async () => {
+  const list = [conversation('101', stamp(-300_000))];
+  const r = await rig({ list, messages: { '101': [message('old', '101', -4_500_000)] } });
+  r.grant.uncertain_since = stamp(-3_600_000);
+  const id = `${r.inventory.generation_id}:conversation:101`;
+  await r.coordinator.wake();
+  const read = q => page(q.operation, [message('old')]);
+  await assert.rejects(r.history(read).wake(), { code: 'missing_head' });
+  r.clock += 60_000;
+  await r.history(read).wake();
+  const failed = await r.outbox.historyJob(id);
+  assert.equal(failed.phase, 'failed');
+  assert.deepEqual(failed.required_heads, ['m101']);
+  const check = async (kind, head) => {
+    await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+    r.coordinator.stop();
+    r.coordinator = r.create();
+    list[0] = { ...conversation('101', stamp(120_000)), head_message_id: head };
+    r.grant = { ...r.grant, kind, check_id: crypto.randomUUID(), uncertain_since: stamp(-120_000),
+      granted_at: new Date(r.clock).toISOString() };
+    await r.coordinator.wake();
+    assert.equal((await r.job()).phase, 'completed');
+  };
+  r.clock += 590_000;
+  await check('catch_up', 'new101');
+  const waiting = { ...failed, required_heads: ['m101', 'new101'] };
+  assert.deepEqual(await r.outbox.historyJob(id), waiting);
+  await r.history(q => page(q.operation, [message('m101')])).wake();
+  const retry = await r.outbox.historyJob(id);
+  assert.equal(retry.phase, 'failed');
+  assert.deepEqual(retry.required_heads, waiting.required_heads);
+  for (const head of ['hour1', 'hour2']) {
+    r.clock += 3_600_000;
+    await check('canary', head);
+    assert.deepEqual(await r.outbox.historyJob(id), retry);
+  }
+  assert.equal(r.calls.filter(call => call.chat === '101').length, 1);
+  await r.history(q => page(q.operation, [message('new101', '101', 120_000), message('m101')])).wake();
+  assert.equal((await r.outbox.historyJob(id)).phase, 'complete');
+  assert.deepEqual(await r.ids(), ['m101', 'new101']);
+  assert.ok((await r.evidence('conversation.head_reconciled')).at(-1).reconciled_through);
+});
+
+test('the listed head may already be stored, but only in the same conversation', async () => {
+  for (const chat of ['101', '102']) {
+    const r = await rig({ list: [conversation('101', stamp(-300_000))], messages: { '101': [] } });
+    await r.passive(message('m101', chat));
+    await r.coordinator.wake();
+    assert.equal((await r.evidence('check.chat_reconciled')).length, chat === '101' ? 1 : 0);
+    assert.equal(r.calls.length, 2);
+  }
+});
+
+test('a new listed chat goes to the reading and the other two stay in the check', async () => {
+  const list = ['101', '102', '103'].map(id => conversation(id, stamp(-300_000)));
+  const r = await rig({ list, existing: list.slice(0, 2),
+    messages: { '101': [message('m101')], '102': [message('m102', '102')] } });
+  const historyCalls = [];
+  const history = r.history(q => {
+    historyCalls.push(q.parameters.conversationId);
+    return page(q.operation, [message('m103', '103')]);
+  });
+  await coordinateAcquisition(history, r.coordinator).wake();
+  assert.deepEqual(r.calls.map(call => call.chat), [undefined, '101', '102']);
+  assert.deepEqual(historyCalls, ['103']);
+  assert.equal((await r.evidence('conversation.history_started'))[0].generation_id, r.inventory.generation_id);
+  assert.deepEqual(await r.ids(), ['m101', 'm102', 'm103']);
+});
+
+test('a queued check cannot erase a later refusal or spend a second request on it', async () => {
+  const existing = Array.from({ length: 12 }, (_, i) => conversation(String(200 + i)));
+  const list = [...existing, conversation('101')];
+  const read = q => {
+    if (q.operation === 'conversations') return page(q.operation, list);
+    if (q.parameters.conversationId !== '101') return page(q.operation, []);
+    return q.parameters.query.cursor === null ? page(q.operation, [message('recent')], 'next')
+      : page(q.operation, [{ ...message('first'), text: 'Different synthetic material' }]);
+  };
+  const r = await rig({ budget: 1, existing, list, read });
+  await r.passive(message('first'));
+  await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '101', record_kind: 'full',
+    platform_user_id: '101', display_name: null, updated_at: stamp() } });
+  const history = r.history(read, { extensionVersion: '1' });
+  await history.wake();
+  r.config.history_acquisition.pages_per_wake = 2;
+  const both = coordinateAcquisition(history, r.coordinator);
+  for (let i = 0; i < 10; i++) { r.clock += 60_000; await both.wake(); }
+  assert.equal((await r.job()).phase, 'completed');
+  assert.equal(r.calls.some(call => call.chat === '101'), false);
+  const job = await r.outbox.historyJob(`${r.inventory.generation_id}:conversation:101`);
+  assert.equal(job.phase, 'failed');
+  assert.equal(job.refused_version, '1');
+  assert.equal((await r.evidence('conversation.head_reconciled')).at(-1).unread_reason, 'refused');
+});
+
+test('an omitted chat repaired before closing remains in the total and the deferred count', async () => {
+  const existing = Array.from({ length: 15 }, (_, i) => conversation(String(200 + i)));
+  const r = await rig({ budget: 2, existing, list: [], read: q => q.parameters.conversationId === '200'
+    ? { success: false, response: { status: 503 } } : page(q.operation, []) });
+  for (const item of existing) await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: item.id,
+    record_kind: 'full', platform_user_id: item.id, display_name: null, updated_at: stamp() } });
+  const both = coordinateAcquisition(r.history(q => page(q.operation, [])), r.coordinator);
+  for (let i = 0; i < 11; i++) { r.clock += 60_000; await both.wake(); }
+  const [inventory] = await r.evidence('check.inventory_closed');
+  assert.equal(inventory.omitted_chat_count, 15);
+  assert.equal(inventory.omitted_deferred_count, 1);
+  assert.equal((await r.evidence('check.chat_reconciled')).length, 14);
+  assert.ok((await r.evidence('conversation.head_reconciled')).at(-1).reconciled_through);
+});
+
+test('omitted chats awaiting a first page count as deferred without an extra check request', async () => {
+  const r = await rig({ list: [] });
+  r.grant.owed_chats = [{ conversation_id: '102', platform_user_id: '102' }];
+  await r.coordinator.wake();
+  const [inventory] = await r.evidence('check.inventory_closed');
+  assert.equal(inventory.omitted_chat_count, 1);
+  assert.equal(inventory.omitted_deferred_count, 1);
+  assert.equal((await r.evidence('check.chat_reconciled')).length, 0);
+  assert.deepEqual(r.calls.map(call => call.operation), ['conversations']);
+});
+
+test('the first reading cannot certify a listed message that no page contained', async () => {
+  const r = await rig({ initial: true });
+  const history = r.history(q => {
+    if (q.operation === 'identity') return { success: true, operation: 'identity', data: { id: '9001' } };
+    if (q.operation === 'conversations') return page(q.operation, [conversation('101', stamp())]);
+    return q.parameters.query.cursor === null ? page(q.operation, [message('recent')], 'next')
+      : page(q.operation, [message('older')]);
+  });
+  await assert.rejects(history.wake(), { code: 'missing_head' });
+  assert.equal((await r.evidence('conversation.head_reconciled')).length, 0);
+  r.clock += 60_000;
+  await history.wake();
+  assert.equal((await r.evidence('conversation.history_started')).length, 0);
+  assert.equal((await r.evidence('conversation.head_reconciled'))[0].unread_reason, 'refused');
+});
+
+test('a stored chat omitted from the list is read by ID with its verified peer', async () => {
+  const r = await rig({ existing: [conversation('102')], read: async q => {
+    if (q.operation === 'conversations') return page(q.operation, [conversation('101', stamp(-900_001))]);
+    assert.equal(q.historyEvidence, 'connector-history/v1');
+    assert.equal(q.counterpartyId, '102');
+    return page(q.operation, [message('missed', '102')]);
+  } });
+  await r.outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: '102', record_kind: 'full',
+    platform_user_id: '102', display_name: null, updated_at: stamp() } });
+  await r.coordinator.wake();
+  assert.deepEqual(await r.ids(), ['missed']);
+  assert.equal(r.calls.length, 2);
+  const [inventory] = await r.evidence('check.inventory_closed');
+  assert.equal(inventory.omitted_chat_count, 1);
+  assert.equal(inventory.changed + inventory.movers + inventory.omitted_chat_count,
+    (await r.evidence('check.chat_reconciled')).length);
+});
+
+test('a chat arriving at completion belongs to the reading', async () => {
   const r = await rig({ list: [conversation('101', stamp(-900_001))],
     messages: { '102': [message('live', '102', 1), message('missed', '102')] } });
   const commit = r.outbox.commitPage.bind(r.outbox);
@@ -204,12 +770,9 @@ test('mover arriving at the completion transaction prevents premature closure', 
     return commit(args);
   };
   await r.coordinator.wake();
-  assert.equal((await r.evidence('check.completed')).length, 0);
   assert.equal(r.calls.length, 1);
-  await r.coordinator.wake();
-  assert.deepEqual(await r.ids(), ['live', 'missed']);
-  assert.equal(r.calls.length, 2);
-  assert.equal((await r.evidence('check.inventory_closed'))[0].movers, 1);
+  assert.deepEqual(await r.ids(), ['live']);
+  assert.equal((await r.evidence('check.inventory_closed'))[0].omitted_chat_count, 0);
   assert.equal((await r.evidence('check.completed')).length, 1);
 });
 
@@ -229,16 +792,16 @@ for (const scenario of ['repeated', 'non-adjacent', 'empty']) {
   });
 }
 
-test('endless mover arrivals end incomplete after bounded closing passes', async () => {
+test('new arrivals cannot prolong the closing pass', async () => {
   const r = await rig({ read: async (q, r) => {
     const next = String(100 + r.calls.length);
     await r.passive(message(`live${next}`, next, 1));
     return page(q.operation, q.operation === 'conversations' ? [] : [message(`old${q.parameters.conversationId}`, q.parameters.conversationId)]);
   } });
   await r.coordinator.wake();
-  assert.equal(r.calls.length, 4);
-  assert.equal((await r.evidence('check.completed')).length, 0);
-  assert.equal((await r.evidence('check.abandoned'))[0].reason, 'retry_exhausted');
+  assert.equal(r.calls.length, 1);
+  assert.equal((await r.evidence('check.completed')).length, 1);
+  assert.equal((await r.evidence('check.abandoned')).length, 0);
 });
 
 test('daily cap suspends and resumes with the same grant next UTC day', async () => {
@@ -471,22 +1034,27 @@ for (const reason of ['paused', 'consent_needed', 'account_mismatch', 'tab_froze
   });
 }
 
-test('invariant failure abandons after at most one retry and awaits a new grant', async () => {
-  const r = await rig({ messages: { '101': [{ ...message('conflict'), text: 'Different synthetic material' }] } });
+test('a failed chat loses head proof once and the check finishes for the others', async () => {
+  const r = await rig({ list: [conversation('101'), conversation('102')], messages: {
+    '101': [{ ...message('conflict'), text: 'Different synthetic material' }], '102': [message('missed', '102')],
+  } });
   await r.passive(message('conflict'));
-  for (let i = 0; i < 8; i++) { await r.coordinator.wake(); r.clock += 60_000; }
-  assert.equal((await r.evidence('check.abandoned')).length, 1);
-  assert.equal((await r.evidence('check.abandoned'))[0].reason, 'retry_exhausted');
-  assert.equal(r.calls.length, 3);
-  assert.equal((await r.evidence('check.completed')).length, 0);
-  assert.equal(r.storage.stores.get('messages').get('conflict').text, 'Synthetic');
-  await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
   await r.coordinator.wake();
-  assert.equal(r.calls.length, 3);
+  assert.deepEqual(r.calls.map(call => call.chat), [undefined, '101', '102']);
+  assert.deepEqual(await r.ids(), ['conflict', 'missed']);
+  assert.equal(r.storage.stores.get('messages').get('conflict').text, 'Synthetic');
+  assert.equal((await r.evidence('check.abandoned')).length, 0);
+  assert.equal((await r.evidence('check.completed')).length, 1);
+  assert.equal((await r.evidence('check.inventory_closed'))[0].changed, 1);
+  assert.equal((await r.evidence('check.chat_reconciled'))[0].chat_id, '102');
+  assert.deepEqual(await r.evidence('conversation.head_reconciled'), [{
+    type: 'conversation.head_reconciled', generation_id: r.inventory.generation_id,
+    conversation_id: '101', reconciled_through: null,
+  }]);
+  await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
   r.grant.check_id = crypto.randomUUID();
   await r.coordinator.wake();
-  assert.equal((await r.job()).check_id, r.grant.check_id);
-  assert.equal(r.calls.length, 5);
+  assert.deepEqual(r.calls.slice(3).map(call => call.chat), [undefined, '102']);
 });
 
 for (const mutation of ['revoke', 'account-switch', 'epoch-switch']) {
@@ -699,7 +1267,7 @@ test('notifications arriving during an unacknowledged report retain the latest s
 test('refusing Brain backoff survives 24 hours of worker restarts', async () => {
   let closes = 0;
   let reconnects = 0;
-  const r = await rig({ rpc: async (operation, request, r) => {
+  const r = await rig({ initial: true, rpc: async (operation, request, r) => {
     closes++;
     r.session = null;
     r.coordinator.cancelCurrent();
@@ -845,6 +1413,29 @@ test('a capture-state trigger arriving during a check is processed after that ch
     && value.trigger === 'observing'));
 });
 
+test('a pending check resumed by an acknowledgement waits for the current history page', async () => {
+  const r = await rig({ list: [] });
+  let release, entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  let historyWakes = 0;
+  const both = coordinateAcquisition({ async wake() {
+    if (++historyWakes === 2) { entered(); await gate; }
+  } }, r.coordinator);
+  await both.wake('admission');
+  const second = both.wake('observing');
+  await waiting;
+  await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+  r.grant.check_id = crypto.randomUUID();
+  const acknowledged = both.onIngestAcknowledged();
+  assert.equal(r.calls.length, 1);
+  release();
+  await Promise.all([second, acknowledged]);
+  assert.equal(r.calls.length, 2);
+  assert.equal(historyWakes, 2);
+  assert.equal((await r.job()).check_id, r.grant.check_id);
+});
+
 test('coordinated acquisition preserves a trigger that arrives while acquisition is running', async () => {
   let release;
   let entered;
@@ -883,7 +1474,7 @@ test('coordinated acquisition preserves a trigger that arrives while acquisition
 });
 
 for (const twin of ['read-only-durable-outbox', 'durable-outbox']) {
-  test(`stale job save preserves a passive mover in ${twin}`, async () => {
+  test(`a passive arrival outside the reading waits for its own job in ${twin}`, async () => {
     const { DurableIngestOutbox: Outbox } = await import(`../transport/${twin}.mts`);
     const r = await rig({ Outbox, list: [conversation('101', stamp(-900_001))],
       messages: { '102': [message('live', '102', 1), message('missed', '102')] } });
@@ -897,8 +1488,8 @@ for (const twin of ['read-only-durable-outbox', 'durable-outbox']) {
       return save(...args);
     };
     await r.coordinator.wake();
-    assert.deepEqual(await r.ids(), ['live', 'missed']);
-    assert.equal((await r.evidence('check.inventory_closed'))[0].movers, 1);
+    assert.deepEqual(await r.ids(), ['live']);
+    assert.equal((await r.evidence('check.inventory_closed'))[0].omitted_chat_count, 0);
     assert.equal((await r.evidence('check.completed')).length, 1);
     r.coordinator.stop();
   });

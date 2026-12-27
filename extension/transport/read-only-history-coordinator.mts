@@ -10,7 +10,7 @@ import {
 } from './read-only-signer-normalization.mts';
 
 import type { HistoryReadResult, ReadResult, PublicResponseSummary } from 'local-authenticated-read-connector/browser-signing';
-import type { CoverageEvidence } from '../protocol/read-only-validation.mts';
+import type { CoverageEvidence, RawChat } from '../protocol/read-only-validation.mts';
 import type { DurableIngestOutbox } from './read-only-durable-outbox.mts';
 import type { CommitPageOptions } from './ingestion-types.mts';
 import type {
@@ -20,8 +20,9 @@ import type {
 
 export interface HistoryCoordinatorOptions {
   outbox: Pick<DurableIngestOutbox, 'commitPage' | 'saveHistoryJob' | 'historyJob' | 'historyJobsPage'
-    | 'historyConversationJobsPage' | 'hasChatOutsideHistoryGeneration' | 'identityState' | 'updateAcquisitionState'>;
+    | 'historyConversationJobsPage' | 'chatsOutsideHistoryGeneration' | 'identityState' | 'updateAcquisitionState'>;
   signer: AcquisitionSigner;
+  extensionVersion?: string;
   configuration: () => AcquisitionConfig | null;
   session: () => AcquisitionSession | null;
   idFactory?: () => string;
@@ -50,7 +51,7 @@ type WakeResult = {
   pages: number;
 };
 
-const TERMINAL_CONVERSATION_PHASES = new Set(['complete', 'failed']);
+const CONTRADICTIONS = new Set(['identity_conflict', 'material_conflict', 'evidence_conflict', 'tombstone_revive', 'history_job_conflict']);
 const MAX_RETRY_DELAY_MS = 3_600_000;
 const HISTORY_JOB_PAGE_SIZE = 500;
 // Consumer policy bounds the whole acquisition wake, including signer bootstrap
@@ -88,7 +89,7 @@ class RateLimitedError extends Error {
 
 const SIGNER_FAILURES = new Set(SIGNING_FAILURE_CODES);
 const SIGNER_VALIDATIONS = new Set(SIGNING_VALIDATION_CODES);
-const LOCAL_FAILURES = new Set(['invalid_signer_page', 'cursor_repeated', 'invalid_entity',
+const LOCAL_FAILURES = new Set(['invalid_signer_page', 'missing_head', 'cursor_repeated', 'invalid_entity',
   'invalid_change', 'identity_conflict', 'tombstone_revive', 'material_conflict', 'history_job_conflict', 'evidence_conflict', 'identity_required', 'history_authorization_unbound']);
 
 // Failure codes that mean the creator must re-establish authority rather than
@@ -141,10 +142,12 @@ function localFailure(code: string) {
 
 class SignerReadFailure extends Error {
   readonly code: string;
+  readonly gone: boolean;
   readonly validationError: string | null;
 
   constructor(response?: PublicResponseSummary) {
     super('Signer history read failed');
+    this.gone = response?.status === 404 || response?.status === 410;
     this.code = response?.failure_code && SIGNER_FAILURES.has(response.failure_code) ? response.failure_code : 'signing_failed';
     this.validationError = response?.validation_error && SIGNER_VALIDATIONS.has(response.validation_error) ? response.validation_error : null;
   }
@@ -216,8 +219,76 @@ function earlier(left: string | null, right: string | null) {
   return Date.parse(left) <= Date.parse(right) ? left : right;
 }
 
+function assertPlatformBinding(job: AuthorizedJob, policy: EnabledPolicy) {
+  if (typeof job.authorized_platform_creator_id !== 'string'
+    || job.authorized_platform_creator_id.length === 0) {
+    throw localFailure('history_authorization_unbound');
+  }
+  if (job.authorized_platform_creator_id !== policy.authorized_platform_creator_id) {
+    throw Object.assign(new Error('Stored history belongs to another authorized platform creator'), { code: 'account_mismatch' });
+  }
+}
+
+export async function latestInventories(
+  outbox: Pick<DurableIngestOutbox, 'historyJobsPage' | 'identityState'>, policy: EnabledPolicy,
+  assertCurrent: (job?: InventoryJob) => void,
+) {
+  let afterJobId: string | null = null;
+  let open: InventoryJob | undefined;
+  let closed: InventoryJob | undefined;
+  while (true) {
+    const page = await outbox.historyJobsPage(afterJobId, HISTORY_JOB_PAGE_SIZE);
+    assertCurrent();
+    for (const job of page) {
+      if (job.kind !== 'inventory') continue;
+      // A prior partition must never silently adopt a new platform mapping.
+      // Legacy jobs without this durable binding need an explicit migration.
+      assertPlatformBinding(job, policy);
+      if (job.authorization_revision !== policy.consent_revision
+        || job.account_epoch !== outbox.identityState().account_epoch) continue;
+      assertCurrent(job);
+      if (job.phase === 'closed') closed = newerInventory(closed, job);
+      else open = newerInventory(open, job);
+    }
+    if (page.length < HISTORY_JOB_PAGE_SIZE) return { open, closed };
+    const nextAfter = page.at(-1)?.job_id;
+    if (typeof nextAfter !== 'string' || nextAfter === afterJobId) {
+      throw new Error('History job page cursor did not advance');
+    }
+    afterJobId = nextAfter;
+  }
+}
+
+export function conversationJob(job: InventoryJob, chat: Pick<RawChat, 'chat_id' | 'platform_user_id' | 'updated_at'>, leaseToken: string): ConversationJob {
+  const { chat_id: conversationId, platform_user_id: counterparty_id, updated_at: last_activity_at } = chat;
+  const recent_priority = last_activity_at !== null && Date.parse(last_activity_at) >= Date.parse(job.as_of) - job.recent_window_days * 86_400_000;
+  return {
+    job_id: `${job.generation_id}:conversation:${conversationId}`,
+    generation_id: job.generation_id,
+    kind: 'conversation',
+    conversation_id: conversationId,
+    counterparty_id,
+    phase: 'history',
+    as_of: job.as_of,
+    cursor: null,
+    boundary: null,
+    committed_pages: 0,
+    retry_count: 0,
+    earliest_observed_at: null,
+    head_reconciled: false,
+    account_epoch: job.account_epoch,
+    lease_token: leaseToken,
+    creator_account_id: job.creator_account_id,
+    authorization_revision: job.authorization_revision,
+    authorized_platform_creator_id: job.authorized_platform_creator_id,
+    last_activity_at,
+    recent_priority,
+  };
+}
+
 export class HistoryAcquisitionCoordinator {
   readonly outbox: HistoryCoordinatorOptions['outbox'];
+  readonly extensionVersion: string;
   readonly signer: AcquisitionSigner;
   readonly allowance: AcquisitionAllowance;
   readonly configuration: HistoryCoordinatorOptions['configuration'];
@@ -252,6 +323,7 @@ export class HistoryAcquisitionCoordinator {
   constructor({
     outbox,
     signer,
+    extensionVersion = 'development',
     configuration,
     session,
     idFactory = () => crypto.randomUUID(),
@@ -272,7 +344,7 @@ export class HistoryAcquisitionCoordinator {
       || !outbox?.historyJob
       || !outbox?.historyJobsPage
       || !outbox?.historyConversationJobsPage
-      || !outbox?.hasChatOutsideHistoryGeneration
+      || !outbox?.chatsOutsideHistoryGeneration
     ) {
       throw new Error('History coordinator requires the account-partitioned durable outbox');
     }
@@ -280,6 +352,7 @@ export class HistoryAcquisitionCoordinator {
     this.outbox = outbox;
     this.allowance = new AcquisitionAllowance({ outbox, clock });
     this.signer = signer;
+    this.extensionVersion = extensionVersion;
     this.configuration = configuration;
     this.session = session;
     this.idFactory = idFactory;
@@ -437,10 +510,15 @@ export class HistoryAcquisitionCoordinator {
   async #run(authorization: Authorization | null, signal: AbortSignal, attempt: number): Promise<WakeResult> {
     signal.throwIfAborted();
     if (authorization === null) return { status: 'disabled', pages: 0 };
-    const inventories = await this.#latestInventories(authorization, signal);
+    const inventories = await latestInventories(this.outbox, authorization.policy, job => this.#assertActive(signal, authorization, job));
     this.lastFailureCode = jobFailureCode(inventories.open ?? inventories.closed);
     this.lastFailureAuthorization = authorizationIdentity(authorization);
-    let openInventory = inventories.open;
+    const closed = inventories.closed;
+    let openInventory = inventories.open ?? (closed?.boundary === 'inventory_end' ? closed : undefined);
+    if (!openInventory && closed && this.#deferred(closed)) {
+      await this.allowance.historyPending(false);
+      return { status: 'deferred', pages: 0 };
+    }
     if (openInventory === undefined) {
       if (this.signer.prepare) {
         const bootstrapId = 'signing:bootstrap';
@@ -458,34 +536,26 @@ export class HistoryAcquisitionCoordinator {
         if (!await this.allowance.canReserve('history_list', authorization.policy.pages_per_wake)) return { status: 'deferred', pages: 0 };
         if (!await this.#parameterReady(bootstrap, authorization, signal)) return { status: 'dependency_wait', pages: 0 };
       }
-      const closed = inventories.closed;
-      if (
-        closed === undefined
-        || await this.#requiresNewGeneration(closed, authorization, signal)
-      ) {
-        try {
-          openInventory = await this.#startGeneration(authorization, signal, attempt);
-          this.bootstrapFailure = null;
-        } catch (error) {
-          const current = this.#authorization();
-          if (current !== null && authorizationIdentity(current) === authorizationIdentity(authorization)
-            && (!isAbort(error, signal) || isDeadlineAbort(signal))) {
-            const projected = publicSigningError(error);
-            const code = error instanceof SignerReadFailure ? error.code : localCode(error) ?? projected.failure_code;
-            this.bootstrapFailure = {
-              authorization: authorizationIdentity(authorization),
-              code: publicHistoryFailure(code),
-            };
-          }
-          throw error;
+      try {
+        openInventory = await this.#startGeneration(authorization, signal, attempt);
+        this.bootstrapFailure = null;
+      } catch (error) {
+        const current = this.#authorization();
+        if (current !== null && authorizationIdentity(current) === authorizationIdentity(authorization)
+          && (!isAbort(error, signal) || isDeadlineAbort(signal))) {
+          const projected = publicSigningError(error);
+          const code = error instanceof SignerReadFailure ? error.code : localCode(error) ?? projected.failure_code;
+          this.bootstrapFailure = {
+            authorization: authorizationIdentity(authorization),
+            code: publicHistoryFailure(code),
+          };
         }
-      } else {
-        await this.allowance.historyPending(false);
-        return { status: 'current', pages: 0 };
+        throw error;
       }
     }
 
     await this.allowance.historyPending(true);
+    let inspectChats = true;
     const budget = authorization.policy.pages_per_wake;
     let pages = 0;
     while (pages < budget) {
@@ -509,7 +579,24 @@ export class HistoryAcquisitionCoordinator {
         }, authorization, signal);
         continue;
       }
-      if (inventory.phase === 'inventory') {
+      let lookup = false;
+      if (inspectChats && inventory.boundary === 'inventory_end') {
+        const missing = await this.outbox.chatsOutsideHistoryGeneration(inventory.generation_id);
+        this.#assertActive(signal, authorization, inventory);
+        const direct = missing.filter(chat => inventory.lookup_exhausted || chat.record_kind === 'full');
+        lookup = direct.length !== missing.length;
+        if (direct.length || (!lookup && (inventory.cursor !== null || inventory.lookup_exhausted || inventory.retry_count))) {
+          await this.#claimAndCommit(inventory, {
+            evidence: direct.map(chat => ({ type: 'inventory.member', generation_id: inventory.generation_id, conversation_id: chat.chat_id })),
+            spawnJobs: direct.map(chat => conversationJob(inventory, chat, this.leaseToken)),
+            nextCursor: lookup ? inventory.cursor : null,
+            jobPatch: { lookup_exhausted: false, ...(lookup ? { retry_count: inventory.retry_count, next_attempt_at: inventory.next_attempt_at ?? null } : {}) },
+          }, authorization, signal);
+          continue;
+        }
+        inspectChats = lookup;
+      }
+      if (inventory.phase === 'inventory' || lookup) {
         if (this.#deferred(inventory)) break;
         if (!await this.allowance.canReserve('history_list', budget)) break;
         if (!await this.#parameterReady(inventory, authorization, signal)) break;
@@ -528,6 +615,9 @@ export class HistoryAcquisitionCoordinator {
           if (!await this.allowance.reserve('history_messages', budget, { retry: (conversations.next.retry_count ?? 0) > 0 })) break;
           await this.#readConversationPage(conversations.next, authorization, signal, attempt);
           pages += 1;
+        } else if (inventory.phase === 'closed') {
+          await this.allowance.historyPending(false);
+          return { status: pages ? 'progressed' : 'current', pages };
         } else if (conversations.hasPending) {
           break;
         } else {
@@ -595,37 +685,9 @@ export class HistoryAcquisitionCoordinator {
     return Number.isFinite(nextAttempt) && nextAttempt > this.clock();
   }
 
-  async #latestInventories(authorization: Authorization, signal: AbortSignal) {
-    let afterJobId: string | null = null;
-    let open: InventoryJob | undefined;
-    let closed: InventoryJob | undefined;
-    while (true) {
-      const page = await this.outbox.historyJobsPage(afterJobId, HISTORY_JOB_PAGE_SIZE);
-      this.#assertActive(signal, authorization);
-      for (const job of page) {
-        if (job.kind !== 'inventory') continue;
-        // A prior partition must never silently adopt a new platform mapping.
-        // Legacy jobs without this durable binding need an explicit migration.
-        this.#assertPlatformBinding(job, authorization);
-        if (job.authorization_revision !== authorization.policy.consent_revision
-          || job.account_epoch !== this.outbox.identityState().account_epoch) continue;
-        this.#assertActive(signal, authorization, job);
-        if (job.phase === 'closed') closed = newerInventory(closed, job);
-        else open = newerInventory(open, job);
-      }
-      if (page.length < HISTORY_JOB_PAGE_SIZE) return { open, closed };
-      const nextAfter = page.at(-1)?.job_id;
-      if (typeof nextAfter !== 'string' || nextAfter === afterJobId) {
-        throw new Error('History job page cursor did not advance');
-      }
-      afterJobId = nextAfter;
-    }
-  }
-
   async #conversationSummary(generationId: string, authorization: Authorization, signal: AbortSignal) {
     let afterJobId: string | null = null;
     let hasPending = false;
-    let hasFailed = false;
     let next: ConversationJob | undefined;
     while (true) {
       const page = await this.outbox.historyConversationJobsPage(generationId, {
@@ -638,44 +700,20 @@ export class HistoryAcquisitionCoordinator {
           throw new Error('History conversation job is stored under the wrong generation');
         }
         this.#assertActive(signal, authorization, job);
-        if (job.phase === 'failed') hasFailed = true;
-        if (TERMINAL_CONVERSATION_PHASES.has(job.phase)) continue;
-        hasPending = true;
+        if (job.phase === 'complete' || job.refused_version === this.extensionVersion) continue;
+        if (job.phase !== 'failed') hasPending = true;
+        // Earlier versions stopped at the failed cursor. A delayed or upgraded
+        // read has to include the newest messages missed in the meantime.
+        if (job.phase === 'failed') job.cursor = null;
         if (!this.#deferred(job) && (next === undefined || recentFirst(job, next) < 0)) {
           next = job;
         }
       }
-      if (page.next_after_job_id === null) return { hasPending, hasFailed, next };
+      if (page.next_after_job_id === null) return { hasPending, next };
       if (page.next_after_job_id === afterJobId) {
         throw new Error('Conversation job page cursor did not advance');
       }
       afterJobId = page.next_after_job_id;
-    }
-  }
-
-  async #requiresNewGeneration(closedInventory: InventoryJob, authorization: Authorization, signal: AbortSignal) {
-    if (closedInventory.authorization_revision !== authorization.policy.consent_revision) return true;
-    if (this.#deferred(closedInventory)) return false;
-    const conversations = await this.#conversationSummary(
-      closedInventory.generation_id,
-      authorization,
-      signal,
-    );
-    if (conversations.hasFailed) return true;
-    const hasUnknownChat = await this.outbox.hasChatOutsideHistoryGeneration(
-      closedInventory.generation_id,
-    );
-    this.#assertActive(signal, authorization);
-    return hasUnknownChat;
-  }
-
-  #assertPlatformBinding(job: AuthorizedJob, expected: Authorization) {
-    if (typeof job.authorized_platform_creator_id !== 'string'
-      || job.authorized_platform_creator_id.length === 0) {
-      throw localFailure('history_authorization_unbound');
-    }
-    if (job.authorized_platform_creator_id !== expected.policy.authorized_platform_creator_id) {
-      throw Object.assign(new Error('Stored history belongs to another authorized platform creator'), { code: 'account_mismatch' });
     }
   }
 
@@ -685,7 +723,7 @@ export class HistoryAcquisitionCoordinator {
       throw new Error('History acquisition authorization changed');
     }
     if (job !== null) {
-      this.#assertPlatformBinding(job, current);
+      assertPlatformBinding(job, current.policy);
       if (this.outbox.identityState().account_epoch !== job.account_epoch) {
         throw new Error('History acquisition account epoch changed');
       }
@@ -829,42 +867,25 @@ export class HistoryAcquisitionCoordinator {
         observedAt,
         creatorPlatformId: policy.authorized_platform_creator_id,
       }));
-      const conversationIds = changes.map((change) => change.chat.chat_id);
-      const evidence: CoverageEvidence[] = conversationIds.map((conversationId) => ({
+      const ended = data.boundary === 'inventory_end';
+      const lookup = job.boundary === 'inventory_end';
+      const members: RawChat[] = changes.map(change => change.chat);
+      if (ended) {
+        const listed = new Set(members.map(chat => chat.chat_id));
+        const missing = await this.outbox.chatsOutsideHistoryGeneration(job.generation_id);
+        for (const chat of missing) if (!listed.has(chat.chat_id)) members.push(chat);
+      }
+      const evidence: CoverageEvidence[] = members.map(chat => ({
         type: 'inventory.member',
         generation_id: job.generation_id,
-        conversation_id: conversationId,
+        conversation_id: chat.chat_id,
       }));
-      const recentCutoff = Date.parse(job.as_of) - policy.recent_window_days * 86_400_000;
-      const spawnJobs: ConversationJob[] = changes.map((change) => ({
-        conversation_id: change.chat.chat_id,
-        counterparty_id: change.chat.platform_user_id,
-        last_activity_at: change.chat.updated_at,
-        recent_priority: Date.parse(change.chat.updated_at) >= recentCutoff,
-      })).map(({ conversation_id: conversationId, counterparty_id, last_activity_at, recent_priority }) => ({
-        job_id: `${job.generation_id}:conversation:${conversationId}`,
-        generation_id: job.generation_id,
-        kind: 'conversation',
-        conversation_id: conversationId,
-        counterparty_id,
-        phase: 'history',
-        as_of: job.as_of,
-        cursor: null,
-        boundary: null,
-        committed_pages: 0,
-        retry_count: 0,
-        earliest_observed_at: null,
-        head_reconciled: false,
-        account_epoch: job.account_epoch,
-        lease_token: this.leaseToken,
-        creator_account_id: job.creator_account_id,
-        authorization_revision: job.authorization_revision,
-        authorized_platform_creator_id: job.authorized_platform_creator_id,
-        last_activity_at,
-        recent_priority,
-      }));
-      const ended = data.boundary === 'inventory_end';
-      if (ended) evidence.push({
+      const spawnJobs = members.map(chat => conversationJob(job, chat, this.leaseToken));
+      for (const [index, item] of data.items.entries()) {
+        const spawned = spawnJobs[index];
+        if (spawned && 'head_message_id' in item && item.head_message_id) spawned.required_heads = [item.head_message_id];
+      }
+      if (ended && !lookup) evidence.push({
         type: 'inventory.ended',
         generation_id: job.generation_id,
         observed_at: observedAt,
@@ -873,12 +894,16 @@ export class HistoryAcquisitionCoordinator {
         changes,
         evidence,
         nextCursor: data.continuation,
-        boundary: data.boundary,
-        jobPatch: { phase: ended ? 'conversations' : 'inventory' },
+        boundary: lookup ? 'inventory_end' : data.boundary,
+        jobPatch: { phase: lookup ? job.phase : ended ? 'conversations' : 'inventory' },
         spawnJobs,
       }, authorization, signal);
       this.lastFailureCode = null;
     } catch (error) {
+      if (job.boundary === 'inventory_end' && isDeadlineAbort(signal)) {
+        await this.#recordFailure(job, signal.reason, authorization, signal);
+        throw signal.reason;
+      }
       if (isAbort(error, signal)) throw signal.aborted ? signal.reason : error;
       await this.#recordFailure(job, error, authorization, signal);
     }
@@ -922,14 +947,19 @@ export class HistoryAcquisitionCoordinator {
         change.message.sent_at,
       );
       const evidence: CoverageEvidence[] = [];
-      if (!job.head_reconciled) evidence.push({
+      const repair = job.repair_since;
+      const completed = data.boundary === 'history_start'
+        || (repair != null && changes.some(change => Date.parse(change.message.sent_at) < repair));
+      // Restoring proof before reaching the gap would expose an incomplete interval.
+      const needsBoundary = repair != null || Boolean(job.required_heads?.length);
+      const reconcile = !job.head_reconciled && (!needsBoundary || completed);
+      if (reconcile) evidence.push({
         type: 'conversation.head_reconciled',
         generation_id: job.generation_id,
         conversation_id: job.conversation_id,
-        reconciled_through: observedAt,
+        reconciled_through: job.cursor !== null ? job.repair_head_at ?? observedAt : observedAt,
       });
-      const completed = data.boundary === 'history_start';
-      if (completed) evidence.push({
+      if (completed && repair == null) evidence.push({
         type: 'conversation.history_started',
         generation_id: job.generation_id,
         conversation_id: job.conversation_id,
@@ -939,59 +969,78 @@ export class HistoryAcquisitionCoordinator {
       await this.#claimAndCommit(job, {
         changes,
         evidence,
-        nextCursor: data.continuation,
+        nextCursor: completed ? null : data.continuation,
         boundary: data.boundary,
         jobPatch: {
           phase: completed ? 'complete' : 'history',
           earliest_observed_at: earliestObservedAt,
-          head_reconciled: true,
+          head_reconciled: reconcile || job.head_reconciled,
+          repair_since: completed ? null : repair ?? null,
+          repair_head_at: needsBoundary && !completed ? (job.cursor === null ? observedAt : job.repair_head_at ?? null) : null,
+          ...(completed && job.required_heads ? { required_heads: [] } : {}),
+          refused_version: null,
+          gone_only: false,
+          retry_count: !completed && (job.retry_count > policy.retry_limit || job.last_error_code === 'missing_head') ? job.retry_count : 0,
         },
       }, authorization, signal);
     } catch (error) {
+      if (isDeadlineAbort(signal)) {
+        await this.#recordFailure(job, signal.reason, authorization, signal);
+        throw signal.reason;
+      }
       if (isAbort(error, signal)) throw signal.aborted ? signal.reason : error;
       await this.#recordFailure(job, error, authorization, signal);
     }
   }
 
   async #recordFailure(job: HistoryPageJob, error: unknown, authorization: Authorization, signal: AbortSignal) {
-    this.#assertActive(signal, authorization, job);
-    if (publicSigningError(error).failure_code === 'operator_paused') throw error;
-    const retries = (job.retry_count ?? 0) + 1;
-    const claimed = job.lease_token === this.leaseToken
-      ? job
-      : await this.#claim(job, authorization, signal);
-    this.#assertActive(signal, authorization, claimed);
+    const timeout = isDeadlineAbort(signal);
+    const assertCurrent = () => {
+      if (!timeout) return this.#assertActive(signal, authorization, job);
+      if (this.stopped || this.policyPaused || this.runController?.signal !== signal) throw signal.reason;
+      return this.#assertAuthorization(authorization, job);
+    };
+    assertCurrent();
     const projected = publicSigningError(error);
+    if (projected.failure_code === 'operator_paused') throw error;
     const failureCode = error instanceof SignerReadFailure ? error.code
       : localCode(error) ?? projected.failure_code;
-    const validationError = error instanceof SignerReadFailure ? error.validationError : projected.validation_error;
+    const retries = job.retry_count + 1;
+    const contradiction = job.kind === 'conversation' && CONTRADICTIONS.has(failureCode);
+    const exhausted = retries > authorization.policy.retry_limit || contradiction;
+    const lookup = job.kind === 'inventory' && job.boundary === 'inventory_end';
     const rateLimited = error instanceof RateLimitedError;
-    const exponentialDelay = Math.max(1_000, authorization.policy.request_interval_ms)
-      * 2 ** Math.max(0, retries - 1);
-    const retryDelay = rateLimited
-      ? Math.min(
-          MAX_RETRY_DELAY_MS,
-          Math.max(error.retryAfterMs ?? 0, exponentialDelay),
-        )
-      : 0;
+    const gone = error instanceof SignerReadFailure && error.gone && job.kind === 'conversation'
+      && (retries === 1 || job.gone_only === true);
+    let delay = rateLimited ? Math.min(MAX_RETRY_DELAY_MS, Math.max(error.retryAfterMs ?? 0,
+      Math.max(1000, authorization.policy.request_interval_ms) * 2 ** (retries - 1))) : 0;
+    if (exhausted && job.kind === 'conversation' && !contradiction) {
+      delay = Math.max(delay, Math.min(86_400_000, 240_000 * 2 ** (retries - authorization.policy.retry_limit - 1)));
+    }
+    const withdraw = exhausted && job.kind === 'conversation';
     await this.outbox.commitPage({
-      jobId: claimed.job_id,
-      expectedAccountEpoch: claimed.account_epoch,
+      jobId: job.job_id,
+      expectedAccountEpoch: job.account_epoch,
       expectedLeaseToken: this.leaseToken,
-      nextCursor: claimed.cursor,
-      boundary: claimed.boundary,
+      nextCursor: withdraw || (lookup && exhausted) || failureCode === 'missing_head' ? null : job.cursor,
+      boundary: job.boundary,
+      evidence: withdraw ? [{
+        type: 'conversation.head_reconciled', generation_id: job.generation_id,
+        conversation_id: job.conversation_id, reconciled_through: null, unread_reason: gone ? 'gone' : 'refused',
+      }] : [],
       jobPatch: {
         retry_count: retries,
-        phase: retries > authorization.policy.retry_limit ? 'failed' : claimed.phase,
+        phase: exhausted && !lookup ? 'failed' : job.phase,
         last_error_code: failureCode,
-        last_validation_error: validationError,
-        next_attempt_at: rateLimited && retries <= authorization.policy.retry_limit
-          ? new Date(this.clock() + retryDelay).toISOString()
-          : null,
+        last_validation_error: error instanceof SignerReadFailure ? error.validationError : projected.validation_error,
+        next_attempt_at: delay && (!exhausted || withdraw) ? new Date(this.clock() + delay).toISOString() : null,
+        ...(lookup ? { lookup_exhausted: exhausted } : {}),
+        ...(job.kind === 'conversation' ? { gone_only: gone, refused_version: contradiction ? this.extensionVersion : null,
+          head_reconciled: withdraw ? false : job.head_reconciled } : {}),
       },
-      validateAuthorization: () => this.#assertActive(signal, authorization, claimed),
-      signal, assertCurrent: () => this.#assertActive(signal, authorization, claimed),
+      validateAuthorization: assertCurrent,
+      signal: timeout ? null : signal, assertCurrent,
     });
-    if (!rateLimited && retries <= authorization.policy.retry_limit) throw error;
+    if (!rateLimited && !exhausted) throw error;
   }
 }

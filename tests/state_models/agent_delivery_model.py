@@ -151,11 +151,22 @@ class AgentDeliveryModel:
     def capture(self, change: dict[str, Any], event_id: str, origin: str = "passive") -> dict[str, Any] | None:
         kind, candidate = change.get("type"), self.last_source_seq + 1
         if kind == "coverage.observed":
-            key = evidence_key(change["evidence"]); old = self.coverage.get(key)
+            evidence = change["evidence"]
+            key = evidence_key(evidence)
+            old = self.coverage.get(key)
             if old is not None:
-                if material_equal(old["evidence"], change["evidence"]): return None
-                raise ModelError(f"Coverage evidence {key} was reused with conflicting material")
-            self.coverage[key] = {"evidence_key": key, "evidence": clone(change["evidence"]), "last_source_seq": candidate, "last_origin": origin}
+                if material_equal(old["evidence"], evidence):
+                    return None
+                if evidence["type"] != "conversation.head_reconciled":
+                    raise ModelError(f"Coverage evidence {key} was reused with conflicting material")
+                self._preserve_override("coverage_evidence", key, old)
+            # Replacing a head leaves the ordering of snapshot records intact.
+            self.coverage[key] = {
+                "evidence_key": key,
+                "evidence": clone(evidence),
+                "last_source_seq": old["last_source_seq"] if old else candidate,
+                "last_origin": origin,
+            }
         else:
             if kind == "chat.upsert":
                 name, store, entity_id, value, merger = "chat", self.chats, change["chat"]["chat_id"], change["chat"], decide_chat_update

@@ -5,13 +5,14 @@ import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { HistoryAcquisitionCoordinator } from '../transport/read-only-history-coordinator.mts';
 import { browserSurface } from '../runtime/browser-surface.mts';
 import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
-import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
+import { closedInventory, traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
 
 test('a provider pause during catch-up reaches local status once without a retry or companion failure', async () => {
   const outbox = new DurableIngestOutbox({
     storage: new InMemoryIngestionStorage(), creatorAccountId: TRAVERSAL_ACCOUNT,
   });
   await outbox.initialize();
+  await closedInventory(outbox);
   const status = [];
   let reads = 0;
   let coordinated;
