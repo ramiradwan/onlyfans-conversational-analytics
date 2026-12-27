@@ -385,3 +385,54 @@ def test_delete_all_upgrade_resets_lost_receipts_and_preserves_a_valid_first_upl
     with history.database.read() as db:
         assert sorted(row[0] for row in db.execute("SELECT message_id FROM account_messages")) == [
             "acknowledged", "half-sent"]
+
+
+def test_delete_all_upgrade_honors_the_latest_managed_request_after_v40_clock_rollback(tmp_path):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.persistence.history import HistoryRepository
+    from tests import test_history_v2 as frames
+
+    root = tmp_path / "desktop"
+    root.mkdir()
+    seed(root, CANONICAL, 40, tmp_path)
+    history = HistoryRepository(CanonicalSQLite(root / CANONICAL.filename))
+    key, _ = frames.commit_base_snapshot(history)
+    account = key.creator_account_id
+    requests = [datetime(2026, 8, 1, hour, tzinfo=timezone.utc).isoformat() for hour in (12, 11)]
+    # Execute the v40 overwrite verbatim. Today's retention code protects the cutoff
+    # even if it is run against a store with the previous schema.
+    for revision, requested in enumerate(requests, 1):
+        with history.database.deletion_transaction(account) as db:
+            db.execute("""INSERT INTO deletion_barriers(
+                    creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance)
+                VALUES (?,'account','*',?,?,?)
+                ON CONFLICT(creator_account_id,scope_kind,scope_key) DO UPDATE SET
+                    deletion_revision=excluded.deletion_revision,deleted_at=excluded.deleted_at,
+                    provenance=excluded.provenance""", (account, revision, requested, f"creator_delete:{uuid4()}"))
+            db.execute("DELETE FROM account_messages WHERE creator_account_id=?", (account,))
+            db.execute("DELETE FROM account_chats WHERE creator_account_id=?", (account,))
+            db.execute("UPDATE managed_deletion_operations SET status='complete'")
+    operations = "SELECT * FROM managed_deletion_operations ORDER BY deletion_revision"
+    with history.database.read() as db:
+        assert db.execute("SELECT deleted_at FROM deletion_barriers").fetchone()[0] == requests[1]
+        before = [dict(r) for r in db.execute(operations)]
+        assert [r["requested_at"] for r in before] == requests
+    install(root)
+    admit(root)
+    assert history.checkpoint(key) is None
+    with history.database.read() as db:
+        assert [dict(r) for r in db.execute(operations)] == before
+        assert db.execute("SELECT deleted_at FROM deletion_barriers").fetchone()[0] == requests[0]
+        assert not db.execute("SELECT 1 FROM canonical_change_record WHERE pending_from IS NOT NULL").fetchone()
+        assert db.execute("""SELECT 1 FROM projection_work w JOIN account_heads h
+            USING(creator_account_id, canonical_revision) WHERE w.created_at=?""", (requests[0],)).fetchone()
+        prior = (CANONICAL.catalog / "0008_managed_deletion_operations.sql").read_text(encoding="utf-8")
+        trigger = db.execute("SELECT sql FROM sqlite_master WHERE name='managed_account_deletion_operation_update'").fetchone()
+        assert trigger[0] in prior
+    frames.commit_base_snapshot(history, messages=[
+        frames.raw_message("old", sent_at="2026-08-01T11:30:00Z"),
+        frames.raw_message("new", sent_at="2026-08-01T12:00:01Z")])
+    with history.database.read() as db:
+        assert [r[0] for r in db.execute("SELECT message_id FROM account_messages")] == ["new"]

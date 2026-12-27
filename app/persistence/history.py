@@ -126,6 +126,12 @@ class IngestResult:
     code: str | None = None
     retryable: bool = False
     detail: str | None = None
+    upload_missing: bool = False
+
+    @classmethod
+    def missing_upload(cls, checkpoint: int, snapshot_id: UUID) -> IngestResult:
+        return cls("rejected", checkpoint, snapshot_id=snapshot_id, upload_missing=True,
+                   code="snapshot_incomplete", detail="snapshot begin is missing")
 
 
 class InvariantViolation(ValueError):
@@ -395,8 +401,7 @@ class HistoryRepository:
             ).fetchone()
             checkpoint = self._current_checkpoint(connection, key) or 0
             if upload is None:
-                return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
-                                    code="snapshot_incomplete", detail="snapshot begin is missing")
+                return IngestResult.missing_upload(checkpoint, payload.snapshot_id)
             existing = connection.execute(
                 """SELECT fingerprint FROM snapshot_chunks
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
@@ -603,7 +608,7 @@ class HistoryRepository:
 
     def _return_chat(self, connection, account, chat, participant, sent, epoch, seq, event, now):
         if not was_deleted(connection, account, chat, participant=participant) or not self._merge_chat(
-            connection, account, {"chat_id": chat, "record_kind": "placeholder", "platform_user_id": participant,
+            connection, account, {"chat_id": chat, "record_kind": "placeholder", "platform_user_id": None,
                                   "display_name": None, "updated_at": sent}, epoch, seq, event, now,
         ):
             raise InvariantViolation("message references an unknown or deleted chat")
@@ -926,7 +931,9 @@ class HistoryRepository:
         )
 
         missing = connection.execute(
-            """SELECT s.chat_id,max(CASE WHEN s.direction='inbound' THEN s.sender_platform_user_id END),
+            """SELECT s.chat_id,
+                      CASE WHEN count(DISTINCT s.sender_platform_user_id) FILTER (WHERE s.direction='inbound')=1
+                           THEN min(s.sender_platform_user_id) FILTER (WHERE s.direction='inbound') END,
                       max(s.sent_at)
                  FROM snapshot_message_records s
                  LEFT JOIN entity_tombstones t
@@ -1236,8 +1243,7 @@ class HistoryRepository:
             ).fetchone()
             checkpoint = self._current_checkpoint(connection, key) or 0
             if upload is None:
-                return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
-                                    code="snapshot_incomplete", detail="snapshot begin is missing")
+                return IngestResult.missing_upload(checkpoint, payload.snapshot_id)
             if int(payload.chunk_count) != int(upload[1]):
                 return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
                                     next_expected_chunk_index=int(upload[2]), code="chunk_conflict",
@@ -1264,6 +1270,18 @@ class HistoryRepository:
                 return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
                                     next_expected_chunk_index=int(upload[2]), code="snapshot_incomplete",
                                     detail="snapshot chunks or record counts are incomplete")
+            if connection.execute("PRAGMA user_version").fetchone()[0] >= 41:
+                accounted = connection.execute(
+                    """SELECT omitted_messages+(SELECT count(*) FROM snapshot_message_records
+                           WHERE creator_account_id=?1 AND agent_installation_id=?2
+                             AND agent_stream_id=?3 AND snapshot_id=?4)
+                       FROM snapshot_uploads WHERE creator_account_id=?1 AND agent_installation_id=?2
+                         AND agent_stream_id=?3 AND snapshot_id=?4""",
+                    (*key.sql(), str(payload.snapshot_id)),
+                ).fetchone()[0]
+                if accounted != upload[7]:
+                    return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,
+                                        code="snapshot_incomplete", detail="staged messages are incomplete")
             through_seq = int(upload[0])
             if through_seq < checkpoint:
                 return IngestResult("rejected", checkpoint, snapshot_id=payload.snapshot_id,

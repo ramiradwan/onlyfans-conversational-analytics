@@ -75,7 +75,7 @@ def test_delivery_after_deletion(history, kind, via_snapshot, with_chat):
     check(history, ["new"])
     with history.database.read() as db:
         assert tuple(db.execute("SELECT platform_user_id,display_name FROM account_chats").fetchone()) == (
-            FAN, CHAT if with_chat else None)
+            FAN if with_chat else None, CHAT if with_chat else None)
         assert list(_removed_rows(db, ACCOUNT, BEFORE, AFTER, 10))
     frames.commit_base_snapshot(history, stream_id=uuid4(), messages=messages)
     check(history, ["new"])
@@ -292,8 +292,6 @@ def test_every_deletion_authority_reader_is_reviewed(history):
         canonical_change_participant_deletion_chat_scopes_update
         deletion_barrier_advances_canonical_revision_insert
         deletion_barrier_advances_canonical_revision_update
-        deletion_barrier_capture_participant_chats_insert
-        deletion_barrier_capture_participant_chats_update
         deletion_barrier_guard_chat_insert
         deletion_barrier_guard_message_insert
         deletion_barrier_guard_snapshot_chat_insert
@@ -556,8 +554,7 @@ def test_raw_scrub_is_scoped_and_fails_closed_for_unusable_times_or_other_remove
                 CreatorVaultRetention._record_barrier(db, ACCOUNT, "conversation", CHAT, "creator_delete", CUT)
             finally:
                 db.set_progress_handler(None, 0)
-            assert [r[0] for r in db.execute(
-                "SELECT source_seq FROM raw_ingest_events WHERE source_seq<7")] == [5]
+            assert not db.execute("SELECT source_seq FROM raw_ingest_events WHERE source_seq<7").fetchone()
             db.execute("ROLLBACK TO removal")
             db.execute("RELEASE removal")
             return instructions
@@ -596,3 +593,199 @@ def test_previous_owner_mapping_stops_at_the_last_deletion_for_that_owner(histor
     with history.database.read() as db:
         assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes").fetchone()[0] == CUT.isoformat()
         assert db.execute("SELECT 1 FROM raw_event_references WHERE scope_key='sent'").fetchone()
+
+
+@pytest.mark.parametrize("via_snapshot", [False, True])
+@pytest.mark.parametrize("prior_mapping", [False, True])
+def test_returned_chat_does_not_promote_a_message_sender_to_owner(history, via_snapshot, prior_mapping):
+    key, _ = frames.commit_base_snapshot(history)
+    remove(history, "participant" if prior_mapping else "account")
+    messages = [frames.raw_message("target", sent_at=AFTER),
+                dict(frames.raw_message("other", sent_at=AFTER), sender_platform_user_id="another"),
+                outbound("sent", AFTER)]
+    if via_snapshot:
+        stream = uuid4()
+        key = frames.StreamKey(ACCOUNT, frames.INSTALLATION_ID, stream)
+        sid = uuid4()
+        assert history.begin_snapshot(key, frames.begin(
+            sid, stream_id=stream, chunks=1, chats=0, messages=3)).status == "accepted"
+        assert history.add_snapshot_chunk(key, frames.chunk(sid, 0, "message", [
+            dict(tombstone=False, message=m) for m in messages], stream_id=stream)).status == "accepted"
+        assert history.commit_snapshot(key, frames.commit(sid, 1, stream_id=stream)).status == "accepted"
+    else:
+        for index, message in enumerate(messages, 1):
+            send(history, key, index, message)
+    with history.database.read() as db:
+        assert db.execute("SELECT platform_user_id FROM account_chats").fetchone()[0] is None
+    remove(history, "participant", CUT + timedelta(seconds=1))
+    check(history, ["other", "sent"])
+    profile = dict(frames.chat(), platform_user_id="another", updated_at="2026-07-19T11:00:02Z")
+    assert history.commit_delta(key, frames.delta(1 if via_snapshot else 4,
+        dict(type="chat.upsert", chat=profile), stream_id=key.agent_stream_id)).status == "accepted"
+    with history.database.read() as db:
+        assert db.execute("SELECT platform_user_id FROM account_chats").fetchone()[0] == "another"
+
+
+@pytest.mark.parametrize("kind", ["account", "conversation", "participant", "message"])
+def test_rollback_cannot_restore_an_import_already_present_at_deletion(history, tmp_path, kind):
+    from app.persistence.backup import backup_canonical_database
+    from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
+
+    imported = CUT + timedelta(hours=1)
+    retention = CreatorVaultRetention(history.database, clock=lambda: imported)
+    retention.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="enable")
+    retention.import_message(ACCOUNT, action_ref="import", conversation=frames.chat(), message=outbound("sent"))
+    check(history, ["sent"])
+    backup = tmp_path / "before-removal.db"
+    backup_canonical_database(history.database, backup)
+    if kind == "message":
+        CreatorVaultRetention(history.database, clock=lambda: CUT).delete_message(ACCOUNT, "sent")
+    else:
+        remove(history, kind)
+    check(history, [])
+    restore_canonical_with_deletion_barriers(backup, history.database.path)
+    check(history, [])
+    assert CreatorVaultRetention(history.database).barriers(ACCOUNT)[0]["deleted_at"] == imported.isoformat()
+
+
+def test_restore_does_not_advance_a_mapping_from_an_outdated_view_of_ownership(history, tmp_path):
+    from app.persistence.backup import backup_canonical_database
+    from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
+
+    key, _ = frames.commit_base_snapshot(history)
+    remove(history, "participant")
+    send(history, key, 1, outbound("sent", AFTER))
+    backup = tmp_path / "before-owner.db"
+    backup_canonical_database(history.database, backup)
+    chat = dict(frames.chat(), platform_user_id="other", updated_at=AFTER)
+    assert history.commit_delta(key, frames.delta(2, dict(type="chat.upsert", chat=chat))).status == "accepted"
+    remove(history, "participant", CUT + timedelta(seconds=1))
+    check(history, ["sent"])
+    restore_canonical_with_deletion_barriers(backup, history.database.path)
+    check(history, ["sent"])
+    with history.database.read() as db:
+        assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes").fetchone()[0] == CUT.isoformat()
+        assert db.execute("SELECT 1 FROM raw_event_references WHERE scope_key='sent'").fetchone()
+
+
+def test_explicit_delete_clears_a_raw_only_late_delivery_after_clock_rollback(history):
+    key, _ = frames.commit_base_snapshot(history)
+    delete = frames.delta(1, dict(type="message.delete", message_id="gone", chat_id=CHAT))
+    assert history.commit_delta(key, delete).status == "accepted"
+    late = frames.raw_message("gone", sent_at="2026-07-19T12:00:00Z")
+    send(history, key, 2, late)
+    check(history, ["message-1"])
+    with history.database.read() as db:
+        assert db.execute("SELECT 1 FROM raw_event_references WHERE scope_key='gone'").fetchone()
+    remove(history, "account")
+    with history.database.read() as db:
+        assert not db.execute("SELECT 1 FROM raw_ingest_events").fetchone()
+        assert not db.execute("SELECT 1 FROM raw_event_references").fetchone()
+    send(history, key, 3, late)
+    check(history, [])
+    with history.database.read() as db:
+        assert json.loads(db.execute("SELECT event_json FROM raw_ingest_events").fetchone()[0]) == {
+            "redacted_by_deletion_barrier": True}
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_staged_sender_only_deletion_keeps_the_later_message(history, tmp_path, restore):
+    from app.persistence.backup import backup_canonical_database
+    from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
+
+    key, _ = frames.commit_base_snapshot(history, chats=[dict(frames.chat(), platform_user_id="other")],
+                                         messages=[outbound("prior")])
+    sid = uuid4()
+    assert history.begin_snapshot(key, frames.begin(sid, chunks=1, chats=0, messages=2).model_copy(
+        update={"through_seq": 1})).status == "accepted"
+    assert history.add_snapshot_chunk(key, frames.chunk(sid, 0, "message", [
+        dict(tombstone=False, message=frames.raw_message("covered", sent_at=BEFORE)),
+        dict(tombstone=False, message=frames.raw_message("later", sent_at=AFTER)),
+    ])).status == "accepted"
+    backup = tmp_path / "staging.db"
+    if restore:
+        backup_canonical_database(history.database, backup)
+    remove(history, "participant")
+    if restore:
+        restore_canonical_with_deletion_barriers(backup, history.database.path)
+    assert history.commit_snapshot(key, frames.commit(sid, 1)).status == "accepted"
+    check(history, ["later", "prior"])
+
+
+def test_commit_does_not_acknowledge_unexplained_staging_loss(history):
+    key, _ = frames.commit_base_snapshot(history)
+    sid = uuid4()
+    assert history.begin_snapshot(key, frames.begin(sid, chunks=1, chats=0).model_copy(
+        update={"through_seq": 1})).status == "accepted"
+    assert history.add_snapshot_chunk(key, frames.chunk(sid, 0, "message", [
+        dict(tombstone=False, message=frames.raw_message("lost"))])).status == "accepted"
+    with history.database.transaction() as db:
+        db.execute("DELETE FROM snapshot_message_records WHERE message_id='lost'")
+    assert history.commit_snapshot(key, frames.commit(sid, 1)).status == "rejected"
+    assert history.checkpoint(key) == 0
+
+
+def test_mixed_sender_gap_survives_removal_and_return_of_the_known_chat(history):
+    from app.analytics.query_canonical import CanonicalQuestionScope
+    from app.analytics.query_execution import QuestionBudget, QuestionLimits
+
+    owned = frames.chat()
+    shared = frames.chat("shared")
+    guest = dict(frames.raw_message("guest", "shared"), sender_platform_user_id=FAN)
+    key, _ = frames.commit_base_snapshot(history, chats=[owned, shared], messages=[
+        frames.raw_message("owned"), frames.raw_message("other", "shared"), guest])
+    remove(history, "participant")
+    check(history, ["other"])
+    for returned in (False, True):
+        if returned:
+            send(history, key, 1, frames.raw_message("later", sent_at=AFTER))
+        with history.database.read() as db:
+            budget = QuestionBudget(QuestionLimits())
+            scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+            end = CUT + timedelta(seconds=1)
+            assert None in scope._removed_activity(CUT, end, budget)
+            assert not scope._removed_activity(datetime.fromisoformat(AFTER), end, budget)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_uncommitted_profile_protects_old_outbound_without_losing_new_staging(history, tmp_path, restore):
+    from app.persistence.backup import backup_canonical_database
+    from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
+    from tests.test_creator_vault_retention import _stage_snapshot
+
+    # Only an uncommitted full profile knows whose conversation this is.
+    frames.commit_base_snapshot(history, chats=[frames.chat("other")],
+                                messages=[frames.raw_message("unrelated", "other")])
+    pending = _stage_snapshot(history, uuid4(), [frames.chat()], [outbound("old"), outbound("later", AFTER)])
+    if restore:
+        backup = tmp_path / "before-owner.db"
+        backup_canonical_database(history.database, backup)
+        current = create_canonical_repositories("sqlite", canonical_path=tmp_path / "other" / "store.db").history
+        remove(current, "participant")
+        restore_canonical_with_deletion_barriers(backup, current.database.path)
+        history = current
+    else:
+        remove(history, "participant")
+    assert history.commit_snapshot(*pending).status == "accepted"
+    check(history, ["later", "unrelated"])
+    frames.commit_base_snapshot(history, stream_id=uuid4(), chats=[dict(frames.chat(), updated_at=AFTER)],
+                                messages=[outbound("old")])
+    check(history, ["later", "unrelated"])
+
+
+@pytest.mark.parametrize("canonical_owner", [True, False])
+def test_staged_profile_cannot_override_a_conflicting_owner(history, canonical_owner):
+    from tests.test_creator_vault_retention import _stage_snapshot
+
+    other = dict(frames.chat(), platform_user_id="other")
+    if canonical_owner:
+        frames.commit_base_snapshot(history, chats=[other], messages=[outbound("kept")])
+    else:
+        kept = _stage_snapshot(history, uuid4(), [other], [outbound("kept")])
+    _stage_snapshot(history, uuid4(), [frames.chat()], [outbound("target")])
+    remove(history, "participant")
+    if not canonical_owner:
+        assert history.commit_snapshot(*kept).status == "accepted"
+    check(history, ["kept"])
+    with history.database.read() as db:
+        assert not db.execute("SELECT 1 FROM participant_deletion_chat_scopes").fetchone()

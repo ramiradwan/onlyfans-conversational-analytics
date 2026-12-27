@@ -11,15 +11,19 @@ def retention_utc_us(timestamp: str) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
-def sent_before_deletion(sent: str | None, deleted: str) -> bool:
-    # A raw event can lack a usable instant. Never keep its payload on that basis.
-    if sent is None:
-        return True
+def retention_utc_us_or_null(timestamp: str | None) -> int | None:
+    """A raw event can lack a usable instant."""
+    if timestamp is None:
+        return None
     try:
-        instant = retention_utc_us(sent)
+        return retention_utc_us(timestamp)
     except (ValueError, TypeError, OverflowError):
-        return True
-    return instant <= retention_utc_us(deleted)
+        return None
+
+
+def sent_before_deletion(sent: str | None, deleted: str) -> bool:
+    instant = retention_utc_us_or_null(sent)
+    return instant is None or instant <= retention_utc_us(deleted)
 
 
 def covered(row: str, *, message: bool, staged=False, chat_scrub=False) -> str:

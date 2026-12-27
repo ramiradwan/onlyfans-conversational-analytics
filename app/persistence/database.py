@@ -18,7 +18,7 @@ from weakref import ref
 
 from app.core.readiness import erasure_due, then_look_again
 from app.persistence import sqlite_api as sqlite3
-from app.persistence.deletion_scope import retention_utc_us, sent_before_deletion
+from app.persistence.deletion_scope import retention_utc_us, retention_utc_us_or_null, sent_before_deletion
 from app.persistence.message_observations import merge_observation
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -255,6 +255,7 @@ def _configure_connection_cipher(
 
     configure_json_functions(connection)
     connection.create_function("sent_before_deletion", 2, sent_before_deletion, deterministic=True)
+    connection.create_function("retention_utc_us_or_null", 1, retention_utc_us_or_null, deterministic=True)
     connection.create_function("retention_utc_us", 1, retention_utc_us, deterministic=True)
     key_hex = encryption_key.hex()
     connection.execute(f'PRAGMA key = "x\'{key_hex}\'"')

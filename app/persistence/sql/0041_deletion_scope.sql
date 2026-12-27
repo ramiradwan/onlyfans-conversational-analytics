@@ -1,3 +1,39 @@
+-- Before v41 a second account deletion could overwrite a later cutoff.
+-- Reconcile retained requests without replaying the managed operation or
+-- discarding independent staged work. The old account guard already blocked
+-- all ordinary delivery. Check each staging receipt below against the new cut.
+DROP TRIGGER managed_account_deletion_operation_update;
+DROP TRIGGER deletion_barrier_scrub_update;
+UPDATE deletion_barriers AS b
+SET deleted_at=(
+    SELECT requested_at FROM managed_deletion_operations
+    WHERE creator_account_id=b.creator_account_id
+    ORDER BY retention_utc_us(requested_at) DESC LIMIT 1
+)
+WHERE scope_kind='account' AND scope_key='*' AND EXISTS (
+    SELECT 1 FROM managed_deletion_operations
+    WHERE creator_account_id=b.creator_account_id
+      AND retention_utc_us(requested_at)>retention_utc_us(b.deleted_at)
+);
+
+CREATE TRIGGER managed_account_deletion_operation_update
+AFTER UPDATE OF deletion_revision, deleted_at, provenance ON deletion_barriers
+WHEN NEW.scope_kind = 'account'
+ AND (NEW.provenance GLOB 'creator_delete:*' OR NEW.provenance GLOB 'unlink_delete:*')
+BEGIN
+    INSERT OR IGNORE INTO managed_deletion_operations (
+        operation_id, creator_account_id, deletion_revision, status,
+        requested_at, updated_at
+    ) VALUES (
+        substr(NEW.provenance, instr(NEW.provenance, ':') + 1),
+        NEW.creator_account_id,
+        NEW.deletion_revision,
+        'pending',
+        NEW.deleted_at,
+        NEW.deleted_at
+    );
+END;
+
 -- An acknowledged stream may have lost newer rows under the former guards.
 -- Request a fresh snapshot only for accounts with a broad deletion.
 DELETE FROM ingest_checkpoints WHERE creator_account_id IN (
@@ -74,6 +110,10 @@ BEGIN
     SELECT RAISE(IGNORE);
 END;
 
+-- Account separately for intentionally covered records. A receipt must
+-- never stand in for a live staged message that unexpectedly disappeared.
+ALTER TABLE snapshot_uploads ADD COLUMN omitted_messages INTEGER NOT NULL DEFAULT 0 CHECK (omitted_messages>=0);
+
 DROP TRIGGER deletion_barrier_guard_snapshot_message_insert;
 CREATE TRIGGER deletion_barrier_guard_snapshot_message_insert
 BEFORE INSERT ON snapshot_message_records
@@ -88,7 +128,24 @@ WHEN NEW.is_tombstone IS NOT 1 AND (EXISTS (SELECT 1 FROM deletion_barriers b WH
     OR EXISTS (SELECT 1 FROM participant_deletion_chat_scopes p
         WHERE p.creator_account_id=NEW.creator_account_id AND p.chat_id=NEW.chat_id AND sent_before_deletion(NEW.sent_at,p.deleted_at)))
 BEGIN
+    UPDATE snapshot_uploads SET omitted_messages=omitted_messages+1
+     WHERE creator_account_id=NEW.creator_account_id AND agent_installation_id=NEW.agent_installation_id
+       AND agent_stream_id=NEW.agent_stream_id AND snapshot_id=NEW.snapshot_id AND state='staging';
     SELECT RAISE(IGNORE);
+END;
+
+-- Only the intentional participant scrub goes through this view. A plain
+-- DELETE cannot count toward the upload's receipt.
+CREATE VIEW snapshot_message_omissions AS
+SELECT rowid AS locator,creator_account_id,agent_installation_id,agent_stream_id,snapshot_id
+FROM snapshot_message_records;
+
+CREATE TRIGGER snapshot_message_omit INSTEAD OF INSERT ON snapshot_message_omissions
+BEGIN
+    UPDATE snapshot_uploads SET omitted_messages=omitted_messages+1
+     WHERE creator_account_id=NEW.creator_account_id AND agent_installation_id=NEW.agent_installation_id
+       AND agent_stream_id=NEW.agent_stream_id AND snapshot_id=NEW.snapshot_id AND state='staging';
+    DELETE FROM snapshot_message_records WHERE rowid=NEW.locator;
 END;
 
 DROP TRIGGER canonical_change_account_chats_update;
@@ -233,6 +290,17 @@ END;
 CREATE VIEW participant_deletion_candidates(creator_account_id,participant_scope_key,chat_id) AS
 SELECT creator_account_id,platform_user_id,chat_id FROM account_chats
 UNION ALL
+-- Capture an explicit staged identity before its profile is scrubbed. Never
+-- override canonical ownership or choose between conflicting uploads.
+SELECT s.creator_account_id,s.platform_user_id,s.chat_id
+  FROM snapshot_chat_records s INDEXED BY snapshot_chat_participant
+ WHERE s.is_tombstone=0 AND s.record_kind='full'
+   AND NOT EXISTS (SELECT 1 FROM account_chats c
+       WHERE c.creator_account_id=s.creator_account_id AND c.chat_id=s.chat_id)
+   AND NOT EXISTS (SELECT 1 FROM snapshot_chat_records other INDEXED BY snapshot_chat_identity
+       WHERE other.creator_account_id=s.creator_account_id AND other.chat_id=s.chat_id
+         AND other.platform_user_id<>s.platform_user_id)
+UNION ALL
 SELECT m.creator_account_id,m.sender_platform_user_id,m.chat_id
   FROM (SELECT DISTINCT creator_account_id,sender_platform_user_id,chat_id
         FROM account_messages INDEXED BY canonical_change_fan_messages WHERE direction='inbound') m
@@ -244,7 +312,9 @@ SELECT m.creator_account_id,m.sender_platform_user_id,m.chat_id
 UNION ALL
 SELECT p.creator_account_id,p.participant_scope_key,p.chat_id FROM participant_deletion_chat_scopes p
  WHERE NOT EXISTS (SELECT 1 FROM account_chats c WHERE c.creator_account_id=p.creator_account_id
-       AND c.chat_id=p.chat_id AND c.platform_user_id<>p.participant_scope_key);
+       AND c.chat_id=p.chat_id AND c.platform_user_id<>p.participant_scope_key)
+   AND NOT EXISTS (SELECT 1 FROM account_messages m WHERE m.creator_account_id=p.creator_account_id
+       AND m.chat_id=p.chat_id AND m.direction='inbound' AND m.sender_platform_user_id<>p.participant_scope_key);
 
 -- Replacement must run the same scrub as a first mapping. An outer barrier
 -- upsert overrides INSERT OR REPLACE in its trigger, so replace explicitly.
@@ -264,27 +334,11 @@ BEGIN
         NEW.creator_account_id,NEW.participant_scope_key,NEW.chat_id,NEW.deletion_revision,NEW.deleted_at);
 END;
 
+-- Resolve new mappings before pruning a staged profile in the same trigger.
+-- Only live deletion can advance an existing mapping: a backup can have
+-- out-of-date information about ownership.
 DROP TRIGGER deletion_barrier_capture_participant_chats_insert;
-CREATE TRIGGER deletion_barrier_capture_participant_chats_insert
-AFTER INSERT ON deletion_barriers
-WHEN NEW.scope_kind='participant'
-BEGIN
-    INSERT INTO participant_deletion_refresh
-    SELECT DISTINCT NEW.creator_account_id,NEW.scope_key,chat_id,NEW.deletion_revision,NEW.deleted_at
-      FROM participant_deletion_candidates
-     WHERE creator_account_id=NEW.creator_account_id AND participant_scope_key=NEW.scope_key;
-END;
-
 DROP TRIGGER deletion_barrier_capture_participant_chats_update;
-CREATE TRIGGER deletion_barrier_capture_participant_chats_update
-AFTER UPDATE OF creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at ON deletion_barriers
-WHEN NEW.scope_kind='participant'
-BEGIN
-    INSERT INTO participant_deletion_refresh
-    SELECT DISTINCT NEW.creator_account_id,NEW.scope_key,chat_id,NEW.deletion_revision,NEW.deleted_at
-      FROM participant_deletion_candidates
-     WHERE creator_account_id=NEW.creator_account_id AND participant_scope_key=NEW.scope_key;
-END;
 
 -- A restore can introduce an older mark into a newer backup. Resolve raw
 -- events by their own clock and keep single-message erasure unconditional.
@@ -297,7 +351,8 @@ BEGIN
     DELETE FROM raw_ingest_events WHERE rowid IN (
         SELECT e.rowid FROM raw_event_references AS r CROSS JOIN raw_ingest_events AS e
         USING(creator_account_id,agent_installation_id,agent_stream_id,event_id)
-        WHERE r.creator_account_id=NEW.creator_account_id AND r.scope_kind=NEW.scope_kind AND r.scope_key=NEW.scope_key
+        WHERE r.creator_account_id=NEW.creator_account_id AND r.scope_key=NEW.scope_key
+          AND r.scope_kind=CASE WHEN NEW.scope_kind='staged_chat' THEN 'conversation' ELSE NEW.scope_kind END
           AND (NEW.scope_kind='message' OR sent_before_deletion(CASE json_extract(e.event_json,'$.change.type')
             WHEN 'message.upsert' THEN json_extract(e.event_json,'$.change.message.sent_at')
             WHEN 'chat.upsert' THEN json_extract(e.event_json,'$.change.chat.updated_at') END,NEW.deleted_at))
@@ -313,17 +368,29 @@ BEGIN
         WHERE s.creator_account_id=NEW.creator_account_id AND s.scope_kind=NEW.scope_kind AND s.scope_key=NEW.scope_key
     );
 
-    DELETE FROM snapshot_message_records
-    WHERE NEW.scope_kind='participant' AND creator_account_id=NEW.creator_account_id AND sender_platform_user_id=NEW.scope_key;
-    DELETE FROM snapshot_message_records WHERE rowid IN (
+    INSERT INTO snapshot_message_omissions
+    SELECT * FROM snapshot_message_omissions
+    WHERE NEW.scope_kind IN ('participant','staged_chat') AND locator IN (
+        SELECT rowid FROM snapshot_message_records INDEXED BY snapshot_message_chat
+        WHERE NEW.scope_kind='staged_chat' AND creator_account_id=NEW.creator_account_id
+          AND chat_id=NEW.scope_key AND is_tombstone=0 AND sent_before_deletion(sent_at,NEW.deleted_at)
+        UNION ALL
+        SELECT rowid FROM snapshot_message_records INDEXED BY snapshot_message_sender
+        WHERE NEW.scope_kind='participant' AND creator_account_id=NEW.creator_account_id
+          AND sender_platform_user_id=NEW.scope_key AND is_tombstone=0 AND sent_before_deletion(sent_at,NEW.deleted_at)
+        UNION ALL
         SELECT m.rowid FROM snapshot_chat_records AS c INDEXED BY snapshot_chat_participant
         CROSS JOIN snapshot_message_records AS m INDEXED BY snapshot_messages_by_chat
         USING(creator_account_id,agent_installation_id,agent_stream_id,snapshot_id,chat_id)
         WHERE NEW.scope_kind='participant' AND c.creator_account_id=NEW.creator_account_id AND c.platform_user_id=NEW.scope_key
-          AND m.is_tombstone=0
+          AND m.is_tombstone=0 AND sent_before_deletion(m.sent_at,NEW.deleted_at)
     );
     DELETE FROM snapshot_chat_records
-    WHERE NEW.scope_kind='participant' AND creator_account_id=NEW.creator_account_id AND platform_user_id=NEW.scope_key;
+    WHERE NEW.scope_kind='staged_chat' AND creator_account_id=NEW.creator_account_id AND chat_id=NEW.scope_key
+      AND is_tombstone=0 AND sent_before_deletion(upstream_updated_at,NEW.deleted_at);
+    DELETE FROM snapshot_chat_records
+    WHERE NEW.scope_kind='participant' AND creator_account_id=NEW.creator_account_id AND platform_user_id=NEW.scope_key
+      AND sent_before_deletion(upstream_updated_at,NEW.deleted_at);
     DELETE FROM raw_ingest_events WHERE NEW.scope_kind='account' AND creator_account_id=NEW.creator_account_id
       AND sent_before_deletion(CASE json_extract(event_json,'$.change.type')
             WHEN 'message.upsert' THEN json_extract(event_json,'$.change.message.sent_at')
@@ -336,13 +403,28 @@ DROP TRIGGER deletion_barrier_scrub_insert;
 CREATE TRIGGER deletion_barrier_scrub_insert
 AFTER INSERT ON deletion_barriers
 BEGIN
+    INSERT INTO participant_deletion_refresh
+    SELECT DISTINCT NEW.creator_account_id,NEW.scope_key,chat_id,NEW.deletion_revision,NEW.deleted_at
+      FROM participant_deletion_candidates c
+     WHERE NEW.scope_kind='participant' AND c.creator_account_id=NEW.creator_account_id
+       AND c.participant_scope_key=NEW.scope_key
+       AND NOT EXISTS (SELECT 1 FROM participant_deletion_chat_scopes p
+           WHERE p.creator_account_id=c.creator_account_id AND p.participant_scope_key=c.participant_scope_key
+             AND p.chat_id=c.chat_id);
     INSERT INTO deletion_scope_scrub VALUES (NEW.creator_account_id,NEW.scope_kind,NEW.scope_key,NEW.deleted_at);
 END;
 
-DROP TRIGGER deletion_barrier_scrub_update;
 CREATE TRIGGER deletion_barrier_scrub_update
 AFTER UPDATE OF creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at ON deletion_barriers
 BEGIN
+    INSERT INTO participant_deletion_refresh
+    SELECT DISTINCT NEW.creator_account_id,NEW.scope_key,chat_id,NEW.deletion_revision,NEW.deleted_at
+      FROM participant_deletion_candidates c
+     WHERE NEW.scope_kind='participant' AND c.creator_account_id=NEW.creator_account_id
+       AND c.participant_scope_key=NEW.scope_key
+       AND NOT EXISTS (SELECT 1 FROM participant_deletion_chat_scopes p
+           WHERE p.creator_account_id=c.creator_account_id AND p.participant_scope_key=c.participant_scope_key
+             AND p.chat_id=c.chat_id);
     INSERT INTO deletion_scope_scrub VALUES (NEW.creator_account_id,NEW.scope_kind,NEW.scope_key,NEW.deleted_at);
 END;
 
@@ -351,7 +433,12 @@ DROP TRIGGER participant_deletion_chat_scope_scrub;
 CREATE TRIGGER participant_deletion_chat_scope_scrub
 AFTER INSERT ON participant_deletion_chat_scopes
 BEGIN
-    INSERT INTO deletion_scope_scrub VALUES (NEW.creator_account_id,'conversation',NEW.chat_id,NEW.deleted_at);
+    -- Without a canonical parent there are no canonical message identities
+    -- to invalidate. Keep newer staging and unrelated work in the upload.
+    INSERT INTO deletion_scope_scrub
+    SELECT NEW.creator_account_id,CASE WHEN EXISTS (SELECT 1 FROM account_chats
+        WHERE creator_account_id=NEW.creator_account_id AND chat_id=NEW.chat_id)
+        THEN 'conversation' ELSE 'staged_chat' END,NEW.chat_id,NEW.deleted_at;
     DELETE FROM account_messages
      WHERE creator_account_id=NEW.creator_account_id AND chat_id=NEW.chat_id
        AND sent_before_deletion(CASE WHEN lifecycle_origin='creator_import' THEN lifecycle_started_at

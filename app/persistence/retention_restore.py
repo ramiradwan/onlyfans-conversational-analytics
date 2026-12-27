@@ -192,6 +192,10 @@ def _merge_authority(
                 )
             ),
         )
+    if mappings:
+        # Keep each chat's actual cutoff. The backup may predate an owner change
+        # and cannot extend the mapping just because the sender was erased again.
+        connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)", mappings)
     for row in barriers:
         # Replaying the same deletion would also erase later, explicitly imported work.
         changed = connection.execute(
@@ -224,11 +228,6 @@ def _merge_authority(
         )
         if changed.rowcount:
             retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'])
-    if mappings:
-        # The current store may be the only copy that knew the chat owner.
-        # Each mapping keeps its own greatest cutoff. A later deletion of the
-        # same sender can concern a different chat after ownership changes.
-        connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)", mappings)
     # A newer message can have a parent with older list metadata.
     # Drive each seek from its mark. Import start times are written as UTC ISO strings.
     # An unchanged participant mark must not visit every newer import by that sender.

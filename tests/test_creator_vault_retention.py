@@ -640,8 +640,11 @@ def test_staged_only_participant_keeps_unrelated_work(tmp_path, monkeypatch, sco
     snapshots.commit_base_snapshot(repo)
     removed = snapshots.raw_message("affected", "chat-2")
     removed["sender_platform_user_id"] = "author"
+    old = dict(snapshots.raw_message("old", "chat-2"), direction="outbound",
+               sender_platform_user_id=snapshots.ACCOUNT_ID)
+    affected = [removed, old] if scope == "chat" else [removed]
     pending = _stage_snapshot(repo, uuid4(), [snapshots.chat("chat-2"), snapshots.chat("chat-3")],
-                              [removed, snapshots.raw_message("unrelated", "chat-3")])
+                              [*affected, snapshots.raw_message("unrelated", "chat-3")])
     participant = "fan-chat-2" if scope == "chat" else "author"
     CreatorVaultRetention(db, clock=lambda: NOW).delete_participant(snapshots.ACCOUNT_ID, participant)
     with db.read() as cx:
@@ -651,6 +654,18 @@ def test_staged_only_participant_keeps_unrelated_work(tmp_path, monkeypatch, sco
     with db.read() as cx:
         assert {r[0] for r in cx.execute("SELECT message_id FROM account_messages")} == {"message-1", "unrelated"}
         assert not cx.execute("SELECT 1 FROM account_chats WHERE platform_user_id=?", (participant,)).fetchone()
+    if scope == "chat":
+        later = (NOW + timedelta(seconds=1)).isoformat()
+        for seq, change in enumerate((
+            dict(type="message.upsert", message=dict(old, message_id="new", sent_at=later)),
+            dict(type="chat.upsert", chat=dict(snapshots.chat("chat-2"), updated_at=later)),
+            dict(type="message.upsert", message=old),
+        ), 1):
+            assert repo.commit_delta(pending[0], snapshots.delta(
+                seq, change, stream_id=pending[0].agent_stream_id)).status == "accepted"
+        with db.read() as cx:
+            assert [r[0] for r in cx.execute(
+                "SELECT message_id FROM account_messages WHERE chat_id='chat-2'")] == ["new"]
 
 
 def test_expiry_revision_order_uses_source_instant_and_message_id(tmp_path, monkeypatch):
