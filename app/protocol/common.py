@@ -314,6 +314,7 @@ class MessageView(StrictModel):
     sent_at: Timestamp
     direction: Literal["inbound", "outbound"]
     sentiment: Literal["positive", "neutral", "negative", "unknown"] = "unknown"
+    stored_version_kept: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ConversationCoverage(StrictModel):

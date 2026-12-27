@@ -50,6 +50,15 @@ def _hash(value: Any) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def purge_message_conflicts(connection: sqlite3.Connection, account: str, message_ids: str, *parameters) -> None:
+    """Seek each affected ID, even when expiry runs in small batches."""
+    connection.execute(
+        f"""DELETE FROM entity_conflicts WHERE creator_account_id=? AND entity_kind='message'
+            AND entity_id IN ({message_ids})""",
+        (account, *parameters),
+    )
+
+
 def production_indefinite_gate_open() -> bool:
     return os.getenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed") == "open"
 
@@ -338,6 +347,7 @@ class CreatorVaultRetention:
                 FROM account_heads WHERE creator_account_id=?""",
             [(chat_id, now, *([json.dumps(ids)] if keyed else ()), account) for chat_id, ids in chats.items()],
         )
+        purge_message_conflicts(connection, account, "SELECT value FROM json_each(?)", json.dumps(expired))
         return expired, len(expired) == len(rows)
 
     def import_message(self, creator_account_id: str, *, action_ref: str,
@@ -513,6 +523,16 @@ class CreatorVaultRetention:
         for instant in (newest, raw):
             if instant is not None:
                 now = max(now, datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=instant))
+        if scope_kind == "participant":
+            # The barrier erases owned chats before _purge_scope sees the sender's remaining messages.
+            if not current:
+                owned = [row[0] for row in connection.execute(
+                    "SELECT chat_id FROM account_chats WHERE creator_account_id=? AND platform_user_id=?",
+                    (creator_account_id, scope_key),
+                )]
+            purge_message_conflicts(connection, creator_account_id,
+                """SELECT message_id FROM account_messages WHERE creator_account_id=?
+                   AND chat_id IN (SELECT value FROM json_each(?))""", creator_account_id, json.dumps(owned))
         connection.execute(
             """INSERT INTO deletion_barriers(
                    creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance)
@@ -618,11 +638,16 @@ class CreatorVaultRetention:
         from app.persistence.contributions import retire_scope
         retire_scope(connection, creator_account_id, scope_kind, scope_key)
         if scope_kind == "account":
+            connection.execute("DELETE FROM entity_conflicts WHERE creator_account_id=? AND entity_kind='message'",
+                               (creator_account_id,))
             connection.execute("DELETE FROM account_messages WHERE creator_account_id=?", (creator_account_id,))
             connection.execute("DELETE FROM account_chats WHERE creator_account_id=?", (creator_account_id,))
             return
         column = {"message": "message_id", "conversation": "chat_id",
                   "participant": "sender_platform_user_id"}[scope_kind]
+        purge_message_conflicts(connection, creator_account_id,
+            f"SELECT message_id FROM account_messages WHERE creator_account_id=? AND {column}=?",
+            creator_account_id, scope_key)
         connection.execute(
             f"DELETE FROM account_messages WHERE creator_account_id=? AND {column}=?",
             (creator_account_id, scope_key),

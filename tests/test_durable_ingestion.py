@@ -131,14 +131,20 @@ def test_duplicate_event_ack_and_gap_leave_checkpoint_unchanged() -> None:
     assert repositories.history.checkpoint(key) == 11
 
 
-def test_same_message_identifier_with_different_material_always_rejects() -> None:
+def test_changed_text_keeps_event_identity_without_retaining_its_body() -> None:
     repositories = create_canonical_repositories("memory")
     key = commit_seed(repositories.history)
     assert repositories.history.commit_delta(key, delta(11, uuid4())).status == "accepted"
-    try:
-        repositories.history.commit_delta(key, delta(12, uuid4(), "Edited"))
-    except ValueError as error:
-        assert "immutable message identifier" in str(error)
-    else:
-        raise AssertionError("conflicting immutable message material was accepted")
-    assert repositories.history.checkpoint(key) == 11
+    event_id = uuid4()
+    edited = delta(12, event_id, "Edited")
+    assert repositories.history.commit_delta(key, edited).status == "accepted"
+    assert repositories.history.commit_delta(key, edited).status == "duplicate"
+    assert repositories.history.commit_delta(key, delta(12, event_id, "Other")).status == "rejected"
+    assert repositories.history.checkpoint(key) == 12
+    with repositories.database.read() as db:
+        body = db.execute("SELECT event_json FROM raw_ingest_events WHERE source_seq=12").fetchone()[0]
+        assert json.loads(body) == {"body_discarded": True, "change": {
+            "type": "message.upsert", "message": {"message_id": "message-1", "chat_id": "chat-1",
+                "sender_platform_user_id": "fan-1", "sent_at": "2026-07-19T10:01:00Z"},
+        }}
+        assert db.execute("SELECT text FROM account_messages").fetchone()[0] == "Hello"

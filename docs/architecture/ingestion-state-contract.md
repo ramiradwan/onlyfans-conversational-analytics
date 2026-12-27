@@ -229,16 +229,16 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Persistent/restart expectation:** No delta admitted without snapshot baseline.
 - **Protected invariant:** Baseline snapshot prerequisite for delta streaming.
 
-#### Entry A07: Immutable message content conflict
+#### Entry A07: A saved message arrives with different wording
 - **Classification:** `existing regression evidence`
-- **Stimulus:** `ingest.delta` with `message.upsert` where `message_id` already exists in `account_messages` with different text, timestamp, sender, or direction.
-- **Precondition:** `message_id` exists with `content_hash != incoming.content_hash`.
-- **Expected disposition:** Exception `InvariantViolation("immutable message identifier has conflicting content")`; records conflict in `entity_conflicts`.
-- **Expected state mutation:** Transaction rolls back; conflict logged in `entity_conflicts`.
-- **Expected non-mutation:** Checkpoint does NOT advance; existing message in `account_messages` remains unmodified.
+- **Stimulus:** `ingest.delta` with `message.upsert` for a stored message ID and different text.
+- **Precondition:** The live message belongs to the same account and has the same chat, sender, sent time and direction.
+- **Expected disposition:** `accepted`. A conflicting chat, sender, sent time or direction still raises an invariant violation and leaves the checkpoint unchanged.
+- **Expected state mutation:** Advance the checkpoint and record `stored_version_kept` once for the message in `entity_conflicts`. Replace the raw event body with a marker.
+- **Expected non-mutation:** Keep the saved text, event kind and observations unchanged.
 - **Retryability:** `False`.
-- **Persistent/restart expectation:** Rollback guarantees persistence integrity.
-- **Protected invariant:** Absolute immutability of platform message records.
+- **Persistent/restart expectation:** The saved wording and its mark survive restart. Repeating the delivery cannot duplicate the mark.
+- **Protected invariant:** Keep the first saved wording without blocking later messages.
 
 #### Entry A08: Chat platform identity conflict
 - **Classification:** `normative behavior`
@@ -512,7 +512,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Precondition:** Upload in `staging` state; all expected chunks and record counts match staged totals; `starting_checkpoint == current_checkpoint`.
 - **Expected disposition:** `accepted` with `snapshot_committed = True`.
 - **Expected state mutation:** In single transaction: staged chats merged to `account_chats`; staged messages merged to `account_messages`; coverage applied; `committed_snapshots` recorded; `ingest_checkpoints.checkpoint` advanced to `through_seq`; `snapshot_uploads.state` set to `'committed'`; staging records purged from `snapshot_chat_records`, `snapshot_message_records`, `snapshot_coverage_records`; canonical revision incremented; `projection_work` queued.
-- **Expected non-mutation:** Tombstoned entities are NOT resurrected; conflicting records raise invariant violation and rollback.
+- **Expected non-mutation:** Tombstones remain in force. A message identity conflict rolls back the snapshot. Different wording alone follows A07 and leaves the saved message unchanged.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Full committed state survives restart; staging tables empty.
 - **Protected invariant:** Atomic snapshot commit; checkpoint advancement; staging cleanup.
@@ -531,7 +531,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 #### Entry N16: Incomplete snapshot commit attempt
 - **Classification:** `normative behavior`
 - **Stimulus:** Snapshot commit arriving when staged chunks or record counts do not match begin declarations.
-- **Precondition:** `next_chunk_index != chunk_count` or received record counts != expected record counts.
+- **Precondition:** `next_chunk_index != chunk_count` or received record counts != expected record counts. A message with different wording counts as received before the merge applies A07.
 - **Expected disposition:** `rejected` with code `snapshot_incomplete`.
 - **Expected state mutation:** None.
 - **Expected non-mutation:** Checkpoint does NOT advance; staging records remain staged.

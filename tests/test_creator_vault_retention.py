@@ -309,6 +309,12 @@ def test_restore_reconciles_current_deletion_barrier_before_publication(tmp_path
     path = tmp_path / "canonical.sqlite3"
     db = database(path)
     seed_message(db)
+    with db.transaction() as cx:
+        cx.execute("""INSERT INTO entity_conflicts(
+                      creator_account_id,entity_kind,entity_id,existing_hash,incoming_hash,
+                      stream_epoch,source_seq,observed_at,reason)
+                      VALUES (?,'message','message-1','original-hash','changed-hash',1,2,?,'stored_version_kept')""",
+                   (ACCOUNT, NOW.isoformat()))
     backup = tmp_path / "before-delete.backup"
     backup_canonical_database(db, backup)
     retention = CreatorVaultRetention(db, clock=lambda: NOW)
@@ -319,6 +325,8 @@ def test_restore_reconciles_current_deletion_barrier_before_publication(tmp_path
     restore_canonical_with_deletion_barriers(backup, path, overwrite=True)
     restored = CanonicalSQLite(path)
     assert get_message(restored) is None
+    with restored.read() as cx:
+        assert not cx.execute("SELECT 1 FROM entity_conflicts").fetchone()
     assert CreatorVaultRetention(restored, clock=lambda: NOW).barriers(ACCOUNT)
 
 
@@ -717,6 +725,50 @@ def test_participant_deletion_seeks_mapped_and_authored_chats(tmp_path):
         # A search on the account alone still visits its entire history.
         for step in accesses:
             assert "SEARCH" in step and "creator_account_id=?" in step and f"{column}=?" in step, plan
+
+
+def test_small_deletions_do_not_scan_unrelated_conflicts(tmp_path):
+    db = database(tmp_path / "conflicts.db")
+    seed_message(db)
+    seed_message(db, message_id="other", chat_id="other")
+    with db.transaction() as cx:
+        def measure():
+            ticks = [0, 0]
+            for index in range(2):
+                cx.execute("SAVEPOINT removal")
+
+                def tick():
+                    ticks[index] += 1
+                    return 0
+
+                cx.set_progress_handler(tick, 100)
+                try:
+                    if index == 0:
+                        CreatorVaultRetention._expire_messages(cx, ACCOUNT, ["message-1"], NOW.isoformat(), 0)
+                    else:
+                        history.HistoryRepository._delete_entity(
+                            cx, ACCOUNT, "message", "message-1", "chat-1", 1, 2, None, NOW.isoformat())
+                finally:
+                    cx.set_progress_handler(None, 0)
+                assert not cx.execute("SELECT 1 FROM entity_conflicts WHERE entity_id='message-1'").fetchone()
+                cx.execute("ROLLBACK TO removal")
+                cx.execute("RELEASE removal")
+            return ticks
+
+        def mark(message, sequence):
+            cx.execute("""INSERT INTO entity_conflicts(
+                          creator_account_id,entity_kind,entity_id,existing_hash,incoming_hash,
+                          stream_epoch,source_seq,observed_at,reason)
+                          VALUES (?,'message',?,'a','b',1,?,?,'conflict')""",
+                       (ACCOUNT, message, sequence, NOW.isoformat()))
+
+        mark("message-1", 1)
+        measure()
+        small = measure()
+        for i in range(1024):
+            mark("other", i)
+        large = measure()
+        assert all(abs(a - b) <= 3 for a, b in zip(small, large)), (small, large)
 
 
 def test_participant_snapshot_work_is_independent_of_unrelated_uploads(tmp_path, monkeypatch):
