@@ -158,7 +158,7 @@ export function installSurfaceFixture(input) {
           } else if (message.mode === 'resume' && state.mode === 'paused' && state.resume) {
             state.mode = state.resume; state.resume = null;
           } else if (message.mode === 'revoked') {
-            state.mode = 'revoked'; state.resume = null; state.permissionGranted = false; state.historyPermission = false;
+            state.mode = 'revoked'; state.phase = 'revoked'; state.resume = null; state.permissionGranted = false; state.historyPermission = false;
           }
           else if (state.phase === 'permission_required' && state.permissionGranted && message.mode === state.mode) {
             delete state.phase;

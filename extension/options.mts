@@ -107,7 +107,7 @@ function render(model: SurfaceModel) {
     : status.onlyfans_permission ? 'Allowed' : 'Not allowed');
   const hasAccess = status.onlyfans_permission || status.history_permission;
   show('revoke', hasAccess || status.revocation_incomplete || !['off', 'revoked'].includes(status.consent.mode));
-  text('revoke', hasAccess ? 'Remove' : 'Turn off analytics');
+  text('revoke-label', hasAccess ? 'Remove' : 'Turn off analytics');
   element('revoke').setAttribute('aria-label', hasAccess ? 'Remove browser access' : 'Turn off analytics');
   show('restore-access', status.phase === 'permission_required');
   const desktopAvailable = model.desktopRuntimeReachable
