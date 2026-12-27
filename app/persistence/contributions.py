@@ -800,21 +800,37 @@ class ContributionRepository:
                         for member, (record, _) in zip(seal.members, result.records, strict=True)]}
 
 
+def _retire_account_settings(connection, account_id):
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='findings_selections'").fetchone():
+        remove_in(connection, account_id)
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='text_analysis_enrollments'").fetchone():
+        connection.execute("UPDATE text_analysis_enrollments SET state='retired' "
+                           "WHERE creator_account_id=? AND state!='retired'", (account_id,))
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='text_analysis_account_current'").fetchone():
+        connection.execute('UPDATE text_analysis_account_current SET enrollment_id=NULL, '
+            'mode_version=CASE WHEN mode_version<9007199254740991 THEN mode_version+1 ELSE mode_version END '
+            'WHERE creator_account_id=? AND enrollment_id IS NOT NULL', (account_id,))
+
+
+def retire_restored_account(connection, account_id):
+    """The barrier already checked every source. Retire work with no locator too."""
+    _retire_account_settings(connection, account_id)
+    connection.execute("""INSERT INTO knowledge_retiring
+        SELECT k.job_id FROM knowledge_seals k WHERE k.creator_account_id=?
+        AND NOT EXISTS (SELECT 1 FROM knowledge_result_locations r
+            WHERE r.job_id=k.job_id AND r.creator_account_id=k.creator_account_id)""", (account_id,))
+    connection.execute("""DELETE FROM knowledge_jobs AS j WHERE j.creator_account_id=?
+        AND NOT EXISTS (SELECT 1 FROM knowledge_sources s
+            WHERE s.job_id=j.job_id AND s.creator_account_id=j.creator_account_id)""", (account_id,))
+
+
 def retire_scope(connection, account_id, scope_kind, scope_key):
     """Erase content in the source-deletion transaction, including stale locators."""
     if not connection.execute("PRAGMA main.table_info(knowledge_jobs)").fetchone():
         return
     durable = connection.execute("PRAGMA main.table_info(knowledge_seals)").fetchone()
     if scope_kind == 'account':
-        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='findings_selections'").fetchone():
-            remove_in(connection, account_id)
-        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='text_analysis_enrollments'").fetchone():
-            connection.execute("UPDATE text_analysis_enrollments SET state='retired' "
-                               "WHERE creator_account_id=? AND state!='retired'", (account_id,))
-        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='text_analysis_account_current'").fetchone():
-            connection.execute('UPDATE text_analysis_account_current SET enrollment_id=NULL, '
-                'mode_version=CASE WHEN mode_version<9007199254740991 THEN mode_version+1 ELSE mode_version END '
-                'WHERE creator_account_id=? AND enrollment_id IS NOT NULL', (account_id,))
+        _retire_account_settings(connection, account_id)
         if durable:
             connection.execute('INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals '
                                'WHERE creator_account_id=?', (account_id,))
@@ -867,13 +883,13 @@ def storage_high_water(connection):
 
 def retire_expired(connection, now, account_id=None):
     """Conservatively erase whole contributions if any member expires."""
-    if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_jobs'").fetchone():
+    if not connection.execute("PRAGMA main.table_info(knowledge_jobs)").fetchone():
         return
     from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
     retention_period = timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
     cutoff_time = now - retention_period
     cutoff = cutoff_time.isoformat()
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_seals'").fetchone():
+    if connection.execute("PRAGMA main.table_info(knowledge_seals)").fetchone():
         scope = '' if account_id is None else 'creator_account_id=?4 AND '
         # Keep candidates whose source and cutoff round to the same SQLite millisecond.
         deadline = cutoff_time.timestamp() + retention_period.total_seconds()

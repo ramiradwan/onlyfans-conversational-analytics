@@ -671,15 +671,14 @@ class MigrationRunner:
                 f"PRAGMA user_version {user_version} conflicts with ledger {ledger_version}"
             )
         if 30 in applied and by_version[30].name == "canonical_change_record":
-            MigrationRunner._validate_change_record(connection, by_version[30],
-                by_version[35] if 35 in applied and by_version[35].name == "message_change_stamps" else None)
+            MigrationRunner._validate_change_record(connection, *(by_version[n] for n in sorted(applied) if n >= 30))
         return applied
 
     @staticmethod
-    def _validate_change_record(connection: sqlite3.Connection, migration: Migration, amendment=None) -> None:
+    def _validate_change_record(connection: sqlite3.Connection, *migrations: Migration) -> None:
         definitions = re.findall(
             r"^(CREATE (?:TABLE|INDEX|VIEW|TRIGGER) (canonical_change_\w+)\b.*?);(?=\n\n|\n?\Z)",
-            migration.sql + ("\n\n" + amendment.sql if amendment else ""), re.MULTILINE | re.DOTALL,
+            "\n\n".join(m.sql for m in migrations), re.MULTILINE | re.DOTALL,
         )
         expected = {name: sql for sql, name in definitions}
         installed = dict(connection.execute(
@@ -766,6 +765,9 @@ class MigrationRunner:
                 connection.executescript(f"BEGIN IMMEDIATE;{script}")
             if migration.name == "canonical_change_record":
                 MigrationRunner._validate_change_record(connection, migration)
+            elif migration.name == "deletion_scope":
+                from app.persistence.database import finish_canonical_change_record
+                finish_canonical_change_record(connection)
             elif migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
                 from app.persistence.contributions import ContributionRepository
                 try:

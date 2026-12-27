@@ -1257,6 +1257,39 @@ def test_delete_all_command_deletes_managed_vault_scope() -> None:
         assert message_exists("message-1") is False
 
 
+def test_delete_all_command_clears_a_late_raw_event_when_the_source_clock_is_ahead() -> None:
+    from app.persistence.backup import _pinned_read_snapshot
+    from tests import test_history_v2 as frames
+
+    history = transport_manager.history
+    with TestClient(app) as client:
+        key, _ = frames.commit_base_snapshot(history, messages=[frames.raw_message("prior", sent_at=NOW.isoformat())])
+        assert history.commit_delta(key, frames.delta(1, dict(
+            type="message.delete", message_id="gone", chat_id="chat-1"))).status == "accepted"
+        future = NOW + timedelta(hours=1)
+        late = frames.raw_message("gone", sent_at=future.isoformat())
+        assert history.commit_delta(key, frames.delta(2, dict(type="message.upsert", message=late))).status == "accepted"
+        assert not message_exists("gone")
+        retry = transport_manager.projection.page_retry_check(DEV_ACCOUNT_ID)
+        with _pinned_read_snapshot(history.database) as pinned:
+            reference = "SELECT 1 FROM raw_event_references WHERE scope_key='gone'"
+            assert pinned.connection.execute(reference).fetchone()
+            response = post_command(client, {"action": "delete_all"}, csrf=creator_csrf())
+            assert response.status_code == 200
+            assert response.json()["deletion_operation"]["status"] == "complete"
+            assert pinned.connection.execute(reference).fetchone()
+            assert not retry()
+            with history.database.read() as db:
+                assert not db.execute("SELECT 1 FROM raw_ingest_events").fetchone()
+                assert not db.execute("SELECT 1 FROM raw_event_references").fetchone()
+        assert history.commit_delta(key, frames.delta(3, dict(type="message.upsert", message=late))).status == "accepted"
+        later = frames.raw_message("new", sent_at=(future + timedelta(seconds=1)).isoformat())
+        assert history.commit_delta(key, frames.delta(4, dict(type="message.upsert", message=later))).status == "accepted"
+        with history.database.read() as db:
+            assert not db.execute("SELECT 1 FROM raw_event_references WHERE scope_key='gone'").fetchone()
+        assert not message_exists("gone") and message_exists("new")
+
+
 def test_creator_vault_export_route_returns_truthful_attachment() -> None:
     seed_message()
     with TestClient(app) as client:

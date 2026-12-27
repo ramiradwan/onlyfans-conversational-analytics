@@ -1055,16 +1055,17 @@ async def _wait_for_lazy_projection(
     timeout: float = 5.0,
 ):
     account = history_source_for(repositories).account_read_model("account-a")
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            projection = await scheduler.active_projection("account-a", account)
-        except ProjectionStorageUnavailable:
-            projection = None
-        if projection is not None:
-            return projection
-        await asyncio.sleep(0.01)
-    pytest.fail("lazy projection recovery did not publish in time")
+    async with asyncio.timeout(timeout):
+        # Recovery admits the rebuild asynchronously. wait() only sees admitted
+        # work, and a readable projection can precede worker completion.
+        recovery = scheduler._recovery_task
+        if recovery is not None:
+            await asyncio.shield(recovery)
+        state = await scheduler.wait("account-a")
+        assert state.availability == AvailabilityStatus.AVAILABLE, state
+        projection = await scheduler.active_projection("account-a", account)
+        assert projection is not None
+        return projection
 
 
 @pytest.mark.asyncio
@@ -1454,7 +1455,6 @@ async def test_deleted_projection_file_returns_unavailable_then_rebuilds_once(
     try:
         await scheduler.start(recover=True)
         await _wait_for_lazy_projection(scheduler, repositories)
-        await scheduler.wait("account-a")
         current = stores.projections.database
         assert current is not None
         # Windows cannot unlink the scheduler's intentionally open WAL anchor.
@@ -1510,7 +1510,6 @@ async def test_valid_empty_projection_file_replacement_is_quarantined_and_rebuil
     try:
         await scheduler.start(recover=True)
         await _wait_for_lazy_projection(scheduler, repositories)
-        await scheduler.wait("account-a")
         current = stores.projections.database
         assert current is not None
         # Keep the live scheduler/store identity, but release its idle WAL

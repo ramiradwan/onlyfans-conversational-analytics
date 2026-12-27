@@ -346,7 +346,7 @@ class Driver:
         before = self.model.state(); self.model.connect(fence, committed, resume_action)
         self.session_action = resume_action
         reply = self.harness.command("connect", fence=fence, committed_source_seq=committed, resume_action=resume_action, pending_snapshot_id=pending_snapshot_id, next_expected_chunk_index=next_expected_chunk_index)
-        if resume_action == "resume":
+        if not self.model.sync_required:
             self.expected_frames = self._delta_frames()
         elif pending_snapshot_id is None:
             self.expected_frames = [self._snapshot_begin()]
@@ -369,7 +369,7 @@ class Driver:
         before = self.model.state(); self.model.connect(fence, committed)
         self.session_action = "resume"
         reply = self.harness.command("same_client_reconnect", fence=fence, committed_source_seq=committed)
-        self.expected_frames = self._delta_frames()
+        self.expected_frames = [self._snapshot_begin()] if self.model.sync_required else self._delta_frames()
         oracle(self.model, reply, before=before, expected_result=self.model.transport_result(), expected_frames=self.expected_frames)
         self._record_trace(["AG08"])
         return reply
@@ -547,15 +547,47 @@ def test_ag05_ag06_snapshot_zero_small_multi_kind_live_override_and_cleanup() ->
 def test_ag07_sync_required_receive_path_and_ag08_reconnect_fence() -> None:
     driver = Driver()
     try:
-        driver.capture(chat()); build_ready_snapshot(driver); driver.connect("fence-1")
+        # Exercise the transition from ordinary replay into a live repair.
+        driver.capture(chat())
+        initial = driver.connect("fence-1")
+        assert initial["state"]["transport"]["replay"] == [1]
+        build_ready_snapshot(driver)
         reply = driver.sync_required()
+        assert reply["state"]["transport"]["sync_required"]
         assert normalized_frames(reply)[-1]["payload"]["frame_kind"] == "chunk"
         # This is the same live AgentWebSocketClient: close schedules a callback,
-        # the controllable scheduler runs it, then the new fenced session replays.
+        # the controllable scheduler runs it, then the new fence restarts the upload.
         reconnect = driver.same_client_reconnect("fence-2", committed=0)
         assert reconnect["state"]["transport"]["fence"] == "fence-2"
+        assert reconnect["state"]["transport"]["replay"] == []
+        assert [frame["payload"]["frame_kind"] for frame in normalized_frames(reconnect)] == ["begin"]
         # The scheduler may retain a heartbeat, but no reconnect may remain queued.
         assert reconnect["state"]["transport"]["scheduled_callbacks"] == 0
+    finally:
+        driver.close()
+
+
+def test_resume_finishes_a_build_then_replays_only_changes_after_a_covered_snapshot() -> None:
+    driver = Driver()
+    try:
+        driver.capture(chat())
+        identifier = driver.create_snapshot()["result"]["snapshot_id"]
+        driver.capture(chat(2))
+        driver.restart()
+        resumed = driver.connect("fence-build", committed=0)
+        assert resumed["state"]["identity"]["pending_snapshot"]["state"] == "ready"
+        assert resumed["state"]["transport"]["replay"] == []
+        begin, = normalized_frames(resumed)
+        assert begin["payload"]["snapshot_id"] == identifier
+        assert begin["payload"]["through_seq"] == 1
+        assert [item["source_seq"] for item in resumed["state"]["outbox"]] == [1, 2]
+
+        # A later handshake can confirm a commit whose ACK never arrived.
+        covered = driver.same_client_reconnect("fence-covered", committed=1)
+        assert covered["state"]["identity"]["pending_snapshot"] is None
+        assert covered["state"]["identity"]["acknowledged_source_seq"] == 1
+        assert covered["state"]["transport"]["replay"] == [2]
+        assert [item["source_seq"] for item in covered["state"]["outbox"]] == [2]
     finally:
         driver.close()
 

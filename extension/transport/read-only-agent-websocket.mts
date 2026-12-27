@@ -547,7 +547,9 @@ export class ReadOnlyAgentWebSocketClient {
       });
     this.configClient?.bindSessionAuthorization?.(session.config_auth_ticket, session.required_config_revision);
     this.sentSourceSeqs.clear();
-    this.syncRequired = session.resume_action === 'snapshot_required';
+    // A capture or heartbeat can flush the outbox while we read its manifest.
+    this.syncRequired = session.resume_action === 'snapshot_required'
+      || typeof this.outbox?.currentSnapshotManifest === 'function';
     this.startHeartbeat(session.lease.heartbeat_interval_seconds * 1000);
     this.onSession(session);
     if (
@@ -595,6 +597,11 @@ export class ReadOnlyAgentWebSocketClient {
       await this.sendNextSnapshotFrame(payload.next_expected_chunk_index);
       return;
     }
+    await this.sendSnapshotBegin(controls);
+  }
+
+  async sendSnapshotBegin(controls: Controls) {
+    if (this.outbox === null) return;
     const begin = await this.outbox.snapshotBeginFrame();
     controls.assertCurrent();
     this.sendSnapshot(begin);
@@ -603,9 +610,21 @@ export class ReadOnlyAgentWebSocketClient {
   async reconcileLocalSnapshot(session: AgentSessionPayload, controls = this.connectionContext()) {
     controls.assertCurrent();
     if (this.outbox === null || typeof this.outbox.currentSnapshotManifest !== 'function') return;
-    const manifest = await this.outbox.currentSnapshotManifest();
+    const pending = await this.outbox.currentSnapshotManifest();
     controls.assertCurrent();
-    if (manifest?.state !== 'ready' || manifest.chunk_count === null || session.committed_source_seq < manifest.through_seq) return;
+    if (!pending) {
+      this.syncRequired = false;
+      return;
+    }
+    const manifest = pending.state === 'ready' ? pending : await this.outbox.prepareSnapshot();
+    controls.assertCurrent();
+    if (manifest.chunk_count === null) throw new Error('A ready local snapshot is required');
+    if (session.committed_source_seq < manifest.through_seq) {
+      // The server lost the upload. If we replay deltas first, a later repair
+      // can reuse this snapshot after the checkpoint has advanced past it.
+      await this.sendSnapshotBegin(controls);
+      return;
+    }
     await this.outbox.acknowledge(
       session.committed_source_seq,
       manifest.snapshot_id,

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from app.analytics.evidence_contracts import (
     EvidenceLocation, EvidenceMessage, MAX_EVIDENCE_TEXT_CHARS,
 )
+from app.analytics.query_canonical import LIVE_MESSAGE
 from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded
 from app.canonical.read_models import AccountReadModel
 from app.persistence.history import HistoryRepository
@@ -24,29 +25,7 @@ EVIDENCE_CONTEXT_MAX_SIDE = 20
 EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT = 128
 
 
-_LIVE_EVIDENCE = """
-    AND m.is_deleted=0 AND c.is_deleted=0
-    AND NOT EXISTS (
-        SELECT 1 FROM entity_tombstones AS t
-        WHERE t.creator_account_id=m.creator_account_id AND t.entity_kind='message' AND t.entity_id=m.message_id)
-    AND NOT EXISTS (
-        SELECT 1 FROM entity_tombstones AS t
-        WHERE t.creator_account_id=m.creator_account_id AND t.entity_kind='chat' AND t.entity_id=m.chat_id)
-    AND NOT COALESCE((
-        SELECT m.lifecycle_origin!='creator_import' OR m.lifecycle_started_at IS NULL OR p.deleted_at>=m.lifecycle_started_at
-          FROM participant_deletion_chat_scopes AS p INDEXED BY participant_deletion_chat_scopes_latest
-         WHERE p.creator_account_id=m.creator_account_id AND p.chat_id=m.chat_id
-         ORDER BY p.deleted_at DESC LIMIT 1),0)
-""" + ''.join(
-    f"""
-    AND NOT EXISTS (
-        SELECT 1 FROM deletion_barriers AS b
-        WHERE b.creator_account_id=m.creator_account_id AND b.scope_kind='{kind}' AND b.scope_key={key}
-          AND (m.lifecycle_origin!='creator_import' OR m.lifecycle_started_at IS NULL OR b.deleted_at>=m.lifecycle_started_at))
-"""
-    for kind, key in (('account', "'*'"), ('conversation', 'm.chat_id'),
-                      ('message', 'm.message_id'), ('participant', 'c.platform_user_id'))
-)
+_LIVE_EVIDENCE = ' AND m.is_deleted=0 AND c.is_deleted=0' + LIVE_MESSAGE
 
 
 class ProcessingScope:

@@ -244,6 +244,22 @@ class AgentDeliveryModel:
         if committed > self.last_source_seq: raise ModelError("Session checkpoint exceeds local sequence")
         self.connected, self.fence, self.sync_required = True, fence, resume_action == "snapshot_required"
         self.replay = []
+        # A local snapshot freezes its sequence when the build starts. Resume
+        # cannot let newer deltas overtake it, even if the server lost the upload.
+        pending = self.pending_snapshot
+        if pending is not None:
+            while pending["state"] == "building":
+                self.build_next_snapshot_chunk()
+            if resume_action == "resume" and committed >= pending["through_seq"]:
+                identifier = pending["snapshot_id"]
+                self.acknowledge(committed, identifier, {
+                    "snapshot_id": identifier,
+                    "next_expected_chunk_index": self.manifests[identifier]["chunk_count"],
+                    "committed": True,
+                })
+            else:
+                self.require_sync()
+            return
         self._fill_delta_window(committed)
 
     def _fill_delta_window(self, checkpoint: int) -> None:

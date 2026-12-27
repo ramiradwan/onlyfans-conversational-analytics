@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -35,6 +36,7 @@ from app.persistence.backup import (
     _witnesses,
     verify_backup,
 )
+from app.persistence.deletion_scope import covered
 from app.persistence.database import CanonicalSQLite, finish_canonical_change_record
 from app.persistence.managed_recovery import (
     managed_recovery_is_current,
@@ -50,23 +52,41 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _import_bound(cutoff: str) -> str:
+    return _utc(datetime.fromisoformat(cutoff)).isoformat()
+
+
 _Removal = tuple[str, str, int, str | None]
-_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]], list[_Removal], list[dict]]
+_Mapping = tuple[str, str, str, int, str]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Authority:
+    policies: tuple[sqlite3.Row, ...] = ()
+    barriers: tuple[sqlite3.Row, ...] = ()
+    retirements: tuple[tuple[str, str, str], ...] = ()
+    removals: tuple[_Removal, ...] = ()
+    tombstones: tuple[sqlite3.Row, ...] = ()
+    mappings: tuple[_Mapping, ...] = ()
 
 
 def _read_authority(connection: sqlite3.Connection) -> _Authority:
     try:
-        return (
-            [dict(row) for row in connection.execute("SELECT * FROM archive_policies")],
-            [dict(row) for row in connection.execute("SELECT * FROM deletion_barriers")],
-            [tuple(row) for row in connection.execute(
+        return _Authority(
+            policies=tuple(connection.execute("SELECT * FROM archive_policies")),
+            barriers=tuple(connection.execute("SELECT * FROM deletion_barriers")),
+            retirements=tuple(tuple(row) for row in connection.execute(
                 "SELECT installation_id, request_id, spec_sha256 FROM knowledge_retired_intents"
-            )],
-            [tuple(row) for row in connection.execute(
+            )),
+            removals=tuple(tuple(row) for row in connection.execute(
                 "SELECT installation_id, creator_account_id, selection_version, recovery_intent "
                 "FROM findings_selections WHERE state='removed'"
-            )],
-            [dict(row) for row in connection.execute("SELECT * FROM entity_tombstones")],
+            )),
+            tombstones=tuple(connection.execute("SELECT * FROM entity_tombstones")),
+            mappings=tuple(tuple(row) for row in connection.execute(
+                """SELECT creator_account_id,participant_scope_key,chat_id,deletion_revision,deleted_at
+                   FROM participant_deletion_chat_scopes"""
+            )),
         )
     except sqlite3.Error as error:
         raise SQLiteBackupError("current_retention_authority_unavailable") from error
@@ -89,19 +109,33 @@ def _require_removal(connection: sqlite3.Connection, decision: _Removal) -> None
         raise SQLiteBackupError("restore_selection_conflict")
 
 
-def _merge_authority(
-    connection: sqlite3.Connection,
-    policies: list[dict],
-    barriers: list[dict],
-    retirements: list[tuple[str, str, str]],
-    removals: list[_Removal],
-    tombstones: list[dict],
-) -> bool:
-    from app.persistence.contributions import retire_scope
+def _require_deletions(connection: sqlite3.Connection, authority: _Authority) -> None:
+    """A journaled stage must cover every current deletion before either store is published."""
+    for row in authority.barriers:
+        if not connection.execute(
+            """SELECT 1 FROM deletion_barriers WHERE creator_account_id=:creator_account_id
+               AND scope_kind=:scope_kind AND scope_key=:scope_key AND deletion_revision>=:deletion_revision
+               AND retention_utc_us(deleted_at)>=retention_utc_us(:deleted_at)""", dict(row),
+        ).fetchone():
+            raise SQLiteBackupError("restore_deletion_conflict")
+    # A participant can change chats. Each chat has its own cutoff, independent
+    # of the participant's latest revision.
+    for account, participant, chat, _, deleted_at in authority.mappings:
+        if not connection.execute(
+            """SELECT 1 FROM participant_deletion_chat_scopes
+               WHERE creator_account_id=? AND participant_scope_key=? AND chat_id=?
+                 AND retention_utc_us(deleted_at)>=retention_utc_us(?)""",
+            (account, participant, chat, deleted_at),
+        ).fetchone():
+            raise SQLiteBackupError("restore_deletion_conflict")
+
+
+def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> bool:
+    from app.persistence.contributions import retire_restored_account
 
     # Check before a barrier can delete the job and obscure a conflicting identity.
     removed = False
-    for installation, account, version, intent in removals:
+    for installation, account, version, intent in authority.removals:
         # Keep the tombstone even if this snapshot predates selection. A
         # retained recovery intent cannot be replayed after projection loss.
         changed = connection.execute(
@@ -117,7 +151,7 @@ def _merge_authority(
             removed = True
         else:
             _require_removal(connection, (installation, account, version, intent))
-    for installation, request, digest in retirements:
+    for installation, request, digest in authority.retirements:
         identity = (installation, request)
         records = connection.execute(
             """
@@ -152,7 +186,7 @@ def _merge_authority(
             "VALUES (?, ?, ?) ON CONFLICT(installation_id, request_id) DO NOTHING",
             (installation, request, digest),
         )
-    for row in policies:
+    for row in authority.policies:
         connection.execute(
             """
             INSERT INTO archive_policies(
@@ -185,22 +219,28 @@ def _merge_authority(
                 )
             ),
         )
-    for row in barriers:
-        # Replaying the same deletion would also erase later, explicitly imported work.
-        changed = connection.execute(
+    if authority.mappings:
+        # Keep each chat's actual cutoff. The backup may predate an owner change
+        # and cannot extend the mapping just because the sender was erased again.
+        connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)", authority.mappings)
+    for row in authority.barriers:
+        # A changed barrier retires jobs by source time. Only an account
+        # deletion also covers settings and work without any sources.
+        decision = connection.execute(
             """
             INSERT INTO deletion_barriers(
                 creator_account_id,scope_kind,scope_key,deletion_revision,
                 deleted_at,provenance
             ) VALUES (?,?,?,?,?,?)
             ON CONFLICT(creator_account_id,scope_kind,scope_key) DO UPDATE SET
-                deletion_revision=excluded.deletion_revision,
-                deleted_at=excluded.deleted_at,
+                deletion_revision=max(deletion_barriers.deletion_revision,excluded.deletion_revision),
+                deleted_at=CASE WHEN retention_utc_us(excluded.deleted_at)>retention_utc_us(deletion_barriers.deleted_at)
+                                THEN excluded.deleted_at ELSE deletion_barriers.deleted_at END,
                 provenance=excluded.provenance
             WHERE excluded.deletion_revision>deletion_barriers.deletion_revision
+               OR retention_utc_us(excluded.deleted_at)>retention_utc_us(deletion_barriers.deleted_at)
                OR (excluded.deletion_revision=deletion_barriers.deletion_revision
-                   AND (excluded.deleted_at!=deletion_barriers.deleted_at
-                        OR excluded.provenance!=deletion_barriers.provenance))
+                   AND excluded.provenance!=deletion_barriers.provenance)
             """,
             tuple(
                 row[key]
@@ -214,30 +254,33 @@ def _merge_authority(
                 )
             ),
         )
-        if changed.rowcount:
-            retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'])
-    # Drive erasure from the retained barriers and seek each matching lifecycle range.
-    for table, kind, key_match in (
-        ("account_messages", "account", "AND b.scope_key='*'"),
-        ("account_messages", "conversation", "AND item.chat_id=b.scope_key"),
-        ("account_messages", "message", "AND item.message_id=b.scope_key"),
-        ("account_messages", "participant", "AND item.sender_platform_user_id=b.scope_key"),
-        ("account_chats", "account", "AND b.scope_key='*'"),
-        ("account_chats", "conversation", "AND item.chat_id=b.scope_key"),
+        if decision.rowcount and row["scope_kind"] == "account":
+            retire_restored_account(connection, row["creator_account_id"])
+    # A newer message can have a parent with older list metadata.
+    # Match the UTC ISO format of indexed import starts. Convert only the
+    # cutoff so a participant mark can skip every newer import by that sender.
+    connection.create_function("restore_import_bound", 1, _import_bound, deterministic=True)
+    for source, match in (
+        ("deletion_barriers", "b.scope_kind='account' AND b.scope_key='*'"),
+        ("deletion_barriers", "b.scope_kind='conversation' AND m.chat_id=b.scope_key"),
+        ("deletion_barriers", "b.scope_kind='message' AND m.message_id=b.scope_key"),
+        ("deletion_barriers", "b.scope_kind='participant' AND m.sender_platform_user_id=b.scope_key"),
+        ("participant_deletion_chat_scopes", "m.chat_id=b.chat_id"),
     ):
-        connection.execute(f"""DELETE FROM {table} WHERE rowid IN (
-            SELECT item.rowid FROM deletion_barriers AS b CROSS JOIN {table} AS item
-            WHERE b.scope_kind=? AND item.creator_account_id=b.creator_account_id {key_match}
-              AND item.lifecycle_origin='ordinary'
-            UNION ALL
-            SELECT item.rowid FROM deletion_barriers AS b CROSS JOIN {table} AS item
-            WHERE b.scope_kind=? AND item.creator_account_id=b.creator_account_id {key_match}
-              AND item.lifecycle_origin='creator_import' AND item.lifecycle_started_at<=b.deleted_at
-        )""", (kind, kind))
+        for lifecycle in ("m.lifecycle_origin='ordinary'",
+                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at IS NULL",
+                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at<=restore_import_bound(b.deleted_at)"):
+            connection.execute(f"""DELETE FROM account_messages WHERE rowid IN (
+                SELECT m.rowid FROM {source} b CROSS JOIN account_messages m
+                WHERE m.creator_account_id=b.creator_account_id AND {match} AND {lifecycle}
+                  AND {covered("m", message=True)})""")
+    connection.execute(f"""DELETE FROM account_chats AS c WHERE {covered('c', message=False)}
+        AND NOT EXISTS (SELECT 1 FROM account_messages m
+                        WHERE m.creator_account_id=c.creator_account_id AND m.chat_id=c.chat_id)""")
     from app.persistence.history import HistoryRepository
 
     changed_accounts = set()
-    for item in tombstones:
+    for item in authority.tombstones:
         account = item["creator_account_id"]
         if HistoryRepository._delete_entity(
             connection, account, item["entity_kind"], item["entity_id"], item["chat_id"],
@@ -496,7 +539,7 @@ def restore_backup_pair_with_deletion_barriers(
     compatible = False
     try:
         with _exclusive_targets(targets):
-            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [], [], [])
+            authority = _current_authority(canonical_database) if canonical_target.exists() else _Authority()
             _stage_verified_file_unlocked(
                 paths["canonical_source"],
                 canonical_temporary,
@@ -515,7 +558,7 @@ def restore_backup_pair_with_deletion_barriers(
                             account, publication_cut(staged_canonical, account),
                         )
                     _replace_canonical_history(staged_canonical)
-                retired = _merge_authority(staged_canonical, *authority)
+                retired = _merge_authority(staged_canonical, authority)
                 _queue_projection_reseed(staged_canonical, now=current_time)
                 from app.persistence.contributions import reconcile_restored
                 reconcile_restored(staged_canonical, current_time)
@@ -664,7 +707,7 @@ def restore_migration_backup_with_deletion_barriers(
                 MigrationRunner._validate_applied(staged, catalog)
                 staged.execute("PRAGMA foreign_keys=ON")
                 staged.execute("BEGIN IMMEDIATE")
-                _merge_authority(staged, *authority)
+                _merge_authority(staged, authority)
                 _queue_projection_reseed(staged, now=current_time)
                 _replace_canonical_history(staged)
                 from app.persistence.contributions import reconcile_restored

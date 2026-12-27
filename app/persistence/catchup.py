@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 import json
 from uuid import uuid4
 
+from app.persistence.deletion_scope import was_deleted
+
 
 @dataclass
 class CatchupPolicy:
@@ -446,6 +448,9 @@ class CatchupLedger:
                 cutoff = instant(check["granted_at"]) - timedelta(seconds=120)
                 for head in evidence.get("heads", []):
                     if head.get("head_sent_at") is not None and instant(head["head_sent_at"]) > cutoff:
+                        continue
+                    if was_deleted(c, account, head["chat_id"], at=head.get("head_sent_at"),
+                                   message=head.get("head_message_id")):
                         continue
                     if head.get("head_message_id") is not None:
                         found = c.execute("SELECT 1 FROM account_messages WHERE creator_account_id=? AND chat_id=? AND message_id=? AND is_deleted=0",

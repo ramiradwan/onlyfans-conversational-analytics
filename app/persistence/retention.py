@@ -437,16 +437,82 @@ class CreatorVaultRetention:
         )
 
     @staticmethod
+    def _purge_raw_scope(connection, account, kind, key, owned):
+        """A live deletion removes all matching events, even those with no canonical row."""
+        where = "creator_account_id=?"
+        parameters = [account]
+        if kind != "account":
+            keys = [(kind, key), *(("conversation", chat) for chat in owned)]
+            where = """rowid IN (
+                SELECT e.rowid FROM json_each(?) k CROSS JOIN raw_event_references r
+                CROSS JOIN raw_ingest_events e
+                USING(creator_account_id, agent_installation_id, agent_stream_id, event_id)
+                WHERE r.creator_account_id=? AND r.scope_kind=json_extract(k.value,'$[0]')
+                  AND r.scope_key=json_extract(k.value,'$[1]'))"""
+            parameters.insert(0, json.dumps(keys))
+        count, newest = connection.execute(
+            f"""SELECT count(*),max(CASE WHEN json_extract(event_json,'$.change.type')='message.upsert'
+                         THEN retention_utc_us_or_null(json_extract(event_json,'$.change.message.sent_at')) END)
+                FROM raw_ingest_events WHERE {where}""", parameters,
+        ).fetchone()
+        if count:
+            connection.execute(f"DELETE FROM raw_ingest_events WHERE {where}", parameters)
+        return newest
+
+    @staticmethod
     def _record_barrier(connection: sqlite3.Connection, creator_account_id: str,
                         scope_kind: ScopeKind, scope_key: str, provenance: str,
                         now: datetime) -> int:
         conversations = CreatorVaultRetention._deletion_conversations(
             connection, creator_account_id, scope_kind, scope_key
         )
-        revision = int(connection.execute(
-            "SELECT COALESCE(MAX(deletion_revision),0)+1 FROM deletion_barriers WHERE creator_account_id=?",
-            (creator_account_id,),
-        ).fetchone()[0])
+        # Never reopen an interval on clock rollback, including a deliberate
+        # import already in the store when its creator requests deletion.
+        previous, revision = connection.execute(
+            """SELECT (SELECT deleted_at FROM deletion_barriers
+                       WHERE creator_account_id=?1 AND scope_kind=?2 AND scope_key=?3),
+                      COALESCE(MAX(deletion_revision),0)+1 FROM deletion_barriers WHERE creator_account_id=?1""",
+            (creator_account_id, scope_kind, scope_key),
+        ).fetchone()
+        if previous:
+            now = max(now, datetime.fromisoformat(previous))
+        current = connection.execute("PRAGMA user_version").fetchone()[0] >= 41
+        owned = []
+        refresh = []
+        where = "creator_account_id=?"
+        parameters = [creator_account_id]
+        if scope_kind == "message":
+            where += " AND message_id=? AND lifecycle_origin='creator_import'"
+            parameters.append(scope_key)
+        elif conversations is not None:
+            where += " AND chat_id IN (SELECT value FROM json_each(?))"
+            parameters.append(json.dumps(conversations))
+        if scope_kind == "participant" and current:
+            # The barrier trigger creates missing mappings. Only a live deletion
+            # can advance existing ones after checking current ownership.
+            for chat, mapped in connection.execute(
+                """SELECT DISTINCT c.chat_id, EXISTS (
+                       SELECT 1 FROM participant_deletion_chat_scopes p
+                       WHERE p.creator_account_id=c.creator_account_id
+                         AND p.participant_scope_key=c.participant_scope_key AND p.chat_id=c.chat_id)
+                   FROM participant_deletion_candidates c
+                   WHERE c.creator_account_id=? AND c.participant_scope_key=?""", (creator_account_id, scope_key)):
+                owned.append(chat)
+                if mapped:
+                    refresh.append(chat)
+            # In a mixed chat, other people's sends must not extend this cutoff.
+            where += " AND (sender_platform_user_id=? OR chat_id IN (SELECT value FROM json_each(?)))"
+            parameters.extend([scope_key, json.dumps(owned)])
+        newest = connection.execute(
+            f"""SELECT max(retention_utc_us_or_null(CASE WHEN lifecycle_origin='creator_import'
+                       THEN lifecycle_started_at ELSE sent_at END)) FROM account_messages WHERE {where}""", parameters,
+        ).fetchone()[0]
+        raw = None
+        if current and scope_kind != "message":
+            raw = CreatorVaultRetention._purge_raw_scope(connection, creator_account_id, scope_kind, scope_key, owned)
+        for instant in (newest, raw):
+            if instant is not None:
+                now = max(now, datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=instant))
         connection.execute(
             """INSERT INTO deletion_barriers(
                    creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance)
@@ -456,6 +522,9 @@ class CreatorVaultRetention:
                    provenance=excluded.provenance""",
             (creator_account_id, scope_kind, scope_key, revision, _iso(now), provenance),
         )
+        if refresh:
+            connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)",
+                ((creator_account_id, scope_key, chat, revision, _iso(now)) for chat in refresh))
         if conversations is not None:
             CreatorVaultRetention._scope_barrier_replay(
                 connection, creator_account_id, conversations, _iso(now), scope_kind, scope_key,
@@ -475,15 +544,20 @@ class CreatorVaultRetention:
             )
         else:
             rows = connection.execute(
-                # Deduplicate after both seeks. A merge of the two sets can scan the account in chat order.
+                # Deduplicate after the seeks. A merge can scan the account in chat order.
                 """SELECT DISTINCT chat_id FROM (
                        SELECT chat_id FROM account_chats
                        WHERE creator_account_id=? AND platform_user_id=?
                        UNION ALL
                        SELECT chat_id FROM account_messages
                        WHERE creator_account_id=? AND sender_platform_user_id=?
+                       UNION ALL
+                       SELECT p.chat_id FROM participant_deletion_chat_scopes p
+                       CROSS JOIN account_chats c INDEXED BY canonical_change_fan_chats
+                       USING(creator_account_id,chat_id)
+                       WHERE p.creator_account_id=? AND p.participant_scope_key=? AND c.platform_user_id IS NULL
                    ) ORDER BY chat_id""",
-                (account, key, account, key),
+                (account, key, account, key, account, key),
             )
         return [row[0] for row in rows]
 

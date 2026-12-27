@@ -18,6 +18,7 @@ from weakref import ref
 
 from app.core.readiness import erasure_due, then_look_again
 from app.persistence import sqlite_api as sqlite3
+from app.persistence.deletion_scope import retention_utc_us, retention_utc_us_or_null, sent_before_deletion
 from app.persistence.message_observations import merge_observation
 from app.persistence.private_files import (
     PrivateFileSecurityError,
@@ -49,7 +50,7 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40), 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
@@ -75,6 +76,7 @@ _DURABLE_CATALOG_SHA256 = {
     38: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
     39: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
     40: '799847f625a085910be08826ab4b1fa59b45c70993998a8e2885f1dc121a09c3',
+    41: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
@@ -202,15 +204,6 @@ def open_encrypted_sqlite(
         raise
 
 
-_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-
-def retention_utc_us(timestamp: str) -> int:
-    """Preserve the exact instant, including offsets and fractional seconds."""
-    delta = datetime.fromisoformat(timestamp) - _UTC_EPOCH
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
-
-
 INBOX_SPACE = " \t\n\r\f\v\u00a0\ufeff\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
@@ -261,6 +254,8 @@ def _configure_connection_cipher(
     from app.persistence.json_header import configure_json_functions
 
     configure_json_functions(connection)
+    connection.create_function("sent_before_deletion", 2, sent_before_deletion, deterministic=True)
+    connection.create_function("retention_utc_us_or_null", 1, retention_utc_us_or_null, deterministic=True)
     connection.create_function("retention_utc_us", 1, retention_utc_us, deterministic=True)
     key_hex = encryption_key.hex()
     connection.execute(f'PRAGMA key = "x\'{key_hex}\'"')

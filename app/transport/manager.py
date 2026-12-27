@@ -117,6 +117,8 @@ class AgentLease:
     last_heartbeat_at: datetime
     lease_timeout_seconds: int = LEASE_TIMEOUT_SECONDS
     status: Literal["connected", "stale", "disconnected"] = "connected"
+    refused_coverage_seq: int | None = None
+    pending_snapshot_id: UUID | None = None
 
 
 class ProgressStream:
@@ -1022,11 +1024,10 @@ class InMemoryTransportManager:
             lease.creator_account_id, lease.agent_installation_id, lease.agent_stream_id
         )
 
-    def checkpoint_for(self, lease: AgentLease) -> int | None:
-        return self.history.checkpoint(self.stream_key(lease))
-
-    def pending_snapshot_for(self, lease: AgentLease) -> tuple[UUID, int] | None:
-        return self.history.pending_snapshot(self.stream_key(lease))
+    async def resume_state_for(self, lease: AgentLease):
+        """Read without holding the writer and recheck the socket before replying."""
+        state = await asyncio.to_thread(self.history.resume_state, self.stream_key(lease))
+        return state if self.is_current_fence(lease) else None
 
     @_guard_agent_write
     def ingest_snapshot(self, lease: AgentLease, payload: Any) -> IngestResult:

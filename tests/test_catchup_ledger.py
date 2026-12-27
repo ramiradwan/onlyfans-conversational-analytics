@@ -1116,3 +1116,18 @@ async def test_ingest_freshness_uses_one_canonical_connection(rig, monkeypatch):
         await manager.broadcast_catchup(ACCOUNT_ID)
         await manager.broadcast_catchup(ACCOUNT_ID)
     assert len(opens) == 1
+
+
+@pytest.mark.parametrize("scope", ["account", "expiry"])
+def test_removed_head_does_not_reopen_the_gap_on_each_canary(rig, scope):
+    from app.persistence.retention import CreatorVaultRetention
+
+    check = canary(rig)
+    retention = CreatorVaultRetention(rig.h.database, clock=lambda: rig.clock.now)
+    if scope == "expiry":
+        assert retention.enforce(ACCOUNT_ID) == ["message-1"]
+    else:
+        retention.delete_all(ACCOUNT_ID)
+    finish(rig, check, heads=[dict(chat_id="chat-1", head_message_id="message-1",
+                                  head_sent_at="2026-07-19T10:00:00Z")])
+    assert not row(rig)["gap_open"]
