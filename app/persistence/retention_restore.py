@@ -35,6 +35,7 @@ from app.persistence.backup import (
     _witnesses,
     verify_backup,
 )
+from app.persistence.deletion_scope import covered
 from app.persistence.database import CanonicalSQLite, finish_canonical_change_record
 from app.persistence.managed_recovery import (
     managed_recovery_is_current,
@@ -194,13 +195,14 @@ def _merge_authority(
                 deleted_at,provenance
             ) VALUES (?,?,?,?,?,?)
             ON CONFLICT(creator_account_id,scope_kind,scope_key) DO UPDATE SET
-                deletion_revision=excluded.deletion_revision,
-                deleted_at=excluded.deleted_at,
+                deletion_revision=max(deletion_barriers.deletion_revision,excluded.deletion_revision),
+                deleted_at=CASE WHEN retention_utc_us(excluded.deleted_at)>retention_utc_us(deletion_barriers.deleted_at)
+                                THEN excluded.deleted_at ELSE deletion_barriers.deleted_at END,
                 provenance=excluded.provenance
             WHERE excluded.deletion_revision>deletion_barriers.deletion_revision
+               OR retention_utc_us(excluded.deleted_at)>retention_utc_us(deletion_barriers.deleted_at)
                OR (excluded.deletion_revision=deletion_barriers.deletion_revision
-                   AND (excluded.deleted_at!=deletion_barriers.deleted_at
-                        OR excluded.provenance!=deletion_barriers.provenance))
+                   AND excluded.provenance!=deletion_barriers.provenance)
             """,
             tuple(
                 row[key]
@@ -216,24 +218,26 @@ def _merge_authority(
         )
         if changed.rowcount:
             retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'])
-    # Drive erasure from the retained barriers and seek each matching lifecycle range.
-    for table, kind, key_match in (
-        ("account_messages", "account", "AND b.scope_key='*'"),
-        ("account_messages", "conversation", "AND item.chat_id=b.scope_key"),
-        ("account_messages", "message", "AND item.message_id=b.scope_key"),
-        ("account_messages", "participant", "AND item.sender_platform_user_id=b.scope_key"),
-        ("account_chats", "account", "AND b.scope_key='*'"),
-        ("account_chats", "conversation", "AND item.chat_id=b.scope_key"),
+    # A newer message can have a parent with older list metadata.
+    # Drive each seek from its mark. Import start times are written as UTC ISO strings.
+    # An unchanged participant mark must not visit every newer import by that sender.
+    for source, match in (
+        ("deletion_barriers", "b.scope_kind='account' AND b.scope_key='*'"),
+        ("deletion_barriers", "b.scope_kind='conversation' AND m.chat_id=b.scope_key"),
+        ("deletion_barriers", "b.scope_kind='message' AND m.message_id=b.scope_key"),
+        ("deletion_barriers", "b.scope_kind='participant' AND m.sender_platform_user_id=b.scope_key"),
+        ("participant_deletion_chat_scopes", "m.chat_id=b.chat_id"),
     ):
-        connection.execute(f"""DELETE FROM {table} WHERE rowid IN (
-            SELECT item.rowid FROM deletion_barriers AS b CROSS JOIN {table} AS item
-            WHERE b.scope_kind=? AND item.creator_account_id=b.creator_account_id {key_match}
-              AND item.lifecycle_origin='ordinary'
-            UNION ALL
-            SELECT item.rowid FROM deletion_barriers AS b CROSS JOIN {table} AS item
-            WHERE b.scope_kind=? AND item.creator_account_id=b.creator_account_id {key_match}
-              AND item.lifecycle_origin='creator_import' AND item.lifecycle_started_at<=b.deleted_at
-        )""", (kind, kind))
+        for lifecycle in ("m.lifecycle_origin='ordinary'",
+                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at IS NULL",
+                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at<=b.deleted_at"):
+            connection.execute(f"""DELETE FROM account_messages WHERE rowid IN (
+                SELECT m.rowid FROM {source} b CROSS JOIN account_messages m
+                WHERE m.creator_account_id=b.creator_account_id AND {match} AND {lifecycle}
+                  AND {covered("m", message=True)})""")
+    connection.execute(f"""DELETE FROM account_chats AS c WHERE {covered('c', message=False)}
+        AND NOT EXISTS (SELECT 1 FROM account_messages m
+                        WHERE m.creator_account_id=c.creator_account_id AND m.chat_id=c.chat_id)""")
     from app.persistence.history import HistoryRepository
 
     changed_accounts = set()

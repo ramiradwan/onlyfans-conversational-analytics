@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-27 (ordinary delivery after a creator deletion).
 - Amended: 2026-12-24 (readers leave out expired messages before their removal).
 - Amended: 2026-12-22 (stream membership tables removed).
 - Amended: 2026-12-20 (message observations, explicit reply links and provider pause).
@@ -93,7 +94,7 @@ A restore supersedes the saved inbox activation and queues a rebuild from the re
 
 Without a prior canonical activation, the first build replaces both slots even if their revisions match the new account. Paired restore can resume only if the staged history has invalidated saved activations and queued a fenced rebuild for every positive account revision.
 
-Snapshot staging accepts identifier-only tombstones across a creator deletion barrier. The barrier still excludes incoming content. An effective deletion updates the upstream marker and queues erasure together. Restore applies the latest deletion to earlier lifecycles and preserves deliberate imports that start after it.
+Snapshot staging accepts identifier-only tombstones across a creator deletion barrier. The barrier excludes covered content during staging and canonical merge. An effective deletion updates the upstream marker and queues erasure together. Restore applies the latest deletion to earlier lifecycles and preserves deliberate imports that start after it.
 
 Projection rows are account-scoped and stored in exactly two slots. Canonical activation identifies the visible generation, which deterministically resolves to one slot; every read-model query includes that slot. Projection work is replayed in bounded batches into the other slot while the activated slot remains readable. Migration fills a missing second slot in the migration transaction. An initial build populates both slots. A later explicit rebuild keeps the prior generation readable until activation and then refreshes the standby before completing the reseed. Ordinary replay starts at the build slot’s own projected revision. Canonical work records the affected message identifiers until both slots have applied them. Erasure removes the affected rows in both slots in one projection transaction. Only canonical activation can advance the visible read revision. Committing the building slot does not expose it. Canonical activation switches visibility to the committed generation, after which the former active slot becomes the next building slot. After a crash before activation, the prior valid generation remains readable unless erasure or restore has fenced it. Restart completes activation without a third slot. Each activation is followed by a fresh `state.snapshot`.
 
@@ -103,9 +104,13 @@ The retention pass uses the original source instant in UTC, including microsecon
 
 From that instant the inbox, its search, saved data and the archive export leave the message out, whether or not the pass has removed it. While the replay of a pass waits, the time of that pass counts instead of an earlier clock. An expiry therefore does not withhold the inbox, and an inbox that only waits for the replay of expired messages counts as current. Creator and upstream deletions withhold it until the activated generation has applied the erasure. A pass that fails for one account goes on with the others and is not complete. Analytics starts after the first complete pass and is unavailable after an incomplete one.
 
-Expiry and creator deletion keep durable deletion barriers. Ordinary deltas, snapshots, replay and restore must respect them. A deliberate creator import starts a separate lifecycle. Removal clears the canonical row, affected snapshot uploads and matching raw events in the same transaction.
+Expiry and deletion of one message permanently exclude its identifier from ordinary delivery. Deletion of an account, conversation or participant excludes messages sent up to and including the deletion. The cutoff is the latest of the deletion time, the previous cutoff for this scope and the latest ordinary send time removed. Compare exact UTC instants. A missing time is covered. A whole-second timestamp in the deletion second is covered. A fast local clock can exclude later messages until the source clock catches up.
 
-Each retained raw event owns a distinct set of references under its account, installation, stream and event identity. References include every occurrence of `message_id`, `chat_id`, `conversation_id`, `sender_platform_user_id` and `platform_user_id` at any nesting depth, using the text value from the JSON tree. Null values cannot match. A barrier or a mapped participant chat removes all matching events. A matching later delivery retains only the redacted payload and replay metadata. References follow replacement and removal of the event. An unreadable event prevents the index from being installed.
+Ordinary deltas, snapshots, history reads, replay and restore use this rule. A deliberate creator import starts a separate lifecycle dated by its start. Removal clears the canonical row, affected snapshot uploads and matching raw events in the same transaction. Restore keeps the greatest cutoff even if a different copy has a higher revision. An isolated backup cannot know deletions made after the copy.
+
+A new list entry must have a later update time to recreate a deleted chat. A later message can recreate a nameless chat first, using the sender identity for incoming messages. A later list delivery may fill its profile. Inventory may reference a conversation left out by deletion. A history boundary at or before deletion or expiry cannot establish the start of the available conversation. Activity periods that cross a deletion have partial coverage. A removed list head does not reopen a catch-up gap.
+
+Each retained raw event owns a distinct set of references under its account, installation, stream and event identity. References include every occurrence of `message_id`, `chat_id`, `conversation_id`, `sender_platform_user_id` and `platform_user_id` at any nesting depth, using the text value from the JSON tree. Null values cannot match. A barrier or a mapped participant chat removes all matching events. A covered delivery retains only the redacted payload and replay metadata. Newer messages and chat updates retain content and references. References follow replacement and removal of the event. An unreadable event prevents the index from being installed.
 
 ### Canonical change record
 

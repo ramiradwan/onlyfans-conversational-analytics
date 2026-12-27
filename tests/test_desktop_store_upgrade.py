@@ -251,7 +251,7 @@ def test_messages_keep_their_row_numbers_and_get_their_analysis(tmp_path):
     before = numbers()
     assert len(before) < before[-1][0]
     admit(root)
-    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (40, 53) and numbers() == before
+    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (41, 53) and numbers() == before
     world.catalogs = None, None
     world.open(root)
     world.follow()
@@ -319,7 +319,7 @@ def test_next_start_completes_the_state_a_failed_update_left(sealed_publications
     assert len(failed) == 1
     # Canonical storage is migrated, analytics storage is untouched and the intent is on disk.
     assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "intent"
-    assert version(desktop, CANONICAL) == 40 and contents(desktop, ANALYTICS) == before
+    assert version(desktop, CANONICAL) == 41 and contents(desktop, ANALYTICS) == before
     if installed:
         release(monkeypatch, tmp_path, "0.7.6")
     admit(desktop)
@@ -331,3 +331,57 @@ def test_next_start_completes_the_state_a_failed_update_left(sealed_publications
     with opened(desktop, ANALYTICS) as db:
         totals = [json.loads(row[0]) for row in db.execute("SELECT window_totals FROM analysis_publications")]
     assert sorted(total[9]["all_model"] for total in totals) == [False, True]
+
+
+def test_delete_all_upgrade_resets_lost_receipts_and_preserves_a_valid_first_upload(tmp_path):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.persistence.history import HistoryRepository, StreamKey
+    from app.persistence.retention import CreatorVaultRetention
+    from tests import test_history_v2 as frames
+
+    root = tmp_path / "desktop"
+    root.mkdir()
+    seed(root, CANONICAL, 40, tmp_path)
+    history = HistoryRepository(CanonicalSQLite(root / CANONICAL.filename))
+    key, _ = frames.commit_base_snapshot(history)
+    account = key.creator_account_id
+    CreatorVaultRetention(history.database, clock=lambda: datetime(2026, 8, 1, tzinfo=timezone.utc)).delete_all(account)
+    newer = frames.raw_message("acknowledged", sent_at="2026-08-02T00:00:00Z")
+    chat = dict(frames.chat(), updated_at=newer["sent_at"])
+    # The old guards acknowledged this full snapshot but ignored both rows.
+    frames.commit_base_snapshot(history, chats=[chat], messages=[newer])
+    assert history.checkpoint(key) == 0
+    with history.database.read() as db:
+        assert not db.execute("SELECT 1 FROM account_messages").fetchone()
+
+    def stage(stream):
+        pending = StreamKey(account, frames.INSTALLATION_ID, stream)
+        sid = uuid4()
+        assert history.begin_snapshot(pending, frames.begin(sid, stream_id=stream)).status == "accepted"
+        assert history.add_snapshot_chunk(pending, frames.chunk(sid, 0, "chat", [
+            dict(tombstone=False, chat=chat)], stream_id=stream)).status == "accepted"
+        return pending, sid
+
+    stage(frames.STREAM_ID)
+    first, first_id = stage(uuid4())
+    lost, lost_id = stage(uuid4())
+    assert history.add_snapshot_chunk(lost, frames.chunk(lost_id, 1, "message", [
+        dict(tombstone=False, message=newer)], stream_id=lost.agent_stream_id)).status == "accepted"
+    install(root)
+    admit(root)
+    assert version(root, CANONICAL) == 41
+    assert history.checkpoint(key) is None and history.pending_snapshot(key) is None
+    assert history.pending_snapshot(lost) is None
+    assert history.pending_snapshot(first) == (first_id, 1)
+    later = frames.raw_message("half-sent", sent_at="2026-08-03T00:00:00Z")
+    assert history.add_snapshot_chunk(first, frames.chunk(first_id, 1, "message", [
+        dict(tombstone=False, message=later)], stream_id=first.agent_stream_id)).status == "accepted"
+    assert history.commit_snapshot(first, frames.commit(first_id, 2, stream_id=first.agent_stream_id)).status == "accepted"
+    for stream in (frames.STREAM_ID, lost.agent_stream_id):
+        frames.commit_base_snapshot(history, stream_id=stream, chats=[chat],
+                                    messages=[frames.raw_message("message-1"), newer, later])
+    with history.database.read() as db:
+        assert sorted(row[0] for row in db.execute("SELECT message_id FROM account_messages")) == [
+            "acknowledged", "half-sent"]

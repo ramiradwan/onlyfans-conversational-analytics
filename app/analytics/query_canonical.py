@@ -14,6 +14,7 @@ from app.analytics.query_execution import QuestionLimitExceeded
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
 from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
 from app.analytics.query_facts import imported_history_kind
+from app.persistence.deletion_scope import covered
 
 
 class CanonicalQuestionScope:
@@ -138,23 +139,21 @@ class CanonicalQuestionScope:
         return gaps
 
 
-LIVE_CHAT = """
+_CHAT_PRESENT = """
     AND NOT EXISTS (SELECT 1 FROM entity_tombstones AS t
         WHERE t.creator_account_id=c.creator_account_id AND t.entity_kind='chat' AND t.entity_id=c.chat_id)
-    AND NOT EXISTS (SELECT 1 FROM deletion_barriers AS b
-        WHERE b.creator_account_id=c.creator_account_id
-          AND ((b.scope_kind='account' AND b.scope_key='*')
-            OR (b.scope_kind='conversation' AND b.scope_key=c.chat_id)
-            OR (b.scope_kind='participant' AND b.scope_key=c.platform_user_id)))
-    AND NOT EXISTS (SELECT 1 FROM participant_deletion_chat_scopes AS p
-        WHERE p.creator_account_id=c.creator_account_id AND p.chat_id=c.chat_id)
+"""
+LIVE_CHAT = _CHAT_PRESENT + f"""
+    AND (NOT {covered("c", message=False)} OR EXISTS (
+        SELECT 1 FROM account_messages m WHERE m.creator_account_id=c.creator_account_id AND m.chat_id=c.chat_id
+        AND m.is_deleted=0 AND NOT {covered("m", message=True)}))
 """
 
-LIVE_MESSAGE = LIVE_CHAT + """
+# The chat list can add older profile metadata to a newer message's placeholder.
+LIVE_MESSAGE = _CHAT_PRESENT + f"""
     AND NOT EXISTS (SELECT 1 FROM entity_tombstones AS t
         WHERE t.creator_account_id=m.creator_account_id AND t.entity_kind='message' AND t.entity_id=m.message_id)
-    AND NOT EXISTS (SELECT 1 FROM deletion_barriers AS b
-        WHERE b.creator_account_id=m.creator_account_id AND b.scope_kind='message' AND b.scope_key=m.message_id)
+    AND NOT {covered("m", message=True)}
 """
 
 
@@ -173,6 +172,11 @@ def _removed_rows(db, account, start, end, limit):
             LEFT JOIN entity_tombstones t ON t.creator_account_id=b.creator_account_id
               AND t.entity_kind='message' AND t.entity_id=b.scope_key
             WHERE b.creator_account_id=:account AND b.scope_kind='message'
+          UNION ALL
+          SELECT CASE WHEN scope_kind='conversation' THEN scope_key END,NULL,deleted_at
+            FROM deletion_barriers WHERE creator_account_id=:account AND scope_kind IN ('account','conversation')
+          UNION ALL
+          SELECT chat_id,NULL,deleted_at FROM participant_deletion_chat_scopes WHERE creator_account_id=:account
         )
         SELECT r.chat_id,r.sent_at,r.removed_at FROM removed r
           LEFT JOIN account_chats c ON c.creator_account_id=:account AND c.chat_id=r.chat_id

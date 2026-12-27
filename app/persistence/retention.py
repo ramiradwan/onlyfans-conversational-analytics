@@ -443,6 +443,22 @@ class CreatorVaultRetention:
         conversations = CreatorVaultRetention._deletion_conversations(
             connection, creator_account_id, scope_kind, scope_key
         )
+        if scope_kind != "message":
+            # Never reopen an interval on clock rollback, even when stored sends are ahead of the clock.
+            previous = connection.execute(
+                "SELECT deleted_at FROM deletion_barriers WHERE creator_account_id=? AND scope_kind=? AND scope_key=?",
+                (creator_account_id, scope_kind, scope_key),
+            ).fetchone()
+            if previous:
+                now = max(now, datetime.fromisoformat(previous[0]))
+            newest = connection.execute(
+                """SELECT max(retention_utc_us(sent_at)) FROM account_messages
+                   WHERE creator_account_id=? AND lifecycle_origin='ordinary'""" +
+                ("" if conversations is None else " AND chat_id IN (SELECT value FROM json_each(?))"),
+                (creator_account_id,) if conversations is None else (creator_account_id, json.dumps(conversations)),
+            ).fetchone()[0]
+            if newest is not None:
+                now = max(now, datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=newest))
         revision = int(connection.execute(
             "SELECT COALESCE(MAX(deletion_revision),0)+1 FROM deletion_barriers WHERE creator_account_id=?",
             (creator_account_id,),

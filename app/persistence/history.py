@@ -30,6 +30,7 @@ from app.persistence.database import (
 from app.persistence.managed_recovery import migration_backups_dir, remove_set_aside_stores
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner
 from app.persistence.message_observations import observe_message, observe_snapshot
+from app.persistence.deletion_scope import was_deleted
 from app.persistence.retention import RetentionPolicyError, account_kept_days, due_until
 from app.persistence.catchup import CatchupLedger, CatchupEvidenceError
 
@@ -130,6 +131,36 @@ class IngestResult:
 class InvariantViolation(ValueError):
     pass
 
+
+def _conversation_coverage(
+    member: sqlite3.Row | tuple[Any, ...] | None,
+    db, account, chat, *,
+    generation_exists: bool,
+    generation_closed_at: str | None,
+) -> dict[str, Any]:
+    if member is not None and member[0] is not None:
+        earliest = member[1]
+        if (was_deleted(db, account, chat, at=earliest)
+                or (earliest is not None and retention_utc_us(earliest) <= due_until(account_kept_days(db, account), utc_now()))):
+            member = (None, None, member[2])
+    if member is None or member[0] is None:
+        return {
+            "status": "unknown" if not generation_exists else "partial",
+            "boundary": None,
+            "earliest_available_at": None if member is None else member[1],
+            "latest_acquired_at": None if member is None else member[2],
+            "data_as_of": generation_closed_at,
+            "reason_code": "not_observed",
+        }
+    complete = member[2] is not None
+    return {
+        "status": "complete" if complete else "partial",
+        "boundary": "history_start",
+        "earliest_available_at": member[1],
+        "latest_acquired_at": member[2],
+        "data_as_of": generation_closed_at or member[0],
+        "reason_code": None if complete else "head_not_reconciled",
+    }
 
 class HistoryRepository:
     """All acknowledged source effects commit through this repository."""
@@ -428,7 +459,7 @@ class HistoryRepository:
                         ],
                     )
                 elif payload.entity_kind == "message":
-                    connection.executemany(
+                    staged_messages = connection.executemany(
                         """INSERT INTO snapshot_message_records(
                                creator_account_id,agent_installation_id,agent_stream_id,snapshot_id,
                                message_id,chat_id,chunk_index,record_json,is_tombstone,
@@ -449,6 +480,16 @@ class HistoryRepository:
                             for staged in (_staged_message(record),)
                         ],
                     )
+                    if staged_messages.rowcount != len(records) and connection.execute(
+                            "PRAGMA user_version").fetchone()[0] >= 41:
+                        # Covered rows are the only intentional omissions from the receipt.
+                        expected = sum(record["tombstone"] or not was_deleted(
+                            connection, key.creator_account_id, record["message"]["chat_id"],
+                            participant=record["message"]["sender_platform_user_id"],
+                            at=record["message"]["sent_at"], message=record["message"]["message_id"],
+                        ) for record in records)
+                        if staged_messages.rowcount != expected:
+                            raise InvariantViolation("snapshot message was not stored")
                 else:
                     connection.executemany(
                         """INSERT INTO snapshot_coverage_records(
@@ -511,6 +552,9 @@ class HistoryRepository:
                WHERE creator_account_id=? AND chat_id=?""",
             (account_id, chat["chat_id"]),
         ).fetchone()
+        if row is None and was_deleted(connection, account_id, chat["chat_id"],
+                                       participant=chat.get("platform_user_id"), at=chat.get("updated_at")):
+            return False
         incoming_full = chat["record_kind"] == "full"
         should_write = row is None
         if row is not None:
@@ -536,7 +580,7 @@ class HistoryRepository:
             else:
                 return False
         if should_write:
-            connection.execute(
+            stored = connection.execute(
                 """INSERT INTO account_chats(
                        creator_account_id,chat_id,record_kind,platform_user_id,display_name,
                        upstream_updated_at,content_hash,winning_stream_epoch,winning_source_seq,
@@ -552,8 +596,17 @@ class HistoryRepository:
                  chat.get("display_name"), chat.get("updated_at"), content_hash, epoch, source_seq,
                  event_id, now),
             )
+            if not stored.rowcount:
+                raise InvariantViolation("chat was not stored")
             return True
         return False
+
+    def _return_chat(self, connection, account, chat, participant, sent, epoch, seq, event, now):
+        if not was_deleted(connection, account, chat, participant=participant) or not self._merge_chat(
+            connection, account, {"chat_id": chat, "record_kind": "placeholder", "platform_user_id": participant,
+                                  "display_name": None, "updated_at": sent}, epoch, seq, event, now,
+        ):
+            raise InvariantViolation("message references an unknown or deleted chat")
 
     def _merge_message(
         self, connection: sqlite3.Connection, account_id: str, message: dict[str, Any],
@@ -562,11 +615,19 @@ class HistoryRepository:
     ) -> bool:
         if self._tombstoned(connection, account_id, "message", message["message_id"]):
             return False
+        if was_deleted(connection, account_id, message["chat_id"], participant=message["sender_platform_user_id"],
+                       at=message["sent_at"], message=message["message_id"]):
+            return False
         parent = connection.execute(
             "SELECT is_deleted FROM account_chats WHERE creator_account_id=? AND chat_id=?",
             (account_id, message["chat_id"]),
         ).fetchone()
-        if parent is None or parent[0]:
+        if parent is None:
+            person = message["sender_platform_user_id"] if message["direction"] == "inbound" else None
+            self._return_chat(connection, account_id, message["chat_id"], person, message["sent_at"],
+                              epoch, source_seq, event_id, now)
+            self._invalidate_complete_coverage_for_conversation(connection, account_id, message["chat_id"], now)
+        elif parent[0]:
             raise InvariantViolation("message references an unknown or deleted chat")
         clean = dict(message)
         clean.pop("record_kind", None)
@@ -591,7 +652,7 @@ class HistoryRepository:
                 return False
             if row[8] == _json(clean['event_kind']):
                 return False
-        connection.execute(
+        stored = connection.execute(
             """INSERT INTO account_messages(
                    creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,direction,
                    upstream_updated_at,content_hash,winning_stream_epoch,winning_source_seq,
@@ -611,6 +672,8 @@ class HistoryRepository:
              epoch, source_seq, event_id, now,
              _json(clean["event_kind"]) if clean.get("event_kind") is not None else None),
         )
+        if not stored.rowcount:
+            raise InvariantViolation("message was not stored")
         self.catchup.attribute_insert(connection, account_id, check_id, message["sent_at"])
         return True
 
@@ -704,8 +767,8 @@ class HistoryRepository:
         )
         return True
 
-    @staticmethod
     def _merge_staged_snapshot_entities(
+        self,
         connection: sqlite3.Connection,
         key: StreamKey,
         snapshot_id: str,
@@ -862,6 +925,25 @@ class HistoryRepository:
             (account_id, epoch, source_seq, now, *scope),
         )
 
+        missing = connection.execute(
+            """SELECT s.chat_id,max(CASE WHEN s.direction='inbound' THEN s.sender_platform_user_id END),
+                      max(s.sent_at)
+                 FROM snapshot_message_records s
+                 LEFT JOIN entity_tombstones t
+                   ON t.creator_account_id=s.creator_account_id
+                  AND t.entity_kind='message' AND t.entity_id=s.message_id
+                 LEFT JOIN account_chats c
+                   ON c.creator_account_id=s.creator_account_id AND c.chat_id=s.chat_id
+                WHERE s.creator_account_id=? AND s.agent_installation_id=?
+                  AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=0
+                  AND t.entity_id IS NULL AND (c.chat_id IS NULL OR c.is_deleted=1)
+                GROUP BY s.chat_id""",
+            scope,
+        ).fetchall()
+        for chat, participant, sent in missing:
+            self._return_chat(connection, account_id, chat, participant, sent, epoch, source_seq, None, now)
+            connection.execute("INSERT INTO snapshot_changed_chats(chat_id) VALUES (?)", (chat,))
+
         coverage_invalidated = connection.execute(
             """UPDATE coverage_generations
                   SET state='superseded',reason_code='new_conversation_discovered'
@@ -913,22 +995,6 @@ class HistoryRepository:
         if tombstone_parent_conflict is not None or prior_tombstone_conflict is not None:
             raise InvariantViolation("message tombstone conflicts with canonical conversation")
 
-        orphan = connection.execute(
-            """SELECT 1
-                 FROM snapshot_message_records s
-                 LEFT JOIN entity_tombstones t
-                   ON t.creator_account_id=s.creator_account_id
-                  AND t.entity_kind='message' AND t.entity_id=s.message_id
-                 LEFT JOIN account_chats c
-                   ON c.creator_account_id=s.creator_account_id AND c.chat_id=s.chat_id
-                WHERE s.creator_account_id=? AND s.agent_installation_id=?
-                  AND s.agent_stream_id=? AND s.snapshot_id=? AND s.is_tombstone=0
-                  AND t.entity_id IS NULL AND (c.chat_id IS NULL OR c.is_deleted=1)
-                LIMIT 1""",
-            scope,
-        ).fetchone()
-        if orphan is not None:
-            raise InvariantViolation("message references an unknown or deleted chat")
         immutable_conflict = connection.execute(
             """SELECT 1
                  FROM snapshot_message_records s
@@ -964,7 +1030,7 @@ class HistoryRepository:
                         OR (m.is_deleted=0 AND s.event_kind_json IS NOT NULL
                             AND m.event_kind_json IS NOT s.event_kind_json))))""", scope,
         )
-        connection.execute(
+        stored = connection.execute(
             """INSERT INTO account_messages(
                    creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,
                    direction,upstream_updated_at,content_hash,winning_stream_epoch,
@@ -978,6 +1044,11 @@ class HistoryRepository:
                   AND s.agent_stream_id=? AND s.snapshot_id=? AND x.erase=0 AND x.missing=1""",
             (account_id, epoch, source_seq, now, *scope),
         )
+        expected = connection.execute(
+            "SELECT count(*) FROM snapshot_changed_messages WHERE erase=0 AND missing=1"
+        ).fetchone()[0]
+        if stored.rowcount != expected:
+            raise InvariantViolation("snapshot message was not stored")
         connection.execute(
             """UPDATE account_messages AS m
                   SET event_kind_json=s.event_kind_json,content_hash=s.content_hash,
@@ -1368,7 +1439,7 @@ class HistoryRepository:
                 "SELECT 1 FROM account_chats WHERE creator_account_id=? AND chat_id=? AND is_deleted=0",
                 (account_id, conversation_id),
             ).fetchone()
-            if chat is None:
+            if chat is None and not was_deleted(connection, account_id, conversation_id):
                 raise InvariantViolation("inventory member references an unknown conversation")
             connection.execute(
                 """INSERT INTO coverage_members(
@@ -1697,17 +1768,9 @@ class HistoryRepository:
                    WHERE h.creator_account_id=?""",
                 (conversation_id, account_id),
             ).fetchone()
-            if row is None or row[0] is None:
-                return {"status": "unknown" if row is None else "partial", "boundary": None,
-                        "earliest_available_at": None if row is None else row[1],
-                        "latest_acquired_at": None if row is None else row[2],
-                        "data_as_of": None if row is None else row[3],
-                        "reason_code": "not_observed"}
-            complete = row[2] is not None
-            return {"status": "complete" if complete else "partial",
-                    "boundary": "history_start", "earliest_available_at": row[1],
-                    "latest_acquired_at": row[2], "data_as_of": row[3] or row[0],
-                    "reason_code": None if complete else "head_not_reconciled"}
+            return _conversation_coverage(row, connection, account_id, conversation_id,
+                                          generation_exists=row is not None,
+                                          generation_closed_at=row[3] if row else None)
 
     def live_freshness(self, account_id: str, now: datetime | None = None, *, catchup=None) -> dict[str, Any]:
         now = now or utc_now()
@@ -2137,7 +2200,7 @@ class ProjectionRepository:
                     FROM account_heads a JOIN canonical_change_epochs e USING(creator_account_id)
                     JOIN analytics_change_heads h USING(creator_account_id)
                     WHERE a.creator_account_id=?""", (account_id, account_id)).fetchone()
-                return tuple(row) if row else None
+                return (*row, account_kept_days(db, account_id)) if row else None
 
         initial = basis()
 
@@ -2375,6 +2438,11 @@ class ProjectionRepository:
     def _kept_summary(self, connection, account, slot, document, due):
         """Read the summary of a chat as it is without its due messages."""
         item = json.loads(document)
+        # A retained summary can outlive the earliest message between sweeps.
+        coverage = item["coverage"]
+        earliest = coverage["earliest_available_at"]
+        if earliest is not None and retention_utc_us(earliest) <= due.exact:
+            coverage.update(status="partial", boundary=None, earliest_available_at=None, reason_code="not_observed")
         newest = item["last_message_at"]
         if newest is not None and retention_utc_us(newest) <= due.exact:
             kept, _ = self._kept_messages(connection, (account, slot, item["conversation_id"]), None, 1, due)
@@ -2397,32 +2465,6 @@ class ProjectionRepository:
             "projected_revision": int(row[1]),
             "read_revision": int(row[2]),
             "generated_at": row[3],
-        }
-
-    @staticmethod
-    def _conversation_coverage(
-        member: sqlite3.Row | tuple[Any, ...] | None,
-        *,
-        generation_exists: bool,
-        generation_closed_at: str | None,
-    ) -> dict[str, Any]:
-        if member is None or member[0] is None:
-            return {
-                "status": "unknown" if not generation_exists else "partial",
-                "boundary": None,
-                "earliest_available_at": None if member is None else member[1],
-                "latest_acquired_at": None if member is None else member[2],
-                "data_as_of": generation_closed_at,
-                "reason_code": "not_observed",
-            }
-        complete = member[2] is not None
-        return {
-            "status": "complete" if complete else "partial",
-            "boundary": "history_start",
-            "earliest_available_at": member[1],
-            "latest_acquired_at": member[2],
-            "data_as_of": generation_closed_at or member[0],
-            "reason_code": None if complete else "head_not_reconciled",
         }
 
     @staticmethod
@@ -2643,8 +2685,8 @@ class ProjectionRepository:
                     "direction": latest[3],
                     "sentiment": latest[4],
                 },
-                "coverage": self._conversation_coverage(
-                    members.get(conversation_id),
+                "coverage": _conversation_coverage(
+                    members.get(conversation_id), canonical_connection, account_id, conversation_id,
                     generation_exists=active_generation is not None,
                     generation_closed_at=generation_closed_at,
                 ),

@@ -1,0 +1,64 @@
+"""One indexed predicate for creator deletions, also embedded in migration 0041."""
+
+from datetime import datetime, timezone
+
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def retention_utc_us(timestamp: str) -> int:
+    """Preserve the exact instant, including offsets and fractional seconds."""
+    delta = datetime.fromisoformat(timestamp) - _UTC_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def sent_before_deletion(sent: str | None, deleted: str) -> bool:
+    return sent is None or retention_utc_us(sent) <= retention_utc_us(deleted)
+
+
+def covered(row: str, *, message: bool, staged=False, whole_chat=False) -> str:
+    """Each scope must seek by account and key, even with many expiry marks."""
+    moment = f"{row}.sent_at" if message else f"{row}.upstream_updated_at"
+    if not staged:
+        moment = (f"CASE WHEN {row}.lifecycle_origin='creator_import' THEN {row}.lifecycle_started_at "
+                  f"ELSE {moment} END")
+    person = f"{row}.sender_platform_user_id" if message else f"{row}.platform_user_id"
+    account = f"{row}.creator_account_id"
+    clauses = []
+    if message and not whole_chat:
+        # Only a deliberate new import can outlive a single-message mark.
+        extra = "" if staged else (f" AND ({row}.lifecycle_origin='ordinary' OR "
+                                   f"sent_before_deletion({row}.lifecycle_started_at,b.deleted_at))")
+        clauses.append(f"""EXISTS (SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
+        AND b.scope_kind='message' AND b.scope_key={row}.message_id{extra})""")
+    scopes = [("conversation", f"{row}.chat_id")]
+    if not whole_chat:
+        scopes.extend([("account", "'*'"), ("participant", person)])
+    for kind, key in scopes:
+        clauses.append(f"""EXISTS (SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
+        AND b.scope_kind='{kind}' AND b.scope_key={key} AND sent_before_deletion({moment},b.deleted_at))""")
+    clauses.append(f"""EXISTS (SELECT 1 FROM participant_deletion_chat_scopes p
+        WHERE p.creator_account_id={account} AND p.chat_id={row}.chat_id AND sent_before_deletion({moment},p.deleted_at))""")
+    return "(" + "\n    OR ".join(clauses) + ")"
+
+
+def insert_guard(*, message: bool, staged: bool) -> str:
+    terms = ["NEW.is_tombstone IS NOT 1"] if staged else ["NEW.lifecycle_origin='ordinary'"]
+    if not message:
+        # A chat list can add a name to a placeholder created by a newer message.
+        terms.append("""NOT EXISTS (SELECT 1 FROM account_chats c
+    WHERE c.creator_account_id=NEW.creator_account_id AND c.chat_id=NEW.chat_id)""")
+    terms.append(covered("NEW", message=message, staged=True))
+    return " AND ".join(terms)
+
+
+_MESSAGE = covered("item", message=True, staged=True)
+_CHAT = covered("item", message=False, staged=True)
+
+
+def was_deleted(db, account, chat, *, participant=None, at=None, message=None):
+    """Missing times test whether this scope was ever deleted."""
+    predicate = _MESSAGE if message is not None else _CHAT
+    return bool(db.execute(f"""SELECT {predicate} FROM (
+        SELECT ?1 creator_account_id,?2 chat_id,?3 platform_user_id,?3 sender_platform_user_id,
+               ?4 upstream_updated_at,?4 sent_at,?5 message_id) item""",
+        (account, chat, participant, at, message)).fetchone()[0])

@@ -319,6 +319,17 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 
 ### 2.4 Bounded snapshot ingestion lifecycle
 
+#### Entry D01: Creator deletion and later delivery
+- **Classification:** `normative behavior`
+- **Stimulus:** A creator removes an account's messages, a conversation, a participant or an individual message.
+- **Precondition:** The caller holds deletion authority for the account.
+- **Expected disposition:** Removal is durable. Ordinary delivery of covered content is acknowledged without storing it. A later message is stored even if its parent must be recreated.
+- **Expected state mutation:** Record the latest of the request time, prior cutoff and newest ordinary send time in scope. For a single message retain the identifier permanently. Remove the affected rows and queue erasure. A later message can create a nameless chat, with the sender as participant for incoming messages.
+- **Expected non-mutation:** Earlier content stays absent. A missing timestamp cannot establish later delivery. A returned chat cannot claim a history boundary that deletion or expiry removed.
+- **Retryability:** Replayed and staged messages use the same cutoff. An unexpected ignored insert fails the transaction.
+- **Persistent/restart expectation:** Migration 0041 resets receipts for streams with broad deletions. A first upload can resume if it depends on no old receipt and every received message is accounted for and admissible. Restore reconciles the greatest cutoff with current deletion authority.
+- **Protected invariant:** A reader with an older snapshot cannot publish an erased inbox page. The last reader releases the log for cleanup.
+
 #### Entry N01: Valid snapshot begin frame
 - **Classification:** `normative behavior`
 - **Stimulus:** `ingest.snapshot` with `frame_kind == "begin"`, `through_seq >= checkpoint`, expected record counts, `chunk_count >= 0`.
@@ -379,7 +390,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.snapshot` chunk with `chunk_index == upload.next_chunk_index`, valid `entity_kind` ordering (chat -> message -> coverage_evidence), records count 1..100.
 - **Precondition:** Upload in `staging` state; `chunk_index < upload.chunk_count`.
 - **Expected disposition:** `accepted` with `next_expected_chunk_index = chunk_index + 1`.
-- **Expected state mutation:** Row inserted in `snapshot_chunks`; records inserted into `snapshot_chat_records`, `snapshot_message_records`, or `snapshot_coverage_records`; `snapshot_uploads.next_chunk_index` incremented; received counts updated.
+- **Expected state mutation:** Row inserted in `snapshot_chunks`; only uncovered content, removal markers and coverage evidence enter the staging tables; `snapshot_uploads.next_chunk_index` incremented; received counts updated.
 - **Expected non-mutation:** Checkpoint does NOT advance; canonical entity tables (`account_chats`, `account_messages`) NOT mutated.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Staged chunk rows persist across restart.
