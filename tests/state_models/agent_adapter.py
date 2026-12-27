@@ -94,7 +94,7 @@ class AgentHarness:
         for frame in transport.get("frames", []):
             for opaque in ("connection_id", "fencing_token", "creator_account_id", "agent_installation_id", "agent_stream_id"):
                 frame["payload"].pop(opaque, None)
-        for name, key in (("outbox", "source_seq"), ("chats", "chat_id"), ("messages", "message_id"), ("coverage", "evidence_key"), ("manifests", "snapshot_id"), ("chunks", "chunk_index"), ("overrides", "key")):
+        for name, key in (("outbox", "source_seq"), ("chats", "chat_id"), ("messages", "message_id"), ("coverage", "evidence_key"), ("manifests", "snapshot_id"), ("chunks", "chunk_index"), ("confirmed_chats", "chat_id")):
             value[name].sort(key=lambda item: item[key])
         for chunk in value["chunks"]:
             chunk["records"].sort(key=lambda item: json.dumps(item, sort_keys=True))

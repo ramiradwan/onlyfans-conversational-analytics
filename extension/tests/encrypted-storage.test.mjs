@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { INGESTION_STORES } from '../transport/durable-outbox.mts';
+import { mergeMessage } from '../transport/entity-merge.mts';
+import { DurableIngestOutbox } from '../transport/read-only-durable-outbox.mts';
 import { createIndexedDbIngestionStorage } from '../transport/indexeddb-ingestion-storage.mts';
 import { createReadOnlyIndexedDbIngestionStorage } from '../transport/read-only-indexeddb-ingestion-storage.mts';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
@@ -10,7 +12,7 @@ const KEY_A = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 const KEY_B = 'ERERERERERERERERERERERERERERERERERERERERERE=';
 
 function serializedRecords(indexedDb, databaseName) {
-  return JSON.stringify([...indexedDb.databases.get(databaseName).stores].map(
+  return JSON.stringify([...indexedDb.databaseStates.get(databaseName).stores].map(
     ([storeName, store]) => [storeName, [...store.records]],
   ));
 }
@@ -41,7 +43,7 @@ for (const [name, factory] of [
     const wrongRoot = factory(indexedDb, { ...options, encryptionKey: KEY_B });
     await assert.rejects(wrongRoot.runTransaction('readonly', [INGESTION_STORES.chats], tx => tx.get(INGESTION_STORES.chats, record.chat_id)),
       /encryption key does not match/);
-    for (const name of indexedDb.databases.keys()) assert.doesNotMatch(name, /shared-creator|installation-one|installation-two/);
+    for (const name of indexedDb.databaseStates.keys()) assert.doesNotMatch(name, /shared-creator|installation-one|installation-two/);
   });
 
   test(`${name} encrypts values and private lookup keys while preserving indexed reads`, async () => {
@@ -57,19 +59,24 @@ for (const [name, factory] of [
       message_id: 'private-message-1',
       chat_id: chat.chat_id,
       text: 'plaintext must never survive in IndexedDB',
+      sender_platform_user_id: chat.platform_user_id,
+      direction: 'inbound',
+      sent_at: '2026-07-18T10:01:00Z',
     };
     const credential = {
       key: 'signer-state',
       creator_account_id: 'private-creator-account',
       state: { token: 'private-auth-ticket' },
     };
-    await storage.runTransaction(
+    const receipt = await storage.runTransaction(
       'readwrite',
       [INGESTION_STORES.chats, INGESTION_STORES.messages, INGESTION_STORES.credentials],
       async (tx) => {
         await tx.put(INGESTION_STORES.chats, chat);
-        await tx.put(INGESTION_STORES.messages, message);
+        const row = { ...(await mergeMessage(null, message, tx)).value, last_source_seq: 2, last_origin: 'passive' };
+        await tx.put(INGESTION_STORES.messages, row);
         await tx.put(INGESTION_STORES.credentials, credential);
+        return row;
       },
     );
 
@@ -81,6 +88,8 @@ for (const [name, factory] of [
       chat.platform_user_id,
       message.message_id,
       message.text,
+      receipt.immutable_mac,
+      receipt.wording_mac,
       credential.creator_account_id,
       credential.state.token,
       credential.key,
@@ -96,10 +105,82 @@ for (const [name, factory] of [
           await tx.getAllKeysFromIndex(INGESTION_STORES.messages, 'chat_id', chat.chat_id),
           [message.message_id],
         );
-        assert.deepEqual(await tx.get(INGESTION_STORES.messages, message.message_id), message);
+        assert.deepEqual(await tx.get(INGESTION_STORES.messages, message.message_id), receipt);
         assert.deepEqual(await tx.get(INGESTION_STORES.credentials, credential.key), credential);
       },
     );
+  });
+
+  test(`${name} scopes comparison to the transaction, field, message and partition`, async () => {
+    const indexedDb = new FakeIndexedDb();
+    const storage = databaseName => factory(indexedDb, { databaseName, encryptionKey: KEY_A });
+    const check = (tx, id = 'id', field = 'wording') => tx.messageComparison(id, field, 'marker');
+    let closed;
+    const mac = await storage('one').runTransaction('readwrite', ['messages'], async tx => {
+      closed = tx;
+      const mac = await check(tx);
+      assert.notEqual(await check(tx, 'id', 'event_kind'), mac);
+      assert.notEqual(await check(tx, 'id', 'immutable'), mac);
+      assert.notEqual(await check(tx, 'other'), mac);
+      assert.notEqual(await tx.messageComparison('id', 'wording', '\ud800'),
+        await tx.messageComparison('id', 'wording', '\ufffd'));
+      return mac;
+    });
+    await assert.rejects(check(closed), /active message transaction/);
+    await assert.rejects(storage('one').runTransaction('readonly', ['chats'], check), /active message transaction/);
+    assert.equal(await storage('one').runTransaction('readonly', ['messages'], check), mac);
+    assert.notEqual(await storage('two').runTransaction('readwrite', ['messages'], check), mac);
+  });
+
+  test(`${name} keeps wording and raw kind only in pending events and recognizes repeats after restart`, async () => {
+    const indexedDb = new FakeIndexedDb();
+    const storage = () => factory(indexedDb, { databaseName: 'message-receipts', encryptionKey: KEY_A });
+    const first = new DurableIngestOutbox({ storage: storage(), creatorAccountId: 'owner' });
+    const message = {
+      message_id: 'message', chat_id: 'chat', sender_platform_user_id: 'sender',
+      direction: 'inbound', sent_at: '2026-07-18T10:01:00Z',
+      event_kind: { context: { account_id: 'owner', conversation_id: 'chat' }, extra: 'kind-marker' },
+    };
+    const change = text => ({ type: 'message.upsert', message: { ...message, text } });
+    const A = 'body-marker-A';
+    const B = 'body-marker-B';
+    await first.enqueue({ type: 'chat.upsert', chat: {
+      chat_id: message.chat_id, record_kind: 'placeholder', platform_user_id: null, display_name: null, updated_at: null,
+    } });
+    await first.acknowledge(1);
+    for (const text of [A, B, B, A]) await first.enqueue(change(text));
+    assert.deepEqual((await first.entries()).map(item => item.change.message.text), [A, B, A]);
+    const readStores = async () => {
+      const names = [...indexedDb.databaseStates.get('message-receipts').stores.keys()].filter(k => !k.startsWith('__'));
+      return storage().runTransaction('readonly', names, async tx => {
+        const stores = {};
+        for (const name of names) stores[name] = await tx.getAll(name);
+        return stores;
+      });
+    };
+    const { outbox, ...others } = await readStores();
+    assert.equal(outbox.length, 3);
+    assert.doesNotMatch(JSON.stringify(others), /body-marker|kind-marker/);
+    await first.acknowledge(3);
+    assert.deepEqual((await first.entries()).map(item => item.change), [change(A)]);
+    await first.acknowledge(4);
+    const restarted = new DurableIngestOutbox({ storage: storage(), creatorAccountId: 'owner' });
+    assert.equal(await restarted.enqueue(change(A)), null);
+    await restarted.prepareSnapshot();
+    const all = await readStores();
+    assert.doesNotMatch(JSON.stringify(all), /body-marker|kind-marker/);
+    assert.equal(all.snapshot_chunks.length, 1);
+    assert.equal(all.snapshot_chunks[0].entity_kind, 'chat');
+    assert.deepEqual(all.outbox, []);
+    assert.equal(all.messages.length, 1);
+    const [receipt] = all.messages;
+    assert.deepEqual(Object.keys(receipt).sort(), [
+      'chat_id', 'event_kind_mac', 'immutable_mac', 'last_origin', 'last_source_seq', 'message_id', 'wording_mac',
+    ]);
+    for (const extra of [{ text: A }, { event_kind: message.event_kind }, { observation: { extra: B } }, { extra: A }]) {
+      await assert.rejects(storage().runTransaction('readwrite', ['messages'],
+        tx => tx.put('messages', { ...receipt, ...extra })), /Invalid stored message receipt/);
+    }
   });
 }
 
@@ -114,12 +195,12 @@ test('encrypted records use fresh nonces and fail closed on wrong keys or tamper
   await storage.runTransaction('readwrite', [INGESTION_STORES.chats], (tx) => (
     tx.put(INGESTION_STORES.chats, record)
   ));
-  const initialRecords = indexedDb.databases.get(databaseName).stores.get(INGESTION_STORES.chats).records;
+  const initialRecords = indexedDb.databaseStates.get(databaseName).stores.get(INGESTION_STORES.chats).records;
   const [rawKey, firstEnvelope] = [...initialRecords.entries()][0];
   await storage.runTransaction('readwrite', [INGESTION_STORES.chats], (tx) => (
     tx.put(INGESTION_STORES.chats, record)
   ));
-  const records = indexedDb.databases.get(databaseName).stores.get(INGESTION_STORES.chats).records;
+  const records = indexedDb.databaseStates.get(databaseName).stores.get(INGESTION_STORES.chats).records;
   const secondEnvelope = records.get(rawKey);
   assert.notEqual(firstEnvelope.__ofca_nonce, secondEnvelope.__ofca_nonce);
   assert.notEqual(firstEnvelope.__ofca_ciphertext, secondEnvelope.__ofca_ciphertext);

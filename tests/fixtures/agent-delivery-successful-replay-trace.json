@@ -13,6 +13,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -48,7 +49,6 @@
           "source_seq": 1
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -97,6 +97,7 @@
           }
         ],
         "chunks": [],
+        "confirmed_chats": [],
         "coverage": [],
         "identity": {
           "account_epoch": 1,
@@ -132,7 +133,6 @@
             "source_seq": 1
           }
         ],
-        "overrides": [],
         "transport": {
           "connected": false,
           "fence": null,
@@ -177,6 +177,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -212,7 +213,6 @@
           "source_seq": 1
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -235,6 +235,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -270,7 +271,6 @@
           "source_seq": 1
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -318,6 +318,7 @@
           }
         ],
         "chunks": [],
+        "confirmed_chats": [],
         "coverage": [],
         "identity": {
           "account_epoch": 1,
@@ -353,7 +354,6 @@
             "source_seq": 1
           }
         ],
-        "overrides": [],
         "transport": {
           "connected": false,
           "fence": null,
@@ -384,6 +384,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -404,13 +405,12 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [
@@ -446,7 +446,6 @@
           "source_seq": 2
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -469,6 +468,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -504,7 +504,6 @@
           "source_seq": 1
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -565,6 +564,7 @@
           }
         ],
         "chunks": [],
+        "confirmed_chats": [],
         "coverage": [],
         "identity": {
           "account_epoch": 1,
@@ -585,13 +585,12 @@
         "messages": [
           {
             "chat_id": "chat-1",
-            "direction": "inbound",
+            "event_kind_mac": null,
+            "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
             "last_origin": "passive",
             "last_source_seq": 2,
             "message_id": "message-1",
-            "sender_platform_user_id": "fan-1",
-            "sent_at": "2026-01-01T00:01:01Z",
-            "text": "hi 1"
+            "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
           }
         ],
         "outbox": [
@@ -627,7 +626,6 @@
             "source_seq": 2
           }
         ],
-        "overrides": [],
         "transport": {
           "connected": false,
           "fence": null,
@@ -693,6 +691,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -713,13 +712,12 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [
@@ -755,7 +753,6 @@
           "source_seq": 2
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": true,
         "connection_id": "60000000-0000-4000-8000-000000000004",
@@ -829,6 +826,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -849,13 +847,12 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [
@@ -891,7 +888,6 @@
           "source_seq": 2
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -932,6 +928,7 @@
           }
         ],
         "chunks": [],
+        "confirmed_chats": [],
         "coverage": [],
         "identity": {
           "account_epoch": 1,
@@ -952,13 +949,12 @@
         "messages": [
           {
             "chat_id": "chat-1",
-            "direction": "inbound",
+            "event_kind_mac": null,
+            "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
             "last_origin": "passive",
             "last_source_seq": 2,
             "message_id": "message-1",
-            "sender_platform_user_id": "fan-1",
-            "sent_at": "2026-01-01T00:01:01Z",
-            "text": "hi 1"
+            "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
           }
         ],
         "outbox": [
@@ -994,7 +990,6 @@
             "source_seq": 2
           }
         ],
-        "overrides": [],
         "transport": {
           "connected": true,
           "fence": "fence-a",
@@ -1086,6 +1081,15 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [
+        {
+          "chat_id": "chat-1",
+          "display_name": "Fan 1",
+          "platform_user_id": "fan-1",
+          "record_kind": "full",
+          "updated_at": "2026-01-01T00:00:01Z"
+        }
+      ],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -1106,17 +1110,15 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [],
-      "overrides": [],
       "transport": {
         "connected": true,
         "connection_id": "60000000-0000-4000-8000-000000000004",
@@ -1190,6 +1192,7 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -1210,13 +1213,12 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [
@@ -1252,7 +1254,6 @@
           "source_seq": 2
         }
       ],
-      "overrides": [],
       "transport": {
         "connected": true,
         "connection_id": "60000000-0000-4000-8000-000000000004",
@@ -1342,6 +1343,15 @@
           }
         ],
         "chunks": [],
+        "confirmed_chats": [
+          {
+            "chat_id": "chat-1",
+            "display_name": "Fan 1",
+            "platform_user_id": "fan-1",
+            "record_kind": "full",
+            "updated_at": "2026-01-01T00:00:01Z"
+          }
+        ],
         "coverage": [],
         "identity": {
           "account_epoch": 1,
@@ -1362,17 +1372,15 @@
         "messages": [
           {
             "chat_id": "chat-1",
-            "direction": "inbound",
+            "event_kind_mac": null,
+            "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
             "last_origin": "passive",
             "last_source_seq": 2,
             "message_id": "message-1",
-            "sender_platform_user_id": "fan-1",
-            "sent_at": "2026-01-01T00:01:01Z",
-            "text": "hi 1"
+            "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
           }
         ],
         "outbox": [],
-        "overrides": [],
         "transport": {
           "connected": true,
           "fence": "fence-a",
@@ -1409,6 +1417,15 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [
+        {
+          "chat_id": "chat-1",
+          "display_name": "Fan 1",
+          "platform_user_id": "fan-1",
+          "record_kind": "full",
+          "updated_at": "2026-01-01T00:00:01Z"
+        }
+      ],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -1429,17 +1446,15 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -1463,6 +1478,15 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [
+        {
+          "chat_id": "chat-1",
+          "display_name": "Fan 1",
+          "platform_user_id": "fan-1",
+          "record_kind": "full",
+          "updated_at": "2026-01-01T00:00:01Z"
+        }
+      ],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -1483,17 +1507,15 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [],
-      "overrides": [],
       "transport": {
         "connected": true,
         "connection_id": "60000000-0000-4000-8000-000000000004",
@@ -1580,6 +1602,15 @@
           }
         ],
         "chunks": [],
+        "confirmed_chats": [
+          {
+            "chat_id": "chat-1",
+            "display_name": "Fan 1",
+            "platform_user_id": "fan-1",
+            "record_kind": "full",
+            "updated_at": "2026-01-01T00:00:01Z"
+          }
+        ],
         "coverage": [],
         "identity": {
           "account_epoch": 1,
@@ -1600,17 +1631,15 @@
         "messages": [
           {
             "chat_id": "chat-1",
-            "direction": "inbound",
+            "event_kind_mac": null,
+            "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
             "last_origin": "passive",
             "last_source_seq": 2,
             "message_id": "message-1",
-            "sender_platform_user_id": "fan-1",
-            "sent_at": "2026-01-01T00:01:01Z",
-            "text": "hi 1"
+            "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
           }
         ],
         "outbox": [],
-        "overrides": [],
         "transport": {
           "connected": false,
           "fence": null,
@@ -1655,6 +1684,15 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [
+        {
+          "chat_id": "chat-1",
+          "display_name": "Fan 1",
+          "platform_user_id": "fan-1",
+          "record_kind": "full",
+          "updated_at": "2026-01-01T00:00:01Z"
+        }
+      ],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -1675,17 +1713,15 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [],
-      "overrides": [],
       "transport": {
         "connected": true,
         "connection_id": "60000000-0000-4000-8000-000000000009",
@@ -1708,6 +1744,15 @@
         }
       ],
       "chunks": [],
+      "confirmed_chats": [
+        {
+          "chat_id": "chat-1",
+          "display_name": "Fan 1",
+          "platform_user_id": "fan-1",
+          "record_kind": "full",
+          "updated_at": "2026-01-01T00:00:01Z"
+        }
+      ],
       "coverage": [],
       "identity": {
         "account_epoch": 1,
@@ -1728,17 +1773,15 @@
       "messages": [
         {
           "chat_id": "chat-1",
-          "direction": "inbound",
+          "event_kind_mac": null,
+          "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
           "last_origin": "passive",
           "last_source_seq": 2,
           "message_id": "message-1",
-          "sender_platform_user_id": "fan-1",
-          "sent_at": "2026-01-01T00:01:01Z",
-          "text": "hi 1"
+          "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
         }
       ],
       "outbox": [],
-      "overrides": [],
       "transport": {
         "connected": false,
         "connection_id": null,
@@ -1780,6 +1823,15 @@
           }
         ],
         "chunks": [],
+        "confirmed_chats": [
+          {
+            "chat_id": "chat-1",
+            "display_name": "Fan 1",
+            "platform_user_id": "fan-1",
+            "record_kind": "full",
+            "updated_at": "2026-01-01T00:00:01Z"
+          }
+        ],
         "coverage": [],
         "identity": {
           "account_epoch": 1,
@@ -1800,17 +1852,15 @@
         "messages": [
           {
             "chat_id": "chat-1",
-            "direction": "inbound",
+            "event_kind_mac": null,
+            "immutable_mac": "sczgZqFkRru9Liu8zQ/jstunQ9jI0X/THtlBJ7HyfXI=",
             "last_origin": "passive",
             "last_source_seq": 2,
             "message_id": "message-1",
-            "sender_platform_user_id": "fan-1",
-            "sent_at": "2026-01-01T00:01:01Z",
-            "text": "hi 1"
+            "wording_mac": "DXj8kSFN5lOjCj4pZ7yXs6rBft0VJJAq739YgkRWrFc="
           }
         ],
         "outbox": [],
-        "overrides": [],
         "transport": {
           "connected": true,
           "fence": "fence-b",

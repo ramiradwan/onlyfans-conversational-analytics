@@ -537,6 +537,9 @@ export class HistoryAcquisitionCoordinator {
         if (!await this.#parameterReady(bootstrap, authorization, signal)) return { status: 'dependency_wait', pages: 0 };
       }
       try {
+        if (!await this.allowance.reserve('identity', authorization.policy.pages_per_wake)) {
+          return { status: 'deferred', pages: 0 };
+        }
         openInventory = await this.#startGeneration(authorization, signal, attempt);
         this.bootstrapFailure = null;
       } catch (error) {
@@ -756,7 +759,6 @@ export class HistoryAcquisitionCoordinator {
     const expected = this.#authorization();
     if (expected === null) throw new Error('History acquisition is not authorized');
     this.#assertActive(signal, expected);
-    await this.allowance.reserve('identity', policy.pages_per_wake);
     const identity = await this.#readSigner({
       operation: 'identity',
       parameters: {},

@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto';
 import { INGESTION_STORES } from '../transport/durable-outbox.mts';
 
 const clone = (value) => structuredClone(value);
@@ -14,7 +15,8 @@ const PRIMARY_KEYS = Object.freeze({
   [INGESTION_STORES.deliveryReceipts]: 'delivery_id',
   [INGESTION_STORES.snapshotManifests]: 'snapshot_id',
   [INGESTION_STORES.snapshotChunks]: 'key',
-  [INGESTION_STORES.snapshotOverrides]: 'key',
+  [INGESTION_STORES.confirmedChats]: 'chat_id',
+  [INGESTION_STORES.recoveryGaps]: 'chat_id',
   [INGESTION_STORES.credentials]: 'key',
 });
 
@@ -25,6 +27,8 @@ function compareKeys(left, right) {
 }
 
 export class InMemoryIngestionStorage {
+  #comparisonKey = randomBytes(32);
+
   constructor(log = []) {
     this.log = log;
     this.transactions = [];
@@ -101,6 +105,10 @@ export class InMemoryIngestionStorage {
     };
 
     const handle = Object.freeze({
+      messageComparison: async (id, field, value) => {
+        store(INGESTION_STORES.messages);
+        return createHmac('sha256', this.#comparisonKey).update(JSON.stringify([id, field, value])).digest('base64');
+      },
       get(storeName, key) {
         const value = store(storeName).get(key);
         return value === undefined ? undefined : clone(value);

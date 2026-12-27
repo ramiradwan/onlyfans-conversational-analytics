@@ -6,9 +6,15 @@ the implementation under qualification.
 """
 from __future__ import annotations
 
+import base64
+import hmac
+import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
 # A session can have at most four unacknowledged deltas on the wire.
@@ -123,6 +129,34 @@ def decide_message_update(existing: dict[str, Any] | None, incoming: dict[str, A
     raise ModelError(f"Message {message_id} has conflicting immutable material")
 
 
+# Independent known-answer comparison for the harness's synthetic partition.
+_COMPARISON_KEY = HKDF(
+    algorithm=hashes.SHA256(), length=32, salt=b"ofca-extension-indexeddb-hkdf-v1",
+    info=b"ofca-extension-indexeddb-message-comparison-v1\x00qualification",
+).derive(bytes(32))
+
+
+def receipt(message: dict[str, Any]) -> dict[str, Any]:
+    if message.get("tombstone"):
+        return clone(message)
+    material = canonical(message)
+    text = material.pop("text")
+    kind = material.pop("event_kind", None)
+    observation = material.pop("observation", None)
+
+    def comparison(field: str, value: Any) -> str:
+        data = json.dumps([message["message_id"], field, value], ensure_ascii=False, separators=(",", ":"))
+        return base64.b64encode(hmac.digest(_COMPARISON_KEY, data.encode(), "sha256")).decode()
+
+    return {
+        **{key: message[key] for key in ("message_id", "chat_id", "last_source_seq", "last_origin", "evidence_since_seq") if key in message},
+        "immutable_mac": comparison("immutable", material),
+        "wording_mac": comparison("wording", text),
+        "event_kind_mac": comparison("event_kind", kind) if kind is not None else None,
+        **({"observation": observation} if observation is not None else {}),
+    }
+
+
 @dataclass
 class AgentDeliveryModel:
     agent_stream_id: str = "70000000-0000-4000-8000-000000000001"
@@ -136,20 +170,13 @@ class AgentDeliveryModel:
     pending_snapshot: dict[str, Any] | None = None
     manifests: dict[str, dict[str, Any]] = field(default_factory=dict)
     chunks: list[dict[str, Any]] = field(default_factory=list)
-    overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    confirmed_chats: dict[str, dict[str, Any]] = field(default_factory=dict)
     connected: bool = False
     fence: str | None = None
     sync_required: bool = False
     replay: list[int] = field(default_factory=list)
     # This declarative plan is independent of the storage cursor.
     snapshot_kinds_remaining: list[str] = field(default_factory=list)
-
-    def _preserve_override(self, kind: str, entity_id: str, previous: dict[str, Any] | None) -> None:
-        if self.pending_snapshot is None or self.pending_snapshot["state"] != "building" or previous is None or previous["last_source_seq"] > self.pending_snapshot["through_seq"]:
-            return
-        key = f"{kind}:{entity_id}"
-        if key not in self.overrides:
-            self.overrides[key] = {"key": key, "snapshot_id": self.pending_snapshot["snapshot_id"], "kind": kind, "entity_id": entity_id, "envelope": clone(previous)}
 
     def capture(self, change: dict[str, Any], event_id: str, origin: str = "passive") -> dict[str, Any] | None:
         kind, candidate = change.get("type"), self.last_source_seq + 1
@@ -162,28 +189,28 @@ class AgentDeliveryModel:
                     return None
                 if evidence["type"] != "conversation.head_reconciled":
                     raise ModelError(f"Coverage evidence {key} was reused with conflicting material")
-                self._preserve_override("coverage_evidence", key, old)
-            # Replacing a head leaves the ordering of snapshot records intact.
             self.coverage[key] = {
                 "evidence_key": key,
                 "evidence": clone(evidence),
-                "last_source_seq": old["last_source_seq"] if old else candidate,
+                "last_source_seq": candidate,
                 "last_origin": origin,
             }
         else:
             if kind == "chat.upsert":
-                name, store, entity_id, value, merger = "chat", self.chats, change["chat"]["chat_id"], change["chat"], decide_chat_update
+                store, entity_id, value, merger = self.chats, change["chat"]["chat_id"], change["chat"], decide_chat_update
             elif kind == "chat.delete":
-                name, store, entity_id, value, merger = "chat", self.chats, change["chat_id"], {"chat_id": change["chat_id"], "tombstone": True}, decide_chat_update
+                store, entity_id, value, merger = self.chats, change["chat_id"], {"chat_id": change["chat_id"], "tombstone": True}, decide_chat_update
             elif kind == "message.upsert":
-                name, store, entity_id, value, merger = "message", self.messages, change["message"]["message_id"], change["message"], decide_message_update
+                store, entity_id, value, merger = self.messages, change["message"]["message_id"], change["message"], decide_message_update
             elif kind == "message.delete":
-                name, store, entity_id, value, merger = "message", self.messages, change["message_id"], {"message_id": change["message_id"], "chat_id": change["chat_id"], "tombstone": True}, decide_message_update
+                store, entity_id, value, merger = self.messages, change["message_id"], {"message_id": change["message_id"], "chat_id": change["chat_id"], "tombstone": True}, decide_message_update
             else:
                 raise ModelError(f"Unsupported change {kind}")
-            action, merged = merger(store.get(entity_id), value)
+            previous = store.get(entity_id)
+            action, merged = merger(previous, value)
             if action == "noop": return None
-            self._preserve_override(name, entity_id, store.get(entity_id))
+            if kind == "message.upsert" and previous and previous.get("text") == merged["text"]:
+                merged = {**merged, "evidence_since_seq": previous.get("evidence_since_seq", previous["last_source_seq"])}
             store[entity_id] = {**clone(merged), "last_source_seq": candidate, "last_origin": origin}
         item = {"event_id": event_id, "source_seq": candidate, "acquisition_origin": origin, "change": clone(change)}
         self.outbox.append(item); self.last_source_seq = candidate
@@ -206,29 +233,30 @@ class AgentDeliveryModel:
             self.pending_snapshot["next_expected_chunk_index"] = snapshot_progress["next_expected_chunk_index"]
             if snapshot_progress.get("committed"):
                 manifest = self.manifests.get(snapshot_id)
-                if manifest is None or manifest["state"] != "ready" or committed_source_seq < manifest["through_seq"]: raise ModelError("Snapshot commit acknowledgement does not cover manifest")
+                if manifest is None or manifest["state"] != "ready" or committed_source_seq != manifest["through_seq"]: raise ModelError("Snapshot commit acknowledgement does not cover manifest")
                 self.chunks = [chunk for chunk in self.chunks if chunk["snapshot_id"] != snapshot_id]
-                self.manifests.pop(snapshot_id, None); self.overrides.clear(); self.pending_snapshot = None; self.sync_required = False; snapshot_acknowledged = True
+                self.manifests.pop(snapshot_id, None); self.pending_snapshot = None; self.sync_required = False; snapshot_acknowledged = True
         checkpoint = max(self.acknowledged_source_seq, committed_source_seq)
         if snapshot_progress is None or snapshot_progress.get("committed"):
+            for item in self.outbox:
+                if item["source_seq"] > checkpoint:
+                    break
+                change = item["change"]
+                if change["type"] == "chat.upsert":
+                    self.confirmed_chats[change["chat"]["chat_id"]] = clone(change["chat"])
+                elif change["type"] == "chat.delete":
+                    self.confirmed_chats[change["chat_id"]] = {"chat_id": change["chat_id"], "tombstone": True}
             self.outbox = [item for item in self.outbox if item["source_seq"] > checkpoint]; self.acknowledged_source_seq = checkpoint
             self._fill_delta_window(checkpoint)
         return {"snapshotAcknowledged": snapshot_acknowledged, "committedSourceSeq": self.acknowledged_source_seq}
 
     def create_snapshot(self, snapshot_id: str) -> dict[str, Any]:
         if self.pending_snapshot is not None: return clone(self.manifests[self.pending_snapshot["snapshot_id"]])
-        manifest = {"snapshot_id": snapshot_id, "through_seq": self.last_source_seq, "state": "building", "chunk_count": None, "record_counts": {"chats": 0, "messages": 0, "coverage_evidence": 0}}
-        self.chunks.clear(); self.overrides.clear(); self.manifests[snapshot_id] = manifest
-        self.pending_snapshot = {"snapshot_id": snapshot_id, "through_seq": self.last_source_seq, "state": "building", "next_expected_chunk_index": 0}
-        self.snapshot_kinds_remaining = ["chat", "message", "coverage_evidence"]
+        manifest = {"snapshot_id": snapshot_id, "through_seq": self.acknowledged_source_seq, "state": "building", "chunk_count": None, "record_counts": {"chats": 0, "messages": 0, "coverage_evidence": 0}}
+        self.chunks.clear(); self.manifests[snapshot_id] = manifest
+        self.pending_snapshot = {"snapshot_id": snapshot_id, "through_seq": self.acknowledged_source_seq, "state": "building", "next_expected_chunk_index": 0}
+        self.snapshot_kinds_remaining = ["chat", "message"]
         return clone(manifest)
-
-    @staticmethod
-    def _snapshot_record(kind: str, envelope: dict[str, Any]) -> dict[str, Any]:
-        material = {key: clone(value) for key, value in envelope.items() if key not in {"last_source_seq", "last_origin"}}
-        if kind == "coverage_evidence": return material["evidence"]
-        if kind == "chat": return {"tombstone": True, "chat_id": material["chat_id"]} if material.get("tombstone") else {"tombstone": False, "chat": material}
-        return {"tombstone": True, "message_id": material["message_id"], "chat_id": material["chat_id"]} if material.get("tombstone") else {"tombstone": False, "message": material}
 
     def build_next_snapshot_chunk(self) -> dict[str, Any]:
         if self.pending_snapshot is None: raise ModelError("No pending snapshot")
@@ -237,20 +265,23 @@ class AgentDeliveryModel:
         if not self.snapshot_kinds_remaining:
             raise ModelError("Snapshot build plan is exhausted")
         kind = self.snapshot_kinds_remaining.pop(0)
-        store = {"chat": self.chats, "message": self.messages, "coverage_evidence": self.coverage}[kind]
-        records = []
-        # Chunk semantics do not depend on storage cursor order.
-        keys = sorted(store)
-        for entity_id in keys:
-            value = store[entity_id]; override = self.overrides.get(f"{kind}:{entity_id}")
-            envelope = override["envelope"] if override else value if value["last_source_seq"] <= manifest["through_seq"] else None
-            if envelope is not None: records.append(self._snapshot_record(kind, envelope))
+        if kind == "chat":
+            records = [
+                clone(chat) if chat.get("tombstone") else {"tombstone": False, "chat": clone(chat)}
+                for chat in self.confirmed_chats.values()
+            ]
+        else:
+            records = [
+                {"tombstone": True, "message_id": row["message_id"], "chat_id": row["chat_id"]}
+                for row in self.messages.values()
+                if row.get("tombstone") and row["last_source_seq"] <= manifest["through_seq"]
+            ]
         chunk = None
         if records:
             chunk = {"snapshot_id": manifest["snapshot_id"], "chunk_index": len(self.chunks), "entity_kind": kind, "records": records}
-            self.chunks.append(chunk); manifest["record_counts"][{"chat": "chats", "message": "messages", "coverage_evidence": "coverage_evidence"}[kind]] += len(records)
+            self.chunks.append(chunk); manifest["record_counts"][{"chat": "chats", "message": "messages"}[kind]] += len(records)
         if not self.snapshot_kinds_remaining:
-            manifest["state"] = "ready"; manifest["chunk_count"] = len(self.chunks); self.pending_snapshot["state"] = "ready"; self.overrides.clear()
+            manifest["state"] = "ready"; manifest["chunk_count"] = len(self.chunks); self.pending_snapshot["state"] = "ready"
         return {"manifest": clone(manifest), "chunk": clone(chunk)}
 
     def connect(self, fence: str, committed_source_seq: int | None = None, resume_action: str = "resume") -> None:
@@ -258,23 +289,18 @@ class AgentDeliveryModel:
         if committed > self.last_source_seq: raise ModelError("Session checkpoint exceeds local sequence")
         self.connected, self.fence, self.sync_required = True, fence, resume_action == "snapshot_required"
         self.replay = []
-        # A local snapshot freezes its sequence when the build starts. Resume
-        # cannot let newer deltas overtake it, even if the server lost the upload.
+        # A session checkpoint can cover more than the baseline when a later
+        # delta was committed but its acknowledgement was lost.
         pending = self.pending_snapshot
         if pending is not None:
-            while pending["state"] == "building":
-                self.build_next_snapshot_chunk()
-            if resume_action == "resume" and committed >= pending["through_seq"]:
-                identifier = pending["snapshot_id"]
-                self.acknowledge(committed, identifier, {
-                    "snapshot_id": identifier,
-                    "next_expected_chunk_index": self.manifests[identifier]["chunk_count"],
-                    "committed": True,
-                })
-            else:
-                self.require_sync()
-            return
-        self._fill_delta_window(committed)
+            if self.sync_required:
+                while pending["state"] == "building":
+                    self.build_next_snapshot_chunk()
+                return
+            self.chunks.clear()
+            self.manifests.clear()
+            self.pending_snapshot = None
+        self.acknowledge(committed)
 
     def _fill_delta_window(self, checkpoint: int) -> None:
         if not self.connected or self.sync_required:
@@ -296,4 +322,4 @@ class AgentDeliveryModel:
         self.sync_required = True
 
     def state(self) -> dict[str, Any]:
-        return {"identity": {"creator_account_id": "qualification-account", "agent_stream_id": self.agent_stream_id, "account_epoch": self.account_epoch, "last_source_seq": self.last_source_seq, "acknowledged_source_seq": self.acknowledged_source_seq, "applied_config_revision": None, "outbox_count": len(self.outbox), "entity_counts": {"chats": len(self.chats), "messages": len(self.messages), "coverage_evidence": len(self.coverage)}, "pending_snapshot": clone(self.pending_snapshot)}, "outbox": clone(self.outbox), "chats": sorted(clone(self.chats).values(), key=lambda item: item["chat_id"]), "messages": sorted(clone(self.messages).values(), key=lambda item: item["message_id"]), "coverage": sorted(clone(self.coverage).values(), key=lambda item: item["evidence_key"]), "manifests": sorted(clone(self.manifests).values(), key=lambda item: item["snapshot_id"]), "chunks": sorted(clone(self.chunks), key=lambda item: item["chunk_index"]), "overrides": sorted(clone(self.overrides).values(), key=lambda item: item["key"]), "transport": {"connected": self.connected, "fence": self.fence, "sync_required": self.sync_required, "replay": clone(self.replay)}}
+        return {"identity": {"creator_account_id": "qualification-account", "agent_stream_id": self.agent_stream_id, "account_epoch": self.account_epoch, "last_source_seq": self.last_source_seq, "acknowledged_source_seq": self.acknowledged_source_seq, "applied_config_revision": None, "outbox_count": len(self.outbox), "entity_counts": {"chats": len(self.chats), "messages": len(self.messages), "coverage_evidence": len(self.coverage)}, "pending_snapshot": clone(self.pending_snapshot)}, "outbox": clone(self.outbox), "chats": sorted(clone(self.chats).values(), key=lambda item: item["chat_id"]), "messages": sorted(map(receipt, self.messages.values()), key=lambda item: item["message_id"]), "coverage": sorted(clone(self.coverage).values(), key=lambda item: item["evidence_key"]), "manifests": sorted(clone(self.manifests).values(), key=lambda item: item["snapshot_id"]), "chunks": sorted(clone(self.chunks), key=lambda item: item["chunk_index"]), "confirmed_chats": sorted(clone(self.confirmed_chats).values(), key=lambda item: item["chat_id"]), "transport": {"connected": self.connected, "fence": self.fence, "sync_required": self.sync_required, "replay": clone(self.replay)}}

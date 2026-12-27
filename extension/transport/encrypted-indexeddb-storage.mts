@@ -1,11 +1,12 @@
 import { isRecord } from '../contracts/values.mts';
+import { isMessageObservation } from '../protocol/message-observation.mts';
 import type { IndexKey, IndexNames, IngestionRows, IngestionTransaction, PrimaryKey, StoreName, TransactionGuard } from './ingestion-types.mts';
 import type {
   AccountStorage, Protection, RawStorage, RawTransaction, Schema, StoreSpec,
 } from './read-only-indexeddb-ingestion-storage.mts';
 
 type EncryptionKey = string | Uint8Array | ArrayBuffer;
-type Keys = { encryption: CryptoKey; index: CryptoKey };
+type Keys = { encryption: CryptoKey; index: CryptoKey; comparison: CryptoKey };
 type LogicalKey = string | number;
 
 interface RecordOptions {
@@ -27,6 +28,7 @@ const FORMAT = 'ofca-idb-aesgcm/v1';
 export const ENCRYPTION_KEY_CHECK_STORE = '__ofca_encryption_key_check';
 const ENCRYPTION_INFO = new TextEncoder().encode('ofca-extension-indexeddb-encryption-v1');
 const INDEX_INFO = new TextEncoder().encode('ofca-extension-indexeddb-index-v1');
+const COMPARISON_INFO = new TextEncoder().encode('ofca-extension-indexeddb-message-comparison-v1');
 const HKDF_SALT = new TextEncoder().encode('ofca-extension-indexeddb-hkdf-v1');
 const KEEPALIVE_KEY = '__ofca_encrypted_transaction_keepalive__';
 const HISTORY_JOB_INVENTORY_SUFFIX = ':inventory';
@@ -124,33 +126,18 @@ async function deriveKeys(encryptionKey: EncryptionKey, databaseName: string, cr
   try {
     const root = await cryptoApi.subtle.importKey('raw', source, 'HKDF', false, ['deriveKey']);
     const databaseBinding = new TextEncoder().encode(databaseName);
-    const [encryption, index] = await Promise.all([
-      cryptoApi.subtle.deriveKey(
-        {
-          name: 'HKDF',
-          hash: 'SHA-256',
-          salt: HKDF_SALT,
-          info: new Uint8Array([...ENCRYPTION_INFO, 0, ...databaseBinding]),
-        },
-        root,
-        { name: 'AES-GCM', length: 256 },
-        false,
-        ['encrypt', 'decrypt'],
-      ),
-      cryptoApi.subtle.deriveKey(
-        {
-          name: 'HKDF',
-          hash: 'SHA-256',
-          salt: HKDF_SALT,
-          info: new Uint8Array([...INDEX_INFO, 0, ...databaseBinding]),
-        },
-        root,
-        { name: 'HMAC', hash: 'SHA-256', length: 256 },
-        false,
-        ['sign'],
-      ),
+    const parameters = (label: Uint8Array) => ({
+      name: 'HKDF', hash: 'SHA-256', salt: HKDF_SALT,
+      info: new Uint8Array([...label, 0, ...databaseBinding]),
+    });
+    const hmac = { name: 'HMAC', hash: 'SHA-256', length: 256 };
+    const [encryption, index, comparison] = await Promise.all([
+      cryptoApi.subtle.deriveKey(parameters(ENCRYPTION_INFO), root,
+        { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']),
+      cryptoApi.subtle.deriveKey(parameters(INDEX_INFO), root, hmac, false, ['sign']),
+      cryptoApi.subtle.deriveKey(parameters(COMPARISON_INFO), root, hmac, false, ['sign']),
     ]);
-    return { encryption, index };
+    return { encryption, index, comparison };
   } finally {
     source.fill(0);
   }
@@ -234,6 +221,7 @@ async function encryptedRecord({
   cryptoApi,
 }: RecordOptions & { value: unknown; suppliedKey?: LogicalKey | undefined }) {
   const cloned = structuredClone(value);
+  if (storeName === 'messages' && !isMessageRow(cloned)) throw new Error('Invalid stored message receipt');
   const primary = logicalPrimary(spec, cloned, suppliedKey);
   const rawPrimary = await tokenFor(primary, spec.primaryProtection, keys, cryptoApi);
   const rawIndexes: Record<string, LogicalKey> = {};
@@ -344,8 +332,34 @@ function indexKey<S extends keyof IndexNames>(storeName: S, key: unknown): key i
   return storeName === 'messages' ? typeof key === 'string' : typeof key === 'number';
 }
 
+const MESSAGE_FIELDS = ['message_id', 'chat_id', 'last_source_seq', 'last_origin'];
+const RECEIPT_FIELDS = new Set([...MESSAGE_FIELDS, 'immutable_mac', 'wording_mac', 'event_kind_mac', 'observation', 'evidence_since_seq', 'missing']);
+const TOMBSTONE_FIELDS = new Set([...MESSAGE_FIELDS, 'tombstone']);
+
+function isComparison(value: unknown) {
+  return typeof value === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(value);
+}
+
+// Keep the runtime boundary closed even for untyped callers and extra properties on typed objects.
+function isMessageRow(value: unknown) {
+  if (!isRecord(value) || typeof value.message_id !== 'string' || !value.message_id
+    || typeof value.chat_id !== 'string' || !value.chat_id
+    || !Number.isSafeInteger(value.last_source_seq)
+    || (value.last_origin !== 'passive' && value.last_origin !== 'signer')) return false;
+  if (value.tombstone === true) return Object.keys(value).every(key => TOMBSTONE_FIELDS.has(key));
+  return Object.keys(value).every(key => RECEIPT_FIELDS.has(key))
+    && (value.missing === undefined || value.missing === true)
+    && (value.evidence_since_seq === undefined || (typeof value.evidence_since_seq === 'number'
+      && Number.isSafeInteger(value.evidence_since_seq) && value.evidence_since_seq > 0
+      && value.evidence_since_seq <= Number(value.last_source_seq)))
+    && isComparison(value.immutable_mac) && isComparison(value.wording_mac)
+    && (value.event_kind_mac === null || isComparison(value.event_kind_mac))
+    && (value.observation === undefined || isMessageObservation(value.observation, value.message_id));
+}
+
 function transactionHandle<Rows extends IngestionRows>(
   raw: RawTransaction, storeSpecs: Schema, keys: Keys, cryptoApi: Crypto,
+  canCompare: () => boolean,
 ): IngestionTransaction<Rows> {
   async function decrypt<S extends StoreName<Rows>>(storeName: S, rawPrimary: IDBValidKey, envelope: unknown) {
     const row = await decryptedRecord({
@@ -365,6 +379,12 @@ function transactionHandle<Rows extends IngestionRows>(
   }
 
   const handle: IngestionTransaction<Rows> = {
+    async messageComparison(messageId, field, value) {
+      if (!canCompare()) throw new Error('Message comparison requires an active message transaction');
+      // JSON framing also preserves lone UTF-16 surrogates in exact wording comparisons.
+      const input = new TextEncoder().encode(JSON.stringify([messageId, field, value]));
+      return bytesToBase64(new Uint8Array(await cryptoApi.subtle.sign('HMAC', keys.comparison, input)));
+    },
     async get(storeName, key) {
       const spec = validatedSpec(storeSpecs, storeName);
       const rawKey = await tokenFor(key, spec.primaryProtection, keys, cryptoApi);
@@ -511,7 +531,8 @@ export function createEncryptedIndexedDbStorage<Rows extends IngestionRows>(rawS
           : null;
         try {
           await assertPartitionKey(raw, mode, openedName, derived, cryptoApi);
-          return await work(transactionHandle<Rows>(raw, storeSpecs, derived, cryptoApi));
+          return await work(transactionHandle<Rows>(raw, storeSpecs, derived, cryptoApi,
+            () => active && storeNames.includes('messages')));
         } finally {
           active = false;
           await keepalive;

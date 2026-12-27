@@ -313,7 +313,11 @@ export class FakeIndexedDb {
   };
 
   constructor() {
-    this.databases = new Map();
+    this.databaseStates = new Map();
+  }
+
+  async databases() {
+    return [...this.databaseStates].map(([name, state]) => ({ name, version: state.version }));
   }
 
   open(name, version) {
@@ -326,10 +330,10 @@ export class FakeIndexedDb {
       onerror: null,
     };
     queueMicrotask(() => {
-      let state = this.databases.get(name);
+      let state = this.databaseStates.get(name);
       if (!state) {
         state = { version: 0, stores: new Map() };
-        this.databases.set(name, state);
+        this.databaseStates.set(name, state);
       }
       if (version < state.version) {
         request.error = new Error(`Database ${name} is newer than requested version ${version}`);
@@ -340,8 +344,13 @@ export class FakeIndexedDb {
       const database = new FakeDatabase(state);
       request.result = database;
       if (version > oldVersion) {
+        const before = clone(state);
         state.version = version;
         request.transaction = {
+          abort() {
+            Object.assign(state, before);
+            request.error = new DOMException('Upgrade aborted', 'AbortError');
+          },
           objectStore(name) {
             const schema = state.stores.get(name);
             if (!schema) throw new Error(`Unknown upgrade object store ${name}`);
@@ -353,6 +362,10 @@ export class FakeIndexedDb {
           newVersion: version,
           target: request,
         });
+        if (request.error) {
+          request.onerror?.({ target: request });
+          return;
+        }
       }
       request.onsuccess?.({ target: request });
     });
@@ -368,7 +381,7 @@ export class FakeIndexedDb {
       onerror: null,
     };
     queueMicrotask(() => {
-      this.databases.delete(name);
+      this.databaseStates.delete(name);
       request.onsuccess?.({ target: request });
     });
     return request;

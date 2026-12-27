@@ -1,6 +1,7 @@
-import type { CoverageEvidence, RawChat, RawIngestChange, RawMessage } from '../protocol/read-only-validation.mts';
+import type { CoverageEvidence, RawChat, RawIngestChange } from '../protocol/read-only-validation.mts';
+import type { MessageObservation } from '../protocol/message-observation.mts';
 import type {
-  AgentConfigDocumentResponse, IngestAckPayload, IngestDeltaPayload, SnapshotChatRecord, SnapshotMessageRecord,
+  AgentConfigDocumentResponse, IngestAckPayload, IngestDeltaPayload, SnapshotChatRecord,
 } from '../protocol/types.mts';
 import type { ConversationJob, HistoryJob } from './acquisition-types.mts';
 
@@ -36,7 +37,19 @@ export type Origin = OutboxItem['acquisition_origin'];
 export type SnapshotProgress = NonNullable<IngestAckPayload['snapshot_progress']>;
 export type EntityKind = 'chat' | 'message' | 'coverage_evidence';
 export type ChatMaterial = (RawChat & { tombstone?: false }) | { tombstone: true; chat_id: string };
-export type MessageMaterial = (RawMessage & { tombstone?: false }) | { tombstone: true; message_id: string; chat_id: string };
+export interface MessageReceipt {
+  message_id: string;
+  chat_id: string;
+  immutable_mac: string;
+  wording_mac: string;
+  evidence_since_seq?: number;
+  missing?: true;
+  event_kind_mac: string | null;
+  observation?: MessageObservation;
+  tombstone?: never;
+}
+export type MessageTombstone = { tombstone: true; message_id: string; chat_id: string };
+export type MessageMaterial = MessageReceipt | MessageTombstone;
 export type CoverageMaterial = { evidence_key: string; evidence: CoverageEvidence };
 export type Material = ChatMaterial | MessageMaterial | CoverageMaterial;
 export type EntityEnvelope<T extends Material = Material> = T & { last_source_seq: number; last_origin: Origin };
@@ -45,33 +58,36 @@ type EntityCounts = { chats: number; messages: number; coverage_evidence: number
 interface SnapshotState {
   snapshot_id: string;
   through_seq: number;
+  discard_coverage_through_seq?: number;
+  rollback_checkpoint?: number;
   state: 'building' | 'ready';
 }
 
 export interface SnapshotManifest extends SnapshotState {
   scan_kind_index: number;
-  scan_after_key: string | number | null;
+  scan_after_key: string | null;
   next_chunk_index: number;
   chunk_count: number | null;
   record_counts: EntityCounts;
 }
 
-export type SnapshotRecord = CoverageEvidence | SnapshotChatRecord | SnapshotMessageRecord;
+export type SnapshotRecord = SnapshotChatRecord | MessageTombstone;
 export interface SnapshotChunk {
   key: string;
   snapshot_id: string;
   chunk_index: number;
-  entity_kind: EntityKind;
+  entity_kind: 'chat' | 'message';
   records: SnapshotRecord[];
 }
 
 export interface IngestionMeta {
-  version: 2;
+  version: 3;
   creator_account_id: string;
   agent_stream_id: string;
   account_epoch: number;
   last_source_seq: number;
   acknowledged_source_seq: number;
+  recovery_floor_seq: number;
   applied_config_revision: string | null;
   outbox_count: number;
   entity_counts: EntityCounts;
@@ -99,6 +115,8 @@ export interface IngestionRows {
   meta: IngestionMeta;
   outbox: OutboxItem;
   chats: EntityEnvelope<ChatMaterial>;
+  confirmed_chats: ChatMaterial;
+  recovery_gaps: { chat_id: string; missing_count: number; refused_version?: string };
   messages: EntityEnvelope<MessageMaterial>;
   coverage_evidence: EntityEnvelope<CoverageMaterial>;
   history_jobs: HistoryJob;
@@ -112,13 +130,6 @@ export interface IngestionRows {
   };
   snapshot_manifests: SnapshotManifest;
   snapshot_chunks: SnapshotChunk;
-  snapshot_overrides: {
-    key: string;
-    snapshot_id: string;
-    kind: EntityKind;
-    entity_id: string;
-    envelope: EntityEnvelope;
-  };
   credentials:
     | { key: 'signer-state'; creator_account_id: string; state: object }
     | { key: 'signer-refresh-budget'; creator_account_id: string; attempts: number[] };
@@ -131,6 +142,7 @@ export type IndexKey<Store> = Store extends 'messages' ? string : number;
 type PageRow<Rows, S extends keyof Rows> = { key: PrimaryKey<S>; value: Rows[S] };
 
 export interface IngestionTransaction<Rows extends IngestionRows = IngestionRows> {
+  messageComparison(messageId: string, field: 'immutable' | 'wording' | 'event_kind', value: unknown): Promise<string>;
   get<S extends StoreName<Rows>>(store: S, key: PrimaryKey<S>): Promise<Rows[S] | undefined>;
   getAll<S extends StoreName<Rows>>(store: S): Promise<Rows[S][]>;
   getAllKeys<S extends StoreName<Rows>>(store: S): Promise<PrimaryKey<S>[]>;

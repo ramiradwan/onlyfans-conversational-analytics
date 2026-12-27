@@ -96,7 +96,7 @@ test('signer normalization rejects a detached account or conversation binding', 
   }
 });
 
-test('durable merge and snapshot retain kind-only changes and passive replay', async () => {
+test('kind-only changes stay ordered in the queue and passive replay keeps the last comparison', async () => {
   const outbox = new DurableIngestOutbox({ storage: new InMemoryIngestionStorage(), creatorAccountId: 'synthetic-partition' });
   await outbox.initialize();
   await outbox.enqueue({ type: 'chat.upsert', chat: { chat_id: context.conversationId, record_kind: 'placeholder',
@@ -114,7 +114,9 @@ test('durable merge and snapshot retain kind-only changes and passive replay', a
   const manifest = await outbox.prepareSnapshot();
   const records = [];
   for (let i = 0; i < manifest.chunk_count; i++) records.push(...(await outbox.snapshotChunkFrame(i)).records);
-  assert.deepEqual(records.find(r => r.message)?.message.event_kind, changed.message.event_kind);
+  assert.equal(records.some(r => r.message), false);
+  assert.deepEqual(await outbox.entries(), entries);
+  assert.equal(await outbox.enqueue(changed), null);
 });
 
 test('shipped coordinator commits every synthetic kind through its durable page path', async () => {

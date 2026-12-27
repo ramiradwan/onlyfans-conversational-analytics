@@ -510,13 +510,17 @@ for (const Client of [AgentWebSocketClient, ReadOnlyAgentWebSocketClient]) {
       event_id: `50000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
     }));
     let committed = 10;
+    const reads = [];
     const errors = [];
     const h = harness({
       Client,
       onValidationError: (error) => errors.push(error),
       outbox: {
+        async reconcileCheckpoint(seq) { return { acknowledged_source_seq: seq, account_epoch: 1 }; },
         async entriesPage(after, limit) {
-          return entries.filter((item) => item.source_seq > Math.max(after, committed)).slice(0, limit);
+          const page = entries.filter((item) => item.source_seq > Math.max(after, committed)).slice(0, limit);
+          reads.push({ after, limit, rows: page.length });
+          return page;
         },
         async acknowledge(sequence) {
           committed = Math.max(committed, sequence);
@@ -532,6 +536,8 @@ for (const Client of [AgentWebSocketClient, ReadOnlyAgentWebSocketClient]) {
     await Promise.all([h.client.flushOutbox(), h.client.flushOutbox()]);
     assert.deepEqual(sent(first), [11, 12, 13, 14]);
 
+    assert.deepEqual(reads, [{ after: 10, limit: 4, rows: 4 }]);
+    reads.length = 0;
     // A connection loss must replay unacknowledged records, without losing the window.
     first.drop();
     h.scheduler.runNextTimeout();
@@ -550,6 +556,8 @@ for (const Client of [AgentWebSocketClient, ReadOnlyAgentWebSocketClient]) {
       assert.ok(sent(replacement).filter((value) => value > committed).length <= 4);
     }
     assert.deepEqual(sent(replacement), entries.map((item) => item.source_seq));
+    assert.equal(reads.reduce((sum, read) => sum + read.rows, 0), entries.length);
+    assert.deepEqual(reads[1], { after: 14, limit: 1, rows: 1 });
     assert.equal(h.client.identity.lastAcknowledgedSourceSeq, 30);
     assert.equal(h.client.sentSourceSeqs.size, 0);
     assert.equal(replacement.closeCode, null);
@@ -587,6 +595,7 @@ for (const Client of [AgentWebSocketClient, ReadOnlyAgentWebSocketClient]) {
     const h = harness({
       Client,
       outbox: {
+        async reconcileCheckpoint(seq) { return { acknowledged_source_seq: seq, account_epoch: 1 }; },
         async entries() { return []; },
         async acknowledge(_seq, _snapshot, _progress, controls) {
           entered();
@@ -671,6 +680,9 @@ test('delivery qualification waits for snapshot storage before observing an admi
   const h = harness({
     Client: ObservedClient,
     outbox: {
+      async reconcileCheckpoint(seq) {
+        return { acknowledged_source_seq: seq, account_epoch: 1, pending_snapshot: { snapshot_id: snapshot.payload.snapshot_id } };
+      },
       prepareSnapshot: () => gate.promise,
       snapshotBeginFrame: async () => snapshot.payload,
     },

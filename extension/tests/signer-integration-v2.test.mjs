@@ -168,10 +168,11 @@ test('commitPage atomically stores normalized material, evidence, cursor, and ou
   assert.equal((await durable.historyJobs())[0].cursor, null);
 });
 
-test('copy-on-write snapshot keeps the through_seq view and resumes bounded chunks', async () => {
+test('a confirmed chat stays in the baseline when a replacement arrives during construction', async () => {
   const durable = outbox();
   await durable.initialize();
   await durable.enqueue(chat(), id(), 'passive');
+  await durable.acknowledge(1);
   const manifest = await durable.createSnapshot(id());
   await durable.enqueue(chat({
     display_name: 'New name',
@@ -189,7 +190,7 @@ test('copy-on-write snapshot keeps the through_seq view and resumes bounded chun
     next_expected_chunk_index: 1,
     committed: false,
   });
-  assert.equal(durable.identityState().acknowledged_source_seq, 0);
+  assert.equal(durable.identityState().acknowledged_source_seq, 1);
   await durable.acknowledge(1, begin.snapshot_id, {
     snapshot_id: begin.snapshot_id,
     next_expected_chunk_index: begin.chunk_count,
@@ -206,6 +207,7 @@ test('worker death during snapshot chunk construction rolls back scan and resume
       await firstWorker.initialize();
       await firstWorker.enqueue(chat(), id(), 'signer');
       await firstWorker.enqueue(message(), id(), 'signer');
+      await firstWorker.acknowledge(2);
       const snapshotId = id();
       await firstWorker.createSnapshot(snapshotId);
       storage.failNextWriteTransactionAfter(failedWrite);
@@ -229,13 +231,12 @@ test('worker death during snapshot chunk construction rolls back scan and resume
       }
       assert.deepEqual(records, [
         { tombstone: false, chat: chat().chat },
-        { tombstone: false, message: message().message },
       ]);
     });
   }
 });
 
-test('a head replacement during snapshot construction stays in its original slot and preserves the snapshot', async () => {
+test('a head replacement during baseline construction stays in the ordered delta stream', async () => {
   const storage = new InMemoryIngestionStorage();
   const worker = outbox(storage);
   await worker.initialize();
@@ -246,10 +247,9 @@ test('a head replacement during snapshot construction stays in its original slot
   }));
   const save = evidence => worker.enqueue({ type: 'coverage.observed', evidence }, id(), 'signer');
   for (const head of heads) await save(head);
+  await worker.acknowledge(101);
   const snapshot = await worker.createSnapshot(id());
   await worker.buildNextSnapshotChunk();
-  await worker.buildNextSnapshotChunk();
-  assert.equal((await worker.buildNextSnapshotChunk()).chunk.records.length, 100);
   for (const index of [0, 100]) {
     const withdrawn = { ...heads[index], reconciled_through: null, unread_reason: 'refused' };
     assert.ok((await save(withdrawn)).source_seq > snapshot.through_seq);
@@ -258,14 +258,15 @@ test('a head replacement during snapshot construction stays in its original slot
   const later = outbox(storage);
   await later.initialize();
   const manifest = await later.prepareSnapshot(snapshot.snapshot_id);
-  assert.equal(manifest.record_counts.coverage_evidence, 101);
-  assert.deepEqual((await later.snapshotChunkFrame(1)).records, [heads[100]]);
+  assert.equal(manifest.record_counts.coverage_evidence, 0);
+  assert.equal(manifest.chunk_count, 0);
+  assert.deepEqual((await later.entries()).map(item => item.source_seq), [102, 103]);
   const current = await later.coverageEvidenceForGeneration(generation);
   assert.equal(current.length, 101);
   assert.equal(current.filter(head => head.unread_reason === 'refused').length, 2);
 });
 
-test('coverage snapshot uses source chronology across reversed generations and worker restart', async () => {
+test('pending coverage uses source chronology across reversed generations and worker restart', async () => {
   const indexedDb = new FakeIndexedDb();
   const databaseName = 'coverage-source-order-restart';
   const storage = createIndexedDbIngestionStorage(indexedDb, {
@@ -305,26 +306,19 @@ test('coverage snapshot uses source chronology across reversed generations and w
   const snapshotId = id();
   await firstWorker.createSnapshot(snapshotId);
   await firstWorker.buildNextSnapshotChunk(); // empty chats
-  await firstWorker.buildNextSnapshotChunk(); // empty messages
-  const firstCoverage = await firstWorker.buildNextSnapshotChunk();
-  assert.equal(firstCoverage.chunk.entity_kind, 'coverage_evidence');
-  assert.equal(firstCoverage.chunk.records.length, 100);
 
   const restartedWorker = outbox(storage);
   await restartedWorker.initialize();
   const manifest = await restartedWorker.prepareSnapshot(snapshotId);
-  const actual = [];
-  for (let index = 0; index < manifest.chunk_count; index += 1) {
-    const frame = await restartedWorker.snapshotChunkFrame(index);
-    if (frame.entity_kind === 'coverage_evidence') actual.push(...frame.records);
-  }
+  assert.equal(manifest.chunk_count, 0);
+  const actual = (await restartedWorker.entries()).map(item => item.change.evidence);
   assert.deepEqual(actual, expected);
   assert.deepEqual(
     actual.map((item) => item.generation_id),
     expected.map((item) => item.generation_id),
   );
   assert.equal(
-    indexedDb.databases
+    indexedDb.databaseStates
       .get(databaseName)
       .stores
       .get(INGESTION_STORES.coverageEvidence)
@@ -334,29 +328,25 @@ test('coverage snapshot uses source chronology across reversed generations and w
   );
 });
 
-test('10,000-message repair fixture stays within 100 records and 512 KiB per frame', async () => {
+test('10,000-message deletion repair fixture stays within 100 records and 512 KiB per frame', async () => {
   const storage = new InMemoryIngestionStorage();
   const durable = outbox(storage);
   await durable.initialize();
   await storage.runTransaction(
     'readwrite',
-    [INGESTION_STORES.meta, INGESTION_STORES.chats, INGESTION_STORES.messages],
+    [INGESTION_STORES.meta, INGESTION_STORES.confirmedChats, INGESTION_STORES.messages],
     async (tx) => {
       const meta = await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY);
-      await tx.put(INGESTION_STORES.chats, {
-        ...chat().chat,
-        last_source_seq: 1,
-        last_origin: 'signer',
-      });
+      await tx.put(INGESTION_STORES.confirmedChats, chat().chat);
       for (let index = 0; index < 10_000; index += 1) {
         const messageId = `message-${String(index).padStart(5, '0')}`;
         await tx.put(INGESTION_STORES.messages, {
-          ...message({ message_id: messageId, text: `fixture-${index}` }).message,
+          message_id: messageId, chat_id: 'chat-1', tombstone: true,
           last_source_seq: 1,
           last_origin: 'signer',
         });
       }
-      meta.last_source_seq = 1;
+      meta.acknowledged_source_seq = meta.last_source_seq = 1;
       meta.entity_counts = { chats: 1, messages: 10_000, coverage_evidence: 0 };
       await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
     },
@@ -387,13 +377,13 @@ test('10,000-message repair fixture stays within 100 records and 512 KiB per fra
 test('snapshot builder splits near-target records and rejects one normalized record over 384 KiB', async () => {
   const bounded = outbox();
   await bounded.initialize();
-  await bounded.enqueue(chat(), id(), 'signer');
   for (let index = 0; index < 5; index += 1) {
-    await bounded.enqueue(message({
-      message_id: `large-${index}`,
-      text: `${index}${'x'.repeat(149_999)}`,
+    await bounded.enqueue(chat({
+      chat_id: `large-${index}`,
+      display_name: `${index}${'x'.repeat(159_999)}`,
     }), id(), 'signer');
   }
+  await bounded.acknowledge(5);
   const boundedManifest = await bounded.prepareSnapshot(id());
   assert.ok(boundedManifest.chunk_count >= 3);
   for (let index = 0; index < boundedManifest.chunk_count; index += 1) {
@@ -414,29 +404,9 @@ test('snapshot builder splits near-target records and rejects one normalized rec
     assert.ok(encoded < SNAPSHOT_MAX_FRAME_BYTES);
   }
 
-  const oversizedStorage = new InMemoryIngestionStorage();
-  const oversized = outbox(oversizedStorage);
-  await oversized.initialize();
-  await oversizedStorage.runTransaction(
-    'readwrite',
-    [INGESTION_STORES.meta, INGESTION_STORES.chats, INGESTION_STORES.messages],
-    async (tx) => {
-      const meta = await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY);
-      await tx.put(INGESTION_STORES.chats, {
-        ...chat().chat,
-        last_source_seq: 1,
-        last_origin: 'signer',
-      });
-      await tx.put(INGESTION_STORES.messages, {
-        ...message({ text: 'y'.repeat(393_216) }).message,
-        last_source_seq: 1,
-        last_origin: 'signer',
-      });
-      meta.last_source_seq = 1;
-      meta.entity_counts = { chats: 1, messages: 1, coverage_evidence: 0 };
-      await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
-    },
-  );
+  const oversized = outbox();
+  await oversized.enqueue(chat({ display_name: 'y'.repeat(393_216) }));
+  await oversized.acknowledge(1);
   await assert.rejects(
     oversized.prepareSnapshot(id()),
     (error) => error?.code === 'snapshot_record_oversize',

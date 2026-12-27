@@ -138,7 +138,8 @@ export class ReadOnlyAgentWebSocketClient {
   syncRequired: boolean;
   sentSourceSeqs: Set<number>;
   flushPromise: Promise<void> | null;
-  snapshotSendPromise: Promise<void> | null;
+  delivery = Promise.resolve();
+  private uploading: { snapshotId: string; next: number } | null = null;
 
   constructor(options: SocketOptions) {
     this.url = options.url ?? LOCAL_SERVICE_WS;
@@ -199,7 +200,6 @@ export class ReadOnlyAgentWebSocketClient {
     this.syncRequired = false;
     this.sentSourceSeqs = new Set();
     this.flushPromise = null;
-    this.snapshotSendPromise = null;
     this.signal?.addEventListener('abort', () => this.stop(), { once: true });
   }
 
@@ -333,40 +333,40 @@ export class ReadOnlyAgentWebSocketClient {
       return this.flushOutbox();
     }
     const controls = this.connectionContext();
-    this.flushPromise = (async () => {
+    const flush = (async () => {
       controls.assertCurrent();
-      let after = this.identity.lastAcknowledgedSourceSeq;
-      while (!this.syncRequired) {
-        const entries = typeof outbox.entriesPage === 'function'
-          ? await outbox.entriesPage(after, 100)
-          : await outbox.entries();
-        controls.assertCurrent();
-        for (const item of entries) {
-          if (this.syncRequired || this.sentSourceSeqs.has(item.source_seq)) continue;
-          if (this.sentSourceSeqs.size >= MAX_IN_FLIGHT_DELTAS) return;
-          const sent = this.sendBound('ingest.delta', {
-            event_id: item.event_id,
-            source_seq: item.source_seq,
-            acquisition_origin: item.acquisition_origin ?? 'passive',
-            ...(item.check_id === undefined ? {} : { check_id: item.check_id }),
-            change: item.change,
-            agent_installation_id: this.identity.agentInstallationId,
-            agent_stream_id: this.identity.agentStreamId,
-          });
-          if (!sent) return;
-          this.sentSourceSeqs.add(item.source_seq);
-        }
-        if (entries.length < 100 || typeof outbox.entriesPage !== 'function') break;
-        const last = entries.at(-1);
-        if (!last) break;
-        after = last.source_seq;
+      // In-flight deltas form the contiguous prefix after the checkpoint.
+      // Read only the open slots, so a one-event ACK decrypts one new event.
+      const slots = MAX_IN_FLIGHT_DELTAS - this.sentSourceSeqs.size;
+      if (slots <= 0) return;
+      const after = Math.max(this.identity.lastAcknowledgedSourceSeq, ...this.sentSourceSeqs);
+      const entries = typeof outbox.entriesPage === 'function'
+        ? await outbox.entriesPage(after, slots)
+        : await outbox.entries();
+      controls.assertCurrent();
+      for (const item of entries) {
+        if (this.syncRequired) return;
+        if (item.source_seq <= this.identity.lastAcknowledgedSourceSeq || this.sentSourceSeqs.has(item.source_seq)) continue;
+        if (this.sentSourceSeqs.size >= MAX_IN_FLIGHT_DELTAS) return;
+        const sent = this.sendBound('ingest.delta', {
+          event_id: item.event_id,
+          source_seq: item.source_seq,
+          acquisition_origin: item.acquisition_origin ?? 'passive',
+          ...(item.check_id === undefined ? {} : { check_id: item.check_id }),
+          change: item.change,
+          agent_installation_id: this.identity.agentInstallationId,
+          agent_stream_id: this.identity.agentStreamId,
+        });
+        if (!sent) return;
+        this.sentSourceSeqs.add(item.source_seq);
       }
     })();
+    this.flushPromise = flush;
     try {
-      await this.flushPromise;
+      await flush;
       return true;
     } finally {
-      this.flushPromise = null;
+      if (this.flushPromise === flush) this.flushPromise = null;
     }
   }
 
@@ -515,7 +515,23 @@ export class ReadOnlyAgentWebSocketClient {
       socket.close(safeCloseCode(1008), 'Session identity conflict');
       return;
     }
-    this.dispatch(message).catch((error) => { if (!controls.signal.aborted) this.onValidationError(error); });
+    if (message.type === 'sync.required' || message.type === 'ingest.ack' || message.type === 'ingest.rejected') {
+      this.queueDelivery(controls, () => this.dispatch(message, controls));
+    } else {
+      this.dispatch(message, controls).catch(error => { if (!controls.signal.aborted) this.onValidationError(error); });
+    }
+  }
+
+  private queueDelivery(controls: Controls, work: () => Promise<void>) {
+    this.delivery = this.delivery.then(() => {
+      controls.assertCurrent();
+      return work();
+    }).catch(error => {
+      if (controls.signal.aborted) return;
+      this.syncRequired = true;
+      this.onValidationError(error);
+      this.socket?.close(safeCloseCode(1011), 'Delivery state could not be reconciled');
+    });
   }
 
   acceptSession(session: AgentSessionPayload) {
@@ -547,11 +563,20 @@ export class ReadOnlyAgentWebSocketClient {
       });
     this.configClient?.bindSessionAuthorization?.(session.config_auth_ticket, session.required_config_revision);
     this.sentSourceSeqs.clear();
-    // A capture or heartbeat can flush the outbox while we read its manifest.
-    this.syncRequired = session.resume_action === 'snapshot_required'
-      || typeof this.outbox?.currentSnapshotManifest === 'function';
+    this.uploading = null;
+    this.flushPromise = null;
+    this.delivery = Promise.resolve();
+    // Gate both capture and heartbeat flushes until local state agrees with
+    // this lease. The app can immediately follow its session with sync.required.
+    this.syncRequired = this.outbox !== null || session.resume_action === 'snapshot_required';
     this.startHeartbeat(session.lease.heartbeat_interval_seconds * 1000);
-    this.onSession(session);
+    if (this.outbox === null) this.onSession(session);
+    else this.queueDelivery(controls, async () => {
+      const admitted = await this.reconcileDelivery(session.committed_source_seq, session.resume_action === 'snapshot_required',
+        session.pending_snapshot_id, session.next_expected_chunk_index, false, controls, this.identity.lastAcknowledgedSourceSeq);
+      controls.assertCurrent();
+      if (admitted) this.onSession(session);
+    });
     if (
       this.configClient !== null
       && session.required_config_revision !== this.identity.appliedConfigRevision
@@ -561,113 +586,61 @@ export class ReadOnlyAgentWebSocketClient {
         digest: null,
       });
     }
-    if (session.resume_action === 'snapshot_required') {
-      void this.handleSyncRequired({
-        connection_id: session.connection_id,
-        creator_account_id: session.creator_account_id,
-        reason: 'missing_checkpoint',
-        expected_agent_stream_id: session.agent_stream_id,
-        expected_next_source_seq: session.committed_source_seq + 1,
-        pending_snapshot_id: session.pending_snapshot_id,
-        next_expected_chunk_index: session.next_expected_chunk_index,
-        snapshot: {
-          include_chats: true,
-          include_messages: true,
-          include_coverage_evidence: true,
-          max_frame_bytes: 524_288,
-          max_records_per_chunk: 100,
-        },
-      }).catch((error) => { if (!controls.signal.aborted) this.onValidationError(error); });
-    } else {
-      void this.reconcileLocalSnapshot(session)
-        .then(() => this.flushOutbox())
-        .catch((error) => { if (!controls.signal.aborted) this.onValidationError(error); });
-    }
   }
 
-  async handleSyncRequired(payload: SyncRequiredPayload, controls = this.connectionContext()) {
-    controls.assertCurrent();
+  private async reconcileDelivery(
+    committed: number, required: boolean, stagedId: string | null, next: number,
+    refusedCoverage: boolean, controls: Controls, advertised?: number,
+  ) {
+    if (!this.outbox || this.uploading) return false;
     this.syncRequired = true;
-    this.onSyncRequired(payload);
-    if (this.outbox === null) return;
-    const manifest = await this.outbox.prepareSnapshot();
+    const state = await this.outbox.reconcileCheckpoint(committed, {
+      snapshotRequired: required, stagedId, refusedCoverage, ...(advertised !== undefined ? { advertised } : {}),
+    }, controls);
     controls.assertCurrent();
-    const canResume = payload.pending_snapshot_id === manifest.snapshot_id;
-    if (canResume) {
-      await this.sendNextSnapshotFrame(payload.next_expected_chunk_index);
-      return;
+    this.identity.lastAcknowledgedSourceSeq = state.acknowledged_source_seq;
+    if (state.rebind) {
+      this.connectionAbort.abort(new Error('Delivery checkpoint changed during admission'));
+      this.forceReconnect('Renew the advertised delivery checkpoint');
+      return false;
     }
-    await this.sendSnapshotBegin(controls);
-  }
-
-  async sendSnapshotBegin(controls: Controls) {
-    if (this.outbox === null) return;
-    const begin = await this.outbox.snapshotBeginFrame();
-    controls.assertCurrent();
-    this.sendSnapshot(begin);
-  }
-
-  async reconcileLocalSnapshot(session: AgentSessionPayload, controls = this.connectionContext()) {
-    controls.assertCurrent();
-    if (this.outbox === null || typeof this.outbox.currentSnapshotManifest !== 'function') return;
-    const pending = await this.outbox.currentSnapshotManifest();
-    controls.assertCurrent();
-    if (!pending) {
+    if (state.pending_snapshot?.discard_coverage_through_seq !== undefined) {
+      this.identity.accountEpoch = state.account_epoch;
+    }
+    this.sentSourceSeqs.clear();
+    if (!state.pending_snapshot) {
       this.syncRequired = false;
-      return;
+      await this.flushOutbox();
+      return true;
     }
-    const manifest = pending.state === 'ready' ? pending : await this.outbox.prepareSnapshot();
+    const manifest = await this.outbox.prepareSnapshot(state.pending_snapshot.snapshot_id, controls);
     controls.assertCurrent();
-    if (manifest.chunk_count === null) throw new Error('A ready local snapshot is required');
-    if (session.committed_source_seq < manifest.through_seq) {
-      // The server lost the upload. If we replay deltas first, a later repair
-      // can reuse this snapshot after the checkpoint has advanced past it.
-      await this.sendSnapshotBegin(controls);
-      return;
+    this.uploading = { snapshotId: manifest.snapshot_id, next: -1 };
+    if (stagedId === manifest.snapshot_id) {
+      await this.sendNextSnapshotFrame(next, controls);
+    } else {
+      const begin = await this.outbox.snapshotBeginFrame(stagedId);
+      controls.assertCurrent();
+      this.sendSnapshot(begin);
     }
-    await this.outbox.acknowledge(
-      session.committed_source_seq,
-      manifest.snapshot_id,
-      {
-        snapshot_id: manifest.snapshot_id,
-        next_expected_chunk_index: manifest.chunk_count,
-        committed: true,
-      },
-      controls,
-    );
-    controls.assertCurrent();
-    this.syncRequired = false;
+    return true;
   }
 
-  async sendNextSnapshotFrame(nextExpectedChunkIndex: number) {
-    const outbox = this.outbox;
-    if (!outbox) throw new Error('Snapshot delivery requires a durable outbox');
-    if (this.snapshotSendPromise !== null) return this.snapshotSendPromise;
-    const controls = this.connectionContext();
-    this.snapshotSendPromise = (async () => {
-      controls.assertCurrent();
-      const manifest = await outbox.currentSnapshotManifest();
-      controls.assertCurrent();
-      if (manifest?.state !== 'ready' || manifest.chunk_count === null) {
-        throw new Error('A ready local snapshot is required');
-      }
-      if (nextExpectedChunkIndex < manifest.chunk_count) {
-        const frame = await outbox.snapshotChunkFrame(nextExpectedChunkIndex);
-        controls.assertCurrent();
-        this.sendSnapshot(frame);
-      } else if (nextExpectedChunkIndex === manifest.chunk_count) {
-        const frame = await outbox.snapshotCommitFrame();
-        controls.assertCurrent();
-        this.sendSnapshot(frame);
-      } else {
-        throw new Error('Brain requested a snapshot chunk beyond the manifest');
-      }
-    })();
-    try {
-      return await this.snapshotSendPromise;
-    } finally {
-      this.snapshotSendPromise = null;
+  private async sendNextSnapshotFrame(next: number, controls: Controls) {
+    if (!this.outbox || !this.uploading) throw new Error('No active snapshot');
+    if (next <= this.uploading.next) return;
+    const manifest = await this.outbox.currentSnapshotManifest();
+    controls.assertCurrent();
+    if (manifest?.state !== 'ready' || manifest.snapshot_id !== this.uploading.snapshotId
+      || manifest.chunk_count === null || next > manifest.chunk_count) {
+      throw new Error('Invalid snapshot resume position');
     }
+    const frame = next === manifest.chunk_count
+      ? await this.outbox.snapshotCommitFrame()
+      : await this.outbox.snapshotChunkFrame(next);
+    controls.assertCurrent();
+    this.uploading.next = next;
+    this.sendSnapshot(frame);
   }
 
   matchesSession(message: SessionMessage) {
@@ -678,16 +651,23 @@ export class ReadOnlyAgentWebSocketClient {
     if (message.type === 'ingest.ack' && message.payload.agent_stream_id !== this.identity.agentStreamId) {
       return false;
     }
+    if (message.type === 'sync.required' && message.payload.expected_agent_stream_id !== null
+      && message.payload.expected_agent_stream_id !== this.identity.agentStreamId) return false;
     return true;
   }
 
   async dispatch(message: SessionMessage, controls = this.connectionContext()) {
     controls.assertCurrent();
     if (message.type === 'sync.required') {
-      await this.handleSyncRequired(message.payload);
+      const payload = message.payload;
+      this.syncRequired = true;
+      this.onSyncRequired(payload);
+      await this.reconcileDelivery(payload.expected_next_source_seq - 1, true, payload.pending_snapshot_id,
+        payload.next_expected_chunk_index, payload.reason === 'invariant_failed', controls);
       return;
     }
     if (message.type === 'ingest.ack') {
+      const progress = message.payload.snapshot_progress;
       let snapshotAcknowledged = false;
       if (this.outbox !== null) {
         const result = await this.outbox.acknowledge(
@@ -698,6 +678,11 @@ export class ReadOnlyAgentWebSocketClient {
         );
         controls.assertCurrent();
         snapshotAcknowledged = result.snapshotAcknowledged;
+      }
+      // A receipt for an uploaded chunk never confirms delivery.
+      if (progress !== null && !snapshotAcknowledged) {
+        if (this.outbox) await this.sendNextSnapshotFrame(progress.next_expected_chunk_index, controls);
+        return;
       }
       const committed = Math.max(
         this.identity.lastAcknowledgedSourceSeq,
@@ -714,15 +699,10 @@ export class ReadOnlyAgentWebSocketClient {
       );
       this.onIngestAcknowledged(message.payload);
       if (snapshotAcknowledged) {
+        this.uploading = null;
         this.syncRequired = false;
-        await this.flushOutbox();
-      } else if (message.payload.snapshot_progress !== null) {
-        await this.sendNextSnapshotFrame(
-          message.payload.snapshot_progress.next_expected_chunk_index,
-        );
-      } else {
-        await this.flushOutbox();
       }
+      await this.flushOutbox();
       return;
     }
     if (message.type === 'ingest.rejected') {
@@ -732,24 +712,9 @@ export class ReadOnlyAgentWebSocketClient {
         return;
       }
       if (!message.payload.retryable) this.syncRequired = true;
-      if (message.payload.code === 'sequence_gap' && this.session) {
-        await this.handleSyncRequired({
-          connection_id: this.session.connection_id,
-          creator_account_id: this.session.creator_account_id,
-          reason: 'sequence_gap',
-          expected_agent_stream_id: this.identity.agentStreamId,
-          expected_next_source_seq: this.identity.lastAcknowledgedSourceSeq + 1,
-          pending_snapshot_id: null,
-          next_expected_chunk_index: 0,
-          snapshot: {
-            include_chats: true,
-            include_messages: true,
-            include_coverage_evidence: true,
-            max_frame_bytes: 524_288,
-            max_records_per_chunk: 100,
-          },
-        });
-      }
+      // A rejection carries no authoritative checkpoint. Rebind before
+      // deciding which prefix the app committed.
+      if (message.payload.code === 'sequence_gap') this.forceReconnect('Reconcile delivery checkpoint');
       return;
     }
     if (message.type === 'config.available') {
