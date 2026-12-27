@@ -214,6 +214,52 @@ test('reconnect replays retained deltas in sequence with the renewed fence', asy
   assert.deepEqual(deltas.map((frame) => frame.payload.acquisition_origin), ['passive', 'signer']);
 });
 
+test('resume restarts a lost upload before newer deltas can overtake its snapshot', async () => {
+  const h = await harness();
+  await h.outbox.enqueue(chat());
+  const manifest = await h.outbox.prepareSnapshot();
+  await h.outbox.enqueue(message);
+  await connect(h);
+  const sent = () => h.sockets[0].sent.map(JSON.parse).slice(1);
+  assert.deepEqual(sent().map((frame) => frame.payload.frame_kind), ['begin']);
+  assert.equal(sent()[0].payload.snapshot_id, manifest.snapshot_id);
+  assert.equal((await h.outbox.entries()).length, 2);
+
+  for (const [next, committed] of [[0, false], [1, false], [1, true]]) {
+    h.sockets[0].receive(ack({
+      committed: committed ? 1 : 0,
+      snapshotId: manifest.snapshot_id,
+      progress: { snapshot_id: manifest.snapshot_id, next_expected_chunk_index: next, committed },
+    }));
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(sent().map(({ payload }) => payload.frame_kind ?? payload.source_seq), ['begin', 'chunk', 'commit', 2]);
+  assert.equal(await h.outbox.currentSnapshotManifest(), null);
+});
+
+test('resume finishes an interrupted build at its original sequence before replay', async () => {
+  const h = await harness();
+  await h.outbox.enqueue(chat());
+  const building = await h.outbox.createSnapshot();
+  await h.outbox.enqueue(message);
+  await connect(h);
+  const sent = h.sockets[0].sent.map(JSON.parse).slice(1);
+  assert.deepEqual(sent.map(({ payload }) => payload.frame_kind), ['begin']);
+  assert.equal(sent[0].payload.snapshot_id, building.snapshot_id);
+  assert.equal(sent[0].payload.through_seq, 1);
+  assert.equal((await h.outbox.currentSnapshotManifest()).state, 'ready');
+});
+
+test('resume skips an upload already covered by the server checkpoint', async () => {
+  const h = await harness();
+  await h.outbox.enqueue(chat());
+  await h.outbox.prepareSnapshot();
+  await h.outbox.enqueue(message);
+  await connect(h, session({ committed_source_seq: 1 }));
+  assert.equal(await h.outbox.currentSnapshotManifest(), null);
+  assert.deepEqual(h.sockets[0].sent.map(JSON.parse).slice(1).map(({ payload }) => payload.source_seq), [2]);
+});
+
 test('snapshot begin/chunks/commit resume by acknowledged chunk and gate later deltas', async () => {
   const h = await harness();
   await h.outbox.enqueue(chat(), id(), 'passive');

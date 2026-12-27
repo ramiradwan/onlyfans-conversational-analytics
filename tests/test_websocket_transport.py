@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -213,14 +213,12 @@ def bind_agent_payload(message: dict, session: dict, hello: dict) -> dict:
     return message
 
 
-def commit_fixture_snapshot(socket, session: dict, hello: dict) -> tuple[dict, dict]:
+def fixture_snapshot_frames(session: dict, hello: dict) -> list[dict]:
     begin = bind_agent_payload(fixture("ingest.snapshot"), session, hello)
     begin["payload"].update(
         chunk_count=2,
         record_counts={"chats": 1, "messages": 1, "coverage_evidence": 0},
     )
-    socket.send_json(begin)
-    assert socket.receive_json()["type"] == "ingest.ack"
     identity = {
         name: begin["payload"][name]
         for name in (
@@ -281,19 +279,21 @@ def commit_fixture_snapshot(socket, session: dict, hello: dict) -> tuple[dict, d
             },
         },
     ]
-    for frame in frames:
-        socket.send_json(frame)
-        assert socket.receive_json()["type"] == "ingest.ack"
     commit = {
         "type": "ingest.snapshot",
         "protocol_version": "2",
         "message_id": str(uuid4()),
         "payload": {**identity, "frame_kind": "commit", "chunk_count": 2},
     }
-    socket.send_json(commit)
-    ack = socket.receive_json()
-    assert ack["type"] == "ingest.ack"
-    return commit, ack
+    return [begin, *frames, commit]
+
+
+def commit_fixture_snapshot(socket, session: dict, hello: dict) -> tuple[dict, dict]:
+    for frame in fixture_snapshot_frames(session, hello):
+        socket.send_json(frame)
+        ack = socket.receive_json()
+        assert ack["type"] == "ingest.ack"
+    return frame, ack
 
 
 def test_agent_and_bridge_complete_role_specific_handshakes() -> None:
@@ -427,6 +427,66 @@ def test_agent_drop_reconnects_with_new_connection_and_fence() -> None:
             first_session["payload"]["fencing_token"]
             != second_session["payload"]["fencing_token"]
         )
+
+
+@pytest.mark.parametrize("with_checkpoint", [False, True])
+def test_delete_all_during_upload_reconnects_for_the_authoritative_resume_action(monkeypatch, with_checkpoint):
+    from app.api.endpoints import transport_ws
+    from app.persistence.retention import CreatorVaultRetention
+
+    # A deletion barrier survives the shared manager's test reset.
+    manager = InMemoryTransportManager(create_canonical_repositories("memory"))
+    monkeypatch.setattr(transport_ws, "transport_manager", manager)
+    database = manager.canonical_database
+    deletion = CreatorVaultRetention(database, clock=lambda: datetime.fromisoformat("2026-07-19T10:00:30Z"))
+    with TestClient(app) as client:
+        if with_checkpoint:
+            with client.websocket_connect("/__test__/agent-protocol") as first:
+                hello, session = agent_handshake(first)
+                commit_fixture_snapshot(first, session, hello)
+                frames = fixture_snapshot_frames(session, hello)
+                snapshot_id = str(uuid4())
+                for frame in frames:
+                    frame["payload"]["snapshot_id"] = snapshot_id
+                frames[0]["payload"]["through_seq"] = 11
+                frames[2]["payload"]["records"][0]["message"] = fixture("ingest.delta")["payload"]["change"]["message"]
+                for frame in frames[:-1]:
+                    first.send_json(frame)
+                    assert first.receive_json()["type"] == "ingest.ack"
+
+        with client.websocket_connect("/__test__/agent-protocol") as agent:
+            hello, session = agent_handshake(agent)
+            if with_checkpoint:
+                assert session["payload"]["pending_snapshot_id"] == snapshot_id
+                following = bind_agent_payload(frames[-1], session, hello)
+            else:
+                begin, following, _, early_commit = fixture_snapshot_frames(session, hello)
+                agent.send_json(begin)
+                assert agent.receive_json()["type"] == "ingest.ack"
+                # Missing chunks alone do not invalidate the upload or end the session.
+                agent.send_json(early_commit)
+                assert agent.receive_json()["payload"]["code"] == "snapshot_incomplete"
+            client.portal.call(database.writer.run, deletion.delete_all, DEV_ACCOUNT_ID)
+            agent.send_json(following)
+            # A second frame makes a missing close observable without a wait.
+            agent.send_json(following)
+            rejected = agent.receive_json()
+            assert rejected["type"] == "ingest.rejected"
+            assert rejected["payload"]["code"] == "snapshot_incomplete"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                agent.receive_json()
+            assert closed.value.code == 1013
+
+        with client.websocket_connect("/__test__/agent-protocol") as renewed:
+            hello, session = agent_handshake(renewed)
+            assert session["payload"]["pending_snapshot_id"] is None
+            assert session["payload"]["resume_action"] == ("resume" if with_checkpoint else "snapshot_required")
+            if not with_checkpoint:
+                commit_fixture_snapshot(renewed, session, hello)
+            renewed.send_json(bind_agent_payload(fixture("ingest.delta"), session, hello))
+            assert renewed.receive_json()["payload"]["committed_source_seq"] == 11
+            with database.read() as db:
+                assert [row[0] for row in db.execute("SELECT message_id FROM account_messages")] == ["message-2"]
 
 
 def test_valid_fixture_exchange_routes_ack_and_presence_end_to_end() -> None:
@@ -2162,19 +2222,27 @@ def test_live_coverage_repair_is_bounded_and_new_messages_resume():
             delta.update(message_id=str(uuid4()))
             delta["payload"].update(event_id=str(uuid4()), source_seq=sequence, change=change)
             agent.send_json(delta)
+            return delta
 
         def unknown(sequence):
-            send(sequence, dict(type="coverage.observed", evidence=dict(type="inventory.member",
+            return send(sequence, dict(type="coverage.observed", evidence=dict(type="inventory.member",
                 generation_id=str(uuid4()), conversation_id="chat-1")))
 
-        def repair(through):
+        def repair(through, message=None):
             begin = bind_agent_payload(fixture("ingest.snapshot"), session, hello)
-            begin["payload"].update(snapshot_id=str(uuid4()), through_seq=through, chunk_count=0,
-                                    record_counts=dict(chats=0, messages=0, coverage_evidence=0))
+            count = int(message is not None)
+            begin["payload"].update(snapshot_id=str(uuid4()), through_seq=through, chunk_count=count,
+                                    record_counts=dict(chats=0, messages=count, coverage_evidence=0))
             agent.send_json(begin)
             assert agent.receive_json()["type"] == "ingest.ack"
             for name in ("through_seq", "record_counts", "max_frame_bytes"):
                 begin["payload"].pop(name)
+            if message:
+                payload = dict(begin["payload"], frame_kind="chunk", chunk_index=0, entity_kind="message",
+                               records=[dict(tombstone=False, message=message)])
+                payload.pop("chunk_count")
+                agent.send_json(dict(begin, payload=payload, message_id=str(uuid4())))
+                assert agent.receive_json()["type"] == "ingest.ack"
             begin["message_id"] = str(uuid4())
             begin["payload"]["frame_kind"] = "commit"
             agent.send_json(begin)
@@ -2182,8 +2250,7 @@ def test_live_coverage_repair_is_bounded_and_new_messages_resume():
 
         # The extension can already have four requests outstanding. A gap
         # rejection would independently start a second snapshot.
-        for index in range(1, 5):
-            unknown(checkpoint + index)
+        refused = [unknown(checkpoint + index) for index in range(1, 5)]
         assert agent.receive_json()["type"] == "ingest.rejected"
         request = agent.receive_json()
         assert request["type"] == "sync.required"
@@ -2191,28 +2258,41 @@ def test_live_coverage_repair_is_bounded_and_new_messages_resume():
         assert request["payload"]["expected_next_source_seq"] == checkpoint + 1
         for _ in range(3):
             assert agent.receive_json()["payload"]["code"] == "invariant_failed"
-        repair(checkpoint + 4)
-        for offset in range(20):
-            unknown(checkpoint + 5 + offset)
+        # A snapshot that did not advance cannot trigger another request for
+        # the same frozen data. Retrying the identical batch stays bounded.
+        repair(checkpoint)
+        for delta in refused * 5:
+            agent.send_json(delta)
             assert agent.receive_json()["payload"]["code"] == "invariant_failed"
-        # A refused message or snapshot cannot request another repair.
-        send(checkpoint + 5, dict(type="message.upsert", message=dict(message_id="bad", chat_id="missing",
-            sender_platform_user_id="fan-1", text="sample", sent_at="2026-07-19T10:01:00Z", direction="inbound")))
+        repair(checkpoint + 4)
+        # These events arrived after the first snapshot froze its through_seq.
+        unknown(checkpoint + 5)
+        queued = dict(message_id="queued", chat_id="chat-1", sender_platform_user_id="fan-1",
+                      text="sample", sent_at="2026-07-19T10:01:00Z", direction="inbound")
+        send(checkpoint + 6, dict(type="message.upsert", message=queued))
         assert agent.receive_json()["type"] == "ingest.rejected"
-        send(checkpoint + 5, dict(type="message.upsert", message=dict(message_id="later", chat_id="chat-1",
+        request = agent.receive_json()
+        assert request["type"] == "sync.required"
+        assert request["payload"]["expected_next_source_seq"] == checkpoint + 5
+        assert agent.receive_json()["payload"]["code"] == "invariant_failed"
+        repair(checkpoint + 6, queued)
+        send(checkpoint + 7, dict(type="message.upsert", message=dict(message_id="later", chat_id="chat-1",
             sender_platform_user_id="fan-1", text="sample", sent_at="2026-07-19T10:02:00Z", direction="inbound")))
         assert agent.receive_json()["type"] == "ingest.ack"
         with transport_manager.canonical_database.read() as db:
-            assert db.execute("SELECT 1 FROM account_messages WHERE message_id='later'").fetchone()
+            assert db.execute("SELECT count(*) FROM account_messages WHERE message_id IN ('queued','later')").fetchone()[0] == 2
+        # A refused message or snapshot cannot request another repair.
+        send(checkpoint + 8, dict(type="message.upsert", message=dict(message_id="bad", chat_id="missing",
+            sender_platform_user_id="fan-1", text="sample", sent_at="2026-07-19T10:03:00Z", direction="inbound")))
+        assert agent.receive_json()["type"] == "ingest.rejected"
         bad = bind_agent_payload(fixture("ingest.snapshot"), session, hello)
         for name in ("through_seq", "record_counts", "max_frame_bytes"):
             bad["payload"].pop(name)
         bad["payload"].update(frame_kind="commit", snapshot_id=str(uuid4()))
         agent.send_json(bad)
         assert agent.receive_json()["type"] == "ingest.rejected"
-        unknown(checkpoint + 6)
+        agent.send_json(bad)
         assert agent.receive_json()["type"] == "ingest.rejected"
-        assert agent.receive_json()["type"] == "sync.required"
 
 
 @pytest.mark.asyncio

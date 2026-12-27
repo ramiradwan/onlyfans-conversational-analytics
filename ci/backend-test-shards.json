@@ -372,6 +372,7 @@
     "tests/test_message_analysis_reads.py": 1,
     "tests/test_message_expiry.py": 1,
     "tests/test_message_observations.py": 1,
+    "tests/test_messages_after_deletion.py": 1,
     "tests/test_msix_packaging.py": 4,
     "tests/test_new_store_creation.py": 1,
     "tests/test_nlp_canonical_execution.py": 4,

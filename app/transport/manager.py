@@ -104,16 +104,6 @@ def authorized_account_ids() -> frozenset[str]:
 
 
 @dataclass(slots=True)
-class CoverageRepair:
-    """One repair until a live delta commits, including frames already in flight."""
-    waiting: bool = True
-    refused_sequence: int | None = None
-
-    def blocks(self, sequence: int) -> bool:
-        return self.waiting or (self.refused_sequence is not None and sequence > self.refused_sequence)
-
-
-@dataclass(slots=True)
 class AgentLease:
     websocket: WebSocket
     principal_id: str
@@ -127,7 +117,8 @@ class AgentLease:
     last_heartbeat_at: datetime
     lease_timeout_seconds: int = LEASE_TIMEOUT_SECONDS
     status: Literal["connected", "stale", "disconnected"] = "connected"
-    coverage_repair: CoverageRepair | None = None
+    refused_coverage_seq: int | None = None
+    pending_snapshot_id: UUID | None = None
 
 
 class ProgressStream:

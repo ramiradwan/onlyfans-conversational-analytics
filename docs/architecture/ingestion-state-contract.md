@@ -324,10 +324,10 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** A creator removes an account's messages, a conversation, a participant or an individual message.
 - **Precondition:** The caller holds deletion authority for the account.
 - **Expected disposition:** Removal is durable. Ordinary delivery of covered content is acknowledged without storing it. A later message is stored even if its parent must be recreated.
-- **Expected state mutation:** Record the latest of the request time, prior cutoff and newest ordinary send time in scope. For a single message retain the identifier permanently. Remove the affected rows and queue erasure. A later message can create a nameless chat, with the sender as participant for incoming messages.
+- **Expected state mutation:** Record the latest of the request time, prior cutoff, ordinary send times and import start times in scope. For a single message retain the identifier permanently. Remove the affected rows and queue erasure. A later message can create a nameless chat. Only profile evidence records its owner.
 - **Expected non-mutation:** Earlier content stays absent. A missing timestamp cannot establish later delivery. A returned chat cannot claim a history boundary that deletion or expiry removed.
-- **Retryability:** Replayed and staged messages use the same cutoff. An unexpected ignored insert fails the transaction.
-- **Persistent/restart expectation:** Migration 0041 resets receipts for streams with broad deletions. A first upload can resume if it depends on no old receipt and every received message is accounted for and admissible. Restore reconciles the greatest cutoff with current deletion authority.
+- **Retryability:** Replayed and staged messages use the same cutoff. Commit requires every received message to be staged or accounted for as deliberately omitted. An unexpected ignored insert fails the transaction.
+- **Persistent/restart expectation:** Migration 0041 reconciles earlier account cutoffs from retained managed requests before resetting receipts for streams with broad deletions. A first upload can resume if it depends on no old receipt and every received message is accounted for and admissible. Restore reconciles the greatest cutoff with current deletion authority.
 - **Protected invariant:** A reader with an older snapshot cannot publish an erased inbox page. The last reader releases the log for cleanup.
 
 #### Entry D02: Snapshot coverage under current consent
@@ -346,11 +346,22 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** A live coverage delta fails a coverage invariant.
 - **Precondition:** The connection owns the active stream.
 - **Expected disposition:** Send `ingest.rejected` followed by one `sync.required` with reason `invariant_failed`. Refuse already queued dependent deltas while waiting for that snapshot.
-- **Expected state mutation:** A committed snapshot resumes delivery. The next accepted live delta permits another repair request.
+- **Expected state mutation:** A committed snapshot covering the refused sequence resumes delivery and permits another repair request for later events.
 - **Expected non-mutation:** A refusal advances no checkpoint. Refused messages and snapshot frames do not request repair.
 - **Retryability:** Repeated refusals without progress do not start more uploads.
 - **Persistent/restart expectation:** The request belongs to one connection. Reconnection checks the durable checkpoint and staging again.
 - **Protected invariant:** Missing evidence cannot cause an endless series of repair requests.
+
+#### Entry D04: Upload interrupted by deletion
+- **Classification:** `normative behavior`
+- **Stimulus:** A chunk or commit refers to an upload removed by a deletion.
+- **Precondition:** The connection acknowledged that upload or offered to resume it.
+- **Expected disposition:** Send `ingest.rejected` with `snapshot_incomplete` and close with 1013. A missing upload that was never offered or acknowledged receives only the rejection.
+- **Expected state mutation:** The next handshake reads the checkpoint and any surviving upload together.
+- **Expected non-mutation:** The rejected frame changes no checkpoint and requests no snapshot on the old connection.
+- **Retryability:** Do not retry the rejected frame in isolation.
+- **Persistent/restart expectation:** On ordinary resume the agent finishes any local snapshot build. It discards the snapshot if the checkpoint covers it. Otherwise it sends the begin frame before any later deltas. A server request for a snapshot follows the existing upload protocol.
+- **Protected invariant:** A later delta cannot advance the checkpoint beyond a pending repair.
 
 #### Entry N01: Valid snapshot begin frame
 - **Classification:** `normative behavior`
