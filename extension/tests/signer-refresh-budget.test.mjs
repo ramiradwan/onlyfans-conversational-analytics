@@ -45,7 +45,40 @@ test('failed persistence cannot admit recovery and cancellation after commit doe
   await assert.rejects(h.restart()(), { code: 'history_refresh_backoff' });
 });
 
-test('foreign or corrupt refresh state fails closed without overwriting evidence', async () => {
+test('a clock correction preserves the refresh interval and rolling limit across restarts', async () => {
+  const h = harness();
+  await h.restart()();
+  h.advance(15 * 60_000);
+  await h.restart()();
+  h.advance(-30 * 86_400_000);
+  await assert.rejects(h.restart()(), { code: 'history_refresh_backoff', retryAfterMs: 15 * 60_000 });
+  h.advance(15 * 60_000);
+  await h.restart()();
+  await assert.rejects(h.restart()(), { code: 'history_refresh_backoff', retryAfterMs: 30 * 60_000 });
+  h.advance(30 * 60_000);
+  await h.restart()();
+  assert.equal(h.count(), 4);
+});
+
+test('an unreadable refresh budget starts a new bounded series', async () => {
+  const future = 1_900_000_000_000;
+  for (const [creator, attempts] of [
+    ['test-account', ['bad']],
+    ['test-account', [future, future, future]],
+    ['test-account', [future, future - 900_000]],
+    ['', []],
+  ]) {
+    const h = harness();
+    await h.storage.runTransaction('readwrite', ['credentials'], (tx) => tx.put('credentials', {
+      key: SIGNER_REFRESH_BUDGET_KEY, creator_account_id: creator, attempts,
+    }));
+    await h.restart()();
+    await assert.rejects(h.restart()(), { code: 'history_refresh_backoff', retryAfterMs: 15 * 60_000 });
+    assert.equal(h.count(), 1);
+  }
+});
+
+test('foreign refresh state fails closed without overwriting evidence', async () => {
   const h = harness();
   const invalid = { key: SIGNER_REFRESH_BUDGET_KEY, creator_account_id: 'other-account', attempts: [] };
   await h.storage.runTransaction('readwrite', ['credentials'], (tx) => tx.put('credentials', invalid));

@@ -1,3 +1,4 @@
+import { recoveryClockSkewMs } from '../runtime/recovery-backoff.mts';
 import type { IngestionStorage } from './ingestion-types.mts';
 
 export const SIGNER_REFRESH_BUDGET_KEY = 'signer-refresh-budget';
@@ -5,29 +6,45 @@ export const SIGNER_REFRESH_INTERVAL_MS = 15 * 60_000;
 export const SIGNER_REFRESH_WINDOW_MS = 60 * 60_000;
 export const SIGNER_REFRESH_LIMIT = 3;
 
+function validReservations(stamps: number[]) {
+  if (!Array.isArray(stamps) || stamps.length > SIGNER_REFRESH_LIMIT) return false;
+  let earliest = 0;
+  for (const stamp of stamps) {
+    if (!Number.isSafeInteger(stamp) || stamp < earliest) return false;
+    earliest = stamp + SIGNER_REFRESH_INTERVAL_MS;
+  }
+  return true;
+}
+
 /** Commit the encrypted account-local recovery budget before any browser side effect. */
 export async function reserveSignerRecovery({ storage, creatorAccountId, signal, now = Date.now }: {
   storage: IngestionStorage; creatorAccountId: string; signal?: AbortSignal; now?: () => number;
 }) {
   signal?.throwIfAborted();
-  const time = now();
-  await storage.runTransaction('readwrite', ['credentials'], async (tx) => {
+  const retryAfterMs = await storage.runTransaction('readwrite', ['credentials'], async (tx) => {
     const saved = await tx.get('credentials', SIGNER_REFRESH_BUDGET_KEY);
-    if (saved !== undefined && (saved?.key !== SIGNER_REFRESH_BUDGET_KEY
-      || saved.creator_account_id !== creatorAccountId || Object.keys(saved).length !== 3
-      || !Array.isArray(saved.attempts) || saved.attempts.length > SIGNER_REFRESH_LIMIT
-      || saved.attempts.some((stamp) => !Number.isSafeInteger(stamp) || stamp < 0))) {
-      throw new Error('Invalid signer refresh budget');
+    if (typeof saved?.creator_account_id === 'string' && saved.creator_account_id.trim()
+      && saved.creator_account_id !== creatorAccountId) {
+      throw new Error('Signer refresh budget belongs to another account');
     }
-    const attempts = (saved?.attempts ?? []).filter((stamp) => stamp > time - SIGNER_REFRESH_WINDOW_MS).sort((a, b) => a - b);
+    const stamps = saved?.key === SIGNER_REFRESH_BUDGET_KEY && saved.creator_account_id === creatorAccountId
+      && Object.keys(saved).length === 3 && validReservations(saved.attempts) ? saved.attempts : [];
+    const time = now();
+    // Keep the spacing of earlier reservations when the newest one is in the future.
+    const skew = recoveryClockSkewMs(stamps.at(-1) ?? time, time);
+    const attempts = stamps.map(stamp => Math.max(0, stamp - skew))
+      .filter(stamp => stamp > time - SIGNER_REFRESH_WINDOW_MS);
     const next = Math.max((attempts.at(-1) ?? -SIGNER_REFRESH_INTERVAL_MS) + SIGNER_REFRESH_INTERVAL_MS,
       attempts.length >= SIGNER_REFRESH_LIMIT ? (attempts[0] ?? 0) + SIGNER_REFRESH_WINDOW_MS : 0);
-    if (time < next) throw Object.assign(new Error('Automatic platform refresh is cooling down'), {
-      code: 'history_refresh_backoff', retryAfterMs: next - time,
-    });
     signal?.throwIfAborted();
-    await tx.put('credentials', { key: SIGNER_REFRESH_BUDGET_KEY,
-      creator_account_id: creatorAccountId, attempts: [...attempts, time] });
+    if (time >= next) attempts.push(time);
+    if (skew || time >= next) await tx.put('credentials', { key: SIGNER_REFRESH_BUDGET_KEY,
+      creator_account_id: creatorAccountId, attempts });
+    return Math.max(0, next - time);
+  });
+  // Throwing inside the transaction would roll back the clock correction.
+  if (retryAfterMs) throw Object.assign(new Error('Automatic platform refresh is cooling down'), {
+    code: 'history_refresh_backoff', retryAfterMs,
   });
   // Cancellation after reservation still consumes a possible browser side effect.
   signal?.throwIfAborted();

@@ -8,6 +8,11 @@ export const CONNECTION_STABLE_MS = 10_000;
 export const CONNECTION_COOLDOWN_MS = 300_000;
 export const CONNECTION_ATTEMPT_LIMIT = 6;
 
+/** Shift impossible timestamps back once. Persist the correction so polling cannot renew a wait. */
+export function recoveryClockSkewMs(timestamp: number, now: number, maxAheadMs = 0) {
+  return Math.max(0, timestamp - now - maxAheadMs);
+}
+
 export function connectionRetryDelay(attempt: number, random = Math.random, baseMs = 1_000, maxMs = 60_000) {
   if (attempt >= CONNECTION_ATTEMPT_LIMIT) return CONNECTION_COOLDOWN_MS;
   const exponential = Math.min(maxMs, baseMs * 2 ** Math.max(0, attempt - 1));
@@ -36,28 +41,29 @@ export function createConnectionRecovery({ storage, now = Date.now, random = Mat
   random?: () => number;
 }) {
   const queue = new SerialExecutor();
+  async function load() {
+    const saved = (await storage.get([CONNECTION_RECOVERY_KEY]))[CONNECTION_RECOVERY_KEY];
+    const time = now();
+    if (!isRecoveryState(saved)) return { time, attempts: 0, retryAfterMs: 0 };
+    const skew = recoveryClockSkewMs(saved.next_attempt_at, time, CONNECTION_COOLDOWN_MS);
+    const next = saved.next_attempt_at - skew;
+    if (skew) await storage.set({ [CONNECTION_RECOVERY_KEY]: { ...saved, next_attempt_at: next } });
+    return { time, attempts: saved.attempts, retryAfterMs: Math.max(0, next - time) };
+  }
   return Object.freeze({
     retryAfterMs() {
-      return queue.run(async () => {
-        const saved = (await storage.get([CONNECTION_RECOVERY_KEY]))[CONNECTION_RECOVERY_KEY];
-        const next = saved && typeof saved === 'object' && 'next_attempt_at' in saved ? saved.next_attempt_at : null;
-        return Math.max(0, Number(next ?? 0) - now());
-      });
+      return queue.run(async () => (await load()).retryAfterMs);
     },
     reserve() {
       return queue.run(async () => {
-        const saved = (await storage.get([CONNECTION_RECOVERY_KEY]))[CONNECTION_RECOVERY_KEY];
-        if (saved !== undefined && !isRecoveryState(saved)) {
-          throw new Error('Invalid connection recovery state');
-        }
-        const time = now();
-        if (saved && time < saved.next_attempt_at) {
+        const { time, attempts: previous, retryAfterMs } = await load();
+        if (retryAfterMs) {
           throw Object.assign(new Error('Automatic connection recovery is cooling down'), {
-            code: 'companion_recovery_backoff', retryAfterMs: saved.next_attempt_at - time,
+            code: 'companion_recovery_backoff', retryAfterMs,
           });
         }
         // A completed circuit cooldown admits one new bounded sequence.
-        const attempts = (saved?.attempts === CONNECTION_ATTEMPT_LIMIT ? 0 : saved?.attempts ?? 0) + 1;
+        const attempts = previous === CONNECTION_ATTEMPT_LIMIT ? 1 : previous + 1;
         await storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts,
           next_attempt_at: time + connectionRetryDelay(attempts, random) } });
       });
