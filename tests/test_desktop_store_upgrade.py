@@ -57,7 +57,7 @@ def seed(root, store, version, tmp_path):
     if version:
         MigrationRunner(database, migrations_dir=catalog(store, version, tmp_path)).run()
     else:
-        with database.transaction() as connection:
+        with database.fresh(create=True) as connection:
             MigrationRunner._ensure_ledger(connection)
 
 

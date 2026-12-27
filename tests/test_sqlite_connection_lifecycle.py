@@ -17,7 +17,7 @@ def test_interrupted_reopen_keeps_private_wal_and_shared_memory(tmp_path):
     from app.persistence.private_files import private_file_identity
 
     database = database_module.AuthSQLite(tmp_path / "auth.sqlite3", encryption_key=b"r" * 32)
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute("CREATE TABLE sample (value INTEGER NOT NULL)")
         connection.execute("INSERT INTO sample VALUES (42)")
     sidecars = [database.path.with_name(database.path.name + suffix) for suffix in ("-wal", "-shm")]
@@ -54,7 +54,7 @@ def test_first_wal_connection_keeps_private_sidecars_when_another_closes(tmp_pat
         with closing(database_module.open_encrypted_sqlite(database.path, b"r" * 32)) as previous:
             previous.execute("PRAGMA journal_mode = DELETE")
             previous.execute("CREATE TABLE sample (value INTEGER)")
-    with closing(database.connect()) as first:
+    with database.fresh(create=True) as first:
         with closing(database.connect()) as second:
             second.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
         first.execute("BEGIN IMMEDIATE")
@@ -67,7 +67,7 @@ def test_first_wal_connection_keeps_private_sidecars_when_another_closes(tmp_pat
 def test_connection_ownership_rejects_other_owners_detached_and_closed_handles(tmp_path):
     database = database_module.CanonicalSQLite(tmp_path / 'owned.sqlite3', encryption_key=b'r' * 32)
     other_owner = database_module.CanonicalSQLite(database.path, encryption_key=b'r' * 32)
-    with closing(database.connect()) as owned, closing(other_owner.connect()) as foreign:
+    with database.fresh(create=True) as owned, closing(other_owner.connect()) as foreign:
         assert database.owns_connection(owned)
         assert not database.owns_connection(foreign)
         assert not other_owner.owns_connection(owned)
@@ -110,7 +110,7 @@ def test_native_open_and_close_use_same_transition_lock(tmp_path, monkeypatch) -
 
     monkeypatch.setattr(database_module.sqlite3, "connect", checked_connect)
     database = database_module.ProjectionsSQLite(path, encryption_key=b"r" * 32)
-    connection = database.connect()
+    connection = database.connect(create=True)
     assert native_open_observed
 
     original_close_native = database_module._TrackedConnection._close_native
@@ -140,7 +140,7 @@ def test_blocked_native_close_remains_tracked_until_native_teardown_finishes(
 ) -> None:
     path = tmp_path / "blocked-close.sqlite3"
     database = database_module.ProjectionsSQLite(path, encryption_key=b"r" * 32)
-    connection = database.connect()
+    connection = database.connect(create=True)
     close_started = Event()
     release_close = Event()
     errors: list[BaseException] = []
@@ -207,7 +207,7 @@ def test_connection_configuration_cancellation_closes_native_handle(
         operation = lambda: database_module.open_encrypted_sqlite(path, b"r" * 32)
     else:
         monkeypatch.setattr(database, "_configure_cipher", cancelled)
-        operation = database.connect if opening == "runtime" else lambda: database.open_detached(path)
+        operation = lambda: database.connect(create=True) if opening == "runtime" else database.open_detached(path)
     with pytest.raises(asyncio.CancelledError):
         operation()
     assert len(connections) == 1
@@ -224,7 +224,7 @@ def test_private_file_observation_preserves_live_sqlcipher_write_lock(tmp_path):
     from app.persistence.private_files import PrivateFileSecurityError, private_file_identity
 
     database = database_module.ProjectionsSQLite(tmp_path / "write-lock.sqlite3", encryption_key=b"r" * 32)
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute("CREATE TABLE fixture (value INTEGER NOT NULL)")
         connection.execute("INSERT INTO fixture VALUES (1)")
 

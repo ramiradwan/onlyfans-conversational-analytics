@@ -16,6 +16,7 @@ from app.core.first_run import VerifiedGrantBindings, initialize_production_conf
 from app.core.startup_maintenance import StartupRefused, inspect_retained_state
 from app.persistence.database import AuthSQLite
 from app.security import local_data_key
+from tests.kept_connections import connections_kept
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat, pytest.mark.serial]
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +29,7 @@ def snapshot(root):
 
 def auth_store(root):
     database = AuthSQLite(root / "auth.sqlite3")
-    with database.transaction() as connection:
+    with database.fresh(create=True) as connection:
         connection.execute("CREATE TABLE reviewed_marker (value TEXT)")
         connection.execute("INSERT INTO reviewed_marker VALUES ('synthetic-retained-state')")
 
@@ -616,7 +617,7 @@ def _pending_compaction(tmp_path):
     path = tmp_path / store.filename
     db = ProjectionsSQLite(path, key_scope=store.key_scope)
     runner = MigrationRunner(db, migrations_dir=store.catalog)
-    with db.read() as connection:
+    with db.fresh(create=True) as connection:
         runner._ensure_ledger(connection)
         for migration in runner._load_catalog(connection):
             runner._apply(connection, migration)
@@ -1130,7 +1131,7 @@ def test_start_with_pending_migration_ignores_the_record(tmp_path, monkeypatch):
     assert [event for event in statements if event[0] == path] == _pair(path) * 4
 
 
-@pytest.mark.parametrize("damage", ["read", "snapshot", "processing", "update_slot", "recovery"])
+@pytest.mark.parametrize("damage", ["read", "snapshot", "processing", "kept", "recovery"])
 def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
     from app.persistence import sqlite_api
     from app.persistence.database import ProcessingConnections, SQLiteFileChangedError
@@ -1154,14 +1155,14 @@ def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
         monkeypatch.setattr(store, "_quarantine_unlocked", lambda: None)
         with pytest.raises(ProjectionStorageUnavailable):
             store.ensure_ready()
-    elif damage == "update_slot":
+    elif damage == "kept":
         database = _owner(stores[2])(paths[2])
         error = sqlite_api.DatabaseError("synthetic")
         error.sqlite_errorcode = 11
-        with database.update_connections():
+        with connections_kept():
             with database.read():
                 pass
-            # The connection kept for the update reports the damage.
+            # The connection that the first read has left reports the damage.
             with pytest.raises(sqlite_api.DatabaseError), database.read():
                 raise error
     else:
@@ -1172,7 +1173,7 @@ def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
                 with database.read() as connection:
                     connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
             elif damage == "snapshot":
-                with database.read_snapshot(existing_only=True):
+                with database.read_snapshot(require_wal=True):
                     pass
             else:
                 with ProcessingConnections(database) as connections, database.read(connections=connections):
@@ -1225,7 +1226,7 @@ def test_damage_on_a_directly_opened_connection_is_observed(tmp_path, reader):
     else:
         store = (ProjectionsSQLite if reader in ("question", "search") else CanonicalSQLite)(
             path, encryption_key=b"k" * 32)
-        with store.transaction() as connection:
+        with store.fresh(create=True) as connection:
             connection.execute("CREATE TABLE records(value INTEGER)")
         expected = sqlite_api.DatabaseError
         if reader == "catch_up":
@@ -1299,7 +1300,8 @@ def test_record_omits_unvalidated_and_open_stores(tmp_path):
     for store, path in zip(stores[:3], paths[:3]):
         _owner(store)(path)
     # No migration runner validated this file in the process.
-    _write(paths[3], stores[3], "CREATE TABLE unvalidated(id INTEGER PRIMARY KEY)")
+    with LocalSQLite(paths[3], key_scope=stores[3].key_scope).fresh(create=True) as connection:
+        connection.execute("CREATE TABLE unvalidated(id INTEGER PRIMARY KEY)")
     held = LocalSQLite(paths[2], key_scope=stores[2].key_scope).connect()
     try:
         _recorded(tmp_path, close=True)

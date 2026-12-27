@@ -7,8 +7,7 @@ from app.core.lifecycle_receipts import startup_timed, startup_span, startup_cou
 import hashlib
 import json
 import secrets
-from contextlib import ExitStack, contextmanager, nullcontext
-from functools import wraps
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from threading import RLock
@@ -146,19 +145,6 @@ class ProjectionCandidate:
 
 class ProjectionCutChanged(CanonicalRevisionChanged):
     """The staged publication crossed the daily selection boundary."""
-
-
-def _update_connections(operation):
-    @wraps(operation)
-    def run(self, *args, **kwargs):
-        with ExitStack() as stack:
-            if self._uses_analysis_facts:
-                for owner in (getattr(self.source, "history", None), self.projections):
-                    scope = getattr(getattr(owner, "database", None), "update_connections", None)
-                    if scope is not None:
-                        stack.enter_context(scope())
-            return operation(self, *args, **kwargs)
-    return run
 
 
 class AnalyticsPipeline:
@@ -410,7 +396,6 @@ class AnalyticsPipeline:
                 return bool(matched)
         return source_identity(self.source, account_id) == identity
 
-    @_update_connections
     def build_candidate(
         self,
         creator_account_id: str,
@@ -594,7 +579,6 @@ class AnalyticsPipeline:
             raise CanonicalRevisionChanged()
         return artifact
 
-    @_update_connections
     def publish_candidate(self, candidate: ProjectionCandidate) -> PipelineRun:
         """Perform the scheduler-approved canonical witness/CAS publication."""
 

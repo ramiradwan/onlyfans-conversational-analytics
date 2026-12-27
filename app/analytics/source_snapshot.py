@@ -69,7 +69,12 @@ class SourceCatalog:
     load: Callable[[str], dict | None] = field(repr=False, compare=False)
     load_header: Callable[[str], dict | None] = field(repr=False, compare=False)
     identity_proof: object | None = field(default=None, repr=False, compare=False)
-    question_db: object | None = field(default=None, repr=False, compare=False)
+    build: object | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def question_db(self):
+        """The connection of the build that made this catalog, while that build runs."""
+        return None if self.build is None else self.build.db
 
     @property
     def view_revision(self) -> int:

@@ -19,8 +19,8 @@ def _merge_value(left, right):
     return left if right in _STATES else "conflict"
 
 
-def _merge_json(previous: str, incoming: str) -> str:
-    """Commutative, idempotent join of two validated observations."""
+def merge_observation(previous: str, incoming: str) -> str:
+    """Commutative, idempotent join of two validated observations. Canonical connections have it as an SQL function."""
     old, new = json.loads(previous), json.loads(incoming)
     old["sources"] = sorted(set(old["sources"]).union(new["sources"]))
     old["basis"] = max(old["basis"], new["basis"], key=_BASES.index)
@@ -47,7 +47,6 @@ def observe_message(connection, key, event_id, message, now):
         return
     # A redacted event has no scope references. Even a subsequent independent
     # creator import with the same ID cannot inherit that stale enrichment.
-    connection.create_function("merge_observation", 2, _merge_json, deterministic=True)
     connection.execute(
         """INSERT INTO message_observations(creator_account_id,message_id,observation_json,recorded_at)
            SELECT m.creator_account_id,m.message_id,?,?
@@ -77,7 +76,6 @@ def observe_snapshot(connection, scope, now):
         ).fetchone():
             raise ValueError("message observations require canonical schema 36")
         return
-    connection.create_function("merge_observation", 2, _merge_json, deterministic=True)
     connection.execute(
         """INSERT INTO message_observations(creator_account_id,message_id,observation_json,recorded_at)
            SELECT s.creator_account_id,s.message_id,json_extract(s.record_json,'$.message.observation'),?

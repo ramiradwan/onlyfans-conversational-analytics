@@ -4,7 +4,7 @@ import logging
 import asyncio
 import os
 import time
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from functools import lru_cache
 from importlib import import_module
 from threading import Event
@@ -48,6 +48,7 @@ from app.core.readiness import STORES, startup_step
 from app.core.resource_paths import resource_path
 from app.core.trusted_extensions import trusted_extensions
 from app.persistence.auth import InstallationKeyReference, SQLiteAuthenticationStore
+from app.persistence.database import keep_connections
 from app.persistence.history import ProjectionReplayPending
 from app.persistence.store_writer import WriterClosed
 from app.security.activation_gate import (
@@ -536,6 +537,7 @@ async def startup_event():
         await start_optional_dependencies()
     activate_runtime()
     await broadcast.connect()
+    keep_connections(True)
     if disposable:
         from app.persistence.deletion_operations import ManagedDeletionOperations
 
@@ -581,7 +583,18 @@ async def startup_event():
     # background; readiness must not wait on this potentially slow replay.
     _analytics_runtime().launch_default_analytics_runtime()
 
+
+@asynccontextmanager
+async def _connections_closed_after():
+    try:
+        yield
+    finally:
+        # The normal close of a store is only recorded once none of its connections is open.
+        keep_connections(False)
+
+
 @app.on_event("shutdown")
+@_connections_closed_after()
 async def shutdown_event():
     global _grant_refresh
     app.state.runtime_shutdown_drained = False

@@ -314,6 +314,7 @@
     "tests/test_companion_pairing_persistence.py": 1,
     "tests/test_config_identity_sqlite_migration.py": 4,
     "tests/test_configured_startup_imports.py": 3,
+    "tests/test_connections_between_operations.py": 3,
     "tests/test_continuation_finalization.py": 2,
     "tests/test_continuous_analytics.py": 1,
     "tests/test_continuous_recovery.py": 4,
@@ -799,6 +800,10 @@
       {
         "selector": "tests/test_findings_capacity.py",
         "reason": "Encrypted SQLite keeps findings counts and storage limits exact through replay, migrations, cascades and recovery on Windows."
+      },
+      {
+        "selector": "tests/test_connections_between_operations.py",
+        "reason": "Verify Windows file ownership, sidecar handling and checkpoint completion when encrypted connections stay open between operations."
       },
       {
         "selector": "tests/test_sqlite_kept_connections.py",
@@ -1296,6 +1301,7 @@
     "tests/test_processing_replacement.py": 1,
     "tests/test_processing_file_security.py": 1,
     "tests/test_sqlite_kept_connections.py": 2,
+    "tests/test_connections_between_operations.py": 2,
     "tests/test_findings_capacity.py": 2,
     "tests/test_nlp_dispatch_fencing.py": 3,
     "tests/test_nlp_enrollment_reconciliation.py": 1,

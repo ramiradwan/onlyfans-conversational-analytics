@@ -13,6 +13,7 @@ from app.analytics.question_connections import QuestionConnectionPool, QuestionR
 from app.analytics.query_execution import QuestionBudget, QuestionLimits, QuestionLimitExceeded
 from app.persistence import sqlite_api
 from app.persistence.database import CanonicalSQLite, ProjectionsSQLite, LocalSQLite, SQLiteConfigurationError
+from tests.kept_connections import connections_kept
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
@@ -44,7 +45,7 @@ def connections(tmp_path):
     canonical = CanonicalSQLite(tmp_path / 'canonical.sqlite3', encryption_key=b'c' * 32)
     analytics = ProjectionsSQLite(tmp_path / 'analytics.sqlite3', encryption_key=b'a' * 32)
     for database in (canonical, analytics):
-        with database.transaction() as connection:
+        with database.fresh(create=True) as connection:
             connection.execute('CREATE TABLE records(value INTEGER)')
             connection.executemany('INSERT INTO records VALUES(?)', [(1,), (2,), (3,)])
     source = SimpleNamespace(history=SimpleNamespace(database=canonical))
@@ -294,6 +295,19 @@ def test_absent_sidecars_bind_only_during_cold_native_initialization(connections
     with borrow(case) as (canonical, _), canonical.read():
         canonical.execute('SELECT value FROM records').fetchall()
     assert LocalSQLite.open_connection_count(case.canonical.path) == 1
+
+
+def test_a_question_that_ends_last_empties_the_log_after_a_removal(connections):
+    case = connections
+    log = case.canonical.path.with_name('canonical.sqlite3-wal')
+    with connections_kept():
+        with borrow(case, budget(monotonic=lambda: 0.0)) as (canonical, _), canonical.read():
+            rows = canonical.execute('SELECT value FROM records')
+            assert rows.fetchone()[0] == 1
+            with case.canonical.deletion_transaction('account') as connection:
+                connection.execute('DELETE FROM records')
+            assert log.stat().st_size > 0 and rows.fetchone()[0] == 2
+        assert log.stat().st_size == 0
 
 
 def test_cleanup_deadline_failure_evicts_before_pair_can_be_reused(connections, monkeypatch):

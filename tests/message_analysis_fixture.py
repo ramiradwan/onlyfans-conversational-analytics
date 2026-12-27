@@ -31,6 +31,7 @@ from app.persistence.migrations import MigrationRunner
 from app.persistence.retention import CreatorVaultRetention
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.services.insights_service import _analytics_update_from_projection
+from tests.kept_connections import connections_kept
 
 NOW = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
 NAMESPACE = UUID("40000000-0000-4000-8000-000000000001")
@@ -66,14 +67,14 @@ def keep(database, path) -> None:
 
 def without_flushing(database) -> None:
     """Leave writing to the disk to the system. A process that ends loses nothing by that, only a power failure would."""
-    connect = database.connect
+    class Unflushed(type(database)):
+        def connect(self, **options):
+            connection = super().connect(**options)
+            connection.execute("PRAGMA synchronous=OFF")
+            return connection
 
-    def opened(**options):
-        connection = connect(**options)
-        connection.execute("PRAGMA synchronous=OFF")
-        return connection
-
-    database.connect = opened
+    # A copy of the database opens its own connections too.
+    database.__class__ = Unflushed
 
 
 class Analyzer(MessageAnalyzer):
@@ -133,11 +134,11 @@ class World:
 
     @contextmanager
     def opened(self):
-        """Keep one connection to each file."""
+        """Keep the connections open, as the app does."""
         if self.is_open:
             yield
             return
-        with self.messages.update_connections(), self.rows.update_connections():
+        with connections_kept():
             self.is_open = True
             try:
                 yield

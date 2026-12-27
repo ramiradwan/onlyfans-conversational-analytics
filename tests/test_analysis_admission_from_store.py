@@ -1,7 +1,7 @@
 """Analysis is admitted from the stored authority alone, whatever else the store is changing."""
 
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -13,6 +13,7 @@ from app.security.analysis_authorization import (
     creator_rebuild_policy, current_analysis_readiness, require_stored_analysis_run,
 )
 from app.security.runtime_policy import AuthContext, RuntimeAuthorizationDenied
+from tests.kept_connections import connections_kept
 from tests.test_analysis_restart_offline import ACCOUNT, NOW, PRINCIPAL, _seed_durable_authority
 from tests.test_analytics_rebuild_admission import creator_session
 
@@ -61,28 +62,29 @@ def admitted(ask, store, session):
 @contextmanager
 def before_statement(store, number, change):
     """Commit one change right before the numbered statement of an answer."""
-    connect, seen, changing = store.database.connect, [0], []
+    snapshot, seen = store.database.read_snapshot, [0]
 
+    def trace(statement):
+        seen[0] += 1
+        if seen[0] == number:
+            change()
+
+    @contextmanager
     def traced(**options):
-        connection = connect(**options)
+        # Trace the answer itself. Connection setup happens before the snapshot is handed out
+        # and a reused connection may have opened long before this request.
+        with snapshot(**options) as connection:
+            connection.set_trace_callback(trace)
+            try:
+                yield connection
+            finally:
+                connection.set_trace_callback(None)
 
-        def trace(statement):
-            if changing:
-                return
-            seen[0] += 1
-            if seen[0] == number:
-                changing.append(True)
-                change()
-                changing.clear()
-
-        connection.set_trace_callback(trace)
-        return connection
-
-    store.database.connect = traced
+    store.database.read_snapshot = traced
     try:
         yield seen
     finally:
-        del store.database.connect
+        del store.database.read_snapshot
 
 
 def moments(ask, seeded):
@@ -107,16 +109,18 @@ def test_another_session_closing_at_any_moment_of_an_answer_refuses_nothing(seed
 
 
 @EVERY_WAY_IN
-def test_a_lock_during_an_answer_refuses_the_next_one(seeded, ask):
-    other, answers = SQLiteAuthenticationStore(seeded.path), []
-    for number in moments(ask, seeded):
-        with before_statement(seeded.store, number, lambda: lock(other)):
-            answers.append(admitted(ask, seeded.store, seeded.session))
-        assert not admitted(ask, seeded.store, seeded.session), number
-        unlock(other)
-        assert admitted(ask, seeded.store, seeded.session)
-    # Only the answers that had not read anything yet saw the lock.
-    assert answers == [False, False] + [True] * (len(answers) - 2)
+@pytest.mark.parametrize("reuse", [False, True])
+def test_a_lock_during_an_answer_refuses_the_next_one(seeded, ask, reuse):
+    other = SQLiteAuthenticationStore(seeded.path)
+    with connections_kept() if reuse else nullcontext():
+        for number in moments(ask, seeded):
+            with before_statement(seeded.store, number, lambda: lock(other)):
+                # SQLite pins this snapshot on its first read. A lock before that read
+                # is visible now. A later one is visible from the next answer.
+                assert admitted(ask, seeded.store, seeded.session) == (number > 1), number
+            assert not admitted(ask, seeded.store, seeded.session), number
+            unlock(other)
+            assert admitted(ask, seeded.store, seeded.session)
 
 
 @EVERY_WAY_IN

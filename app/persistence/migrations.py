@@ -420,7 +420,7 @@ class MigrationRunner:
     def _supervised_read(self):
         """Only a store that can be made again names its damaged pages."""
         rebuildable = isinstance(self.database, ProjectionsSQLite)
-        with (self.database.read() as connection, cancellable_sql(connection, self.should_cancel),
+        with (self.database.fresh(create=True) as connection, cancellable_sql(connection, self.should_cancel),
               naming_damaged_pages(connection, self.should_cancel) if rebuildable else nullcontext()):
             yield connection
 
@@ -428,7 +428,7 @@ class MigrationRunner:
         self._check_cancellation()
         with process_migration_mutex(self.lock_path), InstallationMigrationLock(
             self.lock_path, timeout_seconds=self.lock_timeout_seconds
-        ):
+        ), self.database.nothing_kept():
             admitted = _consume_history(self.database.path)
             with self._supervised_read() as connection:
                 completed, validated = self._process_migrations(connection, admitted=admitted)

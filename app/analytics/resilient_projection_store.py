@@ -205,7 +205,7 @@ class LazySQLiteAnalyticsProjectionStore:
                 raise ProjectionStorageUnavailable()
 
         check_owner()
-        with store.database.read_snapshot(existing_only=True) as db:
+        with store.database.read_snapshot(require_wal=True) as db:
             check_identity(db)
             yield db
             db.rollback()

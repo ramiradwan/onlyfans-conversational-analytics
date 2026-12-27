@@ -265,7 +265,10 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
         while True:
             # Erasure that can go on starts at once.
             try:
-                await asyncio.wait_for(due.wait(), rest)
+                # Keep the wait in this task. On Python 3.11 wait_for can lose
+                # shutdown cancellation when its child finishes on the same turn.
+                async with asyncio.timeout(rest):
+                    await due.wait()
             except asyncio.TimeoutError:
                 pass
             due.clear()

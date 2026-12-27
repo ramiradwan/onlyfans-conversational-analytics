@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 import sqlite3
@@ -22,6 +22,7 @@ from app.analytics.errors import ProjectionUnavailable
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
 from app.analytics.query_handlers import no_later_creator_reply, pricing_discussions
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
+from app.persistence.database import keep_connections
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, RuntimePolicy
 
 
@@ -178,7 +179,10 @@ class SQLiteExchangeTarget:
         budget.check()
         if account != account_ref(self.source.account):
             raise ExchangeInvalid("analytics_exchange_account")
-        with self.repositories.database.update_connections(), self.stores.projections.database.update_connections():
+        # The running app keeps its connections open between the reads of a question.
+        keep_connections(True)
+        with ExitStack() as after:
+            after.callback(keep_connections, False)
             row = self.sidecar.execute("SELECT digest,generation FROM exchanges WHERE state='ready' AND generation=?",
                                       (self.active_generation(budget),)).fetchone()
             if row is None:

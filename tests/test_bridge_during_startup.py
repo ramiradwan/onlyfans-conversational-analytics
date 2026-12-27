@@ -247,14 +247,12 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
         binding = await bind(*args, **kwargs)
         if moment == "closes before the binding":
             inbox.become("starting")
-            asyncio.get_running_loop().call_later(.05, inbox.become, "ready")
         return binding
 
     async def listed(binding, *args, **kwargs):
         if moment == "closes during the list" and not calls:
             calls.append("closed")
             inbox.become("starting")
-            asyncio.get_running_loop().call_later(.05, inbox.become, "ready")
             return None
         if moment == "a projection pass lists it" and not calls:
             calls.append("passed")
@@ -273,6 +271,13 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
             assert startup(socket)["inbox"] == "starting"
             inbox.become("ready")
         frames = until_companion(socket)
+        if moment in ("closes before the binding", "closes during the list"):
+            # Companion and analytics can both arrive while the inbox is still closed.
+            if not any(state["inbox"] == "starting" for state in states(frames)):
+                frames += until(socket, lambda frame: frame["payload"].get("startup", {}).get("inbox") == "starting")
+            assert not lists(frames)
+            inbox.become("ready")
+            frames += until(socket, lambda frame: frame["type"] == "state.snapshot")
         # Nothing waited for the analysis, and its answer brings no second list.
         assert not question.done()
         question.set_result(True)
@@ -280,9 +285,8 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
         frames += the_rest(inbox.client, page, socket)
     kinds = [frame["type"] for frame in frames]
     assert kinds.count("state.snapshot") == 1, kinds
-    states = [frame["payload"]["startup"]["inbox"] for frame in frames[:kinds.index("state.snapshot")]
-              if frame["type"] == "system.state"]
-    assert states[-1] == "ready", "the list came before the state that opens the page's session"
+    before_list = states(frames[:kinds.index("state.snapshot")])
+    assert before_list[-1]["inbox"] == "ready", "the list came before the state that opens the page's session"
 
 
 @pytest.mark.parametrize("moment", ["while it starts", "before the binding"])

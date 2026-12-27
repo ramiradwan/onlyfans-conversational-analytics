@@ -7,7 +7,9 @@ from weakref import WeakSet, ref
 
 from app.analytics.errors import ProjectionBackpressure, ProjectionUnavailable
 from app.persistence import sqlite_api
-from app.persistence.database import SQLiteConfigurationError, SQLiteFileChangedError, observing_damage_within
+from app.persistence.database import (
+    SQLiteConfigurationError, SQLiteFileChangedError, observing_damage_within, operation_ended,
+)
 
 
 def _read_authorizer(action, first, second, _database, _trigger):
@@ -354,6 +356,7 @@ class QuestionReadLease:
             self._active = False
         if error is not None:
             raise error
+        operation_ended(self.database.path)
 
 
 class _Pair:

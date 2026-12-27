@@ -215,6 +215,7 @@
     "tests/test_companion_session_routes.py": 8,
     "tests/test_config_identity_sqlite_migration.py": 8,
     "tests/test_configured_startup_imports.py": 7,
+    "tests/test_connections_between_operations.py": 7,
     "tests/test_continuation_binding_verification.py": 8,
     "tests/test_continuation_finalization.py": 7,
     "tests/test_continuation_selection.py": 8,
@@ -565,6 +566,7 @@
     "tests/test_companion_noise.py": 2,
     "tests/test_companion_onboarding_progress.py": 1,
     "tests/test_config_identity_sqlite_migration.py": 3,
+    "tests/test_connections_between_operations.py": 1,
     "tests/test_customer_release.py": 5,
     "tests/test_desktop_activation.py": 6,
     "tests/test_desktop_admission.py": 3,
@@ -694,11 +696,11 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "4b09eadd1fe81e1a1e3f466be66040f74834bbb10ac3fd64783aba1e2fd9bfd1",
+    "inventory_sha256": "ce3e03c30017aa768a56dfb85a4b863f585d2bc9410569467b8c1a618160ecec",
     "changes": {
       "full": {
         "added": [
-          "tests/test_analysis_admission_from_store.py"
+          "tests/test_connections_between_operations.py"
         ],
         "removed": [],
         "modeled_load": {
@@ -708,19 +710,21 @@
           "4": 2219,
           "5": 1304,
           "6": 1373,
-          "7": 1056,
+          "7": 1065,
           "8": 1379
         }
       },
       "platform": {
-        "added": [],
+        "added": [
+          "tests/test_connections_between_operations.py"
+        ],
         "removed": [],
         "modeled_load": {
-          "1": 417,
+          "1": 549,
           "2": 487,
           "3": 544,
           "4": 649,
-          "5": 637,
+          "5": 646,
           "6": 631
         }
       },
@@ -729,7 +733,7 @@
         "removed": [],
         "modeled_load": {
           "1": 442,
-          "2": 497
+          "2": 487
         }
       }
     },

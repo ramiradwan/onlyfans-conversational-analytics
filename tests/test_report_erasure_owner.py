@@ -428,36 +428,34 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
     # The sweep waits for the inbox, so without one that has failed it never comes.
     monkeypatch.setattr(bootstrap.bridge_store, 'value', None)
     monkeypatch.setattr(bootstrap.bridge_store, 'failed', swept)
-    sleep, wait_for = asyncio.sleep, asyncio.wait_for
     waits, ended, changed, sweeps = [], [], asyncio.Event(), []
 
     async def sweep_interval(delay, *args):
         if asyncio.current_task().get_name() != 'retention-maintenance' or delay not in (0, 60):
-            return await sleep(delay, *args)
+            return await asyncio.sleep(delay, *args)
         sweeps.append(delay)
         # The first sweep follows the deletion worker's first wait. No later one comes.
         while len(sweeps) > 1 or not waits:
             changed.clear()
             await changed.wait()
 
-    async def controlled(awaitable, timeout):
-        if asyncio.current_task().get_name() != 'retention-erasure':
-            return await wait_for(awaitable, timeout)
+    @asynccontextmanager
+    async def controlled(timeout):
         waits.append(timeout)
         changed.set()
         if timeout < 60 and not hold_rest:
-            awaitable.close()
             ended.append('rest')
             raise asyncio.TimeoutError
         try:
-            await wait_for(awaitable, 30)
+            async with asyncio.timeout(30):
+                yield
         except asyncio.TimeoutError:
             ended.append('time')
             raise
         ended.append('signal')
 
-    monkeypatch.setattr(asyncio, 'sleep', sweep_interval)
-    monkeypatch.setattr(asyncio, 'wait_for', controlled)
+    monkeypatch.setattr(retention_maintenance, 'asyncio', SimpleNamespace(
+        **vars(asyncio) | {'sleep': sweep_interval, 'timeout': controlled}))
 
     def acknowledged():
         with database.read() as db:
@@ -468,7 +466,7 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
         """Return when the deletion worker has begun that many waits."""
         while len(waits) < number:
             changed.clear()
-            await wait_for(changed.wait(), 30)
+            await asyncio.wait_for(changed.wait(), 30)
 
     stopped = asyncio.Event()
     await retention_maintenance.start_default_retention_maintenance(startup_cancel=stopped.is_set)
@@ -606,6 +604,21 @@ async def test_closing_during_the_rest_ends_the_worker(monkeypatch, tmp_path):
         await worker.waiting(2)
         # The worker rests after its first pass. Leaving the block closes it and checks that it ended.
         assert worker.waits[1] < 60 and scan.steps == 16 and not worker.acknowledged()
+
+
+@pytest.mark.asyncio
+async def test_closing_as_an_erasure_signal_arrives_ends_the_worker(monkeypatch, tmp_path):
+    from app.core.readiness import erasure_due
+
+    delivered = asyncio.Event()
+    async with _deletion_worker(monkeypatch, tmp_path, swept=False) as worker:
+        await worker.waiting(1)
+        # Close in the same turn that the signal wakes the worker.
+        with erasure_due.listen(delivered.set):
+            erasure_due.tell()
+            async with asyncio.timeout(30):
+                await delivered.wait()
+    assert worker.waits == [60]
 
 
 @pytest.mark.asyncio

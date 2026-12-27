@@ -32,6 +32,7 @@ from app.persistence import sqlite_api
 from app.persistence.committed_results import ResultReader
 from app.persistence.contributions import ContributionRepository
 from app.persistence.database import CanonicalSQLite
+from app.persistence.private_files import apply_private_file_security
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.text_analysis_authority import FixtureTextAnalysisLifecycle
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
@@ -1374,7 +1375,7 @@ def tracking_seed(tmp_path_factory):
 def tracking_case(tracking_seed, tmp_path):
     seed, writes = tracking_seed
     path = tmp_path / seed.name
-    shutil.copyfile(seed, path)
+    apply_private_file_security(shutil.copyfile(seed, path))
     return CanonicalSQLite(path), writes
 
 

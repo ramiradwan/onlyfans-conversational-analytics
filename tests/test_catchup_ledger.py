@@ -19,6 +19,7 @@ from test_history_v2 import (
     ACCOUNT_ID, INSTALLATION_ID, STREAM_ID, authorize_history, begin, chunk,
     commit, commit_base_snapshot, delta, identity, message, raw_message,
 )
+from tests.kept_connections import connections_kept
 
 
 START = datetime(2026, 9, 29, tzinfo=timezone.utc)
@@ -1084,21 +1085,18 @@ async def test_replay_opens_only_the_stores_needed_for_delivery(rig, monkeypatch
     projection = Mock(wraps=manager.projection.database.connect)
     monkeypatch.setattr(database, 'connect', canonical)
     monkeypatch.setattr(manager.projection.database, 'connect', projection)
-    for count in range(3):
-        with database.transaction() as db:
-            db.execute("UPDATE live_ingest_state SET pending_event_count=? WHERE creator_account_id=?", (count, ACCOUNT_ID))
-        await manager.broadcast_catchup(ACCOUNT_ID)
-        await manager.broadcast_system_state(ACCOUNT_ID)
+    with connections_kept():
+        for count in range(3):
+            with database.transaction() as db:
+                db.execute("UPDATE live_ingest_state SET pending_event_count=? WHERE creator_account_id=?", (count, ACCOUNT_ID))
+            await manager.broadcast_catchup(ACCOUNT_ID)
+            await manager.broadcast_system_state(ACCOUNT_ID)
     assert socket.send_text.await_count == (9 if watching else 0)
-    # Exclude the three writes and count only work to publish the changes.
-    opens = canonical.call_count - 3, projection.call_count
-    if watching:
-        assert opens[0] <= 27 and opens[1] <= 9, opens
-    else:
-        assert opens == (0, 0)
+    # The first write opens the message store.
+    assert (canonical.call_count, projection.call_count) == (1, int(watching))
 
 @pytest.mark.asyncio
-async def test_ingest_freshness_uses_one_canonical_handle_per_cut(rig, monkeypatch):
+async def test_ingest_freshness_uses_one_canonical_connection(rig, monkeypatch):
     from unittest.mock import AsyncMock
     from app.transport.manager import InMemoryTransportManager
 
@@ -1114,8 +1112,7 @@ async def test_ingest_freshness_uses_one_canonical_handle_per_cut(rig, monkeypat
 
     monkeypatch.setattr(manager.canonical_database, "connect", counted)
     monkeypatch.setattr(manager, "broadcast_system_state", AsyncMock())
-    await manager.broadcast_catchup(ACCOUNT_ID)
-    assert len(opens) == 1
-    opens.clear()
-    await manager.broadcast_catchup(ACCOUNT_ID)
+    with connections_kept():
+        await manager.broadcast_catchup(ACCOUNT_ID)
+        await manager.broadcast_catchup(ACCOUNT_ID)
     assert len(opens) == 1

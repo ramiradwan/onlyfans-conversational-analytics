@@ -1479,19 +1479,18 @@ class InMemoryTransportManager:
         if not any("state.catchup_freshness" in b.capabilities for b in readers) and not self.catchup.supported(account_id):
             return
         now = now or utc_now()
-        with self.canonical_database.update_connections():
-            authority = self.projection._projection_authority(account_id)
-            value = self.catchup.state(account_id, now=now)
-            live = self.history.live_freshness(account_id, now, catchup=value)
-            signature = json.dumps([live, {k: v for k, v in value.items() if k != "evaluated_at"}], sort_keys=True)
-            previous = self._catchup_states.get(account_id)
-            if previous == signature:
-                return
-            generation = self.projection._active_generation(account_id, authority[1])
-            if (self.projection._projection_authority(account_id) != authority
-                    or self.canonical_database.projection_deletion_fenced(account_id)
-                    or self.catchup.state(account_id, now=now) != value):
-                return
+        authority = self.projection._projection_authority(account_id)
+        value = self.catchup.state(account_id, now=now)
+        live = self.history.live_freshness(account_id, now, catchup=value)
+        signature = json.dumps([live, {k: v for k, v in value.items() if k != "evaluated_at"}], sort_keys=True)
+        previous = self._catchup_states.get(account_id)
+        if previous == signature:
+            return
+        generation = self.projection._active_generation(account_id, authority[1])
+        if (self.projection._projection_authority(account_id) != authority
+                or self.canonical_database.projection_deletion_fenced(account_id)
+                or self.catchup.state(account_id, now=now) != value):
+            return
         self._catchup_states[account_id] = signature
         revision = generation["read_revision"] if generation else 0
         await self._broadcast_bridge(account_id, "state.delta", {
@@ -1504,13 +1503,12 @@ class InMemoryTransportManager:
         await self.broadcast_system_state(account_id, freshness=live)
 
     def system_state_payload(self, account_id: str, *, freshness=None) -> dict[str, Any]:
-        with self.canonical_database.update_connections():
-            coverage = self.history.coverage(account_id, status_only=True)
-            projection = self.projection.state(account_id)
-            if freshness is None:
-                freshness = self.history.live_freshness(account_id)
-            history_settings = self.history.history_settings(account_id)
-            pending = self.history.account_has_pending_snapshot(account_id)
+        coverage = self.history.coverage(account_id, status_only=True)
+        projection = self.projection.state(account_id)
+        if freshness is None:
+            freshness = self.history.live_freshness(account_id)
+        history_settings = self.history.history_settings(account_id)
+        pending = self.history.account_has_pending_snapshot(account_id)
         configuration_aligned = (
             history_settings["desired_state"] == history_settings["effective_state"]
             and history_settings["required_config_revision"] is not None

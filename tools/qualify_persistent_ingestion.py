@@ -90,7 +90,7 @@ def collect() -> dict[str, object]:
     smoke = _run_profile("windows_persistence_smoke", "tests/stateful/test_brain_persistent_ingestion.py::TestWindowsProductionPersistenceSmoke")
     with TemporaryDirectory(prefix="persistent_ingestion-runtime-") as directory:
         database = CanonicalSQLite(Path(directory) / "canonical.sqlite3")
-        with database.read() as connection:
+        with database.fresh(create=True) as connection:
             profile = {
                 "journal_mode": str(connection.execute("PRAGMA journal_mode").fetchone()[0]),
                 "synchronous": int(connection.execute("PRAGMA synchronous").fetchone()[0]),
