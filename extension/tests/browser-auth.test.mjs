@@ -67,7 +67,6 @@ function harness(t) {
     async set(value) { Object.assign(stored, structuredClone(value)); },
   } }, alarms: { async create(name, value) { alarms.set(name, value); }, async clear(name) { alarms.delete(name); },
     onAlarm: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) } },
-  identity: { getRedirectURL: path => `https://${'a'.repeat(32)}.chromiumapp.org/${path}` },
   tabs: { onUpdated },
   windows: {
     async create(options) {
@@ -539,7 +538,7 @@ test('the built manifest adds no host permission and no tab-wide permission', as
     assert.equal(JSON.stringify(manifest).includes(hosted), false);
     assert.equal(JSON.stringify(manifest).includes('chromiumapp'), false);
     const declared = [...manifest.permissions, ...(manifest.optional_permissions ?? [])];
-    for (const permission of ['tabs', 'webNavigation', 'webRequestBlocking']) assert.equal(declared.includes(permission), false, permission);
+    for (const permission of ['identity', 'tabs', 'webNavigation', 'webRequestBlocking']) assert.equal(declared.includes(permission), false, permission);
   } finally {
     await rm(outdir, { recursive: true, force: true });
   }

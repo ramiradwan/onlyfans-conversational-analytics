@@ -41,17 +41,27 @@ jobs:
       - name: Install extension dependencies
         working-directory: extension
         run: npm ci --ignore-scripts
-      - name: Build and audit verified inputs
+      - name: Build and audit verified Legal inputs with a synthetic sign-in address
         shell: pwsh
         run: |
-          node extension/build.mjs --package --qualification --outdir="$env:QUALIFICATION_OUTPUT" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="app/core/customer-release.json"
+          $signIn = "extension/tests/fixtures/customer-release.synthetic.json"
+          node extension/build.mjs --package --qualification --outdir="$env:QUALIFICATION_OUTPUT" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="$signIn"
           if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
           $manifest = Get-Content -LiteralPath extension/manifest.json -Raw | ConvertFrom-Json
           $artifact = Join-Path $env:QUALIFICATION_OUTPUT ("conversation-analytics-{0}.zip" -f $manifest.version)
-          node extension/build.mjs --audit-package --artifact="$artifact" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="app/core/customer-release.json"
+          node extension/build.mjs --audit-package --artifact="$artifact" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="$signIn"
           if ($LASTEXITCODE -ne 0) { throw 'Candidate audit failed' }
           # Record build identities. Public origin/trust ship; Legal input stays ephemeral.
-          [ordered]@{ product_revision = $env:GITHUB_SHA; legal_bindings_digest = (Get-FileHash -LiteralPath $env:LEGAL_BINDINGS_DOCUMENT -Algorithm SHA256).Hash.ToLowerInvariant(); publication_trust_digest = (Get-FileHash -LiteralPath app/security/signing-publication-trust.json -Algorithm SHA256).Hash.ToLowerInvariant(); publication_release_digest = (Get-FileHash -LiteralPath app/core/signing-parameter-release.json -Algorithm SHA256).Hash.ToLowerInvariant(); privacy_policy_url = $env:RELEASE_PRIVACY_POLICY_URL; candidate_sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant() } | ConvertTo-Json -Compress
+          [ordered]@{
+            qualification_only = $true
+            synthetic_sign_in_origin = (Get-Content -LiteralPath $signIn -Raw | ConvertFrom-Json).hosted_api_origin
+            product_revision = $env:GITHUB_SHA
+            legal_bindings_digest = (Get-FileHash -LiteralPath $env:LEGAL_BINDINGS_DOCUMENT -Algorithm SHA256).Hash.ToLowerInvariant()
+            publication_trust_digest = (Get-FileHash -LiteralPath app/security/signing-publication-trust.json -Algorithm SHA256).Hash.ToLowerInvariant()
+            publication_release_digest = (Get-FileHash -LiteralPath app/core/signing-parameter-release.json -Algorithm SHA256).Hash.ToLowerInvariant()
+            privacy_policy_url = $env:RELEASE_PRIVACY_POLICY_URL
+            candidate_sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json -Compress
       - name: Remove staged private inputs
         if: always()
         shell: pwsh

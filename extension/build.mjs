@@ -61,7 +61,6 @@ const READ_ONLY_CAPABILITIES = Object.freeze([
 ]);
 const EXPECTED_PERMISSIONS = Object.freeze([
   'alarms',
-  'identity',
   'scripting',
   'storage',
   'unlimitedStorage',
@@ -1106,6 +1105,10 @@ export function validateOnboardingReleaseConfig(document, { required = false } =
       && !value.hostname.endsWith('.invalid') && !value.hostname.includes('*'));
   }
   assert.equal(api.pathname, '/');
+  if (required) {
+    assert.notEqual(api.hostname.replace(/\.$/u, ''), 'onboarding-dev.dipsy.fi',
+      'Packages cannot use the integration host. Set hosted_api_origin in app/core/customer-release.json or pass a release file with --customer-release-config.');
+  }
   if (receiver) {
     assert.equal(receiver.pathname, '/public/onboarding/setup');
     assert.equal(receiver.origin, api.origin, 'Setup transfer must use the configured API origin');

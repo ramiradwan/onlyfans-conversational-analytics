@@ -4,6 +4,7 @@ import { expect, test } from '@playwright/test';
 import { SYNTHETIC, SyntheticPlatform } from '../../tools/e2e-capture/fixtures/synthetic-platform.mjs';
 import { confirmFullDocument } from '../../tools/visual-capture/page-hook-control-fixture.mjs';
 import { assertCaptureContext } from '../runtime/capture-context.mts';
+import { PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 
 test('the built observer retains one original socket across reinjection and same-account navigation', async ({ context, page }) => {
   const platform = new SyntheticPlatform();
@@ -137,7 +138,7 @@ test('the built observer retains one original socket across reinjection and same
   assert.throws(await authorize(), { code: 'account_mismatch' });
   await page.unroute('**/api2/v2/users/me', changedIdentity);
 
-  await page.evaluate(() => window.postMessage({ type: 'ofca.capture.control', version: 2, action: 'stop' }, location.origin));
+  await page.evaluate(version => window.postMessage({ type: 'ofca.capture.control', version, action: 'stop' }, location.origin), PAGE_CONTROL_VERSION);
   await expect.poll(() => page.evaluate(() => globalThis.__OFCA_PAGE_HOOK_CONTROLLER__ === undefined)).toBe(true);
   platform.sendInitialMessageOnlyPeer();
   await identify();

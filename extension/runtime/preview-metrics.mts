@@ -6,13 +6,16 @@ export const PREVIEW_METRICS_STORAGE_KEY = 'ofca_preview_metrics_v2';
 export const LEGACY_PREVIEW_METRICS_STORAGE_KEY = 'ofca_preview_metrics_v1';
 export const PREVIEW_RETENTION_DAYS = 7;
 export const PREVIEW_MAX_ENTRIES = 20_000;
+const MAX_BATCH = 128;
+// Keep at most one batch of warnings for accounts with no dated entries of their own.
+const MAX_EMPTY_WARNINGS = MAX_BATCH;
 const HEX = /^[a-f0-9]{64}$/;
 const SCHEMA = 'ofca-preview-metrics/v2';
 const DAY_MS = 86_400_000;
 const encoder = new TextEncoder();
 const DIRECTIONS = ['chat', 'inbound', 'outbound', 'unknown'] as const;
 type Entry = { day: string; direction: typeof DIRECTIONS[number] };
-type Account = { entries: Record<string, Entry>; limited: boolean };
+type Account = { entries: Record<string, Entry>; limited: boolean; limited_day?: string };
 type Metrics = { schema: typeof SCHEMA; key: string; active_account: string | null; accounts: Record<string, Account> };
 type Storage = Pick<chrome.storage.StorageArea, 'get' | 'set' | 'remove'> & Partial<Pick<chrome.storage.StorageArea, 'setAccessLevel'>>;
 const hex = (bytes: Uint8Array) => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -28,6 +31,23 @@ function withinWindow(day: unknown, now: Date): day is string {
   const today = Math.floor(now.getTime() / DAY_MS);
   const number = dayNumber(day);
   return number >= today - (PREVIEW_RETENTION_DAYS - 1) && number <= today;
+}
+
+function boundEmptyWarnings(metrics: Metrics): Metrics {
+  if (Object.keys(metrics.accounts).length <= MAX_EMPTY_WARNINGS) return metrics;
+  const empty = Object.entries(metrics.accounts)
+    .filter(([, account]) => account.limited_day && !Object.keys(account.entries).length);
+  let excess = empty.length - MAX_EMPTY_WARNINGS;
+  if (excess <= 0) return metrics;
+  // Keep the current warning even if the latest observation was older than the others.
+  empty.sort(([, a], [, b]) => (a.limited_day ?? '').localeCompare(b.limited_day ?? ''));
+  const accounts = { ...metrics.accounts };
+  for (const [id] of empty) {
+    if (id === metrics.active_account) continue;
+    delete accounts[id];
+    if (--excess === 0) break;
+  }
+  return { ...metrics, accounts };
 }
 
 function parse(value: unknown, now: Date) {
@@ -55,10 +75,16 @@ function parse(value: unknown, now: Date) {
       entries[token] = { day: entry.day, direction: entry.direction };
       count++;
     }
-    if (count === before || typeof account.limited !== 'boolean' || Object.keys(account).length !== 2) dirty = true;
-    if (count > before) metrics.accounts[id] = { entries, limited: account.limited === true };
+    // Older v2 warnings have no day and live only as long as their account's entries.
+    const limitedDay = account.limited === true && withinWindow(account.limited_day, now) ? account.limited_day : null;
+    const limited = limitedDay !== null || (account.limited === true && !Object.hasOwn(account, 'limited_day'));
+    if (account.limited !== limited || Object.keys(account).length !== (limitedDay ? 3 : 2)) dirty = true;
+    if (limitedDay) metrics.accounts[id] = { entries, limited, limited_day: limitedDay };
+    else if (count > before) metrics.accounts[id] = { entries, limited };
+    else dirty = true;
   }
-  return { metrics, dirty, count };
+  const bounded = boundEmptyWarnings(metrics);
+  return { metrics: bounded, dirty: dirty || bounded !== metrics, count };
 }
 
 export function normalizePreviewMetrics(value: unknown, now = new Date()) {
@@ -127,7 +153,10 @@ function apply(metrics: Metrics, change: Change, state: { dirty: boolean; count:
   for (const [id, direction] of change.entries) {
     const previous = account.entries[id];
     if (!previous && state.count >= PREVIEW_MAX_ENTRIES) {
-      if (!account.limited) state.dirty = account.limited = true;
+      if (!account.limited_day || change.day > account.limited_day) {
+        account.limited_day = change.day;
+        state.dirty = account.limited = true;
+      }
       continue;
     }
     const next = {
@@ -147,7 +176,6 @@ type Request = {
   resolve: (value: PreviewSummary) => void;
   reject: (error: unknown) => void;
 };
-const MAX_BATCH = 128;
 const KEYS = [PREVIEW_METRICS_STORAGE_KEY, LEGACY_PREVIEW_METRICS_STORAGE_KEY];
 
 export class PreviewMetricsStore {
@@ -202,7 +230,7 @@ export class PreviewMetricsStore {
     }
     if (!accepted.length) return;
     for (const { change } of accepted) apply(metrics, change, state);
-    if (state.dirty) await this.storage.set({ [PREVIEW_METRICS_STORAGE_KEY]: metrics });
+    if (state.dirty) await this.storage.set({ [PREVIEW_METRICS_STORAGE_KEY]: boundEmptyWarnings(metrics) });
     const summaries = new Map<string, PreviewSummary>();
     for (const { request, change } of accepted) {
       const result = summaries.get(change.account) ?? summarize(metrics.accounts[change.account]);
@@ -223,10 +251,11 @@ export class PreviewMetricsStore {
 
   prune() {
     return this.#barrier(async () => {
-      const { saved, metrics, count, dirty } = await this.#load();
-      const obsolete = KEYS.filter(key => Object.hasOwn(saved, key) && (key === LEGACY_PREVIEW_METRICS_STORAGE_KEY || !count));
+      const { saved, metrics, dirty } = await this.#load();
+      const keep = metrics && Object.keys(metrics.accounts).length > 0;
+      const obsolete = KEYS.filter(key => Object.hasOwn(saved, key) && (key === LEGACY_PREVIEW_METRICS_STORAGE_KEY || !keep));
       if (obsolete.length) await this.storage.remove(obsolete);
-      if (count && dirty) await this.storage.set({ [PREVIEW_METRICS_STORAGE_KEY]: metrics });
+      if (keep && dirty) await this.storage.set({ [PREVIEW_METRICS_STORAGE_KEY]: metrics });
       return activeSummary(metrics);
     });
   }

@@ -3,7 +3,7 @@ import type { DropCounters } from '../transport/acquisition-types.mts';
 import type { QueueDrops } from '../capture/content-reports.mts';
 import { isRecord } from '../contracts/values.mts';
 import { SerialExecutor } from './operation-scope.mts';
-import { PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION, isPageStatus, type PageStatus, type CaptureMode } from '../capture/envelopes.mts';
+import { CAPTURE_CONTROLLER_VERSION, PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION, isPageStatus, type PageStatus, type CaptureMode } from '../capture/envelopes.mts';
 
 export const OBSERVER_HELPER_KEY = 'onboarding_observer_helper_v2';
 const HELPER_SESSION_KEY = 'onboarding_observer_session_v2';
@@ -49,6 +49,18 @@ export interface SigningRecovery<Host, Result> {
 
 function ownedUrl(value: string | undefined) {
   try { return value !== undefined && new URL(value).origin === 'https://onlyfans.com'; } catch { return false; }
+}
+
+// A retired bridge cannot silence the hook it left behind. Run in the
+// isolated world so delayed cleanup can see a replacement bridge.
+function silenceHook(current: string, type: string, version: number, action: string) {
+  const origin = window.location.origin;
+  if (origin !== 'https://onlyfans.com') return;
+  const bridge: typeof globalThis & { __OFCA_CAPTURE_BRIDGE_CONTROLLER__?: { version: string } } = globalThis;
+  if (bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__?.version === current && chrome.runtime?.id) return;
+  // Version 2 listeners can resume each other after a pause. Retire that hook.
+  window.postMessage({ type, version: 2, action: 'stop' }, origin);
+  window.postMessage({ type, version, action }, origin);
 }
 
 function observedTab(id: number, tab: chrome.tabs.Tab, prior?: ObservedTab): ObservedTab {
@@ -127,7 +139,8 @@ export class DocumentObserverCoordinator {
         this.helper.touched = true; void this.persistHelper();
       }
       this.changed();
-      if (change.status === 'complete' && this.mode && !this.paused) {
+      // Frozen tabs missed the update and may thaw without another load.
+      if (change.frozen === false || (change.status === 'complete' && this.mode && !this.paused)) {
         const generation = this.generation;
         void this.operations.run(() => this.attach(id, generation)).catch(() => undefined);
       }
@@ -270,15 +283,24 @@ export class DocumentObserverCoordinator {
     const mode = this.mode;
     if (!mode || this.paused) {
       tab.status = null;
-      try {
-        const reply: unknown = await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
-          version: PAGE_CONTROL_VERSION, action: mode ? 'pause' : 'stop' }, { frameId: 0 }));
-        if (mode && (!isRecord(reply) || reply.ok !== true)) await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
-          version: PAGE_CONTROL_VERSION, action: 'stop' }, { frameId: 0 }));
-      } catch {
-        if (mode) try { await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
-          version: PAGE_CONTROL_VERSION, action: 'stop' }, { frameId: 0 })); } catch {}
+      const current = () => {
+        const latest = this.tabs.get(id);
+        if (generation !== this.generation || !latest || latest.discarded || latest.frozen) return false;
+        return !tab.document_id || !latest.document_id || tab.document_id === latest.document_id;
+      };
+      for (const action of mode ? ['pause', 'stop'] : ['stop']) {
+        if (!current()) return;
+        try {
+          const reply: unknown = await this.bounded(this.chrome.tabs.sendMessage(id, { type: PAGE_CONTROL_MESSAGE_TYPE,
+            version: PAGE_CONTROL_VERSION, action }, tab.document_id ? { documentId: tab.document_id } : { frameId: 0 }));
+          if (isRecord(reply) && reply.ok === true) return;
+        } catch { /* The isolated world may have been invalidated. */ }
       }
+      if (!current()) return;
+      const target = tab.document_id ? { tabId: id, documentIds: [tab.document_id] } : { tabId: id, frameIds: [0] };
+      await this.bounded(this.chrome.scripting.executeScript({ target, world: 'ISOLATED', func: silenceHook,
+        args: [CAPTURE_CONTROLLER_VERSION, PAGE_CONTROL_MESSAGE_TYPE, PAGE_CONTROL_VERSION, mode ? 'pause' : 'stop'] }))
+        .catch(() => undefined);
       return;
     }
     if (tab.discarded || tab.frozen === true) { tab.status = null; return; }

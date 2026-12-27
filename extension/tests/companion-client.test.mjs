@@ -2,6 +2,7 @@ import test from 'node:test';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import assert from 'node:assert/strict';
 import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
+import { createConnectionRecovery, CONNECTION_COOLDOWN_MS, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
 import { CompanionOfflineError } from '../transport/companion-channel.mts';
 import { lp, unb64u } from '../transport/pairing-contract.mts';
@@ -110,6 +111,34 @@ test('facade diagnostics retain closed local causes without arbitrary text', asy
     assert.equal(closed.code, 4008);
     assert.doesNotMatch(JSON.stringify(h.client.diagnosticEvents), /private-message-token/);
   }
+});
+
+test('a clock correction caps the saved connection wait once across polls and restarts', async () => {
+  for (const pollFirst of [true, false]) {
+    let time = 1_800_000_000_000;
+    const storage = area();
+    const restart = () => createConnectionRecovery({ storage, now: () => time, random: () => 0.5 });
+    await restart().reserve();
+    time -= 30 * 86_400_000;
+    if (pollFirst) assert.equal(await restart().retryAfterMs(), CONNECTION_COOLDOWN_MS);
+    else await assert.rejects(restart().reserve(), { code: 'companion_recovery_backoff', retryAfterMs: CONNECTION_COOLDOWN_MS });
+    time += CONNECTION_COOLDOWN_MS - 1;
+    assert.equal(await restart().retryAfterMs(), 1);
+    await assert.rejects(restart().reserve(), { code: 'companion_recovery_backoff', retryAfterMs: 1 });
+    time++;
+    await restart().reserve();
+    assert.equal(storage.values[CONNECTION_RECOVERY_KEY].attempts, 2);
+  }
+});
+
+test('an unreadable connection record starts a fresh retry sequence', async () => {
+  const storage = area();
+  storage.values[CONNECTION_RECOVERY_KEY] = { schema: 'unknown', attempts: 4, next_attempt_at: 'bad' };
+  const recovery = createConnectionRecovery({ storage, now: () => 100, random: () => 0.5 });
+  assert.equal(await recovery.retryAfterMs(), 0);
+  await recovery.reserve();
+  assert.equal(storage.values[CONNECTION_RECOVERY_KEY].attempts, 1);
+  assert.equal(await recovery.retryAfterMs(), 1_000);
 });
 
 test('three Full worker starts and surface signals reserve only one attempt each', async () => {

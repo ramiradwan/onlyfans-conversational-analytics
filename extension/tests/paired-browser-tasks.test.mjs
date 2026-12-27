@@ -19,8 +19,7 @@ function harness(t) {
     async get(key) { return structuredClone({ [key]: stored[key] }); }, async set(change) { Object.assign(stored, structuredClone(change)); },
   }, session: {
     async get(key) { return structuredClone({ [key]: session[key] }); }, async set(change) { Object.assign(session, structuredClone(change)); },
-  } }, alarms: { async create() {}, async clear() {}, onAlarm: { addListener() {}, removeListener() {} } },
-  identity: { getRedirectURL: path => 'https://' + value.extension_id + '.chromiumapp.org/' + path } };
+  } }, alarms: { async create() {}, async clear() {}, onAlarm: { addListener() {}, removeListener() {} } } };
   const removed = new Set(), removals = [];
   const emit = (listeners, ...args) => { for (const fn of [...listeners]) fn(...args); };
   chromeApi.windows = { onRemoved: { addListener: fn => removed.add(fn), removeListener: fn => removed.delete(fn) },

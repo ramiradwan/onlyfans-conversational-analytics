@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-09-19
+- Amended: 2026-12-27 (keep the incomplete count warning across account changes).
 
 ## Context
 
@@ -40,6 +41,20 @@ tokens and then recount them. If full, it rejects new entries and displays incom
 coverage. Preview always describes its normal coverage as loaded activity, because
 it cannot establish completeness of unopened history.
 
+An account can reach this shared limit before it has a single entry. Preview
+keeps the most recent UTC activity day it had to skip for that account. The
+warning follows the account across restarts and switches. It expires when
+that day leaves the seven-day window, even if other accounts keep recording.
+Reading the same activity again cannot extend that window. Clear removes the
+warnings along with the counts.
+
+The existing account record gains an optional `limited_day`. Older records
+have only a flag. Their warning lasts while the account has live entries or
+until another omission supplies a day. Up to 128 accounts with no entries
+can retain warnings, enough for one full batch of distinct accounts. Beyond
+that limit the oldest inactive warnings can be lost. This limit leaves all
+20,000 activity entries available.
+
 This amends the Preview counts-only storage paragraph of ADR 0021. Full-mode
 encrypted ingestion and its protocol remain unchanged. This is an engineering
 storage decision; disclosure wording and legal classification remain with the legal
@@ -50,6 +65,8 @@ specialists. Existing approved disclosure copy is unchanged in this implementati
 Unit tests cover replay, source-date boundaries, direction correction, account and
 record namespaces, concurrent admission, storage failure, restart, expiry, deletion,
 legacy migration, bounded storage and absence of raw identifiers in stored state.
+They also cover a second account with no space left, a switch back to that
+account and expiry of warnings independently of the stored activity.
 Browser tests reread and reload the same fixture through real capture scripts. Live
 Edge verification compares aggregate results with the developer account's observed
 responses without retaining message content or raw identifiers in artifacts.

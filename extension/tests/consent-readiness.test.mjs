@@ -1,4 +1,5 @@
 import { UI_RELOAD_TABS_MESSAGE_TYPE } from '../contracts/browser.mts';
+import { PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -895,7 +896,7 @@ test('cold Full worker preserves the live bridge and recovers via a bounded iden
   h.chromeApi.tabs.sendMessage = async (tabId, message, options) => {
     assert.equal(tabId, 1);
     if (message.action !== 'refresh_identity') return;
-    assert.equal(message.version, 2);
+    assert.equal(message.version, PAGE_CONTROL_VERSION);
     assert.deepEqual(options, { frameId: 0 });
     h.bind();
   };

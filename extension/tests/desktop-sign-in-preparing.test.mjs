@@ -42,7 +42,6 @@ function harness(t, { preparingReads, streaming = false, outcome = 'ready', nati
   const created = [], updated = [], removed = [];
   const chromeApi = {
     runtime: { id: ready.extension_id, onConnectExternal: event(), getURL: path => `chrome-extension://${ready.extension_id}/${path}` },
-    identity: { getRedirectURL: path => `https://${ready.extension_id}.chromiumapp.org/${path}` },
     storage: { local: area(), session: area() },
     alarms: { onAlarm: event(), async create() {}, async clear() {} },
     windows: { onRemoved: event(), async create(options) { created.push(options); onCreate(options); return { id: 40 + created.length, tabs: [{ id: 80 }] }; },

@@ -55,7 +55,7 @@ Bridge lists current account-scoped pairings through `GET /api/v1/companion/pins
 
 Packaged Uvicorn limits incoming WebSocket messages to 36,864 bytes and queues to eight messages, with compression disabled. The encrypted adapter imposes the smaller routine-record limit before decrypting and reconstructs bounded protocol documents. Bridge outgoing snapshots are unaffected by the incoming message limit.
 
-Agent sockets use `127.0.0.1:17871`; Bridge remains on `bridge.localhost:17871`. The Agent origin does not serve HTTP or issue cookies, and the extension has no local host permission. `extension/qualification/companion-origin-browser.mjs` exercises the packaged WASM and production socket modules against a hostile listener with cookies seeded on both origins. The release matrix runs this check on Chrome 132 and current Chromium. The pairing and session adapters independently reject cookies, authorization headers, query parameters and subprotocol credentials.
+Agent sockets use `127.0.0.1:17871`; Bridge remains on `bridge.localhost:17871`. The Agent origin does not serve HTTP or issue cookies. The extension requires host access to `http://bridge.localhost/*` and has no host permission for `127.0.0.1`. `extension/qualification/companion-origin-browser.mjs` exercises the packaged WASM and production socket modules against a hostile listener with cookies seeded on both origins. The release matrix runs this check on Chrome 132 and current Chromium. The pairing and session adapters independently reject cookies, authorization headers, query parameters and subprotocol credentials.
 
 See the [session transport contract](companion-session-transport.md) for framing, deadlines and encrypted operations.
 

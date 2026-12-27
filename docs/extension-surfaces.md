@@ -119,8 +119,9 @@ there is no generic hosted sign-in page in this configuration.
 `/public/onboarding/setup` receiving page. It does not supply ceremony authority.
 An API-only configuration keeps browser ceremonies available while omitting the
 receiver's extension messaging access. The checked-in configuration selects a
-working integration target; it does not declare deployment support or authorize
-publication. Public desktop and extension acquisition links are separate release
+working integration target for development builds. Packaging and ZIP audits
+reject that host. Supply a release file with `--customer-release-config`.
+Public desktop and extension acquisition links are separate release
 outputs and remain unset until approved artifacts exist.
 
 When attaching Playwright to the dedicated debug profile, use

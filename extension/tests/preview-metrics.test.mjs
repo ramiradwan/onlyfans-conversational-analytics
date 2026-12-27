@@ -76,6 +76,8 @@ test('creator, chat and record kind namespace deduplication; direction correctio
 
 test('clear removes counts and tokens and rotates the secret on the next observation', async () => {
   const h = harness(); const store = h.reopen(); await store.record(observation());
+  await store.record(observation('other', { creator_id: 'second' }));
+  assert.equal(Object.keys(h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts).length, 2);
   const key = h.storage.values[PREVIEW_METRICS_STORAGE_KEY].key;
   await store.clear(); assert.deepEqual(h.storage.values, {});
   await store.record(observation());
@@ -99,16 +101,102 @@ test('failed commits and cancelled admission do not poison retry deduplication',
   assert.equal((await store.summary()).message_observations, 1);
 });
 
-test('bounded storage never evicts tokens and silently recounts; saturation is disclosed', async () => {
-  const h = harness(); const store = h.reopen(); await store.record(observation());
+async function fillPreview(h, day = '2030-01-07') {
+  await h.reopen().record(observation('message-synthetic', { activity_at: day + 'T11:00:00Z' }));
   const state = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
   const account = state.accounts[state.active_account];
   for (let index = 0; index < PREVIEW_MAX_ENTRIES - 2; index += 1) {
-    account.entries[index.toString(16).padStart(64, '0')] = { day: '2030-01-07', direction: 'inbound' };
+    account.entries[index.toString(16).padStart(64, '0')] = { day, direction: 'inbound' };
   }
+  return state.active_account;
+}
+
+test('bounded storage never evicts tokens and silently recounts; saturation is disclosed', async () => {
+  const h = harness(), store = h.reopen();
+  const first = await fillPreview(h);
   await store.record(observation('new-after-limit'));
   assert.equal((await store.summary()).limited, true);
-  assert.equal(Object.keys(h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts[state.active_account].entries).length, PREVIEW_MAX_ENTRIES);
+  assert.equal(Object.keys(h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts[first].entries).length, PREVIEW_MAX_ENTRIES);
+});
+
+test('a second account keeps its warning when the shared limit leaves it with no entries', async () => {
+  const h = harness(), store = h.reopen();
+  const first = await fillPreview(h);
+  const second = observation('other', { creator_id: 'second', activity_at: NOW });
+  const older = observation('older', { creator_id: 'second' });
+  await store.record(older);
+  const result = await store.record(second);
+  assert.equal(result.message_observations, 0);
+  assert.equal(result.limited, true);
+  assert.deepEqual(await h.reopen().summary(), result);
+  const before = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  assert.deepEqual(await store.prune(), result);
+  await store.record(second);
+  await store.record(older);
+  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  assert.ok(saved === before, 'a clean prune or repeated or older omission should not write');
+  assert.equal(Object.keys(saved.accounts[first].entries).length, PREVIEW_MAX_ENTRIES);
+  assert.equal(saved.accounts[first].limited, false);
+  assert.deepEqual(saved.accounts[saved.active_account], { entries: {}, limited: true, limited_day: '2030-01-08' });
+  h.setNow('2030-01-14T00:00:00Z');
+  assert.deepEqual(await store.prune(), result);
+  assert.deepEqual(await h.reopen().summary(), result);
+  h.setNow('2030-01-15T00:00:00Z');
+  assert.equal((await store.prune()).limited, false);
+  assert.deepEqual(h.storage.values, {});
+});
+
+test('switches in a full batch preserve warnings until the missed activity expires', async () => {
+  const h = harness(), store = h.reopen();
+  await fillPreview(h, '2030-01-02');
+  const results = await Promise.all(['second', 'third'].map(creator_id => store.record(observation('new', { creator_id }))));
+  assert.deepEqual(results.map(summary => summary.limited), [true, true]);
+  await store.record(observation('message-synthetic', { activity_at: '2030-01-02T11:00:00Z' }));
+  const older = observation('old', { creator_id: 'second', activity_at: '2030-01-01T11:00:00Z' });
+  assert.equal((await h.reopen().record(older)).limited, true);
+  h.setNow('2030-01-09T12:00:00Z');
+  const current = await h.reopen().record(observation('today', { creator_id: 'third', activity_at: '2030-01-09T11:00:00Z' }));
+  assert.equal(current.limited, true);
+  assert.equal(current.message_observations, 1);
+  h.setNow('2030-01-14T00:00:00Z');
+  const pruned = await store.prune();
+  assert.equal(pruned.limited, false);
+  assert.equal(pruned.message_observations, 1);
+  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  assert.equal(Object.keys(saved.accounts).length, 1);
+  assert.equal(Object.hasOwn(saved.accounts[saved.active_account], 'limited_day'), false);
+});
+
+test('empty warnings are bounded without losing the active account or evicting live tokens', async () => {
+  const h = harness(), store = h.reopen();
+  const first = await fillPreview(h);
+  const accounts = h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts;
+  for (let index = 0; index < 128; index++) {
+    accounts[index.toString(16).padStart(64, '0')] = { entries: {}, limited: true, limited_day: '2030-01-07' };
+  }
+  const oldest = '1'.padStart(64, '0');
+  accounts[oldest].limited_day = '2030-01-03';
+  await store.record(observation('old', { creator_id: 'second', activity_at: '2030-01-02T11:00:00Z' }));
+  assert.equal((await h.reopen().summary()).limited, true);
+  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  assert.equal(Object.keys(saved.accounts).length, 129);
+  assert.equal(saved.accounts[oldest], undefined);
+  assert.equal(Object.keys(saved.accounts[first].entries).length, PREVIEW_MAX_ENTRIES);
+  assert.equal(saved.accounts[saved.active_account].limited_day, '2030-01-02');
+  await store.clear();
+  assert.deepEqual(h.storage.values, {});
+});
+
+test('undated warnings stay with their existing live entries without inventing a day', async () => {
+  const h = harness(), store = h.reopen();
+  await store.record(observation());
+  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  saved.accounts[saved.active_account].limited = true;
+  assert.equal((await h.reopen().prune()).limited, true);
+  assert.equal(h.storage.values[PREVIEW_METRICS_STORAGE_KEY], saved);
+  h.setNow('2030-01-14T00:00:00Z');
+  assert.equal((await store.prune()).limited, false);
+  assert.deepEqual(h.storage.values, {});
 });
 
 test('a burst commits once before acknowledgement and a repeat or clean prune does not write', async () => {

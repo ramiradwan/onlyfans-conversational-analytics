@@ -1,6 +1,8 @@
 import { OBSERVER_STATE_TYPE } from '../contracts/browser.mts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { CAPTURE_CONTROLLER_VERSION, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
 import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
 const event = () => { const listeners = []; return { addListener(fn) { listeners.push(fn); }, emit(...args) { for (const fn of listeners) fn(...args); } }; };
 function fixture({ silent = false, tabs = [{ id: 7, url: 'https://onlyfans.com/my/chats', frozen: false }] } = {}) {
@@ -102,6 +104,86 @@ test('pause never opens a helper, and unconfirmed pause tears down its old bridg
   assert.ok(f.calls.some(([type, , action]) => type === 'message' && action === 'stop'));
   assert.equal(f.calls.some(([type]) => type === 'create'), false);
 });
+
+test('an update retires only an obsolete hook when a paused document has no bridge', async () => {
+  const f = fixture();
+  f.browserTabs.set(8, { id: 8, frozen: true });
+  f.browserTabs.set(9, { id: 9, discarded: true });
+  f.api.tabs.sendMessage = async () => { throw Error('No receiver'); };
+  const requests = [];
+  f.api.scripting.executeScript = async request => { requests.push(request); return []; };
+  await f.observer.configure('full', true);
+  assert.equal(requests.length, 1);
+  const [{ world, target, func, args = [] }] = requests;
+  assert.equal(world, 'ISOLATED');
+  assert.deepEqual(target, { tabId: 7, frameIds: [0] });
+  function controls(replaced, origin = 'https://onlyfans.com') {
+    const sent = [];
+    vm.runInNewContext(`(${func})(...args)`, {
+      args, chrome: { runtime: { id: 'fixture' } },
+      window: { location: { origin }, postMessage: (message, destination) => {
+        assert.equal(destination, origin);
+        sent.push([message.type, message.version, message.action]);
+      } },
+      __OFCA_CAPTURE_BRIDGE_CONTROLLER__: replaced ? { version: CAPTURE_CONTROLLER_VERSION } : undefined,
+    });
+    return sent;
+  }
+  assert.deepEqual(controls(false), [
+    ['ofca.capture.control', 2, 'stop'], ['ofca.capture.control', PAGE_CONTROL_VERSION, 'pause'],
+  ]);
+  assert.deepEqual(controls(true), [], 'late cleanup must leave a replacement bridge in control');
+  assert.deepEqual(controls(false, 'https://other.invalid'), []);
+});
+
+test('a tab update during a missed pause still reaches the same document', async () => {
+  for (const change of [{ title: 'Updated' }, { status: 'complete' }, { url: 'https://onlyfans.com/my/profile' }]) {
+    const f = fixture();
+    await f.observer.configure('full');
+    const targets = [];
+    f.api.scripting.executeScript = async ({ target }) => { targets.push(target); return []; };
+    f.api.tabs.sendMessage = async (id, message) => {
+      if (message.action === 'pause') f.api.tabs.onUpdated.emit(id, change, { ...f.browserTabs.get(id), ...change });
+      return null;
+    };
+    await f.observer.configure('full', true);
+    assert.deepEqual(targets, [{ tabId: 7, documentIds: ['document-7'] }]);
+  }
+});
+
+test('a missing stop acknowledgment targets only the previously attached document', async () => {
+  const f = fixture();
+  await f.observer.configure('full');
+  const targets = [];
+  f.api.scripting.executeScript = async ({ target }) => { targets.push(target); return []; };
+  f.api.tabs.sendMessage = async () => null;
+  await f.observer.configure(null);
+  assert.deepEqual(targets, [{ tabId: 7, documentIds: ['document-7'] }]);
+});
+
+for (const paused of [true, false]) {
+  test(`thaw after an update ${paused ? 'silences an orphaned hook' : 'attaches without a reload'}`, async () => {
+    const f = fixture();
+    const tab = f.browserTabs.get(7);
+    tab.frozen = true;
+    if (paused) f.api.tabs.sendMessage = async () => null;
+    await f.observer.configure('full', paused);
+    const requests = [];
+    const execute = f.api.scripting.executeScript;
+    f.api.scripting.executeScript = async request => {
+      requests.push(request);
+      return request.func ? [] : execute(request);
+    };
+    assert.equal(requests.length, 0);
+    tab.frozen = false;
+    f.api.tabs.onUpdated.emit(7, { frozen: false }, tab);
+    await f.observer.drain();
+    assert.deepEqual(requests.map(r => r.files ?? typeof r.func), paused ? ['function']
+      : [['page-hook-mode-full.js', 'page-hook.js'], ['content.js']]);
+    assert.equal(f.observer.snapshot().attached, !paused);
+  });
+}
+
 test('an invalidated attachment cannot make its newer generation ready', async () => {
   const f = fixture(); let finish;
   f.api.scripting.executeScript = () => new Promise((resolve) => { finish = resolve; });
