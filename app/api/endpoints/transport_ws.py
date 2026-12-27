@@ -6,7 +6,7 @@ import asyncio
 import json
 from contextlib import suppress
 from datetime import datetime
-from time import monotonic, time
+from time import monotonic
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -931,7 +931,7 @@ async def _bridge_socket(websocket: WebSocket) -> None:
             connection_id = uuid4()
             beats = "bridge.heartbeat" in hello.payload.capabilities
             # The page can run on another device with another clock, so it gets no time of day.
-            remaining = {"session_remaining_seconds": max(0, ends_at - int(time()))} if (
+            remaining = {"session_remaining_seconds": max(0, ends_at - int(utc_now().timestamp()))} if (
                 ends_at is not None and "session.remaining" in hello.payload.capabilities) else {}
             await _tell_page(websocket, "bridge.session", {
                 "connection_id": str(connection_id),

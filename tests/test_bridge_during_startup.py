@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import partial
 from itertools import dropwhile
 from threading import Event
@@ -502,12 +503,13 @@ def test_an_older_page_gets_no_heartbeat(inbox):
 @pytest.mark.parametrize("left, told", [(None, None), (90, 90), (-5, 0)])
 def test_a_page_that_asks_learns_how_long_its_sign_in_lasts(inbox, monkeypatch, left, told):
     policy = transport_ws.connection_runtime_policy
-    monkeypatch.setattr(transport_ws, "time", lambda: 1_800_000_000.7)
+    now = datetime.fromtimestamp(1_800_000_000.7, timezone.utc)
+    monkeypatch.setattr(transport_ws, "utc_now", lambda: now)
 
     def signed_in(websocket):
         current = policy(websocket)
         return replace(current, identity=replace(
-            current.identity, session_expires_at=None if left is None else 1_800_000_000 + left))
+            current.identity, session_expires_at=None if left is None else int(now.timestamp()) + left))
 
     monkeypatch.setattr(transport_ws, "connection_runtime_policy", signed_in)
     for asks in (True, False):
