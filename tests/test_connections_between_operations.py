@@ -20,7 +20,7 @@ from app.persistence.backup import SQLiteBackupError, _pinned_read_snapshot, cre
 from app.persistence.database import (
     KEPT_SECONDS, PROJECTION_KEY_SCOPE, AuthSQLite, CanonicalSQLite, LocalSQLite, ProjectionsSQLite, SQLiteConfigurationError,
     StartupValidationUnavailable, keep_connections, mark_sound, sound_and_closed)
-from app.persistence.history import ProjectionRepository
+from app.persistence.history import ProjectionRepository, utc_now
 from app.persistence.migrations import MigrationRunner
 from app.persistence.private_files import apply_private_file_security
 from tests.kept_connections import connections_kept
@@ -152,7 +152,8 @@ def test_operations_of_the_running_app_use_one_connection(store, opened, clock):
 def test_a_message_and_a_read_of_its_analysis_open_nothing(analytics_schema, tmp_path, opened, clock):
     for source, name in zip(analytics_schema, ("canonical", "projections", "analytics-projections")):
         copyfile(source, tmp_path / f"{name}.sqlite3")
-    world = World(tmp_path)
+    # The inbox applies retention against the history clock.
+    world = World(tmp_path, now=utc_now())
     [account] = world.accounts
     inbox = ProjectionRepository(ProjectionRepository.open_database(tmp_path / "projections.sqlite3"), world.history)
 
