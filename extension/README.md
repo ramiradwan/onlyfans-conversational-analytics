@@ -50,11 +50,13 @@ Use Node 22.18 or a newer supported version. From this directory, install with `
 
 Chrome and Edge use one archive. The toolbar opens the persistent setup workspace. Options opens settings and can return to setup. Both pages receive a single status and legal snapshot. Only the worker saves scoped draft changes and authorizes capture transitions.
 
-Use `npm run package:chrome --` with `--customer-release-config`, `--legal-release-bindings` and `--privacy-policy-url`. Public packaging also requires the desktop download URL in `desktop-download.json`. The build writes the ZIP and a separate `technical-review.json` to the output directory. The report lists each script's inputs, its execution environment, permission owners, data destinations, storage, dependencies and audit results. Its SHA-256 identifies the exact ZIP.
+Use `npm run package:chrome --` with `--customer-release-config`, `--legal-release-bindings` and `--privacy-policy-url`. Public packaging also requires the desktop download URL in `desktop-download.json`. The build writes the ZIP and a separate `technical-review.json` to the output directory. The report lists each script's inputs, its execution environment, permission owners and reasons, reviewer steps, data destinations, storage, dependencies and audit results. Its SHA-256 identifies the exact ZIP.
 
 For internal checks, `node build.mjs --package --qualification --review-report` accepts the same release inputs without requiring the desktop download URL. This creates a qualification candidate only. Archive audits never repack a ZIP. Output uses a fixed local ZIP timestamp and sorted file names.
 
-Use `npm run verify:release --` with the public inputs and `--chromium-min` and `--chromium-current` executable paths. Include `--edge` to run the same extracted package in a fresh headless Edge profile, including worker restart. Current Chromium exercises the toolbar. Chromium 132 and Edge check listener registration and the Options route. The verifier adds browser results to the report after checking the extension ID and archive digest. Promotion requires separate production acceptance evidence for the same archive and source revision.
+Use `npm run verify:release --` with the public inputs and all three executable paths. Supply Chromium 132 (`--chromium-min`), current Chromium (`--chromium-current`) and current Edge (`--edge`). Each run checks the same unpacked ZIP in a fresh profile. It exercises setup, Preview with fictional messages, worker restart and deletion. The test grants site access through the browser’s extension settings. It cannot certify native permission prompts.
+
+The verifier records the measured browser versions, unpacked extension ID, source revision and archive digest. Promotion requires [separate acceptance evidence](qualification/README.md) from the Chrome and Edge stores for the same ZIP and revision.
 
 To reproduce the browser checks with synthetic data, start from a clean checkout after `npm ci`. Supply the executable paths for the three browsers. Choose a new report file outside the extension folder.
 

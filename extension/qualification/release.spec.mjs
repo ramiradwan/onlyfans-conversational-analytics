@@ -1,6 +1,8 @@
 import { test, expect, chromium } from '@playwright/test';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { SyntheticPlatform, SYNTHETIC } from '../../tools/e2e-capture/fixtures/synthetic-platform.mjs';
+import { browserIdentity, checkSmokeBrowser } from './browser-smoke.mjs';
 import { UUID } from '../../shared/browser-tasks/wire.mts';
 
 async function expectSetup(page, extensionId) {
@@ -128,10 +130,61 @@ async function reconstructWorker(context, page, worker) {
     await expect.poll(() => stopped.has(versionId)).toBe(true);
     await page.reload();
     await expect.poll(() => current.runningStatus).toBe('running');
-    await expect(page.locator('#enable-preview')).toBeEnabled();
   } finally {
     await cdp.detach();
   }
+}
+
+async function deleteExtensionData(options) {
+  await options.bringToFront();
+  await options.locator('#delete-local-data').click();
+  await options.getByRole('dialog').getByRole('button', { name: 'Delete extension data', exact: true }).click();
+  await expect(options.locator('#feedback')).toHaveText('Extension data deleted.');
+}
+
+async function expectOnlyBridgeAccess(page) {
+  const { origins, permissions } = await page.evaluate(() => chrome.permissions.getAll());
+  expect(origins).toEqual(['http://bridge.localhost/*']);
+  expect(permissions).not.toContain('webRequest');
+}
+
+async function previewStatus(page) {
+  return page.evaluate(async () => {
+    const { status } = await chrome.runtime.sendMessage({ type: 'ofca.ui.status' });
+    return { mode: status.consent.mode, phase: status.phase, authorization: status.consent.authorization_event_id,
+      messages: status.preview.message_observations, chats: status.preview.chat_observations };
+  });
+}
+
+// Pre-grant only the declared optional origin in this disposable profile.
+// The real Setup click still requests access. Native prompts are tested separately.
+async function enablePreview(context, setup, extensionId, saved) {
+  const manager = await context.newPage();
+  await manager.goto('chrome://extensions/');
+  await manager.evaluate(id => chrome.developerPrivate.addHostPermission(id, 'https://onlyfans.com/*'), extensionId);
+  await manager.close();
+  await setup.bringToFront();
+  await setup.locator('#enable-preview').click();
+  await expect(setup.locator('#preview-metrics')).toBeVisible();
+  const active = await previewStatus(setup);
+  expect(active).toMatchObject({ mode: 'preview', phase: 'preview', authorization: expect.stringMatching(UUID), messages: 0 });
+  const activation = await setup.evaluate(async () => {
+    const audit = await chrome.runtime.sendMessage({ type: 'ofca.legal-activation.audit-export' });
+    const mode = audit.result.find(record => record.record_type === 'mode_envelope');
+    return { count: audit.result.length, transaction: mode.transaction_id, event: mode.event_id,
+      terms: mode.terms_event_id, risk: mode.risk_event_id, choice: mode.envelope.selected_mode };
+  });
+  expect(activation).toEqual({ count: 3, transaction: saved.transaction, terms: saved.terms, risk: saved.risk,
+    event: active.authorization, choice: 'preview' });
+  return active.authorization;
+}
+
+async function countFictionalMessages(tab, setup) {
+  await expect.poll(() => tab.evaluate(() => globalThis.__OFCA_PAGE_HOOK_CONTROLLER__?.mode)).toBe('preview');
+  await tab.evaluate(async paths => {
+    for (const resource of paths) await globalThis.fixtureRead(resource);
+  }, ['/api2/v2/users/me', '/api2/v2/chats', `/api2/v2/chats/${SYNTHETIC.chatId}/messages`]);
+  await expect.poll(() => previewStatus(setup)).toMatchObject({ messages: 3, chats: 1 });
 }
 
 test('extracted release starts disabled, records UI choices and deletes without a companion', async () => {
@@ -141,24 +194,21 @@ test('extracted release starts disabled, records UI choices and deletes without 
   const context = await chromium.launchPersistentContext('', {
     ...(process.env.OFCA_CHROMIUM ? { executablePath: process.env.OFCA_CHROMIUM } : { channel: 'chromium' }),
     headless: process.env.OFCA_HEADLESS === '1' || process.env.OFCA_BROWSER_LABEL === 'edge',
-    args: [`--disable-extensions-except=${directory}`, `--load-extension=${directory}`],
+    // Block external resolution at browser launch, before page routes exist.
+    offline: true,
+    args: [`--disable-extensions-except=${directory}`, `--load-extension=${directory}`,
+      '--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server'],
   });
   try {
+    await context.route(/^https?:/, route => route.abort());
+    await context.routeWebSocket(/^wss?:/, socket => socket.close());
     const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
-    const expectOnlyBridgeAccess = async () => {
-      const { origins = [], permissions = [] } = await worker.evaluate(() => chrome.permissions.getAll());
-      expect(origins).toEqual(['http://bridge.localhost/*']);
-      expect(permissions).not.toContain('webRequest');
-    };
     const extensionId = new URL(worker.url()).hostname;
     const session = await context.newCDPSession(context.pages()[0]);
     const version = await session.send('Browser.getVersion');
     const label = process.env.OFCA_BROWSER_LABEL ?? 'current';
-    const edge = /Edg\/([\d.]+)/.exec(version.userAgent);
-    expect(Boolean(edge)).toBe(label === 'edge');
-    const major = edge ? Number(edge[1].split('.')[0]) : Number(/(?:Chrome|Chromium)\/(\d+)/.exec(version.product)?.[1]);
-    if (process.env.OFCA_BROWSER_LABEL === 'minimum') expect(major).toBe(132);
-    else expect(major).toBeGreaterThan(132);
+    const identity = browserIdentity(version);
+    checkSmokeBrowser(label, identity);
     const requests = [];
     context.on('request', (request) => {
       if (/^(https?:|wss?:)/.test(request.url())) requests.push(new URL(request.url()).origin);
@@ -171,22 +221,21 @@ test('extracted release starts disabled, records UI choices and deletes without 
     const setup = await (toolbar ? exerciseToolbar : exerciseOptions)(context, extensionId);
     scenarios.push(toolbar ? 'toolbar_opens_setup' : 'options_opens_setup');
     const initial = await disabledReview(setup);
-    await expectOnlyBridgeAccess();
+    await expectOnlyBridgeAccess(setup);
     await setup.locator('#start-preview').click();
     await expect(setup.locator('#pre-mode')).toBeVisible();
     await setup.locator('#not-now-preview').click();
     await expect(setup.locator('#start-choice')).toBeVisible();
     expect(await disabledReview(setup)).toEqual(initial);
+    scenarios.push('decline_preview');
     const first = await recordReview(setup, initial, true);
     await expect(setup.locator('#mode-permission-note')).toBeVisible();
-    await expectOnlyBridgeAccess();
+    await expectOnlyBridgeAccess(setup);
     const openedOptions = context.waitForEvent('page');
     await setup.locator('#open-options').click();
     const options = await openedOptions;
     await options.waitForURL(`chrome-extension://${extensionId}/options.html`);
-    await options.locator('#delete-local-data').click();
-    await options.getByRole('dialog').getByRole('button', { name: 'Delete extension data', exact: true }).click();
-    await expect(options.locator('#feedback')).toHaveText('Extension data deleted.');
+    await deleteExtensionData(options);
     await setup.bringToFront();
     // Deletion retires this draft. An explicit action must start the next review.
     await expect(setup.locator('#runtime-retry')).toBeVisible();
@@ -203,16 +252,45 @@ test('extracted release starts disabled, records UI choices and deletes without 
     await expect(setup.locator('#terms-recorded')).toHaveText('Recorded');
     await expect(setup.locator('#risk-recorded')).toHaveText('Recorded');
     expect(await disabledReview(setup)).toEqual(saved);
-    await expectOnlyBridgeAccess();
+    await expectOnlyBridgeAccess(setup);
     if (label === 'edge') {
       await reconstructWorker(context, setup, worker);
+      await expect(setup.locator('#enable-preview')).toBeEnabled();
       expect(await disabledReview(setup)).toEqual(saved);
       scenarios.push('worker_restart_preserves_draft');
     }
     expect(requests).toEqual([]);
+    // Activation can open its own background tab. Intercept every request
+    // before enabling Preview and keep the fictional page through deletion.
+    const platform = new SyntheticPlatform();
+    await platform.install(context);
+    const local = url => url.port === '17871';
+    await context.route(local, route => route.abort());
+    await context.routeWebSocket(local, socket => socket.close());
+    const tab = await context.newPage();
+    await tab.goto('https://onlyfans.com/my/chats');
+    const authorization = await enablePreview(context, setup, extensionId, saved);
+    scenarios.push('enable_preview');
+    await countFictionalMessages(tab, setup);
+    scenarios.push('synthetic_message');
+    await reconstructWorker(context, setup, worker);
+    await expect(setup.locator('#messages-count')).toHaveText('3');
+    expect(await previewStatus(setup)).toEqual({ mode: 'preview', phase: 'preview', authorization, messages: 3, chats: 1 });
+    scenarios.push('worker_restart_preserves_preview');
+    await options.reload();
+    await expect(options.locator('#site-access')).toHaveText('Allowed');
+    await expect(options.locator('#feedback')).toBeEmpty();
+    await deleteExtensionData(options);
+    await expect(options.locator('#site-access')).toHaveText('Not allowed');
+    await expectOnlyBridgeAccess(options);
+    expect(await previewStatus(options)).toEqual({ mode: 'off', phase: 'off', authorization: null, messages: 0, chats: 0 });
+    expect(platform.mutationAttempts).toEqual([]);
+    expect(platform.unexpectedRequests).toEqual([]);
+    scenarios.push('delete_preview');
     const report = {
       label, artifact_sha256: process.env.OFCA_ARTIFACT_SHA256,
-      product: version.product,
+      source_revision: process.env.OFCA_SOURCE_REVISION,
+      ...identity, installation: 'unpacked', permission_prompt: 'synthetic',
       revision: version.revision,
       extension_id: extensionId,
       minimum_chrome_version: manifest.minimum_chrome_version,

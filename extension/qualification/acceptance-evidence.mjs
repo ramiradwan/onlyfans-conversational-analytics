@@ -14,11 +14,15 @@ export const RELEASE_SCENARIOS = Object.freeze([
   'scoped_live_history_deduplication_and_reconstruction',
 ]);
 
-// Fixture browser automation cannot certify production provisioning or operate
-// native Chrome permission prompts. Require recorded tests of the same ZIP.
-export function validateAcceptanceEvidence(evidence, { artifactDigest, sourceRevision, currentMajor }) {
-  assert.ok(Number.isSafeInteger(currentMajor) && currentMajor > 132, 'current browser must be newer than the minimum');
-  assert.equal(evidence?.schema, 'ofca-extension-release-acceptance/v2');
+// The unpacked ZIP has a single identity. Installed copies must match their
+// respective stores, even when both browsers report the same major version.
+export function validateAcceptanceEvidence(evidence, {
+  artifactDigest, sourceRevision, currentMajor, edgeMajor, storeExtensions,
+}) {
+  for (const major of [currentMajor, edgeMajor]) {
+    assert.ok(Number.isSafeInteger(major) && major > 132, 'current browser must be newer than the minimum');
+  }
+  assert.equal(evidence?.schema, 'ofca-extension-release-acceptance/v3');
   assert.equal(evidence.artifact_sha256, artifactDigest, 'acceptance evidence is for a different ZIP');
   assert.equal(evidence.source_revision, sourceRevision, 'acceptance evidence is for a different revision');
   assert.equal(evidence.companion_transport, 'ws://127.0.0.1:17871/ws/agent');
@@ -31,19 +35,26 @@ export function validateAcceptanceEvidence(evidence, { artifactDigest, sourceRev
   assert.ok(typeof evidence.companion_version === 'string' && evidence.companion_version.length > 0);
   assert.ok(typeof evidence.tester === 'string' && evidence.tester.trim().length > 0);
   assert.ok(Number.isFinite(Date.parse(evidence.performed_at)));
-  assert.equal(evidence.browsers?.length, 2, 'acceptance requires the exact two-browser matrix');
-  for (const major of [132, currentMajor]) {
-    const recordsForBrowser = evidence.browsers.filter((entry) => entry.major === major);
-    assert.equal(recordsForBrowser.length, 1, `missing or duplicate native Chrome ${major} acceptance evidence`);
-    const browser = recordsForBrowser[0];
-    assert.equal(browser.installation, 'supported');
+  const matrix = [['chrome', 132], ['chrome', currentMajor], ['edge', edgeMajor]];
+  assert.equal(evidence.browsers?.length, matrix.length, 'acceptance requires all three store runs');
+  for (const [family, major] of matrix) {
+    const matches = evidence.browsers.filter(entry => entry.family === family && entry.major === major);
+    assert.equal(matches.length, 1, `missing or duplicate native ${family} ${major} acceptance evidence`);
+    const [browser] = matches;
+    // The native prompt, ZIP and revision apply to the entire run. A browser
+    // entry cannot override them with a synthetic result or a different build.
+    assert.deepEqual(Object.keys(browser).sort(), ['extension_id', 'family', 'installation', 'major', 'scenarios']);
+    assert.equal(browser.installation, 'store');
+    assert.match(browser.extension_id, /^[a-p]{32}$/);
+    assert.equal(storeExtensions[browser.extension_id], family, 'wrong store identity');
     for (const scenario of RELEASE_SCENARIOS) {
-      const records = browser.scenarios?.filter((entry) => entry.id === scenario) ?? [];
-      assert.equal(records.length, 1, `missing or duplicate ${scenario} evidence for Chrome ${major}`);
+      const records = browser.scenarios.filter(entry => entry.id === scenario);
+      assert.equal(records.length, 1, `missing or duplicate ${scenario} evidence for ${family} ${major}`);
       assert.equal(records[0].result, 'passed', `${scenario} has not passed`);
       assert.ok(typeof records[0].evidence === 'string' && records[0].evidence.trim().length > 0,
         `${scenario} needs an evidence reference`);
     }
+    assert.equal(browser.scenarios.length, RELEASE_SCENARIOS.length, 'unexpected acceptance scenario');
   }
   return structuredClone(evidence);
 }
