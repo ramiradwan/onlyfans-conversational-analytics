@@ -6,6 +6,7 @@ import {
   hasModeAccess, manualPairingAction, canControlCapture, desktopOwnsCapture, connectionLabel, helperClosed,
   isPreview, type Journey,
 } from './presentation.mts';
+import { desktopSetup } from '../runtime/customer-journey.mts';
 import { hasPreviewActivity } from './setup-requirement.mts';
 import { previewDays } from './preview-counts.mts';
 import type { LaunchState } from './desktop-launch.mts';
@@ -53,6 +54,18 @@ function toneIcon(tone: string, fallback: string) {
   return fallback;
 }
 
+// Measure the other state in each passive transition so the controls stay under the pointer.
+function alternateDesktopMessage(journey: Journey | null) {
+  if (journey?.id === 'pairing_in_progress') return { ...desktopSetup.failed, connection: desktopSetup.unconfirmed.title };
+  if (journey?.id === 'pairing_failed') return { ...desktopSetup.waiting, connection: 'Connecting…' };
+  if (journey?.id === 'desktop_app_needed') return { ...desktopSetup.unconfirmed, connection: '' };
+  if ((journey?.id === 'desktop_app_unavailable' || journey?.id === 'full_unavailable')
+    && journey.body && journey.primaryAction !== 'open_creator_account') {
+    return { ...desktopSetup.needed, connection: 'Not connected' };
+  }
+  return null;
+}
+
 function renderDesktop(model: ReadyModel, journey: Journey | null, launch: LaunchState,
   workspace: SetupWorkspace, page: Controls) {
   const opening = launch === 'opening';
@@ -76,10 +89,14 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
   element('desktop-entry').dataset.launchState = launch;
   element('desktop-entry').dataset.composition = compare ? 'decision' : 'guided';
   element('desktop-icon-mark').dataset.icon = icon;
-  text('desktop-entry-title', journey?.title ?? 'Full analytics runs in the Windows desktop app');
+  const alternate = compare || manualAction ? null : alternateDesktopMessage(journey);
+  element('desktop-heading').dataset.alternate = alternate?.title ?? '';
+  element('desktop-instruction').dataset.alternate = alternate?.body ?? '';
+  element('desktop-connection').dataset.alternate = alternate?.connection ?? '';
+  text('desktop-entry-title', journey?.title ?? desktopSetup.needed.title);
   text('desktop-entry-body', manualAction === 'pair'
     ? 'In the desktop app, choose “Compare connection codes” first.'
-    : journey?.body ?? 'Open it on this computer to continue.');
+    : journey?.body ?? desktopSetup.needed.body);
   text('desktop-launch-message', status);
   element('desktop-launch-mark').dataset.icon = opening ? 'pending' : launchUnconfirmed ? 'attention' : 'done';
   show('desktop-launch-status', Boolean(status));

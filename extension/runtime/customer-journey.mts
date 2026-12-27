@@ -23,6 +23,13 @@ interface JourneyFacts {
 
 export type Journey = ReturnType<typeof deriveCustomerJourney>;
 
+export const desktopSetup = {
+  needed: { title: 'Desktop app needed', body: 'Full analytics runs in the Windows app on this computer.' },
+  unconfirmed: { title: 'Connection not confirmed', body: 'Open the desktop app to finish connecting.' },
+  waiting: { title: 'Connecting to the desktop app', body: 'Keep this page open.' },
+  failed: { title: 'Connection didn’t finish', body: 'In the desktop app, choose “Connect extension” to try again.' },
+} as const;
+
 export const CUSTOMER_STATES = Object.freeze({
   ANALYTICS_OFF: 'analytics_off',
   PREVIEW_AVAILABLE: 'preview_available',
@@ -126,11 +133,11 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.PAIRING_IN_PROGRESS,
       tone: 'progress',
-      title: comparing ? 'Check this code in the desktop app' : 'Connecting to the desktop app',
+      title: comparing ? 'Check this code in the desktop app' : desktopSetup.waiting.title,
       body: comparing
         ? setup ? 'Check that the desktop app shows the same code, then confirm there. Keep this tab open.'
           : 'Check that the desktop app shows the same code, then confirm there.'
-        : 'Keep this page open.',
+        : desktopSetup.waiting.body,
       primaryAction: null,
       primaryLabel: null,
       secondaryAction: 'cancel_pairing',
@@ -142,8 +149,8 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.PAIRING_FAILED,
       tone: 'error',
-      title: setup ? 'Connection didn’t finish' : 'Connection was not completed',
-      body: setup ? 'Choose Connect extension in the desktop app to start a new connection.' : 'In the desktop app, choose Connect extension.',
+      title: setup ? desktopSetup.failed.title : 'Connection was not completed',
+      body: setup ? desktopSetup.failed.body : 'In the desktop app, choose Connect extension.',
       primaryAction: setup ? 'open_desktop' : 'pair',
       primaryLabel: setup ? 'Open desktop app' : 'Try connection again',
       secondaryAction: null,
@@ -156,8 +163,8 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE,
       tone: trying ? 'progress' : 'warning',
-      title: trying ? 'Connecting to the desktop app' : 'Connection not confirmed',
-      body: trying ? '' : 'Open the desktop app to finish connecting.',
+      title: trying ? desktopSetup.waiting.title : desktopSetup.unconfirmed.title,
+      body: trying ? '' : desktopSetup.unconfirmed.body,
       primaryAction: trying ? null : 'open_desktop',
       primaryLabel: trying ? null : 'Open desktop app',
       secondaryAction: null,
@@ -183,8 +190,10 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.DESKTOP_APP_NEEDED,
       tone: 'warning',
-      title: 'Full analytics runs in the Windows desktop app',
-      body: 'Open the desktop app on this computer to continue.',
+      ...(setup ? desktopSetup.needed : {
+        title: 'Full analytics runs in the Windows desktop app',
+        body: 'Open the desktop app on this computer to continue.',
+      }),
       primaryAction: 'open_desktop',
       primaryLabel: 'Open desktop app',
       secondaryAction: desktopDownloadAvailable ? 'install_desktop' : null,
@@ -236,8 +245,8 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.FULL_UNAVAILABLE,
       tone: trying ? 'progress' : 'warning',
-      title: trying ? 'Connecting to the desktop app' : 'Connection not confirmed',
-      body: trying ? '' : 'Open the desktop app to finish connecting.',
+      title: trying ? desktopSetup.waiting.title : desktopSetup.unconfirmed.title,
+      body: trying ? '' : desktopSetup.unconfirmed.body,
       primaryAction: trying ? null : 'open_dashboard',
       primaryLabel: trying ? null : 'Open desktop app',
       secondaryAction: null,

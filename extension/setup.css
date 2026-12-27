@@ -554,7 +554,7 @@ body[data-surface="options"] footer .options-state > a { grid-area: 1 / 1; }
 body[data-surface="options"] header { margin-bottom: 0; }
 body[data-surface="options"] .reserved-notice { margin-bottom: 4px; }
 main:not([data-permission-handoff="true"]) #history-settings { display: none; }
-.desktop-action { display: grid; align-items: center; justify-items: end; max-width: 100%; }
+.desktop-action { flex-grow: 1; display: grid; align-items: center; justify-items: end; max-width: 100%; }
 .desktop-action > * { grid-area: 1 / 1; }
 #desktop-guidance { margin: 0; overflow-wrap: anywhere; }
 #open-dashboard:not([data-locked="true"]) + #desktop-guidance:has(#brain-status:not(:empty)) {
@@ -647,7 +647,18 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 .onboarding-workspace .onboarding-card:not(#mode-choice) > h2,
 .onboarding-workspace #desktop-entry-title { margin-block-end: 8px; text-wrap: balance; }
 .onboarding-workspace .onboarding-card > p:not(.state-badge, .fine-print, .pairing-code) { font-size: var(--dipsy-static-body-size); }
-.desktop-entry-heading { display: flow-root; font-size: var(--dipsy-static-task-heading-size); line-height: 1.25; }
+/* Measure each alternative with the same wrapping and type as the visible text. */
+.desktop-field { display: grid; align-items: start; }
+.desktop-field > *, .desktop-field::after { grid-area: 1 / 1; }
+.desktop-field:not([data-alternate=""])::after { content: attr(data-alternate); visibility: hidden; }
+.desktop-entry-heading {
+  font-size: var(--dipsy-static-task-heading-size); line-height: 1.25;
+  font-weight: var(--dipsy-font-weight-semibold); text-wrap: balance;
+}
+.desktop-entry-heading::after { margin-block-end: 8px; }
+#desktop-instruction, #desktop-instruction > p { font-size: var(--dipsy-static-body-size); line-height: 1.6; }
+#desktop-instruction::after { margin-block-end: 16px; }
+#desktop-connection { font-size: var(--dipsy-static-label-size); line-height: 1.6; }
 .onboarding-workspace button { transition: opacity var(--dipsy-motion-standard), transform var(--dipsy-motion-standard); }
 .onboarding-workspace .journey-card[data-tone] { background: var(--dipsy-color-paper); border-color: var(--dipsy-intent-surface-dominant-border); }
 .onboarding-workspace .journey-card > .journey-actions:has(> :not(.hidden)) { margin-block-start: 20px; }
@@ -724,6 +735,9 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 .onboarding-workspace #pause { width: fit-content; max-width: 100%; margin-top: 16px; }
 #journey-card[data-composition="value"] .journey-actions { margin-top: 8px; }
 @container onboarding-layout (min-width: 22rem) {
+  .onboarding-workspace #journey-card[data-composition="value"] {
+    grid-template-rows: minmax(var(--dipsy-static-large-control-height), auto);
+  }
   .onboarding-workspace #journey-card[data-composition="value"]:has(#pause:not(.hidden)) {
     grid-template-columns: 40px minmax(0, 1fr) max-content;
   }

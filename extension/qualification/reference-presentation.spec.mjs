@@ -591,7 +591,7 @@ test('the owned comparison displays the admitted code until the original attempt
   await page.evaluate(() => window.__surfaceFixture.change({ pairing: 'pairing_failed' }));
   await expect(code).toBeHidden();
   await expect(page.locator('#desktop-entry-title')).toHaveText('Connection didn’t finish');
-  await expect(page.locator('#desktop-entry-body')).toHaveText('Choose Connect extension in the desktop app to start a new connection.');
+  await expect(page.locator('#desktop-entry-body')).toHaveText('In the desktop app, choose “Connect extension” to try again.');
   await expect(page.locator('#open-desktop')).toHaveText('Open desktop app');
   await expect(page.getByRole('button', { name: /try connection|check again/i })).toHaveCount(0);
 });

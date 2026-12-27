@@ -41,11 +41,11 @@
     <p id="review-notice" class="fine-print hidden">Data-handling information changed. Review it before restarting analytics.</p>
     <section id="desktop-entry" class="onboarding-card hidden" aria-labelledby="desktop-entry-title" data-journey-state="extension.full_handoff" data-composition="guided">
       <span id="desktop-entry-icon" class="onboarding-status-icon" aria-hidden="true"><span id="desktop-icon-mark" class="onboarding-icon" data-icon="app"></span></span>
-      <div class="desktop-entry-heading">
-        <h2 id="desktop-entry-title" tabindex="-1">Full analytics runs in the Windows desktop app</h2>
+      <div id="desktop-heading" class="desktop-field desktop-entry-heading">
+        <h2 id="desktop-entry-title" tabindex="-1">Desktop app needed</h2>
       </div>
       <p id="desktop-comparison-code" class="pairing-code hidden" aria-label="Connection code" role="status"></p>
-      <p id="desktop-entry-body"></p>
+      <div id="desktop-instruction" class="desktop-field"><p id="desktop-entry-body"></p></div>
       <p id="desktop-setup-code" class="fine-print">Have a setup code? Enter it in the desktop app.</p>
       <div class="journey-actions">
         <button id="open-desktop" class="primary" type="button">Open desktop app</button>
@@ -55,7 +55,7 @@
       <p id="desktop-launch-status" class="desktop-launch-status hidden" role="status"><span id="desktop-launch-mark" class="onboarding-icon" aria-hidden="true"></span><span id="desktop-launch-message"></span></p>
       <div id="full-status" class="hidden">
         <div id="ready-details" class="full-row">
-          <div><h3>Desktop app</h3><p id="desktop-status"></p></div>
+          <div><h3>Desktop app</h3><div id="desktop-connection" class="desktop-field"><p id="desktop-status"></p></div></div>
           <button id="open-connection" class="text-button" type="button">Connection details</button>
         </div>
         <div class="full-row">
