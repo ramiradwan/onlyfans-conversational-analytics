@@ -110,81 +110,11 @@ class ProductionBrainAdapter:
         self.connection_id = connection_id or uuid4()
         self.fencing_token = fencing_token
 
-    @staticmethod
-    def _observe_coverage(conn: Any, account_id: str) -> dict[str, Any]:
-        """Read the public coverage projection on the existing observation connection."""
-        head = conn.execute(
-            """SELECT active_generation_id,last_complete_generation_id
-               FROM account_coverage_heads WHERE creator_account_id=?""",
-            (account_id,),
-        ).fetchone()
-        configured = conn.execute(
-            """SELECT desired_state,effective_state FROM history_settings
-               WHERE creator_account_id=?""",
-            (account_id,),
-        ).fetchone()
-        desired = None if configured is None else configured[0]
-        effective = None if configured is None else configured[1]
-        if head is None or head[0] is None:
-            phase = "paused" if desired == "paused" else "not_started"
-            reason = None
-            if desired == "revoked":
-                reason = "consent_revoked"
-            elif desired == "running" and effective != "running":
-                reason = "configuration_not_applied"
-            return {
-                "status": "unknown", "phase": phase, "generation_id": None,
-                "as_of": None, "discovered_conversations": None,
-                "complete_conversations": 0, "complete_as_of": None,
-                "reason": reason,
-            }
-        generation = conn.execute(
-            """SELECT generation_id,state,as_of,closed_at,reason_code
-               FROM coverage_generations
-               WHERE creator_account_id=? AND generation_id=?""",
-            (account_id, head[0]),
-        ).fetchone()
-        counts = conn.execute(
-            """SELECT COUNT(*),SUM(CASE WHEN history_started_at IS NOT NULL
-                   AND head_reconciled_through IS NOT NULL THEN 1 ELSE 0 END)
-               FROM coverage_members WHERE creator_account_id=? AND generation_id=?""",
-            (account_id, head[0]),
-        ).fetchone()
-        state = generation[1]
-        phase = {
-            "discovering": "discovering", "backfilling": "backfilling",
-            "complete": "complete", "partial": "blocked", "superseded": "repairing",
-        }[state]
-        reason = generation[4]
-        if state != "complete" and desired in {"paused", "revoked"}:
-            phase = "paused"
-            reason = "consent_revoked" if desired == "revoked" else "history_sync_paused"
-        elif state != "complete" and desired == "running" and effective != "running":
-            reason = reason or "configuration_not_applied"
-        complete_as_of = None
-        if head[1] is not None:
-            completed = conn.execute(
-                """SELECT as_of FROM coverage_generations
-                   WHERE creator_account_id=? AND generation_id=?""",
-                (account_id, head[1]),
-            ).fetchone()
-            if completed is not None:
-                complete_as_of = completed[0]
-        return {
-            "status": "complete" if state == "complete" else "partial",
-            "phase": phase,
-            "generation_id": generation[0],
-            "as_of": generation[2],
-            "discovered_conversations": int(counts[0] or 0),
-            "complete_conversations": int(counts[1] or 0),
-            "complete_as_of": complete_as_of,
-            "reason": reason,
-        }
 
     def observe_state(self, key: ModelStreamKey) -> ProductionStateSnapshot:
         """Narrow test observation seam over SQLite tables for state comparison."""
         prod_key = _to_stream_key(key)
-        with self.database.read() as conn:
+        with self.database.shared_reads(), self.database.read() as conn:
             checkpoint_row = conn.execute(
                 """SELECT committed_source_seq FROM ingest_checkpoints
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?""",
@@ -280,7 +210,7 @@ class ProductionBrainAdapter:
                 "messages": int(staged_msgs_count),
                 "coverage_evidence": int(staged_cov_count),
             }
-            coverage = self._observe_coverage(conn, key.creator_account_id)
+            coverage = self.history.coverage(key.creator_account_id)
 
         return ProductionStateSnapshot(
             checkpoint=cp,
@@ -493,7 +423,8 @@ class ProductionBrainAdapter:
                 type="conversation.head_reconciled",
                 generation_id=ev["generation_id"],
                 conversation_id=ev["conversation_id"],
-                reconciled_through=_parse_iso(ev["reconciled_through"]),  # type: ignore[arg-type]
+                reconciled_through=_parse_iso(ev["reconciled_through"]),
+                **({"unread_reason": ev["unread_reason"]} if "unread_reason" in ev else {}),
             )
         if t == "generation.closed":
             return CoverageGenerationClosed(

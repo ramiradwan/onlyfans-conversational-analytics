@@ -138,12 +138,18 @@ class InvariantViolation(ValueError):
     pass
 
 
+def _unread_reason_column(connection):
+    # A restore may still be projecting a previous catalog.
+    return "unread_reason" if connection.execute("PRAGMA user_version").fetchone()[0] >= 42 else "NULL"
+
+
 def _conversation_coverage(
     member: sqlite3.Row | tuple[Any, ...] | None,
     db, account, chat, *,
     generation_exists: bool,
     generation_closed_at: str | None,
 ) -> dict[str, Any]:
+    refused = member is not None and member[3] == "refused"
     if member is not None and member[0] is not None:
         earliest = member[1]
         if (was_deleted(db, account, chat, at=earliest)
@@ -156,7 +162,7 @@ def _conversation_coverage(
             "earliest_available_at": None if member is None else member[1],
             "latest_acquired_at": None if member is None else member[2],
             "data_as_of": generation_closed_at,
-            "reason_code": "not_observed",
+            "reason_code": "chat_unreadable" if refused else "not_observed",
         }
     complete = member[2] is not None
     return {
@@ -165,7 +171,7 @@ def _conversation_coverage(
         "earliest_available_at": member[1],
         "latest_acquired_at": member[2],
         "data_as_of": generation_closed_at or member[0],
-        "reason_code": None if complete else "head_not_reconciled",
+        "reason_code": None if complete else "chat_unreadable" if refused else "head_not_reconciled",
     }
 
 class HistoryRepository:
@@ -173,7 +179,7 @@ class HistoryRepository:
 
     def __init__(self, database: CanonicalSQLite) -> None:
         self.database = database
-        self.catchup = CatchupLedger(database)
+        self.catchup = CatchupLedger(database, reconcile=self._reconcile_on_admission)
 
     def reset(self) -> None:
         """Remove v2 history state while retaining configuration and command audit data."""
@@ -631,7 +637,7 @@ class HistoryRepository:
             person = message["sender_platform_user_id"] if message["direction"] == "inbound" else None
             self._return_chat(connection, account_id, message["chat_id"], person, message["sent_at"],
                               epoch, source_seq, event_id, now)
-            self._invalidate_complete_coverage_for_conversation(connection, account_id, message["chat_id"], now)
+            self._add_missing_members(connection, account_id, message["chat_id"], now)
         elif parent[0]:
             raise InvariantViolation("message references an unknown or deleted chat")
         clean = dict(message)
@@ -683,43 +689,36 @@ class HistoryRepository:
         return True
 
     @staticmethod
-    def _invalidate_complete_coverage_for_conversation(
-        connection: sqlite3.Connection,
-        account_id: str,
-        conversation_id: str,
-        now: str,
-    ) -> bool:
-        generation = connection.execute(
-            """SELECT g.generation_id,g.state
-                 FROM account_coverage_heads h
-                 JOIN coverage_generations g
-                   ON g.creator_account_id=h.creator_account_id
-                  AND g.generation_id=h.active_generation_id
-                WHERE h.creator_account_id=?""",
-            (account_id,),
-        ).fetchone()
-        if generation is None or generation[1] != "complete":
-            return False
-        member = connection.execute(
-            """SELECT 1 FROM coverage_members
-                WHERE creator_account_id=? AND generation_id=? AND conversation_id=?""",
-            (account_id, generation[0], conversation_id),
-        ).fetchone()
-        if member is not None:
-            return False
-        connection.execute(
-            """UPDATE coverage_generations
-                  SET state='superseded',reason_code='new_conversation_discovered'
-                WHERE creator_account_id=? AND generation_id=? AND state='complete'""",
-            (account_id, generation[0]),
-        )
-        connection.execute(
-            """UPDATE account_coverage_heads
-                  SET coverage_revision=coverage_revision+1,updated_at=?
-                WHERE creator_account_id=?""",
-            (now, account_id),
-        )
-        return True
+    def _add_missing_members(connection, account_id, conversation_id, now):
+        for_chat = "" if conversation_id is None else " AND a.chat_id=?"
+        params = (account_id,) if conversation_id is None else (account_id, conversation_id)
+        added = connection.execute(
+            """INSERT INTO coverage_members(creator_account_id,generation_id,conversation_id)
+               SELECT a.creator_account_id,g.generation_id,a.chat_id
+                 FROM account_coverage_heads h JOIN coverage_generations g
+                   ON g.creator_account_id=h.creator_account_id AND g.generation_id=h.active_generation_id
+                 JOIN account_chats a ON a.creator_account_id=h.creator_account_id
+                WHERE h.creator_account_id=? AND g.inventory_ended_at IS NOT NULL
+                  AND a.is_deleted=0 AND a.lifecycle_origin='ordinary'
+                  AND NOT EXISTS (SELECT 1 FROM coverage_members m
+                      WHERE m.creator_account_id=a.creator_account_id AND m.generation_id=g.generation_id
+                        AND m.conversation_id=a.chat_id)""" + for_chat, params,
+        ).rowcount
+        if added:
+            connection.execute(
+                """UPDATE account_coverage_heads SET coverage_revision=coverage_revision+1,updated_at=?
+                    WHERE creator_account_id=?""", (now, account_id),
+            )
+        return added
+
+    def _reconcile_on_admission(self, connection, account_id, now):
+        # Older stores may have closed a reading without all their stored chats.
+        if self._add_missing_members(connection, account_id, None, now):
+            revision = self._canonical_revision(connection, account_id, now)
+            connection.execute(
+                """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,created_at)
+                   VALUES (?,?,'coverage',?)""", (account_id, revision, now),
+            )
 
     @staticmethod
     def _delete_entity(
@@ -951,32 +950,6 @@ class HistoryRepository:
             self._return_chat(connection, account_id, chat, participant, sent, epoch, source_seq, None, now)
             connection.execute("INSERT INTO snapshot_changed_chats(chat_id) VALUES (?)", (chat,))
 
-        coverage_invalidated = connection.execute(
-            """UPDATE coverage_generations
-                  SET state='superseded',reason_code='new_conversation_discovered'
-                WHERE creator_account_id=? AND state='complete'
-                  AND generation_id=(
-                      SELECT active_generation_id FROM account_coverage_heads
-                       WHERE creator_account_id=?
-                  )
-                  AND EXISTS (
-                      SELECT 1 FROM snapshot_changed_chats x
-                       WHERE x.erase=0 AND NOT EXISTS (
-                           SELECT 1 FROM coverage_members m
-                            WHERE m.creator_account_id=?
-                              AND m.generation_id=coverage_generations.generation_id
-                              AND m.conversation_id=x.chat_id
-                       )
-                  )""",
-            (account_id, account_id, account_id),
-        ).rowcount
-        if coverage_invalidated:
-            connection.execute(
-                """UPDATE account_coverage_heads
-                      SET coverage_revision=coverage_revision+1,updated_at=?
-                    WHERE creator_account_id=?""",
-                (now, account_id),
-            )
 
         tombstone_parent_conflict = connection.execute(
             """SELECT 1
@@ -1296,6 +1269,8 @@ class HistoryRepository:
                 now=now,
             )
             coverage_scopes: set[str | None] = set()
+            if self._add_missing_members(connection, key.creator_account_id, None, now):
+                coverage_scopes.add(None)
             for row in connection.execute(
                 """SELECT record_json FROM snapshot_coverage_records
                    WHERE creator_account_id=? AND agent_installation_id=? AND agent_stream_id=?
@@ -1428,6 +1403,7 @@ class HistoryRepository:
                    ) VALUES (?,?,?,?,'discovering')""",
                 (account_id, generation_id, evidence["authorization_revision"], evidence["as_of"]),
             )
+            self.catchup.reading_changed(connection, account_id, now)
             connection.execute(
                 """UPDATE account_coverage_heads SET active_generation_id=?,coverage_revision=coverage_revision+1,
                    updated_at=? WHERE creator_account_id=?""",
@@ -1435,12 +1411,19 @@ class HistoryRepository:
             )
             return True
         generation = connection.execute(
-            """SELECT state,as_of,inventory_ended_at,closed_at FROM coverage_generations
-               WHERE creator_account_id=? AND generation_id=?""",
+            """SELECT g.state,g.as_of,g.inventory_ended_at,g.closed_at
+               FROM coverage_generations g JOIN account_coverage_heads h
+                 ON g.creator_account_id=h.creator_account_id AND g.generation_id=h.active_generation_id
+               JOIN history_settings s ON s.creator_account_id=h.creator_account_id
+                  AND s.consent_revision=g.authorization_revision
+               WHERE h.creator_account_id=? AND g.generation_id=?
+                 AND s.authorized_platform_creator_id IS NOT NULL AND s.desired_state IN ('running','paused')""",
             (account_id, generation_id),
         ).fetchone()
         if generation is None:
-            raise InvariantViolation("coverage evidence references an unknown generation")
+            if snapshot:
+                return False
+            raise InvariantViolation("coverage evidence requires the active generation under current consent")
         conversation_id = evidence.get("conversation_id")
         if kind == "inventory.member":
             existing = connection.execute(
@@ -1450,10 +1433,8 @@ class HistoryRepository:
             ).fetchone()
             if existing is not None:
                 return False
-            if generation[0] not in {"discovering", "backfilling"}:
-                raise InvariantViolation("closed coverage generation cannot gain inventory members")
-            if generation[2] is not None:
-                raise InvariantViolation("inventory membership is frozen after inventory.ended")
+            if generation[3] is not None and generation[2] is None:
+                raise InvariantViolation("closed reading has no completed inventory")
             chat = connection.execute(
                 "SELECT 1 FROM account_chats WHERE creator_account_id=? AND chat_id=? AND is_deleted=0",
                 (account_id, conversation_id),
@@ -1478,25 +1459,26 @@ class HistoryRepository:
                    WHERE creator_account_id=? AND generation_id=?""",
                 (evidence["observed_at"], account_id, generation_id),
             )
+            self._add_missing_members(connection, account_id, None, now)
             changed = True
         elif kind in {"conversation.history_started", "conversation.head_reconciled"}:
             if generation[2] is None:
-                raise InvariantViolation("conversation evidence requires frozen inventory")
+                raise InvariantViolation("conversation evidence requires inventory end")
             member = connection.execute(
-                """SELECT history_started_at,earliest_observed_at,head_reconciled_through
+                """SELECT history_started_at,earliest_observed_at,head_reconciled_through,unread_reason
                    FROM coverage_members
                    WHERE creator_account_id=? AND generation_id=? AND conversation_id=?""",
                 (account_id, generation_id, conversation_id),
             ).fetchone()
             if member is None:
-                raise InvariantViolation("conversation evidence requires frozen inventory membership")
+                raise InvariantViolation("conversation evidence requires inventory membership")
             if kind == "conversation.history_started":
                 if member[0] is not None:
                     if member[0] == evidence["observed_at"] and member[1] == evidence.get("earliest_observed_at"):
                         return False
                     raise InvariantViolation("conversation history boundary evidence conflicts")
-                if generation[0] not in {"discovering", "backfilling"}:
-                    raise InvariantViolation("closed coverage generation cannot change history evidence")
+                # Snapshots keep a replacement head in its original slot.
+                # A history marker after it cannot undo a later withdrawal.
                 connection.execute(
                     """UPDATE coverage_members SET history_started_at=?,earliest_observed_at=?
                        WHERE creator_account_id=? AND generation_id=? AND conversation_id=?""",
@@ -1504,18 +1486,15 @@ class HistoryRepository:
                      account_id, generation_id, conversation_id),
                 )
             else:
-                if member[2] is not None:
-                    if member[2] == evidence["reconciled_through"]:
-                        return False
-                    raise InvariantViolation("conversation head evidence conflicts")
-                if generation[0] not in {"discovering", "backfilling"}:
-                    raise InvariantViolation("closed coverage generation cannot change head evidence")
-                if datetime.fromisoformat(evidence["reconciled_through"]) < datetime.fromisoformat(generation[1]):
+                through, reason = evidence["reconciled_through"], evidence.get("unread_reason")
+                if (member[2], member[3]) == (through, reason):
+                    return False
+                if through is not None and datetime.fromisoformat(through) < datetime.fromisoformat(generation[1]):
                     raise InvariantViolation("conversation head must reconcile at or beyond generation as_of")
                 connection.execute(
-                    """UPDATE coverage_members SET head_reconciled_through=?
+                    """UPDATE coverage_members SET head_reconciled_through=?,unread_reason=?
                        WHERE creator_account_id=? AND generation_id=? AND conversation_id=?""",
-                    (evidence["reconciled_through"], account_id, generation_id, conversation_id),
+                    (through, reason, account_id, generation_id, conversation_id),
                 )
             changed = True
         elif kind == "generation.closed":
@@ -1529,13 +1508,8 @@ class HistoryRepository:
                 complete = False
                 reason = "inventory_not_frozen"
             else:
-                missing = int(connection.execute(
-                    """SELECT COUNT(*) FROM coverage_members
-                       WHERE creator_account_id=? AND generation_id=?
-                         AND (history_started_at IS NULL OR head_reconciled_through IS NULL)""",
-                    (account_id, generation_id),
-                ).fetchone()[0])
-                complete = missing == 0
+                self._add_missing_members(connection, account_id, None, now)
+                complete = self._reading(connection, account_id, generation_id)["is_complete"]
                 reason = None if complete else "conversation_evidence_missing"
             state = "complete" if complete else "partial"
             connection.execute(
@@ -1555,9 +1529,11 @@ class HistoryRepository:
         else:
             raise InvariantViolation(f"unsupported coverage evidence {kind}")
         if changed:
+            completed = generation[3] is not None and self._reading(connection, account_id, generation_id)["is_complete"]
             connection.execute(
-                """UPDATE account_coverage_heads SET coverage_revision=coverage_revision+1,updated_at=?
-                   WHERE creator_account_id=?""", (now, account_id)
+                """UPDATE account_coverage_heads SET coverage_revision=coverage_revision+1,updated_at=?,
+                       last_complete_generation_id=CASE WHEN ? THEN ? ELSE last_complete_generation_id END
+                   WHERE creator_account_id=?""", (now, completed, generation_id, account_id),
             )
         return changed
 
@@ -1626,7 +1602,7 @@ class HistoryRepository:
                                            payload.source_seq, str(payload.event_id), now)
                 conversation_id = change["chat"]["chat_id"]
                 if changed:
-                    changed |= self._invalidate_complete_coverage_for_conversation(
+                    self._add_missing_members(
                         connection, key.creator_account_id, conversation_id, now
                     )
             elif kind == "chat.delete":
@@ -1701,8 +1677,25 @@ class HistoryRepository:
             ).fetchone()
             return (0, 0) if row is None else (int(row[0]), int(row[1]))
 
+    @staticmethod
+    def _reading(connection, account, generation):
+        if connection.execute("PRAGMA user_version").fetchone()[0] >= 42:
+            return connection.execute(
+                """SELECT *,total=complete AS is_complete FROM reading_progress
+                   WHERE creator_account_id=? AND generation_id=?""", (account, generation),
+            ).fetchone()
+        # A restore can still project from an earlier catalog.
+        return connection.execute(
+            """SELECT g.*,COUNT(m.conversation_id) AS total,
+                      COUNT(m.head_reconciled_through) FILTER (WHERE m.history_started_at IS NOT NULL) AS complete,
+                      0 AS refused,g.state='complete' AS is_complete
+                 FROM coverage_generations g LEFT JOIN coverage_members m USING(creator_account_id,generation_id)
+                WHERE g.creator_account_id=? AND g.generation_id=? GROUP BY g.generation_id""",
+            (account, generation),
+        ).fetchone()
+
     def coverage(self, account_id: str, *, status_only=False) -> dict[str, Any]:
-        with self.database.read() as connection:
+        def read(connection):
             head = connection.execute(
                 """SELECT active_generation_id,last_complete_generation_id
                    FROM account_coverage_heads WHERE creator_account_id=?""",
@@ -1728,56 +1721,46 @@ class HistoryRepository:
                     "complete_conversations": 0, "complete_as_of": None,
                     "reason": reason,
                 }
-            generation = connection.execute(
-                """SELECT generation_id,state,as_of,closed_at,reason_code FROM coverage_generations
-                   WHERE creator_account_id=? AND generation_id=?""",
-                (account_id, head[0]),
-            ).fetchone()
+            generation = self._reading(connection, account_id, head[0])
+            total, complete = generation["total"], generation["complete"]
+            closed = generation["closed_at"] is not None and generation["inventory_ended_at"] is not None
+            status = "complete" if closed and generation["is_complete"] else "partial"
             if status_only:
-                return {"status": "complete" if generation[1] == "complete" else "partial"}
-            if connection.execute("PRAGMA user_version").fetchone()[0] >= 37:
-                counts = connection.execute(
-                    "SELECT total,complete FROM inbox_coverage_counts WHERE creator_account_id=? AND generation_id=?",
-                    (account_id, head[0]),
-                ).fetchone()
+                return {"status": status}
+            if closed:
+                phase = "complete" if total == complete + generation["refused"] else "repairing"
+                reason = None if status == "complete" else "conversation_evidence_missing"
             else:
-                counts = connection.execute(
-                    """SELECT COUNT(*),SUM(history_started_at IS NOT NULL AND head_reconciled_through IS NOT NULL)
-                       FROM coverage_members WHERE creator_account_id=? AND generation_id=?""", (account_id, head[0]),
-                ).fetchone()
-            total, complete = (counts[0], counts[1] or 0) if counts else (0, 0)
-            state = generation[1]
-            status = "complete" if state == "complete" else "partial"
-            phase = {
-                "discovering": "discovering", "backfilling": "backfilling",
-                "complete": "complete", "partial": "blocked", "superseded": "repairing",
-            }[state]
-            reason = generation[4]
-            if state != "complete" and desired in {"paused", "revoked"}:
+                phase = "blocked" if generation["closed_at"] else generation["state"]
+                reason = generation["reason_code"]
+            if status != "complete" and desired in {"paused", "revoked"}:
                 phase = "paused"
                 reason = "consent_revoked" if desired == "revoked" else "history_sync_paused"
-            elif state != "complete" and desired == "running" and effective != "running":
+            elif status != "complete" and desired == "running" and effective != "running":
                 reason = reason or "configuration_not_applied"
-            complete_as_of = None
-            if head[1] is not None:
-                completed_generation = connection.execute(
+            complete_as_of = generation["as_of"] if status == "complete" else None
+            if complete_as_of is None and head[1] is not None:
+                previous = connection.execute(
                     """SELECT as_of FROM coverage_generations
                        WHERE creator_account_id=? AND generation_id=?""",
                     (account_id, head[1]),
                 ).fetchone()
-                if completed_generation is not None:
-                    complete_as_of = completed_generation[0]
+                if previous is not None:
+                    complete_as_of = previous[0]
             return {
-                "status": status, "phase": phase, "generation_id": generation[0],
-                "as_of": generation[2],
+                "status": status, "phase": phase, "generation_id": generation["generation_id"],
+                "as_of": generation["as_of"],
                 "discovered_conversations": total, "complete_conversations": complete,
                 "complete_as_of": complete_as_of, "reason": reason,
             }
 
+        return self.database.read_or_transaction(read)
+
     def conversation_coverage(self, account_id: str, conversation_id: str) -> dict[str, Any]:
         with self.database.read() as connection:
             row = connection.execute(
-                """SELECT m.history_started_at,m.earliest_observed_at,m.head_reconciled_through,g.closed_at
+                f"""SELECT m.history_started_at,m.earliest_observed_at,m.head_reconciled_through,
+                          {_unread_reason_column(connection)},g.closed_at
                    FROM account_coverage_heads h
                    JOIN coverage_generations g ON g.creator_account_id=h.creator_account_id
                                                AND g.generation_id=h.active_generation_id
@@ -1789,7 +1772,7 @@ class HistoryRepository:
             ).fetchone()
             return _conversation_coverage(row, connection, account_id, conversation_id,
                                           generation_exists=row is not None,
-                                          generation_closed_at=row[3] if row else None)
+                                          generation_closed_at=row[4] if row else None)
 
     def live_freshness(self, account_id: str, now: datetime | None = None, *, catchup=None) -> dict[str, Any]:
         now = now or utc_now()
@@ -1841,6 +1824,8 @@ class HistoryRepository:
                 raise LookupError("settings_revision_conflict")
             previous = connection.execute("SELECT consent_revision,authorized_platform_creator_id,desired_state FROM history_settings WHERE creator_account_id=?", (account_id,)).fetchone()
             if tuple(previous) != (values.get("consent_revision"), values.get("authorized_platform_creator_id"), values["desired_state"]):
+                if tuple(previous[:2]) != (values.get("consent_revision"), values.get("authorized_platform_creator_id")):
+                    self.catchup.reading_changed(connection, account_id, now)
                 self.catchup.epoch_changed(account_id, now=datetime.fromisoformat(now), connection=connection)
             connection.execute(
                 """UPDATE history_settings SET
@@ -2461,7 +2446,9 @@ class ProjectionRepository:
         coverage = item["coverage"]
         earliest = coverage["earliest_available_at"]
         if earliest is not None and retention_utc_us(earliest) <= due.exact:
-            coverage.update(status="partial", boundary=None, earliest_available_at=None, reason_code="not_observed")
+            coverage.update(status="partial", boundary=None, earliest_available_at=None)
+            if coverage["reason_code"] != "chat_unreadable":
+                coverage["reason_code"] = "not_observed"
         newest = item["last_message_at"]
         if newest is not None and retention_utc_us(newest) <= due.exact:
             kept, _ = self._kept_messages(connection, (account, slot, item["conversation_id"]), None, 1, due)
@@ -2673,7 +2660,7 @@ class ProjectionRepository:
                 str(row[0]): row[1:]
                 for row in canonical_connection.execute(
                     f"""SELECT conversation_id,history_started_at,earliest_observed_at,
-                                head_reconciled_through
+                                head_reconciled_through,{_unread_reason_column(canonical_connection)}
                            FROM coverage_members
                           WHERE creator_account_id=? AND generation_id=?
                             AND conversation_id IN ({placeholders})""",
@@ -3023,16 +3010,13 @@ class ProjectionRepository:
             ).fetchone()
             active_generation = None if coverage_head is None else coverage_head[0]
             generation_closed_at = None
-            coverage_state = None
+            complete_reading = False
             if active_generation is not None:
-                generation = canonical_connection.execute(
-                    """SELECT state,closed_at FROM coverage_generations
-                       WHERE creator_account_id=? AND generation_id=?""",
-                    (account_id, active_generation),
-                ).fetchone()
+                generation = self.canonical._reading(canonical_connection, account_id, active_generation)
                 if generation is not None:
-                    coverage_state = str(generation[0])
-                    generation_closed_at = generation[1]
+                    generation_closed_at = generation["closed_at"]
+                    complete_reading = (generation_closed_at is not None and generation["inventory_ended_at"] is not None
+                                        and generation["is_complete"])
 
             with self.database.transaction() as projection_connection:
                 projection_connection.execute(
@@ -3210,7 +3194,7 @@ class ProjectionRepository:
                         (account_id, account_id),
                     ).fetchone()
                 observed_range = {"start": start, "end": end}
-                basis = "complete" if coverage_state == "complete" else "synced_subset"
+                basis = "complete" if complete_reading else "synced_subset"
                 complete_range = dict(observed_range) if basis == "complete" else None
                 analytics = {
                     name: self._metric(

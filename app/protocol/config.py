@@ -105,6 +105,8 @@ class HistoryCheckBeginRequest(CatchupRequest):
     config_revision: NonEmptyString
     head_evidence: Literal["none", "timestamp", "full"]
     active_check_id: UUID | None
+    include_owed_chats: bool = Field(default=False, exclude_if=lambda value: not value)
+    coverage_generation_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class HistoryCheckNotNeeded(StrictModel):
@@ -115,6 +117,11 @@ class HistoryCheckDeferred(StrictModel):
     result: Literal["deferred"]
     retry_after_seconds: PositiveInt
     reason: Literal["grant_interval", "daily_cap", "not_runnable", "history_incomplete", "check_active"]
+
+
+class OwedChat(StrictModel):
+    conversation_id: NonEmptyString
+    platform_user_id: NonEmptyString | None
 
 
 class HistoryCheckGranted(StrictModel):
@@ -128,6 +135,7 @@ class HistoryCheckGranted(StrictModel):
     page_budget: PositiveInt
     lease_expires_at: Timestamp
     resume: bool
+    owed_chats: list[OwedChat] | None = Field(default=None, max_length=100, exclude_if=lambda value: value is None)
 
 
 HistoryCheckBeginResponse = Annotated[

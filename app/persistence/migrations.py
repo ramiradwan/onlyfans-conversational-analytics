@@ -765,7 +765,7 @@ class MigrationRunner:
                 connection.executescript(f"BEGIN IMMEDIATE;{script}")
             if migration.name == "canonical_change_record":
                 MigrationRunner._validate_change_record(connection, migration)
-            elif migration.name == "deletion_scope":
+            elif migration.name in ("deletion_scope", "reading_progress"):
                 from app.persistence.database import finish_canonical_change_record
                 finish_canonical_change_record(connection)
             elif migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):
