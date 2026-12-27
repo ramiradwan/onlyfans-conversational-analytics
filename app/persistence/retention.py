@@ -451,11 +451,19 @@ class CreatorVaultRetention:
             ).fetchone()
             if previous:
                 now = max(now, datetime.fromisoformat(previous[0]))
+            where = "creator_account_id=? AND lifecycle_origin='ordinary'"
+            parameters = [creator_account_id]
+            if conversations is not None:
+                where += " AND chat_id IN (SELECT value FROM json_each(?))"
+                parameters.append(json.dumps(conversations))
+            if scope_kind == "participant" and connection.execute("PRAGMA user_version").fetchone()[0] >= 41:
+                # A mixed chat is affected, but only its target sender's messages are removed.
+                where += """ AND (sender_platform_user_id=? OR chat_id IN (
+                    SELECT chat_id FROM participant_deletion_candidates
+                    WHERE creator_account_id=? AND participant_scope_key=?))"""
+                parameters.extend([scope_key, creator_account_id, scope_key])
             newest = connection.execute(
-                """SELECT max(retention_utc_us(sent_at)) FROM account_messages
-                   WHERE creator_account_id=? AND lifecycle_origin='ordinary'""" +
-                ("" if conversations is None else " AND chat_id IN (SELECT value FROM json_each(?))"),
-                (creator_account_id,) if conversations is None else (creator_account_id, json.dumps(conversations)),
+                f"SELECT max(retention_utc_us(sent_at)) FROM account_messages WHERE {where}", parameters,
             ).fetchone()[0]
             if newest is not None:
                 now = max(now, datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=newest))
@@ -491,15 +499,20 @@ class CreatorVaultRetention:
             )
         else:
             rows = connection.execute(
-                # Deduplicate after both seeks. A merge of the two sets can scan the account in chat order.
+                # Deduplicate after the seeks. A merge can scan the account in chat order.
                 """SELECT DISTINCT chat_id FROM (
                        SELECT chat_id FROM account_chats
                        WHERE creator_account_id=? AND platform_user_id=?
                        UNION ALL
                        SELECT chat_id FROM account_messages
                        WHERE creator_account_id=? AND sender_platform_user_id=?
+                       UNION ALL
+                       SELECT p.chat_id FROM participant_deletion_chat_scopes p
+                       CROSS JOIN account_chats c INDEXED BY canonical_change_fan_chats
+                       USING(creator_account_id,chat_id)
+                       WHERE p.creator_account_id=? AND p.participant_scope_key=? AND c.platform_user_id IS NULL
                    ) ORDER BY chat_id""",
-                (account, key, account, key),
+                (account, key, account, key, account, key),
             )
         return [row[0] for row in rows]
 

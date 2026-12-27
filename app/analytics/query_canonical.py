@@ -177,6 +177,13 @@ def _removed_rows(db, account, start, end, limit):
             FROM deletion_barriers WHERE creator_account_id=:account AND scope_kind IN ('account','conversation')
           UNION ALL
           SELECT chat_id,NULL,deleted_at FROM participant_deletion_chat_scopes WHERE creator_account_id=:account
+          UNION ALL
+          -- A sender in a shared chat can be deleted without identifying a chat owner.
+          SELECT NULL,NULL,b.deleted_at FROM deletion_barriers b
+            WHERE b.creator_account_id=:account AND b.scope_kind='participant'
+              AND NOT EXISTS (SELECT 1 FROM participant_deletion_chat_scopes p
+                    WHERE p.creator_account_id=b.creator_account_id AND p.participant_scope_key=b.scope_key
+                      AND sent_before_deletion(b.deleted_at,p.deleted_at))
         )
         SELECT r.chat_id,r.sent_at,r.removed_at FROM removed r
           LEFT JOIN account_chats c ON c.creator_account_id=:account AND c.chat_id=r.chat_id

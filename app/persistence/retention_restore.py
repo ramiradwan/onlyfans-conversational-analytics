@@ -52,7 +52,8 @@ def _utc(value: datetime) -> datetime:
 
 
 _Removal = tuple[str, str, int, str | None]
-_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]], list[_Removal], list[dict]]
+_Mapping = tuple[str, str, str, int, str]
+_Authority = tuple[list[dict], list[dict], list[tuple[str, str, str]], list[_Removal], list[dict], list[_Mapping]]
 
 
 def _read_authority(connection: sqlite3.Connection) -> _Authority:
@@ -68,6 +69,10 @@ def _read_authority(connection: sqlite3.Connection) -> _Authority:
                 "FROM findings_selections WHERE state='removed'"
             )],
             [dict(row) for row in connection.execute("SELECT * FROM entity_tombstones")],
+            [tuple(row) for row in connection.execute(
+                """SELECT creator_account_id,participant_scope_key,chat_id,deletion_revision,deleted_at
+                   FROM participant_deletion_chat_scopes"""
+            )],
         )
     except sqlite3.Error as error:
         raise SQLiteBackupError("current_retention_authority_unavailable") from error
@@ -97,6 +102,7 @@ def _merge_authority(
     retirements: list[tuple[str, str, str]],
     removals: list[_Removal],
     tombstones: list[dict],
+    mappings: list[_Mapping],
 ) -> bool:
     from app.persistence.contributions import retire_scope
 
@@ -218,6 +224,11 @@ def _merge_authority(
         )
         if changed.rowcount:
             retire_scope(connection, row['creator_account_id'], row['scope_kind'], row['scope_key'])
+    if mappings:
+        # The current store may be the only copy that knew the chat owner.
+        # Each mapping keeps its own greatest cutoff. A later deletion of the
+        # same sender can concern a different chat after ownership changes.
+        connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)", mappings)
     # A newer message can have a parent with older list metadata.
     # Drive each seek from its mark. Import start times are written as UTC ISO strings.
     # An unchanged participant mark must not visit every newer import by that sender.
@@ -500,7 +511,7 @@ def restore_backup_pair_with_deletion_barriers(
     compatible = False
     try:
         with _exclusive_targets(targets):
-            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [], [], [])
+            authority = _current_authority(canonical_database) if canonical_target.exists() else ([], [], [], [], [], [])
             _stage_verified_file_unlocked(
                 paths["canonical_source"],
                 canonical_temporary,

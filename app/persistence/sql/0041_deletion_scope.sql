@@ -225,3 +225,140 @@ BEGIN
           )
       );
 END;
+
+-- A named chat has an owner. In an unnamed chat infer one only when
+-- all incoming messages identify the same person. A saved mapping survives
+-- a deletion and identifies a later chat with only outgoing messages.
+-- A different explicit owner stops a prior mapping from advancing.
+CREATE VIEW participant_deletion_candidates(creator_account_id,participant_scope_key,chat_id) AS
+SELECT creator_account_id,platform_user_id,chat_id FROM account_chats
+UNION ALL
+SELECT m.creator_account_id,m.sender_platform_user_id,m.chat_id
+  FROM (SELECT DISTINCT creator_account_id,sender_platform_user_id,chat_id
+        FROM account_messages INDEXED BY canonical_change_fan_messages WHERE direction='inbound') m
+ CROSS JOIN account_chats c USING(creator_account_id,chat_id)
+ WHERE c.platform_user_id IS NULL
+   AND NOT EXISTS (SELECT 1 FROM account_messages other
+       WHERE other.creator_account_id=m.creator_account_id AND other.chat_id=m.chat_id
+         AND other.direction='inbound' AND other.sender_platform_user_id<>m.sender_platform_user_id)
+UNION ALL
+SELECT p.creator_account_id,p.participant_scope_key,p.chat_id FROM participant_deletion_chat_scopes p
+ WHERE NOT EXISTS (SELECT 1 FROM account_chats c WHERE c.creator_account_id=p.creator_account_id
+       AND c.chat_id=p.chat_id AND c.platform_user_id<>p.participant_scope_key);
+
+-- Replacement must run the same scrub as a first mapping. An outer barrier
+-- upsert overrides INSERT OR REPLACE in its trigger, so replace explicitly.
+CREATE VIEW participant_deletion_refresh AS SELECT * FROM participant_deletion_chat_scopes;
+CREATE TRIGGER participant_deletion_refresh_scope INSTEAD OF INSERT ON participant_deletion_refresh
+WHEN NOT EXISTS (SELECT 1 FROM participant_deletion_chat_scopes p
+    WHERE p.creator_account_id=NEW.creator_account_id AND p.participant_scope_key=NEW.participant_scope_key
+      AND p.chat_id=NEW.chat_id AND (
+        retention_utc_us(p.deleted_at)>retention_utc_us(NEW.deleted_at)
+        OR (retention_utc_us(p.deleted_at)=retention_utc_us(NEW.deleted_at)
+            AND (p.deletion_revision>=NEW.deletion_revision OR NOT EXISTS (
+                SELECT 1 FROM account_chats WHERE creator_account_id=p.creator_account_id AND chat_id=p.chat_id)))))
+BEGIN
+    DELETE FROM participant_deletion_chat_scopes
+     WHERE creator_account_id=NEW.creator_account_id AND participant_scope_key=NEW.participant_scope_key AND chat_id=NEW.chat_id;
+    INSERT INTO participant_deletion_chat_scopes VALUES (
+        NEW.creator_account_id,NEW.participant_scope_key,NEW.chat_id,NEW.deletion_revision,NEW.deleted_at);
+END;
+
+DROP TRIGGER deletion_barrier_capture_participant_chats_insert;
+CREATE TRIGGER deletion_barrier_capture_participant_chats_insert
+AFTER INSERT ON deletion_barriers
+WHEN NEW.scope_kind='participant'
+BEGIN
+    INSERT INTO participant_deletion_refresh
+    SELECT DISTINCT NEW.creator_account_id,NEW.scope_key,chat_id,NEW.deletion_revision,NEW.deleted_at
+      FROM participant_deletion_candidates
+     WHERE creator_account_id=NEW.creator_account_id AND participant_scope_key=NEW.scope_key;
+END;
+
+DROP TRIGGER deletion_barrier_capture_participant_chats_update;
+CREATE TRIGGER deletion_barrier_capture_participant_chats_update
+AFTER UPDATE OF creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at ON deletion_barriers
+WHEN NEW.scope_kind='participant'
+BEGIN
+    INSERT INTO participant_deletion_refresh
+    SELECT DISTINCT NEW.creator_account_id,NEW.scope_key,chat_id,NEW.deletion_revision,NEW.deleted_at
+      FROM participant_deletion_candidates
+     WHERE creator_account_id=NEW.creator_account_id AND participant_scope_key=NEW.scope_key;
+END;
+
+-- A restore can introduce an older mark into a newer backup. Resolve raw
+-- events by their own clock and keep single-message erasure unconditional.
+-- A mapped chat has the same raw references and uploads as a conversation.
+CREATE VIEW deletion_scope_scrub AS
+SELECT creator_account_id,scope_kind,scope_key,deleted_at FROM deletion_barriers;
+
+CREATE TRIGGER deletion_scope_scrub_records INSTEAD OF INSERT ON deletion_scope_scrub
+BEGIN
+    DELETE FROM raw_ingest_events WHERE rowid IN (
+        SELECT e.rowid FROM raw_event_references AS r CROSS JOIN raw_ingest_events AS e
+        USING(creator_account_id,agent_installation_id,agent_stream_id,event_id)
+        WHERE r.creator_account_id=NEW.creator_account_id AND r.scope_kind=NEW.scope_kind AND r.scope_key=NEW.scope_key
+          AND (NEW.scope_kind='message' OR sent_before_deletion(CASE json_extract(e.event_json,'$.change.type')
+            WHEN 'message.upsert' THEN json_extract(e.event_json,'$.change.message.sent_at')
+            WHEN 'chat.upsert' THEN json_extract(e.event_json,'$.change.chat.updated_at') END,NEW.deleted_at))
+    );
+    DELETE FROM committed_snapshots WHERE (creator_account_id,agent_installation_id,agent_stream_id,snapshot_id) IN (
+        SELECT creator_account_id,agent_installation_id,agent_stream_id,snapshot_id
+        FROM retention_snapshot_scopes AS s
+        WHERE s.creator_account_id=NEW.creator_account_id AND s.scope_kind=NEW.scope_kind AND s.scope_key=NEW.scope_key
+    );
+    DELETE FROM snapshot_uploads WHERE (creator_account_id,agent_installation_id,agent_stream_id,snapshot_id) IN (
+        SELECT creator_account_id,agent_installation_id,agent_stream_id,snapshot_id
+        FROM retention_snapshot_scopes AS s
+        WHERE s.creator_account_id=NEW.creator_account_id AND s.scope_kind=NEW.scope_kind AND s.scope_key=NEW.scope_key
+    );
+
+    DELETE FROM snapshot_message_records
+    WHERE NEW.scope_kind='participant' AND creator_account_id=NEW.creator_account_id AND sender_platform_user_id=NEW.scope_key;
+    DELETE FROM snapshot_message_records WHERE rowid IN (
+        SELECT m.rowid FROM snapshot_chat_records AS c INDEXED BY snapshot_chat_participant
+        CROSS JOIN snapshot_message_records AS m INDEXED BY snapshot_messages_by_chat
+        USING(creator_account_id,agent_installation_id,agent_stream_id,snapshot_id,chat_id)
+        WHERE NEW.scope_kind='participant' AND c.creator_account_id=NEW.creator_account_id AND c.platform_user_id=NEW.scope_key
+          AND m.is_tombstone=0
+    );
+    DELETE FROM snapshot_chat_records
+    WHERE NEW.scope_kind='participant' AND creator_account_id=NEW.creator_account_id AND platform_user_id=NEW.scope_key;
+    DELETE FROM raw_ingest_events WHERE NEW.scope_kind='account' AND creator_account_id=NEW.creator_account_id
+      AND sent_before_deletion(CASE json_extract(event_json,'$.change.type')
+            WHEN 'message.upsert' THEN json_extract(event_json,'$.change.message.sent_at')
+            WHEN 'chat.upsert' THEN json_extract(event_json,'$.change.chat.updated_at') END,NEW.deleted_at);
+    DELETE FROM committed_snapshots WHERE NEW.scope_kind='account' AND creator_account_id=NEW.creator_account_id;
+    DELETE FROM snapshot_uploads WHERE NEW.scope_kind='account' AND creator_account_id=NEW.creator_account_id;
+END;
+
+DROP TRIGGER deletion_barrier_scrub_insert;
+CREATE TRIGGER deletion_barrier_scrub_insert
+AFTER INSERT ON deletion_barriers
+BEGIN
+    INSERT INTO deletion_scope_scrub VALUES (NEW.creator_account_id,NEW.scope_kind,NEW.scope_key,NEW.deleted_at);
+END;
+
+DROP TRIGGER deletion_barrier_scrub_update;
+CREATE TRIGGER deletion_barrier_scrub_update
+AFTER UPDATE OF creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at ON deletion_barriers
+BEGIN
+    INSERT INTO deletion_scope_scrub VALUES (NEW.creator_account_id,NEW.scope_kind,NEW.scope_key,NEW.deleted_at);
+END;
+
+-- A restored mapping can be older than messages in the target chat.
+DROP TRIGGER participant_deletion_chat_scope_scrub;
+CREATE TRIGGER participant_deletion_chat_scope_scrub
+AFTER INSERT ON participant_deletion_chat_scopes
+BEGIN
+    INSERT INTO deletion_scope_scrub VALUES (NEW.creator_account_id,'conversation',NEW.chat_id,NEW.deleted_at);
+    DELETE FROM account_messages
+     WHERE creator_account_id=NEW.creator_account_id AND chat_id=NEW.chat_id
+       AND sent_before_deletion(CASE WHEN lifecycle_origin='creator_import' THEN lifecycle_started_at
+                                    ELSE sent_at END,NEW.deleted_at);
+
+    DELETE FROM account_chats
+     WHERE creator_account_id=NEW.creator_account_id AND chat_id=NEW.chat_id
+       AND NOT EXISTS (SELECT 1 FROM account_messages
+                        WHERE creator_account_id=NEW.creator_account_id AND chat_id=NEW.chat_id);
+END;

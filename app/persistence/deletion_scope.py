@@ -12,11 +12,22 @@ def retention_utc_us(timestamp: str) -> int:
 
 
 def sent_before_deletion(sent: str | None, deleted: str) -> bool:
-    return sent is None or retention_utc_us(sent) <= retention_utc_us(deleted)
+    # A raw event can lack a usable instant. Never keep its payload on that basis.
+    if sent is None:
+        return True
+    try:
+        instant = retention_utc_us(sent)
+    except (ValueError, TypeError, OverflowError):
+        return True
+    return instant <= retention_utc_us(deleted)
 
 
-def covered(row: str, *, message: bool, staged=False, whole_chat=False) -> str:
-    """Each scope must seek by account and key, even with many expiry marks."""
+def covered(row: str, *, message: bool, staged=False, chat_scrub=False) -> str:
+    """Seek each scope by account and key, even with many expiry marks.
+
+    In a chat scrub the change record already covers the whole conversation.
+    Only a conversation mark or a saved participant mapping can do that.
+    """
     moment = f"{row}.sent_at" if message else f"{row}.upstream_updated_at"
     if not staged:
         moment = (f"CASE WHEN {row}.lifecycle_origin='creator_import' THEN {row}.lifecycle_started_at "
@@ -24,14 +35,14 @@ def covered(row: str, *, message: bool, staged=False, whole_chat=False) -> str:
     person = f"{row}.sender_platform_user_id" if message else f"{row}.platform_user_id"
     account = f"{row}.creator_account_id"
     clauses = []
-    if message and not whole_chat:
+    if message and not chat_scrub:
         # Only a deliberate new import can outlive a single-message mark.
         extra = "" if staged else (f" AND ({row}.lifecycle_origin='ordinary' OR "
                                    f"sent_before_deletion({row}.lifecycle_started_at,b.deleted_at))")
         clauses.append(f"""EXISTS (SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
         AND b.scope_kind='message' AND b.scope_key={row}.message_id{extra})""")
     scopes = [("conversation", f"{row}.chat_id")]
-    if not whole_chat:
+    if not chat_scrub:
         scopes.extend([("account", "'*'"), ("participant", person)])
     for kind, key in scopes:
         clauses.append(f"""EXISTS (SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
