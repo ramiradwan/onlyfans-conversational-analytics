@@ -105,10 +105,13 @@ async def test_configured_split_processing_publishes_through_runtime_and_reader(
 @pytest.mark.asyncio
 async def test_default_runtime_owns_no_optional_worker(tmp_path):
     f = make_fixture(tmp_path, conversations=1, messages=1)
-    try:
+    with runtime._RUNTIME_LOCK:
+        previous = runtime._DEFAULT_CONFIGURATION
         owned = runtime.configure_default_analytics_runtime(f.source, backend='sqlite',
             projections_path=tmp_path/'analytics.sqlite3', canonical_path=tmp_path/'canonical.sqlite3',
             activation=f.repositories.projection_activation)
+        configured = runtime._DEFAULT_CONFIGURATION
+    try:
         await runtime.start_default_analytics_runtime()
         await owned.scheduler.wait(ACCOUNT)
         assert owned.findings is None
@@ -116,6 +119,10 @@ async def test_default_runtime_owns_no_optional_worker(tmp_path):
         assert owned.pipeline.projections.get(ACCOUNT) is not None
     finally:
         assert await runtime.shutdown_default_analytics_runtime(timeout=10)
+        # Shutdown keeps the configuration so the next caller can reopen its stores.
+        with runtime._RUNTIME_LOCK:
+            assert runtime._DEFAULT_CONFIGURATION is configured
+            runtime._DEFAULT_CONFIGURATION = previous
         cleanup(f)
 
 

@@ -7,6 +7,7 @@ from functools import partial
 from itertools import count
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -384,7 +385,7 @@ def test_enrolled_account_without_queued_sources_finishes_in_one_step(env, proje
 
 
 @asynccontextmanager
-async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, hold_rest=False, swept=True):
+async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=dict.fromkeys, *, hold_rest=False, swept=True):
     """The runtime's sweep and deletion workers over a store whose one message expires in the first sweep.
 
     No wait runs on real time. The sweep starts when the deletion worker has ended its startup passes and waits.
@@ -422,8 +423,10 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
         canonical_database=database, project_committed_state=project))
     monkeypatch.setattr(runtime, 'reconcile_findings_erasure',
                         receipt if erase is None else lambda *args, **kwargs: erase(receipt, *args, **kwargs))
-    if places is not None:
-        monkeypatch.setattr(runtime, 'findings_erasure_places', places)
+    # Opening an unrelated projection store would signal this worker too.
+    rebuild = Mock()
+    monkeypatch.setattr(runtime, 'findings_erasure_places', places)
+    monkeypatch.setattr(runtime, 'request_rebuild_from_worker', rebuild)
     monkeypatch.setattr(runtime, 'invalidate_question_sources', lambda account: None)
     # The sweep waits for the inbox, so without one that has failed it never comes.
     monkeypatch.setattr(bootstrap.bridge_store, 'value', None)
@@ -471,7 +474,8 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=None, *, ho
     stopped = asyncio.Event()
     await retention_maintenance.start_default_retention_maintenance(startup_cancel=stopped.is_set)
     try:
-        yield SimpleNamespace(acknowledged=acknowledged, waiting=waiting, waits=waits, ended=ended, operations=operations)
+        yield SimpleNamespace(acknowledged=acknowledged, waiting=waiting, waits=waits, ended=ended,
+                              operations=operations, rebuild=rebuild)
     finally:
         stopped.set()
         assert await retention_maintenance.shutdown_default_retention_maintenance()
@@ -537,6 +541,7 @@ async def test_removal_without_a_request_that_cleans_up_is_erased_at_once(monkey
         await worker.waiting(5)
         # The transaction ended the full pause. Two passes ran out of time and the third was the last, each with a rest.
         assert at == 3 and not worker.operations.fenced_accounts()
+        worker.rebuild.assert_called_once_with(ACCOUNT, asyncio.get_running_loop())
         assert worker.ended == ['signal'] + ['rest'] * 3 and [wait == 60 for wait in worker.waits] == [True] + [False] * 3 + [True]
 
 
@@ -595,6 +600,7 @@ async def test_pass_that_did_not_move_forward_waits_the_full_pause(monkeypatch, 
         await worker.waiting(2)
         assert not worker.acknowledged()
         assert scan.steps == 16 and worker.waits == [60, 60]
+        worker.rebuild.assert_not_called()
 
 
 @pytest.mark.asyncio
