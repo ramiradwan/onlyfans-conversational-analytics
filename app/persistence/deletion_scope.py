@@ -26,34 +26,44 @@ def sent_before_deletion(sent: str | None, deleted: str) -> bool:
     return instant is None or instant <= retention_utc_us(deleted)
 
 
-def covered(row: str, *, message: bool, staged=False, chat_scrub=False) -> str:
+def _scope_queries(row: str | None, *, message: bool, staged=False, chat_scrub=False) -> list[str]:
     """Seek each scope by account and key, even with many expiry marks.
 
     In a chat scrub the change record already covers the whole conversation.
     Only a conversation mark or a saved participant mapping can do that.
     """
-    moment = f"{row}.sent_at" if message else f"{row}.upstream_updated_at"
+    if row is None:
+        # A single incoming record has the same clock as its staged counterpart.
+        account, chat, identity, person, moment = ":account", ":chat", ":message", ":participant", ":at"
+        staged = True
+    else:
+        account, chat, identity = f"{row}.creator_account_id", f"{row}.chat_id", f"{row}.message_id"
+        person = f"{row}.sender_platform_user_id" if message else f"{row}.platform_user_id"
+        moment = f"{row}.sent_at" if message else f"{row}.upstream_updated_at"
     if not staged:
         moment = (f"CASE WHEN {row}.lifecycle_origin='creator_import' THEN {row}.lifecycle_started_at "
                   f"ELSE {moment} END")
-    person = f"{row}.sender_platform_user_id" if message else f"{row}.platform_user_id"
-    account = f"{row}.creator_account_id"
     clauses = []
     if message and not chat_scrub:
         # Only a deliberate new import can outlive a single-message mark.
         extra = "" if staged else (f" AND ({row}.lifecycle_origin='ordinary' OR "
                                    f"sent_before_deletion({row}.lifecycle_started_at,b.deleted_at))")
-        clauses.append(f"""EXISTS (SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
-        AND b.scope_kind='message' AND b.scope_key={row}.message_id{extra})""")
-    scopes = [("conversation", f"{row}.chat_id")]
+        clauses.append(f"""SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
+        AND b.scope_kind='message' AND b.scope_key={identity}{extra}""")
+    scopes = [("conversation", chat)]
     if not chat_scrub:
         scopes.extend([("account", "'*'"), ("participant", person)])
     for kind, key in scopes:
-        clauses.append(f"""EXISTS (SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
-        AND b.scope_kind='{kind}' AND b.scope_key={key} AND sent_before_deletion({moment},b.deleted_at))""")
-    clauses.append(f"""EXISTS (SELECT 1 FROM participant_deletion_chat_scopes p
-        WHERE p.creator_account_id={account} AND p.chat_id={row}.chat_id AND sent_before_deletion({moment},p.deleted_at))""")
-    return "(" + "\n    OR ".join(clauses) + ")"
+        clauses.append(f"""SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
+        AND b.scope_kind='{kind}' AND b.scope_key={key} AND sent_before_deletion({moment},b.deleted_at)""")
+    clauses.append(f"""SELECT 1 FROM participant_deletion_chat_scopes p
+        WHERE p.creator_account_id={account} AND p.chat_id={chat} AND sent_before_deletion({moment},p.deleted_at)""")
+    return clauses
+
+
+def covered(row: str, *, message: bool, staged=False, chat_scrub=False) -> str:
+    queries = _scope_queries(row, message=message, staged=staged, chat_scrub=chat_scrub)
+    return "(" + "\n    OR ".join(f"EXISTS ({query})" for query in queries) + ")"
 
 
 def insert_guard(*, message: bool, staged: bool) -> str:
@@ -66,14 +76,13 @@ def insert_guard(*, message: bool, staged: bool) -> str:
     return " AND ".join(terms)
 
 
-_MESSAGE = covered("item", message=True, staged=True)
-_CHAT = covered("item", message=False, staged=True)
+# Bind incoming values directly and stop at the first matching scope.
+_MESSAGE = " UNION ALL ".join(_scope_queries(None, message=True)) + " LIMIT 1"
+_CHAT = " UNION ALL ".join(_scope_queries(None, message=False)) + " LIMIT 1"
 
 
 def was_deleted(db, account, chat, *, participant=None, at=None, message=None):
     """Missing times test whether this scope was ever deleted."""
-    predicate = _MESSAGE if message is not None else _CHAT
-    return bool(db.execute(f"""SELECT {predicate} FROM (
-        SELECT ?1 creator_account_id,?2 chat_id,?3 platform_user_id,?3 sender_platform_user_id,
-               ?4 upstream_updated_at,?4 sent_at,?5 message_id) item""",
-        (account, chat, participant, at, message)).fetchone()[0])
+    query = _MESSAGE if message is not None else _CHAT
+    return db.execute(query, dict(account=account, chat=chat, participant=participant, at=at,
+                                  message=message)).fetchone() is not None

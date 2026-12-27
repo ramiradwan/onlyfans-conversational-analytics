@@ -339,7 +339,7 @@ def test_every_deletion_authority_reader_is_reviewed(history):
         "persistence/archive_export.py": {"build"},
         "persistence/database.py": {"<module>", "track_deletion_fences"},
         "persistence/deletion_operations.py": {"deletion_evidence", "message_barriers", "target"},
-        "persistence/deletion_scope.py": {"covered"},
+        "persistence/deletion_scope.py": {"_scope_queries"},
         "persistence/history.py": {"basis"},
         "persistence/retention.py": {"_expire_messages", "barriers", "_record_barrier", "_deletion_conversations"},
         "persistence/retention_restore.py": {"_read_authority", "_merge_authority", "_require_deletions"},
