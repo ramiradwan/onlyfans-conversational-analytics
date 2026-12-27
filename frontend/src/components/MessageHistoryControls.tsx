@@ -150,6 +150,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
   const [consentDialog, setConsentDialog] = useState<string | null>(null);
   const dialogScope = settings?.creator_account_id ?? null;
   const consentTitleId = useId();
+  const consentWarningId = useId();
   const desktop = useSyncExternalStore(desktopApi.subscribe, desktopApi.getState, desktopApi.getState);
   const journal = recoveryJournal ?? historyRecoveryJournal(api, defaultHistorySettingsApi);
   const savedChange = useSyncExternalStore(journal.subscribe, journal.getState, journal.getState);
@@ -498,10 +499,17 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
   useEffect(() => { if (hasConsent) setConsentDialog(null); }, [hasConsent]);
   useEffect(() => () => setConsentDialog(null), [accountId]);
 
-  const consentPoints = (
-    <Box component="ul" sx={{ color: 'text.secondary', m: 0, pl: 2.5, typography: 'body2' }}>
-      {HISTORY_CONSENT_POINTS.map((point) => <li key={point}>{point}</li>)}
-    </Box>
+  const consentDetails = (
+    <>
+      <Box component="ul" sx={{ color: 'text.secondary', m: 0, pl: 2.5, typography: 'body2' }}>
+        {HISTORY_CONSENT_POINTS.map((point) => <li key={point}>{point}</li>)}
+      </Box>
+      <Typography id={consentWarningId} variant="body2" color="text.primary">
+        If you turn on history and allow browser access, the extension can automatically make repeated requests
+        to OnlyFans for earlier chats and messages. OnlyFans may treat these requests as a breach of its rules.
+        Your account, payments and earnings could be at risk.
+      </Typography>
+    </>
   );
   const consentCheckbox = (
     <FormControlLabel
@@ -509,6 +517,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
         <Checkbox
           checked={consentAccepted}
           disabled={controlsDisabled}
+          slotProps={{ input: { 'aria-describedby': consentWarningId } }}
           onChange={(event) => setConsentSelection(event.target.checked ? identity : null)}
         />
       )}
@@ -587,7 +596,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
           <DialogContent>
             <Stack spacing={1.5}>
               <DialogContentText variant="body2">{HISTORY_PURPOSE}</DialogContentText>
-              {consentPoints}
+              {consentDetails}
               {consentCheckbox}
               {error && <StatusLine id="history-consent-feedback" essential size={{ xs: 0 }} text={error}
                 tone={errorTone ? 'error' : 'secondary'} />}
@@ -646,7 +655,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
               <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                 {review ? `${HISTORY_PURPOSE} Your browser may ask you to allow access next.` : HISTORY_PURPOSE}
               </Typography>
-              {consentPoints}
+              {consentDetails}
             </>
           ) : review && permissionNeeded ? <Typography variant="body2" sx={{ color: 'text.secondary' }}>{PERMISSION_PURPOSE}</Typography> : null}
 

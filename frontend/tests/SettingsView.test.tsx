@@ -9,6 +9,7 @@ import type { DesktopOnboardingApi } from '../src/services/desktopOnboarding';
 import { createHistorySettingsApi, HistorySettingsApiError, type HistorySettingsApi } from '../src/services/historySettingsApi';
 import { createHistoryRecoveryJournal } from '../src/services/historyRecovery';
 import { desktopFixture } from './desktopOnboardingFixture';
+import { expectHistoryConsent } from './historyConsent';
 import { bridgeTransportStore } from '../src/store/transportStore';
 import { useUserStore } from '../src/store/userStore';
 import { theme } from '../src/theme';
@@ -172,6 +173,29 @@ describe('SettingsView history consent', () => {
     expect(screen.queryByText('Available once the browser extension is connected.')).toBeNull();
   });
 
+  it('clears the choice on a settings revision and lets Escape return to the switch without consenting', async () => {
+    const api = { get: vi.fn(async () => initial), update: vi.fn(), revoke: vi.fn() };
+    connectExtension();
+    render(<ThemeProvider theme={theme}><SettingsView api={api} /></ThemeProvider>);
+    const toggle = await screen.findByRole('switch', { name: 'Add older messages' });
+    toggle.focus();
+    const dialog = await openConsent();
+    const consent = expectHistoryConsent(dialog);
+    consent.focus();
+    fireEvent.click(consent);
+    const start = dialog.getByRole('button', { name: 'Turn on message history' });
+    expect(start).toHaveProperty('disabled', false);
+    api.get.mockResolvedValue({ ...initial, settings_revision: 2, page_size: 20 });
+    await act(async () => storage('changed', 'same'));
+    expect(expectHistoryConsent(dialog)).toBe(consent);
+    expect(start).toHaveProperty('disabled', true);
+    expect(document.activeElement).toBe(consent);
+    fireEvent.keyDown(consent, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(toggle);
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
   it('requires explicit consent, then exposes pause/resume and revocation through the REST service', async () => {
     const running: HistorySettings = {
       ...initial,
@@ -206,15 +230,7 @@ describe('SettingsView history consent', () => {
     let dialog = await openConsent();
     const start = dialog.getByRole('button', { name: 'Turn on message history' });
     expect(start.hasAttribute('disabled')).toBe(true);
-    const disclosure = [
-      'Read-only: it never sends messages or changes your account.',
-      'Synced message history stays on this computer.',
-      'Pause or turn it off at any time.',
-    ];
-    const list = dialog.getByText(disclosure[0], { exact: true }).parentElement!;
-    expect([...list.children].map(item => item.textContent)).toEqual(disclosure);
-    const consent = dialog.getByRole('checkbox', { name: CONSENT_LABEL });
-    expect(list.compareDocumentPosition(consent) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const consent = expectHistoryConsent(dialog);
     expect(consent.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(consent);
     fireEvent.click(dialog.getByRole('button', { name: 'Not now' }));

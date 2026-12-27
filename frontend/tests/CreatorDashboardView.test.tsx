@@ -22,6 +22,7 @@ import { theme } from '../src/theme';
 import CreatorDashboardView from '../src/views/CreatorDashboardView';
 import * as report from '../src/components/dashboard/ReportOverviewRow';
 import { desktopFixture } from './desktopOnboardingFixture';
+import { expectHistoryConsent } from './historyConsent';
 import type { BrowserControlApi } from '../src/services/browserControlApi';
 import type { HistorySettingsApi } from '../src/services/historySettingsApi';
 
@@ -686,22 +687,36 @@ describe('CreatorDashboardView', () => {
     return { store, browser, api, browserApi, source, settings };
   }
 
+  it('clears dashboard consent on a settings revision and returns focus on Escape without requesting access', async () => {
+    const { store, api, browserApi, settings } = historyReviewFixture();
+    const review = await screen.findByRole('button', { name: 'Review message history' });
+    review.focus();
+    fireEvent.click(review);
+    const dialog = within(screen.getByRole('dialog', { name: 'Add older conversations' }));
+    const consent = expectHistoryConsent(dialog);
+    consent.focus();
+    fireEvent.click(consent);
+    const allow = dialog.getByRole('button', { name: 'Allow message history' });
+    expect(allow).toHaveProperty('disabled', false);
+    api.get.mockResolvedValue({ ...settings, settings_revision: 2, page_size: 20 });
+    await act(async () => store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'realtime',
+      readiness: 'ready', updated_at: AS_OF, detail: null, storage: { history: 'changed', vault: 'same' } }));
+    expect(expectHistoryConsent(dialog)).toBe(consent);
+    expect(allow).toHaveProperty('disabled', true);
+    expect(document.activeElement).toBe(consent);
+    fireEvent.keyDown(consent, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(review);
+    expect(api.update).not.toHaveBeenCalled();
+    expect(browserApi.open).not.toHaveBeenCalled();
+  });
+
   it('reviews history in the dashboard, then requests Chrome permission only after explicit consent', async () => {
     const { store, browser, api, browserApi } = historyReviewFixture();
     fireEvent.click(await screen.findByRole('button', { name: 'Review message history' }));
     expect(api.get).toHaveBeenCalledOnce();
     const dialog = screen.getByRole('dialog', { name: 'Add older conversations' });
-    const disclosure = [
-      'Read-only: it never sends messages or changes your account.',
-      'Synced message history stays on this computer.',
-      'Pause or turn it off at any time.',
-    ];
-    const readOnly = within(dialog).getByText(disclosure[0], { exact: true });
-    expect([...readOnly.parentElement!.children].map(item => item.textContent)).toEqual(disclosure);
-    const consent = within(dialog).getByRole('checkbox', {
-      name: 'I allow read-only syncing of my older messages to this computer.',
-    });
-    expect(readOnly.parentElement!.compareDocumentPosition(consent) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const consent = expectHistoryConsent(within(dialog));
     const allow = await within(dialog).findByRole('button', { name: 'Allow message history' });
     expect(allow.parentElement).toBe(within(dialog).getByRole('button', { name: 'Not now' }).parentElement);
     expect(allow.hasAttribute('disabled')).toBe(true);
