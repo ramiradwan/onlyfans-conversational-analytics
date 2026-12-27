@@ -887,6 +887,9 @@ def test_readiness_follows_a_new_deletion_until_durable_acknowledgement(monkeypa
     async def retained_read(*args, **kwargs):
         return JSONResponse({"saved": True})
 
+    # This test supplies both receipts. The worker can otherwise acknowledge
+    # the latest deletion as soon as it sees that the findings store is absent.
+    monkeypatch.setattr("app.analytics.runtime.reconcile_findings_erasure", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.services.insights_service.build_analytics_update", retained_read)
     insights = "/api/v1/insights/full"
     with TestClient(app) as client:
