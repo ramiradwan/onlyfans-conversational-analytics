@@ -340,7 +340,8 @@ test('connection details open in Options and repeated entry reuses that tab', as
     await browser.set({ mode: 'full', paired: true });
     const options = await browser.openOptions();
     const setup = await openSetupFromOptions(options);
-    await expect(setup.locator('#full-status-title')).toHaveText('Ready');
+    await expect(setup.locator('#desktop-entry-title')).toHaveText('Full analytics is on');
+    await expect(setup.locator('#desktop-status')).toHaveText('Connected');
     await setup.locator('#open-connection').click();
     await options.waitForURL(`chrome-extension://${browser.extensionId}/options.html#connection`);
     await expect(options.locator('#delivery-status')).toHaveText('Connected');
@@ -441,7 +442,8 @@ test('companion client confirmation preserves setup and readiness comes from the
     expect(setup.isClosed()).toBe(false);
     expect(await browser.state()).toMatchObject({ paired: true, cancelled: 0 });
     const reopened = await browser.openOptions();
-    await expect(setup.locator('#full-status-title')).toHaveText('Ready');
+    await expect(setup.locator('#desktop-entry-title')).toHaveText('Full analytics is on');
+    await expect(setup.locator('#desktop-status')).toHaveText('Connected');
     await expect(reopened.locator('#analysis-status')).toHaveText('Ready');
     await reopened.locator('#open-connection-details').click();
     await expect(reopened.locator('#open-code-comparison')).toBeHidden();

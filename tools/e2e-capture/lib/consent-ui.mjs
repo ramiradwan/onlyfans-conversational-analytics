@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 
 import { expect } from '@playwright/test';
 import { runNativePermissionInteraction } from './native-permission-diagnostics.mjs';
-import { isTask } from '../../../shared/browser-tasks/wire.mts';
+import { isTask, UUID } from '../../../shared/browser-tasks/wire.mts';
 
 const execFileAsync = promisify(execFile);
 const syntheticLegalBindings = JSON.parse(await readFile(
@@ -178,9 +178,46 @@ export async function configureSyntheticLegalBindings(worker, setup) {
   await expect(setup.locator('#legal-unavailable')).toBeHidden();
 }
 
-export async function completePreModeLegalActions(setup, mode = 'preview') {
+async function reviewEvidence(setup) {
+  return setup.evaluate(async () => {
+    const snapshot = await chrome.runtime.sendMessage({ type: 'ofca.ui.snapshot' });
+    if (!snapshot?.ok) throw Error('Review unavailable');
+    const { transaction_id, terms_event_id, risk_event_id, completed_event_id, mode_review_transaction_id } = snapshot.result.legal.flow;
+    // Export opens the evidence database. Let the first gesture create it.
+    const audit = terms_event_id || risk_event_id
+      ? await chrome.runtime.sendMessage({ type: 'ofca.legal-activation.audit-export' }) : null;
+    if (audit && !audit.ok) throw Error('Review evidence unavailable');
+    return { transaction_id, terms_event_id, risk_event_id, completed_event_id, mode_review_transaction_id,
+      stage: snapshot.result.legal.flow.stage, mode: snapshot.result.status.consent.mode,
+      authorization: snapshot.result.status.consent.authorization_event_id,
+      events: audit?.result.map(({ event_id, transaction_id, legal_meaning, occurred_at }) =>
+        ({ event_id, transaction_id, legal_meaning, occurred_at })) };
+  });
+}
+
+async function recordChoice(setup, choice, before) {
+  const field = `${choice}_event_id`;
+  const meaning = choice === 'terms' ? 'terms' : 'risk_disclosure';
+  const start = await setup.evaluate(() => Date.now());
+  await setup.locator(choice === 'terms' ? '#terms-accepted' : '#risk-acknowledged').check();
+  await expect(setup.locator(`#${choice}-recorded`)).toHaveText('Recorded');
+  const saved = await reviewEvidence(setup);
+  expect(saved.transaction_id).toBe(before.transaction_id);
+  expect(saved[field]).toMatch(UUID);
+  expect(saved.events).toHaveLength((before.events?.length ?? 0) + 1);
+  if (before.events) expect(saved.events).toEqual(expect.arrayContaining(before.events));
+  const event = saved.events.find(record => record.event_id === saved[field]);
+  expect(event).toMatchObject({ transaction_id: before.transaction_id, legal_meaning: meaning });
+  expect(Date.parse(event.occurred_at)).toBeGreaterThanOrEqual(start);
+  expect(Date.parse(event.occurred_at)).toBeLessThanOrEqual(await setup.evaluate(() => Date.now()));
+  return saved;
+}
+
+export async function completePreModeLegalActions(setup, mode = 'preview', proofSteps) {
   await expect(setup.locator('#start-choice')).toBeVisible();
-  await setup.locator(mode === 'full' ? '#start-full' : '#start-preview').click();
+  const start = setup.locator(mode === 'full' ? '#start-full' : '#start-preview');
+  proofSteps?.push(await start.innerText());
+  await start.click();
   if (mode === 'full') {
     await expect(setup.locator('#desktop-entry')).toBeVisible();
     await admitSyntheticBrowserAccess(setup);
@@ -194,12 +231,22 @@ export async function completePreModeLegalActions(setup, mode = 'preview') {
     await expect(preview).toContainText('today and the previous six days');
     await expect(preview).toContainText('observation code already attached to a page can still temporarily process');
   }
-  await setup.locator('#terms-accepted').check();
+  const initial = await reviewEvidence(setup);
+  expect(initial.transaction_id).toMatch(UUID);
+  expect(initial).toMatchObject({ stage: 'pre_mode', mode: 'off', terms_event_id: null, risk_event_id: null,
+    completed_event_id: null, authorization: null });
+  const terms = await recordChoice(setup, 'terms', initial);
+  proofSteps?.push('Terms acceptance');
   await expect(setup.locator('#risk-acknowledged')).toBeEnabled();
-  await setup.locator('#risk-acknowledged').check();
+  const risk = await recordChoice(setup, 'risk', terms);
+  proofSteps?.push('Risk acknowledgment');
+  expect(risk.terms_event_id).toBe(terms.terms_event_id);
+  expect(risk.risk_event_id).not.toBe(terms.terms_event_id);
   await expect(setup.locator(`#enable-${mode}`)).toBeEnabled();
   await expect(setup.locator('#terms-recorded')).toHaveText('Recorded');
   await expect(setup.locator('#risk-recorded')).toHaveText('Recorded');
+  expect(await reviewEvidence(setup)).toEqual({ ...risk, stage: 'mode_selection', mode: 'off', authorization: null });
+  proofSteps?.push('Extension automatically validated both choices');
   return setup;
 }
 
@@ -296,15 +343,28 @@ export async function assertFullProminentDisclosure(setup, { initial = false } =
   await expect(setup.getByRole('button', { name: 'Enable Full analytics' })).toBeVisible();
 }
 
-export async function upgradePreviewToFull(context, setup, worker) {
+export async function upgradePreviewToFull(context, setup, worker, proofSteps) {
+  const preview = await reviewEvidence(setup);
+  expect(preview.completed_event_id).toMatch(UUID);
+  expect(preview.authorization).toBe(preview.completed_event_id);
   const review = setup.locator('#journey-primary');
-  await expect(review).toHaveText('Review Full analytics');
+  await expect(review).toHaveText('Set up Full analytics for Windows');
+  proofSteps?.push(await review.innerText());
   await review.click();
   await expect(setup.locator('#desktop-entry')).toBeVisible();
   await admitSyntheticBrowserAccess(setup);
+  proofSteps?.push('Test fixture supplied an accepted browser access task');
   await assertFullProminentDisclosure(setup);
+  proofSteps?.push('Test verified the Full disclosure');
+  expect(await reviewEvidence(setup)).toEqual(preview);
   await acceptPermissionFor(context, setup, worker, 'Enable Full analytics', [ONLYFANS_ORIGIN_PATTERN]);
   await expect(setup.locator('#journey-title')).toHaveText('Browser access is ready');
+  const full = await reviewEvidence(setup);
+  expect(full.mode_review_transaction_id).toBe(preview.transaction_id);
+  expect(full.transaction_id).not.toBe(preview.transaction_id);
+  expect(full.authorization).toMatch(UUID);
+  expect(full.authorization).toBe(full.completed_event_id);
+  expect(full.events).toEqual(expect.arrayContaining(preview.events));
   await finishSyntheticBrowserAccess(setup);
   await setup.bringToFront();
 }
