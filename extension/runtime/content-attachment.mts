@@ -64,11 +64,15 @@ export class ContentAttachment {
   }
 
   async removePermissions() {
-    const removed = await this.chromeApi.permissions.remove({
-      permissions: ['webRequest'],
-      origins: [ONLYFANS_ORIGIN_PATTERN],
-    });
-    if (removed === false) throw new Error('permission_remove_failed');
+    const permissions = this.chromeApi.permissions;
+    const site = { origins: [ONLYFANS_ORIGIN_PATTERN] };
+    const history: chrome.permissions.Permissions = { permissions: ['webRequest'] };
+    const remaining = () => Promise.all([permissions.contains(site), permissions.contains(history)]);
+    const [hasSite, hasHistory] = await remaining();
+    if (hasSite === false && hasHistory === false) return;
+    await permissions.remove({ ...(hasSite && site), ...(hasHistory && history) });
+    // A combined contains() is false even when one permission remains.
+    if ((await remaining()).some(granted => granted !== false)) throw new Error('permission_remove_failed');
   }
 
   async #onlyFansTabs() {

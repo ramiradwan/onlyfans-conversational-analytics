@@ -79,6 +79,17 @@ test('the desktop handoff focuses an existing setup page instead of opening anot
   assert.deepEqual(focused, [{ id: 3, focused: true }]);
 });
 
+test('opening Settings from setup exits the history task even if the owner kept that tab open', async () => {
+  const updates = [];
+  const api = {
+    runtime: { ...runtime, getContexts: async () => [{ tabId: 8, windowId: 3, documentUrl: runtime.getURL('options.html#history') }] },
+    tabs: { async update(id, options) { updates.push({ id, ...options }); } },
+    windows: { async update() {} },
+  };
+  await openSurfacePage(api, { surface: 'options' });
+  assert.deepEqual(updates, [{ id: 8, active: true, url: runtime.getURL('options.html') }]);
+});
+
 test('history handoff updates its owned popup scope without claiming a customer tab', async () => {
   for (const owned of [true, false]) {
     const priorUrl = runtime.getURL('options.html#connection');

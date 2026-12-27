@@ -46,6 +46,24 @@ test('projecting a review is repeatable and leaves the legal flow, workspace and
   assert.deepEqual({ model, workspace, review }, before);
 });
 
+test('new setup starts with a choice and validated setup reopens its existing review', () => {
+  const entry = { ...workspace, choice: null };
+  const fresh = { ...model, legal: { ...model.legal, flow: { ...flow, terms_event_id: null, risk_event_id: null } } };
+  assert.equal(setupTask(fresh, entry, initialReview()).view, 'start');
+  const validated = { ...model, legal: { ...model.legal, flow: { ...flow, stage: 'mode_selection' } } };
+  assert.equal(setupTask(validated, entry, initialReview()).view, 'consent');
+  assert.equal(setupTask(validated, entry, initialReview()).reviewMode, 'preview');
+});
+
+test('active Full that needs site access offers the permission step before a desktop handoff', () => {
+  const active = { ...model, status: { consent: { mode: 'full' }, phase: 'permission_required' } };
+  const task = setupTask(active, { ...workspace, choice: null }, initialReview());
+  assert.equal(task.view, 'access');
+  assert.equal(task.requirement, 'site-access');
+  assert.equal(task.journey.primaryAction, 'restore_access');
+  assert.equal(task.journey.body, 'Full analytics needs access to read new messages.');
+});
+
 test('Full review requires an admitted task even when the scoped choice names Full', () => {
   const review = initialReview();
   const full = { ...workspace, choice: { mode: 'full', stage: 'review' } };

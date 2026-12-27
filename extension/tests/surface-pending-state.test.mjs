@@ -102,16 +102,61 @@ for (const [id, command, field] of [
   assert.equal(h.node('enable-preview').disabled, true);
 });
 
+test('Preview shows saved counts separately from the current tab and never treats attachment as counting', async t => {
+  const h = await surface(t, 'setup', 'preview');
+  const refresh = async (observer, preview) => {
+    Object.assign(h.model.status, { observer, preview });
+    h.port.onMessage.emit({ type: 'surface_changed' });
+    await tick();
+  };
+  const empty = { message_observations: 0, chat_observations: 0, days: [] };
+  const attached = { attachment: 'ready', helper: 'open' };
+  await refresh(attached, empty);
+  assert.equal(h.node('preview-summary').hidden, true);
+  assert.equal(h.node('preview-chart').hidden, true);
+  assert.equal(h.node('pause').hidden, false);
+  assert.equal(h.node('open-creator').hidden, false);
+  assert.equal(h.node('journey-title').textContent, 'Preview');
+  assert.equal(h.node('journey-badge').textContent, '');
+  await refresh({ attachment: 'checking', helper: 'none' }, { ...empty, limited: true });
+  assert.equal(h.node('journey-badge').textContent, 'Not counting');
+  assert.equal(h.node('preview-limit').hidden, false);
+  assert.equal(h.node('preview-summary').hidden, true);
+  assert.equal(h.node('reopen-background-tab').hidden, true);
+  const saved = { message_observations: 10, chat_observations: 3, inbound_observations: 8,
+    outbound_observations: 1, unknown_direction_observations: 1 };
+  await refresh({ attachment: 'checking', helper: 'closed' }, saved);
+  assert.equal(h.node('journey-badge').textContent, 'OnlyFans tab closed');
+  assert.equal(h.node('reopen-background-tab').hidden, false);
+  assert.equal(h.node('open-creator').hidden, true);
+  assert.equal(h.node('preview-summary').hidden, false);
+  assert.equal(h.node('messages-count').textContent, '10');
+  assert.equal(h.node('unknown-direction').textContent, 'Unknown sender for 1 message.');
+  assert.equal(h.node('preview-chart').hidden, true);
+  await refresh({ attachment: 'ready', helper: 'closed' }, saved);
+  assert.equal(h.node('journey-badge').textContent, 'Preview');
+  assert.equal(h.node('reopen-background-tab').hidden, true);
+  h.model.status.consent = { mode: 'paused', resume_mode: 'preview' };
+  await refresh(attached, saved);
+  assert.equal(h.node('journey-badge').textContent, 'Paused');
+  assert.equal(h.node('preview-summary').hidden, false);
+  assert.equal(h.node('pause').hidden, true);
+  assert.equal(h.node('journey-primary').dataset.action, 'resume');
+});
+
 for (const mode of ['paused', 'full']) {
   test(mode + ' Full controls follow confirmed ownership across reconnection', async t => {
     const h = await surface(t, 'setup', mode);
     const action = mode === 'paused' ? 'resume-full' : 'pause-full';
     assert.equal(h.node(action).hidden, true);
     await h.setControl('desktop');
-    assert.equal(h.node('desktop-status').textContent, 'Connected');
+    const connection = () => h.node(mode === 'paused' ? 'desktop-status' : 'desktop-entry-title').textContent;
+    assert.equal(connection(), 'Can’t check the connection right now.');
+    assert.equal(h.node('desktop-control-note').hidden, false);
     assert.equal(h.node(action).hidden, true);
     await h.setControl('offline');
-    assert.equal(h.node('desktop-status').textContent, 'Not connected');
+    assert.equal(connection(), 'Can’t check the connection right now.');
+    assert.equal(h.node('desktop-control-note').hidden, true);
     assert.equal(h.node(action).hidden, false);
     await h.setControl('unknown');
     assert.equal(h.node(action).hidden, true);

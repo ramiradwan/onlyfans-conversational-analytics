@@ -1,27 +1,45 @@
 import {
   UI_CLEAR_PREVIEW_MESSAGE_TYPE,
-  UI_DELETE_LOCAL_DATA_MESSAGE_TYPE,
   DESKTOP_HANDOFF_WINDOW_KEY,
 } from './contracts/browser.mts';
-import { createSurfaceClient, openSurface, send, type SurfaceModel } from './ui/surface-client.mts';
-import { manualPairingAction, phaseLabel } from './ui/presentation.mts';
+import { createSurfaceClient, isFullFamilyStatus, NoticeError, openSurface, send, type SurfaceModel } from './ui/surface-client.mts';
+import { desktopOwnsCapture, manualPairingAction, phaseLabel } from './ui/presentation.mts';
 import { element, main, dialog, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mts';
 import { transition, restoreAccess, allowHistory } from './ui/actions.mts';
-import { createHandoffFinisher } from './ui/handoff.mts';
+import { supportChannelLabels } from './ui/support-channels.mts';
+import { createHandoffFinisher, hasHistoryAccess, historyHandoffReady } from './ui/handoff.mts';
 
 // Opened by the desktop app for the history permission: return once it is granted.
-const finishHandoff = createHandoffFinisher();
+const finishHandoff = createHandoffFinisher(() => historyHandoffReady(client.model));
 function setPresentation() {
   const historyHandoff = location.hash === '#history';
   main().dataset.permissionHandoff = String(historyHandoff);
   const heading = document.querySelector('h1');
   if (!heading) throw new Error('Missing heading');
-  heading.textContent = historyHandoff ? 'Allow message history' : 'Extension settings';
+  heading.textContent = historyHandoff ? 'Allow browser access for message history' : 'Settings';
 }
 setPresentation();
 
 let failed = false;
-const client = createSurfaceClient((model) => { if (model.status) failed = false; render(model); }, () => { failed = true; render(client.model); });
+const client = createSurfaceClient((model) => {
+  if (model.status) failed = false;
+  render(model);
+  void finishHandoff();
+}, () => { failed = true; render(client.model); });
+
+function renderSupport() {
+  const links = element('support-links');
+  for (const [channel, href] of Object.entries(client.model.config.support_channels)) {
+    const link = document.createElement('a');
+    link.textContent = supportChannelLabels[channel as keyof typeof supportChannelLabels];
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    links.append(link);
+  }
+  show('support', links.childElementCount > 0);
+}
+
 const page = createPageActions(client, render);
 // Pause lives in the setup page, or in the desktop app while it can control this browser.
 const mutations = ['revoke', 'forget-companion', 'history', 'clear-preview', 'delete-local-data', 'restore-access'];
@@ -34,18 +52,27 @@ function deliveryNotice(model: SurfaceModel) {
   if (!delivery || status.consent.mode !== 'full') return '';
   const deadline = delivery.pending_expires_at;
   const now = Date.now();
+  const gap = (deadline && deadline <= now) || delivery.missing_message_count > 0
+    ? 'Some messages may be missing from the desktop app.' : '';
   if (deadline && deadline > now && !desktopRuntimeReachable) {
     const until = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-    return deadline - now < 60_000
+    const action = deadline - now < 60_000
       ? 'Open the desktop app now to finish syncing.'
       : `Open the desktop app before ${until.format(deadline).replaceAll(' ', '\u00a0')} to finish syncing.`;
+    return gap ? `${action} ${gap}` : action;
   }
-  return (deadline && deadline <= now) || delivery.missing_message_count > 0
-    ? 'Some messages may be missing from the desktop app.' : '';
+  return gap;
 }
 function render(model: SurfaceModel) {
   const { status, legal } = model;
   renderLoading(status, failed, model.connectionRecovery);
+  main().dataset.deletionIncomplete = String(model.deletionIncomplete);
+  show('delete-recovery', model.deletionIncomplete);
+  page.lock('retry-deletion', !model.deletionIncomplete);
+  if (model.deletionIncomplete) {
+    show('runtime-unavailable', false);
+    show('loading', false);
+  }
   text('runtime-title', model.connectionRecovery === 'retrying'
     ? 'The extension is reconnecting' : 'Extension status is unavailable');
   const historyHandoff = main().dataset.permissionHandoff === 'true';
@@ -62,27 +89,38 @@ function render(model: SurfaceModel) {
   show('open-code-comparison', canOpenCodeComparison(model));
   renderLegalLinks(legal);
   const historyChosen = status !== null && Boolean(status.history_choice_revision) && model.pairing.state === 'paired';
-  const canAllowHistory = historyChosen && !status.history_permission;
+  const historyOnly = status?.history_permission && !status.onlyfans_permission;
+  const canAllowHistory = historyChosen && !hasHistoryAccess(status);
   show('history', canAllowHistory);
   page.lock('history', !canAllowHistory);
-  text('history-status', historyChosen
-    ? status.history_permission ? 'Browser access allowed.'
-      : 'You turned on message history in the desktop app. Allow the extension to read your older messages.'
-    : status && historyHandoff ? 'Check your message history setting in the desktop app.' : '');
-  if (historyHandoff && historyChosen && status.history_permission) void finishHandoff();
+  const access = historyOnly ? 'Site access is required.'
+    : hasHistoryAccess(status) ? 'Browser access allowed.' : 'Browser access not allowed.';
+  const historyNote = historyHandoff && !historyChosen ? 'Check your message history setting in the desktop app.'
+    : historyHandoff && canAllowHistory
+    ? 'You turned on message history in the desktop app. The extension needs permission to request older chats and messages from OnlyFans.'
+    : status?.history_disabled && model.pairing.state === 'paired' ? 'Off in the desktop app. ' + access : access;
+  text('history-status', status ? historyNote : '');
   if (!status) return;
   main().dataset.ready = 'true';
   text('mode-label', phaseLabel(status));
-  text('site-access', status.onlyfans_permission ? 'Allowed for onlyfans.com' : 'Not allowed for onlyfans.com');
-  show('revoke', status.onlyfans_permission || !['off', 'revoked'].includes(status.consent.mode));
+  text('site-access', historyOnly ? 'Site access is off. Message history permission is still granted.'
+    : status.onlyfans_permission ? 'Allowed' : 'Not allowed');
+  const hasAccess = status.onlyfans_permission || status.history_permission;
+  show('revoke', hasAccess || status.revocation_incomplete || !['off', 'revoked'].includes(status.consent.mode));
+  text('revoke', hasAccess ? 'Remove' : 'Turn off analytics');
+  element('revoke').setAttribute('aria-label', hasAccess ? 'Remove browser access' : 'Turn off analytics');
   show('restore-access', status.phase === 'permission_required');
-  text('brain-status', deliveryNotice(model) || (model.desktopRuntimeReachable ? 'Available on this computer.'
-    : 'Open the desktop app to manage your analysis and stored messages.'));
+  const desktopAvailable = model.desktopRuntimeReachable
+    || (status.consent.mode === 'paused' && model.pairing.state === 'paired' && desktopOwnsCapture(model));
+  main().dataset.connectionDetails = String(isFullFamilyStatus(status) || model.pairing.state === 'paired'
+    || historyHandoff || location.hash === '#connection' || status.history_permission);
+  page.lock('open-dashboard', !desktopAvailable);
+  page.lock('manage-desktop-data', !desktopAvailable);
+  text('brain-status', deliveryNotice(model) || (desktopAvailable ? '' : 'Open the desktop app on this computer.'));
   renderReadiness(model);
   // While the desktop app can control this browser, its Disconnect removes both sides.
   const forgettable = model.pairing.state === 'paired' && model.connectionRecovery === 'idle' && status.capture_control_owner === 'offline';
   show('forget-companion', forgettable);
-  element('forget-companion').closest('.settings-row')?.classList.toggle('reserved-empty', !forgettable);
   const incompatible = status.delivery?.startup_error_code === 'incompatible_ingestion_storage';
   const pending = status.delivery?.pending_entries;
   text('pending-count', incompatible || pending == null ? 'Unknown' : new Intl.NumberFormat().format(pending));
@@ -106,22 +144,40 @@ function confirmAction(title: string, body: string, label: string) {
     confirmation.showModal();
   });
 }
+async function confirmChange(operation: () => Promise<unknown>) {
+  try {
+    await operation();
+  } catch (error) {
+    throw new NoticeError(error instanceof Error && error.message === 'delete_not_saved'
+      ? 'We couldn’t save your deletion request. Try again.'
+      : 'We couldn’t confirm the change. Check Settings before trying again.');
+  }
+}
 function destructive(id: string, title: string, body: string, label: string, operation: () => Promise<unknown>, success: string) {
   element(id).addEventListener('click', () => {
     if (page.busy) return;
-    void confirmAction(title, body, label).then((confirmed) => { if (confirmed) void page.run(operation, success); });
+    void confirmAction(title, body, label).then((confirmed) => { if (confirmed) void page.run(() => confirmChange(operation), success); });
   });
 }
-destructive('revoke', 'Revoke site access?',
-  'Stops browser collection and removes site access. Saved extension data and desktop-stored messages remain.', 'Revoke access',
-  () => transition('revoked', client.model), 'Site access revoked.');
+element('revoke').addEventListener('click', async () => {
+  const { status } = client.model;
+  if (page.busy || !status) return;
+  const remove = status.onlyfans_permission || status.history_permission;
+  const effect = 'The extension stops saving and sending new activity. Saved data stays in the browser and the desktop app.';
+  const confirmed = await confirmAction(remove ? 'Remove browser access to OnlyFans?' : 'Turn off analytics?',
+    remove ? 'This removes any remaining site and message history permissions. ' + effect : effect,
+    remove ? 'Remove access' : 'Turn off analytics');
+  if (confirmed) void page.run(() => confirmChange(() => transition('revoked', client.model)),
+    remove ? 'Browser access removed.' : 'Analytics turned off.');
+});
 destructive('forget-companion', 'Forget the desktop app?',
-  'Ends this connection. Pair again to use Full analytics. Saved extension data and desktop-stored messages remain.', 'Forget',
-  () => client.command('forget'), 'The desktop connection has been removed.');
+  'This disconnects the app. Saved data stays in the browser and the app.', 'Forget',
+  () => client.command('forget'), 'This browser is disconnected from the desktop app.');
 destructive('delete-local-data', 'Delete extension data?',
-  'Removes your extension data and saved setup choices, stops collection, revokes site access and disconnects the desktop app. Messages already stored by the desktop app are not deleted.',
-  'Delete extension data', () => send({ type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE }), 'Extension data deleted.');
-page.bind('clear-preview', () => send({ type: UI_CLEAR_PREVIEW_MESSAGE_TYPE }), 'Preview counts cleared.');
+  'This deletes your saved choices, Preview counts and other extension data in this browser profile. Messages the desktop app hasn’t saved may be lost. The extension stops saving and sending new activity, removes site access and disconnects the app. Messages already saved in the app stay there.',
+  'Delete extension data', () => client.deleteLocalData(), 'Extension data deleted.');
+page.bind('retry-deletion', () => confirmChange(() => client.deleteLocalData(true)), 'Extension data deleted.');
+page.bind('clear-preview', () => confirmChange(() => send({ type: UI_CLEAR_PREVIEW_MESSAGE_TYPE })), 'Preview counts cleared.');
 page.bind('restore-access', () => restoreAccess(client.model));
 page.bind('history', () => allowHistory(client.model.status?.history_choice_revision));
 page.bind('open-setup', () => openSurface('setup'));
@@ -136,14 +192,15 @@ text('version-label', `Conversation Analytics · version ${chrome.runtime.getMan
 for (const id of mutations) page.lock(id, true);
 function focusSection() {
   setPresentation();
+  render(client.model);
+  void finishHandoff();
+  if (client.model.deletionIncomplete) { element('delete-warning').focus(); return; }
   const id = location.hash === '#data' ? 'data-title' : location.hash === '#connection' ? 'connection-title'
     : location.hash === '#history' ? 'history-title' : null;
   if (id) { element(id).scrollIntoView({ block: 'start' }); element(id).focus({ preventScroll: true }); }
 }
 window.addEventListener('hashchange', focusSection);
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'session' && changes[DESKTOP_HANDOFF_WINDOW_KEY]
-    && location.hash === '#history' && client.model.pairing.state === 'paired'
-    && client.model.status?.history_choice_revision && client.model.status.history_permission) void finishHandoff();
+  if (area === 'session' && changes[DESKTOP_HANDOFF_WINDOW_KEY]) void finishHandoff();
 });
-void client.start().then(focusSection);
+void client.start().then(() => { renderSupport(); focusSection(); });

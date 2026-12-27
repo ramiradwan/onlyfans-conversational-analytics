@@ -1,5 +1,5 @@
 import { noticeText, secureExternalUrl, type SurfaceClient, type SurfaceModel } from './surface-client.mts';
-import { statusPresentation, readinessLabels, type Journey } from './presentation.mts';
+import { readinessLabels } from './presentation.mts';
 export function element(id: string) {
   const node = document.getElementById(id);
   if (!node) throw new Error(`Missing element ${id}`);
@@ -37,12 +37,6 @@ export function renderLoading(status: SurfaceModel['status'], failed: boolean, c
   if (!status) main().removeAttribute('data-ready');
 }
 
-export function renderJourney(journey: Journey, model: SurfaceModel) {
-  element('journey-card').dataset.tone = journey.tone;
-  element('journey-card').dataset.journeyState = journey.id;
-  text('journey-badge', statusPresentation(model).label);
-  text('journey-title', journey.title); text('journey-body', journey.body);
-}
 export function renderReadiness(model: SurfaceModel) {
   const labels = readinessLabels(model);
   text('delivery-status', labels.connection); text('activation-status', labels.activation); text('analysis-status', labels.analysis);

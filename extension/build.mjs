@@ -822,7 +822,10 @@ async function auditArtifactView(view, {
 
   const workspace = TEXT_DECODER.decode(await view.read('setup.html'));
   auditActivationDisclosures(workspace);
-  assert.match(workspace, /Observed in this browser/);
+  assert.match(workspace, /id="messages-count"/);
+  const setup = TEXT_DECODER.decode(await view.read('setup.js'));
+  assert.ok(setup.includes('Counts include only messages that loaded in this browser for the most recent creator account.'),
+    'Preview must explain the scope of its counts');
   assert.doesNotMatch(workspace, /id="delete-local-data"/);
   assert.equal(workspace.match(/<footer class="onboarding-footer">[\s\S]*?<\/footer>/u)?.[0].replace(/>\s+</gu, '><'), [
     '<footer class="onboarding-footer">',

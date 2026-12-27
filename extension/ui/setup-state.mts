@@ -67,7 +67,8 @@ export function setupTask(model: ReadyModel, workspace: SetupWorkspace, review: 
   const reviewMode = selected ?? 'preview';
 
   let view: SetupView;
-  if (full && !browserTask) view = 'desktop';
+  if (access && fullWorkspace && !legal.requires_reauthorization) view = 'access';
+  else if (full && !browserTask) view = 'desktop';
   else if (!review.dismissed && (choose || selected && agreement)) view = 'consent';
   else if (agreement && (!review.dismissed || mode === 'off')) view = 'start';
   else view = access ? 'access' : 'journey';
@@ -79,13 +80,12 @@ export function setupTask(model: ReadyModel, workspace: SetupWorkspace, review: 
   const requirement = browserAccessReady ? 'browser-access-ready' : setupRequirement({ model, view, selected, journey });
   const heading = { desktop: 'desktop-entry-title', start: 'start-title', consent: 'activation-title',
     access: 'access-title', journey: 'journey-title' }[view];
-  const summary = { desktop: 'Continue in the desktop app', start: 'Choose Preview or Full analytics',
-    consent: 'Review data handling and separate choices', access: 'Allow site access',
-    journey: full ? 'Browser access' : journey.title }[view];
   const validationFailed = view === 'consent' && legal.flow.stage !== 'mode_selection'
     && review.validation?.transactionId === legal.flow.transaction_id && review.validation.phase === 'failed';
-  return { view, task, heading, requirement, summary, reviewMode, journey, fullWorkspace, browserAccessReady,
-    validationFailed, previewValue: journey.id === 'preview_available' && view === 'journey' };
+  const previewValue = journey.id === 'preview_available' && view === 'journey'
+    && (status.preview?.message_observations > 0 || status.preview?.chat_observations > 0);
+  return { view, task, heading, requirement, reviewMode, journey, fullWorkspace, browserAccessReady,
+    validationFailed, previewValue };
 }
 
 export type SetupTask = ReturnType<typeof setupTask>;

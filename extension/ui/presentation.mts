@@ -17,8 +17,8 @@ export function manualPairingAction({ status, legal, pairing }: SurfaceModel) {
 
 export function phaseLabel(status: ConsentStatus) {
   return ({ booting: 'Analytics inactive', off: 'Analytics off', preview: 'Preview on', identity: 'Full setup in progress',
-    full: status.delivery?.transport_state === 'authenticated' ? 'Desktop connected' : 'Full setup in progress',
-    paused: 'Analytics paused', revoked: 'Site access revoked', permission_required: 'Site access needs approval',
+    full: 'Full analytics',
+    paused: 'Analytics paused', revoked: 'Analytics is off', permission_required: 'Site access needs approval',
     transitioning: 'Applying your choice…', unavailable: 'Analytics unavailable' })[status.phase] ?? 'Analytics inactive';
 }
 export function modeChoiceAvailable(model: SurfaceModel) {
@@ -56,52 +56,58 @@ export function canControlCapture(model: SurfaceModel) {
   return isPreview(model.status) || (isFullFamilyStatus(model.status)
     && model.connectionRecovery === 'idle' && model.status?.capture_control_owner === 'offline');
 }
-export function statusPresentation(model: SurfaceModel) {
-  const status = model.status;
-  const choice = (label: string, body: string) => ({ label, body });
-  if (!status) return choice('Checking…', 'Checking the extension.');
-  if (['preview', 'full'].includes(status.consent.mode) && status.observer?.helper === 'closed'
-    && status.observer.attachment !== 'ready')
-    return choice('Background tab closed', 'Reopen the background tab to receive activity.');
-  if (status.phase === 'revoked' || status.consent.mode === 'revoked')
-    return choice('Off', 'Analytics is off. Choose an analytics mode to start again.');
-  if (status.phase === 'permission_required')
-    return choice('Needs access', 'Allow site access so the extension can read activity from your creator account.');
-  if (status.consent.mode === 'paused') return choice('Paused', desktopOwnsCapture(model) ? 'Pause and resume from the desktop app.' : 'New messages are not collected until you resume.');
-  if (status.consent.mode === 'preview') return status.observer?.attachment === 'ready'
-    ? choice('Ready', 'Preview counts update as you use your creator account.')
-    : choice('Waiting for activity', 'Waiting for activity from your creator account.');
-  if (status.consent.mode === 'full' && ['pairing', 'compare'].includes(model.pairing?.state))
-    return model.pairing.state === 'compare' && !model.pairing.desktop_attempt ? choice('Confirm connection', 'Compare the codes in both places.')
-      : choice('Connecting', 'Connecting to the desktop app.');
-  if (status.consent.mode === 'full' && model.pairing?.state === 'unavailable')
-    return model.connectionRecovery === 'retrying' ? choice('Reconnecting', 'Reconnecting to the extension.')
-      : choice('Status unavailable', 'The extension connection could not be checked.');
-  if (status.consent.mode === 'full' && !model.desktopRuntimeReachable)
-    return ['authenticating', 'connecting'].includes(status.delivery?.transport_state) || model.connectionRecovery === 'retrying'
-      ? choice('Connecting', 'Connecting to the desktop app.')
-      : choice('Not connected', 'The desktop connection could not be confirmed.');
-  if (model.pairing?.state === 'paired') {
-    if (status.delivery?.transport_state !== 'authenticated') return ['authenticating', 'connecting'].includes(status.delivery?.transport_state)
-      ? choice('Connecting', 'Connecting to the desktop app.')
-      : choice('Not connected', 'The desktop connection could not be confirmed.');
-    if (model.analysisReadiness?.commercial_authority === 'required') return choice('Activation needed', 'Turn on Full analytics in the desktop app.');
-    if (model.analysisReadiness?.commercial_authority === 'unavailable') return choice('Needs attention', 'Activation could not be checked.');
-    if (model.analysisReadiness?.commercial_authority !== 'active') return choice('Checking activation', '');
-    if (status.delivery?.browser_tab_sleeping === true)
-      return choice('Browser tab paused', 'Open the creator site to continue.');
-    if (model.analysisReadiness?.analysis_admission === 'blocked') return choice('Not ready', "New messages aren't being analyzed.");
-    if (model.analysisReadiness?.analysis_admission !== 'admitted') return choice('Checking analysis', '');
+/** A missing delivery report also defaults to "disconnected". Only a
+ * confirmed unpaired state establishes that there is no connection. */
+export function connectionLabel(model: SurfaceModel) {
+  const { status, pairing, connectionRecovery, desktopRuntimeReachable } = model;
+  if (!status) return 'Checking…';
+  if (connectionRecovery === 'retrying') return 'Connecting…';
+  if (pairing.state === 'unavailable') return 'Can’t check the connection right now.';
+  if (pairing.state === 'compare' || pairing.state === 'pairing') return 'Connecting…';
+  if (pairing.state === 'unpaired') return 'Not connected';
+  if (pairing.state === 'paired') {
+    if (desktopRuntimeReachable && status.delivery?.transport_state === 'authenticated') return 'Connected';
+    if (['authenticating', 'connecting'].includes(status.delivery?.transport_state)) return 'Connecting…';
+    if (status.consent.mode === 'paused' && desktopOwnsCapture(model)) return 'Connected';
   }
-  if (status.consent.mode !== 'full' || model.pairing?.state !== 'paired') return choice('Not connected', 'Choose Connect extension in the desktop app to finish.');
-  return choice('Ready', 'Keep your creator tab open so new messages can arrive.');
+  return 'Connection not confirmed';
+}
+
+export function helperClosed(status: ConsentStatus) {
+  return status.observer?.helper === 'closed' && status.observer.attachment !== 'ready';
+}
+
+export function statusLabel(model: SurfaceModel) {
+  const { status, pairing, analysisReadiness } = model;
+  if (!status) return 'Checking…';
+  if (status.phase === 'revoked' || status.consent.mode === 'revoked') return 'Analytics is off';
+  if (status.phase === 'permission_required') return 'Needs access';
+  if (status.consent.mode === 'paused') return 'Paused';
+  if (status.consent.mode === 'off') return 'Analytics is off';
+  if (helperClosed(status)) return 'Background tab closed';
+  if (status.consent.mode === 'preview') return 'Preview';
+  if (pairing.state === 'compare' && !pairing.desktop_attempt) return 'Confirm connection';
+  const connection = connectionLabel(model);
+  if (connection !== 'Connected') return connection;
+  if (analysisReadiness.commercial_authority === 'required') return 'Activation needed';
+  if (analysisReadiness.commercial_authority === 'unavailable') return 'Needs attention';
+  if (analysisReadiness.commercial_authority !== 'active') return 'Checking activation';
+  if (status.delivery?.browser_tab_sleeping === true) return 'Browser tab paused';
+  if (analysisReadiness.analysis_admission === 'blocked') return 'Not ready';
+  if (analysisReadiness.analysis_admission !== 'admitted') return 'Checking analysis';
+  return 'Ready';
 }
 export function readinessLabels(model: SurfaceModel) {
-  if (model.status?.consent.mode !== 'full') return { connection: 'Not in use', activation: 'Not in use', analysis: 'Not in use' };
+  if (model.status?.consent.mode !== 'full') {
+    if (isFullFamilyStatus(model.status)) {
+      return { connection: connectionLabel(model), activation: 'Not checked', analysis: 'Paused' };
+    }
+    return { connection: 'Not in use', activation: 'Not in use', analysis: 'Not in use' };
+  }
   const connected = model.desktopRuntimeReachable && model.pairing.state === 'paired'
     && model.status.delivery?.transport_state === 'authenticated';
-  return { connection: connected ? 'Connected' : 'Not connected',
+  return { connection: connectionLabel(model),
     activation: ({ active: 'Active', required: 'Required', unavailable: 'Needs attention', unknown: connected ? 'Checking…' : 'Not checked' })[model.analysisReadiness.commercial_authority] ?? 'Checking…',
-    analysis: statusPresentation(model).label === 'Ready'
+    analysis: statusLabel(model) === 'Ready'
       ? 'Ready' : model.analysisReadiness.commercial_authority === 'required' ? 'Waiting for activation' : 'Not ready' };
 }

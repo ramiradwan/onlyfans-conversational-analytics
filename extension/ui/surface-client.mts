@@ -1,5 +1,8 @@
 import {
   UI_SNAPSHOT_MESSAGE_TYPE,
+  UI_CLEAR_PREVIEW_MESSAGE_TYPE,
+  UI_DELETE_LOCAL_DATA_MESSAGE_TYPE,
+  UI_TRANSITION_MESSAGE_TYPE,
   PAIRING_PORT_NAME,
   PAIRING_STATES,
   UI_OPEN_SURFACE_MESSAGE_TYPE,
@@ -12,16 +15,18 @@ import type { AnalysisReadiness, ConnectionRecovery, PairingView } from '../runt
 export type { PairingView } from '../runtime/customer-journey.mts';
 import { LOCAL_SERVICE_ORIGIN, assertLocalServiceUrl } from '../transport/local-service-endpoints.mts';
 import { isReadinessResponse, READINESS_REQUEST, READINESS_RESPONSE } from '../runtime/surface-readiness.mts';
+import { projectSupportChannels, type SupportChannels } from './support-channels.mts';
 
 type Snapshot = Awaited<ReturnType<LegalActivationController['surfaceSnapshot']>>;
 export interface SurfaceModel {
   status: Snapshot['status'] | null;
   legal: Snapshot['legal'] | null;
+  deletionIncomplete: boolean;
   pairing: PairingView;
   desktopRuntimeReachable: boolean;
   connectionRecovery: ConnectionRecovery;
   analysisReadiness: AnalysisReadiness;
-  config: { dashboard_url: string; history_settings_url: string; desktop_app_download_url: string };
+  config: { dashboard_url: string; history_settings_url: string; desktop_app_download_url: string; support_channels: SupportChannels };
 }
 export type SurfaceClient = ReturnType<typeof createSurfaceClient>;
 
@@ -55,7 +60,8 @@ export function secureExternalUrl(value: unknown) {
   } catch { return null; }
 }
 
-type Reply<T> = { ok: true; result: T } | { ok: false; code?: string };
+class DeletionIncomplete extends Error {}
+type Reply<T> = { ok: true; result: T; status?: Snapshot['status'] } | { ok: false; code?: string };
 async function request<T>(message: unknown): Promise<T> {
   let timer: number | undefined;
   try {
@@ -63,7 +69,17 @@ async function request<T>(message: unknown): Promise<T> {
       chrome.runtime.sendMessage<unknown, Reply<T>>(message),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('runtime_timeout')), 12000); }),
     ]);
+    if (response?.ok === false && response.code === 'delete_incomplete') throw new DeletionIncomplete(response.code);
     if (response?.ok !== true) throw new Error(typeof response?.code === 'string' ? response.code : 'request_failed');
+    if (isRecord(message)) {
+      const { status } = response;
+      const expected = message.type === UI_DELETE_LOCAL_DATA_MESSAGE_TYPE ? 'off'
+        : message.type === UI_TRANSITION_MESSAGE_TYPE && message.mode === 'revoked' ? 'revoked' : null;
+      if (expected && (status?.consent?.mode !== expected || status.phase !== expected
+        || status.onlyfans_permission !== false || status.history_permission !== false)) throw new Error('removal_unconfirmed');
+      // Clearing is verified inside the storage barrier. New counts may already have arrived.
+      if (message.type === UI_CLEAR_PREVIEW_MESSAGE_TYPE && !isRecord(status?.preview)) throw new Error('clear_unconfirmed');
+    }
     return response.result;
   } finally { clearTimeout(timer); }
 }
@@ -79,14 +95,16 @@ export function openSurface(surface: 'setup' | 'options', section = '') {
 // Only presentation lives here. Credentials, evidence and capture stay in the worker.
 export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onError: (error: unknown) => void) {
   const model: SurfaceModel = {
-    status: null, legal: null, pairing: { state: 'unpaired', comparison_code: null, owns_attempt: false, desktop_attempt: false, desktop_control: false },
+    status: null, legal: null, deletionIncomplete: false,
+    pairing: { state: 'unavailable', comparison_code: null, owns_attempt: false, desktop_attempt: false, desktop_control: false },
     desktopRuntimeReachable: false, connectionRecovery: 'idle',
     analysisReadiness: unknownReadiness(),
     config: { dashboard_url: `${LOCAL_SERVICE_ORIGIN}/`, history_settings_url: `${LOCAL_SERVICE_ORIGIN}/settings`,
-      desktop_app_download_url: customerReleaseConfig.desktop_app_download_url },
+      desktop_app_download_url: customerReleaseConfig.desktop_app_download_url, support_channels: {} },
   };
   let port: chrome.runtime.Port | null = null;
   let stopped = false;
+  let deleting = false;
   let reconnectTimer: number | undefined;
   let readiness: ReadinessRequest | null = null;
   let reconnectAttempts = 0, wakeAt = 0;
@@ -210,6 +228,7 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
       return result;
     },
     publish({ status, legal }) {
+      model.deletionIncomplete = false;
       if (status.consent.mode !== 'full' || status.consent.consent_epoch !== model.status?.consent.consent_epoch
         || status.delivery.transport_state !== 'authenticated') resetReadiness();
       model.status = status;
@@ -224,12 +243,23 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
       requestReadiness(); emit();
     },
     onError(error) {
+      model.deletionIncomplete = error instanceof DeletionIncomplete;
       model.status = null; model.legal = null; model.desktopRuntimeReachable = false;
       resetReadiness(); emit(); onError(error);
     },
   });
   function refresh() {
-    return stopped ? Promise.resolve() : latest.refresh();
+    return stopped || deleting ? Promise.resolve() : latest.refresh();
+  }
+  async function deleteLocalData(retry = false) {
+    if (deleting || stopped) throw new Error('command_unavailable');
+    deleting = true;
+    latest.invalidate();
+    model.status = null; model.legal = null; model.desktopRuntimeReachable = false;
+    resetReadiness();
+    try {
+      await send({ type: UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, ...(retry && { retry }) });
+    } finally { deleting = false; }
   }
   function sync() {
     if (model.connectionRecovery === 'exhausted' && !port) {
@@ -260,6 +290,7 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
       if (isRecord(value) && value.schema === 'ofca-extension-config/v1'
         && typeof value.dashboard_url === 'string' && typeof value.history_settings_url === 'string') {
         model.config = { ...model.config,
+          support_channels: projectSupportChannels(value.support_channels),
           dashboard_url: assertLocalServiceUrl(value.dashboard_url).href,
           history_settings_url: assertLocalServiceUrl(value.history_settings_url).href };
       }
@@ -277,5 +308,5 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
     window.removeEventListener('pagehide', stop);
     chrome.storage.onChanged.removeListener(changed);
   }
-  return { model, start, stop, refresh, sync, post, command };
+  return { model, start, stop, refresh, sync, post, command, deleteLocalData };
 }

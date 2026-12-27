@@ -1,12 +1,12 @@
 import {
-  element, input, show, text, renderLoading, renderJourney, renderReadiness, renderLegalLinks, type PageActions,
+  element, input, show, text, renderLoading, renderLegalLinks, type PageActions,
 } from './dom.mts';
 import { secureExternalUrl, type SurfaceModel } from './surface-client.mts';
 import {
-  hasModeAccess, manualPairingAction, canControlCapture, desktopOwnsCapture, phaseLabel, statusPresentation,
+  hasModeAccess, manualPairingAction, canControlCapture, desktopOwnsCapture, connectionLabel, helperClosed,
   isPreview, type Journey,
 } from './presentation.mts';
-import { previewCounts } from './preview-counts.mts';
+import { previewDays } from './preview-counts.mts';
 import type { LaunchState } from './desktop-launch.mts';
 import type { SetupWorkspace } from './setup-choice.mts';
 import {
@@ -64,7 +64,7 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
   const openOnlyFans = journey?.primaryAction === 'open_creator_account';
   const status = passiveConnection ? '' : opening ? 'Waiting for the desktop app…'
     : launch === 'adopted' && !journey ? 'The desktop app has this browser’s setup request. Continue there.'
-      : launchUnconfirmed ? 'Desktop connection not confirmed' : '';
+      : launchUnconfirmed ? 'Connection not confirmed' : '';
   const tone = journey?.tone ?? 'info';
   const icon = compare ? 'link' : fullReady || journey?.id === 'activation_required' ? 'insights'
     : openOnlyFans ? journey.id === 'full_unavailable' ? 'pause' : 'browser'
@@ -75,10 +75,10 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
   element('desktop-entry').dataset.launchState = launch;
   element('desktop-entry').dataset.composition = compare ? 'decision' : 'guided';
   element('desktop-icon-mark').dataset.icon = icon;
-  text('desktop-entry-title', journey?.title ?? 'Full analytics uses the desktop app');
+  text('desktop-entry-title', journey?.title ?? 'Full analytics runs in the Windows desktop app');
   text('desktop-entry-body', manualAction === 'pair'
-    ? 'Open code comparison in desktop settings first.'
-    : journey?.body ?? 'Your conversation insights are stored on this computer. Open the desktop app to continue setup.');
+    ? 'In the desktop app, choose “Compare connection codes” first.'
+    : journey?.body ?? 'Open it on this computer to continue.');
   text('desktop-launch-message', status);
   element('desktop-launch-mark').dataset.icon = opening ? 'pending' : launchUnconfirmed ? 'attention' : 'done';
   show('desktop-launch-status', Boolean(status));
@@ -100,16 +100,21 @@ function renderFullStatus(model: ReadyModel, task: SetupTask) {
   const full = status.consent.mode === 'full';
   const controlled = desktopOwnsCapture(model);
   const local = canControlCapture(model);
-  const visible = task.fullWorkspace && !task.browserAccessReady && task.view !== 'consent';
+  const visible = task.fullWorkspace && task.view === 'desktop';
   show('full-status', visible);
   if (!visible) return;
-  const summary = statusPresentation(model);
-  text('full-status-title', summary.label);
-  text('full-status-body', summary.body === task.journey.body ? '' : summary.body);
-  show('ready-details', full);
-  renderReadiness(model);
-  text('desktop-status', model.desktopRuntimeReachable || controlled ? 'Connected' : 'Not connected');
-  show('desktop-control-note', controlled && full);
+  const connection = connectionLabel(model);
+  text('desktop-status', connection === task.journey.title ? '' : connection);
+  const closed = full && helperClosed(status);
+  const sleeping = full && status.delivery?.browser_tab_sleeping === true;
+  const tab = closed ? 'The tab the extension opened is closed.'
+    : sleeping ? 'Your browser paused the OnlyFans tab. Open it to continue.'
+      : full && status.observer?.attachment === 'ready' ? 'Keep the OnlyFans tab open.' : '';
+  show('full-tab', Boolean(tab) && tab !== task.journey.body);
+  text('full-status-body', tab);
+  show('reopen-full-tab', closed);
+  show('desktop-control-note', controlled);
+  text('desktop-control-note', full ? 'Pause in the desktop app.' : 'Resume in the desktop app.');
   show('pause-full', full && local);
   show('resume-full', !full && local && !legal.requires_reauthorization);
 }
@@ -117,9 +122,8 @@ function renderFullStatus(model: ReadyModel, task: SetupTask) {
 const countFormat = new Intl.NumberFormat();
 const compactCount = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0 });
 
-function renderCount(id: string, value: number) {
-  const field = element(id);
-  const exact = countFormat.format(value);
+function renderCount(field: HTMLElement, value: number) {
+  const exact = Number.isSafeInteger(value) ? countFormat.format(value) : '—';
   // Keep the entire supported Preview range exact. A larger legacy total can
   // use the shorter display without losing the accessible value.
   const display = value > 9_999_999 ? '10M+' : value > 99_999 ? compactCount.format(value) : exact;
@@ -134,51 +138,75 @@ function renderCount(id: string, value: number) {
   }
 }
 
+function renderDays(summary: ReadyModel['status']['preview']) {
+  const days = previewDays(summary);
+  show('preview-chart', days.length > 0);
+  if (!days.length) return;
+  element('preview-days').replaceChildren(...days.map(({ day, label, count, share, highest }) => {
+    const item = document.createElement('li');
+    const date = document.createElement('time');
+    date.dateTime = day;
+    date.textContent = label;
+    const value = document.createElement('b');
+    renderCount(value, count);
+    const bar = document.createElement('span');
+    bar.setAttribute('aria-hidden', 'true');
+    bar.style.setProperty('--share', String(share));
+    item.dataset.highest = String(highest);
+    item.append(date, value, bar);
+    return item;
+  }));
+}
+
 function renderPreview(model: ReadyModel, task: SetupTask) {
   const { status } = model;
-  const visible = isPreview(status) && task.view === 'journey';
-  show('preview-metrics', visible);
-  show('preview-summary', visible);
-  show('pause', visible && status.consent.mode === 'preview' && canControlCapture(model));
-  if (!visible) return;
-  const daily = previewCounts(status.preview);
-  text('metrics-range', daily.label);
-  for (const [id, key] of [['messages-count', 'message_observations'], ['inbound-count', 'inbound_observations'],
-    ['outbound-count', 'outbound_observations']] as const) {
-    renderCount(id, daily.counts[key] ?? 0);
-  }
-  for (const [id, key] of [['preview-messages-total', 'message_observations'], ['chats-count', 'chat_observations'],
-    ['preview-inbound-total', 'inbound_observations'], ['preview-outbound-total', 'outbound_observations']] as const) {
-    renderCount(id, status.preview?.[key] ?? 0);
-  }
-  show('preview-limit', status.preview?.limited === true);
+  const summary = status.preview;
+  const paused = status.consent.mode === 'paused';
+  const closed = !paused && helperClosed(status);
+  const activity = summary?.message_observations > 0 || summary?.chat_observations > 0;
+  const inactive = status.observer?.attachment !== 'ready' || status.reload_required || status.phase !== 'preview';
+  const badge = paused ? 'Paused' : closed ? 'OnlyFans tab closed' : inactive ? 'Not counting' : activity ? 'Preview' : '';
+  text('journey-title', activity ? 'Last 7 days' : 'Preview');
+  text('journey-badge', badge);
+  element('journey-icon-mark').dataset.icon = paused ? 'pause' : 'browser';
+  text('journey-body', activity
+    ? 'Counts include only messages that loaded in this browser for the most recent creator account. Each day starts at midnight UTC.'
+    : paused ? task.journey.body : summary?.limited ? '' : task.journey.body);
+  show('preview-summary', activity);
+  show('preview-limit', summary?.limited === true);
+  show('open-creator', !paused && !closed && !activity && !summary?.limited);
+  show('reopen-background-tab', closed);
+  show('background-tab-note', !paused && activity && status.observer?.helper === 'open');
+  show('pause', !paused && canControlCapture(model));
+  if (!activity) { show('preview-chart', false); return; }
+  renderCount(element('messages-count'), summary.message_observations);
+  renderCount(element('chats-count'), summary.chat_observations);
+  renderCount(element('inbound-count'), summary.inbound_observations);
+  renderCount(element('outbound-count'), summary.outbound_observations);
+  const unknown = summary.unknown_direction_observations;
+  text('unknown-direction', unknown > 0 ? `Unknown sender for ${countFormat.format(unknown)} ${unknown === 1 ? 'message' : 'messages'}.` : '');
+  renderDays(summary);
 }
 
 function renderJourneyActions(model: ReadyModel, task: SetupTask) {
   const { status, legal } = model;
-  const mode = status.consent.mode;
-  const { journey: currentJourney, previewValue, browserAccessReady } = task;
+  const { journey: currentJourney, browserAccessReady } = task;
+  const preview = isPreview(status) && task.view === 'journey' && !browserAccessReady;
   const icon = ['paused', 'analytics_off'].includes(currentJourney.id) ? 'pause' : toneIcon(currentJourney.tone, 'info');
   element('journey-icon-mark').dataset.icon = icon;
-  renderJourney(currentJourney, model);
-  const stopped = mode !== 'paused' && status.observer?.helper === 'closed' && status.observer?.attachment !== 'ready';
-  const counting = status.observer?.attachment === 'ready' && !status.reload_required;
-  element('journey-card').dataset.composition = previewValue ? 'value' : 'guided';
-  show('background-tab-note', mode !== 'paused' && status.observer?.helper === 'open');
-  show('reopen-background-tab', stopped);
-  if (['analytics_off', 'paused'].includes(currentJourney.id)) {
+  const card = element('journey-card');
+  card.dataset.tone = currentJourney.tone;
+  card.dataset.journeyState = currentJourney.id;
+  card.dataset.composition = preview ? 'value' : 'guided';
+  show('preview-metrics', preview);
+  if (preview) renderPreview(model, task);
+  else {
+    text('journey-title', currentJourney.title);
+    text('journey-body', currentJourney.body);
     text('journey-badge', '');
+    for (const id of ['pause', 'background-tab-note', 'reopen-background-tab']) show(id, false);
   }
-  if (currentJourney.id === 'preview_available') {
-    const ready = counting || stopped;
-    element('journey-icon-mark').dataset.icon = ready ? 'insights' : 'pending';
-    text('journey-title', ready ? currentJourney.title : 'Waiting for messages');
-    text('journey-badge', stopped ? 'Updates stopped' : counting ? 'Counting messages' : '');
-    text('journey-body', ready ? currentJourney.body : '');
-  }
-  element('journey-badge').dataset.tone = previewValue && counting ? 'success' : 'neutral';
-  for (const [id, action, label] of [['journey-primary', currentJourney.primaryAction,
-    currentJourney.primaryAction === 'resume' ? 'Resume' : currentJourney.primaryLabel],
+  for (const [id, action, label] of [['journey-primary', currentJourney.primaryAction, currentJourney.primaryLabel],
     ['journey-secondary', currentJourney.secondaryAction, currentJourney.secondaryLabel]] as const) {
     element(id).dataset.action = action ?? ''; text(id, label ?? '');
     show(id, Boolean(action) && action !== 'pair' && action !== 'cancel_pairing'
@@ -189,7 +217,6 @@ function renderJourneyActions(model: ReadyModel, task: SetupTask) {
     text('journey-body', 'Continue in the desktop app.'); element('journey-icon-mark').dataset.icon = 'done';
     text('journey-primary', 'Open desktop app'); show('journey-primary', true);
     element('journey-primary').dataset.action = 'open_desktop'; show('journey-secondary', false);
-    show('background-tab-note', false); show('reopen-background-tab', false);
   }
   show('review-notice', legal.requires_reauthorization === true);
 }
@@ -203,13 +230,13 @@ export function renderSetup(model: SurfaceModel, workspace: SetupWorkspace, task
   const loaded = hasSetupStatus(model) && (workspace.phase !== 'reading' || workspace.snapshot !== null) && !unavailable;
   if (loaded || failed || unavailable) main.dataset.presentationReady = 'true';
   for (const id of ['start-choice', 'desktop-entry', 'mode-choice', 'access-card', 'journey-card',
-    'legal-unavailable', 'full-status', 'review-notice', 'retry-draft']) show(id, false);
+    'legal-unavailable', 'full-status', 'review-notice', 'retry-draft', 'windows-requirement']) show(id, false);
   renderLoading(loaded ? model.status : null, failed || unavailable, model.connectionRecovery, {
-    unavailableMessage: unavailable ? 'Your setup could not be loaded.' : model.connectionRecovery === 'exhausted'
-      ? 'Open the desktop app for help.' : 'The app can’t connect right now.',
+    unavailableMessage: unavailable ? 'Your setup couldn’t be loaded.' : 'Open this page again from the browser toolbar.',
   });
-  show('runtime-retry', unavailable);
-  text('mode-label', model.status ? phaseLabel(model.status) : statusPresentation(model).label);
+  text('runtime-title', model.deletionIncomplete ? 'Some extension data may remain' : 'The extension isn’t responding');
+  if (model.deletionIncomplete) text('runtime-body', 'Open Settings to retry deletion.');
+  show('runtime-retry', unavailable && !model.deletionIncomplete);
   renderLegalLinks(model.legal);
   if (!loaded || !hasSetupStatus(model)) {
     if (failed || unavailable) {
@@ -230,29 +257,30 @@ export function renderSetup(model: SurfaceModel, workspace: SetupWorkspace, task
     text('step-summary', 'Setup unavailable');
     return;
   }
-  const { view, summary, fullWorkspace, journey } = task;
+  const { view, fullWorkspace, journey } = task;
   const { status, legal } = model;
   const mode = status.consent.mode;
   main.dataset.task = task.task;
   main.dataset.requirement = task.requirement;
   main.dataset.step = view;
-  const announcement = view === 'desktop' && fullWorkspace ? `${summary}. ${statusPresentation(model).label}.` : summary;
-  if (element('step-summary').textContent !== announcement) text('step-summary', announcement);
   show('retry-draft', workspace.issue === 'save');
   show('desktop-entry', view === 'desktop');
   renderDesktop(model, fullWorkspace && !legal.requires_reauthorization ? journey : null, launch, workspace, page);
   show('desktop-back', mode !== 'full' && status.consent.resume_mode !== 'full');
   text('desktop-back', mode === 'preview' ? 'Keep Preview' : 'Back');
   show('mode-choice', view === 'consent');
+  show('windows-requirement', view === 'consent');
   if (view === 'consent') renderModeReview(model, task, review, page, pending);
   show('start-choice', view === 'start');
   show('access-card', view === 'access');
   show('journey-card', view === 'journey');
-  text('access-title', 'Site access needed');
-  text('access-body', 'Allow site access to receive activity from your creator account.');
+  text('access-title', journey.title);
+  text('access-body', journey.body);
   element('access-icon-mark').dataset.icon = 'attention';
   show('restore-access', status.phase === 'permission_required');
   renderJourneyActions(model, task);
-  renderPreview(model, task);
   renderFullStatus(model, task);
+  const announcement = [element(task.heading).textContent, view === 'journey' && element('journey-badge').textContent]
+    .filter(Boolean).join('. ');
+  if (element('step-summary').textContent !== announcement) text('step-summary', announcement);
 }

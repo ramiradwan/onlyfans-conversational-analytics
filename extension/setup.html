@@ -25,9 +25,8 @@
         </div>
         <div>
           <p class="product-name">Conversation Analytics</p>
-          <p id="mode-label" class="status-line">Checking status…</p>
         </div>
-      <button id="open-options" class="secondary outlined header-action">Extension settings</button>
+      <button id="open-options" class="secondary outlined header-action">Settings</button>
     </header>
     <section id="loading" class="onboarding-card onboarding-loading" role="status" aria-label="Loading setup" aria-busy="true">
       <div class="loading-placeholder" aria-hidden="true">
@@ -43,32 +42,61 @@
     <section id="desktop-entry" class="onboarding-card hidden" aria-labelledby="desktop-entry-title" data-journey-state="extension.full_handoff" data-composition="guided">
       <span id="desktop-entry-icon" class="onboarding-status-icon" aria-hidden="true"><span id="desktop-icon-mark" class="onboarding-icon" data-icon="app"></span></span>
       <div class="desktop-entry-heading">
-        <h2 id="desktop-entry-title" tabindex="-1">Full analytics uses the desktop app</h2>
+        <h2 id="desktop-entry-title" tabindex="-1">Full analytics runs in the Windows desktop app</h2>
       </div>
-      <p id="desktop-entry-body" role="status" aria-live="polite"></p>
       <p id="desktop-comparison-code" class="pairing-code hidden" aria-label="Connection code" role="status"></p>
+      <p id="desktop-entry-body"></p>
       <p id="desktop-setup-code" class="fine-print">Have a setup code? Enter it in the desktop app.</p>
       <div class="journey-actions">
         <button id="open-desktop" class="primary" type="button">Open desktop app</button>
-        <button id="download-desktop" class="secondary outlined hidden" type="button">Download desktop app</button>
+        <button id="download-desktop" class="secondary outlined hidden" type="button">Download for Windows</button>
         <button id="desktop-back" class="text-button" type="button">Back</button>
       </div>
       <p id="desktop-launch-status" class="desktop-launch-status hidden" role="status"><span id="desktop-launch-mark" class="onboarding-icon" aria-hidden="true"></span><span id="desktop-launch-message"></span></p>
+      <div id="full-status" class="hidden">
+        <div id="ready-details" class="full-row">
+          <div><h3>Desktop app</h3><p id="desktop-status"></p></div>
+          <button id="open-connection" class="text-button" type="button">Connection details</button>
+        </div>
+        <div class="full-row">
+          <div id="full-tab">
+            <h3 id="full-status-title">OnlyFans tab</h3>
+            <p id="full-status-body"></p>
+            <button id="reopen-full-tab" class="secondary outlined hidden" type="button">Reopen OnlyFans tab</button>
+          </div>
+          <div class="full-controls">
+            <button id="pause-full" class="secondary outlined hidden" type="button">Pause analytics</button>
+            <button id="resume-full" class="secondary outlined hidden" type="button">Resume analytics</button>
+            <p id="desktop-control-note" class="fine-print hidden"></p>
+          </div>
+        </div>
+      </div>
     </section>
-    <section id="start-choice" class="onboarding-card hidden" aria-labelledby="start-title" data-composition="decision">
-      <span class="onboarding-status-icon" aria-hidden="true"><span class="onboarding-icon" data-icon="extension"></span></span>
-      <h2 id="start-title">How do you want to start?</h2>
-      <div class="start-option"><h3>Preview</h3><p>Daily message counts, right in this browser.</p><p class="fine-print">No desktop app needed.</p>
-        <button id="start-preview" class="primary" type="button">Continue with Preview</button></div>
-      <div class="start-option"><h3>Full analytics</h3><p>Conversation insights, stored on this computer.</p><p class="fine-print">Uses the desktop app.</p>
-        <button id="start-full" class="secondary outlined" type="button">Set up Full analytics</button></div>
+    <section id="start-choice" class="hidden" aria-labelledby="start-title" data-composition="decision">
+      <h2 id="start-title">Choose how to start</h2>
+      <p>When active, the extension reads messages that load on OnlyFans in this browser.</p>
+      <div class="start-options">
+        <div class="onboarding-card start-option">
+          <h3>Preview</h3>
+          <p>Daily counts of messages you send and receive.</p>
+          <p class="requirement"><span class="onboarding-icon" data-icon="browser" aria-hidden="true"></span>Works in this browser</p>
+          <button id="start-preview" class="primary" type="button">Start with Preview</button>
+        </div>
+        <div class="onboarding-card start-option">
+          <h3>Full analytics</h3>
+          <p>Insights from your conversations.</p>
+          <p class="requirement"><span class="onboarding-icon" data-icon="app" aria-hidden="true"></span>Needs the Windows desktop app</p>
+          <button id="start-full" class="secondary outlined" type="button">Set up Full analytics</button>
+        </div>
+      </div>
     </section>
     <section id="runtime-unavailable" class="onboarding-card hidden" aria-labelledby="runtime-title" data-composition="guided">
       <span class="onboarding-status-icon" aria-hidden="true"><span class="onboarding-icon" data-icon="extension"></span></span>
-      <h2 id="runtime-title" tabindex="-1">Can’t check the extension right now</h2>
-      <p id="runtime-body">The app can’t connect right now.</p>
+      <h2 id="runtime-title" tabindex="-1">The extension isn’t responding</h2>
+      <p id="runtime-body">Open this page again from the browser toolbar.</p>
     </section>
     <button id="runtime-retry" class="secondary outlined hidden" type="button">Try again</button>
+    <p id="windows-requirement" class="hidden">Full analytics needs the Windows desktop app.</p>
     <section id="legal-unavailable" class="onboarding-card hidden" aria-labelledby="legal-unavailable-title" data-composition="guided">
       <span class="onboarding-status-icon" aria-hidden="true"><span class="onboarding-icon" data-icon="legal"></span></span>
       <h2 id="legal-unavailable-title">Setup is unavailable in this version</h2>
@@ -135,7 +163,7 @@
       <span class="onboarding-status-icon" aria-hidden="true"><span id="access-icon-mark" class="onboarding-icon" data-icon="extension"></span></span>
       <h2 id="access-title" tabindex="-1"></h2>
       <p id="access-body"></p>
-      <button id="restore-access" class="primary hidden">Allow site access</button>
+      <button id="restore-access" class="primary hidden">Allow access</button>
 
     </section>
     <section id="journey-card" class="journey-card onboarding-card hidden" aria-labelledby="journey-title" data-composition="guided">
@@ -143,56 +171,32 @@
       <h2 id="journey-title" tabindex="-1"></h2>
       <p id="journey-badge" class="state-badge"></p>
       <p id="journey-body"></p>
-    <section id="preview-metrics" class="journey-card hidden" aria-label="Preview activity">
-      <h3 id="metrics-range">Last seven days</h3>
-      <dl class="connection-grid">
-        <div><dt>Messages</dt><dd id="messages-count">0</dd></div>
-        <div><dt>Received</dt><dd id="inbound-count">0</dd></div>
-        <div><dt>Sent</dt><dd id="outbound-count">0</dd></div>
-      </dl>
-    </section>
-    <section id="preview-summary" class="setup-summary hidden" aria-labelledby="preview-title">
-      <div class="summary-heading">
-        <h3 id="preview-title">Observed in this browser</h3>
-        <button id="clear-preview" class="text-button" type="button">Clear</button>
+      <div id="preview-metrics" class="hidden">
+        <div id="preview-summary" class="hidden">
+          <dl aria-labelledby="journey-title">
+            <div><dt>messages</dt><dd id="messages-count"></dd></div>
+            <div><dt>received</dt><dd id="inbound-count"></dd></div>
+            <div><dt>sent</dt><dd id="outbound-count"></dd></div>
+            <div><dt>active chats</dt><dd id="chats-count"></dd></div>
+          </dl>
+          <p id="unknown-direction" class="fine-print"></p>
+        </div>
+        <p id="preview-limit" class="hidden" role="status"><strong>Partial count.</strong> Preview reached its limit, so some activity wasn’t counted.</p>
+        <div id="preview-chart" class="hidden">
+          <h3 id="daily-heading">Messages per day</h3>
+          <ol id="preview-days" aria-labelledby="daily-heading"></ol>
+        </div>
+        <button id="open-creator" class="primary hidden" type="button">Open OnlyFans</button>
       </div>
-      <p class="fine-print" id="preview-period">Last seven days</p>
-      <dl class="connection-grid" aria-labelledby="preview-period">
-        <div><dt>Messages</dt><dd id="preview-messages-total">0</dd></div>
-        <div><dt>Active chats</dt><dd id="chats-count">0</dd></div>
-        <div><dt>Received</dt><dd id="preview-inbound-total">0</dd></div>
-        <div><dt>Sent</dt><dd id="preview-outbound-total">0</dd></div>
-      </dl>
-      <p id="preview-coverage" class="fine-print">Counts cover loaded activity for the most recently observed account. Unopened history may be missing.</p>
-      <p id="preview-limit" class="fine-print hidden" role="status">Preview has reached its counting limit. These counts are incomplete.</p>
-    </section>
-    <button id="pause" class="secondary hidden">Pause</button>
+      <button id="pause" class="secondary outlined hidden">Pause</button>
 
       <div class="journey-actions">
         <button id="journey-primary" class="primary hidden"></button>
         <button id="journey-secondary" class="secondary outlined hidden"></button>
       </div>
       <div class="background-tab-row">
-        <p id="background-tab-note" class="fine-print hidden"><span class="onboarding-icon" data-icon="info" aria-hidden="true"></span><span>Updates stop if you close the tab the extension opened.</span></p>
-        <button id="reopen-background-tab" class="secondary outlined hidden">Reopen creator site tab</button>
-      </div>
-    </section>
-    <section id="full-status" class="onboarding-card setup-summary hidden" aria-labelledby="full-status-title">
-      <div class="summary-heading">
-        <h3 id="full-status-title"></h3>
-        <button id="open-connection" class="text-button" type="button">Connection details</button>
-      </div>
-      <p id="full-status-body"></p>
-      <dl id="ready-details" class="connection-grid hidden" aria-label="Desktop readiness">
-        <div><dt>Desktop app</dt><dd id="desktop-status"></dd></div>
-        <div><dt>Secure connection</dt><dd id="delivery-status"></dd></div>
-        <div><dt>Full activation</dt><dd id="activation-status"></dd></div>
-        <div><dt>Analysis</dt><dd id="analysis-status"></dd></div>
-      </dl>
-      <div class="full-controls">
-        <button id="pause-full" class="secondary outlined hidden" type="button">Pause analytics</button>
-        <button id="resume-full" class="secondary outlined hidden" type="button">Resume analytics</button>
-        <p id="desktop-control-note" class="fine-print hidden">Pause and resume from the desktop app.</p>
+        <p id="background-tab-note" class="fine-print hidden"><span class="onboarding-icon" data-icon="info" aria-hidden="true"></span><span>Keep the OnlyFans tab open.</span></p>
+        <button id="reopen-background-tab" class="secondary outlined hidden">Reopen OnlyFans tab</button>
       </div>
     </section>
     <div data-reserved-region="surface-feedback" class="reserved-status"><p id="feedback" data-region-content class="feedback" role="status" aria-live="polite"></p></div>

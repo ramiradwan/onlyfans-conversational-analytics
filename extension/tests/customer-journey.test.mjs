@@ -28,7 +28,7 @@ test('Preview remains independent of the desktop app', () => {
   });
   assert.equal(result.id, CUSTOMER_STATES.PREVIEW_AVAILABLE);
   assert.equal(result.primaryAction, 'review_full');
-  assert.equal(result.primaryLabel, 'Review Full analytics');
+  assert.equal(result.primaryLabel, 'Set up Full analytics for Windows');
 });
 
 test('analytics off reopens the mode choice only when it is available', () => {
@@ -108,7 +108,7 @@ test('returning paired user gets an unconfirmed connection without assuming the 
   });
   assert.equal(result.id, CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE);
   assert.equal(result.primaryAction, 'open_desktop');
-  assert.equal(result.title, 'Desktop connection not confirmed');
+  assert.equal(result.title, 'Connection not confirmed');
   assert.doesNotMatch(result.title + result.body, /app.*(closed|stopped|unavailable)/i);
 });
 
@@ -119,7 +119,7 @@ test('a confirmed active connection attempt differs from an unconfirmed result',
   assert.equal(pending.tone, 'progress');
   assert.equal(pending.primaryAction, null);
   const unknown = deriveCustomerJourney({ ...input, status: status(), connectionRecovery: 'exhausted' });
-  assert.equal(unknown.title, 'Desktop connection not confirmed');
+  assert.equal(unknown.title, 'Connection not confirmed');
   assert.equal(unknown.tone, 'warning');
   assert.notEqual(unknown.title, 'Connecting to the desktop app');
 });
@@ -130,7 +130,7 @@ test('a missing pairing status never instructs the customer to sign in to OnlyFa
   assert.equal(recovering.title, 'Reconnecting to the extension');
   assert.equal(recovering.primaryAction, null);
   const exhausted = deriveCustomerJourney({ ...model, connectionRecovery: 'exhausted' });
-  assert.equal(exhausted.title, 'Connection status unavailable');
+  assert.equal(exhausted.title, 'Can’t check the connection right now.');
   assert.equal(exhausted.primaryAction, null);
   assert.equal(exhausted.primaryLabel, null);
   assert.doesNotMatch(exhausted.title + exhausted.body, /sign in|enable extension|desktop app closed|try again/i);
@@ -144,7 +144,7 @@ test('missing site permission cannot inherit the old Full-ready state', () => {
       analysisReadiness: readiness('active', 'admitted'),
     });
     assert.notEqual(output.id, CUSTOMER_STATES.FULL_READY);
-    assert.equal(output.title, 'Site access needed');
+    assert.equal(output.title, 'Allow access to onlyfans.com');
     assert.equal(output.primaryAction, 'restore_access');
   }
 });
@@ -154,7 +154,14 @@ test('revoked analytics require a new mode choice, not permission reactivation',
     pairing: pairing('paired'), desktopRuntimeReachable: true, analysisReadiness: readiness('active', 'admitted') };
   const off = deriveCustomerJourney(model);
   assert.equal(off.id, CUSTOMER_STATES.ANALYTICS_OFF);
-  assert.equal(off.title, 'Analytics off');
+  assert.equal(off.title, 'Analytics is off');
+  for (const granted of [true, false]) {
+    const revoked = deriveCustomerJourney({ ...model,
+      status: { ...model.status, onlyfans_permission: granted, history_permission: true } });
+    assert.equal(revoked.title, 'Analytics is off');
+    assert.equal(revoked.body, '');
+    assert.equal(revoked.primaryAction, null);
+  }
   assert.equal(off.primaryAction, null);
   assert.doesNotMatch(off.title + off.body, /allow site access|ready/i);
   assert.equal(deriveCustomerJourney({ ...model, modeChoiceAvailable: true }).primaryAction, 'choose_mode');
@@ -167,7 +174,7 @@ test('running desktop app with no usable creator context explains setup is incom
     desktopRuntimeReachable: true,
   });
   assert.equal(result.id, CUSTOMER_STATES.SETUP_INCOMPLETE);
-  assert.equal(result.primaryLabel, 'Open creator account');
+  assert.equal(result.primaryLabel, 'Open OnlyFans');
 });
 
 test('running desktop app advances an unpaired user to pairing', () => {
@@ -313,8 +320,8 @@ test('sleeping OnlyFans tab has a direct recovery action after activation', () =
   assert.equal(result.id, CUSTOMER_STATES.FULL_UNAVAILABLE);
   assert.equal(result.title, 'Open the creator site to continue');
   assert.equal(result.primaryAction, 'open_creator_account');
-  assert.equal(result.primaryLabel, 'Open creator account');
-  assert.equal(result.body, 'Your browser paused the creator site tab.');
+  assert.equal(result.primaryLabel, 'Open OnlyFans');
+  assert.equal(result.body, 'Your browser paused the OnlyFans tab. Open it to continue.');
   assert.doesNotMatch(result.body, /resume automatically|ready/i);
 });
 
@@ -358,8 +365,8 @@ test('D1 setup shows Full analytics is on with admission alone', () => {
   const sleeping = deriveCustomerJourney({ ...input,
     status: status({ phase: 'full', transport: 'authenticated', sleeping: true }) }, setup);
   assert.equal(sleeping.title, 'Updates paused');
-  assert.equal(sleeping.body, 'Your browser paused the creator site tab.');
-  assert.equal(sleeping.primaryLabel, 'Open creator account');
+  assert.equal(sleeping.body, 'Your browser paused the OnlyFans tab. Open it to continue.');
+  assert.equal(sleeping.primaryLabel, 'Open OnlyFans');
   assert.equal(sleeping.primaryAction, 'open_creator_account');
 });
 

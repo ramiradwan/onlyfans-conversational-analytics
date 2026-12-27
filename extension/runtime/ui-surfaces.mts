@@ -78,7 +78,9 @@ export async function openSurfacePage(
   const existing = contexts.find((context) => context.tabId >= 0
     && (context.documentUrl === base || context.documentUrl?.startsWith(`${base}#`)));
   if (existing) {
-    await chromeApi.tabs.update(existing.tabId, { active: true, ...(section ? { url } : {}) });
+    // Opening Settings again must leave the single-task history permission page.
+    const leaveHistory = surface === 'options' && !section && existing.documentUrl === base + '#history';
+    await chromeApi.tabs.update(existing.tabId, { active: true, ...(section || leaveHistory ? { url } : {}) });
     if (presentation === 'window' && section) {
       const saved: unknown = (await chromeApi.storage.session.get?.([DESKTOP_HANDOFF_WINDOW_KEY]))?.[DESKTOP_HANDOFF_WINDOW_KEY];
       if (isRecord(saved) && saved.window_id === existing.windowId && saved.url === existing.documentUrl) {

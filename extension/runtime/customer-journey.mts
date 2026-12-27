@@ -59,12 +59,10 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.PAUSED,
       tone: 'info',
-      title: 'Analytics paused',
-      body: resumeAvailable
-        ? 'No new activity is collected.'
-        : 'No new activity is collected. Review the updated information to resume.',
+      title: status.consent.resume_mode === 'full' ? 'Full analytics is paused' : 'Paused',
+      body: resumeAvailable ? '' : 'Review the updated information to resume.',
       primaryAction: resumeAvailable ? 'resume' : reviewAvailable ? 'choose_mode' : null,
-      primaryLabel: resumeAvailable ? 'Resume analytics' : reviewAvailable ? 'Review changes' : null,
+      primaryLabel: resumeAvailable ? 'Resume' : reviewAvailable ? 'Review changes' : null,
       secondaryAction: null,
       secondaryLabel: null,
     });
@@ -74,10 +72,10 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.ANALYTICS_OFF,
       tone: 'info',
-      title: 'Analytics off',
-      body: 'Site access was removed.',
+      title: 'Analytics is off',
+      body: '',
       primaryAction: canReview ? 'choose_mode' : null,
-      primaryLabel: canReview ? 'Choose analytics mode' : null,
+      primaryLabel: canReview ? 'Choose how to start' : null,
       secondaryAction: null,
       secondaryLabel: null,
     });
@@ -87,10 +85,11 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.SETUP_INCOMPLETE,
       tone: 'warning',
-      title: 'Site access needed',
-      body: 'Allow site access to receive activity from your creator account.',
+      title: 'Allow access to onlyfans.com',
+      body: status.consent.mode === 'full'
+        ? 'Full analytics needs access to read new messages.' : 'Preview needs access to count your messages.',
       primaryAction: ['preview', 'full'].includes(status.consent.mode) ? 'restore_access' : null,
-      primaryLabel: ['preview', 'full'].includes(status.consent.mode) ? 'Allow site access' : null,
+      primaryLabel: ['preview', 'full'].includes(status.consent.mode) ? 'Allow access' : null,
       secondaryAction: null,
       secondaryLabel: null,
     });
@@ -100,10 +99,10 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.PREVIEW_AVAILABLE,
       tone: 'info',
-      title: 'Preview is ready',
-      body: 'Add Full analytics for insights from your conversations.',
+      title: 'Preview',
+      body: 'Open your conversations on OnlyFans. Preview counts messages from the last 7 days as they load.',
       primaryAction: 'review_full',
-      primaryLabel: 'Review Full analytics',
+      primaryLabel: 'Set up Full analytics for Windows',
       secondaryAction: null,
       secondaryLabel: null,
     });
@@ -127,7 +126,7 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.PAIRING_IN_PROGRESS,
       tone: 'progress',
-      title: comparing ? 'Confirm the connection' : 'Connecting to the desktop app',
+      title: comparing ? 'Check this code in the desktop app' : 'Connecting to the desktop app',
       body: comparing
         ? setup ? 'Check that the desktop app shows the same code, then confirm there. Keep this tab open.'
           : 'Check that the desktop app shows the same code, then confirm there.'
@@ -157,8 +156,8 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE,
       tone: trying ? 'progress' : 'warning',
-      title: trying ? 'Connecting to the desktop app' : 'Desktop connection not confirmed',
-      body: trying ? '' : setup ? 'Open the desktop app to finish connecting.' : 'The desktop connection could not be confirmed.',
+      title: trying ? 'Connecting to the desktop app' : 'Connection not confirmed',
+      body: trying ? '' : 'Open the desktop app to finish connecting.',
       primaryAction: trying ? null : 'open_desktop',
       primaryLabel: trying ? null : 'Open desktop app',
       secondaryAction: null,
@@ -171,8 +170,8 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.SETUP_INCOMPLETE,
       tone: trying ? 'progress' : 'warning',
-      title: trying ? 'Reconnecting to the extension' : 'Connection status unavailable',
-      body: trying ? '' : setup ? 'The app can’t check the connection right now.' : 'The extension connection could not be checked.',
+      title: trying ? 'Reconnecting to the extension' : 'Can’t check the connection right now.',
+      body: '',
       primaryAction: null,
       primaryLabel: null,
       secondaryAction: null,
@@ -184,12 +183,12 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.DESKTOP_APP_NEEDED,
       tone: 'warning',
-      title: 'Set up the desktop app for Full analytics',
-      body: 'Open the desktop app to continue. Install it if you haven’t already.',
+      title: 'Full analytics runs in the Windows desktop app',
+      body: 'Open the desktop app on this computer to continue.',
       primaryAction: 'open_desktop',
       primaryLabel: 'Open desktop app',
       secondaryAction: desktopDownloadAvailable ? 'install_desktop' : null,
-      secondaryLabel: desktopDownloadAvailable ? 'Install desktop app' : null,
+      secondaryLabel: desktopDownloadAvailable ? 'Download for Windows' : null,
     });
   }
 
@@ -213,7 +212,7 @@ export function deriveCustomerJourney({
       title: 'Sign in to your creator account',
       body: 'Use the creator account you want to connect.',
       primaryAction: 'open_creator_account',
-      primaryLabel: 'Open creator account',
+      primaryLabel: 'Open OnlyFans',
       secondaryAction: 'open_dashboard',
       secondaryLabel: 'Open desktop app',
     });
@@ -237,8 +236,8 @@ export function deriveCustomerJourney({
     return Object.freeze({
       id: CUSTOMER_STATES.FULL_UNAVAILABLE,
       tone: trying ? 'progress' : 'warning',
-      title: trying ? 'Connecting to the desktop app' : 'Desktop connection not confirmed',
-      body: trying ? '' : setup ? 'Open the desktop app to finish connecting.' : 'The connection could not be confirmed.',
+      title: trying ? 'Connecting to the desktop app' : 'Connection not confirmed',
+      body: trying ? '' : 'Open the desktop app to finish connecting.',
       primaryAction: trying ? null : 'open_dashboard',
       primaryLabel: trying ? null : 'Open desktop app',
       secondaryAction: null,
@@ -293,9 +292,9 @@ export function deriveCustomerJourney({
       id: CUSTOMER_STATES.FULL_UNAVAILABLE,
       tone: 'warning',
       title: setup ? 'Updates paused' : 'Open the creator site to continue',
-      body: 'Your browser paused the creator site tab.',
+      body: 'Your browser paused the OnlyFans tab. Open it to continue.',
       primaryAction: 'open_creator_account',
-      primaryLabel: 'Open creator account',
+      primaryLabel: 'Open OnlyFans',
       secondaryAction: null,
       secondaryLabel: null,
     });
