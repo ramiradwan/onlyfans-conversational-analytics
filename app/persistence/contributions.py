@@ -890,13 +890,13 @@ def storage_high_water(connection):
 
 def retire_expired(connection, now, account_id=None):
     """Conservatively erase whole contributions if any member expires."""
-    if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_jobs'").fetchone():
+    if not connection.execute("PRAGMA main.table_info(knowledge_jobs)").fetchone():
         return
     from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
     retention_period = timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
     cutoff_time = now - retention_period
     cutoff = cutoff_time.isoformat()
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_seals'").fetchone():
+    if connection.execute("PRAGMA main.table_info(knowledge_seals)").fetchone():
         scope = '' if account_id is None else 'creator_account_id=?4 AND '
         # Keep candidates whose source and cutoff round to the same SQLite millisecond.
         deadline = cutoff_time.timestamp() + retention_period.total_seconds()
