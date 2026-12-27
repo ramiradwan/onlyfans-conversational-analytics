@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 import { auditReleaseArchive } from './artifact-contract.mjs';
 import { extractAuditedArchive } from './archive-entries.mjs';
+import { SMOKE_BROWSERS } from './browser-smoke.mjs';
 import { recordBrowserResults } from './technical-review.mjs';
 import { validateAcceptanceEvidence } from './acceptance-evidence.mjs';
 
@@ -66,15 +67,17 @@ async function main() {
   assert.equal(signingRule, null, 'Dynamic release verification rejects raw-rule overrides');
   const legalBindings = argumentValue('--legal-release-bindings');
   const privacyPolicyUrl = argumentValue('--privacy-policy-url');
-  const minimumChromium = argumentValue('--chromium-min');
-  const currentChromium = argumentValue('--chromium-current');
-  const edge = argumentValue('--edge');
+  const executables = {
+    minimum: argumentValue('--chromium-min'),
+    current: argumentValue('--chromium-current'),
+    edge: argumentValue('--edge'),
+  };
   const qualificationReport = argumentValue('--qualification-report');
   const acceptancePath = argumentValue('--acceptance-evidence');
   if (qualificationReport && acceptancePath) throw Error('Internal qualification cannot promote a package');
-  if (!customerRelease || !legalBindings || !privacyPolicyUrl || !minimumChromium || !currentChromium) {
+  if (!customerRelease || !legalBindings || !privacyPolicyUrl || Object.keys(SMOKE_BROWSERS).some(label => !executables[label])) {
     throw new Error(
-      'verify:release requires customer release configuration, packaged production signing trust/engine, Legal release bindings, privacy policy URL, minimum Chrome 132 Chromium, and current Chromium',
+      'verify:release requires customer release configuration, packaged production signing trust/engine, Legal release bindings, privacy policy URL, Chromium 132 (--chromium-min), current Chromium (--chromium-current), and current Edge (--edge)',
     );
   }
   const npmCli = process.env.npm_execpath;
@@ -105,7 +108,7 @@ async function main() {
     await run(process.execPath, buildArgs);
 
     const archives = (await readdir(buildDir)).filter((name) => name.endsWith('.zip'));
-    assert.equal(archives.length, 1, 'release build must produce exactly one Chrome ZIP');
+    assert.equal(archives.length, 1, 'release build must produce exactly one shared ZIP');
     const artifact = path.join(buildDir, archives[0]);
     const before = sha256(await readFile(artifact));
 
@@ -124,16 +127,15 @@ async function main() {
 
     await extractAuditedArchive(await readFile(artifact), extractedDir, contract.archive_files);
     const browsers = {};
-    const matrix = [['minimum', minimumChromium], ['current', currentChromium]];
-    if (edge) matrix.push(['edge', edge]);
-    for (const [label, executable] of matrix) {
+    for (const label of Object.keys(SMOKE_BROWSERS)) {
       const reportPath = path.join(candidateRoot, `${label}.json`);
       await run(process.execPath, [npmCli, 'run', 'test:browser:release'], { env: {
         ...process.env,
         ...(qualificationReport ? { OFCA_HEADLESS: '1' } : {}),
         OFCA_ARTIFACT_SHA256: before,
+        OFCA_SOURCE_REVISION: sourceRevision,
         EXTENSION_ARTIFACT_DIR: extractedDir,
-        OFCA_CHROMIUM: path.resolve(executable),
+        OFCA_CHROMIUM: path.resolve(executables[label]),
         OFCA_BROWSER_LABEL: label,
         OFCA_BROWSER_REPORT: reportPath,
         OFCA_BROWSER_OUTPUT: path.join(candidateRoot, `browser-${label}`),
@@ -142,9 +144,9 @@ async function main() {
       assert.equal(browsers[label].result, 'passed');
     }
 
-    await recordBrowserResults({ path: review, artifact, browsers });
+    await recordBrowserResults({ path: review, artifact, browsers, sourceRevision });
     const after = sha256(await readFile(artifact));
-    assert.equal(after, before, 'audited Chrome ZIP changed during browser qualification');
+    assert.equal(after, before, 'audited shared ZIP changed during browser qualification');
     assert.equal(await run('git', ['rev-parse', 'HEAD'], { capture: true }), sourceRevision);
     assert.equal(await run('git', ['status', '--porcelain', '--untracked-files=no'], { capture: true }), '');
     if (qualificationReport) {
@@ -160,7 +162,11 @@ async function main() {
     validateAcceptanceEvidence(JSON.parse(acceptanceBytes.toString('utf8')), {
       artifactDigest: before,
       sourceRevision,
-      currentMajor: Number(/(?:Chrome|Chromium)\/(\d+)/.exec(browsers.current.product)?.[1]),
+      currentMajor: browsers.current.major,
+      edgeMajor: browsers.edge.major,
+      storeExtensions: JSON.parse(await run(process.env.PYTHON || 'python', [
+        '-B', '-c', 'import json; from app.core.trusted_extensions import STORE_EXTENSIONS; print(json.dumps(STORE_EXTENSIONS))',
+      ], { cwd: path.dirname(EXTENSION_ROOT), capture: true })),
     });
 
     await mkdir(RELEASE_ROOT, { recursive: true });

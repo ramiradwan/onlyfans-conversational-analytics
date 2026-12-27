@@ -99,6 +99,14 @@ async function withScratchDirectory(body) {
   }
 }
 
+test('release verification requires the Edge executable even for internal qualification', async () => {
+  await assert.rejects(run(process.execPath, [
+    path.join(EXTENSION_ROOT, 'qualification', 'verify-release.mjs'), '--customer-release-config=unused',
+    '--legal-release-bindings=unused', '--privacy-policy-url=unused', '--chromium-min=unused',
+    '--chromium-current=unused', '--qualification-report=unused',
+  ], { env: { ...process.env, npm_execpath: '' } }), /--edge/);
+});
+
 test('one audited Chrome and Edge ZIP and review report reproduce across directories and time zones', async () => {
   await withScratchDirectory(async ({ directory }) => {
     const build = async (cwd, TZ, name) => {
@@ -126,16 +134,53 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     assert.equal(report.bundles['background.js'].entry, 'background-read-only.mts');
     assert.ok(report.bundles['setup.js'].inputs.includes('ui/setup-render.mts'));
     assert.ok(!report.bundles['background.js'].inputs.some(name => name.startsWith('ui/')));
-    assert.ok(report.permissions.every(p => p.owners.length));
+    const manifest = JSON.parse(new TextDecoder().decode(files['manifest.json']));
+    for (const group of ['permissions', 'optional_permissions', 'host_permissions', 'optional_host_permissions']) {
+      assert.deepEqual(report.permissions.filter(p => p.group === group).map(p => p.permission), manifest[group]);
+    }
+    assert.ok(report.permissions.every(p => p.owners.length && p.reason.trim()));
+    const pending = report.persistence.find(item => item.owner === 'transport/pending-message-delivery.mts');
+    assert.match(pending.removal, /seven days after .*first saves/);
+    assert.match(pending.removal, /app confirms receipt/);
+    assert.match(pending.removal, /message or chat was deleted/);
+    assert.match(pending.removal, /cleanup runs when it reopens/);
+    assert.ok(report.reviewer_steps.some(step => step.includes('Not now')));
+    assert.ok(report.reviewer_steps.some(step => step.includes('Delete extension data')));
     assert.ok(report.audit.excluded_local_modules.includes('transport/agent-command-service'));
     assert.doesNotMatch(JSON.stringify(report), /"[A-Za-z]:[\\/]|file:\/\//u);
-    const result = { label: 'edge', extension_id: report.extension_id, artifact_sha256: report.artifact_sha256, result: 'passed' };
-    const record = edge => recordBrowserResults({ path: first.review, artifact: first.archive, browsers: { edge } });
-    await assert.rejects(record({ ...result, artifact_sha256: '0'.repeat(64) }));
-    await assert.rejects(record({ ...result, result: 'failed' }));
-    await assert.rejects(record({ ...result, label: 'current' }));
-    await record(result);
-    assert.deepEqual(JSON.parse(await readFile(first.review, 'utf8')).browser_results, { edge: result });
+    const sourceRevision = 'a'.repeat(40);
+    const smoke = (label, family, major, product) => ({
+      label, family, major, product, minimum_chrome_version: '132', installation: 'unpacked', permission_prompt: 'synthetic',
+      extension_id: report.extension_id, artifact_sha256: report.artifact_sha256,
+      source_revision: sourceRevision, result: 'passed',
+      scenarios: ['toolbar_listener_registered', label === 'current' ? 'toolbar_opens_setup' : 'options_opens_setup',
+        'fresh_install_off', 'legal_ui_choices', 'no_http_during_setup_actions', 'delete_reaccept_same_worker',
+        'decline_preview', 'enable_preview', 'synthetic_message', 'worker_restart_preserves_preview', 'delete_preview',
+        ...(label === 'edge' ? ['worker_restart_preserves_draft'] : [])],
+    });
+    const minimum = smoke('minimum', 'chromium', 132, 'Chrome/132.0');
+    const current = smoke('current', 'chromium', 145, 'Chromium/145.0');
+    const edge = smoke('edge', 'edge', 145, 'Edg/145.0');
+    const browsers = { minimum, current, edge };
+    const record = results => recordBrowserResults({ path: first.review, artifact: first.archive, browsers: results, sourceRevision });
+    await assert.rejects(record({ minimum, current }));
+    await assert.rejects(record({ ...browsers, extra: edge }));
+    await assert.rejects(record({ ...browsers, minimum: { ...current, label: 'minimum' } }));
+    await assert.rejects(record({ ...browsers, current: { ...minimum, label: 'current' } }));
+    for (const change of [
+      { artifact_sha256: '0'.repeat(64) }, { result: 'failed' }, { label: 'current' }, { family: 'chromium' },
+      { product: current.product }, { minimum_chrome_version: '133' }, { major: 146 }, { major: 132, product: 'Edg/132' },
+      { source_revision: 'b'.repeat(40) }, { extension_id: 'b'.repeat(32) },
+      { permission_prompt: 'native' }, { installation: 'store' },
+      { scenarios: edge.scenarios.slice(1) }, { scenarios: [...edge.scenarios, 'enable_preview'] },
+    ]) {
+      await assert.rejects(record({ ...browsers, edge: { ...edge, ...change } }));
+    }
+    assert.deepEqual(JSON.parse(await readFile(first.review, 'utf8')).browser_results, {});
+    await record(browsers);
+    const recorded = JSON.parse(await readFile(first.review, 'utf8'));
+    assert.equal(recorded.source_revision, sourceRevision);
+    assert.deepEqual(recorded.browser_results, browsers);
     assert.ok(first.bytes.equals(await readFile(first.archive)));
   });
 });
