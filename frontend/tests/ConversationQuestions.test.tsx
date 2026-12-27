@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationQuestions } from '../src/components/analytics/ConversationQuestions';
 import { activityWeekMs, parseQuestionResult } from '../src/analytics/questionContract';
 import { formatMessageTime } from '../src/analytics/formatAnalytics';
+import { localMinute } from '../src/analytics/questionWindow';
 import type { QuestionApi } from '../src/services/questionApi';
 import { QuestionApiError } from '../src/services/questionApi';
 import { createQuestionStore, type QuestionStore } from '../src/store/questionStore';
@@ -147,6 +148,28 @@ describe('Conversation questions', () => {
     fireEvent.click(run);
     expect(screen.getAllByText('Checking saved conversations…')).toHaveLength(1);
     expect(document.querySelector('[data-question-status]')).toBe(live);
+  });
+  it('follows new coverage until a comparison time is chosen', async () => {
+    const { update } = setup();
+    const initial = context();
+    initial.coverage.as_of = '2026-09-10T12:00:00Z';
+    act(() => update(initial));
+    await canRun();
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Question' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Conversations going quiet' }));
+    const field = screen.getByLabelText('Compare through') as HTMLInputElement;
+    expect(field.value).toBe(localMinute(new Date(initial.coverage.as_of)));
+    const prove = (proven_until: string) => act(() => update({ ...initial, catchupFreshness: {
+      status: 'current', reason: 'chats_unreadable', unreadable_chats: 1, proven_until, check_id: null,
+      gap_epoch: 0, uncertain_since: null, observing_since: null, last_closed_at: NOW.toISOString(), evaluated_at: NOW.toISOString(),
+    } }));
+    const advanced = '2026-09-16T08:13:59Z';
+    prove(advanced);
+    expect(field.value).toBe(localMinute(new Date(advanced)));
+    const chosen = '2026-09-14T09:30';
+    fireEvent.change(field, { target: { value: chosen } });
+    prove(NOW.toISOString());
+    expect(field.value).toBe(chosen);
   });
   it('compares two fixed weeks, opens the saved source and clears it on an account switch', async () => {
     const { update } = setup({ answer: async (p) => {

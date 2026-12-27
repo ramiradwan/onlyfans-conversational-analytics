@@ -204,9 +204,8 @@ function formatLocal(date: string | null, format: Intl.DateTimeFormat): string |
 }
 
 function historyProgress(coverage: HistoricalCoverage): OverviewProgress | null {
-  if (coverage.status === 'complete') return null;
-  if (coverage.phase === 'not_started') return null;
-  if (coverage.phase === 'paused' || coverage.phase === 'blocked') return null;
+  // The app header already reports individual chats catching up after the initial read.
+  if (coverage.phase !== 'discovering' && coverage.phase !== 'backfilling') return null;
   return { label: coverageProgressLabel(coverage), percent: coverageProgressPercent(coverage) };
 }
 
@@ -444,7 +443,7 @@ export default function CreatorDashboardView({
     && desktop.snapshot?.journey_id && desktop.snapshot.generation
     ? JSON.stringify([state.creatorAccountId, desktop.snapshot.journey_id]) : null;
   const historyEligible = historyScope !== null && !collectionReview && !hasActivity
-    && state.coverage.status !== 'complete';
+    && state.coverage.phase !== 'complete';
   const historyPrompt = historyEligible && state.creatorAccountId
     ? <MessageHistoryControls key={historyScope} reviewCreatorId={state.creatorAccountId} store={historyStore}
       api={historyApi} browserApi={browserApi} desktopApi={onboardingApi} continuation /> : null;
@@ -463,7 +462,9 @@ export default function CreatorDashboardView({
   const unverifiedEmpty = emptySample && !completeEmpty && !showSetup && !collectionReview;
   const waitingForMessages = currentEmpty && setupIncomplete(state.coverage)
     && (allZero || state.projection.canonical_revision === 0);
-  const hideEmptyOverview = unverifiedEmpty || completeEmpty || waitingForMessages || !hasActivity && (collectionReview !== null || Boolean(showSetup && !showCommercial));
+  const hideEmptyOverview = unverifiedEmpty || completeEmpty || waitingForMessages
+    || allZero && state.coverage.phase === 'complete' && state.coverage.status === 'partial'
+    || !hasActivity && (collectionReview !== null || Boolean(showSetup && !showCommercial));
   const overviewLoading = !hasSnapshot || allZero;
   const showActivation = showCommercial && (showSetup
     || collectionReview && activationAdmitted && !desktop.pending && !collection.reviewOperation);

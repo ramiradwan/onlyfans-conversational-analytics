@@ -362,6 +362,7 @@ export function ChatListPane({
               const selected = selectedConversationId === conversation.conversation_id;
               const disabled = canSelectConversation && !canSelectConversation(conversation.conversation_id);
               const outdated = isOutdated(conversation.conversation_id);
+              const incomplete = conversation.coverage.reason_code === 'chat_unreadable';
               const lastActivity = conversation.last_message_at ?? lastMessage?.sent_at ?? null;
               const unreadLabel =
                 conversation.unread_count === 1
@@ -374,7 +375,8 @@ export function ChatListPane({
                     disabled={disabled}
                     selected={selected}
                     aria-current={selected ? 'true' : undefined}
-                    aria-label={startup ?? (outdated ? result ? 'Searching…' : 'Loading messages…' : 'Conversation with ' + title + ', ' + unreadLabel)}
+                    aria-label={startup ?? (outdated ? result ? 'Searching…' : 'Loading messages…'
+                      : 'Conversation with ' + title + ', ' + unreadLabel + (incomplete ? ', incomplete history' : ''))}
                     onClick={disabled ? undefined : () => onSelectConversation(conversation.conversation_id)}
                   >
                     <ListItemAvatar>
@@ -427,7 +429,12 @@ export function ChatListPane({
                       secondary={
                         <PreviewRow>
                           <Typography data-reserved-region={`preview-${conversation.conversation_id}`} variant="body2" sx={{ flex: 1, minWidth: 0, height: '2.5rem', lineHeight: '1.25rem', overflowWrap: 'anywhere' }}>
-                            <BoundedSummary text={messagePreview(lastMessage?.text ?? '') || 'No messages yet'} maximum={componentTokens.reserved.preview.maxGraphemes} />
+                            <Box component="span" sx={{ display: 'block', height: incomplete ? '50%' : '100%' }}>
+                              <BoundedSummary text={messagePreview(lastMessage?.text ?? '') || 'No messages yet'} maximum={componentTokens.reserved.preview.maxGraphemes} />
+                            </Box>
+                            {incomplete && <Typography component="span" variant="caption" sx={{ display: 'block', color: 'text.primary', lineHeight: '1.25rem', fontWeight: 600 }}>
+                              Incomplete history
+                            </Typography>}
                           </Typography>
                         </PreviewRow>
                       }

@@ -272,7 +272,7 @@ export class BridgeWebSocketService {
           auth_ticket: this.authTicket,
           bridge_session_id: this.bridgeSessionId,
           requested_creator_account_id: this.creatorAccountId,
-          capabilities: ['state.snapshot', 'state.delta', 'presence.state', 'message.page', 'state.catchup_freshness', 'companion.checkpoint', 'bridge.heartbeat',
+          capabilities: ['state.snapshot', 'state.delta', 'presence.state', 'message.page', 'state.catchup_freshness', 'state.catchup_freshness.v2', 'companion.checkpoint', 'bridge.heartbeat',
             ...(currentBinding() ? ['bridge.lifetime' as const, 'session.remaining' as const, 'startup.ready' as const, 'inbox.search' as const, 'inbox.window' as const, 'analytics.heads' as const, 'report.progress' as const, 'model.progress' as const, 'storage.heads' as const, 'text_analysis.heads' as const] : [])],
           ...(currentBinding() && { window: this.position }),
           client_version: this.clientVersion,

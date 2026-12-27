@@ -158,14 +158,14 @@ export const catchupReasonRecovery = Object.freeze({
   extension_outdated: 'version_incompatible', catch_up: 'operation_pending',
   canary: 'operation_pending', awaiting_check: 'operation_pending',
   daily_cap: 'operation_pending', check_incomplete: 'operation_pending',
-  not_observing: 'operation_pending',
+  not_observing: 'operation_pending', chats_unreadable: 'insufficient_evidence',
 });
 export const coverageRecovery = Object.freeze({
   consent_revoked: 'collection_paused', configuration_not_applied: 'operation_pending',
   history_sync_paused: 'collection_paused', inventory_not_frozen: 'operation_pending',
   conversation_evidence_missing: 'insufficient_evidence', new_generation: 'operation_pending',
   new_conversation_discovered: 'operation_pending',
-  not_observed: 'insufficient_evidence', head_not_reconciled: 'operation_pending',
+  not_observed: 'insufficient_evidence', head_not_reconciled: 'operation_pending', chat_unreadable: 'insufficient_evidence',
 });
 export const firstResultRecovery = Object.freeze({
   projection_degraded: 'invariant_failed', projection_lag: 'operation_pending',

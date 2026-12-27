@@ -471,7 +471,7 @@ export function MessageStreamPane({
                     variant="caption"
                     sx={{ color: 'text.secondary', '&:focus': { outline: 'none' } }}
                   >
-                    {messageState?.conversationCoverage.boundary === 'history_start'
+                    {messageState?.conversationCoverage.status === 'complete' && messageState.conversationCoverage.boundary === 'history_start'
                       ? 'Start of conversation'
                       : 'No earlier messages on this computer'}
                   </Typography>

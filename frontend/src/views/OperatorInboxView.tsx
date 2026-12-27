@@ -173,7 +173,7 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: bo
             : 'History not started',
         };
   }
-  if (state.coverage.status !== 'complete') {
+  if (state.coverage.phase !== 'complete' && state.coverage.phase !== 'repairing') {
     return {
       detail:
         state.coverage.phase === 'paused' && state.coverage.reason === 'history_sync_paused'
@@ -584,6 +584,8 @@ function Inbox({
     </Box>
   );
 
+  const chatNotice = !listOnly && messageState?.status === 'ready' && messageState.conversationCoverage.status !== 'complete'
+    ? { title: 'This chat may be missing messages.', body: '', severity: 'info' as const } : null;
   const stream = (
     <MessageStreamPane
       conversation={selectedConversation}
@@ -617,7 +619,8 @@ function Inbox({
         <ReservedNotice
           id="inbox-notice" label="Inbox"
           status={failedStart ? null : startup}
-          notice={issue && pane !== 'failed' ? { title: issue.title, body: issue.detail, severity: issue.severity } : null}
+          notice={issue && pane !== 'failed' ? { title: issue.title, body: issue.detail, severity: issue.severity }
+            : pane === 'ready' ? chatNotice : null}
         />
       </Box>
 

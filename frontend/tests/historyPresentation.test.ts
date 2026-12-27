@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentStatePayload, HistoricalCoverage, HistorySettings } from '../src/protocol';
 import { presentHistory } from '../src/utils/historyPresentation';
+import { coverageProgressPercent } from '../src/utils/dataReadiness';
 
 const settings: HistorySettings = {
   creator_account_id: 'creator-test', settings_revision: 1, consent_policy_version: 'test',
@@ -25,10 +26,17 @@ const agent: AgentStatePayload = {
 };
 
 describe('owner-scoped acquisition and saved history', () => {
+  it('ends progress without claiming that every chat was saved', () => {
+    const finished = { ...coverage, phase: 'complete' as const, discovered_conversations: 3, complete_conversations: 2 };
+    expect(coverageProgressPercent(finished)).toBeNull();
+    expect(presentHistory(settings, agent, finished)).toEqual({
+      label: 'Incomplete', detail: 'History saved for 2 of 3 chats.', tone: 'default',
+    });
+  });
   it('keeps a parameter dependency separate from connection, permission and saved data', () => {
     const waiting = { ...agent, browser: { ...agent.browser!, history_error_code: 'history_dependency_wait' as const } };
     expect(presentHistory(settings, waiting, coverage)).toMatchObject({ label: 'Waiting', tone: 'info' });
-    expect(presentHistory(settings, waiting, { ...coverage, status: 'complete' }).label).toBe('Saved');
+    expect(presentHistory(settings, waiting, { ...coverage, phase: 'complete', status: 'complete' }).label).toBe('Saved');
     const incompatible = { ...agent, browser: { ...agent.browser!, history_error_code: 'software_update_required' as const } };
     expect(presentHistory(settings, incompatible, coverage)).toMatchObject({ label: 'Update needed',
       detail: 'Update Conversation Analytics to continue.' });
@@ -45,6 +53,6 @@ describe('owner-scoped acquisition and saved history', () => {
   it('does not infer permission refusal or a signing failure from missing observations', () => {
     expect(presentHistory(settings, { ...agent, browser: null }, coverage).label).toBe('Waiting');
     expect(presentHistory(settings, null, coverage).label).toBe('Not checked');
-    expect(presentHistory(settings, null, { ...coverage, status: 'complete' }).label).toBe('Saved');
+    expect(presentHistory(settings, null, { ...coverage, phase: 'complete', status: 'complete' }).label).toBe('Saved');
   });
 });

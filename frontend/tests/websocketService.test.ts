@@ -322,6 +322,7 @@ describe('Bridge WebSocket lifecycle', () => {
     const socket = sockets[0];
     socket.open();
     expect(JSON.parse(socket.sent[0]).payload.capabilities).toContain('state.catchup_freshness');
+    expect(JSON.parse(socket.sent[0]).payload.capabilities).toContain('state.catchup_freshness.v2');
     expect(JSON.parse(socket.sent[0]).payload.capabilities).toContain('companion.checkpoint');
     completeHandshake(socket);
     const snapshot = fixture('state.snapshot');
@@ -332,10 +333,10 @@ describe('Bridge WebSocket lifecycle', () => {
     expect(store.getState().catchupFreshness).toEqual(freshness);
     const delta = fixture('state.delta');
     delta.payload.view_revision = snapshot.payload.view_revision + 1;
-    const paused = { ...freshness, status: 'paused', reason: 'extension_offline' };
-    delta.payload.changes = [{ type: 'catchup_freshness.replace', catchup_freshness: paused }];
+    const partial = { ...freshness, reason: 'chats_unreadable', unreadable_chats: 2, proven_until: freshness.last_closed_at };
+    delta.payload.changes = [{ type: 'catchup_freshness.replace', catchup_freshness: partial }];
     socket.receive(delta);
-    expect(store.getState().catchupFreshness).toEqual(paused);
+    expect(store.getState().catchupFreshness).toEqual(partial);
     socket.receive({ ...snapshot, payload: { ...snapshot.payload, view_revision: delta.payload.view_revision + 1, catchup_freshness: { ...freshness, reason: 'unknown_reason' } } });
     expect(store.getState().readModelState).toBe('resyncing');
     service.disconnect();

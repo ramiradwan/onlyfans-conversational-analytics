@@ -383,6 +383,54 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     expect(within(stream).queryByText('Fresh bounded tail')).toBeNull();
   });
 
+  it('shows a single note for the affected chat after reading ends', async () => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.setConnection('connected');
+    const item = message('item', 'Saved body', AS_OF);
+    const data = snapshot([conversation('a', 'Alex', AS_OF, item)]);
+    data.coverage.phase = 'complete';
+    store.applySnapshot(data);
+    renderInbox(store, apiFor({ a: page('a', [item]) }));
+    await screen.findByText('Saved body');
+    expect(screen.getAllByText('This chat may be missing messages.')).toHaveLength(1);
+    expect(screen.queryByText('History incomplete')).toBeNull();
+    const slot = screen.getByRole('group', { name: 'Inbox updates' });
+    act(() => { store.applyMessagePage(page('a', [item], { coverage: COMPLETE_CONVERSATION_COVERAGE })); });
+    expect(screen.queryByText('This chat may be missing messages.')).toBeNull();
+    expect(screen.getByRole('group', { name: 'Inbox updates' })).toBe(slot);
+  });
+
+  it('marks only refused chats and updates a cached page even if an earlier read arrives late', async () => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.setConnection('connected');
+    const item = message('item', 'Cached body', AS_OF);
+    const complete = COMPLETE_CONVERSATION_COVERAGE;
+    const refused = { ...PARTIAL_COVERAGE, reason_code: 'chat_unreadable' };
+    const data = snapshot([conversation('a', 'Alex', AS_OF, item, 2, complete), conversation('b', 'Blair', AS_OF, null)]);
+    data.coverage.phase = 'complete';
+    const show = (coverage: ConversationCoverage) => store.applySnapshot({ ...data,
+      conversations: [{ ...data.conversations[0], coverage }, data.conversations[1]] });
+    show(complete);
+    const read = (coverage: ConversationCoverage) => page('a', [item], { coverage });
+    const api = apiFor({ a: read(complete) });
+    renderInbox(store, api);
+    await screen.findByText('Start of conversation');
+    act(() => { show(refused); });
+    const row = screen.getByRole('button', { name: 'Conversation with Alex, 2 unread messages, incomplete history' });
+    expect(screen.getAllByText('Incomplete history')).toEqual([within(row).getByText('Incomplete history')]);
+    expect(screen.queryByText('Start of conversation')).toBeNull();
+    act(() => { store.applyMessagePage(read(complete)); });
+    expect(screen.getByText('This chat may be missing messages.')).toBeTruthy();
+    act(() => { show(complete); });
+    expect(screen.getByText('Start of conversation')).toBeTruthy();
+    act(() => { store.applyMessagePage(read(refused)); });
+    expect(screen.queryByText('Incomplete history')).toBeNull();
+    expect(screen.queryByText('This chat may be missing messages.')).toBeNull();
+    expect(api.getPage).toHaveBeenCalledTimes(1);
+  });
+
   it('only claims start of available history when REST coverage proves the boundary', async () => {
     const preview = message('preview', 'Preview', AS_OF);
     const summary = conversation(

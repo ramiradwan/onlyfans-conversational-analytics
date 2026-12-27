@@ -44,8 +44,9 @@ export async function captureFreshnessTransitions(browser, base, outDir, recorde
         const record = await captureDirectedTransition({ from, to }, push,
           () => page.evaluate(() => ({ at: performance.now(), boxes: window.__regionWatcher.frames.at(-1)?.regions })));
         const label = await page.locator('[data-reserved-region="freshness-status"]:visible').innerText();
-        const canBeCurrent = to.snapshotUsable && to.bridge === 'connected' && to.freshness.status === 'current';
+        const canBeCurrent = to.snapshotUsable && to.bridge === 'connected' && to.freshness.status === 'current' && !to.freshness.unreadable_chats;
         assert.equal(label === 'Up to date', canBeCurrent);
+        if (to.freshness.reason === 'chats_unreadable') assert.equal(label, '2 chats incomplete');
         transitions.push(record);
       }
       for (const frame of FRESHNESS_VERTICES) {
