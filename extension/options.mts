@@ -153,29 +153,26 @@ async function confirmChange(operation: () => Promise<unknown>) {
       : 'We couldn’t confirm the change. Check Settings before trying again.');
   }
 }
-function destructive(id: string, title: string, body: string, label: string, operation: () => Promise<unknown>, success: string) {
-  element(id).addEventListener('click', () => {
-    if (page.busy) return;
-    void confirmAction(title, body, label).then((confirmed) => { if (confirmed) void page.run(() => confirmChange(operation), success); });
-  });
+async function confirmAndRun(title: string, body: string, label: string, operation: () => Promise<unknown>, success: string) {
+  if (page.busy || !await confirmAction(title, body, label)) return;
+  await page.run(() => confirmChange(operation), success);
 }
-element('revoke').addEventListener('click', async () => {
+element('revoke').addEventListener('click', () => {
   const { status } = client.model;
-  if (page.busy || !status) return;
+  if (!status) return;
   const remove = status.onlyfans_permission || status.history_permission;
   const effect = 'The extension stops saving and sending new activity. Saved data stays in the browser and the desktop app.';
-  const confirmed = await confirmAction(remove ? 'Remove browser access to OnlyFans?' : 'Turn off analytics?',
+  void confirmAndRun(remove ? 'Remove browser access to OnlyFans?' : 'Turn off analytics?',
     remove ? 'This removes any remaining site and message history permissions. ' + effect : effect,
-    remove ? 'Remove access' : 'Turn off analytics');
-  if (confirmed) void page.run(() => confirmChange(() => transition('revoked', client.model)),
+    remove ? 'Remove access' : 'Turn off analytics', () => transition('revoked', client.model),
     remove ? 'Browser access removed.' : 'Analytics turned off.');
 });
-destructive('forget-companion', 'Forget the desktop app?',
+element('forget-companion').addEventListener('click', () => void confirmAndRun('Forget the desktop app?',
   'This disconnects the app. Saved data stays in the browser and the app.', 'Forget',
-  () => client.command('forget'), 'This browser is disconnected from the desktop app.');
-destructive('delete-local-data', 'Delete extension data?',
+  () => client.command('forget'), 'This browser is disconnected from the desktop app.'));
+element('delete-local-data').addEventListener('click', () => void confirmAndRun('Delete extension data?',
   'This deletes your saved choices, Preview counts and other extension data in this browser profile. Messages the desktop app hasn’t saved may be lost. The extension stops saving and sending new activity, removes site access and disconnects the app. Messages already saved in the app stay there.',
-  'Delete extension data', () => client.deleteLocalData(), 'Extension data deleted.');
+  'Delete extension data', () => client.deleteLocalData(), 'Extension data deleted.'));
 page.bind('retry-deletion', () => confirmChange(() => client.deleteLocalData(true)), 'Extension data deleted.');
 page.bind('clear-preview', () => confirmChange(() => send({ type: UI_CLEAR_PREVIEW_MESSAGE_TYPE })), 'Preview counts cleared.');
 page.bind('restore-access', () => restoreAccess(client.model));
