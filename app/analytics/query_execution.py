@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Callable, ContextManager, Protocol
+from typing import TYPE_CHECKING, Callable, ContextManager, Protocol
 
 from app.analytics.cancellation import CancellationCheck
 from app.analytics.errors import AnalyticsError
@@ -14,6 +14,10 @@ from app.analytics.query_contracts import (
     QuestionSnapshot,
     ResolvedQuestion,
 )
+
+
+if TYPE_CHECKING:
+    from app.analytics.query_publication import Reading
 
 
 # Reads that open several fresh snapshots: the report bracket and evidence resolution.
@@ -99,6 +103,9 @@ class QuestionBudget:
 
 class QuestionReadSession(Protocol):
     """A pinned generation whose visibility is rechecked before returning results."""
+
+    @property
+    def reading(self) -> Reading: ...
 
     @property
     def snapshot(self) -> QuestionSnapshot: ...

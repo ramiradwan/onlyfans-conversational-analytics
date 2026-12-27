@@ -133,6 +133,8 @@ def _page(session: QuestionFactsSession, question, after, budget, *, reason):
                     ActivityQuestionRow(**fields, earlier_messages=counts[0], recent_messages=counts[1]))
     history = "unknown" if not coverage_values or "unknown" in coverage_values else (
         "partial" if "partial" in coverage_values else "complete")
+    if history == "complete" and not question.plan.filters.conversation_ref and not session.reading.complete:
+        history = "partial"
     ordering = "unknown" if not ordering_values else (
         "source" if ordering_values == {"source"} else "inferred")
     return QuestionPage(rows=tuple(rows),

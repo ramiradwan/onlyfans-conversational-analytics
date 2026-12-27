@@ -224,7 +224,7 @@ def _verify_content(db, generation_id, projection, graph, check, *, materialize_
     if (materialize_projection and current and "window_totals" in bound.keys()
             and bound["window_totals"] is not None):
         from app.analytics.publication_results import FullResults
-        results = FullResults(projection.window)
+        results = FullResults(projection.window, bound["legacy_coverage"])
     if current:
         from app.analytics.historical_derivation import published_cutoff
         # A zero basis hides every open interval until activation advances the basis.

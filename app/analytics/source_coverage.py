@@ -29,16 +29,19 @@ class AcquisitionCoverage:
                 "head_reconciled_through": None if row is None else row[1]}
 
 
-def question_coverage(evidence, question):
+def conversation_through(evidence):
+    if any(evidence[key] is None for key in (
+            "inventory_ended_at", "closed_at", "history_started_at", "head_reconciled_through")):
+        return None
+    as_of = utc_instant(evidence["as_of"])
+    return as_of if utc_instant(evidence["head_reconciled_through"]) >= as_of else None
+
+
+def question_coverage(evidence, question, confirmed_through=None):
     if evidence is None:
         return "unknown"
-    if (evidence["state"] != "complete"
-            or any(evidence[key] is None for key in (
-                "inventory_ended_at", "closed_at", "history_started_at", "head_reconciled_through"))
-            or question.selection_clipped_by_retention):
+    as_of = conversation_through(evidence)
+    if as_of is None or question.selection_clipped_by_retention:
         return "partial"
-    as_of = utc_instant(evidence["as_of"])
-    if (utc_instant(evidence["head_reconciled_through"]) < as_of
-            or question.cutoff > as_of):
-        return "partial"
-    return "complete"
+    through = max(as_of, utc_instant(confirmed_through)) if confirmed_through else as_of
+    return "complete" if question.cutoff <= through else "partial"

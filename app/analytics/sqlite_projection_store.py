@@ -906,6 +906,7 @@ class SQLiteAnalyticsProjectionStore:
         _copy_graph: bool = True,
         source_identity_proof=None,
         removals=None,
+        reading=None,
         predecessor: str | None = None,
     ) -> str:
         """Persist and validate an inactive generation from one canonical snapshot.
@@ -1069,6 +1070,7 @@ class SQLiteAnalyticsProjectionStore:
                             **({"source_rows": 1} if row_layout and removals is not None
                                else {"content_digest": content}),
                             **({"removals": removals} if removals is not None else {}),
+                            **({"reading": reading} if reading is not None else {}),
                             **({"cut": source_identity_proof.cut,
                                 "source_schema": source_identity_proof.token.schema}
                                if getattr(source_identity_proof, "cut", None) else {}),

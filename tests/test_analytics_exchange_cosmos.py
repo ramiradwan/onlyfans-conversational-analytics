@@ -66,6 +66,8 @@ def test_bounded_remote_fact_selection_preserves_shared_question_answers(case):
     transport.calls.clear()
     page = execute_question(remote, source).page
     source.assert_expected(page)
+    assert page.coverage.history != "complete"
+    assert all(row.coverage == case["coverage"] for row in page.rows)
     assert all(op in {"question_facts", "read_manifest"} for op, _ in transport.calls)
     assert all(timeout is not None and timeout > 0 for _, timeout in transport.calls)
 

@@ -25,6 +25,7 @@ from app.analytics.query_execution import (
     QuestionResultInvalid,
 )
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
+from app.analytics.query_publication import Reading
 from app.security.runtime_policy import (
     AuthContext,
     AuthorizationEpoch,
@@ -87,6 +88,8 @@ def row(
 
 
 class PreparedReader:
+    reading = Reading()
+
     def __init__(self, rows=(), *, account=ACCOUNT, now=NOW):
         self.rows = sorted(
             rows, key=lambda r: (-r.latest_evidence_at.timestamp(), r.conversation_ref)

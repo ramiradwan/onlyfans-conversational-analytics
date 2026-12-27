@@ -151,7 +151,7 @@ def publication(db, generation):
         parent = db.execute("""SELECT seq FROM analysis_publications WHERE generation_id=?
             AND creator_account_id=? AND published=1""", (generation["expected_active_generation_id"], account)).fetchone()
         require(row["basis"] == (parent[0] if parent else 0), "analysis_basis_invalid")
-    return row
+    return dict(row, legacy_coverage="reading" not in json.loads(generation["canonical_high_water_json"]))
 
 
 def closures(db, owner):

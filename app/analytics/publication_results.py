@@ -9,6 +9,7 @@ from struct import Struct
 
 from app.analytics.graph_analysis_facts import binary, instant, timestamp
 from app.analytics.query_contracts import utc_instant
+from app.analytics.source_coverage import conversation_through
 from app.analytics.summary_buckets import ConversationTotals, Responses, WindowTotals, exact
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -25,18 +26,18 @@ def _time(value):
     return (value - _EPOCH) // _TICK
 
 
-def _through(raw):
+def _through(raw, legacy=False):
     evidence = json.loads(raw)
     if evidence is None:
         return _UNKNOWN
-    if evidence["state"] != "complete" or any(evidence[key] is None for key in
-            ("inventory_ended_at", "closed_at", "history_started_at", "head_reconciled_through")):
+    # Replay the original bytes only when verifying a pre-upgrade index.
+    if legacy and evidence["state"] != "complete":
         return _PARTIAL
-    as_of = utc_instant(evidence["as_of"])
-    return _time(as_of) if utc_instant(evidence["head_reconciled_through"]) >= as_of else _PARTIAL
+    through = conversation_through(evidence)
+    return _time(through) if through else _PARTIAL
 
 
-def _latest(rows, chat, coverage):
+def _latest(rows, chat, coverage, legacy=False):
     for sent, binding in rows:
         if not binding:
             return None
@@ -53,7 +54,7 @@ def _latest(rows, chat, coverage):
                 tied = True
                 break
         unknown = tied or kind not in {"message", "attachment"} or role not in {"participant", "creator"}
-        return -_time(sent), chat, _through(coverage), unknown, not unknown and role == "participant"
+        return -_time(sent), chat, _through(coverage, legacy), unknown, not unknown and role == "participant"
     return ()
 
 
@@ -156,7 +157,7 @@ def compute(db, owner, graph, projection, check):
     generation = owner["generation_id"]
     coverage = dict(db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
                                   WHERE generation_id=?""", (generation,)))
-    results = FullResults(projection.window)
+    results = FullResults(projection.window, owner["legacy_coverage"])
     for metric in projection.conversation_metrics:
         chat = binary(metric.conversation_ref)
         results.add(metric, graph.rows[chat], coverage[chat], check)
@@ -166,7 +167,8 @@ def compute(db, owner, graph, projection, check):
 class FullResults:
     """Fold a complete selection one conversation at a time."""
 
-    def __init__(self, window):
+    def __init__(self, window, legacy_coverage):
+        self.legacy_coverage = legacy_coverage
         self.latest = []
         self.totals = WindowTotals(first=window.start, last=window.end)
         self.midpoint = window.start + (window.end - window.start) / 2 if window.start else None
@@ -177,7 +179,7 @@ class FullResults:
         chat = binary(metric.conversation_ref)
         totals = self.totals
         bindings = ((item.enrichment.sent_at, key[4]) for item, key in reversed(rows))
-        self.latest.append(_latest(bindings, chat, coverage) if coverage else None)
+        self.latest.append(_latest(bindings, chat, coverage, self.legacy_coverage) if coverage else None)
         previous = None
         for index, (item, _) in enumerate(rows):
             if index % 256 == 0:
@@ -309,7 +311,7 @@ def advance(db, owner, transition, graph, projection, check):
     totals.early = +totals.early
     totals.topics = +totals.topics
     totals.labels = {key: totals.labels[key] for key in totals.topics}
-    if previous[2] is None or _legacy(previous[2]):
+    if previous[2] is None or _legacy(previous[2]) or "reading" not in json.loads(parent["canonical_high_water_json"]):
         # Reconstruct missing or legacy keys from the verified graph.
         latest = []
         for chat, coverage in db.execute("""SELECT conversation_ref,coverage FROM selected_analysis_metrics
@@ -351,8 +353,8 @@ def verify(db, owner, projection, check):
     latest = []
     for chat, coverage, rows in _published_chats(db, generation, None, timestamp(totals.first), timestamp(totals.last)):
         check()
-        latest.append(_latest(((instant(sent), binding) for binding, _, sent in rows), chat, coverage)
-                      if coverage else None)
+        latest.append(_latest(((instant(sent), binding) for binding, _, sent in rows),
+                              chat, coverage, owner["legacy_coverage"]) if coverage else None)
     if (_encode_totals(totals, projection.conversation_metrics),
             _encode_index(latest, legacy=_legacy(owner["reply_index"]))) != (owner["window_totals"], owner["reply_index"]):
         raise ValueError("analysis_publication_results_invalid")
@@ -398,7 +400,7 @@ def _before_cutoff(db, question, newer, budget):
     return restored
 
 
-def reply_page(db, question, after, budget):
+def reply_page(db, question, after, budget, reading):
     """Seek matching keys, merging any bounded corrections before pagination."""
     read = getattr(db, "reply_index", None)
     if read is None or question.plan.filters.conversation_ref:
@@ -472,7 +474,10 @@ def reply_page(db, question, after, budget):
         keys = [entry(_MATCH, matches, i) for i in range(offset, stop)]
         refs = tuple(chat for _, chat in sorted(keys + corrections)[:question.plan.page_size])
         more = stop < total or len(keys) + len(corrections) > len(refs)
+        if through > _PARTIAL and reading.confirmed_through:
+            through = max(through, _time(utc_instant(reading.confirmed_through)))
         history = ("unknown" if through == _UNKNOWN else
-                   "partial" if question.selection_clipped_by_retention or through < _time(question.cutoff)
+                   "partial" if not reading.complete or question.selection_clipped_by_retention
+                   or through < _time(question.cutoff)
                    else "complete")
         return refs, evaluated, unknown, matching, history, more

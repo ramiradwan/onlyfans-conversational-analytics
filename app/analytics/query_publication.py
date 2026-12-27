@@ -3,13 +3,46 @@
 import json
 
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import timedelta
 
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+from app.analytics.identity import token_identity
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_contracts import QuestionSnapshot, utc_instant
 from app.analytics.query_sql import bounded_sql
+
+
+@dataclass(frozen=True)
+class Reading:
+    """Account progress is independent of the stored per-conversation evidence."""
+
+    complete: bool = False
+    confirmed_through: str | None = None
+
+
+def reading(connection, account, *, publication=None, recorded=None):
+    # Detached restores can still read a catalog from before catch-up proof.
+    if connection.execute("PRAGMA user_version").fetchone()[0] < 42:
+        return Reading()
+    # Read the source token and proof together. Even a change at the same
+    # revision can make a newer proof unsafe for a published selection.
+    row = connection.execute("""SELECT a.canonical_revision,t.token,
+            g.closed_at IS NOT NULL AND g.inventory_ended_at IS NOT NULL AND g.total=g.complete,
+            c.confirmed_through
+        FROM account_heads a JOIN analytics_source_tokens t USING(creator_account_id)
+        JOIN account_coverage_heads h USING(creator_account_id)
+        JOIN reading_progress g ON g.creator_account_id=h.creator_account_id
+            AND g.generation_id=h.active_generation_id
+        LEFT JOIN message_catchup c ON c.creator_account_id=g.creator_account_id
+        WHERE a.creator_account_id=?""", (account,)).fetchone()
+    if row is None:
+        return Reading()
+    if publication is not None and (row[0] != publication["canonical_revision"]
+            or token_identity(row[0], row[1]).content_digest != publication["canonical_content_digest"]):
+        return Reading(**recorded) if recorded else Reading()
+    return Reading(bool(row[2]), row[3])
 
 
 class PublicationAdvanced(ProjectionUnavailable):
@@ -56,6 +89,7 @@ def published_snapshot(store, account, identity, budget, *, connection=None):
                     membership=retained_membership(db, generation["generation_id"], account, budget))
                 scope.pinned, scope.analytics = generation, db
                 scope.removals = watermark.get("removals", ())
+                scope.recorded_reading = watermark.get("reading")
                 scope.cut = tuple(cut)
             else:
                 current = scope.identity if scope is not None else identity

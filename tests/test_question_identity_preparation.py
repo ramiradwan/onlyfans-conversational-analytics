@@ -34,6 +34,39 @@ def bounded_scope(source):
     return source.open_question_scope(ACCOUNT, QuestionBudget(QuestionLimits(max_records=2)))
 
 
+def test_publication_proof_reads_only_account_progress_and_identity(source_fixture):
+    from app.analytics.query_publication import reading
+    from app.persistence import sqlite_api
+
+    inputs = {}
+
+    def observe(action, table, column, _db, source):
+        if action == sqlite_api.SQLITE_READ and source != "reading_progress":
+            inputs.setdefault(table, set()).add(column)
+        return 0
+
+    database = source_fixture.repositories.database
+    with database.transaction() as db:
+        seed_coverage(db, ACCOUNT, [f"chat-{index}" for index in range(3)], NOW)
+        db.execute("INSERT INTO message_catchup(creator_account_id,confirmed_through) VALUES (?,?)",
+                   (ACCOUNT, NOW.isoformat()))
+    with database.read() as db:
+        db.set_authorizer(observe)
+        try:
+            proof = reading(db, ACCOUNT)
+        finally:
+            db.set_authorizer(None)
+    assert proof.complete and proof.confirmed_through == NOW.isoformat()
+    expected = {
+        "account_heads": {"canonical_revision"},
+        "analytics_source_tokens": {"token"},
+        "account_coverage_heads": {"active_generation_id"},
+        "reading_progress": {"generation_id", "closed_at", "inventory_ended_at", "total", "complete"},
+        "message_catchup": {"confirmed_through"},
+    }
+    assert {name: columns - {"creator_account_id"} for name, columns in inputs.items()} == expected
+
+
 def coverage_question(kind):
     return SimpleNamespace(plan=QuestionPlan(question=kind, timezone="UTC",
         start=NOW-timedelta(days=10), end=NOW, cutoff=NOW), cutoff=NOW,
@@ -55,6 +88,7 @@ def test_conversation_coverage_is_lazily_charged_to_the_same_budget(source_fixtu
         assert next(rows).coverage == "complete"
         first_conversation_records = budget.records_examined
         assert len(list(rows)) == 2
+    assert sum("JOIN reading_progress" in sql for sql in statements) == 1
     assert sum("FROM account_coverage_heads" in sql for sql in statements) == 1
     assert sum("FROM coverage_members" in sql for sql in statements) == 3
 
@@ -66,6 +100,7 @@ def test_conversation_coverage_is_lazily_charged_to_the_same_budget(source_fixtu
             assert budget.records_examined == 2
             scope.connection.set_trace_callback(statements.append)
             next(scope.conversations(coverage_question(kind), budget))
+    assert sum("JOIN reading_progress" in sql for sql in statements) == 1
     assert sum("FROM account_coverage_heads" in sql for sql in statements) == 1
     assert not any("FROM coverage_members" in sql for sql in statements)
 

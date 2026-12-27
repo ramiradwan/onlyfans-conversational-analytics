@@ -23,6 +23,8 @@ def test_fresh_sqlite_roundtrip_matches_literal_answers(tmp_path, case):
         raw = first.export(original)
         before = execute_question(first, first.source)
         first.source.assert_expected(before.page)
+        assert before.page.coverage.history != "complete"
+        assert all(row.coverage == case["coverage"] for row in before.page.rows)
         imported = second.import_bytes(raw)
         assert second.import_bytes(raw) == imported
         assert second.export(imported) == raw
