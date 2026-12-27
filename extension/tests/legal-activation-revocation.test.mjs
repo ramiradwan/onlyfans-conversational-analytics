@@ -34,7 +34,7 @@ function consentHarness(activeModeAuthorization) {
   const session = {};
   const registeredScripts = [];
   const removedPermissions = [];
-  const permissionState = { onlyFans: true, localService: true, history: false };
+  const permissionState = { onlyFans: true, history: false };
   const chromeApi = {
     runtime: {
       id: 'synthetic-extension-id',
@@ -60,14 +60,13 @@ function consentHarness(activeModeAuthorization) {
       onRemoved: event(),
       async contains(query) {
         if (query.origins?.includes('https://onlyfans.com/*')) return permissionState.onlyFans;
-        if (query.origins?.includes('https://bridge.localhost:17871/*')) return permissionState.localService;
+        if (query.origins?.includes('http://bridge.localhost/*')) return true;
         if (query.permissions) return permissionState.history;
         return false;
       },
       async remove(query) {
         removedPermissions.push(structuredClone(query));
         permissionState.onlyFans = false;
-        permissionState.localService = false;
         permissionState.history = false;
         return true;
       },

@@ -41,7 +41,7 @@ function harness({ unregisterFails = false, ...options } = {}) {
   const registeredScripts = [];
   const onlyFansTabs = [{ id: 7, frozen: false }];
   const removedPermissions = [];
-  const permissionState = { onlyFans: false, localService: false, history: false };
+  const permissionState = { onlyFans: false, history: false };
   const counters = {
     starts: 0,
     suspends: 0,
@@ -76,14 +76,13 @@ function harness({ unregisterFails = false, ...options } = {}) {
       onRemoved: event(),
       async contains(query) {
         if (query.origins?.includes('https://onlyfans.com/*')) return permissionState.onlyFans;
-        if (query.origins?.includes('https://bridge.localhost:17871/*')) return permissionState.localService;
+        if (query.origins?.includes('http://bridge.localhost/*')) return true;
         if (query.permissions) return permissionState.history;
         return false;
       },
       async remove(query) {
         removedPermissions.push(structuredClone(query));
         permissionState.onlyFans = false;
-        permissionState.localService = false;
         permissionState.history = false;
         return true;
       },
@@ -240,9 +239,10 @@ test('preview can be enabled, paused, resumed, and fully deleted without a local
   assert.deepEqual(h.local, {});
   assert.deepEqual(h.session, {});
   assert.equal(h.permissionState.onlyFans, false);
+  assert.equal(await h.chromeApi.permissions.contains({ origins: ['http://bridge.localhost/*'] }), true);
   assert.equal(h.counters.deletes, 1);
   assert.equal(h.counters.bindingClears, 1);
-  assert.equal(h.removedPermissions.length, 1);
+  assert.deepEqual(h.removedPermissions, [{ permissions: ['webRequest'], origins: [ONLYFANS_ORIGIN_PATTERN] }]);
 });
 
 test('observer status messages receive a reply without accepting stale or foreign documents', async () => {
@@ -380,11 +380,11 @@ test('Full status reports when every OnlyFans tab is sleeping', async () => {
   assert.equal((await h.controller.status()).delivery.browser_tab_sleeping, false);
 });
 
-test('Full requires authenticated pairing without local HTTP host access', async () => {
+test('required bridge access does not replace authenticated pairing for Full', async () => {
   const h = harness();
   h.permissionState.onlyFans = true;
   await h.controller.setMode('full');
-  assert.equal(h.permissionState.localService, false);
+  assert.equal(await h.chromeApi.permissions.contains({ origins: ['http://bridge.localhost/*'] }), true);
   assert.equal((await h.controller.status()).phase, 'identity');
 });
 

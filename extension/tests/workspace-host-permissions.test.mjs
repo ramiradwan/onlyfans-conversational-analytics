@@ -26,7 +26,7 @@ test('a configured build names the hosted origin in no manifest value', async ()
     assert.deepEqual(manifest.externally_connectable, { matches: ['http://bridge.localhost:17871/*'] });
     assert.deepEqual(manifest.host_permissions, ['http://bridge.localhost/*']);
     assert.deepEqual(manifest.optional_host_permissions, ['https://onlyfans.com/*']);
-    assert.deepEqual(manifest.permissions, ['alarms', 'identity', 'scripting', 'storage', 'unlimitedStorage']);
+    assert.deepEqual(manifest.permissions, ['alarms', 'scripting', 'storage', 'unlimitedStorage']);
     assert.deepEqual(manifest.optional_permissions, ['webRequest']);
     assert.equal(raw.includes(new URL(hosted).host), false, 'no manifest value names the hosted origin');
     // The sign-in popup still validates its Brain-supplied URL against this origin.

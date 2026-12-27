@@ -7,7 +7,6 @@
   "minimum_chrome_version": "132",
   "permissions": [
     "alarms",
-    "identity",
     "scripting",
     "storage",
     "unlimitedStorage"

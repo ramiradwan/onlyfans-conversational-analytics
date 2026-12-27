@@ -93,7 +93,6 @@ export function createBrowserAuth({ chromeApi, hostedOrigin, now = Date.now, onR
     if (origin.protocol !== 'https:' || origin.origin !== hostedOrigin || origin.username || origin.password
       || ceremony.completion.mode !== 'extension-auth-flow'
       || ceremony.completion.return_uri !== `https://${chromeApi.runtime.id}.chromiumapp.org/${PATH}`
-      || chromeApi.identity?.getRedirectURL(PATH) !== ceremony.completion.return_uri
       || !ceremony.entry_url.startsWith(entryPrefix)
       || !TOKEN.test(entryReference)
       || !TOKEN.test(ceremony.attempt_id)) throw Error('authentication_unavailable');

@@ -36,7 +36,7 @@ function harness(t) {
   const local = {};
   const session = {};
   const registeredScripts = [];
-  const permissionState = { onlyFans: true, localService: true, history: true };
+  const permissionState = { onlyFans: true, history: true };
   const vaultRequests = [];
   t.mock.method(globalThis, 'fetch', async url => {
     if (String(url).includes('/api/v1/settings/creator-vault')) vaultRequests.push(String(url));
@@ -68,14 +68,13 @@ function harness(t) {
       onRemoved: event(),
       async contains(query) {
         if (query.origins?.includes('https://onlyfans.com/*')) return permissionState.onlyFans;
-        if (query.origins?.includes('https://bridge.localhost:17871/*')) return permissionState.localService;
+        if (query.origins?.includes('http://bridge.localhost/*')) return true;
         if (query.permissions?.includes('webRequest')) return permissionState.history;
         return false;
       },
       async remove(query) {
         if (query.permissions?.includes('webRequest')) permissionState.history = false;
         if (query.origins?.includes('https://onlyfans.com/*')) permissionState.onlyFans = false;
-        if (query.origins?.includes('https://bridge.localhost:17871/*')) permissionState.localService = false;
         return true;
       },
     },

@@ -61,7 +61,6 @@ const READ_ONLY_CAPABILITIES = Object.freeze([
 ]);
 const EXPECTED_PERMISSIONS = Object.freeze([
   'alarms',
-  'identity',
   'scripting',
   'storage',
   'unlimitedStorage',
