@@ -341,8 +341,10 @@ class Harness:
         changed_sender = replace(self.message("a7-message", "base"), sender_platform_user_id="other")
         assert self.frame(changed_sender, "commit_delta", "A07").disposition == "rejected"
         self._recover("a7", "A07")
-        self.frame(self.chat("base", fan="different"), "commit_delta", "A08"); self._recover("a8", "A08")
-        self.frame(self.chat("base", name="same-time-conflict", updated_at="2026-07-19T10:00:00+00:00"), "commit_delta", "A09"); self._recover("a9", "A09")
+        assert self.frame(self.chat("base", fan="different"), "commit_delta", "A08").disposition == "rejected"
+        self._recover("a8", "A08")
+        assert self.frame(self.chat("base", name="renamed"), "commit_delta", "A09").disposition == "accepted"
+        self._recover("a9", "A09")
         self.frame(self.message("orphan", "missing"), "commit_delta", "A10"); self._recover("a10", "A10")
         self.frame(ModelMessageDeleteCommand(self.new_id("event"), self.next_seq(), "a7-message", "wrong-chat"), "commit_delta", "A11"); self._recover("a11", "A11")
         self.frame(ModelMessageDeleteCommand(self.new_id("event"), self.next_seq(), "unknown-message", "base"), "commit_delta")
@@ -704,7 +706,7 @@ class BrainIngestionStateMachine(RuleBasedStateMachine):
 
     @rule(value=st.integers(min_value=0, max_value=1_000_000))
     def generated_snapshot_chat_conflicts(self, value: int) -> None:
-        """Generated commit-time identity and equal-version conflict coverage."""
+        """Generated commit-time platform identity conflict coverage."""
         key = self.harness.stream(f"generated-platform-{value}-{self.harness.counter}")
         snapshot = self.harness.new_id("generated-platform-snapshot")
         record = chat_record("base")
@@ -1000,14 +1002,62 @@ def test_snapshot_chat_rejects_conflicting_platform_identity() -> None:
     assert outcome.disposition == "rejected"
 
 
-def test_snapshot_chat_rejects_equal_timestamp_conflicting_content() -> None:
-    harness = Harness("snapshot-chat-version-conflict")
-    stream, snapshot = harness.stream("version"), harness.new_id("version")
-    record = chat_record("base", name="different-at-same-version")
-    harness.frame(ModelSnapshotBeginCommand(snapshot, 1, 1, 1, 0, 0), "begin_snapshot", key=stream)
+def test_delta_chat_keeps_stored_name_at_equal_activity_time() -> None:
+    harness = Harness("delta-chat-rename")
+    before = harness.adapter.observe_state(harness.key)
+    rename = harness.chat("base", name="renamed")
+    outcome = harness.frame(rename, "commit_delta", "A09")
+    assert outcome.disposition == "accepted"
+    assert outcome.committed_source_seq == rename.source_seq
+    assert outcome.canonical_revision is None
+    harness.reconstruct_repository()
+    assert harness.frame(rename, "commit_delta", "A01").disposition == "duplicate"
+    after = harness.adapter.observe_state(harness.key)
+    assert after.active_chats == before.active_chats
+    assert after.canonical_revision == before.canonical_revision
+
+    newer = harness.chat("base", name="renamed", updated_at="2026-07-19T11:00:00+00:00")
+    assert harness.frame(newer, "commit_delta", "D04").disposition == "accepted"
+    assert harness.adapter.observe_state(harness.key).active_chats["base"]["display_name"] == "renamed"
+
+
+@pytest.mark.parametrize(("stored", "incoming", "winner"), [
+    ("10:00:00Z", "10:00:00.000001Z", "incoming"),
+    ("10:00:00.000001Z", "10:00:00Z", "stored"),
+    ("11:00:00.000001+01:00", "10:00:00.000001Z", "stored"),
+])
+def test_snapshot_chat_orders_activity_by_instant(stored, incoming, winner) -> None:
+    harness = Harness("chat-activity")
+    initial = harness.chat("versioned", name="stored", updated_at=f"2026-07-19T{stored}")
+    harness.frame(initial, "commit_delta")
+    stream, sid = harness.stream("new"), harness.new_id("snapshot")
+    record = chat_record("versioned", name="incoming")
+    record["chat"]["updated_at"] = f"2026-07-19T{incoming}"
+    harness.frame(ModelSnapshotBeginCommand(sid, 0, 1, 1, 0, 0), "begin_snapshot", key=stream)
+    harness.frame(ModelSnapshotChunkCommand(sid, 0, "chat", [record]), "add_snapshot_chunk", key=stream)
+    outcome = harness.frame(ModelSnapshotCommitCommand(sid, 1), "commit_snapshot", key=stream)
+    assert outcome.disposition == "accepted"
+    assert (outcome.canonical_revision is not None) == (winner == "incoming")
+    assert harness.adapter.observe_state(stream).active_chats["versioned"]["display_name"] == winner
+
+
+def test_snapshot_chat_keeps_stored_name_on_reinstall_and_accepts_next_message() -> None:
+    harness = Harness("snapshot-chat-rename")
+    before = harness.adapter.observe_state(harness.key)
+    stream, snapshot = harness.stream("reinstalled"), harness.new_id("snapshot")
+    record = chat_record("base", name="renamed")
+    harness.frame(ModelSnapshotBeginCommand(snapshot, 0, 1, 1, 0, 0), "begin_snapshot", key=stream)
     harness.frame(ModelSnapshotChunkCommand(snapshot, 0, "chat", [record]), "add_snapshot_chunk", key=stream)
     outcome = harness.frame(ModelSnapshotCommitCommand(snapshot, 1), "commit_snapshot", key=stream)
-    assert outcome.disposition == "rejected"
+    assert outcome.disposition == "accepted"
+    assert outcome.snapshot_committed and outcome.committed_source_seq == 0
+    after = harness.adapter.observe_state(stream)
+    assert after.active_chats == before.active_chats
+    assert after.canonical_revision == before.canonical_revision
+
+    message = harness.message("next", "base", key=stream)
+    assert harness.frame(message, "commit_delta", key=stream).disposition == "accepted"
+    assert "next" in harness.adapter.observe_state(stream).active_messages
 
 
 def test_snapshot_rejects_duplicate_staged_identifiers_within_and_across_chunks() -> None:

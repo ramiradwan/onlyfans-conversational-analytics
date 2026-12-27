@@ -25,7 +25,7 @@ def _canonical_time(value: str | None) -> str | None:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.isoformat()
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,10 +391,6 @@ class PureBrainIngestionModel:
                 if (existing.platform_user_id is not None and chat.get("platform_user_id") is not None
                         and existing.platform_user_id != chat["platform_user_id"]):
                     return "chat platform identity conflicts with canonical identity"
-                if (existing.record_kind == "full" and chat["record_kind"] == "full"
-                        and existing.updated_at == _canonical_time(chat.get("updated_at"))
-                        and existing.content_fingerprint != _model_hash(chat)):
-                    return "chat version has conflicting content"
 
         for kind, _, records in upload.chunks.values():
             if kind != "message":
@@ -874,28 +870,7 @@ class PureBrainIngestionModel:
                 if (
                     existing.updated_at is not None
                     and cmd_updated_at is not None
-                    and existing.updated_at == cmd_updated_at
-                ):
-                    new_fp = _model_hash(cmd.chat_content_dict())
-                    if new_fp != existing.content_fingerprint:
-                        return ModelTransitionOutcome(
-                            disposition="rejected",
-                            committed_source_seq=checkpoint,
-                            code="invariant_failed",
-                            error_message="chat version has conflicting content",
-                        )
-                    self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
-                    self.checkpoints[key] = cmd.source_seq
-                    return ModelTransitionOutcome(
-                        disposition="accepted",
-                        committed_source_seq=cmd.source_seq,
-                        canonical_revision=None,
-                    )
-
-                if (
-                    existing.updated_at is not None
-                    and cmd_updated_at is not None
-                    and cmd_updated_at < existing.updated_at
+                    and cmd_updated_at <= existing.updated_at
                 ):
                     self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
                     self.checkpoints[key] = cmd.source_seq

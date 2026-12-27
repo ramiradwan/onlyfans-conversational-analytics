@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-27 (keep the saved chat name on activity time ties).
 - Amended: 2026-12-27 (remove browser text on durable confirmation and preserve restore gaps).
 - Amended: 2026-12-27 (keep the first saved wording when a message differs).
 - Amended: 2026-12-27 (repair individual conversations in the active reading).
@@ -45,7 +46,7 @@ Canonical Brain identities are `(creator_account_id, chat_id)` and `(creator_acc
 
 - Identical material is a no-op and allocates no new source transition.
 - A full chat replaces a placeholder; a placeholder never replaces a full chat.
-- For full chats, greater upstream `updated_at` wins; older material is a no-op; equal-version conflicting material and platform-identity conflicts are invariant failures.
+- For full chats, Brain rejects a different platform identity. It updates the stored name only when the upstream `updated_at` advances. This timestamp measures chat activity, so a different name at the same time does not establish a newer name. Brain accepts the delta or snapshot and keeps the saved name.
 - A message ID binds the chat, sender, sent time and direction. A change to any of these fields is an invariant failure. Different wording alone does not establish which version is newer. Brain keeps the first text it saved, accepts the delivery and records one `stored_version_kept` conflict for the message. The conflict contains hashes instead of either text. Observation metadata alone does not create a conflict.
 - Unknown deletes create tombstones. A repeated delete is a no-op unless it removes a live row, including a later creator import. Historical observations cannot revive tombstones.
 - Passive and signer origins never determine precedence.
@@ -77,7 +78,7 @@ canceled even if resumption is immediate.
 
 Agent advances an upstream continuation only after `commitPage` atomically stores normalized material transitions, sequenced evidence, the next opaque cursor, the durable job update, and outbox rows.
 
-An inventory page may establish membership using an already committed full chat when only its display name differs at the same upstream activity timestamp. Profile labels have no independent version in this contract. Agent retains the stored label inside the page transaction rather than submitting a conflicting metadata update. This applies only to inventory jobs and requires matching chat identity, platform identity, record kind and activity time, with no other differing fields. It neither rewrites existing entities nor allocates a chat transition. Membership evidence and message jobs still commit atomically. A greater upstream version can update the label normally. Ordinary chat deltas, tombstones, account/lease checks and Brain's strict equal-version chat conflict rule remain unchanged.
+An inventory page may establish membership using an already committed full chat when only its display name differs at the same upstream activity timestamp. Profile labels have no independent version in this contract. Agent retains the stored label inside the page transaction rather than submitting a conflicting metadata update. This applies only to inventory jobs and requires matching chat identity, platform identity, record kind and activity time, with no other differing fields. It neither rewrites existing entities nor allocates a chat transition. Membership evidence and message jobs still commit atomically. A greater upstream version can update the label normally. Outside inventory, Agent still rejects conflicting labels at the same activity time. Brain applies its own merge rule even when a new installation has no local chat to compare.
 
 Coverage uses typed `coverage.observed` changes for `generation.started`, `inventory.member`, `inventory.ended`, `conversation.history_started`, `conversation.head_reconciled`, and `generation.closed`. No event contains a digest or trusted completion flag.
 
