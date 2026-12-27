@@ -78,19 +78,33 @@ function snapshotChunk(value: unknown, path: string): asserts value is Chunk {
   });
 }
 
-const snapshotFrame = discriminatedBy('frame_kind', {
-  begin: object({
-    ...snapshotIdentity,
-    frame_kind: literal('begin'),
-    through_seq: integer(0),
-    chunk_count: integer(0),
-    record_counts: object({
-      chats: integer(0),
-      messages: integer(0),
-      coverage_evidence: integer(0),
-    }),
-    max_frame_bytes: literal(524_288),
+const beginShape = object({
+  ...snapshotIdentity,
+  frame_kind: literal('begin'),
+  through_seq: integer(0),
+  chunk_count: integer(0),
+  record_counts: object({
+    chats: integer(0),
+    messages: integer(0),
+    coverage_evidence: integer(0),
   }),
+  max_frame_bytes: literal(524_288),
+}, {
+  replaces_snapshot_id: uuid,
+  discard_coverage_through_seq: integer(0),
+});
+function snapshotBegin(value: unknown, path: string): asserts value is Validated<typeof beginShape> {
+  const begin = validated(beginShape, value, path);
+  if (begin.replaces_snapshot_id === begin.snapshot_id) {
+    throw new ProtocolValidationError(path, 'replacement requires a new snapshot ID');
+  }
+  const cutoff = begin.discard_coverage_through_seq;
+  if (cutoff !== undefined && (cutoff < begin.through_seq || begin.record_counts.coverage_evidence !== 0)) {
+    throw new ProtocolValidationError(path, 'invalid coverage cutoff for repair');
+  }
+}
+const snapshotFrame = discriminatedBy('frame_kind', {
+  begin: snapshotBegin,
   chunk: snapshotChunk,
   commit: object({
     ...snapshotIdentity,
@@ -189,7 +203,7 @@ export const brainPayloads = {
     snapshot: object({
       include_chats: literal(true),
       include_messages: literal(true),
-      include_coverage_evidence: literal(true),
+      include_coverage_evidence: literal(false),
       max_frame_bytes: literal(524_288),
       max_records_per_chunk: literal(100),
     }),

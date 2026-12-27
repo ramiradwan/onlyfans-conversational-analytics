@@ -1,5 +1,6 @@
 import type {
   CaptureStateReportRequest, CaptureStateReportResponse, HistoryCheckBeginRequest, HistoryCheckBeginResponse,
+  IngestSnapshotPayload,
   AgentConfigDocumentResponse,
   AgentConfigGetRequest,
   AgentToBrainMessage,
@@ -143,19 +144,34 @@ const snapshotChunk: Validator = (value, path) => {
     }
   });
 };
-const ingestSnapshot = discriminatedBy('frame_kind', {
-  begin: object({
-    ...snapshotIdentity,
-    frame_kind: literal('begin'),
-    through_seq: integer(0),
-    chunk_count: integer(0),
-    record_counts: object({
-      chats: integer(0),
-      messages: integer(0),
-      coverage_evidence: integer(0),
-    }),
-    max_frame_bytes: literal(524288),
+const beginShape = object({
+  ...snapshotIdentity,
+  frame_kind: literal('begin'),
+  through_seq: integer(0),
+  chunk_count: integer(0),
+  record_counts: object({
+    chats: integer(0),
+    messages: integer(0),
+    coverage_evidence: integer(0),
   }),
+  max_frame_bytes: literal(524288),
+}, {
+  replaces_snapshot_id: uuid,
+  discard_coverage_through_seq: integer(0),
+});
+const snapshotBegin: Validator = (value, path) => {
+  beginShape(value, path);
+  const begin = value as Extract<IngestSnapshotPayload, { frame_kind: 'begin' }>;
+  if (begin.replaces_snapshot_id === begin.snapshot_id) {
+    throw new ProtocolValidationError(path, 'replacement requires a new snapshot ID');
+  }
+  const cutoff = begin.discard_coverage_through_seq;
+  if (cutoff !== undefined && (cutoff < begin.through_seq || begin.record_counts.coverage_evidence !== 0)) {
+    throw new ProtocolValidationError(path, 'invalid coverage cutoff for repair');
+  }
+};
+const ingestSnapshot = discriminatedBy('frame_kind', {
+  begin: snapshotBegin,
   chunk: snapshotChunk,
   commit: object({
     ...snapshotIdentity,
@@ -175,6 +191,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     capabilities: array(agentCapability, 1),
     extension_version: nonEmptyString,
     agent_stream_id: uuid,
+    delivery_contract: literal('confirmed-baseline-v1'),
     last_acknowledged_source_seq: integer(0),
     applied_config_revision: nullable(string),
   }),
@@ -236,7 +253,7 @@ const messagePayloadValidators: Record<string, Validator> = {
     snapshot: object({
       include_chats: literal(true),
       include_messages: literal(true),
-      include_coverage_evidence: literal(true),
+      include_coverage_evidence: literal(false),
       max_records_per_chunk: literal(100),
       max_frame_bytes: literal(524288),
     }),

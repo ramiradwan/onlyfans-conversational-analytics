@@ -1701,7 +1701,7 @@ NO_INPUT = {
     'command_transitions', 'commands', 'committed_snapshots', 'config_documents',
     'config_installations', 'config_required', 'coverage_generations', 'coverage_members',
     'derived_deletion_acknowledgements', 'derived_deletion_work', 'entity_conflicts',
-    'history_settings', 'inbox_coverage_counts', 'ingest_checkpoints', 'ingest_streams', 'knowledge_retired_intents',
+    'history_settings', 'inbox_coverage_counts', 'ingest_checkpoints', 'ingest_recovery', 'ingest_streams', 'knowledge_retired_intents',
     'knowledge_retirement_epochs', 'launcher_bootstrap_consumptions', 'launcher_session_handoffs',
     'live_ingest_state', 'managed_deletion_operations', 'message_catchup', 'message_check_chats',
     'message_observations',

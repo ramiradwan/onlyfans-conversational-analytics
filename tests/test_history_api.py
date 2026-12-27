@@ -170,7 +170,7 @@ def agent_hello(ticket: str) -> dict:
             "capabilities": ["capture.chats", "capture.messages", "history.sync"],
             "extension_version": "2.0.0-test",
             "agent_stream_id": str(STREAM_ID),
-            "last_acknowledged_source_seq": 0,
+            "delivery_contract": "confirmed-baseline-v1", "last_acknowledged_source_seq": 0,
             "applied_config_revision": None,
         },
     }

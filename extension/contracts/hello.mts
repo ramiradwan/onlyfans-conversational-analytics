@@ -1,4 +1,5 @@
 export const AGENT_HELLO = 'agent.hello';
+const DELIVERY_CONTRACT = 'confirmed-baseline-v1';
 
 interface HelloFields<Text, Capabilities, Sequence, Revision> {
   authTicket: Text;
@@ -14,8 +15,8 @@ interface HelloFields<Text, Capabilities, Sequence, Revision> {
 }
 
 // Use the same keys and order for outbound values and the parser's required fields.
-function payload<Text, Capabilities, Sequence, Revision>(
-  fields: HelloFields<Text, Capabilities, Sequence, Revision>,
+function payload<Text, Capabilities, Sequence, Revision, Contract>(
+  fields: HelloFields<Text, Capabilities, Sequence, Revision>, deliveryContract: Contract,
 ) {
   return {
     auth_ticket: fields.authTicket,
@@ -24,6 +25,7 @@ function payload<Text, Capabilities, Sequence, Revision>(
     capabilities: fields.capabilities,
     extension_version: fields.extensionVersion,
     agent_stream_id: fields.identity.agentStreamId,
+    delivery_contract: deliveryContract,
     last_acknowledged_source_seq: fields.identity.lastAcknowledgedSourceSeq,
     applied_config_revision: fields.identity.appliedConfigRevision,
   };
@@ -47,7 +49,7 @@ export function agentHelloMessage<Capability extends string>(
     type: AGENT_HELLO,
     protocol_version: '2',
     message_id: input.messageId,
-    payload: payload(input),
+    payload: payload(input, DELIVERY_CONTRACT),
   } as const;
 }
 
@@ -67,7 +69,7 @@ export function defineAgentHello<Capability extends string>(allowed: readonly Ca
         lastAcknowledgedSourceSeq: check.integer(0),
         appliedConfigRevision: check.nullable(check.string),
       },
-    });
+    }, check.literal(DELIVERY_CONTRACT));
   }
 
   return Object.freeze({ message, requiredFields });

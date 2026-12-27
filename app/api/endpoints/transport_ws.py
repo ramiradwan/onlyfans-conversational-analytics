@@ -280,7 +280,7 @@ async def _require_snapshot(websocket, lease, reason, checkpoint, pending_snapsh
             "snapshot": {
                 "include_chats": True,
                 "include_messages": True,
-                "include_coverage_evidence": True,
+                "include_coverage_evidence": False,
                 "max_records_per_chunk": 100,
                 "max_frame_bytes": MAX_SNAPSHOT_FRAME_BYTES,
             },
@@ -336,6 +336,8 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
             if (live and refused is None and isinstance(error, InvariantViolation)
                     and message.payload.change.type == "coverage.observed"):
                 lease.refused_coverage_seq = message.payload.source_seq
+                transport_manager.schedule_projection(lease.creator_account_id)
+                await _schedule_analytics_rebuild(lease.creator_account_id, lease.principal_id)
                 state = await transport_manager.resume_state_for(lease)
                 if state is None:
                     return False
@@ -518,11 +520,15 @@ async def _agent_socket(websocket: WebSocket, *, authenticate=None) -> None:
             config_auth_ticket=config_auth_ticket,
             applied_config_revision=hello.payload.applied_config_revision,
             capabilities=hello.payload.capabilities,
+            acknowledged_source_seq=hello.payload.last_acknowledged_source_seq,
         )
         state = await transport_manager.resume_state_for(lease)
         if state is None:
             return
         checkpoint, pending_snapshot = state
+        if hello.payload.last_acknowledged_source_seq > (checkpoint or 0):
+            transport_manager.schedule_projection(account_id)
+            await _schedule_analytics_rebuild(account_id, principal_id)
         resume_action = (
             "resume"
             if checkpoint is not None
