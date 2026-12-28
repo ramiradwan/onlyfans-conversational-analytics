@@ -463,20 +463,62 @@ def remove_generations(db, now):
         db.execute(sql)
 
 
-def remove_left_versions(database):
-    """Remove some of the versions that ``remove_generations`` has left. Return whether there were any."""
-    minute = "creator_account_id,conversation_ref,minute,valid_from"
-    with database.read() as db:
-        if db.execute("SELECT 1 FROM analysis_publications LIMIT 1").fetchone():
+# Clear one family per transaction. Lookup and mentions can go first because
+# no publication can see them. Include their empty trees again when clearing
+# messages so SQLite never needs a foreign key action per message.
+_VERSION_FAMILIES = (
+    ("analysis_lookup",), ("analysis_mentions", "analysis_concepts"),
+    ("analysis_lookup", "analysis_mentions", "analysis_messages"),
+    ("analysis_metrics",), ("analysis_relationships",), ("analysis_ranks",), ("analysis_minutes",),
+)
+
+
+def _version_schema(db):
+    """Only the reviewed version tables, their indexes and triggers can be recreated."""
+    names = json.dumps([table for family in _VERSION_FAMILIES for table in family])
+    definitions = [tuple(row) for row in db.execute("""
+        SELECT type,name,tbl_name,sql FROM main.sqlite_schema
+        WHERE tbl_name IN (SELECT value FROM json_each(?)) AND sql IS NOT NULL
+        ORDER BY type='table' DESC,rowid""", (names,))]
+    # A new column, index or trigger requires reviewing what a whole-tree clear would discard.
+    if sha256(json.dumps(sorted(definitions)).encode()).hexdigest() != (
+            "e2968341df4a27954937945789fc43af9d43995ded68ee96bb50f771bf70932a"):
+        raise ValueError("analysis_version_schema_changed")
+    if db.execute("""SELECT 1 FROM main.sqlite_schema s,pragma_foreign_key_list(s.name,'main') f
+        WHERE s.type='table' AND s.name NOT IN (SELECT value FROM json_each(?1))
+        AND f."table" COLLATE NOCASE IN (SELECT value FROM json_each(?1)) LIMIT 1""", (names,)).fetchone():
+        raise ValueError("analysis_versions_referenced")
+    return definitions
+
+
+def remove_left_versions(database, *, stopped=None):
+    """Clear one obsolete family, leaving the rest of the analytics file in place."""
+    with database.transaction() as db:
+        # A writer may have started building again since the last pass.
+        if db.execute("""SELECT 1 FROM main.projection_generations
+                UNION ALL SELECT 1 FROM main.analysis_publications LIMIT 1""").fetchone():
             return False
-        table, key, limit = next((left for left in (
-            ("messages", "row_id", 200), ("metrics", "row_id", 200), ("relationships", "row_id", 2_000), ("ranks", "row_id", 2_000),
-            ("minutes", minute, 2_000)) if db.execute(f"SELECT 1 FROM analysis_{left[0]} LIMIT 1").fetchone()), (None, None, None))
-    if table is not None:
-        with database.transaction() as db:
-            db.execute(f"DELETE FROM analysis_{table} WHERE ({key}) IN (SELECT {key} FROM analysis_{table} ORDER BY {key} LIMIT ?)",
-                       (limit,))
-    return table is not None
+        for family in _VERSION_FAMILIES:
+            if not any(db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() for table in family):
+                continue
+            definitions = _version_schema(db)
+            # A tree clear is one SQLite instruction. Check for shutdown between trees.
+            indexes = [name for kind, name, table, _ in definitions if kind == "index" and table in family]
+            for kind, names in (("INDEX", indexes), ("TABLE", family)):
+                for name in names:
+                    if stopped is not None and stopped.is_set():
+                        raise InterruptedError
+                    db.execute(f"DROP {kind} main.{name}")
+            for _, _, table, sql in definitions:
+                if table in family:
+                    db.execute(sql)
+            if stopped is not None and stopped.is_set():
+                raise InterruptedError
+            # Dropping the trees skips the per-row content triggers. Record the change once.
+            if db.execute("UPDATE main.generation_content_epoch SET value=value+1 WHERE singleton=1").rowcount != 1:
+                raise ValueError("analysis_content_epoch_missing")
+            return True
+        return False
 
 
 def write_versions(writer, conversations, plan, check, stats):

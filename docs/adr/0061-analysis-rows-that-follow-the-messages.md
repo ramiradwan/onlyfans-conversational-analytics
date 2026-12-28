@@ -4,6 +4,7 @@
 - Date: 2026-12-24
 - Amended: 2026-12-25 (the Summary reads the rows).
 - Amended: 2026-12-27 (Summary during cleanup).
+- Amended: 2026-12-28 (retire unused generation data by family).
 - Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), section "Analytics projection activation", once the last step below is done
 
 ## Decision
@@ -45,7 +46,7 @@ The code opens each file on its own connection instead of attaching one to the o
 
 ### 2026-12-25 The Summary reads the rows
 
-While `MESSAGE_ANALYSIS_ENABLED` is on, the rows answer the Summary and the saved data. When they refuse, nothing else answers in their place. No generation is built. Those of an earlier run are retired when the analytics file opens, and their records leave in small transactions. Questions are refused until they read the rows as well. The findings report and the subjects of a fan never used a generation and stay as they are. While the setting is off, generations answer as before.
+While `MESSAGE_ANALYSIS_ENABLED` is on, the rows answer the Summary and the saved data. When they refuse, nothing else answers in their place. No generation is built. Those of an earlier run are retired when the analytics file opens, and their records leave one family at a time. Questions are refused until they read the rows as well. The findings report and the subjects of a fan never used a generation and stay as they are. While the setting is off, generations answer as before.
 
 An answer is put together from one state of the messages. After that the removal barrier of the account is read again, and an answer that a removal has overtaken is made again. A reader waits at most one second for rows that are behind.
 
@@ -63,3 +64,11 @@ The active reader determines which check applies. A follower can still be removi
 
 - [ADR 0009](0009-local-first-topology-and-persistence.md), [ADR 0019](0019-encrypted-local-persistence.md), [ADR 0020](0020-projection-store-topology-and-activation.md)
 - `app/analytics/message_analysis/`, `app/analytics/sql/0053_message_analysis.sql`, `app/persistence/sql/0040_canonical_revision_marks.sql`
+
+### 2026-12-28 Retiring unused generation data
+
+After the last generation is retired, no publication can use its version tables. The follower checks this again inside each write transaction. It clears one family of tables and restores its exact definitions, including indexes and triggers, before committing. An unexpected definition or an outside foreign key stops the clear. The store keeps its identity, findings and per-message rows.
+
+Clearing whole trees avoids rewriting the same index pages for each group of messages. A large tree can still hold the writer longer than a small batch. The follower checks for shutdown between trees and resumes from the remaining tables. If generations are enabled again, a new publication still discards that account’s remaining versions before writing its own.
+
+A tree clear skips row triggers. Each transaction that clears a family therefore advances the [generation content epoch](0036-validated-generation-receipts.md) once. A rollback restores the old data, schema and epoch together.
