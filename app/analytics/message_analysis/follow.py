@@ -148,18 +148,20 @@ class MessageAnalysisWorker:
     def _analyze(self, source, work: Work, places: Iterable[int]) -> dict[int, Outcome]:
         """What these row numbers should have now."""
         outcomes: dict[int, Outcome] = dict.fromkeys(places)
-        found = read_messages(source, work.head.account, outcomes)
+        account, cut = work.head.account, work.cut
         errors: list[str] = []
-        for place, message in found.items():
-            if message["at"] > work.cut:
-                waiting = Missing(digest(conversation_ref(work.head.account, message["chat_id"])), message["at"], False)
-                outcomes[place] = waiting
-                if self._may_analyze(work):
-                    try:
-                        outcomes[place] = self._analyzer(work.head.account, message)
-                    except Exception as error:
-                        errors.append(type(error).__name__)
-                        outcomes[place] = waiting._replace(failed=True)
+        for place, message in read_messages(source, account, outcomes).items():
+            if message["at"] <= cut:
+                continue
+            failed = False
+            if self._may_analyze(work):
+                try:
+                    outcomes[place] = self._analyzer(account, message)
+                    continue
+                except Exception as error:
+                    errors.append(type(error).__name__)
+                    failed = True
+            outcomes[place] = Missing(digest(conversation_ref(account, message["chat_id"])), message["at"], failed)
         if errors:
             logger.warning("message_analysis_failed count=%d error=%s", len(errors), errors[-1])
         return outcomes

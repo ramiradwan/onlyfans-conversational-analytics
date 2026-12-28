@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 import json
 import logging
+from math import inf
 from typing import Any
 
 from app.analytics.message_analysis.position import Group, Outcome, Work, places_of
@@ -48,11 +49,13 @@ def _repaired(work: Work, count: int) -> dict[str, Any]:
 
 def _check_rows(source, db, work: Work, analyzer_no: int, analyze) -> Group:
     after = work.position["checked"]
-    places = set(places_of(source, """SELECT rowid FROM account_messages WHERE rowid>? AND +creator_account_id=? AND is_deleted=0
-        ORDER BY rowid LIMIT ?""", after, work.head.account, MESSAGES))
-    places.update(places_of(db, "SELECT place FROM message_analysis WHERE place>? AND +account_no=? ORDER BY place LIMIT ?",
-                            after, work.account_no, MESSAGES))
-    page = sorted(places)[:MESSAGES]
+    messages = places_of(source, """SELECT rowid FROM account_messages WHERE rowid>? AND +creator_account_id=? AND is_deleted=0
+        ORDER BY rowid LIMIT ?""", after, work.head.account, MESSAGES)
+    # A full page cannot include any later row. Don't scan ahead for one when messages have no analysis.
+    through = messages[-1] if len(messages) == MESSAGES else inf
+    places = places_of(db, """SELECT place FROM message_analysis WHERE place>? AND place<=? AND +account_no=?
+        ORDER BY place LIMIT ?""", after, through, work.account_no, MESSAGES)
+    page = sorted(set(messages).union(places))[:MESSAGES]
     stored = read_rows(db, page)
     missing = set(places_of(db, "SELECT place FROM message_analysis_missing WHERE place IN (SELECT value FROM json_each(?))",
                             json.dumps(page)))

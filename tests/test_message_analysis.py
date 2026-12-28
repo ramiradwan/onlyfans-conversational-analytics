@@ -16,7 +16,7 @@ import sys
 from threading import Event, current_thread
 from time import monotonic, sleep
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -393,9 +393,11 @@ def test_a_failed_message_lowers_the_coverage_until_it_leaves_and_is_tried_again
     old, new = (world.add_message(first, chat, sent, text="unlucky")
                 for sent in (world.now - timedelta(days=90) + timedelta(minutes=30), world.now))
     world.add_message(first, chat, world.now)
-    world.follow()
-    # Once when it came and once in the first round of this worker.
+    # Only failed messages need a missing entry. Each fails on arrival and again in the first retry.
+    with patch.object(follow, "Missing", wraps=follow.Missing) as missing:
+        world.follow()
     assert Counter(analyzer.tried) == {old: 2, new: 2}
+    assert missing.call_count == len(analyzer.tried)
     failed = "SELECT count(*) FROM message_analysis_missing WHERE failed"
     assert value(world, failed) == 2
     with world.read(first) as values:
@@ -706,6 +708,39 @@ def test_an_account_without_rows_costs_one_look(world, monkeypatch):
     for database in (world.messages, world.rows):
         monkeypatch.setattr(database, "read_snapshot", watched(database))
     assert message_analysis_follows(world.rows, world.messages, "first", inf) and looks == [world.rows]
+
+
+def test_daily_check_does_not_read_past_a_full_page_but_reaches_orphan_rows(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    account = world.accounts[0]
+    monkeypatch.setattr(check, "MESSAGES", 2)
+    with world.opened():
+        chat = world.add_chat(account)
+        for _ in range(2):
+            world.add_message(account, chat, world.now, kind="non_message_event")
+        world.add_message(account, chat, world.now)
+        world.follow()
+        before = stored_rows(world, account)
+        (last, row), = before.items()
+        with world.rows.transaction() as db:
+            owner, version = db.execute("SELECT account_no,analyzer_no FROM message_analysis").fetchone()
+            follow.put(db, owner, version, last + 1, row)
+
+        seen, select = [], check.places_of
+
+        def read(*args):
+            page = select(*args)
+            seen.extend(page)
+            return page
+
+        world.now += timedelta(days=1)
+        monkeypatch.setattr(check, "places_of", read)
+        world.follow()
+        # The last message occurs once in each file. The orphan occurs only in the analysis file.
+        assert seen.count(last) == 2 and seen.count(last + 1) == 1
+        assert stored_rows(world, account) == before
+        assert value(world, "SELECT repairs FROM message_analysis_accounts") == 1
+        check_equal(world)
 
 
 @pytest.mark.parametrize("change", [
