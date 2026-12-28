@@ -119,6 +119,31 @@ def test_an_answer_holds_no_message_that_was_removed_while_it_was_made(world, be
         world.follow()
 
 
+def test_summary_uses_day_totals_when_the_window_contains_every_counted_message(tmp_path, between):
+    world = World(tmp_path, ("first", "second"), unlucky=UNLUCKY)
+    first, second = world.accounts
+    start, end = world.now - timedelta(days=4, hours=19), world.now - timedelta(hours=3)
+    middle = start + (end - start) / 2
+    with world.opened():
+        chat, other = world.add_chat(first), world.add_chat(first)
+        world.add_message(second, world.add_chat(second), middle, text="Thanks #travel @other")
+        for at in (start - timedelta(hours=1), middle, end + timedelta(hours=1)):
+            world.add_message(first, chat, at, text="Hello" + UNLUCKY)
+        for at, inbound in ((start, True), (start, False), (start, True), (middle, False), (end, True), (end, False)):
+            world.add_message(first, chat, at, inbound=inbound, text="Hello #work @one @one")
+        world.add_message(first, other, end, text="Thanks #travel")
+        world.follow()
+        projection, failed = published(world, first)
+        assert len(failed) == 3
+        with world.read(first) as values:
+            for low, high in ((None, None), (start, end), (start, middle), (middle, end), (end, end)):
+                given, statements = between(lambda: summary(values, low, high))
+                wrong = list(differences(given, expected_summary(projection, failed, low, high)))
+                assert not wrong, wrong[:3]
+                if low in (None, start) and high in (None, end):
+                    assert not any("previous_inbound" in statement for statement in statements)
+
+
 def test_what_is_told_of_a_counted_period_stays_the_same_while_older_messages_are_counted(world, monkeypatch):
     monkeypatch.setattr(follow, "ANALYZED", 6)
     world.analyzer.unlucky = UNLUCKY
