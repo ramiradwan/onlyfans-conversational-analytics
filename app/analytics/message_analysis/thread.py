@@ -221,7 +221,7 @@ class MessageAnalysisFollower:
             try:
                 group = worker.step() if self.enabled else worker.leave()
                 if group is None and left:
-                    left = remove_left_versions(file)
+                    left = remove_left_versions(file, stopped=self._stopped)
                     groups += left
             except Exception as error:
                 if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:

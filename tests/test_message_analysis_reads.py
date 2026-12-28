@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
-from threading import current_thread
+from threading import Event, current_thread
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -15,10 +15,12 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.analytics import runtime as analytics_runtime
+from app.analytics.graph_analysis_versions import remove_left_versions
 from app.analytics.message_analysis import follow, thread as thread_module
 from app.analytics.message_analysis.read import NEVER, MessageAnalysisUnavailable
 from app.analytics.message_analysis.position import RESULT_RETENTION
 from app.analytics.message_analysis.rows import DAY_US, MILLION, microseconds, moment
+from app.analytics.opaque_refs import account_ref
 from app.analytics.pipeline import AnalyticsPipeline
 from app.api import activation
 from app.api.dependencies import get_authenticated_account_session
@@ -39,6 +41,7 @@ from tests.wait_support import TEST_WAIT_SECONDS
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 
 VERSIONS = "messages", "metrics", "relationships", "ranks", "minutes"
+RETIREMENT_STEPS = ("lookup", "mentions", *VERSIONS)
 
 
 @pytest.fixture(scope="module")
@@ -365,31 +368,144 @@ def test_no_way_in_builds_a_generation_while_the_rows_answer(world, runtime, mon
 
 
 def left(world) -> int:
-    return sum(value(world, f"SELECT count(*) FROM analysis_{table}") for table in VERSIONS)
+    with world.rows.read() as db:
+        return sum(db.execute(f"SELECT count(*) FROM analysis_{table}").fetchone()[0] for table in RETIREMENT_STEPS)
 
 
-def test_the_generations_leave_when_the_rows_take_over(world, runtime, client):  # noqa: F811
-    """They go at once, and their versions in small groups. What is still there then isn't part of a later generation."""
-    def schema():
+def version_schema(world):
+    with world.rows.read() as db:
+        return sorted(tuple(row) for row in db.execute("SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL"))
+
+
+def leave_versions(world, runtime):
+    # At least one conversation also has separately stored minute buckets.
+    world.fill(world.accounts[0], 65, 1, days=1)
+    world.follow()
+    for account in world.accounts:
+        composed(runtime, False).pipeline.project_account(account.name)
+    analytics_runtime.reset_analytics_runtimes()
+    composed(runtime, True)
+    analytics_runtime.reset_analytics_runtimes()
+
+
+def test_version_cleanup_releases_a_whole_family_and_resumes_after_shutdown(world, runtime, monkeypatch):  # noqa: F811
+    leave_versions(world, runtime)
+    tables, before = version_schema(world), left(world)
+    epoch = "SELECT value FROM generation_content_epoch WHERE singleton=1"
+    start = value(world, epoch)
+    stopped = Event()
+
+    class StopAfterDrop(database_module._TrackedConnection):
+        def execute(self, sql, parameters=(), /):
+            result = super().execute(sql, parameters)
+            if sql.startswith("DROP TABLE"):
+                stopped.set()
+            return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(database_module, "_TrackedConnection", StopAfterDrop)
+        with pytest.raises(InterruptedError):
+            remove_left_versions(world.rows.ending_with(stopped), stopped=stopped)
+    assert left(world) == before and version_schema(world) == tables and value(world, epoch) == start
+
+    # A new worker finds the next family from the database, without a separate progress record.
+    for index, family in enumerate(RETIREMENT_STEPS, 1):
+        assert value(world, f"SELECT count(*) FROM analysis_{family}")
+        assert remove_left_versions(world.rows)
+        assert not value(world, f"SELECT count(*) FROM analysis_{family}")
+        assert version_schema(world) == tables and value(world, epoch) == start + index
         with world.rows.read() as db:
-            return sorted(tuple(row) for row in db.execute("SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL"))
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    assert not remove_left_versions(world.rows)
+    # A worker with nothing to retire must succeed while a different writer holds the file.
+    with world.rows.transaction():
+        assert not remove_left_versions(world.rows.ending_with(Event(), busy_timeout_ms=0))
+    for table in ("lookup", "mentions", "concepts"):
+        assert not value(world, f"SELECT count(*) FROM analysis_{table}")
+    check_equal(world)
 
+
+def test_version_cleanup_keeps_new_dependencies_and_untouched_rules(world, runtime):  # noqa: F811
+    leave_versions(world, runtime)
+    before = left(world)
+    with world.rows.transaction() as db:
+        db.execute("""CREATE TABLE dependent(fact INTEGER REFERENCES analysis_messages(row_id) ON DELETE CASCADE)""")
+        db.execute("INSERT INTO dependent SELECT row_id FROM analysis_messages LIMIT 1")
+    with pytest.raises(ValueError, match="analysis_versions_referenced"):
+        remove_left_versions(world.rows)
+    assert left(world) == before and value(world, "SELECT count(*) FROM dependent") == 1
+    with world.rows.transaction() as db:
+        db.execute("DROP TABLE dependent")
+        db.execute("CREATE TRIGGER new_rule AFTER DELETE ON analysis_lookup BEGIN SELECT 1; END")
+    with pytest.raises(ValueError, match="analysis_version_schema_changed"):
+        remove_left_versions(world.rows)
+    assert left(world) == before
+
+
+# Switch back after each change in message dependencies, and after the last family.
+@pytest.mark.parametrize("families", [1, 2, 3, len(RETIREMENT_STEPS)])
+def test_switch_back_between_version_families(world, runtime, families):  # noqa: F811
+    from app.analytics.graph_analysis_facts import binary
+    from app.analytics.opaque_refs import message_ref
+
+    leave_versions(world, runtime)
+    first, second = world.accounts
+    # Delete a recent message that actually contributed to the retired generation.
+    with world.messages.read() as db:
+        message, chat = db.execute("""SELECT message_id,chat_id FROM account_messages
+            WHERE creator_account_id=? AND is_deleted=0 ORDER BY sent_at DESC LIMIT 1""", (first.name,)).fetchone()
+    removed = binary(message_ref(first.name, chat, message))
+    assert value(world, """SELECT count(*) FROM analysis_messages
+        WHERE creator_account_id=? AND message_ref=? AND valid_to IS NULL""", account_ref(first.name), removed) == 1
+    for _ in range(families):
+        assert remove_left_versions(world.rows)
+    world.retention.delete_message(first.name, message)
+    off = composed(runtime, False)
+    for account in (first, second):
+        off.pipeline.project_account(account.name)
+        assert not remove_left_versions(world.rows)
+        assert not [table for table in VERSIONS if value(world, f"""SELECT count(*) FROM analysis_{table} v
+            JOIN analysis_publications p USING (creator_account_id) WHERE v.valid_from<p.seq""")]
+        projection, _ = published(world, account)
+        assert projection.creator_metrics.message_count == value(world, """SELECT count(*) FROM selected_analysis_messages
+            WHERE creator_account_id=?""", account_ref(account.name))
+        with world.rows.read() as db:
+            rebuilt = {row[0] for row in db.execute("""SELECT message_ref FROM selected_analysis_messages
+                WHERE creator_account_id=?""", (account_ref(account.name),))}
+        assert removed not in rebuilt
+        assert rebuilt == {binary(item.message_ref) for item in projection.message_enrichments}
+
+
+def test_the_generations_leave_when_the_rows_take_over(world, runtime, client, monkeypatch):  # noqa: F811
+    """They go at once, and their versions by family. What is still there then isn't part of a later generation."""
     first, generations = world.accounts[0], "SELECT count(*) FROM projection_generations"
     message = world.pick(first)
     for account in world.accounts:
         composed(runtime, False).pipeline.project_account(account.name)
-    before, tables = left(world), schema()
+    before, tables = left(world), version_schema(world)
     assert full(client)[0] == 200 and value(world, generations) == 2 and before > 200
     analytics_runtime.reset_analytics_runtimes()
 
     composed(runtime, True)
-    assert value(world, generations) == 0 and left(world) == before and schema() == tables
+    assert value(world, generations) == 0 and left(world) == before and version_schema(world) == tables
     analytics_runtime.reset_analytics_runtimes()
 
     # The setting is taken back before the versions are gone.
     world.retention.delete_message("first", message["message_id"])
     off = composed(runtime, False)
-    off.pipeline.project_account("first")
+    snapshot = world.rows.read_snapshot
+
+    @contextmanager
+    def publish_after_read():
+        with snapshot() as db:
+            yield db
+        off.pipeline.project_account("first")
+
+    # The new publication arrives after the worker sees leftovers but before it gets the writer.
+    with monkeypatch.context() as race:
+        race.setattr(world.rows, "read_snapshot", publish_after_read)
+        assert not remove_left_versions(world.rows)
+    assert value(world, generations) == 1
     assert not [table for table in VERSIONS if value(world, f"""SELECT count(*) FROM analysis_{table} v
         JOIN analysis_publications p USING (creator_account_id) WHERE v.valid_from<p.seq""")]
     status, answer = full(client)
@@ -406,7 +522,7 @@ def test_the_generations_leave_when_the_rows_take_over(world, runtime, client): 
         assert full(client)[0] == 200
     finally:
         assert rows.close(20)
-    assert schema() == tables
+    assert version_schema(world) == tables
     check_equal(world)
 
 
