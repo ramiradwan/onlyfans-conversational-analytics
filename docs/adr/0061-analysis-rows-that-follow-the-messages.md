@@ -5,6 +5,7 @@
 - Amended: 2026-12-25 (the Summary reads the rows).
 - Amended: 2026-12-27 (Summary during cleanup).
 - Amended: 2026-12-28 (retire unused generation data by family).
+- Amended: 2026-12-28 (read bounded questions from the rows).
 - Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), section "Analytics projection activation", once the last step below is done
 
 ## Decision
@@ -46,7 +47,7 @@ The code opens each file on its own connection instead of attaching one to the o
 
 ### 2026-12-25 The Summary reads the rows
 
-While `MESSAGE_ANALYSIS_ENABLED` is on, the rows answer the Summary and the saved data. When they refuse, nothing else answers in their place. No generation is built. Those of an earlier run are retired when the analytics file opens, and their records leave one family at a time. Questions are refused until they read the rows as well. The findings report and the subjects of a fan never used a generation and stay as they are. While the setting is off, generations answer as before.
+While `MESSAGE_ANALYSIS_ENABLED` is on, the rows answer the Summary and the saved data. When they refuse, nothing else answers in their place. No generation is built. Those of an earlier run are retired when the analytics file opens, and their records leave one family at a time. The findings report and the subjects of a fan never used a generation and stay as they are. While the setting is off, generations answer as before.
 
 An answer is put together from one state of the messages. After that the removal barrier of the account is read again, and an answer that a removal has overtaken is made again. A reader waits at most one second for rows that are behind.
 
@@ -59,6 +60,12 @@ The follower counts from the newest message on, so a period can be answered as s
 Only the Summary and its change marker may use the rows before cleanup finishes. A removal that is still committing holds the answer, since both snapshots can still show the previous revision. Once the removal commits, matching the epoch, revision and mark proves that the rows include it. The closing check still rejects an answer overtaken by a removal.
 
 The active reader determines which check applies. A follower can still be removing old rows while generations answer. In that case the Summary waits for cleanup as before.
+
+### 2026-12-28 Bounded questions
+
+When the rows answer, both enabled questions use their time and conversation indexes to locate chats, including chats whose messages all failed analysis. The canonical snapshot supplies facts the rows do not store, including the sender match, event kind, history gaps and exact evidence. The follower checks removals and expiry at the end of the read. The question also verifies the source token and acquisition proof before registering evidence.
+
+A cursor identifies the read using the revision mark, source change token, store and removal state, retained count, first expiry and coverage at the requested cutoff. These facts identify the selection without a persisted result or a publication. The [question contract](../analytics/questions.md) keeps the same definitions, limits and evidence requirements.
 
 ## Related
 

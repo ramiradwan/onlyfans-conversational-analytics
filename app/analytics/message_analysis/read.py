@@ -12,16 +12,20 @@ from hashlib import sha256
 from statistics import median
 from typing import Any, Iterator
 
-from app.analytics.message_analysis.position import at_head, continues, read_heads, read_position
+from app.analytics.errors import AnalyticsError, CanonicalAccountNotFound, ProjectionUnavailable
+from app.analytics.message_analysis.position import RESULT_RETENTION, at_head, continues, read_heads, read_position
 from app.analytics.message_analysis.rows import (
-    DAY_US, ENTITY, MILLION, SENTIMENTS, STATE, TOPIC, MessageAnalyzer, microseconds, moment, reference,
+    DAY_US, ENTITY, MILLION, SENTIMENTS, STATE, TOPIC, MessageAnalyzer, digest, microseconds, moment, reference,
 )
 from app.analytics.metrics import conversation_totals, creator_metrics, sample_coverage
 from app.analytics.opaque_refs import account_ref
+from app.analytics.query_execution import QuestionLimitExceeded
+from app.analytics.query_sql import bounded_sql
 from app.analytics.summary_buckets import ConversationTotals, Responses, WindowTotals, rounded
 from app.models.analytics import (
     AnalyticsWindow, AnalyzerProvenance, ConversationMetrics, CreatorMetrics, GraphProjectionSummary, WindowScope,
 )
+from app.persistence import sqlite_api
 from app.persistence.database import LocalSQLite
 
 # Later than any message.
@@ -44,15 +48,42 @@ class MessageAnalysisUnavailable(RuntimeError):
         super().__init__(f"message_analysis_{reason}")
         self.reason = reason
 
+    def as_read_error(self) -> AnalyticsError:
+        """Use the same availability for summaries and questions."""
+        if self.reason == "absent":
+            return CanonicalAccountNotFound()
+        if self.reason == "refused":
+            return ProjectionUnavailable(availability="error", reason_code="analytics_projection_not_admitted")
+        if self.reason == "expired":
+            return ProjectionUnavailable(reason_code="analytics_projection_expired")
+        return ProjectionUnavailable(availability="building")
+
+
+@contextmanager
+def source_snapshot(database, budget=None):
+    """Give every query on a pinned file the same deadline, including opening and closing witnesses."""
+    if budget is None:
+        with database.read_snapshot() as db:
+            yield db
+        return
+    timeout = max(1, int(budget.remaining_seconds() * 1000))
+    try:
+        with database.read_snapshot(busy_timeout_ms=timeout) as db, bounded_sql(db, budget):
+            yield db
+    except sqlite_api.OperationalError:
+        # A cold open can exhaust the deadline before the SQL progress handler exists.
+        budget.check()
+        raise
+
 
 @contextmanager
 def read_message_analysis(rows: LocalSQLite, messages: LocalSQLite, account: str, analyzer: MessageAnalyzer, *,
-                          expired_at: datetime, admitted: Callable[[str], bool]) -> Iterator[MessageAnalysis]:
+                          expired_at: datetime, admitted: Callable[[str], bool], budget=None) -> Iterator[MessageAnalysis]:
     """Hand out the rows of an account at the committed state of its messages, or refuse.
 
     Both files stay at that state until the block ends. Messages sent up to ``expired_at`` are never shown.
     """
-    with rows.read_snapshot() as db, messages.read_snapshot() as source:
+    with source_snapshot(rows, budget) as db, source_snapshot(messages, budget) as source:
         head, position = read_heads(source, account).get(account), read_position(db, account)
         if head is None:
             raise MessageAnalysisUnavailable("absent")
@@ -124,6 +155,55 @@ class MessageAnalysis:
         """Refuse a period in which a message isn't counted yet."""
         if (start or 0) < self.counted_from:
             raise MessageAnalysisUnavailable("filling")
+
+    def question_source(self, only):
+        """Bound the answer by all retained messages, even those the analyzer could not read."""
+        self.require_filled(None)
+        due = None if self.oldest == NEVER else moment(self.oldest) + RESULT_RETENTION
+        # The count follows a conversation filter. The retention deadline spans the whole account.
+        if only:
+            count = self._db.execute("""SELECT coalesce((SELECT s.messages
+                FROM message_analysis_chats c JOIN message_analysis_sums s
+                  ON c.account_no=s.account_no AND s.scope=1 AND s.key=c.chat_no
+                WHERE c.account_no=?1 AND c.conversation_ref=?2), 0)
+                + (SELECT count(*) FROM message_analysis_missing
+                   WHERE account_no=?1 AND conversation_ref=?2)""",
+                (self._account_no, digest(only))).fetchone()[0]
+        else:
+            count = self._sums["messages"] + self._missing
+        return count, due, moment(self._position["expired_at"]), self._position["mark"].hex()
+
+    def question_places(self, start, end, only, budget, *, activity):
+        """Locate a candidate in each chat on the pinned message file.
+
+        A chat can have just failed messages. Use the same time or conversation indexes on both
+        sets, then leave sender attribution, message kinds and exact evidence to the source.
+        """
+        params = dict(account=self._account_no, start=microseconds(start), end=microseconds(end),
+                      limit=budget.limits.max_records - budget.records_examined + 1)
+        restrict = ""
+        if only:
+            params["chat"] = digest(only)
+            restrict = " AND c.conversation_ref=:chat"
+        # Activity must examine every message. Stop at the first one beyond the remaining
+        # budget, before reading bodies or sorting a large canonical range.
+        if activity and not only and self._db.execute("""
+                SELECT 1 FROM message_analysis WHERE account_no=:account AND at BETWEEN :start AND :end
+                UNION ALL SELECT 1 FROM message_analysis_missing
+                WHERE account_no=:account AND at BETWEEN :start AND :end LIMIT 1 OFFSET :limit-1""",
+                params).fetchone():
+            raise QuestionLimitExceeded()
+        # Seek by chat and time instead of sorting every message in a long conversation.
+        hits = self._db.execute(f"""
+            SELECT (SELECT place FROM message_analysis m WHERE m.chat_no=c.chat_no
+                    AND m.at BETWEEN :start AND :end ORDER BY m.at DESC LIMIT 1) AS hit
+            FROM message_analysis_chats c WHERE c.account_no=:account {restrict} AND hit IS NOT NULL
+            UNION ALL SELECT max(place) FROM message_analysis_missing c
+            WHERE c.account_no=:account {restrict} AND at BETWEEN :start AND :end
+            GROUP BY conversation_ref LIMIT :limit""", params)
+        places = [row[0] for row in hits]
+        budget.consume(len(places))
+        return places
 
     @property
     def heads(self) -> dict[str, Any]:

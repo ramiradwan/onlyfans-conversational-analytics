@@ -1,6 +1,8 @@
 """Descriptive questions over versioned source facts."""
 
+from bisect import insort
 from datetime import timezone
+from operator import itemgetter
 
 from app.analytics.query_contracts import (
     ACTIVITY_WEEK, ActivityQuestionRow, PagePosition, QuestionCoverage, QuestionPage,
@@ -103,30 +105,31 @@ def _page(session: QuestionFactsSession, question, after, budget, *, reason):
             matching = [m for m in usable if m.pricing == "positive"]
             unknown = len(usable) != len(selected)
         else:
-            latest = _last(messages)
-            unknown = len(latest) != 1 or any(not _human(m) for m in latest)
+            latest = messages if len(messages) == 1 else _last(messages)
+            unknown = len(latest) != 1 or not _human(latest[0])
             if not unknown and latest[0].role == "participant":
-                matching = [min(latest, key=lambda m: m.message_ref)]
+                matching = latest
         if not matching:
             undetermined += int(unknown)
             continue
         total += 1
-        matching.sort(key=lambda m: (-m.sent_at.timestamp(), m.message_ref))
-        position = PagePosition(evidence_at=matching[0].sent_at,
-                                conversation_ref=conversation.conversation_ref)
+        if len(matching) > 1:
+            matching.sort(key=lambda m: (-m.sent_at.timestamp(), m.message_ref))
+        position = PagePosition(evidence_at=matching[0].sent_at, conversation_ref=conversation.conversation_ref)
         if after is not None and not after.precedes(position):
             continue
-        candidates.append((position, conversation.coverage, matching[:32], len(matching) > 32, counts))
-        candidates.sort(key=lambda item: (-item[0].evidence_at.timestamp(), item[0].conversation_ref))
+        key = (-position.evidence_at.timestamp(), position.conversation_ref)
+        insort(candidates, (key, conversation.coverage, matching[:32], len(matching) > 32, counts),
+               key=itemgetter(0))
         del candidates[question.plan.page_size + 1:]
     rows, reference_count = [], 0
-    for position, coverage, messages, truncated, counts in candidates[:question.plan.page_size]:
+    for (_, ref), coverage, messages, truncated, counts in candidates[:question.plan.page_size]:
         remaining_rows = min(len(candidates), question.plan.page_size) - len(rows) - 1
         limit = min(len(messages), 512 - reference_count - remaining_rows)
         references = tuple(session.evidence(m, budget)[0] for m in messages[:limit])
         reference_count += len(references)
         fields = dict(account_ref=question.account_ref,
-            conversation_ref=position.conversation_ref, latest_evidence_at=position.evidence_at,
+            conversation_ref=ref, latest_evidence_at=messages[0].sent_at,
             reason=reason, coverage=coverage, evidence=references,
             evidence_truncated=truncated or limit < len(messages))
         rows.append(QuestionRow(**fields) if counts is None else

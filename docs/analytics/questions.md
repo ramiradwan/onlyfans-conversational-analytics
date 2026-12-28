@@ -52,9 +52,11 @@ The row shows both counts and links to the last participant message in each none
 
 ## Result and evidence records
 
-The result envelope identifies the question/version, counting unit, resolved interval/timezone, cutoff, source revision, projection generation, query-definition digest, availability, coverage, ordering limitations, and pagination state. Include counts of evaluated and undetermined conversations. Unknown totals are absent, not zero.
+The result envelope identifies the question/version, counting unit, resolved interval/timezone, cutoff, source revision, snapshot identity, query-definition digest, availability, coverage, ordering limitations, and pagination state. Include counts of evaluated and undetermined conversations. Unknown totals are absent, not zero.
 
-Each row contains an account-scoped conversation reference, relevant source references, reason code, and coverage. Sort by latest relevant evidence time descending, then opaque conversation reference ascending. Default page size is 50; maximum is 200. Bind a cursor to account, normalized filters, cutoff, question/version, and generation. Reject changed-generation cursors rather than mixing snapshots.
+Each row contains an account-scoped conversation reference, relevant source references, reason code, and coverage. Sort by latest relevant evidence time descending, then opaque conversation reference ascending. Default page size is 50; maximum is 200. Bind a cursor to account, normalized filters, cutoff, question/version, source snapshot and effective coverage. If any change affects that selection, start a new result.
+
+The snapshot includes the account, source revision, retained source message count and earliest retention deadline. An answer from the analysis rows identifies the source with `source_snapshot_digest`. This binds the canonical revision mark, source change token and store, restore and removal state. It contains no query time. A published answer instead carries the generation and publication metadata. For the upper time bound use the question cutoff, capped at the publication time when a publication supplied the answer.
 
 Use existing availability meanings: `available`, `building`, `unavailable`, and `error`. A complete empty result is `available`. Partial history is coverage, not a new availability value. A timed-out or truncated computation must not claim an exact total or complete answer.
 
@@ -72,7 +74,7 @@ For multi-message findings, record all dependencies. Stop serving the finding wh
 
 `HistoryAnalyticsSource` is the approved canonical gateway. Its account read model sorts by timestamp, winning stream epoch, winning source sequence, and message ID. Those fields do not prove authoritative event ordering or event kind. The gateway retains active acquisition evidence and derives [coverage at the question cutoff](question-endpoints.md#available-source-information). Missing evidence stays unknown or partial. The separate [evidence reader](evidence.md) exposes bounded source-version reads. This contract does not authorize capture redesign.
 
-`EnrichmentStage` and the analyzer interfaces own classifications. `GraphReader` and the projection stores own bounded reads and publication. Extend indexed lookup only for demonstrated question needs. Reuse the existing generation and canonical-witness checks.
+`EnrichmentStage` and the analyzer interfaces own classifications. `GraphReader` and the projection stores own bounded reads and publication. Extend indexed lookup only for demonstrated question needs. Use the existing generation and canonical witnesses for publications and the [paired snapshot checks](../adr/0061-analysis-rows-that-follow-the-messages.md) for analysis rows.
 
 Local SQL and reviewed Gremlin templates must obey the same question semantics. Keep portable IDs, scalar properties, explicit missing values, UTC time, and relationship endpoints separate from engine encodings. A later Cosmos conformance run must compare the fixed expected cases; a local mock is not compatibility evidence.
 

@@ -1242,9 +1242,14 @@ class LocalSQLite:
             yield connection
 
     @contextmanager
-    def read_snapshot(self, *, require_wal: bool = False) -> Iterator[sqlite3.Connection]:
-        """Read several related facts on one owned connection without reserving the writer."""
-        with self.lend(require_wal=require_wal) as connection:
+    def read_snapshot(self, *, require_wal: bool = False,
+                      busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
+        """Read related facts without reserving the writer. A shorter wait applies from the native open."""
+        store = self
+        if busy_timeout_ms is not None and busy_timeout_ms < self.busy_timeout_ms:
+            store = copy(self)
+            store.busy_timeout_ms = max(0, busy_timeout_ms)
+        with store.lend(require_wal=require_wal) as connection:
             _require_query_only(connection)
             connection.execute("BEGIN")
             yield connection

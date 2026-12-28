@@ -2,7 +2,7 @@
 
 # Execute an analytics question
 
-`AnalyticsQuestionService` validates approved questions and delivers bounded pages from a pinned, read-only projection. It does not register a database adapter, enable an HTTP endpoint, run inference, or rebuild projections.
+`AnalyticsQuestionService` validates approved questions and delivers bounded pages from a pinned, read-only snapshot. It does not register a database adapter, enable an HTTP endpoint, run inference, or rebuild projections.
 
 The [question contract](questions.md) defines what the questions mean. The service owns execution constraints, not topic classification or source-text resolution. The [HTTP composition](question-endpoints.md) connects its database, source, and lifecycle adapters.
 
@@ -10,23 +10,25 @@ The [question contract](questions.md) defines what the questions mean. The servi
 
 Supply a `QuestionReader` and explicit `RegisteredQuestion` entries. Each entry names an approved question, an implementation revision, and a handler. Unsupported or duplicate registrations are rejected. A question without a registered handler is unavailable, not an empty result.
 
-Keep the service instance for the runtime lifetime. Its cursor key is random and process-local unless composition supplies a key. Restarting with a new key invalidates existing page tokens; no new key store is required.
+The runtime supplies each service instance with the same process-local cursor key. Restarting with a new key invalidates existing page tokens.
 
 Call `execute` with a fresh `RuntimePolicy` from the existing authenticated runtime path. Account selection uses `authorized_account` in the security kernel. The service does not authenticate sessions, renew grants, or authorize new analysis.
 
 ## Validate the request
 
-`QuestionPlan` accepts only the two versioned question identifiers, offset-aware start/end instants, a recognized IANA timezone, declared filters, an optional historical cutoff, sort, page size, and cursor. It rejects account selectors, raw queries, client work limits, naive timestamps, and unknown fields.
+`QuestionPlan` accepts a registered versioned question identifier, offset-aware start/end instants, a recognized IANA timezone, declared filters, an optional historical cutoff, sort, page size, and cursor. It rejects account selectors, raw queries, client work limits, naive timestamps, and unknown fields.
 
 Calendar dates must be resolved to offset-aware instants before constructing the plan. The plan normalizes those instants to UTC and preserves the timezone label. It does not interpret bare dates or guess an offset during a daylight-saving transition.
+
+The runtime enables reply and activity questions. Pricing requests remain unavailable.
 
 The service fixes the cutoff on the first page and preserves it across later pages. Selection end cannot exceed that cutoff, and the cutoff cannot be in the future. The result retains the requested interval and separately identifies retention clipping and evaluated coverage.
 
 ## Implement the read adapter
 
-`QuestionReader.open(account_ref, budget)` returns a context-managed `QuestionReadSession`. Its snapshot contains the account, canonical revision and digest, projection generation and identity, derivation time, source count, and earliest required-input expiry.
+`QuestionReader.open(account_ref, budget)` returns a context-managed `QuestionReadSession`. Every snapshot identifies the account, source revision, retained source count and earliest required-input expiry. A row snapshot includes a digest of the source mark, token and store state. A published snapshot carries the canonical digest, projection generation, identity, digest and derivation time.
 
-`assert_current(snapshot, budget)` must recheck the active generation and its canonical witness using the existing publication rules. It must raise the existing unavailable/building/error failure when the snapshot is no longer permitted. The reader's `open` context establishes currentness before yielding and rechecks it before exiting, including for empty results.
+The reader checks the snapshot before yielding the session and again before exiting, including for empty results. The publication reader verifies the active generation and its canonical witness. The row reader pins both files at the same revision and rechecks source identity, acquisition proof, removals and expiry. A failed check ends the read before the caller receives an answer.
 
 The snapshot's retention deadline covers all required inputs, not only the source references displayed on the current page. The service checks expiry before execution and before returning data. It also verifies displayed reference times and revisions. Source-version digests identify evidence; resolving or verifying its text belongs to the [canonical evidence reader](evidence.md).
 
@@ -44,7 +46,7 @@ Default limits are 10,000 examined records and 1,000 milliseconds per request. O
 
 Each row must match the account, question reason, selected conversation filter, source revision, retention window, and cutoff. Pricing evidence must also lie inside the half-open selection interval. The service rejects duplicate or misordered rows and malformed nested records.
 
-The service authenticates cursors with HMAC. Tokens bind the account, normalized plan, cutoff, handler definition, complete snapshot identity, and page position. They expire after 15 minutes or earlier source expiry. Continuing a page does not renew that lifetime. Changed filters, account, source, generation, or implementation revision invalidate the token.
+The service authenticates cursors with HMAC. Tokens bind the account, normalized plan, cutoff, handler definition, complete snapshot identity, and page position. They expire after 15 minutes or earlier source expiry. Continuing a page does not renew that lifetime. Changed filters, account, source snapshot, coverage decision or implementation revision invalidate the token.
 
 Results contain no raw message text. Unexpected adapter exceptions become a fixed public error. Callers must not log full requests, cursor payloads, or validation inputs.
 

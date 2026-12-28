@@ -91,12 +91,22 @@ describe('Conversation questions', () => {
 
   it.each([true, false])('dates the answer by the earlier instant, published first %s', async publishedFirst => {
     const value = answer();
+    if (!('derived_at' in value.question.snapshot)) throw new Error('Expected published fixture');
     if (!publishedFirst) value.question.snapshot.derived_at = '2026-09-19T13:00:00Z';
     setup({ answer: async () => value });
     await run();
     const instant = publishedFirst ? value.question.snapshot.derived_at : value.question.cutoff;
     expect(screen.getByText('Messages up to ' + formatMessageTime(instant) + '.')).toBeTruthy();
     expect(screen.getByText('No later reply')).toBeTruthy();
+  });
+  it('dates a row answer by its cutoff', async () => {
+    const value = answer();
+    const { account_ref, source_revision, source_message_count, retention_due_at } = value.question.snapshot;
+    value.question.snapshot = { account_ref, source_revision, source_message_count, retention_due_at,
+      source_snapshot_digest: value.question.definition_digest };
+    setup({ answer: async () => value });
+    await run();
+    expect(screen.getByText('Messages up to ' + formatMessageTime(value.question.cutoff) + '.')).toBeTruthy();
   });
   it('shows startup first and then explains that the app is connecting', async () => {
     const stop = startWith({ inbox: 'starting', findings: 'starting', analytics: 'starting' });

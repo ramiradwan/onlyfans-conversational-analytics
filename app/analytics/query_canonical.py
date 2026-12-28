@@ -72,6 +72,28 @@ class CanonicalQuestionScope:
             if expected:
                 raise ProjectionUnavailable(availability='building')
 
+    def reply_candidates(self, question, budget):
+        rows = self.connection.execute("""SELECT chat_id FROM account_chats
+            WHERE creator_account_id=? AND is_deleted=0 ORDER BY chat_id LIMIT ?""",
+            (self.account, budget.limits.max_records - budget.records_examined + 1))
+        for row in rows:
+            budget.consume()
+            yield row[0], None
+
+    def activity_chats(self, question, budget):
+        db, account = self.connection, self.account
+        candidates = db.execute("""SELECT DISTINCT m.chat_id
+            FROM account_messages AS m JOIN account_chats AS c
+              ON c.creator_account_id=m.creator_account_id AND c.chat_id=m.chat_id
+            WHERE m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0
+              AND julianday(m.sent_at)>=julianday(?)-0.00002
+              AND julianday(m.sent_at)<=julianday(?)+0.00002
+            ORDER BY m.chat_id LIMIT ?""",
+            (account, question.plan.start.isoformat(), question.plan.end.isoformat(),
+             budget.limits.max_records - budget.records_examined + 1)).fetchall()
+        budget.consume(len(candidates))
+        yield from (row[0] for row in candidates)
+
     def conversations(self, question, budget):
         if getattr(self, 'analytics', None) is not None:
             yield from published_conversations(self, question, budget)
@@ -88,17 +110,7 @@ class CanonicalQuestionScope:
             start = max(start + timedelta(microseconds=1), question.plan.start)
             if start <= question.plan.end:
                 gaps = self._removed_activity(start, question.plan.end, budget)
-        candidates = db.execute("""SELECT DISTINCT m.chat_id
-            FROM account_messages AS m JOIN account_chats AS c
-              ON c.creator_account_id=m.creator_account_id AND c.chat_id=m.chat_id
-            WHERE m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0
-              AND julianday(m.sent_at)>=julianday(?)-0.00002
-              AND julianday(m.sent_at)<=julianday(?)+0.00002
-            ORDER BY m.chat_id LIMIT ?""",
-            (account, question.plan.start.isoformat(), question.plan.end.isoformat(),
-             budget.limits.max_records - budget.records_examined + 1)).fetchall()
-        budget.consume(len(candidates))
-        chats = {row[0] for row in candidates}
+        chats = set(self.activity_chats(question, budget))
         chats.update(gaps - {None})
         for chat in sorted(chats):
             cref = conversation_ref(account, chat)
