@@ -3,11 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from uuid import UUID
 
 import pytest
+import time_machine
 
 from app.analytics.pipeline import AnalyticsPipeline
 from app.analytics import rebuild as rebuild_module
@@ -288,13 +288,15 @@ async def test_legacy_service_names_are_read_only_canonical_adapters() -> None:
 
 
 @pytest.mark.asyncio
+@time_machine.travel(fixture_clock(), tick=False)
 async def test_rebuild_entry_point_is_stable_across_fresh_sqlite_connections(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        rebuild_module, "AnalyticsPipeline", partial(AnalyticsPipeline, clock=fixture_clock)
-    )
+    def no_online_pipeline(*args, **kwargs):
+        pytest.fail("A read-only export must not construct an online pipeline")
+
+    monkeypatch.setattr(AnalyticsPipeline, "__init__", no_online_pipeline)
     database_path = tmp_path / "canonical.sqlite3"
     repositories = create_canonical_repositories(
         "sqlite", canonical_path=database_path
@@ -318,6 +320,35 @@ async def test_rebuild_entry_point_is_stable_across_fresh_sqlite_connections(
     assert payload.creator_account_id not in first
     assert document["projection"]["source_revision"] == 1
     assert document["projection"]["creator_metrics"]["message_count"] == 3
+
+
+@pytest.mark.asyncio
+@time_machine.travel(fixture_clock(), tick=False)
+@pytest.mark.parametrize("change", ["source", "cutoff", "graph"])
+async def test_rebuild_refuses_an_invalid_export(tmp_path, monkeypatch, change):
+    path = tmp_path / "canonical.sqlite3"
+    repositories = create_canonical_repositories("sqlite", canonical_path=path)
+    payload = await seed(repositories, "creator-beta")
+    if change == "source":
+        monkeypatch.setattr(HistoryAnalyticsSource, "read_identity", lambda *args: None)
+    elif change == "cutoff":
+        from datetime import timedelta
+
+        cutoff = rebuild_module._source_cutoff()
+        bounds = iter((cutoff, cutoff + timedelta(days=1)))
+        monkeypatch.setattr(rebuild_module, "_source_cutoff", lambda: next(bounds))
+    else:
+        build = rebuild_module.export_account
+
+        def incomplete(*args, **kwargs):
+            result = build(*args, **kwargs)
+            result.nodes.pop()
+            return result
+
+        monkeypatch.setattr(rebuild_module, "export_account", incomplete)
+    with pytest.raises(rebuild_module.RebuildFailure) as failure:
+        rebuild_from_args(argparse.Namespace(canonical_path=path, account_id=payload.creator_account_id))
+    assert failure.value.code == ("analytics_rebuild_failed" if change == "graph" else "analytics_rebuild_unavailable")
 
 
 def test_pipeline_retries_if_canonical_revision_changes_during_projection() -> None:

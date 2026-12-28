@@ -15,6 +15,7 @@ from typing import get_args
 from app.analytics.cancellation import check_cancelled
 from app.analytics.enrichment_inputs import analyze_messages
 from app.analytics.graph_digest import _json
+from app.analytics.graph_export import canonical_conversations
 from app.analytics.graph_constructors import (
     NodeRoute, _OrderedAnalysisInput, conversation_records, conversation_timeline, counterpart_node,
     creator_node, message_precedes, message_records, participant_timelines, stable_node_id,
@@ -265,9 +266,9 @@ def build_analysis(pipeline, account_id, snapshot, cutoff, cancellation, reuse):
                 if updated is not NotImplemented:
                     return updated
             raw = snapshot.conversation(chat) if catalog else snapshot.conversations[chat]
-            conversations = pipeline._canonical_conversations(
+            conversations = canonical_conversations(
                 AccountReadModel(view_revision=snapshot.view_revision, conversations={chat: raw}),
-                cancellation_check=cancellation,
+                cutoff, cancellation_check=cancellation,
             )
             if not conversations:
                 return None
