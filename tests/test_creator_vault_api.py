@@ -26,7 +26,9 @@ READINESS = "/api/v1/startup/readiness"
 
 
 def reset_test_state() -> None:
-    """Clear shared test state without weakening durable restart semantics."""
+    """Reset the disposable history and its matching receipts together, only between tests."""
+    from app.main import configure_analytics_runtime
+
     transport_manager.reset()
     with transport_manager.canonical_database.transaction() as connection:
         connection.execute("DELETE FROM managed_deletion_operations")
@@ -35,6 +37,11 @@ def reset_test_state() -> None:
         connection.execute("DELETE FROM deletion_barriers")
         connection.execute("DELETE FROM derived_deletion_work")
         connection.execute("DELETE FROM archive_policies")
+    # Clearing the barriers restarts revision numbering. An older test can have reached a higher revision.
+    projections = configure_analytics_runtime().rows.projections
+    projections.ensure_ready()
+    with projections.database.transaction() as connection:
+        connection.execute("DELETE FROM nlp_erasure_state")
 
 
 @pytest.fixture(autouse=True)
@@ -42,14 +49,6 @@ def reset_manager(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("app.services.retention_maintenance.utc_now", lambda: NOW)
     monkeypatch.delenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", raising=False)
     reset_test_state()
-    # Canonical deletion revisions start over in each test. Reset the matching
-    # receipts in this worker's disposable analysis file at the same boundary.
-    from app.main import configure_analytics_runtime
-
-    projections = configure_analytics_runtime().rows.projections
-    projections.ensure_ready()
-    with projections.database.transaction() as connection:
-        connection.execute("DELETE FROM nlp_erasure_state")
     app.dependency_overrides.clear()
     app.dependency_overrides[get_runtime_policy] = lambda: policy()
     yield

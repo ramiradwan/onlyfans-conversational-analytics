@@ -11,6 +11,7 @@ from app.bootstrap import transport_manager
 from app.main import app
 from app.security.runtime_policy import AuthorizationEpoch, RuntimePolicy
 from app.transport.manager import DEV_ACCOUNT_ID, DEV_PRINCIPAL_ID
+from tests.test_creator_vault_api import reset_test_state
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -34,27 +35,12 @@ def policy() -> RuntimePolicy:
 @pytest.fixture(autouse=True)
 def reset_state(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", raising=False)
-    transport_manager.reset()
-    with transport_manager.canonical_database.transaction() as connection:
-        connection.execute("DELETE FROM managed_deletion_operations")
-        connection.execute("DELETE FROM archive_membership")
-        connection.execute("DELETE FROM participant_deletion_chat_scopes")
-        connection.execute("DELETE FROM deletion_barriers")
-        # Barrier revisions restart from one, so the derived work's completed revision goes too.
-        connection.execute("DELETE FROM derived_deletion_work")
-        connection.execute("DELETE FROM archive_policies")
+    reset_test_state()
     app.dependency_overrides.clear()
     app.dependency_overrides[get_runtime_policy] = policy
     yield
     app.dependency_overrides.clear()
-    transport_manager.reset()
-    with transport_manager.canonical_database.transaction() as connection:
-        connection.execute("DELETE FROM managed_deletion_operations")
-        connection.execute("DELETE FROM archive_membership")
-        connection.execute("DELETE FROM participant_deletion_chat_scopes")
-        connection.execute("DELETE FROM deletion_barriers")
-        connection.execute("DELETE FROM derived_deletion_work")
-        connection.execute("DELETE FROM archive_policies")
+    reset_test_state()
 
 
 def seed_message() -> None:
@@ -273,7 +259,13 @@ def test_delete_all_reports_incomplete_and_retries_after_restart(
             headers={"X-CSRF-Token": csrf},
         )
         assert retry.status_code == 200
-        assert retry.json()["status"] == "complete"
+        assert retry.json() == {**operation, "status": "complete"}
+        with transport_manager.canonical_database.read() as connection:
+            ack = connection.execute(
+                "SELECT deletion_revision, store_identity FROM derived_deletion_acknowledgements "
+                "WHERE creator_account_id=? AND operation_id=?", (DEV_ACCOUNT_ID, operation_id),
+            ).fetchone()
+        assert ack is not None and ack[0] == operation["deletion_revision"] and ack[1] != "absent"
         assert client.get("/api/v1/settings/creator-vault").json()["deletion_operation"] is None
         seed_message()
         assert message_exists() is False

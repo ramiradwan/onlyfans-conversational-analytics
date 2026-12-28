@@ -329,7 +329,7 @@ def test_scan_keeps_what_it_compared_before_a_blocking_read(processed, monkeypat
     force_scan(monkeypatch)
     assert step(x, target) is None and step(x, target) is None
     _, operations, service = resources(x.f, budget_seconds=2, max_steps=1)
-    read = x.f.source.read_evidence_message
+    read = x.f.source.read_erasure_message
     elapsed = 0
     attempts = []
     budget = nlp_erasure.QuestionBudget
@@ -346,7 +346,7 @@ def test_scan_keeps_what_it_compared_before_a_blocking_read(processed, monkeypat
         fault.setattr(nlp_findings_store, 'time', clock)
         fault.setattr(nlp_erasure, 'QuestionBudget', lambda limits: budget(limits, monotonic=clock.monotonic))
         fault.setattr(service, 'monotonic', clock.monotonic)
-        fault.setattr(x.f.source, 'read_evidence_message', slow)
+        fault.setattr(x.f.source, 'read_erasure_message', slow)
         assert not service.reconcile(ACCOUNT)
     assert ACCOUNT in operations.fenced_accounts()
     saved = state(x)
@@ -362,7 +362,7 @@ def test_scan_keeps_what_it_compared_before_a_blocking_read(processed, monkeypat
         resumed.append(location.message_id)
         return read(account, location, *args, **kwargs)
 
-    monkeypatch.setattr(x.f.source, 'read_evidence_message', record)
+    monkeypatch.setattr(x.f.source, 'read_erasure_message', record)
     for _ in range(20):
         if service.reconcile(ACCOUNT):
             break
@@ -379,7 +379,7 @@ def test_slow_first_read_only_advances_verified_evidence(processed, monkeypatch,
     owner, operations, _ = resources(x.f)
     elapsed = 0
     attempts = []
-    read = x.f.source.read_evidence_message
+    read = x.f.source.read_erasure_message
     budget = nlp_erasure.QuestionBudget
     clock = SimpleNamespace(monotonic=lambda: elapsed)
 
@@ -393,7 +393,7 @@ def test_slow_first_read_only_advances_verified_evidence(processed, monkeypatch,
     monkeypatch.setattr(nlp_erasure, 'time', clock)
     monkeypatch.setattr(nlp_findings_store, 'time', clock)
     monkeypatch.setattr(nlp_erasure, 'QuestionBudget', lambda limits: budget(limits, monotonic=clock.monotonic))
-    monkeypatch.setattr(x.f.source, 'read_evidence_message', slow)
+    monkeypatch.setattr(x.f.source, 'read_erasure_message', slow)
     if timeout:
         assert owner.step(ACCOUNT, target, account_wide=0, deadline=2) is None
         assert json.loads(state(x)['cursor']) == []
@@ -412,7 +412,7 @@ def test_slow_evidence_commits_a_prefix_and_keeps_the_page_size(processed, monke
     assert step(x, target) is None and step(x, target) is None
     elapsed = 0
     limits = []
-    page, read = x.f.source.nlp_location_page, x.f.source.read_evidence_message
+    page, read = x.f.source.nlp_location_page, x.f.source.read_erasure_message
 
     def record_limit(*args, limit):
         limits.append(limit)
@@ -429,7 +429,7 @@ def test_slow_evidence_commits_a_prefix_and_keeps_the_page_size(processed, monke
     monkeypatch.setattr(nlp_erasure, 'time', clock)
     monkeypatch.setattr(nlp_findings_store, 'time', clock)
     monkeypatch.setattr(nlp_erasure, 'QuestionBudget', partial(QuestionBudget, monotonic=clock.monotonic))
-    monkeypatch.setattr(x.f.source, 'read_evidence_message', slow)
+    monkeypatch.setattr(x.f.source, 'read_erasure_message', slow)
     monkeypatch.setattr(x.f.source, 'nlp_location_page', record_limit)
     for _ in range(2):
         deadline = elapsed + 1

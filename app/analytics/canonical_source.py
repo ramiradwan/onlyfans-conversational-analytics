@@ -148,22 +148,21 @@ class HistoryAnalyticsSource:
         if self.connection is not None:
             raise ValueError("evidence_live_read_required")
         location = EvidenceLocation.model_validate(location)
-        budget.check()
-
-        from app.analytics.evidence import EvidenceUnavailable
-
         with source_snapshot(self.history.database, budget) as connection:
-            budget.consume(2)
-            token = self._tokens.token(connection, account_id)
-            if token is None:
-                raise EvidenceUnavailable()
-            row = _read_evidence_row(connection, account_id, location, exclude_system=exclude_system,
-                                     incoming_participant=incoming_participant)
-            source_state_token = f"{token.schema}:{token.value}:{token.revision}"
-        if row is None:
-            return None
-        return _transaction_message(account_id, location, row, source_state_token=source_state_token,
-                                    stored_version_kept=bool(row["stored_version_kept"]))
+            return read_transaction_evidence(
+                connection, account_id, location, budget, source_tokens=self._tokens,
+                exclude_system=exclude_system, incoming_participant=incoming_participant,
+            )
+
+    def read_erasure_message(self, account_id, location, budget, *, connection):
+        """Use the erasure page's own transaction, with a separate deadline for this message."""
+        if (self.connection is not None or not self.history.database.owns_connection(connection)
+                or not connection.in_transaction):
+            raise ValueError("canonical_snapshot_required")
+        with bounded_sql(connection, budget):
+            return read_transaction_evidence(
+                connection, account_id, location, budget, source_tokens=self._tokens, exclude_system=True,
+            )
 
     def evidence_context_locations(self, db, account_id, location, before, after, budget, *, cutoff, now, report=None):
         """Seek UTC time buckets, then order bounded candidates at full precision."""
@@ -421,25 +420,32 @@ class UnreadableEvidence:
 
 
 def read_transaction_evidence(connection, account_id, location, budget, *, exclude_system=False,
-                              incoming_participant=False, distinguish_unreadable=False, ordinary_only=False):
-    """Resolve live evidence on the caller's existing canonical transaction."""
+                              incoming_participant=False, distinguish_unreadable=False, ordinary_only=False,
+                              source_tokens: SourceTokens | None = None):
+    """Read the message and any required source token from the same canonical transaction."""
     location = EvidenceLocation.model_validate(location)
     budget.consume(2)
+    source_state_token = None
+    if source_tokens is not None:
+        token = source_tokens.token(connection, account_id)
+        if token is None:
+            from app.analytics.evidence import EvidenceUnavailable
+            raise EvidenceUnavailable()
+        source_state_token = f"{token.schema}:{token.value}:{token.revision}"
     row = _read_evidence_row(connection, account_id, location, exclude_system=exclude_system,
                              incoming_participant=incoming_participant, distinguish_unreadable=distinguish_unreadable,
                              ordinary_only=ordinary_only)
     budget.check()
     if row is None:
         return None
-    kept = bool(row["stored_version_kept"])
-    if distinguish_unreadable:
-        if row[1] is not None:
-            try:
-                return _transaction_message(account_id, location, row, stored_version_kept=kept)
-            except ValidationError:
-                pass
-        return UnreadableEvidence(direction=row[3], sender_id=row[4])
-    return _transaction_message(account_id, location, row, stored_version_kept=kept)
+    if not distinguish_unreadable or row[1] is not None:
+        try:
+            return _transaction_message(account_id, location, row, source_state_token=source_state_token,
+                                        stored_version_kept=bool(row["stored_version_kept"]))
+        except ValidationError:
+            if not distinguish_unreadable:
+                raise
+    return UnreadableEvidence(direction=row[3], sender_id=row[4])
 
 
 def _transaction_message(account_id, location, row, *, source_state_token=None, stored_version_kept=False):

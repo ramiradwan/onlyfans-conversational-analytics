@@ -304,7 +304,7 @@ def erasure_service(f, projection='first'):
         return wrapper
 
     f.source.nlp_location_page = counted('pages', f.source.nlp_location_page)
-    f.source.read_evidence_message = counted('messages', f.source.read_evidence_message)
+    f.source.read_erasure_message = counted('messages', f.source.read_erasure_message)
 
     async def bridge(account):
         if projection == 'unfinished':
@@ -1361,7 +1361,7 @@ def test_pages_leave_what_a_scan_of_single_messages_leaves(copied, monkeypatch, 
     # inside one, before a random read.
     monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', rng.choice((3, 5, 64)))
     f, at = copy(), rng.randrange(1, sum(row[0] != 'chat-c' for row in messages) - 1)
-    read, places, reads = f.source.read_evidence_message, [], 0
+    read, places, reads = f.source.read_erasure_message, [], 0
 
     def change():
         if not places and reads >= at:
@@ -1377,7 +1377,7 @@ def test_pages_leave_what_a_scan_of_single_messages_leaves(copied, monkeypatch, 
             raise QuestionLimitExceeded()
         return read(*args, **kwargs)
 
-    f.source.read_evidence_message = random_read
+    f.source.read_erasure_message = random_read
     paged = _scan_to_the_end(f, before_step=lambda: inside or change())
     kept = _derived_messages(f)
     assert kept['nlp_sources'] == kept['nlp_report_sources']
@@ -1409,7 +1409,7 @@ def test_a_stopped_scan_goes_on_after_its_last_page(copied, monkeypatch, point):
     _start_scan(f)
     assert _scan_step(f) is None
     before, reads = (_scan_place(f), _stored_rows(f)), []
-    read, write = f.source.read_evidence_message, FindingsErasure._write
+    read, write = f.source.read_erasure_message, FindingsErasure._write
 
     def stopped_read(*args, **kwargs):
         reads.append(1)
@@ -1425,7 +1425,7 @@ def test_a_stopped_scan_goes_on_after_its_last_page(copied, monkeypatch, point):
 
     with monkeypatch.context() as stop:
         if point == 'read':
-            stop.setattr(f.source, 'read_evidence_message', stopped_read)
+            stop.setattr(f.source, 'read_erasure_message', stopped_read)
         elif point == 'write':
             stop.setattr(FindingsErasure, '_write', stopped_write)
         if point != 'between':
@@ -1439,6 +1439,84 @@ def test_a_stopped_scan_goes_on_after_its_last_page(copied, monkeypatch, point):
         assert _scan_to_the_end(restarted)[1:] == expected[1:]
     finally:
         restarted.stores.projections.close()
+
+
+def test_erasure_page_reads_the_same_snapshot_as_its_safety_and_locations(tmp_path, monkeypatch):
+    f = make_fixture(tmp_path, conversations=1, messages=2)
+    try:
+        erasure = FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now)
+        history = f.repositories.database
+        safety = erasure.deletions.safety(ACCOUNT)
+        locations, read = f.source.nlp_location_page, f.source.read_erasure_message
+        before = f.source.erasure_source_identity(ACCOUNT)
+        versions = []
+
+        def change_after_locations(*args, **kwargs):
+            found = locations(*args, **kwargs)
+            with history.transaction() as writer:
+                writer.execute("UPDATE account_messages SET text='replaced' WHERE message_id='m-0-1'")
+            return found
+
+        def observe(*args, **kwargs):
+            message = read(*args, **kwargs)
+            versions.append((message.location.message_id, message.source_state_token, message.text == "replaced"))
+            return message
+
+        monkeypatch.setattr(f.source, "nlp_location_page", change_after_locations)
+        monkeypatch.setattr(f.source, "read_erasure_message", observe)
+        with history.shared_reads():
+            seen, page = erasure._read_page(ACCOUNT, REF, None, nlp_erasure.time.monotonic() + 5, 2)
+            assert seen == safety and len(page) == 2
+            assert versions == [("m-0-0", before, False), ("m-0-1", before, False)]
+            assert erasure.deletions.safety(ACCOUNT) != safety
+            assert f.source.erasure_source_identity(ACCOUNT) != before
+    finally:
+        cleanup(f)
+
+
+def test_erasure_evidence_requires_its_own_transaction_and_restores_the_handler(tmp_path, monkeypatch):
+    from app.analytics.evidence import EvidenceUnavailable
+    from app.analytics.query_execution import QuestionCancelled, QuestionLimits
+
+    f = make_fixture(tmp_path, conversations=1, messages=1)
+    try:
+        history = f.repositories.database
+        location, = f.source.nlp_location_page(ACCOUNT)
+        read = partial(f.source.read_erasure_message, ACCOUNT, location)
+        budget = QuestionBudget(QuestionLimits())
+        with history.read() as db, pytest.raises(ValueError, match="canonical_snapshot_required"):
+            read(budget, connection=db)
+        with f.stores.projections.database.read_snapshot() as db, pytest.raises(ValueError, match="canonical_snapshot_required"):
+            read(budget, connection=db)
+
+        callbacks = []
+        cancelled = False
+        with history.read_snapshot() as db:
+            install = db.set_progress_handler
+
+            def observe(callback, frequency):
+                callbacks.append((callback is not None, frequency))
+
+                def interrupt():
+                    nonlocal cancelled
+                    cancelled = True
+                    return callback()
+
+                install(interrupt if callback else None, 1 if callback else 0)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(db, "set_progress_handler", observe)
+                with pytest.raises(QuestionCancelled):
+                    read(QuestionBudget(QuestionLimits(), cancellation_check=lambda: cancelled), connection=db)
+            assert callbacks == [(True, 100), (False, 0)] and db.in_transaction
+            assert read(QuestionBudget(QuestionLimits()), connection=db) is not None
+
+        with history.transaction() as db:
+            db.execute("DROP TRIGGER analytics_source_token_account_messages_update")
+        with history.read_snapshot() as db, pytest.raises(EvidenceUnavailable):
+            read(QuestionBudget(QuestionLimits()), connection=db)
+    finally:
+        cleanup(f)
 
 
 def test_connections_and_transactions_of_a_step_do_not_grow_with_its_page(copied, monkeypatch):
@@ -1519,14 +1597,14 @@ def test_every_step_over_removed_messages_moves_the_place(copied, monkeypatch):
 
 def _recorded_reads(f, before_read=lambda number: None):
     """Return a list that receives the message of each evidence read."""
-    read, reads = f.source.read_evidence_message, []
+    read, reads = f.source.read_erasure_message, []
 
     def recorded(account, location, *args, **kwargs):
         reads.append(location.message_id)
         before_read(len(reads))
         return read(account, location, *args, **kwargs)
 
-    f.source.read_evidence_message = recorded
+    f.source.read_erasure_message = recorded
     return reads
 
 

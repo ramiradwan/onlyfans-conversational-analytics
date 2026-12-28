@@ -677,7 +677,7 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "de6ae9c52686f350b7f42c355cf38790d86547d053768be987e4038d2648a7a0",
+    "inventory_sha256": "3a6a7e97a41f5fba524b9cdaf64907be5581740e998a203a4d00ab72dedb3d6f",
     "changes": {
       "full": {
         "added": [],
@@ -724,7 +724,7 @@
           "1": 548,
           "2": 498,
           "3": 550,
-          "4": 653,
+          "4": 655,
           "5": 672,
           "6": 637
         }

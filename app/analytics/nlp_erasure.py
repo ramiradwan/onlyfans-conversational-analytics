@@ -455,7 +455,7 @@ class FindingsErasure:
                         return safety, rows or None
                     budget = QuestionBudget(QuestionLimits(max_records=3, wall_clock_ms=read_ms))
                     try:
-                        message = self.source.read_evidence_message(account_id, location, budget, exclude_system=True)
+                        message = self.source.read_erasure_message(account_id, location, budget, connection=history)
                     except QuestionLimitExceeded:
                         return safety, rows or None
                     row = _PageRow([location.conversation_id, location.message_id])
