@@ -233,7 +233,6 @@ None of the four protected modules import `app.analytics`, `app.services`, `app.
 | Importing module | Imported symbols | Classification | Status under Contract B |
 |---|---|---|---|
 | `app.analytics.canonical_source` | `HistoryRepository` | Implementation | Approved gateway module. Reads committed canonical history for analytics. |
-| `app.analytics.rebuild` | `HistoryRepository` | Composition/runtime | Approved gateway/integration module. Reads canonical history for offline graph export. |
 | `app.transport.manager` | `IngestResult`, `InvariantViolation`, `StreamKey` | Contract/value type | Transport ingestion dispatch admitting Agent frames to `HistoryRepository`. Outside analytics. |
 | `app.api.endpoints.history` | `ProjectionCursorStale` | Contract/value type | Exception type handling stale cursor responses. Outside analytics. |
 | `app.api.endpoints.transport_ws` | `InvariantViolation` | Contract/value type | Exception type handling WebSocket error frames. Outside analytics. |

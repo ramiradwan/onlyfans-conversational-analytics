@@ -93,13 +93,17 @@ def test_observation_owner_shares_slots_and_releases_on_refusal(
     owner._slots.release()
 
 
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize('error', [None, ProjectionUnavailable(building=True),
-                                  ProjectionStorageUnavailable(), EvidenceUnavailable(),
-                                  ReportReadUnavailable('report_selection_changed', maintain=True)])
+@pytest.mark.parametrize(("error", "maintain"), [
+    (None, False),
+    (ProjectionUnavailable(building=True), False),
+    (ProjectionStorageUnavailable(), False),
+    (EvidenceUnavailable(), False),
+    (ReportReadUnavailable("report_selection_changed"), False),
+    (ReportReadUnavailable("report_selection_changed", maintain=True), True),
+])
 async def test_observation_service_only_wakes_maintenance_when_requested(
-        observation_policy, observation, monkeypatch, error, runtime):
+        observation_policy, observation, monkeypatch, error, maintain, runtime):
     result = object()
     owner = runtime.questions
     read_call = Mock(wraps=owner.findings)
@@ -136,7 +140,7 @@ async def test_observation_service_only_wakes_maintenance_when_requested(
     discard.assert_not_called()
     read_call.assert_called_once()
     assert read_call.call_args.kwargs["cancellation_check"]() is True
-    if isinstance(error, ReportReadUnavailable):
+    if maintain:
         maintenance.assert_called_once_with(ACCOUNT)
     else:
         maintenance.assert_not_called()

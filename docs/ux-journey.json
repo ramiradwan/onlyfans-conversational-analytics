@@ -695,8 +695,8 @@
         },
         {
           "kind": "unit",
-          "file": "tests/test_sqlite_projection_store.py",
-          "name": "test_publication_heads_follow_committed_metrics_only"
+          "file": "tests/test_message_analysis_reads.py",
+          "name": "test_a_change_moves_the_marker_also_when_the_number_of_messages_stays"
         },
         {
           "kind": "browser",

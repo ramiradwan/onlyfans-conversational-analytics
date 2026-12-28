@@ -644,13 +644,18 @@
     "tests/test_webauthn_access_events.py": 4
   },
   "analytics": {
+    "tests/test_analysis_admission_from_store.py": 1,
     "tests/test_analysis_facts.py": 1,
+    "tests/test_analysis_runtime_gate.py": 1,
     "tests/test_analytics_backend_rework.py": 1,
     "tests/test_analytics_closure_process.py": 1,
+    "tests/test_analytics_evidence.py": 2,
     "tests/test_analytics_exchange_sqlite.py": 2,
     "tests/test_analytics_lifecycle_receipts.py": 1,
     "tests/test_analytics_package_oracle.py": 1,
     "tests/test_analytics_query_endpoints.py": 1,
+    "tests/test_analytics_runtime.py": 1,
+    "tests/test_append_materialization_work.py": 1,
     "tests/test_canonical_migration_lineages.py": 2,
     "tests/test_catchup_ledger.py": 1,
     "tests/test_continuous_recovery.py": 2,
@@ -663,14 +668,16 @@
     "tests/test_qualification_prepared_inputs.py": 2,
     "tests/test_qualification_prepared_inputs_integration.py": 2,
     "tests/test_question_coverage.py": 2,
+    "tests/test_question_identity_preparation.py": 1,
     "tests/test_sqlite_graph_store.py": 1,
     "tests/test_sqlite_projection_store.py": 2,
     "tests/test_text_analysis_retention_lifecycle.py": 2,
-    "tests/test_tied_insertion_scheduler.py": 1
+    "tests/test_tied_insertion_scheduler.py": 1,
+    "tests/test_visibility_maintenance_protocol.py": 1
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "ad46c618cc5a4051e028805ba2e48696f8bff3179a03cb1031c37669d3da94f5",
+    "inventory_sha256": "de6ae9c52686f350b7f42c355cf38790d86547d053768be987e4038d2648a7a0",
     "changes": {
       "full": {
         "added": [],
@@ -700,11 +707,11 @@
         "modeled_load": {
           "1": 1288,
           "2": 2868,
-          "3": 4515,
-          "4": 2147,
+          "3": 4504,
+          "4": 2149,
           "5": 1228,
-          "6": 1338,
-          "7": 920,
+          "6": 1340,
+          "7": 868,
           "8": 1385
         }
       },
@@ -717,23 +724,29 @@
           "1": 548,
           "2": 498,
           "3": 550,
-          "4": 649,
-          "5": 664,
+          "4": 653,
+          "5": 672,
           "6": 637
         }
       },
       "analytics": {
-        "added": [],
+        "added": [
+          "tests/test_analysis_admission_from_store.py",
+          "tests/test_analysis_runtime_gate.py",
+          "tests/test_analytics_runtime.py",
+          "tests/test_append_materialization_work.py",
+          "tests/test_question_identity_preparation.py",
+          "tests/test_visibility_maintenance_protocol.py"
+        ],
         "removed": [
-          "tests/test_analytics_evidence.py",
           "tests/test_analytics_forced_rebuild.py",
           "tests/test_analytics_rebuild_admission.py",
           "tests/test_generation_throughput.py",
           "tests/test_question_connections.py"
         ],
         "modeled_load": {
-          "1": 184,
-          "2": 374
+          "1": 250,
+          "2": 382
         }
       }
     },

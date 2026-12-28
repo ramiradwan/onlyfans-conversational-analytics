@@ -740,10 +740,6 @@
         "reason": "A second native Windows process must observe the same directory lease and refuse before launching a competing workload."
       },
       {
-        "selector": "tests/test_targeted_visibility_benchmark.py::test_atomic_status_replaces_non_evidence_sidecar",
-        "reason": "Atomic replacement of an existing status file must work with Windows filesystem semantics."
-      },
-      {
         "selector": "tests/test_companion_onboarding_progress.py",
         "reason": "Persistent companion authentication and configuration readiness on Windows SQLite."
       },
@@ -974,68 +970,48 @@
         "reason": "Composed findings retirement, retained client receipts and matched encrypted restore require Windows lifecycle coverage."
       },
       {
-        "selector": "tests/test_question_connections.py",
-        "reason": "Runtime-owned encrypted read handles require native Windows file identity, fresh private-file ACL checks, cursor revocation and truthful shutdown ownership."
+        "selector": "tests/test_question_identity_preparation.py",
+        "reason": "Check question snapshots and reader budgets with the Windows SQLCipher driver."
       },
       {
         "selector": "tests/test_analytics_closure_process.py",
-        "reason": "SQLite generation, recovery, connection, process ownership or persisted graph behavior on the fixed Windows runtime."
+        "reason": "Exercise storage, recovery and process ownership with the Windows SQLCipher runtime."
       },
       {
         "selector": "tests/test_analytics_query_endpoints.py",
-        "reason": "SQLite generation, recovery, connection, process ownership or persisted graph behavior on the fixed Windows runtime."
+        "reason": "Exercise storage, recovery and process ownership with the Windows SQLCipher runtime."
       },
       {
         "selector": "tests/test_continuous_recovery.py",
-        "reason": "SQLite generation, recovery, connection, process ownership or persisted graph behavior on the fixed Windows runtime."
+        "reason": "Exercise storage, recovery and process ownership with the Windows SQLCipher runtime."
       },
       {
-        "selector": "tests/test_generation_throughput.py",
-        "reason": "SQLite generation, recovery, connection, process ownership or persisted graph behavior on the fixed Windows runtime."
+        "selector": "tests/test_append_materialization_work.py",
+        "reason": "Check that appends read only the required source rows on Windows."
       },
       {
         "selector": "tests/test_sqlite_graph_store.py",
-        "reason": "SQLite generation, recovery, connection, process ownership or persisted graph behavior on the fixed Windows runtime."
+        "reason": "Exercise storage, recovery and process ownership with the Windows SQLCipher runtime."
       },
       {
         "selector": "tests/test_sqlite_projection_store.py",
-        "reason": "SQLite generation, recovery, connection, process ownership or persisted graph behavior on the fixed Windows runtime."
+        "reason": "Exercise storage, recovery and process ownership with the Windows SQLCipher runtime."
       },
       {
-        "selector": "tests/test_analytics_backend_rework.py::test_http_projection_failure_is_sanitized_and_recovery_is_coalesced",
-        "reason": "Windows file sharing and scheduler-owned WAL handles must permit deliberate fault injection while preserving HTTP sanitization and coalesced recovery."
+        "selector": "tests/test_analytics_backend_rework.py::test_summary_waits_for_current_rows_without_starting_analysis",
+        "reason": "A Summary request waits for the follower without starting a second Windows worker."
       },
       {
         "selector": "tests/test_tied_insertion_scheduler.py::test_scheduler_idle_insertion_keeps_queries_cleanup_and_rebuild_equality",
         "reason": "Windows event-loop wakeups must preserve the full real idle interval before verifying scheduler reuse, query currentness and cleanup."
       },
       {
-        "selector": "tests/test_analytics_backend_rework.py::test_projection_shutdown_is_awaited_and_fail_closed",
-        "reason": "Windows-sensitive scheduler, filesystem, subprocess or ACL behavior."
+        "selector": "tests/test_analytics_runtime.py",
+        "reason": "Shutdown must join the follower and readers before releasing encrypted files and respect the original deadline."
       },
       {
-        "selector": "tests/test_analytics_backend_rework.py::test_projection_shutdown_joins_cooperative_owned_worker",
-        "reason": "Windows-sensitive scheduler, filesystem, subprocess or ACL behavior."
-      },
-      {
-        "selector": "tests/test_analytics_backend_rework.py::test_projection_startup_recovers_unscheduled_canonical_accounts",
-        "reason": "Windows-sensitive scheduler, filesystem, subprocess or ACL behavior."
-      },
-      {
-        "selector": "tests/test_analytics_backend_rework.py::test_projection_get_keeps_event_loop_responsive_during_canonical_read",
-        "reason": "Windows-sensitive scheduler, filesystem, subprocess or ACL behavior."
-      },
-      {
-        "selector": "tests/test_analytics_backend_rework.py::test_scheduler_canonical_io_does_not_hold_state_lock_or_event_loop",
-        "reason": "Windows-sensitive scheduler, filesystem, subprocess or ACL behavior."
-      },
-      {
-        "selector": "tests/test_analytics_backend_rework.py::test_scheduler_builds_different_accounts_concurrently",
-        "reason": "Windows-sensitive scheduler, filesystem, subprocess or ACL behavior."
-      },
-      {
-        "selector": "tests/test_analytics_backend_rework.py::test_different_accounts_publish_concurrently_without_global_io_lock",
-        "reason": "Windows-sensitive scheduler, filesystem, subprocess or ACL behavior."
+        "selector": "tests/test_visibility_maintenance_protocol.py",
+        "reason": "Run the visibility collector with the Windows worker and its normal maintenance interval."
       },
       {
         "selector": "tests/test_analytics_backend_rework.py::test_aware_timestamps_and_equal_time_source_order_survive_sqlite",
@@ -1070,8 +1046,8 @@
         "reason": "A direct upgrade from version 20 must rebuild and publish once through the scheduler on Windows."
       },
       {
-        "selector": "tests/test_analytics_evidence.py::test_scoped_binding_sql_interrupt_preserves_request_failure",
-        "reason": "The fixed Windows SQLCipher runtime must preserve deadline and cancellation failures through the SQL progress handler and evidence binding while sharing only the original request-scope connection."
+        "selector": "tests/test_analytics_evidence.py::test_transaction_evidence_sql_interrupt_preserves_request_failure",
+        "reason": "The Windows SQLCipher progress handler must preserve cancellation and deadline failures during evidence reads."
       },
       {
         "selector": "tests/test_catchup_ledger.py::test_migration_seeds_latest_completed_generation",
@@ -1098,8 +1074,8 @@
         "reason": "Encrypted exchange publications preserve source bindings and interrupted import recovery on Windows."
       },
       {
-        "selector": "tests/test_analytics_forced_rebuild.py",
-        "reason": "Forced rebuilds recompute, coalesce and cancel through the bounded scheduler on Windows."
+        "selector": "tests/test_analysis_runtime_gate.py",
+        "reason": "Analysis admission and cleanup must remain independent on the Windows runtime."
       },
       {
         "selector": "tests/test_analytics_lifecycle_receipts.py",
@@ -1114,8 +1090,8 @@
         "reason": "Retained acquisition evidence invalidates bounded question and source bindings on Windows."
       },
       {
-        "selector": "tests/test_analytics_rebuild_admission.py",
-        "reason": "Creator rebuilds recheck durable account and analysis authority on Windows."
+        "selector": "tests/test_analysis_admission_from_store.py",
+        "reason": "Windows analysis workers must respect the retained account authorization before processing messages."
       },
       {
         "selector": "tests/test_message_analysis.py",
@@ -1314,7 +1290,6 @@
     "tests/test_sqlite_canonical_persistence.py": 2,
     "tests/test_sqlite_connection_lifecycle.py": 1,
     "tests/test_startup_maintenance.py": 2,
-    "tests/test_targeted_visibility_benchmark.py": 1,
     "tests/test_text_analysis_client.py": 1,
     "tests/test_text_analysis_enrollment.py": 3,
     "tests/test_text_analysis_enrollment_runtime.py": 1,
