@@ -23,12 +23,13 @@ def point_changes(snapshot, account, publication, check):
     db = snapshot.question_db
     watermark = json.loads(publication["canonical_high_water_json"])
     if (watermark.get("source_rows") != 1 or watermark.get("source_schema") != snapshot.identity_proof.token.schema
-            or db.execute("PRAGMA user_version").fetchone()[0] < 35):
+            or db.execute("PRAGMA user_version").fetchone()[0] < 45):
         return None
-    # A newer witness can consume addresses before local activation or be withdrawn.
+    # Outside the retained history only whole conversations can be verified.
     if not db.execute("""SELECT 1 FROM analytics_projection_witness_sequences
-            WHERE creator_account_id=? AND last_witness_sequence=?""",
-            (account, publication["witness_sequence"])).fetchone():
+            JOIN canonical_revision_marks USING (creator_account_id)
+            WHERE creator_account_id=? AND last_witness_sequence=? AND revision=?""",
+            (account, publication["witness_sequence"], publication["canonical_revision"])).fetchone():
         return None
     revision = publication["canonical_revision"]
     changes = defaultdict(dict)

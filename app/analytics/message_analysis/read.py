@@ -38,7 +38,7 @@ class MessageAnalysisUnavailable(RuntimeError):
     ``absent``     the messages file doesn't have the account
     ``opening``    the analysis file isn't open yet
     ``behind``     a change of the messages hasn't reached the rows
-    ``comparing``  the messages file was exchanged, and the rows are compared with it
+    ``comparing``  rows from an unverified history are being retired
     ``filling``    a message of the period isn't counted yet
     ``refused``    messages aren't counted, and the account may not analyze any
     ``expired``    a message that may no longer be shown hasn't been removed
@@ -209,7 +209,7 @@ class MessageAnalysis:
     def heads(self) -> dict[str, Any]:
         """A marker that moves with everything a complete answer depends on, and the days until every message is counted."""
         counted = () if self.counted_from else (self._sums["messages"], self._missing)
-        position = [self._position[name] for name in ("epoch", "revision", "analyzer_no", "repairs")]
+        position = [self._position[name] for name in ("epoch", "revision", "mark", "analyzer_no", "repairs")]
         return dict(metrics=sha256(repr((self.account_ref, *position, *counted)).encode()).hexdigest(), counting=self._counting)
 
     @property

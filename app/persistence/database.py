@@ -50,7 +50,7 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44), 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
@@ -80,6 +80,7 @@ _DURABLE_CATALOG_SHA256 = {
     42: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
     43: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
     44: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
+    45: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
@@ -1427,7 +1428,8 @@ EXPIRY_WORK = """message_ids IS NOT NULL AND erase=0 AND EXISTS (
 
 def finish_canonical_change_record(connection, *, restored=False):
     """Publish the touched scopes at the revision committed by this writer."""
-    if connection.execute("PRAGMA user_version").fetchone()[0] < 30:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version < 30:
         return
     if connection.execute(
         "SELECT 1 FROM schema_migrations WHERE version=30 AND name='canonical_change_record'"
@@ -1437,13 +1439,17 @@ def finish_canonical_change_record(connection, *, restored=False):
         connection.execute("DELETE FROM canonical_change_record")
         connection.execute("UPDATE canonical_change_epochs SET epoch=randomblob(16)")
         return
-    pending = connection.execute(
-        """SELECT p.creator_account_id,min(p.pending_from),h.canonical_revision
+    # The pending index orders the touched revisions of each account. Keep its
+    # first one, including the initial -1 marker, before modifying that index.
+    pending = {}
+    for account, previous, revision in connection.execute(
+        """SELECT DISTINCT p.creator_account_id,p.pending_from,h.canonical_revision
            FROM canonical_change_record AS p INDEXED BY canonical_change_pending
            CROSS JOIN account_heads AS h ON h.creator_account_id=p.creator_account_id
-           WHERE p.pending_from IS NOT NULL GROUP BY p.creator_account_id"""
-    ).fetchall()
-    for account, previous, revision in pending:
+           WHERE p.pending_from IS NOT NULL ORDER BY p.creator_account_id,p.pending_from"""
+    ):
+        pending.setdefault(account, (previous, revision))
+    for account, (previous, revision) in pending.items():
         if previous == -1:
             connection.execute(
                 "DELETE FROM canonical_change_record WHERE creator_account_id=? AND scope='account' AND scope_key=''",
@@ -1454,10 +1460,42 @@ def finish_canonical_change_record(connection, *, restored=False):
             connection.execute(
                 "UPDATE account_heads SET canonical_revision=? WHERE creator_account_id=?", (revision, account),
             )
-        connection.execute(
+        published = connection.execute(
             """UPDATE canonical_change_record INDEXED BY canonical_change_pending SET revision=?,pending_from=NULL
                WHERE creator_account_id=? AND pending_from IS NOT NULL""", (revision, account),
         )
+        if version >= 45:
+            _retire_change_locations(connection, account, published.rowcount)
+
+
+def _retire_change_locations(connection, account, published):
+    """Keep the last change of each chat after its individual locations age out.
+
+    Match the number of stamps published by this transaction. Small commits also
+    clear a backlog gradually, even after a large import or a jump in revisions.
+    """
+    old = """FROM canonical_change_record INDEXED BY canonical_change_locations
+             WHERE creator_account_id=?1 AND pending_from IS NULL AND locator!=''
+               AND revision<(SELECT revision FROM canonical_revision_marks WHERE creator_account_id=?1
+                             ORDER BY revision LIMIT 1)"""
+    if not connection.execute(f"SELECT 1 {old} LIMIT 1", (account,)).fetchone():
+        return
+    batch = f"{old} ORDER BY revision,scope,scope_key,locator LIMIT ?2"
+    parameters = (account, max(64, published))
+    # Only blank locations are written here, so both queries see exactly the same batch.
+    connection.execute(f"""
+        INSERT INTO canonical_change_record(creator_account_id,scope,scope_key,revision,is_removed)
+        SELECT ?1,scope,scope_key,max(revision),NOT EXISTS (
+            SELECT 1 FROM account_chats WHERE creator_account_id=?1 AND chat_id=scope_key AND is_deleted=0
+        )
+        FROM (SELECT scope,scope_key,revision {batch})
+        GROUP BY scope,scope_key
+        ON CONFLICT DO UPDATE SET revision=excluded.revision
+        WHERE revision<excluded.revision""", parameters)
+    connection.execute(f"""
+        DELETE FROM canonical_change_record WHERE (creator_account_id,scope,scope_key,locator) IN (
+            SELECT creator_account_id,scope,scope_key,locator {batch}
+        )""", parameters)
 
 
 CanonicalPosition = tuple[bytes | None, int | None]

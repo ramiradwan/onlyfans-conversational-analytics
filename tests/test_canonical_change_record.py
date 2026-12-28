@@ -61,7 +61,7 @@ INBOX_SOURCE_METHODS = {
     "_write_conversation_summaries", "_process_conversation_ids", "catch_up",
 }
 WORKFLOW_TABLES = {"projection_work", "projection_activation_intents", "analytics_source_tokens",
-                   "canonical_change_epochs", "canonical_change_record", "knowledge_store_identity",
+                   "canonical_change_epochs", "canonical_change_record", "canonical_revision_marks", "knowledge_store_identity",
                    "authoritative_pair", "analytics_change_heads", "analytics_projection_witness_sequences"}
 
 
@@ -413,6 +413,98 @@ def _restart(connection, previous, account=ACCOUNT):
     assert current[0] and current[0] != previous[0] and scopes is None
     assert current == _position(connection, account)
     return current
+
+
+def test_location_cleanup_is_bounded_and_preserves_chat_changes(database):
+    _setup(database)
+    with database.transaction() as db:
+        start = _position(db)
+        for i in range(135):
+            _message(db, "first", f"batch-{i}")
+        db.execute("DELETE FROM account_messages WHERE message_id='old'")
+    with database.transaction() as db:
+        db.execute("UPDATE account_chats SET display_name='renamed' WHERE chat_id='first'")
+    with database.read() as db:
+        before, changes = read_canonical_changes(db, ACCOUNT, start)
+        assert changes == {("conversation", "first"), ("conversation", "second")}
+        newest = db.execute("SELECT max(revision) FROM canonical_change_record WHERE scope_key='first'").fetchone()[0]
+
+    def locations(db):
+        return db.execute("SELECT count(*) FROM canonical_change_record WHERE locator!=''").fetchone()[0]
+
+    advance = "UPDATE account_heads SET canonical_revision=canonical_revision+20000 WHERE creator_account_id=?"
+    with pytest.raises(RuntimeError, match="rollback"):
+        with database.transaction() as db:
+            total = locations(db)
+            db.execute("INSERT INTO canonical_change_requests VALUES (?,'conversation','second')", (ACCOUNT,))
+            db.execute(advance, (ACCOUNT,))
+            finish_canonical_change_record(db)
+            assert locations(db) == total - 64
+            raise RuntimeError("rollback")
+    with database.transaction() as db:
+        assert _position(db) == before and locations(db) == total
+        # A writer can touch a chat and a location before advancing the head.
+        _message(db, "other", "new")
+        db.execute("UPDATE account_chats SET display_name='later' WHERE chat_id='second'")
+        db.execute(advance, (ACCOUNT,))
+        db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+1")
+    with database.read() as db:
+        assert locations(db) == total + 1 - 64
+    for _ in range(2):
+        with database.transaction() as db:
+            db.execute("INSERT INTO canonical_change_requests VALUES (?,'conversation','other')", (ACCOUNT,))
+            db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+1")
+    with database.read() as db:
+        assert locations(db) == 1
+        assert db.execute("SELECT revision FROM canonical_change_record WHERE scope_key='first'").fetchone()[0] == newest
+        assert read_canonical_changes(db, ACCOUNT, start)[1] == changes | {("conversation", "other")}
+        assert read_canonical_changes(db, ACCOUNT, before)[1] == {("conversation", "second"), ("conversation", "other")}
+
+
+def test_location_history_keeps_up_with_repeated_large_commits(database):
+    _setup(database)
+    for batch in range(5):
+        with database.transaction() as db:
+            for index in range(127):
+                _message(db, "first", f"batch-{batch}-{index}")
+                if index == 1:  # More messages can arrive after the writer advances its head.
+                    db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+20000 WHERE creator_account_id=?",
+                               (ACCOUNT,))
+        with database.read() as db:
+            assert db.execute("SELECT count(*) FROM canonical_change_record WHERE locator!=''").fetchone()[0] == 127
+
+
+def test_rewind_then_reuse_of_revision_preserves_only_the_new_epoch(database):
+    _setup(database)
+    with database.transaction() as db:
+        db.execute("UPDATE account_heads SET canonical_revision=20001")
+        old = _position(db)
+        mark = db.execute("SELECT mark FROM canonical_revision_marks WHERE revision=20001").fetchone()[0]
+        db.execute("UPDATE account_heads SET canonical_revision=1")
+        rewind = _restart(db, old)
+        assert [row[0] for row in db.execute("SELECT revision FROM canonical_revision_marks")] == [1]
+        _message(db, "other", "new")
+        db.execute("UPDATE account_heads SET canonical_revision=20001")
+    with database.read() as db:
+        assert read_canonical_changes(db, ACCOUNT, rewind)[1] == {("conversation", "other")}
+        assert db.execute("SELECT mark FROM canonical_revision_marks WHERE revision=20001").fetchone()[0] != mark
+        assert read_canonical_changes(db, ACCOUNT, old)[1] is None
+
+
+def test_restored_epoch_keeps_only_its_current_mark(database):
+    _setup(database)
+    with database.transaction() as db:
+        db.execute("UPDATE account_heads SET canonical_revision=3")
+        previous = _position(db)
+        mark = db.execute("SELECT mark FROM canonical_revision_marks WHERE revision=3").fetchone()[0]
+        finish_canonical_change_record(db, restored=True)
+    with database.read() as db:
+        assert _restart(db, previous)[1] == 3
+        assert dict(db.execute("SELECT revision,mark FROM canonical_revision_marks")) == {3: mark}
+        assert not db.execute("SELECT 1 FROM canonical_change_record").fetchone()
+    with database.transaction() as db:
+        db.execute("DELETE FROM account_heads")
+        assert not db.execute("SELECT 1 FROM canonical_revision_marks").fetchone()
 
 
 def test_head_gap_requires_full_verification(database):

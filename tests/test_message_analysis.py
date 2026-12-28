@@ -156,8 +156,8 @@ def test_averages_are_rounded_once_from_exact_sums(tmp_path):
     check_equal(world)
 
 
-def test_changes_are_applied_after_a_publication_has_cleaned_their_addresses(world, tmp_path):
-    """A cleaned change is known by its chat alone, and the chat is listed at its last change, which may have an address."""
+def test_changes_are_applied_after_their_locations_have_aged_out(world, tmp_path):
+    """Some changes have only a chat stamp and others still have a location."""
     first = world.accounts[0]
     with world.messages.read() as db:
         early, late = zip(*db.execute("""SELECT min(message_id),max(message_id) FROM account_messages
@@ -168,7 +168,7 @@ def test_changes_are_applied_after_a_publication_has_cleaned_their_addresses(wor
     changes.random.seed(2)
     changes.edit_kind(first)
     changes.rename(first)
-    world.publish(first)
+    world.age_changes(first)
     world.add_message(first, world.pick(first)["chat_id"], world.now)
     for message_id in late:
         with world.messages.transaction() as db:
@@ -177,7 +177,7 @@ def test_changes_are_applied_after_a_publication_has_cleaned_their_addresses(wor
         world.retention.delete_message("first", message_id)
     with world.messages.read() as db:
         assert db.execute("""SELECT count(*) FROM canonical_change_record WHERE creator_account_id='first' AND locator<>''
-            AND revision>(SELECT revision FROM canonical_consumed_locations WHERE creator_account_id='first')""").fetchone()[0] == 4
+            AND revision>(SELECT min(revision) FROM canonical_revision_marks WHERE creator_account_id='first')""").fetchone()[0] == 4
     for groups in range(4):
         ended = world.copy(tmp_path / str(groups))
         ended.follow(groups)
@@ -206,6 +206,120 @@ def test_a_row_number_used_again_belongs_to_the_new_message(world):
     assert place_of(world, first, "after") == place
     world.follow()
     assert stored_rows(world, first)[place].message_id == "after"
+    check_equal(world)
+
+
+@pytest.mark.parametrize("history", ["retained", "pruned", "restarted"])
+def test_a_partial_revision_checks_the_history_before_the_saved_mark(world, monkeypatch, history):
+    """A later mark proves the snapshot, not that its unfinished group can still be replayed."""
+    first = world.accounts[0]
+    monkeypatch.setattr(follow, "CHANGES", 2)
+    with world.messages.transaction() as db:
+        db.execute("""DELETE FROM account_messages WHERE rowid IN (
+            SELECT rowid FROM account_messages WHERE creator_account_id='first' ORDER BY rowid LIMIT 8)""")
+        # A writer can skip revision numbers. The previous integer need not be a mark.
+        db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+11 WHERE creator_account_id='first'")
+    with world.messages.transaction() as db:
+        db.execute("UPDATE account_chats SET platform_user_id='reassigned' WHERE creator_account_id='first'")
+    assert world.follow(1)
+    with world.rows.read() as db:
+        revision, mark, applied = db.execute(
+            "SELECT revision,mark,applied FROM message_analysis_accounts WHERE account_no=1").fetchone()
+    assert revision == applied + 2
+    if history != "retained":
+        world.age_changes(first, keep=1)
+    with world.messages.read() as db:
+        marks = dict(db.execute("SELECT revision,mark FROM canonical_revision_marks WHERE creator_account_id='first'"))
+        assert marks[revision] == mark and applied not in marks
+        if history != "retained":
+            assert min(marks) == revision
+            assert not db.execute("""SELECT 1 FROM canonical_change_record WHERE creator_account_id='first'
+                AND locator!='' AND revision=?""", (applied + 1,)).fetchone()
+    if history == "restarted":
+        world.worker = world.new_worker()
+    assert world.follow(1)
+    assert value(world, "SELECT compared FROM message_analysis_accounts WHERE account_no=1") == (
+        None if history == "retained" else 0)
+    assert reason(world, first) == ("behind" if history == "retained" else "comparing")
+    with world.opened():
+        while world.follow(1):
+            check_nothing_removed_is_shown(world)
+    check_equal(world)
+    assert value(world, "SELECT max(repairs) FROM message_analysis_accounts") == 0
+
+
+@pytest.mark.parametrize("admitted", [True, False], ids=["on", "off"])
+def test_a_fork_with_identical_coordinates_cannot_keep_the_previous_analysis(tmp_path, admitted):
+    world = World(tmp_path)
+    account = world.accounts[0]
+    chat = world.add_chat(account)
+    world.follow()
+    fork = world.copy(tmp_path / "fork")
+    for copy, text in ((world, "great"), (fork, "sorry")):
+        copy.add_message(copy.accounts[0], chat, world.now, text=text, message_id="same")
+        copy.follow()
+    place = place_of(world, account, "same")
+    assert place == place_of(fork, account, "same")
+    previous, expected = (stored_rows(copy, account)[place] for copy in (world, fork))
+    assert previous[:7] == expected[:7] and previous.sentiment != expected.sentiment
+    with world.read(account) as state:
+        old_marker = state.heads["metrics"]
+    replacement = tmp_path / "other-messages"
+    keep(fork.messages, replacement)
+    put_back(world.messages, replacement)
+    world.admitted = admitted
+    assert reason(world, account) == "behind"
+    while world.follow(1):
+        if reason(world, account) is None:
+            # Check the first readable result, before any subsequent daily repair.
+            assert admitted, "the previous result was readable without permission to analyze the new file"
+            assert stored_rows(world, account)[place] == expected
+            break
+    if not admitted:
+        assert reason(world, account) == "refused" and not stored_rows(world, account)
+        world.admitted = True
+        world.follow()
+    with world.read(account) as state:
+        state.require_filled(None)
+        assert state.heads["metrics"] != old_marker
+    assert stored_rows(world, account)[place] == expected
+    check_equal(world)
+
+
+def test_a_replaced_file_returning_during_cleanup_cannot_cancel_the_reset(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    account = world.accounts[0]
+    chat = world.add_chat(account)
+    world.follow()
+    fork = world.copy(tmp_path / "fork")
+    world.analyzer.unlucky = "unlucky"
+    for text in ("great", "thanks", "unlucky"):
+        world.add_message(account, chat, world.now, text=text)
+    world.follow()
+    world.admitted = False
+    world.add_message(account, chat, world.now, text="later")
+    world.follow()
+    assert value(world, "SELECT count(DISTINCT failed) FROM message_analysis_missing") == 2
+    change_rows(world, "UPDATE message_analysis_accounts SET check_stage=0,checked=1")
+    original, alternate = tmp_path / "original", tmp_path / "alternate"
+    keep(world.messages, original)
+    keep(fork.messages, alternate)
+    put_back(world.messages, alternate)
+    monkeypatch.setattr(follow, "COMPARED", 1)
+    for remaining in (3, 2, 1, 0):
+        assert world.follow(1)
+        if remaining == 3:
+            put_back(world.messages, original)
+            world.worker = world.new_worker()
+        assert reason(world, account) == "comparing"
+        assert not message_analysis_follows(world.rows, world.messages, account.name, inf)
+        assert value(world, """SELECT (SELECT count(*) FROM message_analysis)
+            + (SELECT count(*) FROM message_analysis_missing)""") == remaining
+    world.follow()
+    assert reason(world, account) == "refused"
+    assert value(world, "SELECT check_stage IS NULL AND checked IS NULL FROM message_analysis_accounts")
+    world.admitted = True
+    world.follow()
     check_equal(world)
 
 
@@ -363,7 +477,7 @@ def test_no_group_looks_at_every_message(world, monkeypatch):
 
     first = world.accounts[0]
     changes = Changes(world)
-    for change in (changes.arrive, changes.delete_message, changes.rename, changes.publish, changes.arrive, changes.delete_conversation):
+    for change in (changes.arrive, changes.delete_message, changes.rename, changes.age_changes, changes.arrive, changes.delete_conversation):
         change(first)
     world.now += timedelta(days=30)
     change_rows(world, "UPDATE message_analysis_accounts SET mark=zeroblob(16) WHERE account_no=2")
@@ -424,7 +538,7 @@ def test_a_failed_message_lowers_the_coverage_until_it_leaves_and_is_tried_again
 
 
 def test_a_failed_message_that_turns_out_to_be_a_system_entry_is_forgotten(world):
-    """Also when a publication has cleaned the change, and only the chat is known."""
+    """Also when the changed message is outside the retained history."""
     first, world.analyzer.unlucky = world.accounts[0], "unlucky"
     chat = world.pick(first, "account_chats")["chat_id"]
     message = world.add_message(first, chat, world.now, text="unlucky")
@@ -433,7 +547,7 @@ def test_a_failed_message_that_turns_out_to_be_a_system_entry_is_forgotten(world
     world.add_message(first, chat, world.now, text="unlucky", message_id=message, kind="non_message_event")
     for _ in range(3):
         world.add_message(first, chat, world.now)
-    world.publish(first)
+    world.age_changes(first)
     world.follow()
     assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
     check_equal(world)
@@ -461,14 +575,14 @@ def test_without_a_licence_rows_are_only_removed(world):
     assert place not in rows and len(rows) == before - 1
     with world.read(first) as values:
         assert values.counted_from == 0 and samples(values) == (before - 1, before)
-    # System entries don't count, whether they had a row or not, and also when only their chat is known to have changed.
+    # System entries don't count, whether they had a row or not, even at the edge of retained history.
     entries += [world.add_message(first, removed["chat_id"], world.now, text="Sample") for _ in range(2)]
     world.follow()
     for index, counted in enumerate(((before - 2, before), (before - 3, before - 2))):
         for entry in entries[index::2]:
             world.add_message(first, removed["chat_id"], world.now, text="Sample", message_id=entry, kind="non_message_event")
         if index:
-            world.publish(first)
+            world.age_changes(first, keep=3)
         world.follow()
         with world.read(first) as values:
             assert samples(values) == counted
@@ -893,7 +1007,7 @@ def test_analysis_begins_at_once_when_it_is_allowed(world, monkeypatch):
 
 @pytest.mark.parametrize("pending", ["one_large_revision", "a_cleaned_record", "a_new_file"])
 def test_the_thread_goes_on_where_it_was_when_another_writer_held_the_file(world, tmp_path, monkeypatch, small_groups, pending):
-    """The position is stored only at the end of a revision or of a pass over chats. Until then the thread knows it."""
+    """The position is stored only at the end of a revision. Until then the thread knows it."""
     monkeypatch.setattr(follow, "WRITE_SECONDS", inf)
     monkeypatch.setattr(thread_module, "BUSY_MILLISECONDS", 10)
     if pending == "one_large_revision":
@@ -907,11 +1021,15 @@ def test_the_thread_goes_on_where_it_was_when_another_writer_held_the_file(world
             for message_id in messages:
                 world.retention.delete_message(account.name, message_id)
             for _ in range(3):
-                world.publish(account)
+                world.age_changes(account)
     else:
         world.rows.path.unlink()
         world.open(world.folder)
-    needed = world.copy(tmp_path / "undisturbed").follow()
+    undisturbed = world.copy(tmp_path / "undisturbed")
+    # Include account registration, also after losing a position during cleanup.
+    with patch.object(ProjectionsDatabase, "transaction", wraps=undisturbed.rows.transaction) as reference:
+        undisturbed.follow()
+        needed = reference.call_count
     begin, other = ProjectionsDatabase.transaction, ProjectionsDatabase(world.rows.path)
     writes, refused, waits = 0, 0, set()
 
@@ -931,14 +1049,23 @@ def test_the_thread_goes_on_where_it_was_when_another_writer_held_the_file(world
 
     monkeypatch.setattr(ProjectionsDatabase, "transaction", transaction)
     thread = follower(world)
+    # Count the same work as the undisturbed worker above, through its last write.
+    idle, pause = Event(), thread._pause
+
+    def observe(seconds):
+        if seconds == thread_module.IDLE_SECONDS:
+            idle.set()
+        pause(seconds)
+
+    thread._pause = observe
     thread.start()
     try:
-        wait_until(lambda: writes > 300 or filled(world))
+        wait_until(lambda: writes > 300 or idle.is_set())
     finally:
         assert thread.close(20)
-    assert filled(world), (needed, writes, refused)
+    assert idle.is_set() and filled(world), (needed, writes, refused)
     # Each group was written once. A new connection waits as short as the first one.
-    assert writes - refused == needed + 1 + (pending == "a_new_file") and refused > 3
+    assert writes - refused == needed and refused > 3
     assert waits == {10}
     check_equal(world)
 

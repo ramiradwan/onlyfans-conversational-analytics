@@ -13,6 +13,7 @@ import json
 import logging
 from math import inf
 from time import perf_counter
+from typing import NamedTuple
 
 from app.analytics.message_analysis.check import plan_check
 from app.analytics.message_analysis.position import EXPIRY_MARGIN_US, Group, Head, Outcome, Work, continues, places_of, read_heads
@@ -39,9 +40,9 @@ class MessageAnalysisWorker:
                  admitted: Callable[[str], bool], clock: Callable[[], datetime]) -> None:
         self._messages, self._rows, self._analyzer, self._admitted, self._clock = messages, rows, analyzer, admitted, clock
         self._analyzer_no: int | None = None
-        # The last applied change past the stored position, whether changes were lost there, and that position.
+        # The last applied change past the stored position and that position.
         # Whoever finds another position in the file starts from it.
-        self._cursors: dict[int, tuple[tuple, bool, tuple]] = {}
+        self._cursors: dict[int, tuple[tuple, tuple]] = {}
         # The day on which failed messages were last tried again, or how far that is.
         self._retried: dict[int, tuple[int | None, int]] = {}
         # Which accounts may be analyzed in this step.
@@ -99,7 +100,7 @@ class MessageAnalysisWorker:
         plans = chain(
             (self._follow(source, db, work) for work in present),
             (self._leave(db, work) for work in works if work.head is None),
-            (plan(source, db, work) for plan in (self._compare, self._expire, self._retry, self._fill, self._check) for work in present))
+            (plan(source, db, work) for plan in (self._expire, self._retry, self._fill, self._check) for work in present))
         return next((group for group in plans if group is not None), None)
 
     def _write(self, group: Group) -> None:
@@ -167,36 +168,40 @@ class MessageAnalysisWorker:
         return outcomes
 
     def _leave(self, db, work: Work) -> Group:
-        """Remove an account that has left the messages file."""
+        """Retire an account whose rows cannot be used, one bounded group at a time."""
+        self._cursors.pop(work.account_no, None)
+        self._retried.pop(work.account_no, None)
         places = _removals(db, work.account_no)
 
         def forget(db):
             db.execute("DELETE FROM message_analysis_accounts WHERE account_no=?", (work.account_no,))
 
+        # If cleanup stops here, the messages file can still be at the same revision when analysis resumes.
+        reset = dict(filling="missing") | FROM_THE_TOP
+        if work.head is not None:
+            # Keep the read fence, even if the original file comes back. Never
+            # adopt the replacement's mark until a fresh account is registered.
+            reset["compared"] = 0
+            work = Work(None, work.position, work.now)
         if not places:
             return Group(work, also=forget)
-        # If cleanup stops here, the messages file can still be at the same revision when analysis resumes.
         return Group(work, [(place, None) for place in places],
-                     position=lambda count: dict(filling="missing") | FROM_THE_TOP, can_rest=True)
+                     position=lambda count: reset, can_rest=True)
 
     def _follow(self, source, db, work: Work) -> Group | None:
         """Apply the changes since the stored position, in the order of their revisions."""
         position, head = work.position, work.head
+        if position["compared"] is not None:
+            return self._leave(db, work)
         if (position["epoch"], position["revision"], position["mark"], position["applied"]) == (
                 head.epoch, head.revision, head.mark, head.revision):
             return None
         if not continues(source, position, head):
-            # This is another copy of the messages. Only rows whose message is still the same can stay.
-            # The filler finds the others again.
-            return Group(work, position=lambda count: dict(applied=head.revision, compared=0, filling="missing") | FROM_THE_TOP,
-                         committed=lambda count, stored: self._cursors.pop(work.account_no, None),
-                         also=lambda db: db.execute("DELETE FROM message_analysis_missing WHERE account_no=?", (work.account_no,)))
-        cursor, behind, known = self._cursors.get(work.account_no, (None, False, None))
+            # Two histories can give different messages the same stream position.
+            return self._leave(db, work)
+        cursor, known = self._cursors.get(work.account_no, (None, None))
         if known != tuple(position) or cursor[0] <= position["applied"]:
-            cursor, behind = (position["applied"] + 1, "", "", 0), False
-        # A finished publication removes the row numbers up to a revision. Of those only the chat is known, and it is
-        # listed at its last change, so every chat from here on has to be compared.
-        behind = behind or cursor[0] <= head.consumed
+            cursor = (position["applied"] + 1, "", "", 0)
         changes = source.execute("""SELECT revision,scope,scope_key,locator FROM canonical_change_record
             WHERE creator_account_id=? AND pending_from IS NULL AND (revision,scope,scope_key,locator)>(?,?,?,?)
             ORDER BY revision,scope,scope_key,locator LIMIT ?""", (head.account, *cursor, CHANGES)).fetchall()
@@ -206,34 +211,32 @@ class MessageAnalysisWorker:
         for index, change in enumerate(changes):
             if change["scope"] == "conversation" and change["locator"] == "":
                 participant, unlisted = chats.get(change["scope_key"], (None, True))
-                compared = behind or unlisted
-                if compared and index:
+                if unlisted and index:
                     changes, complete = changes[:index], False
                     break
                 if change["scope_key"] in chats:
                     people[digest(conversation_ref(head.account, change["scope_key"]))] = person(
                         head.account, change["scope_key"], participant)
-                if compared:
+                if unlisted:
                     outcomes, whole = self._compare_chat(source, db, work, change["scope_key"])
                     return self._applying(work, outcomes, changes, lambda count: int(whole and count == len(outcomes)),
-                                          complete, behind, people)
+                                          complete, people)
         places = [None if change["locator"] == "" else change["locator"] for change in changes]
         outcomes = self._analyze(source, work, (place for place in places if place is not None))
         return self._applying(work, [(place, outcomes.get(place)) for place in places], changes,
-                              lambda count: count, complete, behind, people)
+                              lambda count: count, complete, people)
 
-    def _applying(self, work, outcomes, changes, applied, complete, behind, people) -> Group:
+    def _applying(self, work, outcomes, changes, applied, complete, people) -> Group:
         """A group of changes. ``applied`` tells how many of them a number of outcomes completes."""
         def position(count):
             done = applied(count)
             if complete and done == len(changes):
                 return dict(applied=work.head.revision)
-            # While chats are compared, the stored position stays where the lost changes begin.
-            return dict(applied=changes[done - 1]["revision"] - 1) if done and not behind else {}
+            return dict(applied=changes[done - 1]["revision"] - 1) if done else {}
 
         def committed(count, stored):
             if applied(count):
-                self._cursors[work.account_no] = tuple(changes[applied(count) - 1]), behind, stored
+                self._cursors[work.account_no] = tuple(changes[applied(count) - 1]), stored
 
         def set_people(db):
             for chat, participant in people.items():
@@ -244,7 +247,12 @@ class MessageAnalysisWorker:
     def _compare_chat(self, source, db, work: Work, chat: str) -> tuple[list, bool]:
         """What differs between a chat's rows and its messages, and whether that is all."""
         reference = digest(conversation_ref(work.head.account, chat))
-        present = _present(source, work.head.account, "m.creator_account_id=? AND m.chat_id=?", chat)
+        present = {place: Identity(*identity) for place, kind, *identity in source.execute("""
+            SELECT m.rowid,m.event_kind_json,retention_utc_us(m.sent_at),
+                   m.winning_stream_epoch,m.winning_source_seq,m.message_id,m.direction='inbound'
+            FROM account_messages m JOIN account_chats c USING (creator_account_id,chat_id)
+            WHERE m.creator_account_id=? AND m.chat_id=? AND m.is_deleted=0 AND c.is_deleted=0""",
+            (work.head.account, chat)) if counts(kind, chat)}
         if not present:
             # Only the row numbers matter. Take the last messages first so none has a successor to update.
             places = places_of(db, """SELECT place FROM (
@@ -254,7 +262,10 @@ class MessageAnalysisWorker:
                 UNION ALL SELECT place FROM message_analysis_missing WHERE account_no=?1 AND conversation_ref=?2 LIMIT ?3""",
                                work.account_no, reference, COMPARED)
             return [(place, None) for place in places], len(places) < COMPARED
-        stored = _stored(db, "c.account_no=? AND c.conversation_ref=?", work.account_no, reference)
+        stored = {place: Identity(*identity) for place, *identity in db.execute("""
+            SELECT m.place,m.at,m.stream_epoch,m.source_seq,m.message_id,m.inbound
+            FROM message_analysis m JOIN message_analysis_chats c USING (chat_no)
+            WHERE c.account_no=? AND c.conversation_ref=?""", (work.account_no, reference))}
         missing = {place: Missing(reference, *rest) for place, *rest in db.execute(
             "SELECT place,at,failed FROM message_analysis_missing WHERE account_no=? AND conversation_ref=?", (work.account_no, reference))}
         outcomes = [(place, None) for place in (*stored, *missing) if place not in present]
@@ -263,24 +274,6 @@ class MessageAnalysisWorker:
         outcomes += [(place, message) for place, message in waiting.items()
                      if missing.get(place) != message and not present[place].same(stored.get(place))]
         return outcomes, True
-
-    def _compare(self, source, db, work: Work) -> Group | None:
-        """Remove rows that don't belong to a message of an exchanged file. The filler adds what is missing."""
-        if work.position["compared"] is None:
-            return None
-        stored = _stored(db, "m.place>? AND +m.account_no=? ORDER BY m.place LIMIT ?", work.position["compared"], work.account_no, COMPARED)
-        present = _present(source, work.head.account, "+m.creator_account_id=? AND m.rowid IN (SELECT value FROM json_each(?))",
-                           json.dumps(list(stored)))
-        stale = [place for place, row in stored.items() if place not in present or not present[place].same(row)]
-
-        def position(count):
-            if count < len(stale):
-                return dict(compared=stale[count - 1])
-            if len(stored) == COMPARED:
-                return dict(compared=max(stored))
-            return dict(compared=None, check_day=None)
-
-        return Group(work, [(place, None) for place in stale], position)
 
     def _expire(self, source, db, work: Work) -> Group | None:
         if work.cut < work.position["expired_at"] - EXPIRY_MARGIN_US:
@@ -356,37 +349,18 @@ def _removals(db, account_no: int, through: float = inf) -> list[int]:
         ORDER BY at {order} LIMIT ?3""", account_no, through, COMPARED)
 
 
-class Identity(tuple):
-    """The chat, time, stream position, id and direction of a message."""
+class Identity(NamedTuple):
+    """A message within one chat of a verified history."""
 
-    @property
-    def at(self) -> int:
-        return self[1]
+    at: int
+    stream_epoch: int
+    source_seq: int
+    message_id: str
+    inbound: int
 
-    def same(self, stored: tuple | None) -> bool:
-        """Whether a stored row belongs to this message. An import has no stream position that tells it from an earlier one."""
-        return self == stored and self[2:4] != (0, 0)
-
-
-def _present(source, account: str, where: str, *values) -> dict[int, Identity]:
-    references: dict[str, bytes] = {}
-    found = {}
-    for place, kind, chat, *identity in source.execute(f"""SELECT m.rowid,m.event_kind_json,m.chat_id,retention_utc_us(m.sent_at),
-            m.winning_stream_epoch,m.winning_source_seq,m.message_id,m.direction='inbound'
-            FROM account_messages m JOIN account_chats c USING (creator_account_id,chat_id)
-            WHERE {where} AND m.is_deleted=0 AND c.is_deleted=0""", (account, *values)):
-        if not counts(kind, chat):
-            continue
-        if chat not in references:
-            references[chat] = digest(conversation_ref(account, chat))
-        found[place] = Identity((references[chat], *identity))
-    return found
-
-
-def _stored(db, where: str, *values) -> dict[int, tuple]:
-    return {place: tuple(identity) for place, *identity in db.execute(f"""SELECT m.place,c.conversation_ref,m.at,
-        m.stream_epoch,m.source_seq,m.message_id,m.inbound FROM message_analysis m JOIN message_analysis_chats c USING (chat_no)
-        WHERE {where}""", values)}
+    def same(self, stored: Identity | None) -> bool:
+        """Imports have no stream position that distinguishes them from earlier imports."""
+        return self == stored and (self.stream_epoch, self.source_seq) != (0, 0)
 
 
 def _chats(source, account: str, chats: list[str]) -> dict[str, tuple[str | None, bool]]:

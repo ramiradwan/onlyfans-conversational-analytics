@@ -207,23 +207,12 @@ class World:
             return db.execute(f"SELECT * FROM {table} WHERE creator_account_id=? AND is_deleted=0 ORDER BY rowid LIMIT 1 OFFSET ?",
                               (account.name, self.random.randrange(count))).fetchone() if count else None
 
-    def publish(self, account: Account) -> None:
-        """A finished generation replaces the change locations up to its revision by their chats."""
+    def age_changes(self, account: Account, *, keep=0) -> None:
+        """Advance the mark horizon, leaving the last keep revisions in reach."""
         with self.messages.transaction() as db:
-            revision = db.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?", (account.name,)).fetchone()[0]
-            generation, sequence = str(uuid4()), db.execute(
-                "SELECT ifnull(max(witness_sequence),0)+1 FROM analytics_projection_activation_intents").fetchone()[0]
-            values = dict(
-                intent_id=generation, creator_account_id=account.name, generation_id=generation, account_ref=account_ref(account.name),
-                canonical_revision=max(0, revision - self.random.randrange(3)), witness_sequence=sequence, state="reserved",
-                reserved_at=stamp(self.now), pipeline_revision="r", writer_owner_id="test", writer_owner_pid=1,
-                writer_process_started_at=stamp(self.now), writer_instance_nonce="test",
-                **dict.fromkeys(("canonical_content_digest", "projection_digest", "graph_digest", "pipeline_config_digest",
-                                 "pipeline_identity_digest", "writer_capability_digest", "publication_capability_digest"), "sha256:" + "0" * 64))
-            db.execute(f"INSERT INTO analytics_projection_activation_intents({','.join(values)}) VALUES ({','.join('?' * len(values))})",
-                       tuple(values.values()))
-            db.execute("UPDATE analytics_projection_activation_intents SET state='completed',completed_at=? WHERE intent_id=?",
-                       (stamp(self.now), generation))
+            db.execute("INSERT INTO canonical_change_requests VALUES (?,'account','')", (account.name,))
+            db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+? WHERE creator_account_id=?",
+                       (20_000 - keep, account.name))
 
     def cut(self) -> int:
         return microseconds(self.now - RESULT_RETENTION) + EXPIRY_MARGIN_US
@@ -239,7 +228,7 @@ class Changes:
     """Random changes of every kind the app has."""
 
     WEIGHTS = dict(arrive=30, late=20, new_chat=3, edit_kind=8, platform_delete=6, delete_message=6, platform_delete_chat=1,
-                   delete_conversation=2, delete_participant=1, expire=8, rename=3, publish=5, bring_back=8)
+                   delete_conversation=2, delete_participant=1, expire=8, rename=3, age_changes=5, bring_back=8)
 
     def __init__(self, world: World) -> None:
         self.world, self.random, self.made, self.removed = world, world.random, Counter(), []
@@ -326,8 +315,8 @@ class Changes:
         with self.world.messages.transaction() as db:
             db.execute("UPDATE account_chats SET platform_user_id=? WHERE creator_account_id=? AND chat_id=?", (person, account.name, chat))
 
-    def publish(self, account):
-        self.world.publish(account)
+    def age_changes(self, account):
+        self.world.age_changes(account, keep=self.random.randrange(3))
 
     def bring_back(self, account):
         """The creator imports a removed message again, under its id and with another text."""

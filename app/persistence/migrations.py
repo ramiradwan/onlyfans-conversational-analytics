@@ -676,11 +676,17 @@ class MigrationRunner:
 
     @staticmethod
     def _validate_change_record(connection: sqlite3.Connection, *migrations: Migration) -> None:
-        definitions = re.findall(
-            r"^(CREATE (?:TABLE|INDEX|VIEW|TRIGGER) (canonical_change_\w+)\b.*?);(?=\n\n|\n?\Z)",
-            "\n\n".join(m.sql for m in migrations), re.MULTILINE | re.DOTALL,
-        )
-        expected = {name: sql for sql, name in definitions}
+        expected = {}
+        for migration in migrations:
+            for statement in sqlite3.script_statements(migration.sql):
+                match = re.search(r"^(CREATE|DROP) (?:TABLE|INDEX|VIEW|TRIGGER) (canonical_change_\w+)\b",
+                                  statement, re.MULTILINE)
+                if match:
+                    action, name = match.groups()
+                    if action == "DROP":
+                        expected.pop(name, None)
+                    else:
+                        expected[name] = statement[match.start():-1]  # Omit comments and the terminating semicolon.
         installed = dict(connection.execute(
             "SELECT name,sql FROM sqlite_master WHERE name GLOB 'canonical_change_*'"
         ))
