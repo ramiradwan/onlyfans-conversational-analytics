@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from collections.abc import Iterator
 from ctypes import wintypes
 from pathlib import Path
@@ -21,7 +22,7 @@ from uuid import uuid4
 
 import pytest
 
-from packaging_fixture import configured_release_source
+from packaging_fixture import configured_release_source, write_pyinstaller_standin
 
 from app import packaged_entry
 
@@ -336,66 +337,6 @@ public static class ListenerLauncher {
     return executable
 
 
-def _write_pyinstaller_standin(
-    tmp_path: Path, *, listener_executable: Path | None = None
-) -> Path:
-    """Stage a runnable Windows executable for a real Inno Setup invocation."""
-
-    standin = tmp_path / "pyinstaller_standin.py"
-    standin.write_text(
-        f"""
-import os
-import shutil
-import sys
-from pathlib import Path
-
-root = Path({str(ROOT)!r})
-arguments = sys.argv[1:]
-dist = Path(arguments[arguments.index('--distpath') + 1])
-stage = dist / 'Brain'
-(stage / '_internal').mkdir(parents=True)
-shutil.copyfile(Path({str(listener_executable)!r}) if {listener_executable is not None!r} else Path(os.environ['ComSpec']), stage / 'Brain.exe')
-shutil.copyfile(stage / 'Brain.exe', root / 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/Bridge.exe')
-def ignored_data(directory, names):
-    return [name for name in names if name == '__pycache__' or (
-        (Path(directory) / name).is_file() and Path(name).suffix.lower() in ('.pyc', '.pyo')
-    )]
-for relative in (
-    'app/templates',
-    'app/onboarding',
-    'app/static/dist',
-    'app/persistence/sql',
-    'app/persistence/auth_sql',
-    'app/persistence/projection_sql',
-    'app/analytics/sql',
-    'contracts',
-    'shared/onboarding',
-    'shared/desktop-onboarding',
-    'shared/browser-tasks',
-):
-    shutil.copytree(root / relative, stage / '_internal' / relative, ignore=ignored_data)
-provisioning = stage / '_internal' / 'app' / 'provisioning'
-provisioning.mkdir()
-for name in ('creator-platform-data-risk-disclosure.html',):
-    shutil.copyfile(root / 'app' / 'provisioning' / name, provisioning / name)
-core = stage / '_internal' / 'app' / 'core'
-core.mkdir()
-shutil.copyfile(root / 'app' / 'core' / 'customer-release.json', core / 'customer-release.json')
-shutil.copyfile(root / 'app' / 'core' / 'signing-parameter-release.json', core / 'signing-parameter-release.json')
-security = stage / '_internal' / 'app' / 'security'
-security.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(root / 'app' / 'security' / 'signing-publication-trust.json', security / 'signing-publication-trust.json')
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
-    command = tmp_path / "pyinstaller.cmd"
-    command.write_text(
-        f'@echo off\r\n"{sys.executable}" "{standin}" %*\r\n', encoding="ascii"
-    )
-    return command
-
-
 def _build_real_installer(tmp_path: Path, *, serves_health: bool = False) -> Path:
     """Use the production build script and real Inno compiler, not an installer stand-in."""
 
@@ -403,8 +344,8 @@ def _build_real_installer(tmp_path: Path, *, serves_health: bool = False) -> Pat
         "Inno Setup is required for packaging-smoke installer falsifiers"
     )
     listener_executable = _write_listener_executable(tmp_path) if serves_health else None
-    pyinstaller = _write_pyinstaller_standin(
-        tmp_path, listener_executable=listener_executable
+    pyinstaller = write_pyinstaller_standin(
+        tmp_path, ROOT, executable=listener_executable or Path(os.environ["ComSpec"])
     )
     output = tmp_path / "build-output"
     built = subprocess.run(
@@ -561,7 +502,12 @@ def test_build_stages_contract_data_without_generated_caches(non_listening_insta
         assert (staged / relative).read_bytes() == (source / relative).read_bytes()
     manifest = json.loads((staged / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["files"]
-    assert all((staged / entry["path"]).is_file() for entry in manifest["files"])
+    with zipfile.ZipFile(staged / "snapshot.zip") as archive:
+        assert archive.namelist() == [entry["path"] for entry in manifest["files"]]
+        for member, entry in zip(archive.infolist(), manifest["files"], strict=True):
+            assert member.compress_type == zipfile.ZIP_STORED
+            assert hashlib.sha256(archive.read(member)).hexdigest() == entry["sha256"]
+            assert not (staged / member.filename).exists()
     assert all(
         "__pycache__" not in path.relative_to(staged).parts
         and path.suffix.lower() not in {".pyc", ".pyo"}

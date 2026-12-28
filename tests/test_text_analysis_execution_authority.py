@@ -557,7 +557,7 @@ def test_schema_registry_initialization_holds_gate_before_auth_writer(basis, mon
 def test_failed_schema_registry_verification_is_not_cached_or_reserved(basis, monkeypatch):
     auth = basis[0]
     store = TextAnalysisAuthorityStore(auth)
-    verify, writer = contract_module.verify_snapshot_integrity, auth.database.transaction
+    verify, writer = contract_module.check_snapshot, auth.database.transaction
     verified, reservations = [], []
     def checked(root):
         result = verify(root)
@@ -570,7 +570,7 @@ def test_failed_schema_registry_verification_is_not_cached_or_reserved(basis, mo
         reservations.append(True)
         with writer(*args, **kwargs) as db:
             yield db
-    monkeypatch.setattr(contract_module, 'verify_snapshot_integrity', checked)
+    monkeypatch.setattr(contract_module, 'check_snapshot', checked)
     monkeypatch.setattr(auth.database, 'transaction', reserved)
     with pytest.raises(ContractsIntegrityError, match='snapshot verification failed'):
         with _license_transition(store, basis):

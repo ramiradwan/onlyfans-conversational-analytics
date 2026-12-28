@@ -6,6 +6,9 @@ import io
 import json
 import os
 import shutil
+import stat
+import sys
+import zipfile
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -848,13 +851,13 @@ def _same_length_change(data: bytes) -> bytes:
 
 def _count_full_checks(monkeypatch) -> list[Path]:
     checked: list[Path] = []
-    full_check = loader.verify_manifest
+    full_check = loader._verify_manifest
 
-    def counted(root=None):
+    def counted(root, *args):
         checked.append(root)
-        return full_check(root)
+        return full_check(root, *args)
 
-    monkeypatch.setattr(loader, "verify_manifest", counted)
+    monkeypatch.setattr(loader, "_verify_manifest", counted)
     return checked
 
 
@@ -1147,3 +1150,121 @@ def test_full_check_refuses_a_folder_redirected_after_its_files_were_read(tmp_pa
     _when_hashed(monkeypatch, (snapshot / last).read_bytes(), lambda: _redirect(folder, tmp_path / "outside"))
     with pytest.raises(ContractsIntegrityError, match="contract folder changed during the check: v1"):
         loader.verify_manifest(snapshot)
+
+
+@pytest.mark.contract_integrity
+def test_packaged_snapshot_reads_the_same_documents_and_observes_each_check(tmp_path, monkeypatch):
+    from app.security import account_passkey, text_analysis_contract
+    from tools.packaging_policy import write_contract_archive
+
+    root = tmp_path / "contracts"
+    root.mkdir()
+    for path in ROOT.iterdir():
+        if path.is_file():
+            shutil.copyfile(path, root / path.name)
+    archive = write_contract_archive(ROOT, root / loader.SNAPSHOT_ARCHIVE)
+    monkeypatch.setattr(account_passkey, "resource_path", lambda name: root)
+    monkeypatch.setattr(text_analysis_contract, "resource_path", lambda name: root)
+    opened = _record_opened(monkeypatch)
+    checked = _count_full_checks(monkeypatch)
+    with one_snapshot_check():
+        snapshot = verified_snapshot(root)
+        assert snapshot.manifest == json.loads((ROOT / "manifest.json").read_bytes())
+        assert verified_snapshot(root) is snapshot
+        for prefix in ("schemas/", "profiles/"):
+            for name in snapshot.paths(prefix):
+                assert snapshot.read_bytes(name) == (ROOT / name).read_bytes()
+        assert opened.count(archive) == 1
+        schemas = account_passkey.AccountPasskeySchemas.from_release()
+        account = "schemas/account-passkey/v1/definitions.schema.json"
+        assert schemas._document(account) == json.loads((ROOT / account).read_bytes())
+        assert text_analysis_contract.TextAnalysisSchemas().has_schema(
+            "schemas/text-analysis-license/v1/payload.schema.json"
+        )
+        # One fresh read for the passkey and one independent complete registry check.
+        assert opened.count(archive) == 3
+        assert checked == [root.resolve(), root.resolve()]
+        name = "production/grant-profile-v1/trust-set.json"
+        assert snapshot.read_json(name) == json.loads((ROOT / name).read_bytes())
+
+    pin = root / "consumer-pin.json"
+    original = pin.read_bytes()
+    pin.write_bytes(b"{}")
+    with pytest.raises(ContractsIntegrityError, match="consumer pin has an invalid envelope"):
+        verified_snapshot(root)
+    pin.write_bytes(original)
+
+    extra = root / "schemas"
+    extra.mkdir()
+    with pytest.raises(ContractsIntegrityError, match="loose export"):
+        verify_manifest(root)
+    extra.rmdir()
+
+    unread = verified_snapshot(root)
+    # Each call releases the file. A later addition is outside the ZIP inventory.
+    with archive.open("ab") as file:
+        file.write(b"x")
+    with pytest.raises(ContractsIntegrityError, match="archive digest mismatch"):
+        verified_snapshot(root)
+    with pytest.raises(ContractsIntegrityError, match="changed after"):
+        unread.read_bytes(account)
+    with pytest.raises(ValueError, match="Account passkey schema changed"):
+        schemas._document(account)
+
+
+@pytest.mark.contract_integrity
+def test_frozen_build_requires_the_archive_even_with_a_complete_loose_snapshot(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    with pytest.raises(ContractsIntegrityError, match="cannot read contract archive"):
+        verified_snapshot(ROOT)
+
+
+@pytest.mark.contract_integrity
+@pytest.mark.parametrize("change,reason", [
+    ("missing", "inventory"),
+    ("extra", "inventory"),
+    ("order", "invalid contract archive member"),
+    ("size", "invalid contract archive member"),
+    ("compressed", "invalid contract archive member"),
+    ("link", "invalid contract archive member"),
+    ("content", "digest mismatch: bundle/item"),
+    ("growth", "archive changed during the check"),
+])
+def test_archived_entries_are_verified_independently_of_the_container_digest(tmp_path, monkeypatch, change, reason):
+    files = [("bundle/item", b"first"), ("bundle/other", b"second")]
+    entries = [
+        {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        for path, data in files
+    ]
+    manifest = {
+        "manifest_version": 2, "profiles": ["test"], "files": entries,
+        "export_set": ["bundle"], "content_digest": loader._aggregate_digest(entries),
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    if change == "missing":
+        files.pop()
+    elif change == "extra":
+        files.append(("bundle/third", b"extra"))
+    elif change == "order":
+        files.reverse()
+    elif change == "content":
+        files[0] = ("bundle/item", b"other")
+    elif change == "size":
+        files[0] = ("bundle/item", b"x")
+    path = tmp_path / loader.SNAPSHOT_ARCHIVE
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in files:
+            member = zipfile.ZipInfo(name)
+            if change == "link":
+                member.external_attr = stat.S_IFLNK << 16
+            elif change == "compressed":
+                member.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(member, data)
+    monkeypatch.setattr(loader, "SNAPSHOT_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
+    if change == "growth":
+        def append():
+            with path.open("ab") as file:
+                file.write(b"x")
+        _when_hashed(monkeypatch, b"second", append)
+    with pytest.raises(ContractsIntegrityError, match=reason):
+        verify_manifest(tmp_path)

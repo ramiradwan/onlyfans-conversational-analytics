@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import stat
+import sys
+import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -17,6 +19,8 @@ class ContractsIntegrityError(RuntimeError):
     """Raised when the immutable contract snapshot cannot be trusted."""
 
 
+SNAPSHOT_ARCHIVE = "snapshot.zip"
+SNAPSHOT_SHA256 = "d560d8beea4373c71e99072806ea68c0f34e0c78646b498a1df2ec8dad273d30"
 _MANIFEST = "manifest.json"
 _PIN = "consumer-pin.json"
 _APPROVED_SOURCE_REPOSITORY = "ramiradwan/creator-platform-contracts"
@@ -90,7 +94,7 @@ def _contracts_root(root: Path | None = None) -> Path:
     return (root or Path(__file__).resolve().parent).resolve()
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _read_json(path: Path | zipfile.Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -100,7 +104,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path | zipfile.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -139,6 +143,61 @@ def _files_below(folder: Path | str, relative: str) -> Iterator[str]:
                 yield path
 
 
+def _packaged(root: Path) -> bool:
+    return bool(getattr(sys, "frozen", False)) or os.path.lexists(root / SNAPSHOT_ARCHIVE)
+
+
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    if not stat.S_ISREG(info.st_mode):
+        raise ContractsIntegrityError("contract archive is not a regular file")
+    # On Windows 3.13, stat and fstat may report different meanings for ctime.
+    created = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, created
+
+
+@contextmanager
+def _open_archive(
+    root: Path, checked: tuple[int, ...] | None = None,
+) -> Iterator[zipfile.ZipFile]:
+    """Check the container and read its members from the same open file."""
+    path = root / SNAPSHOT_ARCHIVE
+    try:
+        if root.resolve() != root or path.resolve() != path:
+            raise ContractsIntegrityError("contract archive path changed")
+        before = _identity(path.lstat())
+        if checked is not None and before != checked:
+            raise ContractsIntegrityError("contract archive changed after the check")
+        with path.open("rb") as file:
+            if _identity(os.fstat(file.fileno())) != before:
+                raise ContractsIntegrityError("contract archive changed before the check")
+            # A full check always pins the entire container. Later reads check
+            # the same file identity and verify the requested member again.
+            if checked is None:
+                if hashlib.file_digest(file, "sha256").hexdigest() != SNAPSHOT_SHA256:
+                    raise ContractsIntegrityError("contract archive digest mismatch")
+                file.seek(0)
+            with zipfile.ZipFile(file) as archive:
+                yield archive
+            if _identity(os.fstat(file.fileno())) != before:
+                raise ContractsIntegrityError("contract archive changed during the check")
+        if _identity(path.lstat()) != before or path.resolve() != path:
+            raise ContractsIntegrityError("contract archive changed during the check")
+    except (OSError, zipfile.BadZipFile, EOFError, NotImplementedError) as exc:
+        raise ContractsIntegrityError("cannot read contract archive") from exc
+
+
+def _member_bytes(
+    archive: zipfile.ZipFile, member: zipfile.ZipInfo, entry: dict[str, Any],
+) -> bytes:
+    relative = entry["path"]
+    if (member.filename != relative or member.orig_filename != relative or member.is_dir()
+            or member.compress_type != zipfile.ZIP_STORED
+            or member.compress_size != entry["size"] or member.file_size != entry["size"]
+            or stat.S_IFMT(member.external_attr >> 16) not in {0, stat.S_IFREG}):
+        raise ContractsIntegrityError(f"invalid contract archive member: {relative}")
+    return archive.read(member)
+
+
 def verify_manifest(root: Path | None = None) -> dict[str, Any]:
     """Verify every manifest-listed byte and return the manifest.
 
@@ -147,8 +206,41 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
     """
 
     contract_root = _contracts_root(root)
-    manifest_path = contract_root / _MANIFEST
-    manifest = _read_json(manifest_path)
+    if _packaged(contract_root):
+        with _open_archive(contract_root) as archive:
+            return _verify_manifest(contract_root, archive)
+    return _verify_manifest(contract_root)
+
+
+def _loose_file(contract_root: Path, relative: str, folders: dict[Path, Path]) -> Path:
+    candidate = contract_root / relative
+    # A path leaves the root only through a link: its folder is resolved before the
+    # first and after the last file, the file itself only if it is a link.
+    folder = folders.get(candidate.parent)
+    if folder is None:
+        folder = folders[candidate.parent] = candidate.parent.resolve()
+    candidate = folder / candidate.name
+    try:
+        mode = candidate.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            candidate = candidate.resolve()
+            mode = candidate.lstat().st_mode
+    except OSError:
+        mode = 0
+    try:
+        candidate.relative_to(contract_root)
+    except ValueError as exc:
+        raise ContractsIntegrityError(f"manifest path escapes contracts: {relative}") from exc
+    if not stat.S_ISREG(mode):
+        raise ContractsIntegrityError(f"missing vendored file: {relative}")
+    return candidate
+
+
+def _verify_manifest(
+    contract_root: Path, archive: zipfile.ZipFile | None = None,
+    documents: dict[str, bytes] | None = None,
+) -> dict[str, Any]:
+    manifest = _read_json(contract_root / _MANIFEST)
     if set(manifest) != _MANIFEST_KEYS or manifest.get("manifest_version") != 2:
         raise ContractsIntegrityError("manifest.json has an invalid envelope")
     entries = manifest.get("files")
@@ -166,7 +258,10 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
         raise ContractsIntegrityError("manifest.json has an invalid selection")
     seen: set[str] = set()
     folders: dict[Path, Path] = {}
-    for entry in entries:
+    members = archive.infolist() if archive is not None else []
+    if archive is not None and len(members) != len(entries):
+        raise ContractsIntegrityError("contract archive inventory does not match manifest")
+    for index, entry in enumerate(entries):
         if (
             not isinstance(entry, dict)
             or set(entry) != {"path", "sha256", "size"}
@@ -181,36 +276,26 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
         ):
             raise ContractsIntegrityError("manifest contains an invalid file entry")
         relative = entry["path"]
-        candidate = contract_root / relative
-        # A path leaves the root only through a link: its folder is resolved before the
-        # first and after the last file, the file itself only if it is a link.
-        folder = folders.get(candidate.parent)
-        if folder is None:
-            folder = folders[candidate.parent] = candidate.parent.resolve()
-        candidate = folder / candidate.name
-        try:
-            mode = candidate.lstat().st_mode
-            if stat.S_ISLNK(mode):
-                candidate = candidate.resolve()
-                mode = candidate.lstat().st_mode
-        except OSError:
-            mode = 0
-        try:
-            candidate.relative_to(contract_root)
-        except ValueError as exc:
-            raise ContractsIntegrityError(f"manifest path escapes contracts: {relative}") from exc
         if relative in seen:
             raise ContractsIntegrityError(f"duplicate manifest entry: {relative}")
         seen.add(relative)
-        if not stat.S_ISREG(mode):
-            raise ContractsIntegrityError(f"missing vendored file: {relative}")
-        with candidate.open("rb", buffering=0) as file:
-            digest = hashlib.sha256(file.readall()).hexdigest()
-            size = os.fstat(file.fileno()).st_size
+        if archive is not None:
+            data = _member_bytes(archive, members[index], entry)
+            digest = hashlib.sha256(data).hexdigest()
+            size = len(data)
+            # Setup reads hundreds of these small documents. Reuse this check's bytes
+            # without keeping the archive open or retaining the large fixture payloads.
+            if documents is not None and relative.startswith(("schemas/", "profiles/")):
+                documents[relative] = data
+        else:
+            candidate = _loose_file(contract_root, relative, folders)
+            with candidate.open("rb", buffering=0) as file:
+                digest = hashlib.sha256(file.readall()).hexdigest()
+                size = os.fstat(file.fileno()).st_size
         if digest != entry["sha256"]:
             raise ContractsIntegrityError(f"digest mismatch: {relative}")
-        # The path can lead to another file than the one that was read.
-        if size != entry["size"] or candidate.stat().st_size != entry["size"]:
+        # A loose path can lead to another file than the one that was read.
+        if size != entry["size"] or (archive is None and candidate.stat().st_size != entry["size"]):
             raise ContractsIntegrityError(f"size mismatch: {relative}")
     for folder, resolved in folders.items():
         if folder.resolve() != resolved:
@@ -219,9 +304,17 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
         raise ContractsIntegrityError("manifest paths are not sorted")
     for selected in export_set:
         selected_root = contract_root / selected
-        if not selected_root.is_dir():
-            raise ContractsIntegrityError(f"selected export is missing: {selected}")
-        actual = set(_files_below(selected_root, selected))
+        if archive is None:
+            if not selected_root.is_dir():
+                raise ContractsIntegrityError(f"selected export is missing: {selected}")
+            actual = set(_files_below(selected_root, selected))
+        else:
+            if os.path.lexists(selected_root):
+                raise ContractsIntegrityError(f"loose export beside contract archive: {selected}")
+            prefix = selected + "/"
+            actual = {item.filename for item in members if item.filename.startswith(prefix)}
+            if not actual:
+                raise ContractsIntegrityError(f"selected export is missing: {selected}")
         expected = {path for path in seen if path == selected or path.startswith(f"{selected}/")}
         if actual != expected:
             difference = sorted(actual ^ expected)
@@ -236,8 +329,24 @@ def verify_manifest(root: Path | None = None) -> dict[str, Any]:
 def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
     """Verify the selected export plus its independent public consumer pin."""
 
+    return check_snapshot(root).manifest
+
+
+def check_snapshot(root: Path | None = None) -> VerifiedSnapshot:
+    """Check once independently of any shared scope and close all files before returning."""
     contract_root = _contracts_root(root)
-    manifest = verify_manifest(contract_root)
+    if not _packaged(contract_root):
+        manifest = _verify_manifest(contract_root)
+        _verify_pin(contract_root, manifest, contract_root)
+        return VerifiedSnapshot(contract_root, manifest)
+    documents: dict[str, bytes] = {}
+    with _open_archive(contract_root) as archive:
+        manifest = _verify_manifest(contract_root, archive, documents)
+        _verify_pin(contract_root, manifest, zipfile.Path(archive))
+        return VerifiedSnapshot(contract_root, manifest, documents)
+
+
+def _verify_pin(contract_root: Path, manifest: dict[str, Any], payload_root: Path | zipfile.Path) -> None:
     pin = _read_json(contract_root / _PIN)
     if set(pin) != _PIN_KEYS or pin.get("consumer_pin_version") != 4:
         raise ContractsIntegrityError("consumer pin has an invalid envelope")
@@ -266,10 +375,10 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
     if (
         source_manifest_entry is None
         or source_manifest_entry["sha256"] != _APPROVED_SOURCE_MANIFEST_SHA256
-        or _sha256(contract_root / source_manifest_relative) != _APPROVED_SOURCE_MANIFEST_SHA256
+        or _sha256(payload_root / source_manifest_relative) != _APPROVED_SOURCE_MANIFEST_SHA256
     ):
         raise ContractsIntegrityError("consumer pin does not match source contract manifest")
-    source_contract_manifest = _read_json(contract_root / source_manifest_relative)
+    source_contract_manifest = _read_json(payload_root / source_manifest_relative)
     if set(source_contract_manifest) != {"files", "manifest_version", "profiles"}:
         raise ContractsIntegrityError("source contract manifest has an invalid envelope")
     if source_contract_manifest.get("manifest_version") != 1:
@@ -307,7 +416,7 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
                 entry is None
                 or not item["path"].startswith(f"{item['export']}/")
                 or item["sha256"] != entry["sha256"]
-                or item["sha256"] != _sha256(contract_root / item["path"])
+                or item["sha256"] != _sha256(payload_root / item["path"])
             ):
                 raise ContractsIntegrityError(f"consumer pin does not match {label}")
             records[item["export"]] = item
@@ -324,7 +433,7 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
             or set(vector_manifests) - _UNSIGNED_VECTOR_EXPORTS != set(trust_sets)):
         raise ContractsIntegrityError("consumer pin artifact exports do not match")
     for export, item in conformance_manifests.items():
-        vector_manifest = _read_json(contract_root / item["path"])
+        vector_manifest = _read_json(payload_root / item["path"])
         files = vector_manifest.get("files")
         if not isinstance(files, list):
             raise ContractsIntegrityError("conformance manifest has an invalid file inventory")
@@ -348,9 +457,9 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
         raise ContractsIntegrityError("response qualification policy pin is missing or drifted")
     policy_path = _REISSUE_POLICY["path"]
     if (listed.get(policy_path, {}).get("sha256") != _REISSUE_POLICY["sha256"]
-            or _sha256(contract_root / policy_path) != _REISSUE_POLICY["sha256"]):
+            or _sha256(payload_root / policy_path) != _REISSUE_POLICY["sha256"]):
         raise ContractsIntegrityError("response qualification policy bytes drifted")
-    policy = _read_json(contract_root / policy_path)
+    policy = _read_json(payload_root / policy_path)
     components = policy["current_components"]
     for component in [*components, policy["superseded_response"]]:
         relative = component["path"].removeprefix("test-vectors/")
@@ -364,7 +473,7 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
                     "size": component["size"],
                 }):
             raise ContractsIntegrityError("response qualification component binding drifted")
-        cases = json.loads((contract_root / relative).read_text(encoding="utf-8"))
+        cases = json.loads((payload_root / relative).read_text(encoding="utf-8"))
         if not isinstance(cases, list) or len(cases) != component["case_count"]:
             raise ContractsIntegrityError("response qualification component count drifted")
     generator_versions = pin.get("generator_versions")
@@ -387,7 +496,7 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
     if _TEXT_ANALYSIS_EXPORT not in vector_manifests:
         raise ContractsIntegrityError("text-analysis authority pins are missing")
     for export, item in vector_manifests.items():
-        vector_manifest = _read_json(contract_root / item["path"])
+        vector_manifest = _read_json(payload_root / item["path"])
         if export == _TEXT_ANALYSIS_EXPORT:
             expected_vector = {
                 "export": export, "path": f"{export}/manifest.json",
@@ -423,7 +532,6 @@ def verify_snapshot_integrity(root: Path | None = None) -> dict[str, Any]:
             raise ContractsIntegrityError("vector manifest profile is not supported")
         if versions[export] != vector_manifest.get("generator_version"):
             raise ContractsIntegrityError("consumer pin does not match generator version")
-    return manifest
 
 
 class VerifiedSnapshot:
@@ -434,10 +542,14 @@ class VerifiedSnapshot:
     manifest, never from the folder.
     """
 
-    def __init__(self, root: Path, manifest: dict[str, Any]) -> None:
+    def __init__(
+        self, root: Path, manifest: dict[str, Any], documents: dict[str, bytes] | None = None,
+    ) -> None:
         self.root = root
         self.manifest = manifest
         self._entries = {entry["path"]: entry for entry in manifest["files"]}
+        self._archive = _identity((root / SNAPSHOT_ARCHIVE).lstat()) if documents is not None else None
+        self._documents = documents if documents is not None else {}
         self._verified: dict[str, bytes] = {}
 
     def paths(self, prefix: str = "", suffix: str = "") -> list[str]:
@@ -448,16 +560,34 @@ class VerifiedSnapshot:
     def read_bytes(self, relative: str) -> bytes:
         if relative in self._verified:
             return self._verified[relative]
+        # Check for a replacement between full verification and first use.
+        if relative in self._documents:
+            try:
+                if _identity((self.root / SNAPSHOT_ARCHIVE).lstat()) != self._archive:
+                    raise ContractsIntegrityError("contract archive changed after the check")
+            except OSError as exc:
+                raise ContractsIntegrityError("cannot read contract archive") from exc
+            data = self._documents[relative]
+        else:
+            data = self.read_current_bytes(relative)
+        self._verified[relative] = data
+        return data
+
+    def read_current_bytes(self, relative: str) -> bytes:
+        """Read a file again and check it against the original manifest."""
         entry = self._entries.get(relative)
         if entry is None:
             raise ContractsIntegrityError(f"not a vendored file: {relative}")
         try:
-            data = (self.root / relative).read_bytes()
-        except OSError as exc:
+            if self._archive is not None:
+                with _open_archive(self.root, self._archive) as archive:
+                    data = _member_bytes(archive, archive.getinfo(relative), entry)
+            else:
+                data = (self.root / relative).read_bytes()
+        except (OSError, KeyError) as exc:
             raise ContractsIntegrityError(f"missing vendored file: {relative}") from exc
         if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise ContractsIntegrityError(f"digest mismatch: {relative}")
-        self._verified[relative] = data
         return data
 
     def read_json(self, relative: str) -> Any:
@@ -503,10 +633,10 @@ def verified_snapshot(root: Path | None = None) -> VerifiedSnapshot:
     contract_root = _contracts_root(root)
     shared = _shared_check.get()
     if shared is None or not shared.open:
-        return VerifiedSnapshot(contract_root, verify_snapshot_integrity(contract_root))
+        return check_snapshot(contract_root)
     snapshot = shared.snapshots.get(contract_root)
     if snapshot is None:
-        snapshot = VerifiedSnapshot(contract_root, verify_snapshot_integrity(contract_root))
+        snapshot = check_snapshot(contract_root)
         shared.snapshots[contract_root] = snapshot
     return snapshot
 

@@ -73,15 +73,15 @@ _VERIFIED = {}
 @pytest.fixture(autouse=True)
 def snapshot_verified_once(monkeypatch):
     """Each execution fixture verifies the contract snapshot five times. A process verifies it once."""
-    verify = loader.verify_snapshot_integrity
+    verify = loader.check_snapshot
 
     def once(root=None):
         key = str(root)
         if key not in _VERIFIED:
             _VERIFIED[key] = verify(root)
         return copy.deepcopy(_VERIFIED[key])
-    monkeypatch.setattr(loader, 'verify_snapshot_integrity', once)
-    monkeypatch.setattr(text_analysis_contract, 'verify_snapshot_integrity', once)
+    monkeypatch.setattr(loader, 'check_snapshot', once)
+    monkeypatch.setattr(text_analysis_contract, 'check_snapshot', once)
 
 
 class Ticks:

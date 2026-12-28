@@ -98,10 +98,28 @@ const
   Synchronize = 1048576;
   CloseWaitMilliseconds = 15000;
   CloseWaitIntervalMilliseconds = 250;
+  // Program-owned directories in the last loose contract release.
+  LegacyExports =
+    '|bootstrap-recovery-v2|bootstrap-recovery-v3|browser-authentication-selection-v1|'
+    + 'browser-authentication-selection-v2|browser-ceremony-replacement-v1|browser-ceremony-v1|'
+    + 'browser-ceremony-wait-v1|capability-license-delivery-recovery-v1|'
+    + 'capability-license-hosted-api-v1|capability-license-v1|capability-permit-v1|catalog|'
+    + 'companion-pairing-profile|companion-pairing-v1|complimentary-activation-reconciliation-v1|'
+    + 'complimentary-activation-review-replacement-v1|complimentary-onboarding-activation-v1|'
+    + 'complimentary-onboarding-activation-v2|deferred-setup-preparation-v1|desktop-decision-v1|'
+    + 'grant-profile-v1|initial-handoff-replacement-v1|initial-installation-handoff-v1|'
+    + 'initial-installation-handoff-v2|installation-authority-recovery-v1|'
+    + 'installation-claim-package-v1|installation-claim-v1|installation-key-proof-v1|'
+    + 'installation-setup-continuation-v1|installation-setup-continuation-v2|'
+    + 'onboarding-continuity-v1|onboarding-progress|openapi|permit-consumption|production|'
+    + 'profiles|registered-continuation-replacement-v1|schemas|source-contract-manifest|'
+    + 'text-analysis-authority-v1|text-analysis-license-reissue-response-conformance-v1|'
+    + 'text-analysis-license-reissue-v1|text-analysis-license-reissue-v2|';
 
 var
   PlatformKeyOutcome: String;
   PlatformKeyAvailable: Boolean;
+  UpgradingContracts: Boolean;
 
 function NCryptOpenStorageProvider(var phProvider: Cardinal;
   pszProviderName: String; dwFlags: Cardinal): Integer;
@@ -445,11 +463,86 @@ begin
   end;
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+function PlainDirectory(Path: String): Boolean;
+var
+  Entry: TFindRec;
 begin
-  // The outcome is recorded for every install, including the ones that proceed
-  // without the key, so a later failure to start can be explained.
+  Result := FindFirst(Path, Entry);
+  if Result then
+  begin
+    Result := ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0)
+      and ((Entry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0);
+    FindClose(Entry);
+  end;
+end;
+
+function OwnsContractDirectory(): Boolean;
+begin
+  Result := PlainDirectory(ExpandConstant('{app}'))
+    and PlainDirectory(ExpandConstant('{app}\_internal'))
+    and PlainDirectory(ExpandConstant('{app}\_internal\contracts'));
+end;
+
+procedure LegacyRemovalFailed(Path: String);
+begin
+  Log('Could not remove old contract file or directory: ' + Path);
+  RaiseException('Setup couldn''t remove an old app file. Close the app and run Setup again.');
+end;
+
+procedure RemoveLegacyExports(Path: String; TopLevel: Boolean);
+var
+  Entry: TFindRec;
+  Child: String;
+begin
+  if not FindFirst(Path + '\*', Entry) then
+    exit;
+  try
+    repeat
+      if (Entry.Name <> '.') and (Entry.Name <> '..')
+        and (not TopLevel or (Pos('|' + Entry.Name + '|', LegacyExports) > 0)) then
+      begin
+        Child := Path + '\' + Entry.Name;
+        if (Entry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+          LegacyRemovalFailed(Child);
+        if (Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+        begin
+          RemoveLegacyExports(Child, False);
+          if not RemoveDir(Child) then
+            LegacyRemovalFailed(Child);
+        end
+        else if TopLevel then
+          LegacyRemovalFailed(Child)
+        else if not DeleteFile(Child) then
+          LegacyRemovalFailed(Child);
+      end;
+    until not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Contracts: String;
+begin
+  Contracts := ExpandConstant('{app}\_internal\contracts');
+  if CurStep = ssInstall then
+    UpgradingContracts := OwnsContractDirectory()
+      and FileExists(ExpandConstant('{app}\Brain.exe'))
+      and FileExists(ExpandConstant('{app}\{#AppExecutable}'))
+      and FileExists(ExpandConstant('{app}\unins000.exe'))
+      and FileExists(Contracts + '\manifest.json')
+      and FileExists(Contracts + '\consumer-pin.json');
+
+  // Do not touch the previous release until Setup has successfully copied the replacement.
   if CurStep = ssPostInstall then
+  begin
+    // A previous attempt can leave both the ZIP and some loose exports.
+    if UpgradingContracts and OwnsContractDirectory()
+      and FileExists(Contracts + '\snapshot.zip') then
+      RemoveLegacyExports(Contracts, True);
+    // Keep the outcome even when the user chose to proceed without the key.
     SaveStringToFile(ExpandConstant('{app}\' + CapabilityMarkerName),
       PlatformKeyOutcome + #13#10, False);
+  end;
 end;

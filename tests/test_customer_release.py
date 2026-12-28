@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -170,14 +171,14 @@ def test_support_channels_are_absent_from_the_routing_summary(tmp_path, monkeypa
     assert json.loads(capsys.readouterr().out) == document()
 
 
-def test_pyinstaller_uses_the_selected_customer_release_bytes(spec_environment, tmp_path, monkeypatch):
+def test_pyinstaller_uses_the_selected_customer_release_bytes(spec_with_contracts, tmp_path, monkeypatch):
     snapshot = tmp_path / "selected" / "customer-release.json"
     snapshot.parent.mkdir()
     selected = {**document(), "support_channels": {"whatsapp": "https://msg.example.com/help"}}
     snapshot.write_bytes((json.dumps(selected, indent=2) + "\n").encode())
     monkeypatch.setenv("BRAIN_BUILD_CUSTOMER_RELEASE_CONFIG", str(snapshot))
-    spec_environment.execute("development", document())
-    data = spec_environment.calls[0][1]["datas"]
+    spec_with_contracts.execute("development", document())
+    data = spec_with_contracts.calls[0][1]["datas"]
     assert [(source, target) for source, target in data if Path(source).name == snapshot.name] == [
         (str(snapshot), "app/core")
     ]
@@ -272,7 +273,7 @@ def spec_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "def version_resource(path):\n    return None\n", encoding="utf-8")
     (project / "packaging/runtime-files.json").write_text(json.dumps({
         "required_files": [], "frontend": {"dist_path": "_internal/app/static/dist"},
-        "sql_catalogs": [], "contracts": {"path": "_internal/contracts"},
+        "sql_catalogs": [], "contracts": json.loads((ROOT / "packaging/runtime-files.json").read_bytes())["contracts"],
     }), encoding="utf-8")
     monkeypatch.setenv("BRAIN_PROJECT_ROOT", str(project))
     monkeypatch.setenv("BRAIN_SOURCE_ROOT", str(project))
@@ -289,6 +290,7 @@ def spec_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
     sys.modules["PyInstaller.config"].CONF = {"workpath": str(tmp_path / "spec-work")}
+    (tmp_path / "spec-work").mkdir()
     api = sys.modules["PyInstaller.building.api"]
     api.COLLECT = api.EXE = api.PYZ = lambda *args, **kwargs: None
     sys.modules["PyInstaller.building.build_main"].Analysis = analysis
@@ -320,14 +322,22 @@ def spec_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return SimpleNamespace(execute=execute, calls=calls, project=project)
 
 
+@pytest.fixture
+def spec_with_contracts(spec_environment):
+    shutil.copytree(ROOT / "contracts", spec_environment.project / "contracts", dirs_exist_ok=True)
+    return spec_environment
+
+
 @pytest.mark.parametrize("mode", ["development", "release"])
-def test_pyinstaller_binds_and_requires_customer_routing_for_release_artifacts(spec_environment, mode):
+def test_pyinstaller_binds_and_requires_customer_routing_for_release_artifacts(spec_with_contracts, mode):
     configuration = document() if mode == "development" else document(
         "https://api.example.com/public/onboarding/setup", "https://api.example.com")
-    spec_environment.execute(mode, configuration)
-    assert len(spec_environment.calls) == 1
-    data = spec_environment.calls[0][1]["datas"]
-    assert (str(spec_environment.project / "app/core/customer-release.json"), "app/core") in data
+    spec_with_contracts.execute(mode, configuration)
+    assert len(spec_with_contracts.calls) == 1
+    data = spec_with_contracts.calls[0][1]["datas"]
+    assert (str(spec_with_contracts.project / "app/core/customer-release.json"), "app/core") in data
+    files = [Path(source).name for source, target in data if target.startswith("contracts")]
+    assert sorted(files) == sorted(json.loads((ROOT / "packaging/runtime-files.json").read_bytes())["contracts"]["root_files"])
 
 
 @pytest.mark.parametrize("metadata", [False, True])
