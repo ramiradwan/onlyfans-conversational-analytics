@@ -29,7 +29,7 @@ test('first saved finding is visible after explicit processing enablement', asyn
     }, { times: 1 });
     try {
       await ready(x.page, x.log, '/analytics', x.conversationCount);
-      await expect(x.page.locator('[role=tab]').filter({ hasText: 'Recurring mentions' })).toBeDisabled();
+      await expect(x.page.locator('[role=tab]').filter({ hasText: 'What fans keep saying' })).toBeDisabled();
       await expect(x.page.getByRole('region', { name: 'Text analysis previews' })).toHaveCount(0);
     } finally { releaseAccess(); }
     const results = x.page.locator('[data-journey-state="findings.results"]');
@@ -149,7 +149,7 @@ test('processing commands preserve durable enrollment and canonical findings', a
       const { value: context, body: request } = await readFromUi('/api/v1/insights/questions/evidence/context', () => button.click());
       check(sameMeaning(request, { reference: item.reference, request_version: 'analytics-findings-request.v1',
         expected_publication_id: baseline.publication.publication_id, before: 5, after: 5, include_reply: true })
-        && context.schema_version === 'analytics-evidence-context.v3'
+        && context.schema_version === 'analytics-evidence-context.v3' && Date.parse(context.expires_at) > Date.parse(context.checked_at)
         && sameMeaning(context.reference, item.reference) && context.items.length === 2
         && context.items.every(entry => entry.reference.report_publication === baseline.publication.publication_id)
         && !context.has_earlier_stored_items && !context.has_later_stored_items, 'context_binding');

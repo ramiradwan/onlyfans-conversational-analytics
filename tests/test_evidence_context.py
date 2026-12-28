@@ -142,6 +142,8 @@ def test_context_links_only_an_independently_stored_original_and_reuses_visible_
     assert response.anchor_index == 1 and response.reply_to == 0
     outside = resolve(stored, resolver, ref, source, before=0, after=0, include_reply=True)
     assert len(outside.items) == 1 and outside.reply_to is not None
+    assert outside.expires_at == response.expires_at == (
+        outside.reply_to.reference.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
     assert outside.reply_to.reference.message_ref == response.items[0].reference.message_ref
     assert outside.reply_to.reference.source_version_digest == response.items[0].reference.source_version_digest
     assert outside.reply_to.reference.report_publication == outside.reference.report_publication
@@ -247,8 +249,8 @@ def test_old_tail_is_skipped_by_utc_index_and_selection_never_materializes_threa
     assert not response.has_earlier_stored_items
 
 
-@pytest.mark.parametrize('fault', ['edit', 'delete', 'expiry'])
-def test_neighbor_change_or_retention_during_selection_refuses(stored, monkeypatch, fault):
+@pytest.mark.parametrize('fault', ['edit', 'delete', 'unreadable', 'expiry'])
+def test_neighbor_change_keeps_the_anchor_only_if_it_is_still_valid(stored, monkeypatch, fault):
     with stored.database.transaction() as db:
         insert(db, 'neighbor', (NOW - timedelta(minutes=50)).isoformat())
     resolver, ref, source = prepared(stored)
@@ -259,31 +261,45 @@ def test_neighbor_change_or_retention_during_selection_refuses(stored, monkeypat
             resolver._clock = lambda: NOW + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
         else:
             with stored.database.transaction() as db:
-                db.execute('UPDATE account_messages SET '+('text=?' if fault == 'edit' else 'is_deleted=?')+
-                           ' WHERE creator_account_id=? AND message_id=?',
-                           ('Changed' if fault == 'edit' else 1, ACCOUNT, 'neighbor'))
+                column, value = {'edit': ('text', 'Changed'), 'unreadable': ('content_hash', 'x' * 129),
+                                 'delete': ('is_deleted', 1)}[fault]
+                db.execute(f'UPDATE account_messages SET {column}=? WHERE creator_account_id=? AND message_id=?',
+                           (value, ACCOUNT, 'neighbor'))
         return result
     monkeypatch.setattr(source, 'evidence_context_locations', select)
-    with pytest.raises((EvidenceUnavailable, ProjectionUnavailable)):
-        resolve(stored, resolver, ref, source)
+    if fault == 'expiry':
+        with pytest.raises((EvidenceUnavailable, ProjectionUnavailable)):
+            resolve(stored, resolver, ref, source)
+    else:
+        result = resolve(stored, resolver, ref, source)
+        assert [item.text for item in result.items] == [TEXT]
 
 
-def test_neighbor_retention_is_rechecked_while_anchor_lease_is_still_valid(stored):
+def test_neighbor_retention_is_rechecked_while_anchor_lease_is_still_valid(stored, monkeypatch):
     from app.analytics.historical_derivation import historical_retention_cutoff
 
     with stored.database.transaction() as db:
         insert(db, 'expiring-neighbor', (historical_retention_cutoff(NOW) + timedelta(seconds=1)).isoformat())
     clock = [NOW]
-    resolver, ref, source = prepared(stored, clock=lambda: clock[0])
-    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=5000))
-    request = context_plan(ref)
-    with stored.database.read_snapshot() as db:
-        page = evidence_context.neighbors(db, source, ACCOUNT, LOCATION, request, NOW, budget)
-    assert len(page[0]) == 2
-    clock[0] += timedelta(seconds=2)
-    assert next(iter(resolver._entries.values())).expires_at > clock[0]
-    with stored.database.read_snapshot() as db, pytest.raises(EvidenceUnavailable):
-        evidence_context.verify_neighbors(db, ACCOUNT, request, page, clock[0], budget)
+    resolver, ref, _ = prepared(stored, clock=lambda: clock[0])
+    entry = next(iter(resolver._entries.values()))
+    first = registered_card(resolver, policy(), ref)
+    assert first.expires_at == NOW + timedelta(seconds=1) and len(first.items) == 2
+    select = evidence_context.neighbors
+
+    def expire(*args, **kwargs):
+        page = select(*args, **kwargs)
+        assert len(page[0]) == 2
+        clock[0] += timedelta(seconds=2)
+        return page
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_context, 'neighbors', expire)
+        card = registered_card(resolver, policy(), ref)
+    assert card.items == (first.anchor,) and card.anchor_index == 0
+    assert card.expires_at == entry.expires_at > clock[0]
+    assert next(iter(resolver._entries.values())) is entry
+    assert registered_card(resolver, policy(), ref).items == card.items
 
 
 CONTEXT = EVIDENCE + '/context'
@@ -443,10 +459,19 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
             return page
 
         monkeypatch.setattr(evidence_context, 'neighbors', race)
-        status = client.post(CONTEXT, json=request).status_code
-        assert status in (404, 503)
+        result = client.post(CONTEXT, json=request)
+        if fault in ('edit', 'delete'):
+            assert result.status_code == 200 and len(result.json()['items']) == 1
+            assert result.json()['items'][0]['reference'] == request['reference']
+        else:
+            assert result.status_code in (404, 503)
         assert len(selected) == 1
         assert not x.repository.database.owns_connection(selected[0])
+        if fault in ('edit', 'delete'):
+            monkeypatch.setattr(evidence_context, 'neighbors', original)
+            reopened = client.post(CONTEXT, json=request)
+            assert reopened.status_code == 200 and reopened.json()['reference'] == request['reference']
+            assert 'changed' not in [item['text'] for item in reopened.json()['items']]
         from app.services.insights_service import analytics_runtime
         resources = analytics_runtime().questions
         assert resources._slots.acquire(blocking=False) and resources._slots.acquire(blocking=False)
@@ -614,7 +639,7 @@ def test_conversation_subjects_context(subject_case, subtests):
             _retention(case, anchor)
         for fault in ('publication', 'edit', 'delete', 'access', 'lease'):
             with subtests.test(f'{fault}-{label}'), subject_case() as case:
-                _refuse_after_selection(case, anchor, fault)
+                _check_after_selection(case, anchor, fault)
     with subtests.test('arrivals'), subject_case() as case:
         _pinned_arrivals(case)
     with subtests.test('later-clock'), subject_case(advance=3) as case:
@@ -648,6 +673,7 @@ def _retention(x, anchor):
     result = x.client.post(CONTEXT, json=request)
     assert result.status_code == 200
     assert len(result.json()['items']) == 3 and result.json()['anchor_index'] == anchor + 1
+    assert datetime.fromisoformat(result.json()['expires_at']) == x.now + timedelta(seconds=1)
     select = evidence_context.neighbors
     verify = evidence_context.verify_neighbors
     refused = []
@@ -686,7 +712,7 @@ def _pinned_arrivals(x):
         assert response.json() == before[index]
 
 
-def _refuse_after_selection(x, anchor, fault):
+def _check_after_selection(x, anchor, fault):
     request = x.requests[anchor]
     original = evidence_context.neighbors
     selected = []
@@ -712,7 +738,11 @@ def _refuse_after_selection(x, anchor, fault):
     x.patch.setattr(evidence_context, 'neighbors', change)
     result = x.client.post(CONTEXT, json=request)
     assert selected == [2]
-    assert result.status_code == 404 and 'items' not in result.json()
+    if fault in ('edit', 'delete'):
+        assert result.status_code == 200 and len(result.json()['items']) == 1
+        assert result.json()['items'][0]['reference'] == request['reference']
+    else:
+        assert result.status_code == 404 and 'items' not in result.json()
 
 
 def _later_clock(x):

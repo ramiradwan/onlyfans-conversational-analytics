@@ -30,6 +30,6 @@ def saved_result_document(database, authentication, auth_db, owner, identifier, 
 
     preview = TextAnalysisPreviewStore(reader)
     with database.transaction() as db:
-        output = preview.read_shown_in(db, identifier, policy=policy)
+        output, _ = preview.read_shown_in(db, identifier, policy=policy)
         preview.validate_saved_reference_in(TextAnalysisAuthorityStore(authentication), auth_db, db, output)
         return preview.saved_view_in(db, output, policy=policy).model_dump(mode="json")

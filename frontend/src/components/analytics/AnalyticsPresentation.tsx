@@ -1,4 +1,5 @@
-import { Box, Stack, Tab, Tabs, Typography, styled } from '@mui/material';
+import ArrowBackRounded from '@mui/icons-material/ArrowBackRounded';
+import { Box, IconButton, Stack, Tab, Tabs, Typography, styled, useMediaQuery } from '@mui/material';
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import { AnalyticsFilterRow } from './AnalyticsFilterRow';
@@ -79,7 +80,6 @@ export interface AnalyticsPresentationProps {
   findings?: ReactNode;
   recurringMentions?: ReactNode;
   checkingAccess?: boolean;
-  wideRecurringReport?: boolean;
 }
 export function AnalyticsPresentation({
   state,
@@ -91,7 +91,6 @@ export function AnalyticsPresentation({
   findings,
   recurringMentions,
   checkingAccess,
-  wideRecurringReport = false,
 }: AnalyticsPresentationProps) {
   const [tab, setTab] = useState<'summary' | 'questions' | 'findings' | 'recurring'>(() =>
     recurringMentions && ['#unlock', '#recurring-report'].includes(window.location.hash) ? 'recurring' : 'summary');
@@ -101,6 +100,8 @@ export function AnalyticsPresentation({
     ? 'summary' : tab;
   // Changing tabs disposes the current view and a new view needs a read.
   const interrupted = useInterrupted();
+  const narrow = useMediaQuery('(max-width: 899px)');
+  const reportPage = narrow && activeTab === 'recurring';
   const canOpenReport = Boolean(recurringMentions);
   const focused = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -130,29 +131,20 @@ export function AnalyticsPresentation({
     : startDate || endDate ? 'No results for these dates.' : 'No results yet.';
   const values = shown.data ?? (none ? noResults : null);
   const showDateFilter = activeTab === 'summary' || activeTab === 'findings';
-  const widenReport = activeTab === 'recurring' && wideRecurringReport;
 
   return (
-    <Root data-scroll-container sx={widenReport ? theme => ({
-      ...ringRoom,
-      // Take back the shell gutters only where the rail and gutters constrain the 840px report.
-      '@media (min-width: 912px) and (max-width: 967px)': {
-        '--recurring-report-gutter': theme.spacing(3),
-        marginInline: 'calc(0px - var(--recurring-report-gutter))',
-        paddingInline: 0,
-        // The narrowest desktop shell has 848px after the rail. Use the existing
-        // themed thumb and reserve 8px for a classic Chromium scrollbar.
-        scrollbarColor: 'auto',
-        scrollbarWidth: 'auto',
-        '&::-webkit-scrollbar': { width: '8px' },
-      },
-    }) : ringRoom}>
+    <Root data-scroll-container sx={ringRoom}>
       <Stack
         data-visual="analytics-frame"
         spacing={2.5}
         sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%',
-          paddingInline: 'var(--recurring-report-gutter, 0px)' }}
+          '&:has([data-phrase-detail]) > :last-child': { mt: 0 } }}
       >
+        {reportPage ? <Stack direction="row" spacing={1} sx={{ alignItems: 'center',
+          '[data-visual=analytics-frame]:has([data-phrase-detail]) &': { display: 'none' } }}>
+          <IconButton aria-label="Back to Analytics" disabled={interrupted} onClick={() => setTab('summary')}><ArrowBackRounded /></IconButton>
+          <Typography id={tabsId + '-recurring'} component="h1" sx={{ fontWeight: 700, fontSize: 26 }}>What fans keep saying</Typography>
+        </Stack> : <>
         <Typography component="h1" variant="h4">Analytics</Typography>
 
         <ControlBar>
@@ -172,7 +164,7 @@ export function AnalyticsPresentation({
               <Tab disabled={interrupted && activeTab !== 'summary'} value="summary" label="Summary" id={`${tabsId}-summary`} aria-controls={tabsId} />
               {questions && <Tab disabled={interrupted && activeTab !== 'questions'} value="questions" label="Conversation questions" id={`${tabsId}-questions`} aria-controls={tabsId} />}
               {findings && <Tab disabled={interrupted && activeTab !== 'findings'} value="findings" label={labels.tab} id={`${tabsId}-findings`} aria-controls={tabsId} />}
-              {(recurringMentions || activeTab === 'recurring') && <Tab aria-hidden={checkingAccess && activeTab !== 'recurring'} disabled={(checkingAccess || interrupted) && activeTab !== 'recurring'} value="recurring" label="Recurring mentions" id={tabsId + '-recurring'} aria-controls={tabsId} />}
+              {(recurringMentions || activeTab === 'recurring') && <Tab aria-hidden={checkingAccess && activeTab !== 'recurring'} disabled={(checkingAccess || interrupted) && activeTab !== 'recurring'} value="recurring" label="What fans keep saying" id={tabsId + '-recurring'} aria-controls={tabsId} />}
             </Tabs>
           ) : (
             <Box />
@@ -186,10 +178,10 @@ export function AnalyticsPresentation({
               />
             </Box>
           )}
-        </ControlBar>
+        </ControlBar></>}
 
         <Box id={hasTabs ? tabsId : undefined} onFocusCapture={event => { focused.current = event.target; }}
-          onBlurCapture={event => { if (event.relatedTarget) focused.current = null; }} role={hasTabs ? 'tabpanel' : undefined}
+          onBlurCapture={event => { if (event.relatedTarget) focused.current = null; }} role={hasTabs && !reportPage ? 'tabpanel' : undefined}
           aria-labelledby={hasTabs ? `${tabsId}-${activeTab}` : undefined}>
         {activeTab === 'questions' ? (
           questions

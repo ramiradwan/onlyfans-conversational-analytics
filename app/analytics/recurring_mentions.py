@@ -9,19 +9,19 @@ from app.analytics.canonical_source import (
     UnreadableEvidence, first_creator_evidence_location, read_transaction_evidence,
 )
 from app.analytics.errors import InvalidAnalyticsRequest
-from app.analytics.evidence_contracts import EvidenceLocation
+from app.analytics.evidence_contracts import MAX_EVIDENCE_CONTEXT_BYTES, EvidenceLocation, browser_span
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
 from app.analytics.nlp_literal_read import literal_unavailable
 from app.analytics.nlp_literals import POLICY
 from app.analytics.nlp_report_read import (
     ReportReadUnavailable, _coverage, _cursor, _cursor_page, _fan_time, _instant, _invalid_cursor, _latest_admitted,
-    _position, _publication, _read_pages, _seek, read_page, read_report, report_cut,
+    _position, _publication, _ranked_subject, _read_pages, _seek, _subject_rows, read_page, read_report, report_cut,
 )
 from app.analytics.opaque_refs import participant_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.models.analytics import AnalyticsWindow, WindowScope
 from app.models.question_evidence import ReportEvidenceReference, SourceSpan
-from app.models.recurring_mentions import ConversationSubjectsReport, RecurringMentionsReport
+from app.models.recurring_mentions import ConversationSubjectsReport, RecurringMentionsExport, RecurringMentionsReport
 from app.nlp.normalization import normalize_literal_key
 
 CONVERSATION_SUBJECTS_WALL_CLOCK_MS = 12_000
@@ -35,9 +35,12 @@ _ROLLUP = (
     'SELECT subject_id,last_seen,occurrences,messages FROM nlp_subject_senders INDEXED BY nlp_subjects_by_sender '
     'WHERE account_ref=? AND speaker_ref=?'
 )
+_FANS = (
+    'SELECT speaker_ref,messages,last_seen FROM nlp_subject_senders WHERE subject_id=? AND account_ref=?'
+)
 _MENTIONS = (
-    'SELECT f.sent_at,f.message_id,f.span_start,f.span_end,f.literal_key,'
-    's.conversation_id,s.source_ref,s.source_version,s.valid_until '
+    'SELECT 1 AS recurring_subject,f.subject_id,f.speaker_ref,f.sent_at,f.message_id,f.span_start,f.span_end,f.literal_key,'
+    's.conversation_id,s.source_ref,s.source_version,s.valid_until,s.coverage AS assessment '
     'FROM nlp_report_findings f INDEXED BY nlp_report_subject_fan '
     'CROSS JOIN nlp_report_sources s USING(account_ref,message_id) '
     'WHERE f.account_ref=? AND f.speaker_ref=? AND f.subject_id=? AND f.participant=1 AND f.subject_id IS NOT NULL'
@@ -56,7 +59,86 @@ def _literal_status(db, account, selected):
     return unavailable, None if unavailable else 'sha256:' + POLICY.sha256
 
 
+def _fan_page(db, account, subject, request):
+    """Select the latest distinct message per sender, or earlier messages for one sender."""
+    limit, cursor, fan = request.evidence_limit, request.evidence_cursor, request.speaker_ref
+    if subject is None:
+        if cursor is not None:
+            raise _invalid_cursor()
+        return _cursor_page([], 0, limit, cursor, None)
+    identifier, total = subject['id'], subject['senders']
+    params = identifier, account
+
+    def sender(key):
+        row = db.execute(_FANS + ' AND speaker_ref=?', (*params, key)).fetchone()
+        if row is None:
+            raise _invalid_cursor()
+        return row
+
+    items, boundary = [], None
+    if fan is None:
+        after = None
+        if cursor is not None:
+            selected, previous = _position(cursor, (int, str))
+            if selected != identifier:
+                raise _invalid_cursor()
+            after = (sender(previous)['speaker_ref'],)
+        for row in _seek(db, _FANS, params, (('speaker_ref', False),), after, limit + 1):
+            if len(items) == limit:
+                boundary = _cursor([identifier, items[-1]['speaker_ref']])
+                break
+            hit = next(_mentions(db, account, row['speaker_ref'], identifier), None)
+            if hit is None or row['last_seen'] != hit['sent_at']:
+                raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+            items.append(dict(hit, additional_messages=row['messages'] - 1))
+    else:
+        total = sender(fan)['messages'] - 1
+        if cursor is None:
+            latest = next(_mentions(db, account, fan, identifier), None)
+            if latest is None:
+                raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+            position = latest['sent_at'], latest['message_id']
+        else:
+            selected, speaker, source_ref = _position(cursor, (int, str, str))
+            if selected != identifier or speaker != fan:
+                raise _invalid_cursor()
+            position = db.execute(
+                'SELECT s.sent_at,s.message_id FROM nlp_report_sources s INDEXED BY nlp_report_source_ref '
+                'CROSS JOIN nlp_report_findings f INDEXED BY nlp_report_subject_fan USING(account_ref,message_id) '
+                'WHERE s.account_ref=? AND s.source_ref=? AND f.speaker_ref=? AND f.subject_id=? '
+                'AND f.sent_at=s.sent_at AND f.participant=1 AND f.subject_id IS NOT NULL LIMIT 1',
+                (account, source_ref, fan, identifier)).fetchone()
+            if position is None:
+                raise _invalid_cursor()
+        for hit in _mentions(db, account, fan, identifier, tuple(position), limit=limit + 1):
+            if len(items) == limit:
+                boundary = _cursor([identifier, fan, items[-1]['source_ref']])
+                break
+            items.append(dict(hit, additional_messages=0))
+    return _cursor_page(items, total, limit, cursor, boundary)
+
+
+def _passage(text, span):
+    """Keep the original reference in source coordinates and the visible mark in UTF-16."""
+    start, end = span.start, span.end
+    if end - start > 1024:
+        # A normalized key has at most 256 characters. Outside whitespace
+        # can make its original span arbitrarily long.
+        surface = text[start:end]
+        start += len(surface) - len(surface.lstrip())
+        end = start + len(surface.strip())
+    width = max(512, end - start)
+    offset = max(0, min(start - (width - (end - start)) // 2, len(text) - width))
+    prefix = '…' if offset else ''
+    suffix = '…' if offset + width < len(text) else ''
+    passage = prefix + text[offset:offset + width] + suffix
+    visible = SourceSpan(start=start - offset + len(prefix), end=end - offset + len(prefix))
+    return dict(text=passage, passage_start=offset, browser_span=browser_span(passage, visible))
+
+
 def read(resources, policy, request, budget):
+    display = request.view == 'report'
+
     def query(db, state, selected):
         publication = _publication(state)
         cut = publication.cut_at
@@ -64,6 +146,7 @@ def read(resources, policy, request, budget):
         unavailable, normalization = _literal_status(db, ref, selected)
         if request.expected_normalization_sha256 not in (None, normalization):
             raise InvalidAnalyticsRequest('analytics_findings_request_invalid', 'This selection is unavailable.')
+        subject_id, previews = request.subject_id, []
         if unavailable:
             newest = _fan_time(db, ref)
             coverage, effective = None, AnalyticsWindow(scope=WindowScope.EFFECTIVE, start=None, end=None)
@@ -72,26 +155,55 @@ def read(resources, policy, request, budget):
         else:
             coverage, effective = _coverage(db, ref, state)
             newest = effective.end
-            rows, evidence = _read_pages(db, ref, request, spellings=state.setdefault('spellings', []))
+            if display:
+                rows, _ = _subject_rows(db, ref, request, previews)
+                if subject_id is None and rows['items']:
+                    subject_id = rows['items'][0]['subject_id']
+                subject = _ranked_subject(db, ref, subject_id) if subject_id is not None else None
+                evidence = _fan_page(db, ref, subject, request)
+            else:
+                rows, evidence = _read_pages(db, ref, request, spellings=state.setdefault('spellings', []))
         period = AnalyticsWindow(scope=WindowScope.REQUESTED, start=historical_retention_cutoff(cut),
                                  end=max(cut, newest or cut))
-        return dict(publication=publication, normalization_sha256=normalization, subject_id=request.subject_id,
+        page = dict(publication=publication, normalization_sha256=normalization, subject_id=subject_id,
                     requested_window=period, effective_window=effective,
                     availability='unavailable' if unavailable else 'available', unavailable_reason=unavailable,
-                    coverage=coverage, row_page=rows, evidence=evidence.pop('items'), evidence_page=evidence)
+                    coverage=coverage, row_page=rows, evidence=previews + evidence.pop('items'), evidence_page=evidence)
+        if display:
+            expires = state['earliest_expiry']
+            page.update(speaker_ref=request.speaker_ref, expires_at=_instant(expires) if expires is not None else None)
+        return page
 
     def present(page, hits, refs):
-        items = [dict(subject_id=hit['subject_id'], literal_key=hit['literal_key'],
-                      assessment=hit['assessment'], reference=ref)
-                 for hit, ref in zip(hits, refs, strict=True)]
-        return RecurringMentionsReport(**(page | {'evidence_page': page['evidence_page'] | {'items': items}}))
+        items = []
+        for hit, ref in zip(hits, refs, strict=True):
+            item = dict(subject_id=hit['subject_id'], literal_key=hit['literal_key'],
+                        assessment=hit['assessment'], reference=ref)
+            if display:
+                name = hit['conversation_title']
+                item.update(_passage(hit['text'], ref.span), speaker_ref=hit['speaker_ref'],
+                            conversation_title=name if len(name) <= 256 else name[:255] + '…',
+                            additional_messages=hit['additional_messages'], stored_version_kept=hit['stored_version_kept'])
+            items.append(item)
+        if display:
+            rows = page['row_page']['items']
+            for row, preview in zip(rows, items[:len(rows)], strict=True):
+                row['preview'] = preview
+            items = items[len(rows):]
+        page['evidence_page']['items'] = items
+        if not display:
+            return RecurringMentionsExport(**page)
+        result = RecurringMentionsReport(**page)
+        if len(result.model_dump_json().encode('utf-8')) > MAX_EVIDENCE_CONTEXT_BYTES:
+            raise ValueError('report_byte_limit')
+        return result
 
-    return read_page(resources, policy, request, budget, query, present)
+    return read_page(resources, policy, request, budget, query, present, messages=display)
 
 
-def _mentions(db, account, fan, subject, position=None):
+def _mentions(db, account, fan, subject, position=None, *, limit=MENTIONS_PER_SUBJECT):
     """One mention from each of the newest messages, or from the ones before the message at the position."""
-    for _ in range(MENTIONS_PER_SUBJECT):
+    for _ in range(limit):
         after = position and (*position, _LAST_SPAN, _LAST_SPAN)
         hit = next(_seek(db, _MENTIONS, (account, fan, subject), _MENTION_ORDER, after, 1), None)
         if hit is None:

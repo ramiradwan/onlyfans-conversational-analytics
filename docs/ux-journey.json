@@ -29,7 +29,7 @@
         "frontend/src/components/EngineDependencyControls.tsx",
         "frontend/src/components/TextAnalysisExecutionControls.tsx",
         "frontend/src/components/analytics/TextAnalysisPreviews.tsx",
-        "frontend/src/components/analytics/RecurringReportProgress.tsx",
+        "frontend/src/components/analytics/RecurringMentionsReport.tsx",
         "frontend/src/components/analytics/TaskFindings.tsx",
         "frontend/src/components/analytics/MessageCard.tsx",
         "frontend/src/components/analytics/ConversationQuestions.tsx",
@@ -260,7 +260,7 @@
           "by": "system"
         },
         {
-          "to": "textanalysis.report_progress",
+          "to": "textanalysis.report",
           "by": "system"
         }
       ],
@@ -278,17 +278,17 @@
       ]
     },
     {
-      "id": "textanalysis.report_progress",
+      "id": "textanalysis.report",
       "surface": "desktop.app",
       "anchor": {
-        "file": "frontend/src/components/analytics/RecurringReportProgress.tsx",
-        "text": "data-journey-state=\"textanalysis.report_progress\""
+        "file": "frontend/src/components/analytics/RecurringMentionsReport.tsx",
+        "text": "data-journey-state=\"textanalysis.report\""
       },
       "transitions": [
         {
           "to": "findings.source",
           "by": "user",
-          "action": "Open a phrase in its saved source message"
+          "action": "Open a message in its chat"
         }
       ],
       "evidence": [
@@ -718,9 +718,9 @@
           "action": "Close the message card"
         },
         {
-          "to": "textanalysis.report_progress",
+          "to": "textanalysis.report",
           "by": "user",
-          "action": "Close the early phrase quote"
+          "action": "Return to the report"
         },
         {
           "to": "textanalysis.preview_results",

@@ -33,7 +33,7 @@ export function answer(request: QuestionPlan = plan, index = 1): QuestionResult 
 }
 export function evidence(): EvidenceContext {
   const reference = answer().page.rows[0].evidence[0];
-  return { schema_version: 'analytics-evidence-context.v3', reference, conversation_title: 'Riley Morgan',
+  return { schema_version: 'analytics-evidence-context.v3', expires_at: '2099-12-31T23:59:59Z', reference, conversation_title: 'Riley Morgan',
     location: { conversation_id: 'synthetic-chat', message_id: 'synthetic-message' },
     checked_at: NOW.toISOString(), anchor_index: 0, has_earlier_stored_items: false, has_later_stored_items: false,
     items: [{ reference, text: 'Synthetic <img src=x onerror=alert(1)>', direction: 'inbound', browser_span: null },

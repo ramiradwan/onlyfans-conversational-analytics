@@ -1,7 +1,7 @@
 """Shown-only saved reads retain source integrity without execution admission."""
 import hashlib
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -337,6 +337,8 @@ def test_hidden_member_expiry_commits_retirement_without_replenishing_spend(tmp_
         frame = accumulated_output(x, binding, findings=(1,))
         receipt = x.service.commit(binding, token, frame, validation_wall_clock_ms=30000)
         reference = decode_preview(frame).summaries[0].evidence[0].reference
+        card = x.service.read_saved_evidence(x.http_policy(), receipt.contribution_id, reference)
+        assert card.expires_at == x.f.clock.now + timedelta(seconds=1)
         x.f.clock.now += timedelta(seconds=2)
         with pytest.raises(ValueError, match='output_unavailable'):
             x.service.read_saved_evidence(x.http_policy(), receipt.contribution_id, reference)
@@ -443,6 +445,35 @@ def test_actual_saved_evidence_route_preserves_repeated_unicode_spans_without_an
             assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
     finally:
         close_preview_fixture(x)
+
+
+def test_saved_card_checks_earliest_visible_expiry_through_serialization(shown, monkeypatch):
+    x = shown
+    ref = decode_preview(x.frame).summaries[0].evidence[0].reference
+    path = f'/api/v1/nlp/previews/results/{x.receipt.contribution_id}/evidence'
+    until = x.f.clock.now + timedelta(seconds=1)
+    with x.repository.database.transaction() as db:
+        insert_message(db, 'chat-0', 'expiring', until - timedelta(days=90), text='Expiring neighbor')
+        advance(db)
+    with preview_http_client(x) as client:
+        response = client.post(path, json=ref.model_dump(mode='json'))
+        assert response.status_code == 200 and 'Expiring neighbor' in response.text
+        assert datetime.fromisoformat(response.json()['expires_at']) == until
+        read = x.service.read_saved_evidence
+
+        def expire(*args):
+            result = read(*args)
+            x.f.clock.now = until
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(x.service, 'read_saved_evidence', expire)
+            late = client.post(path, json=ref.model_dump(mode='json'))
+        assert late.status_code == 409 and late.headers['Cache-Control'] == 'no-store'
+        assert 'Expiring neighbor' not in late.text
+        fresh = client.post(path, json=ref.model_dump(mode='json'))
+        assert fresh.status_code == 200 and 'Expiring neighbor' not in fresh.text
+        assert datetime.fromisoformat(fresh.json()['expires_at']) > until
 
 
 def test_actual_saved_evidence_route_requires_csrf_origin_and_closed_bounded_json(shown):

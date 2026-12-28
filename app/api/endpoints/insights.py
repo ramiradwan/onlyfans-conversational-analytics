@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -38,7 +39,7 @@ from app.services import insights_service
 from app.models.nlp_literals import LITERAL_OFFSET_CEILING, LiteralFindingsRequest, LiteralFindingsResponse
 from app.models.question_evidence import SourceId
 from app.models.recurring_mentions import (
-    ConversationSubjectsReport, ConversationSubjectsRequest, RecurringMentionsReport, RecurringMentionsRequest,
+    REPORT_PAGE_LIMIT, ConversationSubjectsReport, ConversationSubjectsRequest, RecurringMentionsExport, RecurringMentionsReport, RecurringMentionsRequest,
 )
 from app.models.nlp_observations import ObservationLinksRequest, ObservationLinksResponse
 
@@ -213,10 +214,12 @@ async def get_literal_findings(request: Request, response: Response,
 
 async def recurring_mentions(request: Request, response: Response,
         request_version: str = Query(...), expected_publication_id: str = Query(...),
+        view: Literal['report', 'export'] = Query('report'),
+        speaker_ref: str | None = Query(None, pattern=r'^p1:[0-9a-f]{64}$'),
         subject_id: int | None = Query(None, ge=1, le=9_007_199_254_740_991),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(50, ge=1, le=100),
-        evidence_cursor: str | None = Query(None, max_length=512), evidence_limit: int = Query(50, ge=1, le=100),
+        row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(REPORT_PAGE_LIMIT, ge=1, le=100),
+        evidence_cursor: str | None = Query(None, max_length=512), evidence_limit: int = Query(REPORT_PAGE_LIMIT, ge=1, le=100),
         policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     account_bound_to_session(policy, None)
     headers = {'Cache-Control': 'no-store'}
@@ -225,7 +228,7 @@ async def recurring_mentions(request: Request, response: Response,
         params = request.query_params
         if any(key not in RecurringMentionsRequest.model_fields or len(params.getlist(key)) != 1 for key in params):
             raise ValueError('invalid_report_parameters')
-        plan = RecurringMentionsRequest(request_version=request_version,
+        plan = RecurringMentionsRequest(request_version=request_version, view=view, speaker_ref=speaker_ref,
             expected_publication_id=expected_publication_id, subject_id=subject_id,
             expected_normalization_sha256=expected_normalization_sha256, row_cursor=row_cursor, row_limit=row_limit,
             evidence_cursor=evidence_cursor, evidence_limit=evidence_limit)
@@ -310,7 +313,7 @@ router.add_api_route('/findings/publication', findings_publication, methods=['GE
 
 
 router.add_api_route('/findings/recurring-mentions', recurring_mentions, methods=['GET'],
-                     response_model=RecurringMentionsReport, operation_id='fetchRecurringMentions',
+                     response_model=RecurringMentionsReport | RecurringMentionsExport, operation_id='fetchRecurringMentions',
                      responses=PROTECTED_ERROR_RESPONSES, route_class_override=_ProtectedFindingsReadRoute)
 
 

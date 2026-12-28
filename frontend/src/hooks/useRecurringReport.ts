@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
+import { useReportExpiry } from './useReportExpiry';
 import { useReportReset, useSavedResults } from './useStartupMessage';
 import { findingsScope, rangeDates } from '../analytics';
 import { createCommittedRead, type Checkpoints } from './useCommittedRead';
@@ -110,12 +111,18 @@ export function useRecurringReport(account: string, scope: string, profile: stri
   const pending = useAnalyticsStore(awaitsPublication);
   const { version, blocked, renewing: waiting, startup } = useSavedResults('report',
     observed?.key === key && observed.read.kind === 'current', !observed);
-  useReportReset(() => {
+  function reset() {
     if (first) setRestoreRows(true);
     latest.current = null;
     setObserved(null);
     setFirst(null);
     retryPage.current = null;
+  }
+  useReportReset(reset);
+  useReportExpiry(first?.page.expires_at, () => {
+    reset();
+    void analyticsStoreActions.refreshFindings();
+    websocketService.refreshReport();
   });
   useEffect(() => {
     if (blocked) return;
@@ -192,7 +199,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
           rowCursor: null, evidenceCursor: null, limit: 20 }, attempt.signal);
         attempt.signal.throwIfAborted();
         if (version !== resultVersion('findings')) return;
-        if (page.availability === 'available') setFirst({ key: pageKey, owner, baseline: source, page });
+        if (page.availability === 'available' && (!page.expires_at || Date.parse(page.expires_at) > Date.now())) setFirst({ key: pageKey, owner, baseline: source, page });
         else failed();
       })().catch(failed).finally(finish);
     };

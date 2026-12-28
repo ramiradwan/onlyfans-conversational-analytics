@@ -101,3 +101,25 @@ it('leaves a missing message timestamp blank', () => {
   expect(formatMessageTime(undefined)).toBe('');
   expect(formatMessageTime('')).toBe('');
 });
+
+it.each(['on arrival', 'after waking'])('clears expired preview text and surrounding messages %s', when => {
+  const close = vi.fn();
+  const deadline = Date.now() + 60_000;
+  const source = findingsSource(reference);
+  source.expires_at = new Date(deadline).toISOString();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(when === 'on arrival' ? deadline : deadline - 60_000);
+  function Preview() {
+    const [active, setActive] = useState(true);
+    return <MessageCard origin="preview" state={{ source: active ? source : null, sourceLoading: false, sourceError: null }}
+      actions={{ closeSource: () => { close(); setActive(false); } }} />;
+  }
+  render(<ThemeProvider theme={theme}><Preview /></ThemeProvider>);
+  if (when === 'after waking') {
+    expect(screen.getByRole('article')).toBeTruthy();
+    clock.mockReturnValue(deadline);
+    fireEvent.focus(window);
+  }
+  expect(close).toHaveBeenCalledOnce();
+  expect(document.body.textContent).not.toMatch(/Riley Morgan|item/u);
+  expect(screen.queryByRole('link', { name: 'Open chat' })).toBeNull();
+});

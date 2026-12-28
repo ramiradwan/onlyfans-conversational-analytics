@@ -22,7 +22,7 @@ export const findingsSourceText = '😀 e\u0301 item and item <img>';
 export function findingsSource(reference: QuestionEvidence, overrides: Partial<EvidenceContext['items'][number]> = {}): EvidenceContext {
   const { span } = reference;
   const points = Array.from(findingsSourceText);
-  return { schema_version: 'analytics-evidence-context.v3', reference, conversation_title: 'Riley Morgan',
+  return { schema_version: 'analytics-evidence-context.v3', expires_at: '2099-12-31T23:59:59Z', reference, conversation_title: 'Riley Morgan',
     checked_at: '2026-09-19T12:00:00Z', anchor_index: 0, has_earlier_stored_items: false, has_later_stored_items: false,
     location: { conversation_id: 'synthetic-conversation', message_id: 'synthetic-message' },
     items: [{ reference, text: findingsSourceText, direction: 'inbound',

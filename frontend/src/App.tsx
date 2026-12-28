@@ -43,7 +43,7 @@ const globalStyles = (
 
 export function returnPath({ pathname, searchParams }: URL) {
   const { conversation, message } = inboxSelection(searchParams);
-  if (!conversation) return pathname;
+  if (!conversation || pathname !== '/inbox' && Array.from(conversation).length > 256) return pathname;
   return pathname + '?' + new URLSearchParams({ conversation, ...(message && pathname === '/inbox' ? { message } : {}) });
 }
 

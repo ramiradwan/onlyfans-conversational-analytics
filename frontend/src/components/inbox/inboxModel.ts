@@ -1,5 +1,6 @@
 import type { ConversationRecord, MessageView } from '../../protocol';
 import { conversationLatestMessage } from '../../store/transportStore';
+import { validSourceId } from '../../utils/sourceId';
 
 export type ConversationFilter = 'all' | 'unread';
 
@@ -175,7 +176,7 @@ export function inboxSelection(params: URLSearchParams) {
   function id(name: string) {
     const values = params.getAll(name);
     const value = values[0];
-    return values.length === 1 && /^\P{Cc}{1,256}$/u.test(value) && value.trim() ? value : null;
+    return values.length === 1 && validSourceId(value) ? value : null;
   }
   const conversation = id('conversation');
   return { conversation, message: conversation && id('message') };

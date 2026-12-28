@@ -48,6 +48,24 @@ def _add_second_sender(ready):
     return _refresh(ready)
 
 
+@pytest.mark.parametrize("surface", ["a" + " " * 254 + "b", " " * 32_000 + "🌙 ping" + " " * 32_000],
+                         ids=["internal", "external"])
+def test_long_passages_preserve_the_normalized_match_with_internal_or_external_spaces(surface):
+    from app.analytics.recurring_mentions import _passage
+    from app.models.question_evidence import SourceSpan
+    from app.nlp.normalization import normalize_literal_key
+
+    text = "😀" * 640 + surface + "!" * 640
+    span = SourceSpan(start=640, end=640 + len(surface))
+    visible = _passage(text, span)
+    assert 0 < visible['passage_start'] and len(visible['text']) <= 514
+    assert visible['text'].startswith('…') and visible['text'].endswith('…')
+    mark = visible['browser_span']
+    exact = visible['text'].encode('utf-16-le')[2 * mark.start:2 * mark.end].decode('utf-16-le')
+    assert exact == surface.strip()
+    assert normalize_literal_key(exact) == normalize_literal_key(surface)
+
+
 def test_repeated_spans_and_separate_chats_require_distinct_incoming_senders(ready):
     request = _request(ready.publication)
     empty = ready.resources.findings(ready.policy, request)
@@ -57,26 +75,52 @@ def test_repeated_spans_and_separate_chats_require_distinct_incoming_senders(rea
 
     publication = _add_second_sender(ready)
     result = ready.resources.findings(ready.policy, _request(publication))
-    assert result.schema_version == "analytics-recurring-mentions.v3"
+    assert result.schema_version == "analytics-recurring-mentions.v4"
     assert result.requested_window.end - result.requested_window.start == timedelta(days=90)
     assert result.coverage.eligible_messages == 3  # The other incoming sender in chat-1 is unknown.
     assert result.coverage.partial_messages == 1
     row, = result.row_page.items
     assert (row.literal_key, row.supporting_senders, row.supporting_messages, row.occurrences) == ("echo", 2, 3, 5)
     assert {entry.subject_id for entry in result.evidence_page.items} == {row.subject_id}
-    assert len({entry.reference.message_ref for entry in result.evidence_page.items}) == 3
-    for entry in result.evidence_page.items:
+    assert result.subject_id == row.subject_id and result.speaker_ref is None
+    assert result.evidence_page.total == row.supporting_senders
+    assert result.expires_at is not None
+    latest = result.evidence_page.items
+    assert len(latest) == len({item.speaker_ref for item in latest}) == 2
+    assert sorted(item.additional_messages for item in latest) == [0, 1]
+    assert row.preview in latest
+    for entry in latest:
         exact = read_card(ready.resources, ready.policy, entry.reference)
+        assert exact.conversation_title == entry.conversation_title == 'Shared name'
+        assert exact.anchor.text == entry.text
+        assert exact.anchor.browser_span == entry.browser_span
         span = entry.reference.span
-        assert exact.anchor.text[span.start:span.end] == row.literal_key
+        assert entry.text[span.start:span.end] == row.literal_key
 
     selected = _request(publication, subject_id=row.subject_id, expected_normalization_sha256=result.normalization_sha256,
-                        evidence_limit=2)
-    first_quotes = ready.resources.findings(ready.policy, selected)
-    selected = selected.model_copy(update={'evidence_cursor': first_quotes.evidence_page.next_cursor})
-    page = ready.resources.findings(ready.policy, selected)
-    assert page.row_page == result.row_page and page.evidence_page.items == result.evidence_page.items[2:4]
-    assert page.evidence_page.has_more
+                        evidence_limit=1)
+    first = ready.resources.findings(ready.policy, selected)
+    assert first.evidence_page.has_more and first.evidence_page.items == latest[:1]
+    page = ready.resources.findings(ready.policy, selected.model_copy(
+        update={'evidence_cursor': first.evidence_page.next_cursor}))
+    assert page.row_page == result.row_page and page.evidence_page.items == latest[1:]
+    assert not page.evidence_page.has_more
+    repeated = next(entry for entry in latest if entry.additional_messages)
+    earlier = ready.resources.findings(ready.policy, selected.model_copy(update={'speaker_ref': repeated.speaker_ref}))
+    previous, = earlier.evidence_page.items
+    assert earlier.evidence_page.total == 1 and not earlier.evidence_page.has_more
+    assert previous.speaker_ref == repeated.speaker_ref == earlier.speaker_ref
+    assert previous.reference.sent_at <= repeated.reference.sent_at
+    assert len({entry.reference.message_ref for entry in (*latest, previous)}) == 3
+    assert read_card(ready.resources, ready.policy, previous.reference).anchor.text == previous.text
+
+    export = ready.resources.findings(ready.policy, _request(publication, view='export'))
+    assert export.evidence_page.total == len(export.evidence_page.items) == row.occurrences
+    assert len({entry.reference.message_ref for entry in export.evidence_page.items}) == row.supporting_messages
+    assert 'Shared name' not in export.model_dump_json()
+    assert 'preview' not in export.row_page.items[0].model_dump()
+    assert all(set(entry.model_dump()) == {'subject_id', 'literal_key', 'assessment', 'reference'}
+               for entry in export.evidence_page.items)
     with pytest.raises(ProjectionUnavailable):
         ready.resources.findings(ready.policy, request)
 

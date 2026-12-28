@@ -230,12 +230,12 @@ def test_reads_crossing_retention_expiry_are_rejected_before_return(ready, monke
     accept = nlp_report_read._accept
     expired = False
 
-    def crossing(resources, deadline, *, evidence):
+    def crossing(clock, deadline, *, evidence):
         nonlocal expired
         assert deadline is not None
         expired = True
-        monkeypatch.setattr(resources, 'clock', lambda: ready.fixture.clock.now + timedelta(days=100))
-        return accept(resources, deadline, evidence=evidence)
+        monkeypatch.setattr(ready.resources, 'clock', lambda: ready.fixture.clock.now + timedelta(days=100))
+        return accept(clock, deadline, evidence=evidence)
 
     monkeypatch.setattr(nlp_report_read, '_accept', crossing)
     with pytest.raises(ProjectionUnavailable) as failure:

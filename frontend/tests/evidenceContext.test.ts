@@ -5,6 +5,16 @@ const reference = findingsResponse().evidence_page.items[0].reference;
 const response = () => findingsSource(reference);
 const source = response().items[0];
 describe('saved evidence context contract', () => {
+  it('applies the same source ID limits to both sides of the chat link', () => {
+    for (const id of ['a'.repeat(257), '😀'.repeat(512)]) {
+      const location = { conversation_id: id, message_id: id };
+      expect(parseEvidenceContext({ ...response(), location }, reference).location).toEqual(location);
+    }
+    for (const id of ['a'.repeat(513), '😀'.repeat(513), '\uD800', ' ', 'a\u0085']) {
+      const location = { conversation_id: id, message_id: id };
+      expect(() => parseEvidenceContext({ ...response(), location }, reference)).toThrow();
+    }
+  });
   it('accepts the stored version notice and rejects non-boolean notices', () => {
     const page = response();
     const marked = { ...page, items: [{ ...page.items[0], stored_version_kept: true }] };

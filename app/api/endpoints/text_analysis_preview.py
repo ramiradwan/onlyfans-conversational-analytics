@@ -68,8 +68,20 @@ def saved_view(contribution_id: str, policy=Depends(get_authenticated_account_se
         ) from None
 
 
+async def _check_card_expiry():
+    from app.analytics.evidence import EvidenceUnavailable
+    from app.analytics.nlp_report_read import check_response_expiry
+
+    try:
+        with check_response_expiry():
+            yield
+    except EvidenceUnavailable:
+        raise HTTPException(409, detail={'code': 'text_analysis_preview_refused'},
+                            headers={'Cache-Control': 'no-store'}) from None
+
+
 @router.post('/results/{contribution_id}/evidence', response_model=ResolvedEvidenceContext,
-             openapi_extra=_evidence_request_schema())
+             dependencies=[Depends(_check_card_expiry, scope='function')], openapi_extra=_evidence_request_schema())
 async def saved_evidence(contribution_id: str, request: Request, response: Response,
                          policy=Depends(get_authenticated_account_session)):
     response.headers['Cache-Control'] = 'no-store'

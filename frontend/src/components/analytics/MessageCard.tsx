@@ -5,6 +5,7 @@ import { Link, useInRouterContext } from 'react-router-dom';
 
 import type { EvidenceContext } from '../../analytics/questionContract';
 import { useInterrupted } from '../../hooks/useInterrupted';
+import { useReportExpiry } from '../../hooks/useReportExpiry';
 import { useSavedResults } from '../../hooks/useStartupMessage';
 import { startupCopy } from '../../services/startupCopy';
 import { MessageBubble } from '../inbox/MessageBubble';
@@ -60,7 +61,7 @@ function Messages({ source }: { source: EvidenceContext }) {
 
 interface Props {
   state: { source: EvidenceContext | null; sourceLoading: boolean; sourceError: string | null; retrySource?: () => void };
-  actions: { closeSource(): void };
+  actions: { closeSource(): void; restoreFocus?(): void };
   origin?: 'report' | 'questions' | 'preview';
 }
 
@@ -71,14 +72,17 @@ export function MessageCard({ state, actions, origin = 'report' }: Props) {
   const { startup, renewing } = useSavedResults(surface, Boolean(state.source), sourceLoading);
   const interrupted = useInterrupted();
   const routed = useInRouterContext();
-  const source = startup || renewing ? null : state.source;
+  useReportExpiry(state.source?.expires_at, actions.closeSource);
+  const expired = state.source && Date.parse(state.source.expires_at) <= Date.now();
+  const source = startup || renewing || expired ? null : state.source;
   const href = source && '/inbox?' + new URLSearchParams({
     conversation: source.location.conversation_id, message: source.location.message_id,
   });
 
   const frame: DialogProps = {
-    open: sourceLoading || state.source !== null || sourceError !== null,
+    open: !expired && (sourceLoading || state.source !== null || sourceError !== null),
     onClose: actions.closeSource,
+    onTransitionExited: actions.restoreFocus,
     'aria-labelledby': id,
     slotProps: {
       container: { sx: { alignItems: { xs: 'end', sm: 'center' } } },

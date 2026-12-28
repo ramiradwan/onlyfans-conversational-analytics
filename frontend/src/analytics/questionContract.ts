@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { publicationId } from './findingsPublication';
+import { validSourceId } from '../utils/sourceId';
 
 const instant = z.string().max(64).refine((value) =>
   /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value)));
@@ -187,10 +188,11 @@ export function evidenceContextRequest(input: QuestionEvidence, surrounding = tr
     before: surrounding ? 5 : 0, after: surrounding ? 5 : 0, include_reply: surrounding };
 }
 
+const sourceId = z.string().refine(validSourceId);
 const evidenceContextResponse = z.object({
-  schema_version: z.literal('analytics-evidence-context.v3'), reference: evidenceReference, checked_at: instant,
+  schema_version: z.literal('analytics-evidence-context.v3'), reference: evidenceReference, checked_at: instant, expires_at: instant,
   conversation_title: z.string().min(1),
-  location: z.object({ conversation_id: z.string().min(1).max(512), message_id: z.string().min(1).max(512) }).strict(),
+  location: z.object({ conversation_id: sourceId, message_id: sourceId }).strict(),
   anchor_index: count.max(10), items: z.array(contextItem).min(1).max(11),
   reply_to: z.union([count.max(10), contextItem]).nullish(),
   has_earlier_stored_items: z.boolean(), has_later_stored_items: z.boolean(),

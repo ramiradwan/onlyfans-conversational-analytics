@@ -100,6 +100,7 @@ class ResolvedEvidenceContext(QuestionRecord):
     location: EvidenceLocation = Field(repr=False)
     conversation_title: Annotated[StrictStr, Field(min_length=1, repr=False)]
     checked_at: Instant
+    expires_at: Instant
     anchor_index: Annotated[int, Field(strict=True, ge=0, le=10)]
     items: Annotated[tuple[EvidenceContextItem, ...], Field(min_length=1, max_length=11)]
     has_earlier_stored_items: bool
@@ -114,6 +115,8 @@ class ResolvedEvidenceContext(QuestionRecord):
 
     @model_validator(mode="after")
     def coherent_context(self):
+        if self.expires_at <= self.checked_at:
+            raise ValueError("evidence_context_expired")
         if self.anchor_index >= len(self.items) or self.anchor.reference != self.reference:
             raise ValueError("evidence_context_anchor_invalid")
         if isinstance(self.reply_to, int) and (

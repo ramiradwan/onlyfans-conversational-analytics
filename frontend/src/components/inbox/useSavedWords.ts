@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WantedWords } from './fanSubjects';
 import { literalKey } from '../../analytics/literalsContract';
 import type { ReportEvidence, EvidenceContext } from '../../analytics/questionContract';
+import { useReportExpiry } from '../../hooks/useReportExpiry';
 import { QuestionApiError } from '../../services/questionApi';
 import { ResultRead } from '../../store/resultRead';
 
@@ -19,6 +20,8 @@ const sameWords = ({ text, direction, browser_span }: EvidenceContext['items'][n
 /** Reads the words behind references, one message at a time. */
 export function useSavedWords(evidence: Read, refused: () => void) {
   const [words, setWords] = useState<ReadonlyMap<string, SavedWords>>(new Map());
+  const [expiry, setExpiry] = useState<string | null>(null);
+  useReportExpiry(expiry, refused);
   const [repeats] = useState(() => new ResultRead('fan'));
   const [attempt, setAttempt] = useState(0);
   const saved = useRef(new Map<string, SavedWords>());
@@ -32,8 +35,10 @@ export function useSavedWords(evidence: Read, refused: () => void) {
       const key = wordsKey(reference);
       if (saved.current.has(key)) continue;
       try {
-        const { items: [source], location } = await evidence(reference, signal);
+        const { items: [source], location, expires_at } = await evidence(reference, signal);
         if (signal.aborted) return null;
+        if (Date.parse(expires_at) <= Date.now()) { latest.current(); return null; }
+        setExpiry(last => !last || Date.parse(expires_at) < Date.parse(last) ? expires_at : last);
         if (sameWords(source, phrase)) saved.current.set(key, { text: source.text, location, browser_span: source.browser_span });
         else missing.add(reference.message_ref);
         repeats.reset();
@@ -74,6 +79,7 @@ export function useSavedWords(evidence: Read, refused: () => void) {
   const clear = useCallback(() => {
     stop();
     saved.current.clear();
+    setExpiry(null);
     setWords(new Map());
   }, [stop]);
   useEffect(() => stop, [stop]);

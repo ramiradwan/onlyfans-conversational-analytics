@@ -1,5 +1,6 @@
 """Session-bound one-shot previews and baseline-authorized shown-output reads."""
 from contextlib import contextmanager
+from datetime import timedelta
 import weakref
 
 from app.analytics.evidence_contracts import EvidenceContextRequest
@@ -283,7 +284,15 @@ class TextAnalysisPreviewService:
 
     def read_saved_evidence(self, http_policy, contribution_id, reference):
         reference = QuestionEvidence.model_validate_json(canonical_bytes(reference))
-        return self._read_saved(http_policy, contribution_id, view=False, reference=reference)
+        from app.analytics.evidence import EvidenceUnavailable
+        from app.analytics.nlp_report_read import _accept
+
+        result = self._read_saved(http_policy, contribution_id, view=False, reference=reference)
+        try:
+            _accept(self.authentication._clock, result.expires_at.timestamp(), evidence=True)
+        except EvidenceUnavailable:
+            raise ValueError('preview_evidence_unavailable') from None
+        return result
 
     def saved_list(self, http_policy, *, after_contribution='', limit=64):
         with self.dependencies.gate:
@@ -302,10 +311,10 @@ class TextAnalysisPreviewService:
             _, baseline = self._http(http_policy)
             with self._baseline_transaction(baseline, http_policy) as (auth_db, db):
                 try:
-                    output = self.store.read_shown_in(db, contribution_id, policy=baseline)
+                    output, oldest = self.store.read_shown_in(db, contribution_id, policy=baseline)
                     self._saved_reference_in(auth_db, db, output)
                     if reference is not None:
-                        result = self._saved_evidence_in(db, baseline, output, reference)
+                        result = self._saved_evidence_in(db, baseline, output, reference, oldest)
                     else:
                         result = (
                             self.store.saved_view_in(db, output, policy=baseline)
@@ -329,7 +338,7 @@ class TextAnalysisPreviewService:
                 raise ValueError('preview_output_unavailable')
             return result
 
-    def _saved_evidence_in(self, db, baseline, output, reference):
+    def _saved_evidence_in(self, db, baseline, output, reference, oldest):
         matches = [entry for summary in output.summaries for entry in summary.evidence
                    if entry.reference == reference]
         if not matches:
@@ -352,13 +361,16 @@ class TextAnalysisPreviewService:
         # live inbox context only and never become preview references.
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.evidence_context import neighbors, verify_neighbors
+        from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 
         request = EvidenceContextRequest(request_version="analytics-findings-request.v1",
                                          reference=reference, include_reply=True)
         try:
             page = neighbors(db, self.source, source.account_id, source.location, request,
                              self.authentication._clock(), budget)
-            result = verify_neighbors(db, source.account_id, request, page, self.authentication._clock(), budget)
+            # Even an unshown member can end the preview before the visible messages expire.
+            until = oldest + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
+            result = verify_neighbors(db, source.account_id, request, page, self.authentication._clock(), budget, until)
         except EvidenceUnavailable:
             raise ValueError('preview_evidence_unavailable') from None
         budget.check()

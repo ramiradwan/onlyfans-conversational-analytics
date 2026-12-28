@@ -839,3 +839,15 @@ describe('what a subject is called and what stands over it', () => {
     expect(kept('ab', 'xy')).toBe('xy');
   });
 });
+
+it.each([0, 1000])('clears inline words and their counts when their lease expires in %i ms', async delay => {
+  words.mockImplementation(reference => Response.json({
+    ...findingsSource(reference, { ...texts.get(reference.message_ref)!, browser_span: reference.span }),
+    checked_at: NOW, expires_at: new Date(Date.now() + delay).toISOString(),
+  }));
+  await show(answer(SIX))();
+  if (delay) expect(card().textContent).toContain('Almost!');
+  reads.mockImplementation(() => new Promise(() => {}));
+  await pass(delay);
+  expect(card().textContent).not.toMatch(/Almost!|Full set|Raised 4 times/);
+});

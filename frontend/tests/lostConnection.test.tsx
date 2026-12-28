@@ -412,7 +412,7 @@ const settings = ['Browser extension', 'Message history', 'Full analytics', 'Tex
 const sections = ['Optional text analysis options', 'Account text processing options', 'Show details'];
 const list = ['Inbox details', 'All (2)', 'Conversation with Alex, 1 unread message', 'Hide what you’ve talked about'];
 const questions = 'Conversation questions';
-const recurring = 'Recurring mentions';
+const recurring = 'What fans keep saying';
 type Step = [control: string | RegExp, result: RegExp];
 const ask: Step[] = [[questions, /Dates use/], ['Run question', /1 matching conversation/]];
 const topics: Step[] = [['Topics', /Example topic/], ['Show phrases', /Quote 1/]];
@@ -431,7 +431,7 @@ it.each<[string, string, RegExp, Step[], string[], (() => void)?]>([
   ['a quote', analytics, /Support/, [...topics, [/^Quote 1/, /Open chat/]], ['Close']],
   ['a full report', analytics, /Support/, [[recurring, /processing options|Show details/]],
     [recurring, 'Show details', 'Full report processing options']],
-  ['a saved report', analytics, /Support/, [[recurring, /Open saved report/], ['Open saved report', /item/], ['Show quotes for item', /Open quote 1/]],
+  ['a saved report', analytics, /Support/, [[recurring, /Taylor/]],
     [recurring, 'Show details'], () => { can_process = false; }],
   ['Settings', '/settings', /New messages are analyzed automatically/, [], [...settings, ...sections]],
   ['Settings before pairing', '/settings', /Not connected/, [], [...settings, ...sections], () => { program.extension = false; }],

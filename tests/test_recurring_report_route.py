@@ -203,7 +203,7 @@ def test_report_deletion(env, tmp_path, monkeypatch):
         path, data = EVIDENCE + '/context', dict(pin, reference=ref)
         assert client.post(path, json=data).status_code == 200
         resolve = insights_service.resolve_evidence_context
-        clock = owner.report_clock
+        clock = owner.clock
         done = []
 
         def erase():
@@ -220,7 +220,8 @@ def test_report_deletion(env, tmp_path, monkeypatch):
 
             async def accept(*args, **kwargs):
                 result = await resolve(*args, **kwargs)
-                patch.setattr(owner, 'report_clock', at_expiry)
+                # The deferred check holds the bound report_clock method. Drive its time source.
+                patch.setattr(owner, 'clock', at_expiry)
                 return result
 
             patch.setattr(insights_service, 'resolve_evidence_context', accept)
@@ -307,12 +308,21 @@ def test_pinned_recurring_pages_and_live_evidence(env, tmp_path, monkeypatch):
         first = client.get(REPORT, params=dict(params, row_limit=1, evidence_limit=2))
         assert first.status_code == 200 and first.headers['cache-control'] == 'no-store'
         result = first.json()
-        assert result['schema_version'] == 'analytics-recurring-mentions.v3'
+        assert result['schema_version'] == 'analytics-recurring-mentions.v4'
         assert result['publication'] == client.get(PUBLICATION).json()['publication']
         assert result['normalization_sha256'] == 'sha256:' + nlp_literals.POLICY.sha256
         assert [(r['literal_key'], r['supporting_senders'],
                  r['supporting_messages'], r['occurrences']) for r in result['row_page']['items']] == [row[1:] for row in expected['rows'][:1]]
         assert result['coverage'] == expected['coverage']
+        row = result['row_page']['items'][0]
+        assert result['subject_id'] == row['subject_id'] and result['speaker_ref'] is None
+        assert post_card(client, row['preview']['reference']).status_code == 200
+        assert result['evidence_page']['total'] == row['supporting_senders']
+        export = client.get(REPORT, params=dict(params, view='export')).json()
+        assert export['schema_version'] == 'analytics-recurring-export.v1'
+        assert export['evidence_page']['total'] == len(expected['evidence'])
+        assert all('preview' not in item for item in export['row_page']['items'])
+        assert all('text' not in item and 'conversation_title' not in item for item in export['evidence_page']['items'])
         ref = result['evidence_page']['items'][0]['reference']
         assert ref['report_publication'] == params['expected_publication_id']
         opened = post_card(client, ref)
@@ -332,6 +342,71 @@ def test_pinned_recurring_pages_and_live_evidence(env, tmp_path, monkeypatch):
         assert _pin(client) != params
         assert post_card(client, ref).status_code == 404
         assert client.get(REPORT, params=page).status_code == 503
+
+
+def test_report_passage_retains_the_original_span_and_full_card(env, tmp_path, monkeypatch):
+    text = '🌙' * 576 + ' cafe\u0301!'
+    x = env(messages=(('chat-a', 'a', 'fan-1', text, 1, 'inbound', False),
+                      ('chat-b', 'b', 'fan-2', 'café', 2, 'inbound', False)))
+    name = '🌙' * 400
+    with x.repository.database.transaction() as db:
+        db.execute("UPDATE account_chats SET display_name=? WHERE chat_id='chat-a'", (name,))
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = _pin(client)
+        page = client.get(REPORT, params=params)
+        assert page.status_code == 200 and len(page.content) <= 1_048_576
+        data = page.json()
+        preview = data['row_page']['items'][0]['preview']
+        assert preview in data['evidence_page']['items']
+        assert preview['text'] == '…' + text[preview['passage_start']:]
+        assert preview['conversation_title'] == name[:255] + '…'
+        assert preview['reference']['span'] == {'start': 577, 'end': 582}
+        mark = preview['browser_span']
+        raw = preview['text'].encode('utf-16-le')
+        assert raw[2 * mark['start']:2 * mark['end']].decode('utf-16-le') == 'cafe\u0301'
+        full = post_card(client, preview['reference']).json()
+        assert full['conversation_title'] == name
+        assert full['items'][full['anchor_index']]['text'] == text
+        for bad in (dict(row_limit=41), dict(evidence_limit=41), dict(view='unknown'),
+                    dict(speaker_ref=preview['speaker_ref']), dict(speaker_ref='forged')):
+            assert client.get(REPORT, params=params | bad).status_code == 422
+        exported = client.get(REPORT, params=dict(params, view='export', row_limit=100, evidence_limit=100))
+        assert exported.status_code == 200 and 'conversation_title' not in exported.text
+
+
+@pytest.mark.parametrize('action', ['delete', 'expire', 'discard'])
+def test_report_message_page_rechecks_delivery(env, tmp_path, monkeypatch, action):
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = _pin(client)
+        first = client.get(REPORT, params=params).json()
+        quote = first['row_page']['items'][0]['preview']
+        location = post_card(client, quote['reference']).json()['location']
+        fetch = insights_service.fetch_findings
+
+        async def late(*args, **kwargs):
+            result = await fetch(*args, **kwargs)
+            if action == 'delete':
+                retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+                retention.delete_message(ACCOUNT, location['message_id'])
+            elif action == 'expire':
+                x.f.clock.now = result.expires_at
+            else:
+                insights_service.analytics_runtime().questions.discard(ACCOUNT)
+            return result
+
+        monkeypatch.setattr(insights_service, 'fetch_findings', late)
+        response = client.get(REPORT, params=params)
+        assert response.status_code == 503
+        assert response.headers['cache-control'] == 'no-store'
+        assert 'row_page' not in response.json() and 'evidence_page' not in response.json()
+        assert 'conversation_title' not in response.text and '"text"' not in response.text
 
 
 def test_reject_legacy_pins_and_reauthorize_evidence_after_source_edit(env, tmp_path, monkeypatch):

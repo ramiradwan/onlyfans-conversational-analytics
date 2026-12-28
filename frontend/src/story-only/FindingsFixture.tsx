@@ -49,7 +49,7 @@ export function FindingsFixture({ kind = 'synthetic', pending = false }: { kind?
       return parseFindings(wire, { ...request, direction: 'all', evidence_limit: wire.evidence_page.limit });
     },
     evidence: async (reference) => {
-      if (kind !== 'synthetic') return parseEvidenceContext(publishedEvidence.resolved_evidence, reference);
+      if (kind !== 'synthetic') return parseEvidenceContext({ ...publishedEvidence.resolved_evidence, expires_at: '2099-12-31T23:59:59Z' }, reference);
       if (scenario.current !== 'stored-version-kept') return findingsSource(reference);
       const source = findingsSource(reference, { text: 'What time for yoga today?', browser_span: reference.span ?? null,
         stored_version_kept: true });

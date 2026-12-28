@@ -119,7 +119,7 @@ export async function prepareFanCard(page, name, change = text => text) {
     const { message_id, text, direction } = saved.get(reference.message_ref);
     return route.fulfill({ json: { schema_version: 'analytics-evidence-context.v3', reference,
       location: { conversation_id: CONVERSATION, message_id }, conversation_title,
-      checked_at: '2026-06-30T12:04:00.000Z', anchor_index: 0,
+      checked_at: '2026-06-30T12:04:00.000Z', expires_at: '2026-06-30T12:19:00.000Z', anchor_index: 0,
       items: [{ reference, text: change(text), direction, browser_span: reference.span }],
       has_earlier_stored_items: false, has_later_stored_items: false } });
   });
