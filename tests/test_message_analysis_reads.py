@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 from threading import Event, current_thread
@@ -417,6 +417,9 @@ def test_version_cleanup_releases_a_whole_family_and_resumes_after_shutdown(worl
         with world.rows.read() as db:
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
     assert not remove_left_versions(world.rows)
+    # A worker with nothing to retire must succeed while a different writer holds the file.
+    with world.rows.transaction():
+        assert not remove_left_versions(world.rows.ending_with(Event(), busy_timeout_ms=0))
     for table in ("lookup", "mentions", "concepts"):
         assert not value(world, f"SELECT count(*) FROM analysis_{table}")
     check_equal(world)
@@ -473,7 +476,7 @@ def test_switch_back_between_version_families(world, runtime, families):  # noqa
         assert rebuilt == {binary(item.message_ref) for item in projection.message_enrichments}
 
 
-def test_the_generations_leave_when_the_rows_take_over(world, runtime, client):  # noqa: F811
+def test_the_generations_leave_when_the_rows_take_over(world, runtime, client, monkeypatch):  # noqa: F811
     """They go at once, and their versions by family. What is still there then isn't part of a later generation."""
     first, generations = world.accounts[0], "SELECT count(*) FROM projection_generations"
     message = world.pick(first)
@@ -490,7 +493,19 @@ def test_the_generations_leave_when_the_rows_take_over(world, runtime, client): 
     # The setting is taken back before the versions are gone.
     world.retention.delete_message("first", message["message_id"])
     off = composed(runtime, False)
-    off.pipeline.project_account("first")
+    snapshot = world.rows.read_snapshot
+
+    @contextmanager
+    def publish_after_read():
+        with snapshot() as db:
+            yield db
+        off.pipeline.project_account("first")
+
+    # The new publication arrives after the worker sees leftovers but before it gets the writer.
+    with monkeypatch.context() as race:
+        race.setattr(world.rows, "read_snapshot", publish_after_read)
+        assert not remove_left_versions(world.rows)
+    assert value(world, generations) == 1
     assert not [table for table in VERSIONS if value(world, f"""SELECT count(*) FROM analysis_{table} v
         JOIN analysis_publications p USING (creator_account_id) WHERE v.valid_from<p.seq""")]
     status, answer = full(client)

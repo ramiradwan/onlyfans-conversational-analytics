@@ -491,34 +491,44 @@ def _version_schema(db):
     return definitions
 
 
+def _left_family(db):
+    if db.execute("""SELECT 1 FROM main.projection_generations
+            UNION ALL SELECT 1 FROM main.analysis_publications LIMIT 1""").fetchone():
+        return None
+    for family in _VERSION_FAMILIES:
+        if any(db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() for table in family):
+            return family
+    return None
+
+
 def remove_left_versions(database, *, stopped=None):
     """Clear one obsolete family, leaving the rest of the analytics file in place."""
-    with database.transaction() as db:
-        # A writer may have started building again since the last pass.
-        if db.execute("""SELECT 1 FROM main.projection_generations
-                UNION ALL SELECT 1 FROM main.analysis_publications LIMIT 1""").fetchone():
+    # An idle worker must not compete with another writer.
+    with database.read_snapshot() as db:
+        if _left_family(db) is None:
             return False
-        for family in _VERSION_FAMILIES:
-            if not any(db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() for table in family):
-                continue
-            definitions = _version_schema(db)
-            # A tree clear is one SQLite instruction. Check for shutdown between trees.
-            indexes = [name for kind, name, table, _ in definitions if kind == "index" and table in family]
-            for kind, names in (("INDEX", indexes), ("TABLE", family)):
-                for name in names:
-                    if stopped is not None and stopped.is_set():
-                        raise InterruptedError
-                    db.execute(f"DROP {kind} main.{name}")
-            for _, _, table, sql in definitions:
-                if table in family:
-                    db.execute(sql)
-            if stopped is not None and stopped.is_set():
-                raise InterruptedError
-            # Dropping the trees skips the per-row content triggers. Record the change once.
-            if db.execute("UPDATE main.generation_content_epoch SET value=value+1 WHERE singleton=1").rowcount != 1:
-                raise ValueError("analysis_content_epoch_missing")
-            return True
-        return False
+    with database.transaction() as db:
+        # A publication may have returned or another worker may have advanced.
+        family = _left_family(db)
+        if family is None:
+            return False
+        definitions = _version_schema(db)
+        # A tree clear is one SQLite instruction. Check for shutdown between trees.
+        indexes = [name for kind, name, table, _ in definitions if kind == "index" and table in family]
+        for kind, names in (("INDEX", indexes), ("TABLE", family)):
+            for name in names:
+                if stopped is not None and stopped.is_set():
+                    raise InterruptedError
+                db.execute(f"DROP {kind} main.{name}")
+        for _, _, table, sql in definitions:
+            if table in family:
+                db.execute(sql)
+        if stopped is not None and stopped.is_set():
+            raise InterruptedError
+        # Dropping the trees skips the per-row content triggers. Record the change once.
+        if db.execute("UPDATE main.generation_content_epoch SET value=value+1 WHERE singleton=1").rowcount != 1:
+            raise ValueError("analysis_content_epoch_missing")
+        return True
 
 
 def write_versions(writer, conversations, plan, check, stats):
