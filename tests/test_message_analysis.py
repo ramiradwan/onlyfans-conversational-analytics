@@ -678,6 +678,29 @@ def rows_of(world, account, columns):
             WHERE account_ref=? ORDER BY at DESC,place DESC""", (digest(account_ref(account)),)).fetchall()
 
 
+@pytest.mark.parametrize("failed", [None, 120, 150], ids=["rows", "older_missing", "newer_missing"])
+def test_expiry_removes_the_overdue_message_before_the_one_in_the_margin(tmp_path, monkeypatch, failed):
+    """A message past the deadline blocks the Summary. One in the early removal margin doesn't."""
+    world = World(tmp_path, archive=True, unlucky="unlucky")
+    account = world.accounts[0]
+    with world.opened():
+        chat = world.add_chat(account)
+        for seconds in (120, 150):
+            sent = world.now - timedelta(days=90) + timedelta(seconds=seconds)
+            world.add_message(account, chat, sent, text="unlucky" if seconds == failed else "hello")
+        world.follow()
+        with world.read(account) as values:
+            assert samples(values) == (2 if failed is None else 1, 2)
+
+        world.now += timedelta(seconds=121)
+        assert reason(world, account) == "expired"
+        monkeypatch.setattr(follow, "COMPARED", 1)
+        world.worker.step()
+        with world.read(account) as values:
+            values.require_filled(None)
+            assert samples(values) == (0 if failed == 150 else 1, 1)
+
+
 def test_rows_leave_after_ninety_days_and_a_clock_set_back_brings_them_again(world):
     first = world.accounts[0]
     before = len(stored_rows(world, first))

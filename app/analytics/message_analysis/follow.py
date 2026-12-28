@@ -168,7 +168,7 @@ class MessageAnalysisWorker:
 
     def _leave(self, db, work: Work) -> Group:
         """Remove an account that has left the messages file."""
-        places = _removals(db, work.account_no, inf)
+        places = _removals(db, work.account_no)
 
         def forget(db):
             db.execute("DELETE FROM message_analysis_accounts WHERE account_no=?", (work.account_no,))
@@ -347,11 +347,13 @@ class MessageAnalysisWorker:
         return plan_check(source, db, work, self._analyzer_no, lambda places: self._analyze(source, work, places))
 
 
-def _removals(db, account_no: int, through: float) -> list[int]:
-    # Work backwards to avoid updating rows we're about to remove.
-    return places_of(db, """SELECT place,at FROM message_analysis WHERE account_no=?1 AND at<=?2
+def _removals(db, account_no: int, through: float = inf) -> list[int]:
+    # Retire an account backwards to avoid rewriting its successors. On expiry, overdue messages block
+    # reads and must leave before messages still in the early removal margin.
+    order = "DESC" if through == inf else "ASC"
+    return places_of(db, f"""SELECT place,at FROM message_analysis WHERE account_no=?1 AND at<=?2
         UNION ALL SELECT place,at FROM message_analysis_missing WHERE account_no=?1 AND at<=?2
-        ORDER BY at DESC LIMIT ?3""", account_no, through, COMPARED)
+        ORDER BY at {order} LIMIT ?3""", account_no, through, COMPARED)
 
 
 class Identity(tuple):
