@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import zipfile
 from collections import Counter
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 import pytest
 from fastapi.staticfiles import StaticFiles
+from packaging_fixture import write_pyinstaller_standin
 
+from contracts.loader import SNAPSHOT_ARCHIVE, SNAPSHOT_SHA256
 from tools import packaging_policy
 from tools.packaging_policy import PackagingFinding, load_runtime_policy, verify_runtime_files
 
@@ -77,7 +83,26 @@ def _write_agent_build_metadata(stage: Path, metadata: dict | None) -> None:
     target.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _stage_runtime_tree(tmp_path: Path) -> Path:
+@cache
+def _archive_bytes() -> bytes:
+    """Build the immutable input once. Each stage gets its own writable copy."""
+    with tempfile.TemporaryDirectory() as folder:
+        destination = Path(folder) / SNAPSHOT_ARCHIVE
+        return packaging_policy.write_contract_archive(ROOT / "contracts", destination).read_bytes()
+
+
+def _rewrite_contract(stage: Path, relative: str, replacement: bytes | None) -> None:
+    path = stage / "_internal/contracts" / SNAPSHOT_ARCHIVE
+    with zipfile.ZipFile(io.BytesIO(path.read_bytes())) as source, zipfile.ZipFile(path, "w") as target:
+        assert relative in source.namelist()
+        for member in source.infolist():
+            if member.filename != relative:
+                target.writestr(member, source.read(member))
+            elif replacement is not None:
+                target.writestr(member, replacement)
+
+
+def _stage_runtime_tree(tmp_path: Path, *, contracts: Path = ROOT / "contracts") -> Path:
     """Make a minimal onedir layout from immutable checkout resources."""
 
     stage = tmp_path / "stage"
@@ -112,10 +137,15 @@ def _stage_runtime_tree(tmp_path: Path) -> Path:
     for name in ("desktop-onboarding", "browser-tasks"):
         shutil.copytree(ROOT / "shared" / name, internal / "shared" / name)
     shutil.copytree(ROOT / "app" / "static", internal / "app" / "static")
-    shutil.copytree(
-        ROOT / "contracts", internal / "contracts",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-    )
+    staged = internal / "contracts"
+    staged.mkdir()
+    for name in load_runtime_policy()["contracts"]["root_files"]:
+        if name != SNAPSHOT_ARCHIVE:
+            shutil.copy2(contracts / name, staged / name)
+    if contracts == ROOT / "contracts":
+        (staged / SNAPSHOT_ARCHIVE).write_bytes(_archive_bytes())
+    else:
+        packaging_policy.write_contract_archive(contracts, staged / SNAPSHOT_ARCHIVE)
     for catalog in SQL_CATALOGS:
         source = ROOT / catalog
         destination = internal / catalog
@@ -167,28 +197,20 @@ def test_data_tree_collection_excludes_cached_bytecode(tmp_path: Path) -> None:
     assert seen == {PurePosixPath("contracts")}
 
 
-def test_staging_fixture_excludes_source_contract_caches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    copytree = shutil.copytree
+def test_staging_fixture_excludes_source_contract_caches(tmp_path: Path) -> None:
     source = tmp_path / "source-contracts"
-    copytree(ROOT / "contracts", source)
+    shutil.copytree(ROOT / "contracts", source)
     cache = source / "__pycache__" / "synthetic.pyc"
     cache.parent.mkdir(exist_ok=True)
     cache.write_bytes(b"synthetic cached data")
     (source / "synthetic.pyo").write_bytes(b"synthetic cached data")
 
-    def copy_with_cached_source(src, dst, *args, **kwargs):
-        if Path(src) == ROOT / "contracts":
-            src = source
-        return copytree(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(shutil, "copytree", copy_with_cached_source)
-    stage = _stage_runtime_tree(tmp_path)
+    stage = _stage_runtime_tree(tmp_path, contracts=source)
     staged = stage / "_internal" / "contracts"
 
     assert not (staged / "__pycache__").exists()
     assert not (staged / "synthetic.pyo").exists()
+    assert (staged / SNAPSHOT_ARCHIVE).read_bytes() == _archive_bytes()
     assert (staged / "loader.py").read_bytes() == (source / "loader.py").read_bytes()
 
 
@@ -678,8 +700,8 @@ def test_changed_reviewed_fixtures_still_fail_material_and_contract_checks(
     tmp_path: Path, relative: str, addition: bytes
 ) -> None:
     stage = _stage_runtime_tree(tmp_path)
-    fixture = stage / relative
-    fixture.write_bytes(fixture.read_bytes() + addition)
+    member = relative.removeprefix("_internal/contracts/")
+    _rewrite_contract(stage, member, (ROOT / "contracts" / member).read_bytes() + addition)
 
     findings = verify_runtime_files(stage)
 
@@ -696,7 +718,8 @@ def test_copied_reviewed_fixture_is_not_admitted_at_another_path(
 ) -> None:
     stage = _stage_runtime_tree(tmp_path)
     copied = stage / "_internal/app/copied-fixture.json"
-    copied.write_bytes((stage / relative).read_bytes())
+    with zipfile.ZipFile(stage / "_internal/contracts" / SNAPSHOT_ARCHIVE) as archive:
+        copied.write_bytes(archive.read(relative.removeprefix("_internal/contracts/")))
 
     assert PackagingFinding(
         "forbidden_material_present", "_internal/app/copied-fixture.json",
@@ -850,22 +873,23 @@ def test_packaged_capability_license_production_trust_is_in_contract_closure(tmp
     assert entries[relative]["sha256"] == expected
 
     stage = _stage_runtime_tree(tmp_path)
-    packaged = stage / "_internal" / "contracts" / relative
-    assert packaged.is_file()
-    assert hashlib.sha256(packaged.read_bytes()).hexdigest() == expected
+    with zipfile.ZipFile(stage / "_internal/contracts" / SNAPSHOT_ARCHIVE) as archive:
+        assert hashlib.sha256(archive.read(relative)).hexdigest() == expected
     assert "contracts_closure_failed" not in _codes(verify_runtime_files(stage))
 
 
 def test_contract_support_file_hashes_match_the_derived_contract_closure() -> None:
     policy = load_runtime_policy(POLICY_PATH)
     declared_digests = policy["contracts"]["root_file_sha256"]
-    assert set(declared_digests) == {"loader.py", "verify.py"}, (
-        "both executable contract support files must have digest anchors"
+    assert set(declared_digests) == {"loader.py", "verify.py", SNAPSHOT_ARCHIVE}, (
+        "both executable contract support files and the archive must have digest anchors"
     )
+    assert declared_digests[SNAPSHOT_ARCHIVE] == SNAPSHOT_SHA256 == hashlib.sha256(_archive_bytes()).hexdigest()
     derived_digests = {
         filename: hashlib.sha256((ROOT / "contracts" / filename).read_bytes()).hexdigest()
-        for filename in declared_digests
+        for filename in ("loader.py", "verify.py")
     }
+    derived_digests[SNAPSHOT_ARCHIVE] = SNAPSHOT_SHA256
 
     assert declared_digests == derived_digests, (
         "contract support-file digest anchors must match the immutable source files"
@@ -910,8 +934,8 @@ def test_contract_closure_is_derived_from_the_staged_manifest(
         "middle": len(manifest["files"]) // 2,
         "last": len(manifest["files"]) - 1,
     }
-    missing = stage / "_internal" / "contracts" / manifest["files"][indices[position]]["path"]
-    missing.unlink()
+    missing = manifest["files"][indices[position]]["path"]
+    _rewrite_contract(stage, missing, None)
 
     assert "contracts_closure_failed" in _codes(verify_runtime_files(stage)), (
         f"contract closure must reject a missing {position} manifest entry"
@@ -966,6 +990,50 @@ def test_contract_root_file_declaration_exactly_matches_the_staged_root(tmp_path
         finding.code in {"contracts_root_file_missing", "contracts_root_file_unexpected"}
         for finding in findings
     ), "contracts-root declaration must exactly match the staged root files"
+
+
+def test_pyinstaller_standin_builds_the_declared_contract_archive(tmp_path: Path) -> None:
+    write_pyinstaller_standin(tmp_path, ROOT)
+    subprocess.run(
+        [sys.executable, "-I", "-B", str(tmp_path / "pyinstaller_standin.py"), "--distpath", str(tmp_path)],
+        cwd=tmp_path, check=True,
+    )
+    stage = tmp_path / "Brain"
+    findings: list[PackagingFinding] = []
+    packaging_policy._check_contracts(stage, load_runtime_policy(), findings)
+    assert findings == []
+    assert (stage / "_internal/contracts" / SNAPSHOT_ARCHIVE).read_bytes() == _archive_bytes()
+
+
+def test_staged_contracts_require_the_archive_even_for_a_valid_source_tree(tmp_path: Path) -> None:
+    stage = _stage_runtime_tree(tmp_path)
+    destination = stage / "_internal/contracts"
+    (destination / SNAPSHOT_ARCHIVE).unlink()
+    shutil.copytree(
+        ROOT / "contracts", destination, dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+    findings = verify_runtime_files(stage)
+    assert {"contracts_root_file_missing", "contracts_closure_failed"} <= _codes(findings)
+
+
+def test_archive_members_and_parent_paths_obey_the_staged_file_policy(tmp_path: Path) -> None:
+    stage = _stage_runtime_tree(tmp_path)
+    policy = load_runtime_policy()
+    member = HANDOFF_SYNTHETIC_FILES[0]
+    parent = PurePosixPath(member).parent.as_posix()
+    policy["forbidden_paths"] = [parent, member]
+    policy["forbidden_material"] = [
+        {"name": "folder", "pattern": f"^{re.escape(parent)}$"},
+        {"name": "file", "pattern": f"^{re.escape(member)}$"},
+        {"name": "other_rule", "pattern": "issue-installation-claim"},
+    ]
+    findings = verify_runtime_files(stage, policy)
+    assert {f.path for f in findings if f.code == "forbidden_path_present"} == {parent, member}
+    for rule, relative in (("folder", parent), ("file", member), ("other_rule", member)):
+        assert PackagingFinding(
+            "forbidden_material_present", relative, f"matches forbidden material declaration: {rule}",
+        ) in findings
 
 
 def test_frontend_without_a_manifest_fails_closed(tmp_path: Path) -> None:

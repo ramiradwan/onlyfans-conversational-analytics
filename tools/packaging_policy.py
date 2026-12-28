@@ -7,6 +7,8 @@ import json
 import os
 import re
 import stat
+import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
@@ -29,6 +31,24 @@ def load_runtime_policy(path: Path | str = DEFAULT_POLICY_PATH) -> dict[str, Any
     """Load the standalone packaging declaration without importing ``packaging``."""
 
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write_contract_archive(source: Path, destination: Path) -> Path:
+    """Pack the verified loose snapshot in manifest order, independent of host and file times."""
+    from contracts.loader import SNAPSHOT_ARCHIVE, SNAPSHOT_SHA256, verify_snapshot_integrity
+
+    if (source / SNAPSHOT_ARCHIVE).exists():
+        raise ValueError("the contract build requires loose source files")
+    manifest = verify_snapshot_integrity(source)
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_STORED) as archive:
+        for entry in manifest["files"]:
+            member = zipfile.ZipInfo(entry["path"], date_time=(1980, 1, 1, 0, 0, 0))
+            member.create_system = 0
+            member.external_attr = 0o600 << 16
+            archive.writestr(member, (source / entry["path"]).read_bytes())
+    if _sha256(destination) != SNAPSHOT_SHA256:
+        raise ValueError("contract archive differs from the approved snapshot")
+    return destination
 
 
 def verify_runtime_files(
@@ -194,16 +214,45 @@ def _check_required_paths(
             findings.append(PackagingFinding("required_directory_missing", relative, "required directory is absent"))
 
 
+def _staged_entries(
+    root: Path, policy: Mapping[str, Any], findings: list[PackagingFinding], *, read: bool
+) -> Iterator[tuple[str, bytes | None]]:
+    """Include archived files and their implicit directories under their original staged names."""
+    from contracts.loader import SNAPSHOT_ARCHIVE
+
+    for path in root.rglob("*"):
+        if path.is_file() or path.is_dir():
+            yield path.relative_to(root).as_posix(), _read_material_payload(path) if read and path.is_file() else None
+
+    contracts = policy.get("contracts")
+    if not isinstance(contracts, Mapping) or not isinstance(contracts.get("path"), str):
+        return
+    relative = contracts["path"]
+    archive_path = root / relative / SNAPSHOT_ARCHIVE
+    if not archive_path.is_file():
+        return
+    directories: set[str] = set()
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            for member in archive.infolist():
+                if member.compress_type != zipfile.ZIP_STORED:
+                    raise ValueError("unexpected compressed contract member")
+                path = PurePosixPath(member.filename)
+                for parent in path.parents:
+                    if parent.parts and parent.as_posix() not in directories:
+                        directories.add(parent.as_posix())
+                        yield f"{relative}/{parent}", None
+                yield f"{relative}/{member.filename}", archive.read(member) if read else None
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+        findings.append(PackagingFinding("contracts_closure_failed", relative, str(error)))
+
+
 def _check_forbidden_paths(
     root: Path, policy: Mapping[str, Any], findings: list[PackagingFinding]
 ) -> None:
     # Parse each relative POSIX path once, rather than once per policy pattern.
     # Keep declaration-first matching and exactly the same PurePosixPath semantics.
-    paths = tuple(
-        PurePosixPath(path.relative_to(root).as_posix())
-        for path in root.rglob("*")
-        if path.is_file() or path.is_dir()
-    )
+    paths = tuple(PurePosixPath(path) for path, _ in _staged_entries(root, policy, findings, read=False))
     for pattern in policy.get("forbidden_paths", []):
         if not isinstance(pattern, str):
             findings.append(PackagingFinding("policy_invalid", "forbidden_paths", "pattern is not a string"))
@@ -252,11 +301,6 @@ def _check_forbidden_material(
             )
         )
         return
-    staged_paths = tuple(
-        (path, path.relative_to(root).as_posix())
-        for path in root.rglob("*")
-        if path.is_file() or path.is_dir()
-    )
     # Keep one bucket per declaration, including invalid and duplicate rules,
     # so scanning each file once preserves the declaration-first output order.
     declaration_findings: list[list[PackagingFinding]] = []
@@ -295,8 +339,7 @@ def _check_forbidden_material(
         compiled_rules.append((name, matcher, _ASCII_MATERIAL_PREFILTERS.get(pattern, ()), reviewed_files, bucket))
 
     if compiled_rules:
-        for path, relative in staged_paths:
-            payload = _read_material_payload(path) if path.is_file() else None
+        for relative, payload in _staged_entries(root, policy, findings, read=True):
             try:
                 contents = payload.decode("utf-8") if payload is not None else None
             except UnicodeError:
@@ -480,8 +523,12 @@ def _check_contracts(
                     )
                 )
     try:
-        from contracts.loader import verify_snapshot_integrity
+        from contracts.loader import SNAPSHOT_ARCHIVE, verify_snapshot_integrity
 
+        if not (contracts_root / SNAPSHOT_ARCHIVE).is_file():
+            raise ValueError("packaged contracts require the snapshot archive")
+        if any(path.is_dir() for path in contracts_root.iterdir()):
+            raise ValueError("loose contract directories are not packaged alongside the archive")
         verify_snapshot_integrity(contracts_root)
     except Exception as error:  # Contract verifier supplies the precise integrity boundary.
         findings.append(PackagingFinding("contracts_closure_failed", relative, str(error)))

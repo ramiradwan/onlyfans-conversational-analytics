@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from packaging_fixture import configured_release_source
+from packaging_fixture import configured_release_source, write_pyinstaller_standin
 
 import inno_setup_compiler
 import visible_windows
@@ -131,62 +131,6 @@ def _authoritative_version() -> str:
     return version
 
 
-def _write_pyinstaller_standin(tmp_path: Path) -> Path:
-    """Provide a valid policy staging tree without installing PyInstaller in .venv."""
-
-    standin = tmp_path / "pyinstaller_standin.py"
-    standin.write_text(
-        f"""
-import shutil
-import sys
-from pathlib import Path
-
-root = Path({str(ROOT)!r})
-arguments = sys.argv[1:]
-dist = Path(arguments[arguments.index('--distpath') + 1])
-stage = dist / 'Brain'
-(stage / '_internal').mkdir(parents=True)
-(stage / 'Brain.exe').write_bytes(b'frozen-brain')
-def ignored_data(directory, names):
-    return [name for name in names if name == '__pycache__' or (
-        (Path(directory) / name).is_file() and Path(name).suffix.lower() in ('.pyc', '.pyo')
-    )]
-for relative in (
-    'app/templates',
-    'app/onboarding',
-    'app/static/dist',
-    'app/persistence/sql',
-    'app/persistence/auth_sql',
-    'app/persistence/projection_sql',
-    'app/analytics/sql',
-    'contracts',
-    'shared/onboarding',
-    'shared/desktop-onboarding',
-    'shared/browser-tasks',
-):
-    source = root / relative
-    shutil.copytree(source, stage / '_internal' / relative, ignore=ignored_data)
-provisioning = stage / '_internal' / 'app' / 'provisioning'
-provisioning.mkdir()
-shutil.copyfile(root / 'app' / 'provisioning' / 'creator-platform-data-risk-disclosure.html', provisioning / 'creator-platform-data-risk-disclosure.html')
-core = stage / '_internal' / 'app' / 'core'
-core.mkdir()
-shutil.copyfile(root / 'app' / 'core' / 'customer-release.json', core / 'customer-release.json')
-shutil.copyfile(root / 'app' / 'core' / 'signing-parameter-release.json', core / 'signing-parameter-release.json')
-security = stage / '_internal' / 'app' / 'security'
-security.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(root / 'app' / 'security' / 'signing-publication-trust.json', security / 'signing-publication-trust.json')
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
-    command = tmp_path / "pyinstaller.cmd"
-    command.write_text(
-        f'@echo off\r\n"{sys.executable}" "{standin}" %*\r\n', encoding="ascii"
-    )
-    return command
-
-
 def _write_inno_setup_standin(tmp_path: Path) -> Path:
     """Provide a compiler seam that emits the installer named by the build script."""
 
@@ -284,7 +228,7 @@ def test_policy_gate_rejects_development_configuration_and_is_load_bearing(
 ) -> None:
     """The same staged runtime.env is rejected only while the policy call exists."""
 
-    pyinstaller = _write_pyinstaller_standin(tmp_path)
+    pyinstaller = write_pyinstaller_standin(tmp_path, ROOT)
 
     gated = _run_build(BUILD_SCRIPT, pyinstaller, tmp_path / "gated")
 
@@ -471,7 +415,7 @@ def test_installer_excludes_agent_and_uninstall_retains_redirected_user_data(
 ) -> None:
     """Exercise the generated installer and the red retention mutation end to end."""
 
-    pyinstaller = _write_pyinstaller_standin(tmp_path)
+    pyinstaller = write_pyinstaller_standin(tmp_path, ROOT)
     build_output = tmp_path / "build"
     built = _run_build(
         BUILD_SCRIPT,
@@ -560,8 +504,9 @@ def test_app_id_upgrade_survives_a_product_rename_and_fails_without_it(
     tmp_path: Path,
 ) -> None:
     """A stable AppId upgrades one install; its removal creates two real installs."""
+    from contracts.loader import SNAPSHOT_ARCHIVE, verify_snapshot_integrity
 
-    pyinstaller = _write_pyinstaller_standin(tmp_path)
+    pyinstaller = write_pyinstaller_standin(tmp_path, ROOT)
     build_output = tmp_path / "build"
     built = _run_build(BUILD_SCRIPT, pyinstaller, build_output, test_injection="")
     assert built.returncode == 0, built.stdout + built.stderr
@@ -603,10 +548,27 @@ def test_app_id_upgrade_survives_a_product_rename_and_fails_without_it(
     assert runtime_data_directory(environ=environment) == data_directory.resolve()
     _run_installer(current_installer, first_prefix, environment)
     try:
+        # Reproduce the previous on-disk layout in this registered installation.
+        contracts = first_prefix / "_internal/contracts"
+        (contracts / SNAPSHOT_ARCHIVE).unlink()
+        manifest = json.loads((contracts / "manifest.json").read_bytes())
+        for entry in manifest["files"]:
+            destination = contracts / entry["path"]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "contracts" / entry["path"], destination)
+        assert verify_snapshot_integrity(contracts) == manifest
+        unrelated = contracts / "unrelated" / "keep.txt"
+        unrelated.parent.mkdir()
+        unrelated.write_bytes(b"untouched")
         _run_installer_with_directory(renamed_installer, environment)
         _assert_upgrade_installation(first_prefix, second_prefix)
+        assert (contracts / SNAPSHOT_ARCHIVE).is_file()
+        assert all(not (contracts / export).exists() for export in manifest["export_set"])
+        assert verify_snapshot_integrity(contracts) == manifest
+        assert unrelated.read_bytes() == b"untouched"
     finally:
         _uninstall_all((first_prefix, second_prefix), environment)
+        _assert_program_payload_removed(first_prefix)
 
     without_app_id = original_script.replace(app_id_directive + "\n", "", 1)
     without_app_id_script = tmp_path / "brain-without-app-id.iss"
@@ -748,7 +710,7 @@ def released_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
     started_at = time.monotonic()
     built = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(base),
+        write_pyinstaller_standin(base, ROOT),
         base / "build",
         test_injection="",
     )
@@ -782,7 +744,7 @@ def test_release_publishes_the_built_agent_extension_bundle(
     output = tmp_path / "build"
     built = _run_build(
         without_bundle,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         output,
         test_injection="",
     )
@@ -870,7 +832,7 @@ def test_shipped_digest_files_list_only_installed_files(
 
     output = tmp_path / "build"
     built = _run_build(
-        staged_only, _write_pyinstaller_standin(tmp_path), output, test_injection=""
+        staged_only, write_pyinstaller_standin(tmp_path, ROOT), output, test_injection=""
     )
     assert built.returncode == 0, built.stdout + built.stderr
 
@@ -945,7 +907,7 @@ def test_release_without_legal_bindings_leaves_no_store_candidate(tmp_path: Path
 
     refused = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         output,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -974,7 +936,7 @@ def test_release_with_invalid_legal_bindings_leaves_no_store_candidate(
 
     refused = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         output,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -1049,7 +1011,7 @@ def test_release_serving_an_unbound_disclosure_leaves_no_store_candidate(
 
     refused = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         output,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -1072,7 +1034,7 @@ def test_release_binding_no_rendering_leaves_no_store_candidate(tmp_path: Path) 
 
     refused = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         output,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -1093,7 +1055,7 @@ def store_provenance_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
     _clear_extension_archives()
     built = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(base),
+        write_pyinstaller_standin(base, ROOT),
         base / "build",
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(base),
@@ -1176,7 +1138,7 @@ def test_development_packaging_publishes_no_store_candidate(
 
     built = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         output,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -1223,7 +1185,7 @@ def test_store_candidate_byte_identity_check_is_load_bearing(tmp_path: Path) -> 
     unchecked_output = tmp_path / "unchecked"
     unchecked = _run_build(
         unchecked_script,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         unchecked_output,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -1242,7 +1204,7 @@ def test_store_candidate_byte_identity_check_is_load_bearing(tmp_path: Path) -> 
     checked_output = tmp_path / "checked"
     checked = _run_build(
         checked_script,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         checked_output,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -1404,7 +1366,7 @@ def test_a_declared_digest_decides_whether_a_store_candidate_exists(
             unbuilt = tmp_path / f"{label}-build"
             stopped = _run_build(
                 BUILD_SCRIPT,
-                _write_pyinstaller_standin(tmp_path),
+                write_pyinstaller_standin(tmp_path, ROOT),
                 unbuilt,
                 test_injection="",
                 inno_setup_compiler=_write_inno_setup_standin(tmp_path),
@@ -1429,7 +1391,7 @@ def test_a_declared_digest_decides_whether_a_store_candidate_exists(
     built = tmp_path / "accepted-build"
     published = _run_build(
         BUILD_SCRIPT,
-        _write_pyinstaller_standin(tmp_path),
+        write_pyinstaller_standin(tmp_path, ROOT),
         built,
         test_injection="",
         inno_setup_compiler=_write_inno_setup_standin(tmp_path),

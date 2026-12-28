@@ -498,13 +498,13 @@ def _same_length_change(data):
 
 def _after_each_full_check(monkeypatch, action):
     from contracts import loader
-    full_check = loader.verify_manifest
+    full_check = loader._verify_manifest
 
-    def checked(root=None):
-        manifest = full_check(root)
+    def checked(root, *args):
+        manifest = full_check(root, *args)
         action()
         return manifest
-    monkeypatch.setattr(loader, "verify_manifest", checked)
+    monkeypatch.setattr(loader, "_verify_manifest", checked)
 
 
 @pytest.mark.parametrize("stage", ["setup", "runtime"])

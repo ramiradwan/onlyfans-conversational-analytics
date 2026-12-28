@@ -11,7 +11,7 @@ from referencing import Registry, Resource
 from referencing.exceptions import NoSuchResource
 
 from app.core.resource_paths import resource_path
-from contracts.loader import verify_snapshot_integrity
+from contracts.loader import check_snapshot
 
 PREFIX = "urn:bridge-clean:text-analysis-"
 OUTPUT_POLICY = {"profile": PREFIX + "preview-output-policy:v1", "version": 1}
@@ -90,17 +90,14 @@ def parse_json(raw: bytes, *, maximum: int, require_canonical: bool = False):
 class TextAnalysisSchemas:
     """Manifest-checked schemas with no remote reference retrieval."""
     def __init__(self):
-        root = resource_path("contracts")
-        manifest = verify_snapshot_integrity(root)
+        snapshot = check_snapshot(resource_path("contracts"))
         documents = {}
         resources = []
-        for entry in manifest["files"]:
-            name = entry["path"]
-            if name.startswith("schemas/") and name.endswith(".schema.json"):
-                document = json.loads((root / name).read_bytes())
-                documents[name] = document
-                resource = Resource.from_contents(document)
-                resources.append(("https://contracts.bridge-clean.invalid/" + name, resource))
+        for name in snapshot.paths("schemas/", ".schema.json"):
+            document = snapshot.read_json(name)
+            documents[name] = document
+            resource = Resource.from_contents(document)
+            resources.append(("https://contracts.bridge-clean.invalid/" + name, resource))
         def unavailable(uri):
             raise NoSuchResource(ref=uri)
         registry = Registry(retrieve=unavailable).with_resources(resources)

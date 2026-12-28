@@ -28,7 +28,7 @@ from app.security.installation_continuation import (
 )
 from app.security.installation_key import InstallationKeyError, verify_installation_proof
 from app.security.signed_objects import SignedObjectRejected, decode, encode, parse
-from contracts.loader import verified_snapshot
+from contracts.loader import ContractsIntegrityError, verified_snapshot
 
 PREFIX = "urn:bridge-clean:account-passkey-"
 PROOF_PROFILE = PREFIX + "installation-proof:v1"
@@ -102,13 +102,13 @@ class AccountPasskeySchemas:
     @classmethod
     def from_release(cls) -> AccountPasskeySchemas:
         root = resource_path("contracts")
-        files = {item["path"]: item["sha256"] for item in verified_snapshot(root).manifest["files"]}
+        snapshot = verified_snapshot(root)
 
         def load(path: str) -> dict[str, Any]:
-            data = (root / path).read_bytes()
-            if hashlib.sha256(data).hexdigest() != files[path]:
-                raise ValueError("Account passkey schema changed")
-            return json.loads(data)
+            try:
+                return json.loads(snapshot.read_current_bytes(path))
+            except ContractsIntegrityError as exc:
+                raise ValueError("Account passkey schema changed") from exc
 
         return cls(load)
 

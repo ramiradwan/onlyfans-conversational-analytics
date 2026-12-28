@@ -24,6 +24,8 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from app.core.customer_release import load_customer_release_config
+from contracts.loader import SNAPSHOT_ARCHIVE
+from tools.packaging_policy import write_contract_archive
 
 
 _POLICY_PATH = _PROJECT_ROOT / "packaging" / "runtime-files.json"
@@ -94,7 +96,22 @@ _SEEN_TREES: set[PurePosixPath] = set()
 _add_tree(_DATAS, _SEEN_TREES, _POLICY["frontend"]["dist_path"])
 for _catalog in _POLICY["sql_catalogs"]:
     _add_tree(_DATAS, _SEEN_TREES, _catalog["path"])
-_add_tree(_DATAS, _SEEN_TREES, _POLICY["contracts"]["path"])
+
+_contracts = _POLICY["contracts"]
+_contract_dir = _source_relative(_contracts["path"])
+_source_contracts = _PROJECT_ROOT / _contract_dir
+_root_files = {
+    path.name for path in _source_contracts.iterdir()
+    if path.is_file() and path.suffix.lower() not in {".pyc", ".pyo"}
+}
+if _root_files != set(_contracts["root_files"]) - {SNAPSHOT_ARCHIVE}:
+    raise ValueError("unexpected contracts root inventory")
+for _filename in sorted(_root_files):
+    _staged = f"{_contracts['path']}/{_filename}"
+    if _staged not in _POLICY["required_files"]:
+        _add_file(_DATAS, _staged)
+_archive = write_contract_archive(_source_contracts, Path(CONF["workpath"]) / SNAPSHOT_ARCHIVE)
+_DATAS.append((str(_archive), str(_contract_dir)))
 
 _HIDDEN_IMPORTS = [
     "anyio._backends._asyncio",

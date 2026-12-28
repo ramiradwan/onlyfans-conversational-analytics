@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from packaging_fixture import configured_release_source
+from packaging_fixture import configured_release_source, write_pyinstaller_standin
 
 from app.core.extension_identity import extension_identity_from_manifest
 
@@ -37,58 +37,6 @@ SYNTHETIC_PRIVACY_POLICY_URL = "https://legal-evidence.example.com/legal/privacy
 def _isolated_release_source(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest):
     with configured_release_source(request.module, tmp_path_factory.mktemp("release-source")):
         yield
-
-
-def _write_pyinstaller_standin(tmp_path: Path) -> Path:
-    """Provide the release-gate staging shape without freezing in this fast test."""
-
-    standin = tmp_path / "pyinstaller_standin.py"
-    standin.write_text(
-        f"""
-import shutil
-import sys
-from pathlib import Path
-
-root = Path({str(ROOT)!r})
-arguments = sys.argv[1:]
-dist = Path(arguments[arguments.index('--distpath') + 1])
-stage = dist / 'Brain'
-(stage / '_internal').mkdir(parents=True)
-(stage / 'Brain.exe').write_bytes(b'frozen-brain')
-for relative in (
-    'app/templates',
-    'app/onboarding',
-    'app/static/dist',
-    'app/persistence/sql',
-    'app/persistence/auth_sql',
-    'app/persistence/projection_sql',
-    'app/analytics/sql',
-    'contracts',
-    'shared/onboarding',
-    'shared/desktop-onboarding',
-    'shared/browser-tasks',
-):
-    shutil.copytree(root / relative, stage / '_internal' / relative)
-provisioning = stage / '_internal' / 'app' / 'provisioning'
-provisioning.mkdir()
-for name in ('creator-platform-data-risk-disclosure.html',):
-    shutil.copyfile(root / 'app' / 'provisioning' / name, provisioning / name)
-core = stage / '_internal' / 'app' / 'core'
-core.mkdir()
-shutil.copyfile(root / 'app' / 'core' / 'customer-release.json', core / 'customer-release.json')
-shutil.copyfile(root / 'app' / 'core' / 'signing-parameter-release.json', core / 'signing-parameter-release.json')
-security = stage / '_internal' / 'app' / 'security'
-security.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(root / 'app' / 'security' / 'signing-publication-trust.json', security / 'signing-publication-trust.json')
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
-    command = tmp_path / "pyinstaller.cmd"
-    command.write_text(
-        f'@echo off\r\n"{sys.executable}" "{standin}" %*\r\n', encoding="ascii"
-    )
-    return command
 
 
 def _write_inno_setup_standin(tmp_path: Path) -> Path:
@@ -207,7 +155,7 @@ def test_release_refuses_a_manifest_key_the_package_does_not_reserve(
         ROOT / "extension" / "manifest.json"
     )
     assert planted_identity != reserved_identity
-    pyinstaller = _write_pyinstaller_standin(tmp_path)
+    pyinstaller = write_pyinstaller_standin(tmp_path, project_copy)
     compiler = _write_inno_setup_standin(tmp_path)
 
     refused = _run_build(
@@ -232,7 +180,7 @@ def test_build_embeds_the_reserved_manifest_identity_and_rejects_a_stale_value(
     expected_identity = extension_identity_from_manifest(
         project_copy / "extension" / "manifest.json"
     )
-    pyinstaller = _write_pyinstaller_standin(tmp_path)
+    pyinstaller = write_pyinstaller_standin(tmp_path, project_copy)
     compiler = _write_inno_setup_standin(tmp_path)
 
     accepted = _run_build(
