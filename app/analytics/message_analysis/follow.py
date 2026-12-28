@@ -11,6 +11,7 @@ from datetime import datetime
 from itertools import chain
 import json
 import logging
+from math import inf
 from time import perf_counter
 
 from app.analytics.message_analysis.check import plan_check
@@ -165,10 +166,9 @@ class MessageAnalysisWorker:
 
     def _leave(self, db, work: Work) -> Group:
         """Remove an account that has left the messages file."""
-        places = places_of(db, "SELECT place FROM message_analysis WHERE account_no=? LIMIT ?", work.account_no, COMPARED)
+        places = _removals(db, work.account_no, inf)
 
         def forget(db):
-            db.execute("DELETE FROM message_analysis_missing WHERE account_no=?", (work.account_no,))
             db.execute("DELETE FROM message_analysis_accounts WHERE account_no=?", (work.account_no,))
 
         return Group(work, [(place, None) for place in places], can_rest=True) if places else Group(work, also=forget)
@@ -239,7 +239,16 @@ class MessageAnalysisWorker:
         """What differs between a chat's rows and its messages, and whether that is all."""
         reference = digest(conversation_ref(work.head.account, chat))
         present = _present(source, work.head.account, "m.creator_account_id=? AND m.chat_id=?", chat)
-        stored = _stored(db, "c.account_no=? AND c.conversation_ref=? LIMIT ?", work.account_no, reference, -1 if present else COMPARED)
+        if not present:
+            # Only the row numbers matter. Take the last messages first so none has a successor to update.
+            places = places_of(db, """SELECT place FROM (
+                SELECT place FROM message_analysis WHERE chat_no=(
+                    SELECT chat_no FROM message_analysis_chats WHERE account_no=?1 AND conversation_ref=?2)
+                ORDER BY at DESC,stream_epoch DESC,source_seq DESC,message_id DESC,place DESC LIMIT ?3)
+                UNION ALL SELECT place FROM message_analysis_missing WHERE account_no=?1 AND conversation_ref=?2 LIMIT ?3""",
+                               work.account_no, reference, COMPARED)
+            return [(place, None) for place in places], len(places) < COMPARED
+        stored = _stored(db, "c.account_no=? AND c.conversation_ref=?", work.account_no, reference)
         missing = {place: Missing(reference, *rest) for place, *rest in db.execute(
             "SELECT place,at,failed FROM message_analysis_missing WHERE account_no=? AND conversation_ref=?", (work.account_no, reference))}
         outcomes = [(place, None) for place in (*stored, *missing) if place not in present]
@@ -247,7 +256,7 @@ class MessageAnalysisWorker:
         # A failed message may have changed, so it is analyzed again.
         outcomes += [(place, message) for place, message in waiting.items()
                      if missing.get(place) != message and not present[place].same(stored.get(place))]
-        return outcomes, bool(present) or len(stored) < COMPARED
+        return outcomes, True
 
     def _compare(self, source, db, work: Work) -> Group | None:
         """Remove rows that don't belong to a message of an exchanged file. The filler adds what is missing."""
@@ -271,9 +280,7 @@ class MessageAnalysisWorker:
         if work.cut < work.position["expired_at"] - EXPIRY_MARGIN_US:
             # The clock was ahead and has removed rows too early.
             return Group(work, position=lambda count: dict(expired_at=work.cut, filling="missing") | FROM_THE_TOP)
-        places = places_of(db, """SELECT place FROM message_analysis WHERE account_no=?1 AND at<=?2
-            UNION ALL SELECT place FROM message_analysis_missing WHERE account_no=?1 AND at<=?2 LIMIT ?3""",
-                           work.account_no, work.cut, COMPARED)
+        places = _removals(db, work.account_no, work.cut)
         return Group(work, [(place, None) for place in places]) if places else None
 
     def _retry(self, source, db, work: Work) -> Group | None:
@@ -332,6 +339,13 @@ class MessageAnalysisWorker:
         if not self._may_analyze(work):
             return None
         return plan_check(source, db, work, self._analyzer_no, lambda places: self._analyze(source, work, places))
+
+
+def _removals(db, account_no: int, through: float) -> list[int]:
+    # Work backwards to avoid updating rows we're about to remove.
+    return places_of(db, """SELECT place,at FROM message_analysis WHERE account_no=?1 AND at<=?2
+        UNION ALL SELECT place,at FROM message_analysis_missing WHERE account_no=?1 AND at<=?2
+        ORDER BY at DESC LIMIT ?3""", account_no, through, COMPARED)
 
 
 class Identity(tuple):

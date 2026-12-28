@@ -373,10 +373,9 @@ def test_no_group_looks_at_every_message(world, monkeypatch):
         patched.setattr(database_module, "_TrackedConnection", Recorded)
         world.follow()
     check_equal(world)
-    allowed = ("SELECT place FROM message_analysis WHERE account_no=? LIMIT ?", "SELECT ifnull(used,0)")
     found = []
     for sql, parameters in statements.items():
-        if sql.startswith(("SELECT", "UPDATE", "DELETE")) and not sql.startswith(allowed):
+        if sql.startswith(("SELECT", "UPDATE", "DELETE")) and not sql.startswith("SELECT ifnull(used,0)"):
             with (world.rows if "message_analysis" in sql else world.messages).read() as db:
                 plan = [row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", parameters)]
             found += [(sql, line) for line in plan if re.match(
@@ -479,6 +478,58 @@ def test_without_a_licence_rows_are_only_removed(world):
     world.follow()
     assert place_of(world, first, new) in stored_rows(world, first)
     check_equal(world)
+
+
+@pytest.mark.parametrize("leave", [False, True], ids=["chat", "account"])
+def test_removing_a_whole_chat_works_backwards_in_bounded_groups(tmp_path, monkeypatch, leave):
+    """Removing the last row doesn't rewrite a successor that is about to leave as well."""
+    world = World(tmp_path)
+    account = world.accounts[0]
+    monkeypatch.setattr(follow, "COMPARED", 3)
+    with world.opened():
+        chat = world.add_chat(account)
+        for seconds in (2, 1, 4 if leave else 1, 3, 5):
+            world.add_message(account, chat, world.now - timedelta(seconds=seconds))
+        if not leave:
+            retained = world.add_chat(account)
+            world.add_message(account, retained, world.now - timedelta(days=1))
+        world.follow()
+        world.admitted = False
+        for _ in range(7):
+            world.add_message(account, chat, world.now)
+        world.follow()
+        with world.rows.read() as db:
+            expected = [r[0] for r in db.execute("SELECT place FROM message_analysis ORDER BY at DESC,source_seq DESC LIMIT 5")]
+            missing = {r[0] for r in db.execute("SELECT place FROM message_analysis_missing")}
+            assert len(missing) == 7
+        if not leave:
+            world.retention.delete_conversation(account.name, chat)
+        monkeypatch.setattr(follow, "WRITE_SECONDS", 0)
+        for _ in range(12):
+            # Start over after each commit, including in the middle of a group.
+            worker = world.new_worker()
+            group = worker.leave() if leave else worker.step()
+            assert 0 < len(group.outcomes) <= 3
+            if group.outcomes[0][0] not in missing:
+                assert group.outcomes[0] == (expected.pop(0), None)
+        assert not expected
+        assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
+        assert value(world, "SELECT count(*) FROM message_analysis") == (0 if leave else 1)
+        if leave:
+            assert world.worker.leave() is not None
+            assert world.worker.leave() is None
+        else:
+            world.admitted = True
+            world.follow()
+            check_equal(world)
+            world.retention.delete_conversation(account.name, retained)
+            world.follow()
+            with world.read(account) as values:
+                assert values.creator_metrics.message_count == 0
+                assert not values.conversation_metrics
+                assert values.graph.node_count == values.graph.edge_count == 0
+        for suffix in ("", "_chats", "_mentions", "_subjects", "_sums", "_label_sums", "_missing"):
+            assert value(world, f"SELECT count(*) FROM message_analysis{suffix}") == 0
 
 
 def test_shared_subjects_keep_all_occurrences_but_count_each_message_once(tmp_path, monkeypatch):
