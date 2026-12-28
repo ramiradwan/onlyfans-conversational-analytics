@@ -436,14 +436,14 @@ def test_startup_question_retention_uses_verified_inline_timestamp(tmp_path, mon
     fixture = make_fixture(tmp_path, owned=True)
     store = fixture.stores.projections
     try:
-        from app.analytics import pipeline
-        metrics = pipeline.build_creator_metrics
+        from app.analytics import graph_export
+        metrics = graph_export.build_creator_metrics
 
         def late_start(*args):
             creator = metrics(*args)
             return creator.model_copy(update={"active_from": creator.active_from + timedelta(days=1)})
 
-        monkeypatch.setattr(pipeline, "build_creator_metrics", late_start)
+        monkeypatch.setattr(graph_export, "build_creator_metrics", late_start)
         # Seed the older, inconsistent metadata before exercising startup.
         artifact = fixture.pipeline._build(ACCOUNT, fixture.source.account_read_model(ACCOUNT), projection_generation=1)
         options = dict(creator_account_id=ACCOUNT, canonical_identity=fixture.source.read_identity(ACCOUNT))

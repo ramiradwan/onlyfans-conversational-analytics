@@ -11,16 +11,18 @@ pytestmark = [pytest.mark.ci_tier("integration")]
 
 
 def test_eligible_append_does_not_materialize_full_canonical_prefix(tmp_path,monkeypatch,record_property):
-    from app.analytics.pipeline import AnalyticsPipeline
+    from app.analytics import graph_analysis_facts
     f=dominant_fixture(tmp_path)
     try:
         f.pipeline.project_account(ACCOUNT)
-        original=AnalyticsPipeline._canonical_conversations.__func__
-        sizes=[]
-        def observe(cls,account,**kwargs):
-            sizes.extend(len(v['messages']) for v in account.conversations.values())
-            return original(cls,account,**kwargs)
-        monkeypatch.setattr(AnalyticsPipeline,'_canonical_conversations',classmethod(observe))
+        original = graph_analysis_facts.canonical_conversations
+        sizes = []
+
+        def observe(account, cutoff, **kwargs):
+            sizes.extend(len(v["messages"]) for v in account.conversations.values())
+            return original(account, cutoff, **kwargs)
+
+        monkeypatch.setattr(graph_analysis_facts, "canonical_conversations", observe)
         with f.repositories.database.transaction() as db:
             insert_message(db,'chat-0','stream-new-tail',NOW,2);advance(db)
         candidate=f.pipeline.build_candidate(ACCOUNT)

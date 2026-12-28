@@ -15,12 +15,12 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+import time_machine
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
@@ -2115,13 +2115,10 @@ async def test_public_errors_use_stable_codes_and_redact_inputs() -> None:
 
 @pytest.mark.windows_compat
 @pytest.mark.asyncio
+@time_machine.travel(fixture_clock(), tick=False)
 async def test_rebuild_source_is_existing_read_only_schema_and_output_is_atomic(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        rebuild_module, "AnalyticsPipeline", partial(AnalyticsPipeline, clock=fixture_clock)
-    )
     database_path = tmp_path / "canonical.sqlite3"
     repositories = create_canonical_repositories(
         "sqlite", canonical_path=database_path
@@ -2620,13 +2617,10 @@ def test_private_output_platform_ports_fail_closed(
 @pytest.mark.windows_compat
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows ACL APIs")
 @pytest.mark.asyncio
+@time_machine.travel(fixture_clock(), tick=False)
 async def test_windows_rebuild_output_has_one_protected_owner_ace(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        rebuild_module, "AnalyticsPipeline", partial(AnalyticsPipeline, clock=fixture_clock)
-    )
     database_path = tmp_path / "canonical.sqlite3"
     repositories = create_canonical_repositories(
         "sqlite", canonical_path=database_path

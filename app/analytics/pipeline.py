@@ -15,12 +15,10 @@ from typing import Callable, ContextManager, Iterator, Protocol
 
 from contextvars import ContextVar
 from app.analytics.historical_derivation import (
-    HISTORICAL_DERIVATION_SCHEMA,
     historical_retention_cutoff,
     pipeline_rules,
     projection_boundary,
     same_pipeline,
-    source_time_is_authorized,
     PARTICIPANT_ANALYTICS_MAX_DAYS,
 )
 
@@ -33,8 +31,6 @@ _REUSE_ANALYSIS: ContextVar[bool] = ContextVar("reuse_analysis", default=False)
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
-from pydantic import ValidationError
-
 from app.analytics.cancellation import CancellationCheck, check_cancelled
 from app.analytics.enrichment import EnrichmentStage
 from app.analytics.generation_reference import GenerationReference
@@ -43,12 +39,11 @@ from app.analytics.graph_analysis_facts import AnalysisArtifact, CandidateMetric
 from app.analytics.errors import (
     CanonicalAccountNotFound,
     CanonicalRevisionChanged,
-    CanonicalStateInvalid,
 )
 from app.analytics.graph_projection import RelationshipGraphProjector
-from app.analytics.graph_digest import (
-    GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
-    projection_graph_digest,
+from app.analytics.graph_digest import projection_graph_digest
+from app.analytics.graph_export import (
+    account_graph, base_revision, configuration_digest, projection_header,
 )
 from app.analytics.graph_store import (
     GraphReader,
@@ -57,11 +52,8 @@ from app.analytics.graph_store import (
 from app.analytics.identity import (
     CanonicalIdentity,
     canonical_identity, source_identity, snapshot_identity,
-    pipeline_identity_digest,
 )
-from app.analytics.metrics import build_conversation_metrics, build_creator_metrics
-from app.analytics.provenance import stable_config_digest
-from app.analytics.query_facts import imported_history_kind
+from app.analytics.metrics import build_creator_metrics
 from app.analytics.opaque_refs import account_ref
 from app.analytics.projection_store import (
     AnalyticsProjectionStore,
@@ -72,10 +64,7 @@ from app.analytics.projection_store import (
 from app.canonical.read_models import AccountReadModel
 from app.models.analytics import (
     AnalyticsProjection,
-    AnalyticsWindow,
-    CanonicalConversation,
     RebuildArtifact,
-    WindowScope,
 )
 
 
@@ -204,12 +193,7 @@ class AnalyticsPipeline:
             and type(self.graph_projector) is RelationshipGraphProjector
             and type(self.enrichment) is EnrichmentStage
         )
-        self._base_revision = (
-            f"analytics.pipeline.v3+{self.enrichment.revision}"
-            "+graph.relationship.v2+enrichment.units.v1"
-            "+participant-message-kind.v1"
-            f"+{GRAPH_SEGMENT_ROOT_PIPELINE_REVISION}"
-        )
+        self._base_revision = base_revision(self.enrichment.revision)
         self.pipeline_config_digest = self._configuration_digest(self._base_revision, self.enrichment.config_digest)
         self._account_locks: dict[str, tuple[RLock, int]] = {}
         self._account_locks_guard = RLock()
@@ -227,22 +211,7 @@ class AnalyticsPipeline:
         cutoff = _RETENTION_CUTOFF.get() or self._build_cutoff()
         return f"{self._base_revision}+cut.{cutoff.date().isoformat()}"
 
-    @staticmethod
-    def _configuration_digest(revision, enrichment_config_digest):
-        return stable_config_digest(
-            name="analytics_pipeline",
-            revision=revision,
-            config={
-                "enrichment_config_digest": enrichment_config_digest,
-                "graph_projector": "relationship_graph.v2",
-                "question_facts": "published.v1",
-                "graph_digest_policy": GRAPH_SEGMENT_ROOT_PIPELINE_REVISION,
-                "timestamp_policy": "aware_utc_stable_source_order",
-                "participant_retention_days": PARTICIPANT_ANALYTICS_MAX_DAYS,
-                "retention_clock": "canonical_message_sent_at",
-                "historical_derivation_provenance": HISTORICAL_DERIVATION_SCHEMA,
-            },
-        )
+    _configuration_digest = staticmethod(configuration_digest)
 
     def reusable_analysis_outputs(self, previous):
         stage = self.enrichment
@@ -916,97 +885,48 @@ class AnalyticsPipeline:
         cancellation_check: CancellationCheck | None = None,
     ) -> RebuildArtifact | AnalysisArtifact:
         check_cancelled(cancellation_check)
-        if self._uses_analysis_facts:
-            facts, enrichments, conversation_metrics, nodes, changes = build_analysis(
-                self, creator_account_id, account, _RETENTION_CUTOFF.get(), cancellation_check, _REUSE_ANALYSIS.get(),
-            )
-            edges = None
-            graph_summary = nodes.summary(account.view_revision)
-        else:
-            conversations = self._canonical_conversations(
-                account,
-                cancellation_check=cancellation_check,
-            )
-            enrichments = []
-            conversation_metrics = []
-            for conversation in conversations:
-                check_cancelled(cancellation_check)
-                conversation_enrichments = self.enrichment.enrich_conversation(
-                    creator_account_id,
-                    conversation,
-                    cancellation_check=cancellation_check,
-                )
-                enrichments.extend(conversation_enrichments)
-                check_cancelled(cancellation_check)
-                conversation_metrics.append(
-                    build_conversation_metrics(
-                        creator_account_id,
-                        conversation,
-                        conversation_enrichments,
-                    )
-                )
-        check_cancelled(cancellation_check)
-        creator_metrics = (changes.creator if self._uses_analysis_facts and changes.creator is not None
-                           else build_creator_metrics(creator_account_id, conversation_metrics))
-        check_cancelled(cancellation_check)
+        cutoff = _RETENTION_CUTOFF.get()
         if not self._uses_analysis_facts:
-            nodes, edges, graph_summary = self.graph_projector.project(
-                creator_account_id,
-                account.view_revision,
-                conversations,
-                enrichments,
-                conversation_metrics,
-                cancellation_check=cancellation_check,
+            from app.analytics.source_tokens import _graph_build_evidence
+
+            artifact = account_graph(
+                creator_account_id, account, cutoff=cutoff,
+                enrichment=self.enrichment, graph_projector=self.graph_projector,
+                revision=self.pipeline_revision, config_digest=self.pipeline_config_digest,
+                generation=projection_generation, cancellation_check=cancellation_check,
             )
-        check_cancelled(cancellation_check)
+            projection = artifact.projection
+            artifact._build_evidence = _graph_build_evidence(
+                account.source_digest or projection.canonical_content_digest, projection.projection_digest
+            )
+            return artifact
+
+        facts, enrichments, conversation_metrics, nodes, changes = build_analysis(
+            self, creator_account_id, account, cutoff, cancellation_check, _REUSE_ANALYSIS.get(),
+        )
+        graph_summary = nodes.summary(account.view_revision)
+        check = lambda: check_cancelled(cancellation_check)
+        check()
+        creator_metrics = (changes.creator if changes.creator is not None
+                           else build_creator_metrics(creator_account_id, conversation_metrics))
+        check()
         deferred = isinstance(conversation_metrics, CandidateMetrics)
-        projection = AnalyticsProjection(
-            pipeline_revision=self.pipeline_revision,
-            pipeline_config_digest=self.pipeline_config_digest,
-            pipeline_identity_digest="sha256:" + "0" * 64,
-            account_ref=account_ref(creator_account_id),
-            source_revision=account.view_revision,
-            projection_generation=projection_generation,
-            canonical_content_digest=snapshot_identity(account).content_digest,
-            graph_digest=projection_graph_digest(
-                self.pipeline_revision, nodes, edges,
-                check=lambda: check_cancelled(cancellation_check),
-            ),
-            analyzers=self.enrichment.provenance(enrichments),
-            window=AnalyticsWindow(
-                scope=WindowScope.ALL_TIME,
-                start=creator_metrics.active_from,
-                end=creator_metrics.active_until,
-            ),
-            message_enrichments=[] if self._uses_analysis_facts else enrichments,
-            conversation_metrics=[] if deferred else conversation_metrics,
-            creator_metrics=creator_metrics,
+        projection = projection_header(
+            creator_account_id, snapshot_identity(account),
+            revision=self.pipeline_revision, config_digest=self.pipeline_config_digest,
+            generation=projection_generation,
+            graph_digest=projection_graph_digest(self.pipeline_revision, nodes, check=check),
+            analyzers=self.enrichment.provenance(enrichments), creator_metrics=creator_metrics,
+            enrichments=[], conversation_metrics=[] if deferred else conversation_metrics,
             graph=graph_summary,
-            projection_digest="sha256:" + "0" * 64,
         )
         if deferred:
             # The staging header excludes metric rows. Keep their private ordered view until encoding.
             projection = projection.model_copy(update={"conversation_metrics": conversation_metrics})
-        projection = projection.model_copy(update={"pipeline_identity_digest": pipeline_identity_digest(projection)})
-        check = lambda: check_cancelled(cancellation_check)
-        if self._uses_analysis_facts:
-            artifact = AnalysisArtifact(projection, nodes, facts, changes)
-            projection = projection.model_copy(update={"projection_digest": artifact.projection_digest(check=check)})
-            check()
-            return AnalysisArtifact(projection, nodes, facts, changes)
-        from app.analytics.projection_encoding import projection_digest
-
-        projection = projection.model_copy(update={
-            "projection_digest": projection_digest(projection, check=check)
-        })
+        artifact = AnalysisArtifact(projection, nodes, facts, changes)
+        projection = projection.model_copy(update={"projection_digest": artifact.projection_digest(check=check)})
         check()
-        from app.analytics.source_tokens import _graph_build_evidence
-
-        artifact = RebuildArtifact(projection=projection, nodes=nodes, edges=edges)
-        artifact._build_evidence = _graph_build_evidence(
-            account.source_digest or projection.canonical_content_digest, projection.projection_digest
-        )
-        return artifact
+        return AnalysisArtifact(projection, nodes, facts, changes)
 
     def _artifact(
         self, projection: AnalyticsProjection, creator_account_id: str
@@ -1016,92 +936,6 @@ class AnalyticsPipeline:
             nodes=self.graph.nodes(account_ref(creator_account_id)),
             edges=self.graph.edges(account_ref(creator_account_id)),
         )
-
-    @classmethod
-    def _canonical_conversations(
-        cls,
-        account: AccountReadModel,
-        *,
-        cancellation_check: CancellationCheck | None = None,
-    ) -> list[CanonicalConversation]:
-        conversations = cls._canonical_conversations_inner(
-            account,
-            cancellation_check=cancellation_check,
-        )
-        cutoff = _RETENTION_CUTOFF.get()
-        if cutoff is None:
-            return conversations
-        bounded: list[CanonicalConversation] = []
-        for conversation in conversations:
-            messages = [
-                message
-                for message in conversation.messages
-                if source_time_is_authorized(message.sent_at, cutoff=cutoff)
-            ]
-            if not messages:
-                continue
-            bounded.append(
-                conversation.model_copy(
-                    update={
-                        "last_message_at": messages[-1].sent_at,
-                        "messages": messages,
-                    }
-                )
-            )
-        return bounded
-
-    @classmethod
-    def _canonical_conversations_inner(
-        cls,
-        account: AccountReadModel,
-        *,
-        cancellation_check: CancellationCheck | None = None,
-    ) -> list[CanonicalConversation]:
-        conversations: list[CanonicalConversation] = []
-        for key in sorted(account.conversations):
-            check_cancelled(cancellation_check)
-            try:
-                conversation = CanonicalConversation.model_validate(
-                    account.conversations[key]
-                )
-            except ValidationError as error:
-                raise CanonicalStateInvalid() from error
-            if conversation.conversation_id != key:
-                raise CanonicalStateInvalid()
-            normalized_messages = [
-                message.model_copy(update={"sent_at": cls._utc(message.sent_at)})
-                for message in conversation.messages
-            ]
-            source_ordinals = [
-                message.source_ordinal for message in normalized_messages
-            ]
-            if sorted(source_ordinals) != list(range(len(normalized_messages))):
-                raise CanonicalStateInvalid()
-            participant_messages = sorted(
-                (message for message in normalized_messages
-                 if imported_history_kind(message.event_kind, key) != 'system'),
-                key=lambda message: (message.sent_at, message.source_ordinal)
-            )
-            conversations.append(
-                conversation.model_copy(
-                    update={
-                        "last_message_at": (
-                            cls._utc(conversation.last_message_at)
-                            if conversation.last_message_at is not None
-                            else None
-                        ),
-                        "messages": participant_messages,
-                    }
-                )
-            )
-        check_cancelled(cancellation_check)
-        return conversations
-
-    @staticmethod
-    def _utc(value: datetime) -> datetime:
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise CanonicalStateInvalid()
-        return value.astimezone(timezone.utc)
 
 
 def rebuild_projection(

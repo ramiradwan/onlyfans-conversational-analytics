@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import json
 import secrets
-from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from threading import RLock
@@ -15,7 +14,7 @@ from uuid import uuid4
 
 from app.analytics.cancellation import CancellationCheck
 from app.analytics.graph_privacy import graph_content_digest, safe_graph_records
-from app.analytics.graph_digest import projection_graph_digest
+from app.analytics.graph_export import graph_matches_projection
 from app.analytics.graph_store import GraphReader, InMemoryGraphRepository
 from app.analytics.identity import CanonicalIdentity, pipeline_identity_digest
 from app.analytics.opaque_refs import account_ref
@@ -693,27 +692,7 @@ class InMemoryAnalyticsProjectionStore:
             raise ProjectionRevisionConflict("projection_canonical_identity_invalid")
         verified_build_source(artifact)
         nodes, edges = safe_graph_records(artifact.nodes, artifact.edges)
-        node_counts = Counter(item.kind.value for item in nodes)
-        edge_counts = Counter(item.relation.value for item in edges)
-        node_ids = {item.node_id for item in nodes}
-        if (
-            projection.graph.source_revision != projection.source_revision
-            or projection.graph.node_count != len(nodes)
-            or projection.graph.edge_count != len(edges)
-            or projection.graph.node_counts_by_kind != dict(sorted(node_counts.items()))
-            or projection.graph.edge_counts_by_relation
-            != dict(sorted(edge_counts.items()))
-            or projection.graph_digest != projection_graph_digest(
-                projection.pipeline_revision, nodes, edges
-            )
-            or projection.projection_digest != projection_content_digest(projection)
-            or any(item.partition_key != projection.account_ref for item in nodes)
-            or any(item.partition_key != projection.account_ref for item in edges)
-            or any(
-                edge.source_id not in node_ids or edge.target_id not in node_ids
-                for edge in edges
-            )
-        ):
+        if not graph_matches_projection(projection, nodes, edges):
             raise ProjectionRevisionConflict("projection_artifact_invalid")
         validated = RebuildArtifact(projection=deepcopy(projection), nodes=nodes, edges=edges)
         validated._build_evidence = artifact._build_evidence

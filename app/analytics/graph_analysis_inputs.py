@@ -9,6 +9,7 @@ from app.analytics.graph_analysis_facts import (
     AnalysisConversation, FactEnrichment, _same_context, binary, timestamp,
 )
 from app.analytics.graph_constructors import _OrderedAnalysisInput
+from app.analytics.graph_export import canonical_utc
 from app.analytics.enrichment_inputs import analyze_messages
 from app.analytics.metrics import build_conversation_metrics
 from app.analytics.opaque_refs import message_ref, participant_ref
@@ -84,7 +85,7 @@ def update_conversation(pipeline, account, snapshot, previous, points, cutoff, c
         locator = source[3][2]
         if locator not in changes and m.sent_at > cutoff:
             inputs.append((m.sent_at, source[:3], source, item.position, digest, None))
-    inputs.extend(_changed(pipeline, account, chat, current[chat], cutoff, check, prior, previous))
+    inputs.extend(_changed(account, chat, current[chat], cutoff, check, prior, previous))
     if not inputs:
         return None
     inputs.sort(key=lambda item: item[:2])
@@ -139,11 +140,11 @@ def _analyze(stage, account, conversation, inputs, previous, cancellation, db, c
         yield _OrderedAnalysisInput(value, len(message.text), i), digest
 
 
-def _changed(pipeline, account, chat, current, cutoff, check, prior=None, previous=None):
+def _changed(account, chat, current, cutoff, check, prior=None, previous=None):
     for row in current:
         check()
         message = CanonicalMessage.model_validate(_message_value(row, 0))
-        message = message.model_copy(update={"sent_at": pipeline._utc(message.sent_at)})
+        message = message.model_copy(update={"sent_at": canonical_utc(message.sent_at)})
         if message.sent_at <= cutoff or imported_history_kind(message.event_kind, chat) == "system":
             continue
         digest = sha256(row["source_bytes"]).digest()
@@ -188,7 +189,7 @@ def point_edit(pipeline, account, snapshot, chat, old, points, cutoff, cancellat
         check()
         if locator in order.locations:
             removed.add(bisect_left(rows, order.locations[locator], key=key))
-    inputs = list(_changed(pipeline, account, chat, current[chat], cutoff, check))
+    inputs = list(_changed(account, chat, current[chat], cutoff, check))
     if len(removed) == len(rows) and not inputs:
         return None
     sources = tuple(entry[2] for entry in inputs)

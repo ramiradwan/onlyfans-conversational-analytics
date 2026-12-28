@@ -68,10 +68,9 @@ class FrozenGraphPipeline(AnalyticsPipeline):
 
     @staticmethod
     def _configuration_digest(revision, enrichment_config_digest):
-        from app.analytics.pipeline import (
-            GRAPH_SEGMENT_ROOT_PIPELINE_REVISION, HISTORICAL_DERIVATION_SCHEMA,
-            PARTICIPANT_ANALYTICS_MAX_DAYS, stable_config_digest,
-        )
+        from app.analytics.graph_digest import GRAPH_SEGMENT_ROOT_PIPELINE_REVISION
+        from app.analytics.historical_derivation import HISTORICAL_DERIVATION_SCHEMA, PARTICIPANT_ANALYTICS_MAX_DAYS
+        from app.analytics.provenance import stable_config_digest
         return stable_config_digest(name="analytics_pipeline", revision=revision, config={
             "enrichment_config_digest": enrichment_config_digest,
             "graph_projector": "relationship_graph.v2",

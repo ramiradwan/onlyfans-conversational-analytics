@@ -10,12 +10,17 @@ import stat
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.errors import AnalyticsError, CanonicalAccountNotFound
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.errors import AnalyticsError, CanonicalAccountNotFound, CanonicalRevisionChanged
+from app.analytics.graph_export import export_account, graph_matches_projection
+from app.analytics.historical_derivation import historical_retention_cutoff, projection_boundary
+from app.analytics.identity import CanonicalIdentity
+from app.analytics.opaque_refs import account_ref
+from app.models.analytics import RebuildArtifact
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import CanonicalSQLite, open_encrypted_sqlite
 from app.persistence.history import HistoryRepository
@@ -424,6 +429,10 @@ def _open_source(
         yield source, database
 
 
+def _source_cutoff() -> datetime:
+    return historical_retention_cutoff(projection_boundary(datetime.now(timezone.utc)))
+
+
 def _serialized_projection(
     source: HistoryAnalyticsSource,
     account_id: str,
@@ -434,13 +443,27 @@ def _serialized_projection(
                 "canonical_account_not_found",
                 "The canonical account does not exist.",
             )
-        artifact = AnalyticsPipeline(source).rebuild_account(account_id).artifact
-        return json.dumps(
-            artifact.model_dump(mode="json"),
+        account = source.account_read_model(account_id)
+        cutoff = _source_cutoff()
+        document = json.dumps(
+            export_account(account_id, account, cutoff=cutoff).model_dump(mode="json"),
             ensure_ascii=False,
             indent=2,
             sort_keys=True,
         ) + "\n"
+        # Validate what will leave this process, including any late changes to nested models.
+        artifact = RebuildArtifact.model_validate_json(document)
+        projection = artifact.projection
+        if not graph_matches_projection(projection, artifact.nodes, artifact.edges):
+            raise RuntimeError("projection_artifact_invalid")
+        identity = CanonicalIdentity(projection.source_revision, projection.canonical_content_digest)
+        if (
+            projection.account_ref != account_ref(account_id)
+            or source.read_identity(account_id) != identity
+            or _source_cutoff() != cutoff
+        ):
+            raise CanonicalRevisionChanged()
+        return document
     except RebuildFailure:
         raise
     except CanonicalAccountNotFound as error:
