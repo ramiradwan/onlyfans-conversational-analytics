@@ -16,7 +16,7 @@ import sys
 from threading import Event, current_thread
 from time import monotonic, sleep
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -373,10 +373,9 @@ def test_no_group_looks_at_every_message(world, monkeypatch):
         patched.setattr(database_module, "_TrackedConnection", Recorded)
         world.follow()
     check_equal(world)
-    allowed = ("SELECT place FROM message_analysis WHERE account_no=? LIMIT ?", "SELECT ifnull(used,0)")
     found = []
     for sql, parameters in statements.items():
-        if sql.startswith(("SELECT", "UPDATE", "DELETE")) and not sql.startswith(allowed):
+        if sql.startswith(("SELECT", "UPDATE", "DELETE")) and not sql.startswith("SELECT ifnull(used,0)"):
             with (world.rows if "message_analysis" in sql else world.messages).read() as db:
                 plan = [row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", parameters)]
             found += [(sql, line) for line in plan if re.match(
@@ -394,9 +393,11 @@ def test_a_failed_message_lowers_the_coverage_until_it_leaves_and_is_tried_again
     old, new = (world.add_message(first, chat, sent, text="unlucky")
                 for sent in (world.now - timedelta(days=90) + timedelta(minutes=30), world.now))
     world.add_message(first, chat, world.now)
-    world.follow()
-    # Once when it came and once in the first round of this worker.
+    # Only failed messages need a missing entry. Each fails on arrival and again in the first retry.
+    with patch.object(follow, "Missing", wraps=follow.Missing) as missing:
+        world.follow()
     assert Counter(analyzer.tried) == {old: 2, new: 2}
+    assert missing.call_count == len(analyzer.tried)
     failed = "SELECT count(*) FROM message_analysis_missing WHERE failed"
     assert value(world, failed) == 2
     with world.read(first) as values:
@@ -479,6 +480,94 @@ def test_without_a_licence_rows_are_only_removed(world):
     world.follow()
     assert place_of(world, first, new) in stored_rows(world, first)
     check_equal(world)
+
+
+@pytest.mark.parametrize("waiting,older", [(False, True), (True, True), (True, False)],
+                         ids=["analyzed", "mixed", "waiting_only"])
+def test_reenabling_after_one_removal_recounts_from_the_newest_message(tmp_path, monkeypatch, waiting, older):
+    """The source didn't change while the analysis was off, so no change record will restore the lost row."""
+    world = World(tmp_path)
+    account = world.accounts[0]
+    monkeypatch.setattr(follow, "COMPARED", 1)
+    with world.opened():
+        chat = world.add_chat(account)
+        if older:
+            world.add_message(account, chat, world.now - timedelta(days=2))
+        world.follow()
+        if older:
+            assert value(world, "SELECT fill_sent_at FROM message_analysis_accounts") is not None
+        world.admitted = not waiting
+        world.add_message(account, chat, world.now - timedelta(days=1))
+        latest = world.add_message(account, chat, world.now)
+        world.follow()
+        assert value(world, "SELECT count(*) FROM message_analysis_missing") == (2 if waiting else 0)
+        if not older:
+            assert not stored_rows(world, account)
+        assert world.new_worker().leave().outcomes == [(place_of(world, account, latest), None)]
+        assert message_analysis_follows(world.rows, world.messages, account.name, inf)
+
+        world.admitted = True
+        world.worker = world.new_worker()
+        with world.read(account) as values, pytest.raises(MessageAnalysisUnavailable, match="filling"):
+            values.require_filled(microseconds(world.now))
+        if waiting:
+            world.worker.step()  # Retry can only see the older waiting message.
+            assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
+            assert reason(world, account) == "filling"
+        world.follow()
+        check_equal(world)
+
+
+@pytest.mark.parametrize("leave", [False, True], ids=["chat", "account"])
+def test_removing_a_whole_chat_works_backwards_in_bounded_groups(tmp_path, monkeypatch, leave):
+    """Removing the last row doesn't rewrite a successor that is about to leave as well."""
+    world = World(tmp_path)
+    account = world.accounts[0]
+    monkeypatch.setattr(follow, "COMPARED", 3)
+    with world.opened():
+        chat = world.add_chat(account)
+        for seconds in (2, 1, 4 if leave else 1, 3, 5):
+            world.add_message(account, chat, world.now - timedelta(seconds=seconds))
+        if not leave:
+            retained = world.add_chat(account)
+            world.add_message(account, retained, world.now - timedelta(days=1))
+        world.follow()
+        world.admitted = False
+        for _ in range(7):
+            world.add_message(account, chat, world.now)
+        world.follow()
+        with world.rows.read() as db:
+            expected = [r[0] for r in db.execute("SELECT place FROM message_analysis ORDER BY at DESC,source_seq DESC LIMIT 5")]
+            missing = {r[0] for r in db.execute("SELECT place FROM message_analysis_missing")}
+            assert len(missing) == 7
+        if not leave:
+            world.retention.delete_conversation(account.name, chat)
+        monkeypatch.setattr(follow, "WRITE_SECONDS", 0)
+        for _ in range(12):
+            # Start over after each commit, including in the middle of a group.
+            worker = world.new_worker()
+            group = worker.leave() if leave else worker.step()
+            assert 0 < len(group.outcomes) <= 3
+            if group.outcomes[0][0] not in missing:
+                assert group.outcomes[0] == (expected.pop(0), None)
+        assert not expected
+        assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
+        assert value(world, "SELECT count(*) FROM message_analysis") == (0 if leave else 1)
+        if leave:
+            assert world.worker.leave() is not None
+            assert world.worker.leave() is None
+        else:
+            world.admitted = True
+            world.follow()
+            check_equal(world)
+            world.retention.delete_conversation(account.name, retained)
+            world.follow()
+            with world.read(account) as values:
+                assert values.creator_metrics.message_count == 0
+                assert not values.conversation_metrics
+                assert values.graph.node_count == values.graph.edge_count == 0
+        for suffix in ("", "_chats", "_mentions", "_subjects", "_sums", "_label_sums", "_missing"):
+            assert value(world, f"SELECT count(*) FROM message_analysis{suffix}") == 0
 
 
 def test_shared_subjects_keep_all_occurrences_but_count_each_message_once(tmp_path, monkeypatch):
@@ -589,6 +678,29 @@ def rows_of(world, account, columns):
             WHERE account_ref=? ORDER BY at DESC,place DESC""", (digest(account_ref(account)),)).fetchall()
 
 
+@pytest.mark.parametrize("failed", [None, 120, 150], ids=["rows", "older_missing", "newer_missing"])
+def test_expiry_removes_the_overdue_message_before_the_one_in_the_margin(tmp_path, monkeypatch, failed):
+    """A message past the deadline blocks the Summary. One in the early removal margin doesn't."""
+    world = World(tmp_path, archive=True, unlucky="unlucky")
+    account = world.accounts[0]
+    with world.opened():
+        chat = world.add_chat(account)
+        for seconds in (120, 150):
+            sent = world.now - timedelta(days=90) + timedelta(seconds=seconds)
+            world.add_message(account, chat, sent, text="unlucky" if seconds == failed else "hello")
+        world.follow()
+        with world.read(account) as values:
+            assert samples(values) == (2 if failed is None else 1, 2)
+
+        world.now += timedelta(seconds=121)
+        assert reason(world, account) == "expired"
+        monkeypatch.setattr(follow, "COMPARED", 1)
+        world.worker.step()
+        with world.read(account) as values:
+            values.require_filled(None)
+            assert samples(values) == (0 if failed == 150 else 1, 1)
+
+
 def test_rows_leave_after_ninety_days_and_a_clock_set_back_brings_them_again(world):
     first = world.accounts[0]
     before = len(stored_rows(world, first))
@@ -655,6 +767,39 @@ def test_an_account_without_rows_costs_one_look(world, monkeypatch):
     for database in (world.messages, world.rows):
         monkeypatch.setattr(database, "read_snapshot", watched(database))
     assert message_analysis_follows(world.rows, world.messages, "first", inf) and looks == [world.rows]
+
+
+def test_daily_check_does_not_read_past_a_full_page_but_reaches_orphan_rows(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    account = world.accounts[0]
+    monkeypatch.setattr(check, "MESSAGES", 2)
+    with world.opened():
+        chat = world.add_chat(account)
+        for _ in range(2):
+            world.add_message(account, chat, world.now, kind="non_message_event")
+        world.add_message(account, chat, world.now)
+        world.follow()
+        before = stored_rows(world, account)
+        (last, row), = before.items()
+        with world.rows.transaction() as db:
+            owner, version = db.execute("SELECT account_no,analyzer_no FROM message_analysis").fetchone()
+            follow.put(db, owner, version, last + 1, row)
+
+        seen, select = [], check.places_of
+
+        def read(*args):
+            page = select(*args)
+            seen.extend(page)
+            return page
+
+        world.now += timedelta(days=1)
+        monkeypatch.setattr(check, "places_of", read)
+        world.follow()
+        # The last message occurs once in each file. The orphan occurs only in the analysis file.
+        assert seen.count(last) == 2 and seen.count(last + 1) == 1
+        assert stored_rows(world, account) == before
+        assert value(world, "SELECT repairs FROM message_analysis_accounts") == 1
+        check_equal(world)
 
 
 @pytest.mark.parametrize("change", [
