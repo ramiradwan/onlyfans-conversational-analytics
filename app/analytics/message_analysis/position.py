@@ -92,3 +92,4 @@ class Group:
     committed: Callable[[int, tuple | None], None] = lambda count, stored: None
     also: Callable[[Any], None] = lambda db: None
     can_rest: bool = False
+    filling: bool = False

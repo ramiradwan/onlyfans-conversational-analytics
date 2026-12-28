@@ -46,6 +46,7 @@ class MessageAnalysisWorker:
         # Which accounts may be analyzed in this step.
         self._answers: dict[str, bool] = {}
         self._write_seconds = WRITE_SECONDS
+        self._fill_limit = ANALYZED
 
     def step(self) -> Group | None:
         """Do one group of work, or return None when nothing is left to do now."""
@@ -118,6 +119,7 @@ class MessageAnalysisWorker:
                 elif place is not None:
                     remove(db, work.account_no, place)
                 count += 1
+            writing = perf_counter() - began
             group.also(db)
             values = dict(expired_at=max(position["expired_at"], work.cut))
             if work.head is not None:
@@ -129,6 +131,10 @@ class MessageAnalysisWorker:
         if held > WRITE_SECONDS or count < len(group.outcomes):
             # The slower the disk commits, the smaller the next group.
             self._write_seconds = min(WRITE_SECONDS, max(0.01, self._write_seconds * WRITE_SECONDS / held))
+        if group.filling and count and writing > 0:
+            # Project the measured row rate onto the time left after allowing for
+            # the commit. Try at least one more row when the time limit stopped us.
+            self._fill_limit = int(min(ANALYZED, 1 + max(count, count * self._write_seconds / writing)))
         group.committed(count, stored and tuple(stored))
 
     def _may_analyze(self, work: Work) -> bool:
@@ -305,9 +311,10 @@ class MessageAnalysisWorker:
         done = set(places_of(db, """SELECT place FROM message_analysis WHERE +account_no=? AND analyzer_no=?
             AND place IN (SELECT value FROM json_each(?))""", work.account_no, self._analyzer_no, json.dumps([row[0] for row in page])))
         lacking = [index for index, row in enumerate(page) if row[0] not in done]
-        if len(lacking) > ANALYZED:
-            page, complete = page[:lacking[ANALYZED]], False
-            lacking = lacking[:ANALYZED]
+        limit = min(ANALYZED, self._fill_limit)
+        if len(lacking) > limit:
+            page, complete = page[:lacking[limit]], False
+            lacking = lacking[:limit]
 
         def filled(count):
             if complete and count == len(lacking):
@@ -315,7 +322,8 @@ class MessageAnalysisWorker:
             last = len(page) - 1 if count == len(lacking) else lacking[count - 1]
             return dict(fill_sent_at=page[last][1], fill_place=page[last][0])
 
-        return Group(work, list(self._analyze(source, work, (page[index][0] for index in lacking)).items()), filled, can_rest=True)
+        outcomes = self._analyze(source, work, (page[index][0] for index in lacking))
+        return Group(work, list(outcomes.items()), filled, can_rest=True, filling=True)
 
     def _check(self, source, db, work: Work) -> Group | None:
         position = work.position
