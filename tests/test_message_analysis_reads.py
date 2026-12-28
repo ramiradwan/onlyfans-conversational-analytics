@@ -442,11 +442,21 @@ def test_version_cleanup_keeps_new_dependencies_and_untouched_rules(world, runti
 # Switch back after each change in message dependencies, and after the last family.
 @pytest.mark.parametrize("families", [1, 2, 3, len(RETIREMENT_STEPS)])
 def test_switch_back_between_version_families(world, runtime, families):  # noqa: F811
+    from app.analytics.graph_analysis_facts import binary
+    from app.analytics.opaque_refs import message_ref
+
     leave_versions(world, runtime)
+    first, second = world.accounts
+    # Delete a recent message that actually contributed to the retired generation.
+    with world.messages.read() as db:
+        message, chat = db.execute("""SELECT message_id,chat_id FROM account_messages
+            WHERE creator_account_id=? AND is_deleted=0 ORDER BY sent_at DESC LIMIT 1""", (first.name,)).fetchone()
+    removed = binary(message_ref(first.name, chat, message))
+    assert value(world, """SELECT count(*) FROM analysis_messages
+        WHERE creator_account_id=? AND message_ref=? AND valid_to IS NULL""", account_ref(first.name), removed) == 1
     for _ in range(families):
         assert remove_left_versions(world.rows)
-    first, second = world.accounts
-    world.retention.delete_message(first.name, world.pick(first)["message_id"])
+    world.retention.delete_message(first.name, message)
     off = composed(runtime, False)
     for account in (first, second):
         off.pipeline.project_account(account.name)
@@ -456,6 +466,11 @@ def test_switch_back_between_version_families(world, runtime, families):  # noqa
         projection, _ = published(world, account)
         assert projection.creator_metrics.message_count == value(world, """SELECT count(*) FROM selected_analysis_messages
             WHERE creator_account_id=?""", account_ref(account.name))
+        with world.rows.read() as db:
+            rebuilt = {row[0] for row in db.execute("""SELECT message_ref FROM selected_analysis_messages
+                WHERE creator_account_id=?""", (account_ref(account.name),))}
+        assert removed not in rebuilt
+        assert rebuilt == {binary(item.message_ref) for item in projection.message_enrichments}
 
 
 def test_the_generations_leave_when_the_rows_take_over(world, runtime, client):  # noqa: F811
