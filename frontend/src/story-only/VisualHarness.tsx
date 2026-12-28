@@ -32,6 +32,7 @@ import { theme } from '../theme';
 import { FindingsFixture } from './FindingsFixture';
 import { FreshnessFixture } from './FreshnessFixture';
 import { NoticeFixture } from './NoticeFixture';
+import { RecurringFixture } from './RecurringFixture';
 import '../index.css';
 
 type StoryMode = 'light' | 'dark';
@@ -177,6 +178,7 @@ const continuation = workspace === 'dashboard-continuation' || workspace === 'in
 document.documentElement.setAttribute('data-mui-color-scheme', mode);
 
 export function VisualHarness() {
+  if (params.get('stability') === 'recurring') return <ThemeProvider theme={theme} defaultMode={mode} disableTransitionOnChange><CssBaseline /><RecurringFixture /></ThemeProvider>;
   if (params.get('stability') === 'notice') return <ThemeProvider theme={theme} defaultMode={mode} disableTransitionOnChange><CssBaseline /><NoticeFixture /></ThemeProvider>;
   if (params.get('stability') === 'freshness') return <ThemeProvider theme={theme} defaultMode={mode} disableTransitionOnChange><CssBaseline /><FreshnessFixture /></ThemeProvider>;
   if (params.get('stability') === 'findings') return <ThemeProvider theme={theme} defaultMode={mode} disableTransitionOnChange><CssBaseline /><FindingsFixture pending={params.get('state') === 'pending'} /></ThemeProvider>;

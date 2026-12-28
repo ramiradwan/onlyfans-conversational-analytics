@@ -1,7 +1,7 @@
 import { FindingsClientError } from './findingsClient';
 import { reportPin } from './findingsPublication';
 import { LiteralsContractError, parseLiterals, type LiteralFindings, type LiteralsRequest } from './literalsContract';
-import type { EvidenceContextRequest, EvidenceContext, QuestionEvidence, SourceEvidence } from './questionContract';
+import type { EvidenceContext, QuestionEvidence } from './questionContract';
 import { LITERAL_FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
 import { readStoreData } from '../services/startupReadiness';
@@ -11,8 +11,7 @@ export class InvalidPhraseSelection extends FindingsClientError {
 }
 export interface LiteralsClient {
   read(request: LiteralsRequest, signal?: AbortSignal): Promise<LiteralFindings>;
-  context(request: EvidenceContextRequest, source: SourceEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
-  evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<SourceEvidence>;
+  evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
 }
 export function buildLiteralsUrl(r: LiteralsRequest): string {
   const params = new URLSearchParams({ ...reportPin(r.baseline), direction: r.direction, row_offset: String(r.row_offset), row_limit: String(r.row_limit), evidence_offset: String(r.evidence_offset), evidence_limit: String(r.evidence_limit) });
@@ -42,7 +41,7 @@ async function boundedJson(r: Response): Promise<unknown> {
 }
 export function createLiteralsClient(options: { fetcher?: typeof fetch; csrf?: () => string | null } = {}): LiteralsClient {
   const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis); const sources = createQuestionApi({ ...options, store: 'findings' });
-  return { evidence: sources.evidence, context: sources.context, async read(request, signal) {
+  return { evidence: sources.evidence, async read(request, signal) {
     try {
       const response = await readStoreData('findings', fetcher, buildLiteralsUrl(request), { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal });
       if (response.status === 401 || response.status === 403) throw new FindingsClientError('unavailable', 'Your session ended.');

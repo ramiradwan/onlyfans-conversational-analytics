@@ -9,14 +9,14 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 
 @pytest.mark.parametrize('method,path', [
     ('POST', '/api/v1/insights/questions'),
-    ('POST', '/api/v1/insights/questions/evidence'),
+    ('POST', '/api/v1/insights/questions/evidence/context'),
     ('DELETE', '/api/v1/insights/questions/evidence'),
 ])
 @pytest.mark.parametrize('token', [None, 'invalid'])
 def test_question_route_rejects_bad_csrf_before_parameters_or_storage(ready, monkeypatch, method, path, token):
     def forbidden(*args, **kwargs):
         raise AssertionError('source access before CSRF verification')
-    for operation in ('execute', 'resolve', 'discard'):
+    for operation in ('execute', 'evidence_context', 'discard'):
         monkeypatch.setattr(ready.resources, operation, forbidden)
     ready.client.headers.pop('x-csrf-token', None)
     if token is not None:

@@ -27,13 +27,14 @@ function LicensedReportRow({ account, scope, profile, client, checkAccess }: {
   const { startup, renewing } = report;
   const complete = useResultLayout(renewing ? null : report.complete, false);
   const summary = reportProgressPresentation(files, report);
-  const meter = summary.meter.progress;
+  const meter = summary.total && summary.processed != null ? { total: summary.total, now: summary.processed } : null;
   const paused = report.current?.mode === 'paused';
   const title = startup ?? (paused ? 'Report paused' : report.complete ? 'Full report ready' : report.kind === 'error' ? 'Report progress' : 'Making your full report');
   const caption = report.complete && report.current
     ? new Intl.NumberFormat().format(report.current.discovered) + (report.current.discovered === 1 ? ' message in total' : ' messages in total')
-    : report.kind === 'error' ? 'Checking report progress…' : [paused ? null : summary.liveStatus, meter ? summary.meter.label.replace(/ messages$/u, '') : null,
-      summary.footer?.estimated ? summary.footer.title : null].filter(Boolean).join(' · ');
+    : report.kind === 'error' ? 'Checking report progress…' : [paused ? null : summary.title,
+      meter ? meter.now.toLocaleString() + ' of ' + meter.total.toLocaleString() : paused || !report.current?.scan_complete ? summary.detail : null,
+      summary.estimate].filter(Boolean).join(' · ');
   const titleLive = useQuietReturn(renewing, title);
   const captionLive = useQuietReturn(renewing, caption);
   // Progress needs an enabled or paused enrollment. Without verified progress, a failed read shows its error.

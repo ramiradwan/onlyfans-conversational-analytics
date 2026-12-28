@@ -5,24 +5,32 @@ from pydantic import Field, model_validator
 
 from app.models.analytics import AnalyticsWindow
 from app.models.question_evidence import (
-    AccountRef, Count, FindingsPublication, Instant, PublicationId, QuestionRecord, ReportEvidenceReference, ReportRequest, Sha256Digest, SourceId,
+    AccountRef, Count, FindingsPublication, Instant, PublicationId, QuestionRecord, ReportEvidenceReference, ReportRequest, Sha256Digest, SourceId, SourceSpan,
 )
 
 
+REPORT_PAGE_LIMIT = 40
+SpeakerRef = Annotated[str, Field(pattern=r"^p1:[0-9a-f]{64}$")]
 SubjectId = Annotated[int, Field(strict=True, ge=1, le=9_007_199_254_740_991)]
 Cursor = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^[a-zA-Z0-9_-]+$")]
 
 
 class RecurringMentionsRequest(ReportRequest):
+    view: Literal["report", "export"] = "report"
+    speaker_ref: SpeakerRef | None = None
     subject_id: SubjectId | None = None
     expected_normalization_sha256: Sha256Digest | None = None
     row_cursor: Cursor | None = None
-    row_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50
+    row_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = REPORT_PAGE_LIMIT
     evidence_cursor: Cursor | None = None
-    evidence_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50
+    evidence_limit: Annotated[int, Field(strict=True, ge=1, le=100)] = REPORT_PAGE_LIMIT
 
     @model_validator(mode="after")
     def pinned_selection(self):
+        if self.view == "report" and max(self.row_limit, self.evidence_limit) > REPORT_PAGE_LIMIT:
+            raise ValueError("Too many messages for one page.")
+        if self.speaker_ref is not None and (self.subject_id is None or self.view == "export"):
+            raise ValueError("Earlier messages require a selected phrase.")
         if (self.subject_id or self.row_cursor or self.evidence_cursor) and not self.expected_normalization_sha256:
             raise ValueError("A selected or paged report needs its original publication.")
         return self
@@ -47,7 +55,7 @@ class ConversationSubjectsRequest(QuestionRecord):
         return self
 
 
-class RecurringMention(QuestionRecord):
+class MentionSummary(QuestionRecord):
     subject_id: SubjectId
     literal_key: Annotated[str, Field(min_length=1, max_length=256)]
     supporting_senders: Annotated[int, Field(strict=True, ge=2)]
@@ -61,7 +69,7 @@ class RecurringMention(QuestionRecord):
         return self
 
 
-class MentionEvidence(QuestionRecord):
+class MentionReference(QuestionRecord):
     subject_id: SubjectId
     literal_key: Annotated[str, Field(min_length=1, max_length=256)]
     assessment: Literal["complete", "partial"]
@@ -72,6 +80,20 @@ class MentionEvidence(QuestionRecord):
         if self.reference.span is None:
             raise ValueError("An exact source span is required.")
         return self
+
+
+class MentionEvidence(MentionReference):
+    speaker_ref: SpeakerRef
+    conversation_title: Annotated[str, Field(min_length=1, max_length=256, repr=False)]
+    text: Annotated[str, Field(min_length=1, max_length=1026, repr=False)]
+    passage_start: Count = Field(default=0, exclude_if=lambda value: value == 0)
+    browser_span: SourceSpan
+    additional_messages: Count
+    stored_version_kept: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+
+
+class RecurringMention(MentionSummary):
+    preview: MentionEvidence
 
 
 class MentionCoverage(QuestionRecord):
@@ -198,8 +220,7 @@ class ConversationReading(QuestionRecord):
         return self
 
 
-class RecurringMentionsReport(QuestionRecord):
-    schema_version: Literal["analytics-recurring-mentions.v3"] = "analytics-recurring-mentions.v3"
+class RecurringPublication(QuestionRecord):
     publication: FindingsPublication
     normalization_sha256: Sha256Digest | None
     subject_id: SubjectId | None
@@ -208,6 +229,18 @@ class RecurringMentionsReport(QuestionRecord):
     availability: Literal["available", "unavailable"]
     unavailable_reason: Literal["task_not_declared", "not_prepared", "capacity"] | None
     coverage: MentionCoverage | None
+
+
+class RecurringMentionsExport(RecurringPublication):
+    schema_version: Literal["analytics-recurring-export.v1"] = "analytics-recurring-export.v1"
+    row_page: ReportPage[MentionSummary]
+    evidence_page: ReportPage[MentionReference]
+
+
+class RecurringMentionsReport(RecurringPublication):
+    schema_version: Literal["analytics-recurring-mentions.v4"] = "analytics-recurring-mentions.v4"
+    speaker_ref: SpeakerRef | None
+    expires_at: Instant | None
     row_page: ReportPage[RecurringMention]
     evidence_page: ReportPage[MentionEvidence]
 

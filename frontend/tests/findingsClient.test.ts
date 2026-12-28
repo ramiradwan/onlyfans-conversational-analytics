@@ -69,8 +69,8 @@ describe('findings client', () => {
     const reference = findingsResponse().evidence_page.items[1].reference;
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(findingsSource(reference))));
     await createFindingsClient({ fetcher, csrf: () => 'synthetic-token' }).evidence(reference);
-    expect(fetcher).toHaveBeenCalledWith('/api/v1/insights/questions/evidence', expect.objectContaining({ method: 'POST', headers: expect.objectContaining({ 'X-CSRF-Token': 'synthetic-token' }) }));
-    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual(reference);
+    expect(fetcher).toHaveBeenCalledWith('/api/v1/insights/questions/evidence/context', expect.objectContaining({ method: 'POST', headers: expect.objectContaining({ 'X-CSRF-Token': 'synthetic-token' }) }));
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({ reference, expected_publication_id: reference.report_publication });
   });
   it.each([
     ['analytics_projection_building', 'building', 'Your topics aren’t ready yet.'],

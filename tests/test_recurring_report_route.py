@@ -18,6 +18,7 @@ from app.persistence import auth as auth_persistence
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.security.activation_gate import reset_activation
 from app.services import insights_service
+from tests.evidence_cards import post_card
 from tests.continuous_analytics_fixture import ACCOUNT
 from tests.test_report_maintenance import _message_update, authority_basis, drain, env, maintained, report_rows
 from tests.test_text_analysis_identity import make_identity_fixture
@@ -163,10 +164,10 @@ def test_invalidated_evidence_is_refused_at_response_acceptance(env, tmp_path, m
         page = client.get(REPORT, params=_pin(client))
         assert page.status_code == 200
         reference = page.json()['evidence_page']['items'][0]['reference']
-        first = client.post(EVIDENCE, json=reference)
+        first = post_card(client, reference)
         assert first.status_code == 200
         message = first.json()['location']['message_id']
-        resolve = insights_service.resolve_question_evidence
+        resolve = insights_service.resolve_evidence_context
 
         async def late(policy, ref):
             result = await resolve(policy, ref)
@@ -178,15 +179,14 @@ def test_invalidated_evidence_is_refused_at_response_acceptance(env, tmp_path, m
             return result
 
         with monkeypatch.context() as during_serialization:
-            during_serialization.setattr(insights_service, 'resolve_question_evidence', late)
-            response = client.post(EVIDENCE, json=reference)
+            during_serialization.setattr(insights_service, 'resolve_evidence_context', late)
+            response = post_card(client, reference)
         assert response.status_code == 404
         assert 'text' not in response.json()
-        assert client.post(EVIDENCE, json=reference).status_code != 200
+        assert post_card(client, reference).status_code != 200
 
 
-@pytest.mark.parametrize('kind', ['quote', 'context'], ids=['expiry-quote', 'expiry-context'])
-def test_report_deletion(env, tmp_path, monkeypatch, kind):
+def test_report_deletion(env, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from app.persistence.retention import CreatorVaultRetention
 
@@ -196,16 +196,14 @@ def test_report_deletion(env, tmp_path, monkeypatch, kind):
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
         pin = _pin(client)
         ref = client.get(REPORT, params=pin).json()['evidence_page']['items'][0]['reference']
-        first = client.post(EVIDENCE, json=ref)
+        first = post_card(client, ref)
         assert first.status_code == 200
         message = first.json()['location']['message_id']
         owner = insights_service.analytics_runtime().questions
-        path, data, method = EVIDENCE, ref, 'resolve_question_evidence'
-        if kind == 'context':
-            path, data, method = EVIDENCE + '/context', dict(pin, reference=ref), 'resolve_evidence_context'
+        path, data = EVIDENCE + '/context', dict(pin, reference=ref)
         assert client.post(path, json=data).status_code == 200
-        resolve = getattr(insights_service, method)
-        clock = owner.report_clock
+        resolve = insights_service.resolve_evidence_context
+        clock = owner.clock
         done = []
 
         def erase():
@@ -222,10 +220,11 @@ def test_report_deletion(env, tmp_path, monkeypatch, kind):
 
             async def accept(*args, **kwargs):
                 result = await resolve(*args, **kwargs)
-                patch.setattr(owner, 'report_clock', at_expiry)
+                # The deferred check holds the bound report_clock method. Drive its time source.
+                patch.setattr(owner, 'clock', at_expiry)
                 return result
 
-            patch.setattr(insights_service, method, accept)
+            patch.setattr(insights_service, 'resolve_evidence_context', accept)
             response = client.post(path, json=data)
         assert done == [True]
         assert client.post(path, json=data).status_code != 200
@@ -245,8 +244,8 @@ def test_unrelated_discard(env, tmp_path, monkeypatch):
         other = policy(OTHER)
         assert OTHER != ACCOUNT and other.identity.principal_id != identity.policy.identity.principal_id
         owner._remember(other)
-        assert client.post(EVIDENCE, json=ref).status_code == 200
-        resolve = insights_service.resolve_question_evidence
+        assert post_card(client, ref).status_code == 200
+        resolve = insights_service.resolve_evidence_context
         done = []
 
         async def accept(*args, **kwargs):
@@ -256,10 +255,10 @@ def test_unrelated_discard(env, tmp_path, monkeypatch):
             return result
 
         with monkeypatch.context() as patch:
-            patch.setattr(insights_service, 'resolve_question_evidence', accept)
-            response = client.post(EVIDENCE, json=ref)
+            patch.setattr(insights_service, 'resolve_evidence_context', accept)
+            response = post_card(client, ref)
         assert done == [True]
-        assert client.post(EVIDENCE, json=ref).status_code == 200
+        assert post_card(client, ref).status_code == 200
         assert response.status_code == 200
 
 
@@ -295,7 +294,7 @@ def test_stale_page_does_not_cancel_current_read_or_revoke_its_quote(env, tmp_pa
         page = owner.findings(identity.policy, RecurringMentionsRequest(**current, evidence_limit=1))
         assert refused == ['report_publication_changed']
         assert page.publication.publication_id == current['expected_publication_id']
-        assert client.post(EVIDENCE, json=registered).status_code == 200
+        assert post_card(client, registered).status_code == 200
         assert not scheduled
 
 
@@ -309,31 +308,105 @@ def test_pinned_recurring_pages_and_live_evidence(env, tmp_path, monkeypatch):
         first = client.get(REPORT, params=dict(params, row_limit=1, evidence_limit=2))
         assert first.status_code == 200 and first.headers['cache-control'] == 'no-store'
         result = first.json()
-        assert result['schema_version'] == 'analytics-recurring-mentions.v3'
+        assert result['schema_version'] == 'analytics-recurring-mentions.v4'
         assert result['publication'] == client.get(PUBLICATION).json()['publication']
         assert result['normalization_sha256'] == 'sha256:' + nlp_literals.POLICY.sha256
         assert [(r['literal_key'], r['supporting_senders'],
                  r['supporting_messages'], r['occurrences']) for r in result['row_page']['items']] == [row[1:] for row in expected['rows'][:1]]
         assert result['coverage'] == expected['coverage']
+        row = result['row_page']['items'][0]
+        assert result['subject_id'] == row['subject_id'] and result['speaker_ref'] is None
+        assert post_card(client, row['preview']['reference']).status_code == 200
+        assert result['evidence_page']['total'] == row['supporting_senders']
+        export = client.get(REPORT, params=dict(params, view='export')).json()
+        assert export['schema_version'] == 'analytics-recurring-export.v1'
+        assert export['evidence_page']['total'] == len(expected['evidence'])
+        assert all('preview' not in item for item in export['row_page']['items'])
+        assert all('text' not in item and 'conversation_title' not in item for item in export['evidence_page']['items'])
         ref = result['evidence_page']['items'][0]['reference']
         assert ref['report_publication'] == params['expected_publication_id']
-        opened = client.post(EVIDENCE, json=ref)
+        opened = post_card(client, ref)
         assert opened.status_code == 200 and opened.json()['reference'] == ref
-        assert client.post(EVIDENCE, json=dict(ref, report_publication=uuid4().hex)).status_code == 404
-        assert client.post(EVIDENCE, json={k:v for k,v in ref.items() if k != 'report_publication'}).status_code == 404
+        assert post_card(client, dict(ref, report_publication=uuid4().hex)).status_code == 404
+        assert post_card(client, {k:v for k,v in ref.items() if k != 'report_publication'}).status_code == 404
         assert client.get(REPORT, params=dict(params, row_cursor=result['row_page']['next_cursor'])).status_code == 422
         page = dict(params, row_cursor=result['row_page']['next_cursor'], expected_normalization_sha256=result['normalization_sha256'])
         second = client.get(REPORT, params=page)
         assert second.status_code == 200 and second.json()['publication'] == result['publication']
         assert not scheduled
-        assert client.post(EVIDENCE, json=ref).status_code == 200
+        assert post_card(client, ref).status_code == 200
         # The source version stays identical but the old page and reference must not cross a publication.
         with x.repository.database.transaction() as db:
             db.execute("INSERT INTO analytics_change_requests VALUES(?,'message','a1',2,1)", (ACCOUNT,))
         maintained(x, x.cut)
         assert _pin(client) != params
-        assert client.post(EVIDENCE, json=ref).status_code == 404
+        assert post_card(client, ref).status_code == 404
         assert client.get(REPORT, params=page).status_code == 503
+
+
+def test_report_passage_retains_the_original_span_and_full_card(env, tmp_path, monkeypatch):
+    text = '🌙' * 576 + ' cafe\u0301!'
+    x = env(messages=(('chat-a', 'a', 'fan-1', text, 1, 'inbound', False),
+                      ('chat-b', 'b', 'fan-2', 'café', 2, 'inbound', False)))
+    name = '🌙' * 400
+    with x.repository.database.transaction() as db:
+        db.execute("UPDATE account_chats SET display_name=? WHERE chat_id='chat-a'", (name,))
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = _pin(client)
+        page = client.get(REPORT, params=params)
+        assert page.status_code == 200 and len(page.content) <= 1_048_576
+        data = page.json()
+        preview = data['row_page']['items'][0]['preview']
+        assert preview in data['evidence_page']['items']
+        assert preview['text'] == '…' + text[preview['passage_start']:]
+        assert preview['conversation_title'] == name[:255] + '…'
+        assert preview['reference']['span'] == {'start': 577, 'end': 582}
+        mark = preview['browser_span']
+        raw = preview['text'].encode('utf-16-le')
+        assert raw[2 * mark['start']:2 * mark['end']].decode('utf-16-le') == 'cafe\u0301'
+        full = post_card(client, preview['reference']).json()
+        assert full['conversation_title'] == name
+        assert full['items'][full['anchor_index']]['text'] == text
+        for bad in (dict(row_limit=41), dict(evidence_limit=41), dict(view='unknown'),
+                    dict(speaker_ref=preview['speaker_ref']), dict(speaker_ref='forged')):
+            assert client.get(REPORT, params=params | bad).status_code == 422
+        exported = client.get(REPORT, params=dict(params, view='export', row_limit=100, evidence_limit=100))
+        assert exported.status_code == 200 and 'conversation_title' not in exported.text
+
+
+@pytest.mark.parametrize('action', ['delete', 'expire', 'discard'])
+def test_report_message_page_rechecks_delivery(env, tmp_path, monkeypatch, action):
+    from app.persistence.retention import CreatorVaultRetention
+
+    x = env()
+    drain(x)
+    maintained(x, x.cut)
+    with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
+        params = _pin(client)
+        first = client.get(REPORT, params=params).json()
+        quote = first['row_page']['items'][0]['preview']
+        location = post_card(client, quote['reference']).json()['location']
+        fetch = insights_service.fetch_findings
+
+        async def late(*args, **kwargs):
+            result = await fetch(*args, **kwargs)
+            if action == 'delete':
+                retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+                retention.delete_message(ACCOUNT, location['message_id'])
+            elif action == 'expire':
+                x.f.clock.now = result.expires_at
+            else:
+                insights_service.analytics_runtime().questions.discard(ACCOUNT)
+            return result
+
+        monkeypatch.setattr(insights_service, 'fetch_findings', late)
+        response = client.get(REPORT, params=params)
+        assert response.status_code == 503
+        assert response.headers['cache-control'] == 'no-store'
+        assert 'row_page' not in response.json() and 'evidence_page' not in response.json()
+        assert 'conversation_title' not in response.text and '"text"' not in response.text
 
 
 def test_reject_legacy_pins_and_reauthorize_evidence_after_source_edit(env, tmp_path, monkeypatch):
@@ -350,11 +423,11 @@ def test_reject_legacy_pins_and_reauthorize_evidence_after_source_edit(env, tmp_
         assert client.get(REPORT, params=dict(params, expected_publication_id=uuid4().hex)).status_code == 503
         report = client.get(REPORT, params=params).json()
         ref = report['evidence_page']['items'][0]['reference']
-        resolved = client.post(EVIDENCE, json=ref)
+        resolved = post_card(client, ref)
         assert resolved.status_code == 200
         with x.repository.database.transaction() as db:
             _message_update('text', 'changed', resolved.json()['location']['message_id'])(db)
-        denied = client.post(EVIDENCE, json=ref)
+        denied = post_card(client, ref)
         assert denied.status_code == 404, denied.json()['detail']['code']
         assert client.get(REPORT, params=params).status_code == 503
 
@@ -379,7 +452,7 @@ def test_operator_pages_share_one_publication_and_exact_evidence(env, tmp_path, 
             for hit in page.get('link_page', page.get('evidence_page'))['items']:
                 ref = hit['reference']
                 assert ref['report_publication'] == publication['publication_id']
-                assert client.post(EVIDENCE, json=ref).status_code == 200
+                assert post_card(client, ref).status_code == 200
             return page
 
         summary = get()
@@ -486,9 +559,7 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
         for suffix, options in pages:
             assert client.get(FINDINGS + suffix, params=options).status_code == 200
         evidence = client.get(REPORT, params=params).json()['evidence_page']['items'][0]['reference']
-        context = dict(params, reference=evidence)
-        assert client.post(EVIDENCE, json=evidence).status_code == 200
-        assert client.post(EVIDENCE + '/context', json=context).status_code == 200
+        assert post_card(client, evidence).status_code == 200
         if event == 'withdrawn':
             DependencyPersistence(identity.auth).update(lambda state: {
                 **state, 'epoch': state['epoch'] + 1, 'withdrawals': [x.profile.identity_digest()]})
@@ -505,7 +576,7 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
                 else:
                     db.execute('DELETE FROM findings_selections')
         # A registered locator alone cannot authorize an evidence read.
-        assert client.post(EVIDENCE, json=evidence).status_code == 404
+        assert post_card(client, evidence).status_code == 404
         for suffix, options in pages:
             assert client.get(FINDINGS + suffix, params=options).status_code == 503
         if event == 'reselected':
@@ -513,7 +584,7 @@ def test_all_operators_and_registered_evidence_refuse_after_commit(env, tmp_path
             current = _pin(client)
             assert current != params
             assert client.get(REPORT, params=current).status_code == 200
-            assert client.post(EVIDENCE, json=evidence).status_code == 404
+            assert post_card(client, evidence).status_code == 404
 
 
 
@@ -555,8 +626,8 @@ def test_conversation_subjects_single_fan_and_expiry(env, tmp_path, monkeypatch)
             assert mention['sent_at'] == mention['reference']['sent_at']
             assert mention['next']['state'] == 'found'
             assert mention['next']['reference']['message_ref'] == message_ref(ACCOUNT, 'chat-a', following)
-            assert client.post(EVIDENCE, json=mention['reference']).status_code == 200
-            assert client.post(EVIDENCE, json=mention['next']['reference']).status_code == 200
+            assert post_card(client, mention['reference']).status_code == 200
+            assert post_card(client, mention['next']['reference']).status_code == 200
 
     x.f.clock.now += timedelta(days=3)
     maintained(x, x.f.clock.now.timestamp())
@@ -650,14 +721,14 @@ def test_fan_subjects_wait_only_for_removals_of_this_fan(env, tmp_path, monkeypa
         assert {label: tuple(counts) for label, *counts, _ in before[1]}['echo'] == (3, 3)
         evidence = client.get(CONVERSATION_SUBJECTS, params=dict(SUBJECTS_REQUEST, conversation_id='chat-a')
                               ).json()['row_page']['items'][0]['mentions'][0]['reference']
-        assert client.post(EVIDENCE, json=evidence).status_code == 200
+        assert post_card(client, evidence).status_code == 200
 
         seen, publications, quotes = [], [], []
 
         def observe():
             seen.append(_subjects(client))
             publications.append(client.get(PUBLICATION).status_code)
-            quotes.append(client.post(EVIDENCE, json=evidence).status_code)
+            quotes.append(post_card(client, evidence).status_code)
 
         _each_erasure(x, monkeypatch, observe, page=1)
         _remove(x, kind, *(own if same_fan else other))
@@ -1114,7 +1185,7 @@ def test_conversation_subjects_fan_scope_and_unmapped_chat(env, tmp_path, monkey
             assert current['message_ref'] == message_ref(ACCOUNT, chat, anchor)
             assert next_ref['message_ref'] == message_ref(ACCOUNT, chat, next_id)
             for ref in (current, next_ref):
-                evidence = client.post(EVIDENCE, json=ref)
+                evidence = post_card(client, ref)
                 assert evidence.status_code == 200 and evidence.json()['location']['conversation_id'] == chat
         for conversation in ('chat-e', 'missing-chat'):
             unavailable = client.get(CONVERSATION_SUBJECTS, params=dict(params, conversation_id=conversation)).json()
@@ -1182,7 +1253,7 @@ def test_conversation_subjects_admitted_clock_ahead(env, tmp_path, monkeypatch, 
         following = mention['next']['reference']
         assert datetime.fromisoformat(following['sent_at']) > x.now
         assert following['message_ref'] == message_ref(ACCOUNT, 'chat-a', 'later')
-        assert client.post(EVIDENCE, json=following).status_code == 200
+        assert post_card(client, following).status_code == 200
 
 
 def test_conversation_subjects_omits_creator_append_after_publication(env, tmp_path, monkeypatch):

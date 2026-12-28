@@ -55,7 +55,24 @@ export function sanitizeMessageHtml(rawText: string, phrase?: { start: number; e
   return marked.replace(TAG_OR_PHRASE, (part, words?: string) => words === undefined ? part : `<mark>${words}</mark>`).replace(PHRASE_ENDS, '');
 }
 
+function previewContent(rawText: string, span?: { start: number; end: number }) {
+  return parse(sanitizeMessageHtml(rawText, span).replace(/<\/?(?:br|p|ul|ol|li)\b[^>]*>/giu, ' ')).content;
+}
+
+// Keep plain text and the verified highlight. A preview button cannot contain another link.
+export function markedPreview(rawText: string, span: { start: number; end: number }) {
+  const content = previewContent(rawText, span);
+  const mark = content.querySelector('mark');
+  if (!mark) return { before: content.textContent, phrase: '', after: '' };
+  const range = document.createRange();
+  range.selectNodeContents(content);
+  range.setEndBefore(mark);
+  const before = range.toString();
+  const phrase = mark.textContent;
+  return { before, phrase, after: content.textContent.slice(before.length + phrase.length) };
+}
+
 export function messagePreview(rawText: string): string {
-  const { content } = parse(sanitizeMessageHtml(rawText).replace(/<\/?(?:br|p|ul|ol|li)\b[^>]*>/giu, ' '));
+  const content = previewContent(rawText);
   return (content.textContent ?? '').replace(/\s+/gu, ' ').trim();
 }

@@ -1,6 +1,6 @@
 import { QuoteTimeoutError } from './questionApi';
 import { analyticsDeadline, readStoreData, scoped } from './startupReadiness';
-import { parseSourceEvidence, questionEvidence, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
+import { parseEvidenceContext, questionEvidence, type QuestionEvidence, type EvidenceContext } from '../analytics/questionContract';
 import {
   clientIntent, enrollmentCommand, parseClientIntentPage, parseClientIntentRecord, parseEnrollmentCommandResult,
   parseEnrollmentView, verifyPreviewOutcome, parseSavedPreview, parseSavedPreviewPage, previewConfirmation, previewPrepare, textAnalysisUuid,
@@ -29,7 +29,7 @@ export interface TextAnalysisApi {
   retain(intent: ClientIntent, signal?: AbortSignal): Promise<ClientIntentRecord>;
   retained(kind: ClientIntentKind, key: string, signal?: AbortSignal): Promise<ClientIntentRecord | null>;
   retainedList(after?: ClientIntentCursor, signal?: AbortSignal): Promise<ClientIntentPage>;
-  evidence(contributionId: string, reference: QuestionEvidence, signal?: AbortSignal): Promise<SourceEvidence>;
+  evidence(contributionId: string, reference: QuestionEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
 }
 async function boundedJson(response: Response): Promise<unknown> {
   if (!response.body) throw new TextAnalysisApiError('unknown');
@@ -91,7 +91,7 @@ export function createTextAnalysisApi(options: { fetcher?: typeof fetch; csrf?: 
     async evidence(contributionId, reference, signal) {
       textAnalysisUuid.parse(contributionId);
       const input = questionEvidence.parse(reference);
-      return parseSourceEvidence(await request('POST', `previews/results/${contributionId}/evidence`, input, signal), input);
+      return parseEvidenceContext(await request('POST', `previews/results/${contributionId}/evidence`, input, signal), input);
     },
     async current(signal) { return parseEnrollmentView(await request('GET', 'execution/view', undefined, signal)); },
     async command(body, signal) {

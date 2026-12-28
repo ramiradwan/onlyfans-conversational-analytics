@@ -1,6 +1,7 @@
 {
   "account_id": "synthetic-continuous-owner",
   "resolved_evidence": {
+    "schema_version": "analytics-evidence-context.v3",
     "reference": {
       "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
       "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
@@ -18,12 +19,49 @@
       "conversation_id": "chat-0",
       "message_id": "m-0-0"
     },
-    "text": "😀 echo echo",
-    "direction": "inbound",
+    "conversation_title": "Fan synthetic-fan",
     "checked_at": "2026-09-18T12:00:00Z",
-    "browser_span": {
-      "start": 8,
-      "end": 12
-    }
+    "expires_at": "2026-09-18T12:15:00Z",
+    "anchor_index": 0,
+    "items": [
+      {
+        "reference": {
+          "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
+          "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
+          "message_ref": "m1:35b2393696d087d98c184ffdbf0fc927080fe00ccf966e6cd30baceb28213f5a",
+          "source_revision": 2,
+          "source_version_digest": "sha256:ccf585475651089c53743a0eb566fb9290ac3135ac0bd03af00304ddceebb785",
+          "sent_at": "2026-09-10T12:00:00Z",
+          "span": {
+            "start": 7,
+            "end": 11
+          },
+          "report_publication": "09a9c720c5c54ddd9365ef7f0b4f90f3"
+        },
+        "text": "😀 echo echo",
+        "direction": "inbound",
+        "browser_span": {
+          "start": 8,
+          "end": 12
+        }
+      },
+      {
+        "reference": {
+          "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
+          "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
+          "message_ref": "m1:807f7cac607bd67b256fc9b5c7090e4370390a3e9418e309484d3dcd18d188ee",
+          "source_revision": 2,
+          "source_version_digest": "sha256:54e2ee392c809f1849a1505962b853d2680e381b51f6e7ff34f449e3f4ec29de",
+          "sent_at": "2026-09-10T12:01:00Z",
+          "span": null,
+          "report_publication": "09a9c720c5c54ddd9365ef7f0b4f90f3"
+        },
+        "text": "😀 echo echo",
+        "direction": "outbound",
+        "browser_span": null
+      }
+    ],
+    "has_earlier_stored_items": false,
+    "has_later_stored_items": false
   }
 }

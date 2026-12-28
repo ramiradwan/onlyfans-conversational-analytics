@@ -9,6 +9,7 @@ from app.analytics.opaque_refs import conversation_ref
 from app.analytics.query_execution import QuestionCancelled
 from app.models.insights import FindingsCategoryFilter
 from app.models.nlp_literals import LiteralFindingsRequest, LiteralFindingsResponse
+from tests.evidence_cards import card_item, post_card, read_card
 from tests.continuous_analytics_fixture import ACCOUNT, advance
 from tests.test_nlp_read_projection import api, ready  # noqa: F401
 
@@ -37,9 +38,9 @@ def test_repeated_literals_have_distinct_counts_partial_support_and_unicode_evid
     assert len({(item.reference.message_ref, item.reference.span.start, item.reference.span.end)
                 for item in response.evidence_page.items}) == 5
     item = next(item for item in response.evidence_page.items if item.reference.span.start == 7)
-    resolved = ready.resources.resolve(ready.policy, item.reference)
-    assert resolved.text[7:11] == 'echo'
-    assert (resolved.browser_span.start, resolved.browser_span.end) == (8, 12)
+    resolved = read_card(ready.resources, ready.policy, item.reference)
+    assert resolved.anchor.text[7:11] == 'echo'
+    assert (resolved.anchor.browser_span.start, resolved.anchor.browser_span.end) == (8, 12)
 
 
 @pytest.mark.parametrize('field', ['row_offset', 'evidence_offset'])
@@ -199,7 +200,7 @@ def test_live_retraction_after_literal_aggregation_keeps_independent_registratio
     original = nlp_literal_read.aggregate_literals
     items = ready.resources.findings(ready.policy, plan(ready)).evidence_page.items
     reference = next(item.reference for item in items
-                     if ready.resources.resolve(ready.policy, item.reference).location.message_id == 'm-0-0')
+                     if read_card(ready.resources, ready.policy, item.reference).location.message_id == 'm-0-0')
     prior = dict(ready.resources.evidence._entries)
     changed = False
 
@@ -220,7 +221,7 @@ def test_live_retraction_after_literal_aggregation_keeps_independent_registratio
         ready.resources.findings(ready.policy, plan(ready))
     assert changed and ready.resources.evidence._entries == prior
     with pytest.raises((EvidenceUnavailable, ProjectionUnavailable)):
-        ready.resources.resolve(ready.policy, reference)
+        read_card(ready.resources, ready.policy, reference)
 
 
 @pytest.mark.parametrize('literal', [False, True])
@@ -229,12 +230,12 @@ def test_reads_crossing_retention_expiry_are_rejected_before_return(ready, monke
     accept = nlp_report_read._accept
     expired = False
 
-    def crossing(resources, deadline, *, evidence):
+    def crossing(clock, deadline, *, evidence):
         nonlocal expired
         assert deadline is not None
         expired = True
-        monkeypatch.setattr(resources, 'clock', lambda: ready.fixture.clock.now + timedelta(days=100))
-        return accept(resources, deadline, evidence=evidence)
+        monkeypatch.setattr(ready.resources, 'clock', lambda: ready.fixture.clock.now + timedelta(days=100))
+        return accept(clock, deadline, evidence=evidence)
 
     monkeypatch.setattr(nlp_report_read, '_accept', crossing)
     with pytest.raises(ProjectionUnavailable) as failure:
@@ -271,8 +272,8 @@ def test_http_literal_reads_are_closed_no_store_pinned_and_do_not_schedule_analy
     body = response.json()
     assert body['row_page']['items'][0]['literal_key'] == 'echo'
     reference = next(item['reference'] for item in body['evidence_page']['items'] if item['reference']['span']['start'] == 7)
-    resolved = client.post('/api/v1/insights/questions/evidence', json=reference)
-    assert resolved.status_code == 200 and resolved.json()['text'][7:11] == 'echo'
+    resolved = post_card(client, reference)
+    assert resolved.status_code == 200 and card_item(resolved)['text'][7:11] == 'echo'
     for extra in ({'account_id': 'other'}, {'category_task': 'message_topics'},
                   {'row_limit': 101}, {'row_offset': 1}, {'subject_id': 'bad'},
                   {'conversation_offset': 1}, {'direction': 'sideways'}):

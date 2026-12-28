@@ -51,9 +51,9 @@ in the observation. The source and target remain separate records.
 
 Requesting `include_reply` on saved evidence context allows one optional
 `reply_to` for the cited message. It is a zero-based index into `items` or a
-separate, independently verified item from the same report when outside the
-window. The usual byte, retention and work limits apply. Missing or disputed
-targets offer no navigation. A link establishes only the platform reference.
+separate, independently verified item outside the displayed window. The usual
+byte, retention and work limits apply. Missing or disputed targets offer no
+navigation. A link establishes only the platform reference.
 Message order and substantive response attribution remain separate.
 
 The import must reach `history_start`. Catch-up must reach its granted time
@@ -72,7 +72,7 @@ sidecar keeps its unknown interpretation and cannot substitute for this field.
 Text findings exclude supported system events before selecting the latest 32
 preview messages and when checking saved evidence. Records of unknown kind
 remain eligible for text analysis. Source retrieval and surrounding stored
-entries in `analytics-evidence-context.v2` retain platform notices.
+entries in `analytics-evidence-context.v3` retain platform notices.
 
 The conversation graph omits supported system events before deriving message
 nodes, speaker relations, literal entities and message order. The same selection

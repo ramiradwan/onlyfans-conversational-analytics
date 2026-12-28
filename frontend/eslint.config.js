@@ -19,7 +19,7 @@ const repeatedTimers = {
   "OperatorInboxView.tsx loadPage": "Reads messages again after a failure or a change during the read.",
   "questionStore.ts answer": "Ends the wait for the next result when no change arrives.",
   "CompanionPairingControls.tsx PairingAttemptControls": "Counts seconds down on the screen.",
-  "ConversationSubjectsPane.tsx checkExpiry": "Waits for an expiry that can be further away than one timer reaches.",
+  "useReportExpiry.ts checkExpiry": "Waits for an expiry that can be further away than one timer reaches.",
   "transportStore.ts publish": "Waits for the expiry of the live state.",
   "transportStore.ts checkEnd": "Waits for the end of the sign-in, which can be further away than one timer reaches.",
   "connectionGrace.ts finish": "Waits for the rest of a deadline that moved.",

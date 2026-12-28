@@ -294,6 +294,72 @@ for (const [width, scale] of [[320, 1], [390, 1], [320, 2]]) test('All topics ha
   } finally { await page.close(); }
 });
 
+for (const [width, mode] of [[1200, 'light'], [390, 'dark']]) {
+  test(`recurring phrases stay put on arrival and completion at ${width}px`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, colorScheme: mode, reducedMotion: 'reduce', timezoneId: 'UTC' });
+    try {
+      await page.goto(`${harness.base}?stability=recurring&state=reading&mode=${mode}#recurring-report`);
+      const report = page.locator('[data-journey-state="textanalysis.report"]');
+      const phrases = report.getByRole('button').filter({ hasText: /\d+ fans/ });
+      const phrase = phrases.filter({ hasText: /studio workshop/ });
+      const publish = state => page.evaluate(detail => window.dispatchEvent(new CustomEvent('recurring:publish', { detail })), state);
+      const positions = () => phrases
+        .evaluateAll(rows => rows.map(row => {
+          const { x, y, width, height } = row.getBoundingClientRect();
+          return { x, y, width, height };
+        }));
+      await phrase.waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      await phrase.focus();
+      const reading = await positions();
+      assert.equal(reading.length, 4);
+      await publish('arrival');
+      await report.getByRole('button', { name: 'Show 1 new phrase' }).waitFor();
+      await settle(page);
+      assert.deepEqual(await positions(), reading);
+      assert.equal(await report.getByText('Lisbon', { exact: true }).count(), 0);
+      assert(await phrase.evaluate(el => el === document.activeElement));
+      await publish('done');
+      await report.getByText('Your report is ready', { exact: true }).waitFor();
+      await settle(page);
+      assert.deepEqual(await positions(), reading);
+      assert(await phrase.evaluate(el => el === document.activeElement));
+      await report.getByRole('button', { name: /Show .* new phrases/ }).press('Enter');
+      await report.getByText('Lisbon', { exact: true }).first().waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      if (width < 900) await phrase.press('Enter');
+      const message = report.getByRole('button').filter({ hasText: /Are you doing another/ }).last();
+      await message.press('Enter');
+      const card = page.getByRole('dialog', { name: 'Riley 🌙 night shift' });
+      await card.locator('[aria-current=true] mark').waitFor();
+      await page.keyboard.press('Escape');
+      await card.waitFor({ state: 'hidden' });
+      assert(await message.evaluate(el => el === document.activeElement));
+      if (width < 900) {
+        await report.getByRole('button', { name: 'Back to phrases' }).press('Enter');
+        await phrase.waitFor();
+        assert(await phrase.evaluate(el => el === document.activeElement));
+      }
+    } finally { await page.close(); }
+  });
+}
+
+test('a long phrase list supports keyboard search and wraps the selected phrase', async () => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 900 }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+  try {
+    await page.goto(harness.base + '?stability=recurring&state=many&mode=light#recurring-report');
+    await page.getByRole('button', { name: 'Search phrases on this page', exact: true }).press('Enter');
+    const search = page.getByRole('textbox', { name: 'Search phrases on this page', exact: true });
+    await search.fill('pottery');
+    const phrase = 'autumn painting and pottery retreat';
+    await page.getByRole('button').filter({ hasText: phrase }).press('Enter');
+    const title = page.getByRole('heading', { name: phrase, exact: true });
+    await title.waitFor();
+    assert(await title.evaluate(node => node.scrollWidth <= node.clientWidth));
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  } finally { await page.close(); }
+});
+
 test('the first partly read layout keeps the first topic in place under reduced motion', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', locale: 'en-US' });
   try {
@@ -715,7 +781,7 @@ test('messages of one line take the places of their shapes in an opened subject'
     await FAN_CARD_SCREENS['nothing-after'](page).waitFor();
     let answer;
     const answered = new Promise(resolve => { answer = resolve; });
-    await page.route('**/evidence', async (route) => { await answered; await route.fallback(); });
+    await page.route('**/evidence/context', async (route) => { await answered; await route.fallback(); });
     await fanCard(page).getByRole('button', { name: /Full set/ }).click();
     const places = part => part.evaluateAll(nodes => nodes.map((node) => {
       const { x, y, width, height } = node.getBoundingClientRect();

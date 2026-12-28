@@ -2,7 +2,7 @@
 import type { AccountRef } from '../analytics/analyticsContract';
 import { navigationCanonicalJson, type FindingsRequest, type FindingsResponse, type FindingsTask, type NavigationDeclaration } from '../analytics/findingsContract';
 import type { FindingsScope } from '../analytics/findingsPublication';
-import type { QuestionEvidence, SourceEvidence } from '../analytics/questionContract';
+import type { QuestionEvidence, EvidenceContext } from '../analytics/questionContract';
 
 export const findingsAccount = 'synthetic-question-account';
 const digest = `sha256:${'1'.repeat(64)}`;
@@ -19,11 +19,15 @@ function reportReference(scope: FindingsScope) {
   message_ref: `m1:${'3'.repeat(64)}`, source_revision: scope.source_revision, source_version_digest: digest, sent_at: '2026-09-19T10:00:00Z', span: null };
 }
 export const findingsSourceText = '😀 e\u0301 item and item <img>';
-export function findingsSource(value: QuestionEvidence): SourceEvidence {
+export function findingsSource(reference: QuestionEvidence, overrides: Partial<EvidenceContext['items'][number]> = {}): EvidenceContext {
+  const { span } = reference;
   const points = Array.from(findingsSourceText);
-  return { reference: value, text: findingsSourceText, direction: 'inbound', checked_at: '2026-09-19T12:00:00Z',
+  return { schema_version: 'analytics-evidence-context.v3', expires_at: '2099-12-31T23:59:59Z', reference, conversation_title: 'Riley Morgan',
+    checked_at: '2026-09-19T12:00:00Z', anchor_index: 0, has_earlier_stored_items: false, has_later_stored_items: false,
     location: { conversation_id: 'synthetic-conversation', message_id: 'synthetic-message' },
-    browser_span: value.span ? { start: points.slice(0, value.span.start).join('').length, end: points.slice(0, value.span.end).join('').length } : null };
+    items: [{ reference, text: findingsSourceText, direction: 'inbound',
+      browser_span: span ? { start: points.slice(0, span.start).join('').length, end: points.slice(0, span.end).join('').length } : null,
+      ...overrides }] };
 }
 export function findingsResponse(request = findingsRequest): FindingsResponse {
   const tasks: FindingsResponse['tasks'] = (['message_topics', 'concept_mentions'] as const).map((task) => ({

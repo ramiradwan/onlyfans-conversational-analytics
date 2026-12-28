@@ -14,6 +14,7 @@ from app.analytics.query_execution import QuestionBudget, QuestionLimits, Questi
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
 from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
 from app.persistence.database import finish_canonical_change_record
+from tests.evidence_cards import read_card
 from tests.question_scope import FullScanQuestionScope
 from tests.analytics_coverage_fixture import seed_coverage
 from tests.test_analytics_evidence import stored, ACCOUNT, OTHER, NOW
@@ -157,7 +158,7 @@ def test_final_message_erasure_preserves_activity_coverage_and_paging(ready):
 
     erase("")
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(policy(account), first.page.rows[0].evidence[0])
+        read_card(ready.resources, policy(account), first.page.rows[0].evidence[0])
     with pytest.raises(StaleQuestionCursor):
         answer(cursor=first.next_cursor)
     empty = answer()

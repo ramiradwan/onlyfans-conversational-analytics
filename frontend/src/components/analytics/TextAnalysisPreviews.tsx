@@ -2,7 +2,7 @@ import { Alert, Button, Link, MenuItem, Stack, TextField, Typography } from '@mu
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useStore } from 'zustand';
 
-import { MentionEvidenceDialog } from './MentionEvidenceDialog';
+import { MessageCard } from './MessageCard';
 import { formatDateLabel, formatMessageTime } from '../../analytics/formatAnalytics';
 import type { PreviewSummary, RecurringPreviewSummary, SavedPreview } from '../../analytics/textAnalysisContract';
 import { previewEngineAcquisitionApi, type EngineAcquisitionApi } from '../../api/engineAcquisition';
@@ -226,7 +226,7 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
           {state.saved.schema_version === 'text-analysis-preview-saved.v1' && <Typography variant="caption" sx={{ color: 'text.secondary' }}>Topics and literal mentions do not establish requests, preferences, intent or performed acts.</Typography>}
         </Stack>}
       </Stack>
-      <MentionEvidenceDialog state={state} actions={store.actions} />
+      <MessageCard origin="preview" state={state} actions={store.actions} />
     </Panel>
   </Stack>;
 }

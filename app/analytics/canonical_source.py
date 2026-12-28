@@ -164,7 +164,8 @@ class HistoryAnalyticsSource:
                 connection, account_id, location, budget, source_tokens=self._tokens, exclude_system=True,
             )
 
-    def evidence_context_locations(self, db, account_id, location, before, after, budget, *, cutoff, now, report=None):
+    def evidence_context_locations(self, db, account_id, location, before, after, budget, *,
+                                   cutoff, now, report=None, reserve=0):
         """Seek UTC time buckets, then order bounded candidates at full precision."""
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.query_contracts import utc_instant
@@ -175,7 +176,7 @@ class HistoryAnalyticsSource:
                 or not db.in_transaction):
             raise EvidenceUnavailable()
         location = EvidenceLocation.model_validate(location)
-        record_limit = min(budget.limits.max_records,
+        record_limit = min(budget.limits.max_records - reserve,
                            budget.records_examined + EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT)
 
         def consume(count=1):
@@ -251,7 +252,8 @@ class HistoryAnalyticsSource:
                         FROM account_messages WHERE creator_account_id=? AND chat_id=? AND message_id=?
                         AND is_deleted=0""", (account_id, location.conversation_id, item[0])).fetchone()
                     if row is None or utc_instant(row[0]).timestamp() != at:
-                        raise EvidenceUnavailable()
+                        # Skip stale neighbors. The anchor must still belong to its exact bucket below.
+                        continue
                     keys.append(exact_key(row))
                 return keys
 
@@ -506,7 +508,7 @@ def read_incoming_participant_evidence(connection, account_id, locations, budget
 REPORT_EVIDENCE_RECORD_COST = 2
 
 
-def read_report_evidence(connection, account_id, locations, budget, *, incoming_only=False, after=None):
+def read_report_evidence(connection, account_id, locations, budget, *, incoming_only=False, after=None, titles=None):
     """Return live non-system messages and their recurring-mention eligibility for one page."""
     if len(locations) > 64:
         raise ValueError("incoming_evidence_page_limit")
@@ -520,10 +522,15 @@ def read_report_evidence(connection, account_id, locations, budget, *, incoming_
     if after is None:
         budget.consume(REPORT_EVIDENCE_RECORD_COST * len(requested))
     result = {}
-    for row in _evidence_page(connection, account_id, requested, incoming_only=incoming_only):
+    columns = _EVIDENCE_COLUMNS if titles is None else _LIVE_EVIDENCE_COLUMNS + ",c.display_name,c.platform_user_id"
+    for row in _evidence_page(connection, account_id, requested, columns=columns, incoming_only=incoming_only):
         budget.check()
         key = row["chat_id"], row["message_id"]
-        message = _transaction_message(account_id, requested[key], row)
+        if titles is not None:
+            from app.persistence.database import inbox_title
+            titles[key[0]] = inbox_title(row)
+        message = _transaction_message(account_id, requested[key], row,
+                                       stored_version_kept=titles is not None and bool(row["stored_version_kept"]))
         if after is not None:
             if message.sent_at.timestamp() <= after:
                 continue

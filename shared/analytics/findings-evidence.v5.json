@@ -1,6 +1,7 @@
 {
   "account_id": "synthetic-continuous-owner",
   "resolved_evidence": {
+    "schema_version": "analytics-evidence-context.v3",
     "reference": {
       "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
       "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
@@ -18,12 +19,79 @@
       "conversation_id": "chat-0",
       "message_id": "m-0-0"
     },
-    "text": "😀 echo echo case0",
-    "direction": "inbound",
+    "conversation_title": "Fan synthetic-fan",
     "checked_at": "2026-09-18T12:00:00Z",
-    "browser_span": {
-      "start": 8,
-      "end": 12
-    }
+    "expires_at": "2026-09-18T12:15:00Z",
+    "anchor_index": 0,
+    "items": [
+      {
+        "reference": {
+          "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
+          "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
+          "message_ref": "m1:35b2393696d087d98c184ffdbf0fc927080fe00ccf966e6cd30baceb28213f5a",
+          "source_revision": 1,
+          "source_version_digest": "sha256:d65b836cf2f98c2050857afa6d65ea672a258ba6c0ec7d364a4f25d6c79fa585",
+          "sent_at": "2026-09-10T12:00:00Z",
+          "span": {
+            "start": 7,
+            "end": 11
+          },
+          "report_publication": "3ced924ab11f4f968d90a3b240eea55c"
+        },
+        "text": "😀 echo echo case0",
+        "direction": "inbound",
+        "browser_span": {
+          "start": 8,
+          "end": 12
+        }
+      },
+      {
+        "reference": {
+          "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
+          "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
+          "message_ref": "m1:807f7cac607bd67b256fc9b5c7090e4370390a3e9418e309484d3dcd18d188ee",
+          "source_revision": 1,
+          "source_version_digest": "sha256:ef90299519f1bc9361bfc5cc458fc1a821fe6ba9c122146f31b0d08a99391ca2",
+          "sent_at": "2026-09-10T12:01:00Z",
+          "span": null,
+          "report_publication": "3ced924ab11f4f968d90a3b240eea55c"
+        },
+        "text": "😀 echo echo case1",
+        "direction": "outbound",
+        "browser_span": null
+      },
+      {
+        "reference": {
+          "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
+          "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
+          "message_ref": "m1:55c44788f389f56b32b877e91822fbaaca19f284a7ecd1433c985fe3efba73e7",
+          "source_revision": 1,
+          "source_version_digest": "sha256:200be6204f175356f1b21f9a9f2eb3321183d879d125579785328b374b644be4",
+          "sent_at": "2026-09-10T12:02:00Z",
+          "span": null,
+          "report_publication": "3ced924ab11f4f968d90a3b240eea55c"
+        },
+        "text": "😀 echo echo case2",
+        "direction": "inbound",
+        "browser_span": null
+      },
+      {
+        "reference": {
+          "account_ref": "a1:a231a5f280f928e98c6644b87db387eeb9f571d46b97be9be132fc654bcf1def",
+          "conversation_ref": "c1:412e4ed1529273184f1be7f461d902c8cdd44d4674a5ddc4d0e18a0cc2be8956",
+          "message_ref": "m1:438d9dfcb9fe3027cb03a4d7f26127ec12d7c35cf1e7eb962beaffac9d6fa728",
+          "source_revision": 1,
+          "source_version_digest": "sha256:e4bb7ecefb4d6d333d8ca46e155159e7474964b40e3cc0e86b8fd24efbb99354",
+          "sent_at": "2026-09-10T12:03:00Z",
+          "span": null,
+          "report_publication": "3ced924ab11f4f968d90a3b240eea55c"
+        },
+        "text": "😀 echo echo case3",
+        "direction": "outbound",
+        "browser_span": null
+      }
+    ],
+    "has_earlier_stored_items": false,
+    "has_later_stored_items": false
   }
 }

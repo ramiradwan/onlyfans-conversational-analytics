@@ -5,7 +5,7 @@ import { FindingsClientError, readBoundedFindingsJson } from './findingsClient';
 import { FindingsContractError, instantMicros } from './findingsContract';
 import { publication } from './findingsPublication';
 import { literalKey, subjectKey } from './literalsContract';
-import { evidenceKey, expectedAccountRef, reportEvidence } from './questionContract';
+import { evidenceKey, expectedAccountRef, reportEvidence, type ReportEvidence } from './questionContract';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
 import { readStoreData } from '../services/startupReadiness';
@@ -127,7 +127,7 @@ async function verifyReport(value: unknown, request: PageRequest): Promise<Conve
 export function createConversationSubjectsClient(fetcher = globalThis.fetch.bind(globalThis)) {
   const sources = createQuestionApi({ fetcher, store: 'fan' });
   return {
-    evidence: sources.evidence,
+    evidence: (reference: ReportEvidence, signal: AbortSignal) => sources.evidence(reference, signal, false),
     async read(request: PageRequest, signal: AbortSignal) {
       const params = new URLSearchParams({ request_version: 'analytics-findings-request.v1', conversation_id: request.conversationId });
       if (request.subjectId) params.set('subject_id', String(request.subjectId));

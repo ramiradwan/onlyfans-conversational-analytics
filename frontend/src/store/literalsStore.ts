@@ -4,20 +4,19 @@ import { ResultRead } from './resultRead';
 import { isLive, type BridgeTransportState } from './transportStore';
 import { FindingsClientError } from '../analytics/findingsClient';
 import type { FindingsCategoryFilter, FindingsDirection } from '../analytics/findingsContract';
-import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
+import type { FindingsScope } from '../analytics/findingsPublication';
 import { createLiteralsClient, InvalidPhraseSelection, type LiteralsClient } from '../analytics/literalsClient';
 import { LiteralsContractError, literalKey, subjectKey, literalsSnapshot, type LiteralFindings, type LiteralsRequest } from '../analytics/literalsContract';
-import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
-import { contextFailure, quoteFailure } from '../services/questionApi';
+import { evidenceKey, expectedAccountRef, parseEvidenceContext, type QuestionEvidence, type EvidenceContext } from '../analytics/questionContract';
+import { quoteFailure } from '../services/questionApi';
 import { onResultsRemoved, readiness } from '../services/startupReadiness';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'readModelState'>;
 export interface LiteralsState {
   status: 'idle' | 'loading' | 'ready' | 'building' | 'unavailable' | 'error'; binding: string; result: LiteralFindings | null; message: string | null;
-  sourceContext: EvidenceContext | null; contextLoading: boolean; contextError: string | null;
-  source: SourceEvidence | null; sourceLoading: boolean; sourceError: string | null; retrySource?: () => void;
+  source: EvidenceContext | null; sourceLoading: boolean; sourceError: string | null; retrySource?: () => void;
 }
-const initial: LiteralsState = { status: 'idle', binding: '', result: null, message: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
+const initial: LiteralsState = { status: 'idle', binding: '', result: null, message: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
 export const literalsBinding = (baseline: FindingsScope | null, direction: FindingsDirection, conversation: string | null, category?: FindingsCategoryFilter | null) =>
   JSON.stringify([baseline?.account_ref, baseline?.profile_sha256, baseline?.requested_window, direction, conversation, category?.task ?? null, category?.category_id ?? null]);
 export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()) {
@@ -28,7 +27,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
   let reading = false;
   const abort = () => { reading = false; sequence += 1; controller?.abort(); controller = null; };
   const current = (id: number) => Boolean(selected && id === sequence);
-  function invalidate() { retry.reset(); abort(); store.setState({ result: null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
+  function invalidate() { retry.reset(); abort(); store.setState({ result: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   const retry = new ResultRead('findings');
   let stopRenewal: (() => void) | undefined;
   let resume: LiteralsRequest | null = null;
@@ -48,7 +47,7 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     selected = request;
     const accountId = account; abort(); reading = true; controller = new AbortController(); const signal = controller.signal; const id = sequence;
     if (prior && !snapshot) store.setState({ status: 'loading' });
-    else if (!retry.retrying) store.setState({ status: 'loading', result: prior && snapshot && prior.row_page.offset === rowOffset ? prior : null, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined, message: null });
+    else if (!retry.retrying) store.setState({ status: 'loading', result: prior && snapshot && prior.row_page.offset === rowOffset ? prior : null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined, message: null });
     try {
       const expected = await expectedAccountRef(accountId); if (!current(id)) return;
       if (expected !== request.baseline.account_ref) throw new LiteralsContractError();
@@ -126,32 +125,19 @@ export function createLiteralsStore(api: LiteralsClient = createLiteralsClient()
     if (!result || !finding) return;
     const row = result.row_page.items.find((v) => v.subject_id === finding.subject_id && v.category_id === finding.category_id);
     abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
-    store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
+    store.setState({ source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
     try {
-      const source = parseSourceEvidence(await api.evidence(reference, signal), reference);
+      const context = parseEvidenceContext(await api.evidence(reference, signal), reference);
+      const source = context.items[context.anchor_index];
       if (!current(id)) return;
       if (selected?.direction !== 'all' && selected?.direction !== source.direction) throw new Error('Direction changed');
       if (row && subjectKey(literalKey(Array.from(source.text).slice(reference.span!.start, reference.span!.end).join('')))
         !== subjectKey(row.literal_key)) throw new Error('Literal changed');
-      store.setState({ source, sourceLoading: false });
-    } catch (error) { if (current(id)) store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, ...quoteFailure(error, retried ? undefined : () => { if (current(id)) void openSource(reference, true); }) }); }
+      store.setState({ source: context, sourceLoading: false });
+    } catch (error) { if (current(id)) store.setState({ source: null, sourceLoading: false, ...quoteFailure(error, retried ? undefined : () => { if (current(id)) void openSource(reference, true); }) }); }
   }
-  async function showContext() {
-    const source = store.getState().source;
-    if (!source || !selected || store.getState().contextLoading) return;
-    if (!('report_publication' in source.reference) || source.reference.report_publication !== selected.baseline.publication_id) return;
-    const request = { reference: source.reference, ...reportPin(selected.baseline), before: 5, after: 5, include_reply: true };
-    abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
-    store.setState({ sourceContext: null, contextLoading: true, contextError: null });
-    try {
-      const result = parseEvidenceContext(await api.context(request, source, signal), request, source);
-      if (current(id) && store.getState().source === source) store.setState({ sourceContext: result, contextLoading: false });
-    } catch (error) {
-      if (current(id) && store.getState().source === source) store.setState({ contextLoading: false, ...contextFailure(error) });
-    }
-  }
-  function closeSource() { if (!reading) abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
+  function closeSource() { if (!reading) abort(); store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   function dispose() { stopRenewal?.(); stopRenewal = undefined; resume = null; invalidate(); selected = null; account = null; contextKey = ''; snapshot = null; activated = false; store.setState({ ...initial }); }
-  return { ...store, actions: { setContext, load, pageRows, pageEvidence, selectValue, openSource, showContext, closeSource, invalidate, dispose } };
+  return { ...store, actions: { setContext, load, pageRows, pageEvidence, selectValue, openSource, closeSource, invalidate, dispose } };
 }
 export type LiteralsStore = ReturnType<typeof createLiteralsStore>;

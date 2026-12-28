@@ -350,7 +350,7 @@ async def build_analytics_update(
         raise
 
 
-async def _run_question_read(policy, value, *, evidence=False, findings=False, context=False):
+async def _run_question_read(policy, value, *, findings=False, context=False):
     """Cancel abandoned reads and wake report maintenance when its inputs are behind."""
     from functools import partial
     from threading import Event
@@ -362,7 +362,7 @@ async def _run_question_read(policy, value, *, evidence=False, findings=False, c
     runtime = analytics_runtime()
     resources = runtime.questions
     operation = (resources.evidence_context if context else
-                 resources.findings if findings else resources.resolve if evidence else resources.execute)
+                 resources.findings if findings else resources.execute)
     cancelled = Event()
     try:
         return await anyio.to_thread.run_sync(
@@ -382,10 +382,6 @@ async def answer_question(policy, plan):
 
 async def fetch_findings(policy, request):
     return await _run_question_read(policy,request,findings=True)
-
-
-async def resolve_question_evidence(policy, reference):
-    return await _run_question_read(policy, reference, evidence=True)
 
 
 async def resolve_evidence_context(policy, request):

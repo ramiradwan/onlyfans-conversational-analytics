@@ -6,9 +6,9 @@ import { createFindingsClient, FindingsClientError, type FindingsClient } from '
 import { FindingsContractError } from '../analytics/findingsContract';
 import { findingsSnapshot, type FindingsCategoryFilter, type FindingsDirection, type FindingsRequest, type FindingsResponse } from '../analytics/findingsContract';
 import { MESSAGES_PER_PAGE } from '../analytics/findingsCopy';
-import { reportPin, type FindingsScope } from '../analytics/findingsPublication';
-import { evidenceKey, expectedAccountRef, parseEvidenceContext, parseSourceEvidence, type EvidenceContext, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
-import { contextFailure, quoteFailure } from '../services/questionApi';
+import type { FindingsScope } from '../analytics/findingsPublication';
+import { evidenceKey, expectedAccountRef, parseEvidenceContext, type QuestionEvidence, type EvidenceContext } from '../analytics/questionContract';
+import { quoteFailure } from '../services/questionApi';
 import { onResultsRemoved, readiness, resultVersion } from '../services/startupReadiness';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'readModelState'>;
@@ -24,15 +24,14 @@ export interface FindingsState {
   retrying: boolean;
   established: boolean;
   firstInsight: boolean;
-  sourceContext: EvidenceContext | null; contextLoading: boolean; contextError: string | null;
-  source: SourceEvidence | null;
+  source: EvidenceContext | null;
   sourceLoading: boolean;
   sourceError: string | null; retrySource?: () => void;
 }
 const initial: FindingsState = { status: 'unavailable', binding: '', result: null, retained: null, failedDirection: null, replacing: false,
   message: 'Text analysis is unavailable until a matching saved analysis is ready.',
   retrying: false, established: false, firstInsight: false,
-  sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
+  source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
 export const findingsBinding = (baseline: FindingsScope | null, direction: FindingsDirection,
   category: FindingsCategoryFilter | null = null) => JSON.stringify([baseline, direction, category?.task ?? null, category?.category_id ?? null]);
 
@@ -82,7 +81,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
   const abort = () => { sequence += 1; queued = null; controller?.abort(); controller = null; };
   const begin = () => { abort(); controller = new AbortController(); return { id: sequence, signal: controller.signal }; };
   const current = (id: number) => Boolean(selected && id === sequence);
-  function invalidate() { endRetries(); abort(); store.setState({ result: null, retained: null, replacing: false, firstInsight: false, sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
+  function invalidate() { endRetries(); abort(); store.setState({ result: null, retained: null, replacing: false, firstInsight: false, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   let stopRenewal: (() => void) | undefined;
   let resumeOffset: number | null = null;
   const retry = new ResultRead('findings');
@@ -272,34 +271,20 @@ export function createFindingsStore(api?: FindingsClient, options: {
     const result = store.getState().result;
     if (!result?.evidence_page.items.some((item) => evidenceKey(item.reference) === evidenceKey(reference))) return;
     const run = begin();
-    store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
+    store.setState({ source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
     try {
-      const source = parseSourceEvidence(await client.evidence(reference, run.signal), reference);
+      const context = parseEvidenceContext(await client.evidence(reference, run.signal), reference);
+      const source = context.items[context.anchor_index];
       if (selected?.direction !== 'all' && selected?.direction !== source.direction) throw new Error('Direction changed');
-      if (current(run.id)) store.setState({ source, sourceLoading: false });
+      if (current(run.id)) store.setState({ source: context, sourceLoading: false });
     } catch (error) {
-      if (current(run.id)) store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false,
-        ...quoteFailure(error, retried ? undefined : () => { if (current(run.id)) void openSource(reference, true); },
-          'We couldn’t open this message. It may have changed or been removed.') });
+      if (current(run.id)) store.setState({ source: null, sourceLoading: false,
+        ...quoteFailure(error, retried ? undefined : () => { if (current(run.id)) void openSource(reference, true); }) });
     }
   }
-  async function showContext() {
-    const source = store.getState().source;
-    if (!source || !selected || store.getState().contextLoading) return;
-    if (!('report_publication' in source.reference) || source.reference.report_publication !== selected.baseline.publication_id) return;
-    const request = { reference: source.reference, ...reportPin(selected.baseline), before: 5, after: 5, include_reply: true };
-    abort(); controller = new AbortController(); const signal = controller.signal; const id = sequence;
-    store.setState({ sourceContext: null, contextLoading: true, contextError: null });
-    try {
-      const result = parseEvidenceContext(await client.context(request, source, signal), request, source);
-      if (current(id) && store.getState().source === source) store.setState({ sourceContext: result, contextLoading: false });
-    } catch (error) {
-      if (current(id) && store.getState().source === source) store.setState({ contextLoading: false, ...contextFailure(error) });
-    }
-  }
-  function closeSource() { if (!reading) abort(); store.setState({ sourceContext: null, contextLoading: false, contextError: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
+  function closeSource() { if (!reading) abort(); store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
   function reload() { navigationPin = null; plain = false; snapshot = null; return read(); }
   function dispose() { stopRenewal?.(); stopRenewal = undefined; resumeOffset = null; invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
-  return { ...store, view, actions: { setContext, read, retryPage, reload, invalidate, openSource, showContext, closeSource, dispose } };
+  return { ...store, view, actions: { setContext, read, retryPage, reload, invalidate, openSource, closeSource, dispose } };
 }
 export type FindingsStore = ReturnType<typeof createFindingsStore>;

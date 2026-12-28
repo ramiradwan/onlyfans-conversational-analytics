@@ -13,7 +13,7 @@ from app.analytics.evidence import EvidenceResolver
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
 from app.analytics.query_reader import RowQuestionReader
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
-from app.models.question_evidence import ReportEvidenceReference, utc_instant
+from app.models.question_evidence import utc_instant
 from app.security.runtime_policy import authorized_account
 
 
@@ -111,16 +111,6 @@ class QuestionResources:
              RegisteredQuestion("participant_activity_decline.v1", "two-weeks.utc.v1", participant_activity_decline)],
             cursor_secret=self.secret, clock=lambda: self.clock())
         return service.execute(policy, plan, cancellation_check=lambda: self._cancelled(account, cancellation_check))
-
-    def resolve(self, policy, reference, *, cancellation_check=None):
-        with self._read_slot():
-            account = self._remember(policy)
-            def cancelled():
-                return self._cancelled(account, cancellation_check)
-            if isinstance(reference, ReportEvidenceReference) or (isinstance(reference, dict) and 'report_publication' in reference):
-                from app.analytics.nlp_report_read import resolve_report
-                return resolve_report(self, policy, reference, cancellation_check=cancelled)
-            return self.evidence.resolve(policy, reference, cancellation_check=cancelled)
 
     def _cancelled(self, account, external):
         with self._lock:

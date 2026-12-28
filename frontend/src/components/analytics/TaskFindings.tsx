@@ -14,7 +14,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncEx
 import { useStore } from 'zustand';
 
 import { LiteralFindings } from './LiteralFindings';
-import { MentionEvidenceDialog } from './MentionEvidenceDialog';
+import { MessageCard } from './MessageCard';
 import type { FindingsCategoryFilter, FindingsDirection, FindingsResponse, FindingsTask } from '../../analytics/findingsContract';
 import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countBasis, countingLine, countLines, dateLine, from, groupSentence, headline,
   labels, messagesSentence, messageTitle, nameOf, notFound, notFoundTitle, openMessage, pageRange, percentLabel,
@@ -630,6 +630,6 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
           conversation={null} category={category?.filter} controller={literalsController} transport={transport} />}
       </Stack>
     </Covered></Stack></Covered>
-    <MentionEvidenceDialog {...dialog} />
+    <MessageCard {...dialog} />
   </Box>;
 }

@@ -225,7 +225,7 @@ async def test_frozen_scope_retirement_survives_restore_and_original_intent_repl
                 for summary in saved.summaries:
                     for evidence in summary.evidence:
                         resolved = service.read_saved_evidence(x.http_policy(), contribution, evidence.reference)
-                        assert resolved.text == 'Thanks pricing' and resolved.location.message_id == 'm-0-0'
+                        assert resolved.anchor.text == 'Thanks pricing' and resolved.location.message_id == 'm-0-0'
                         assert evidence.source.source_version == evidence.reference.source_version_digest.removeprefix('sha256:')
                 assert saved.profile_sha256 == x.profile.identity_digest()
                 assert saved.job_id == job and saved.contribution_id == contribution
@@ -278,7 +278,7 @@ async def test_frozen_scope_retirement_survives_restore_and_original_intent_repl
             assert canonical_bytes(service.read_saved_view(x.http_policy(), contribution).output) == frame
             for summary in saved.summaries:
                 for evidence in summary.evidence:
-                    assert service.read_saved_evidence(x.http_policy(), contribution, evidence.reference).text == 'Thanks pricing'
+                    assert service.read_saved_evidence(x.http_policy(), contribution, evidence.reference).anchor.text == 'Thanks pricing'
 
         retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
         operation_id = None

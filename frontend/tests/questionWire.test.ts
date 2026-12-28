@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 
-import { parseQuestionResult, parseSourceEvidence, questionPlan } from '../src/analytics/questionContract';
+import { parseQuestionResult, parseEvidenceContext, questionPlan } from '../src/analytics/questionContract';
 import wire from './fixtures/question-wire.json';
 import { answer, NOW, plan } from './questionFixture';
 
@@ -9,7 +9,7 @@ it('accepts source-linked responses from the authenticated SQLite endpoint fixtu
   const request = questionPlan.parse(wire.request);
   const result = parseQuestionResult(wire.result, request);
   expect(result.page.rows).toHaveLength(2);
-  const source = parseSourceEvidence(wire.source, result.page.rows[0].evidence[0]);
+  const source = parseEvidenceContext(wire.source, result.page.rows[0].evidence[0]);
   expect(source.reference.source_revision).toBe(result.question.snapshot.source_revision);
   expect(source.location.conversation_id).toBeTruthy();
 });

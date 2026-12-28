@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from app.analytics import evidence_context
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.evidence import EvidenceResolver, EvidenceUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation, EvidenceMessage
@@ -21,6 +22,8 @@ from app.persistence.factory import create_canonical_repositories
 from app.security.runtime_policy import (
     AuthContext, AuthorizationEpoch, RuntimeAuthorizationDenied, RuntimePolicy,
 )
+
+from tests.evidence_cards import read_card
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -154,6 +157,14 @@ def budget():
     return QuestionBudget(QuestionLimits(wall_clock_ms=30_000))
 
 
+def registered_card(resolver, who, reference, **options):
+    from app.analytics.query_runtime import QuestionResources
+
+    resources = QuestionResources(resolver._source, None, clock=resolver._clock)
+    resources.evidence = resolver
+    return read_card(resources, who, reference, **options)
+
+
 def prepared(stored, *, location=LOCATION, span=None, **kwargs):
     source = HistoryAnalyticsSource(stored.history)
     record = source.read_evidence_message(ACCOUNT, location, budget())
@@ -166,11 +177,11 @@ def prepared(stored, *, location=LOCATION, span=None, **kwargs):
 
 def test_source_resolution_returns_exact_message_and_browser_span(stored):
     resolver, ref, _ = prepared(stored, span=SourceSpan(start=1, end=2))
-    result = resolver.resolve(policy(), ref)
-    assert result.text == TEXT
+    result = registered_card(resolver, policy(), ref)
+    assert result.anchor.text == TEXT
     assert result.location == LOCATION
     assert result.reference == ref and result.checked_at == NOW
-    assert result.browser_span == SourceSpan(start=1, end=3)
+    assert result.anchor.browser_span == SourceSpan(start=1, end=3)
     assert TEXT not in repr(result)
     assert TEXT not in repr(resolver._entries)
     assert "synthetic-m1" not in repr(result)
@@ -209,8 +220,8 @@ def test_differing_text_preserves_saved_quote_and_marks_fresh_resolution(deliver
     assert current.reference().source_version_digest == saved.source_version_digest
     resolver = EvidenceResolver(source, clock=lambda: NOW)
     resolver.bind(policy(ACCOUNT_ID), saved, location, valid_until=NOW + timedelta(days=1))
-    quote = resolver.resolve(policy(ACCOUNT_ID), saved)
-    assert quote.reference == saved and quote.text == first["text"] and quote.stored_version_kept
+    quote = registered_card(resolver, policy(ACCOUNT_ID), saved)
+    assert quote.reference == saved and quote.anchor.text == first["text"] and quote.anchor.stored_version_kept
 
 
 @pytest.mark.parametrize("column,value", [
@@ -228,7 +239,7 @@ def test_changed_source_never_displays_replacement_text(stored_after_init, colum
         db.execute(f"UPDATE account_messages SET {column}=? WHERE creator_account_id=? AND message_id=?",
                    (value, ACCOUNT, LOCATION.message_id))
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
     assert not resolver._entries
 
 
@@ -243,7 +254,7 @@ def test_deletion_barrier_refuses_a_source_even_when_rows_remain(stored_after_in
         db.execute("INSERT INTO deletion_barriers VALUES (?,?,?,?,?,?)",
                    (ACCOUNT, scope, key, 1, NOW.isoformat(), "synthetic-test"))
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
     assert not resolver._entries
 
 
@@ -266,7 +277,7 @@ def test_deleted_or_revised_canonical_state_invalidates_evidence(stored_after_in
                        (ACCOUNT, kind, LOCATION.message_id if kind == "message" else LOCATION.conversation_id,
                         LOCATION.conversation_id, 1, 2, "synthetic-delete", NOW.isoformat()))
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
 
 
 @pytest.mark.parametrize("fault", ["account", "conversation", "message", "digest", "revision", "time", "span", "raw_text"])
@@ -283,23 +294,23 @@ def test_forged_reference_does_not_reach_storage(stored_after_init, fault, monke
         "span": {"span": {"start": 0, "end": 1}},
         "raw_text": {"text": "synthetic injected text"},
     }
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         pytest.fail("forged reference reached canonical storage")
-    monkeypatch.setattr(source, "read_evidence_message", forbidden)
+    monkeypatch.setattr(evidence_context, "neighbors", forbidden)
     altered = ref.model_dump(mode="json") | changes[fault]
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), altered)
+        registered_card(resolver, policy(), altered)
 
 
 def test_account_switch_and_unauthenticated_request_return_no_text(stored, monkeypatch):
     resolver, ref, source = prepared(stored)
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         pytest.fail("unauthorized reference reached storage")
-    monkeypatch.setattr(source, "read_evidence_message", forbidden)
+    monkeypatch.setattr(evidence_context, "neighbors", forbidden)
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(OTHER), ref)
+        registered_card(resolver, policy(OTHER), ref)
     with pytest.raises(RuntimeAuthorizationDenied):
-        resolver.resolve(RuntimePolicy(None, AuthorizationEpoch(1)), ref)
+        registered_card(resolver, RuntimePolicy(None, AuthorizationEpoch(1)), ref)
 
 
 def test_same_native_ids_are_isolated_by_account(stored):
@@ -310,8 +321,8 @@ def test_same_native_ids_are_isolated_by_account(stored):
     resolver.bind(policy(OTHER), other, LOCATION, valid_until=NOW + timedelta(days=1))
     resolver.clear_account(policy())
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
-    assert resolver.resolve(policy(OTHER), other).reference == other
+        registered_card(resolver, policy(), ref)
+    assert registered_card(resolver, policy(OTHER), other).reference == other
 
 
 @pytest.mark.parametrize("days", [90, 91])
@@ -332,15 +343,15 @@ def test_input_expiry_and_locator_lifetime_are_not_renewed_by_reads(stored):
     clock = [NOW]
     resolver, ref, _ = prepared(stored, clock=lambda: clock[0])
     clock[0] += timedelta(minutes=14)
-    assert resolver.resolve(policy(), ref).text == TEXT
+    assert registered_card(resolver, policy(), ref).anchor.text == TEXT
     clock[0] += timedelta(minutes=1)
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
     assert not resolver._entries
     resolver.bind(policy(), ref, LOCATION, valid_until=clock[0] + timedelta(seconds=1))
     clock[0] += timedelta(seconds=1)
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
 
 
 def test_expiry_without_reads_has_an_explicit_maintenance_hook(stored):
@@ -356,11 +367,11 @@ def test_monotonic_deadline_and_clock_rollback_fail_closed(stored):
     resolver, ref, _ = prepared(stored, clock=lambda: clock[0], monotonic=lambda: tick[0])
     tick[0] += 900
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
     resolver.bind(policy(), ref, LOCATION, valid_until=NOW + timedelta(days=1))
     clock[0] -= timedelta(seconds=1)
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
 
 
 def test_eviction_and_restart_require_reissuing_query_references(stored):
@@ -370,10 +381,10 @@ def test_eviction_and_restart_require_reissuing_query_references(stored):
     resolver.bind(policy(), second, second_location, valid_until=NOW + timedelta(days=1))
     assert len(resolver._entries) == 1
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), first)
-    assert resolver.resolve(policy(), second).location == second_location
+        registered_card(resolver, policy(), first)
+    assert registered_card(resolver, policy(), second).location == second_location
     with pytest.raises(EvidenceUnavailable):
-        EvidenceResolver(source, clock=lambda: NOW).resolve(policy(), second)
+        registered_card(EvidenceResolver(source, clock=lambda: NOW), policy(), second)
 
 
 @pytest.mark.parametrize("fault", ["edit", "delete", "revision", "clear", "expiry"])
@@ -381,11 +392,11 @@ def test_changes_during_resolution_suppress_the_response(stored_after_init, faul
     stored = stored_after_init
     clock = [NOW]
     resolver, ref, source = prepared(stored, clock=lambda: clock[0], monotonic=lambda: 0.0)
-    read = source.read_evidence_message
+    read = evidence_context.neighbors
     calls = []
-    def changes(account, location, limit):
+    def changes(*args, **kwargs):
         calls.append(1)
-        result = read(account, location, limit)
+        result = read(*args, **kwargs)
         if len(calls) == 1:
             if fault == "clear":
                 resolver.clear_account(policy())
@@ -400,27 +411,27 @@ def test_changes_during_resolution_suppress_the_response(stored_after_init, faul
                     else:
                         db.execute("UPDATE account_heads SET canonical_revision=8 WHERE creator_account_id=?", (ACCOUNT,))
         return result
-    monkeypatch.setattr(source, "read_evidence_message", changes)
+    monkeypatch.setattr(evidence_context, "neighbors", changes)
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
 
 
 def test_cancelled_resolution_does_not_read_storage(stored, monkeypatch):
     resolver, ref, source = prepared(stored)
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         pytest.fail("cancelled resolution reached storage")
-    monkeypatch.setattr(source, "read_evidence_message", forbidden)
+    monkeypatch.setattr(evidence_context, "neighbors", forbidden)
     with pytest.raises(QuestionCancelled):
-        resolver.resolve(policy(), ref, cancellation_check=lambda: True)
+        registered_card(resolver, policy(), ref, cancellation_check=lambda: True)
 
 
 def test_adapter_exception_does_not_disclose_content(stored, monkeypatch):
-    def fails(*args):
+    def fails(*args, **kwargs):
         raise RuntimeError("synthetic-secret-error-payload")
     resolver, ref, source = prepared(stored)
-    monkeypatch.setattr(source, "read_evidence_message", fails)
+    monkeypatch.setattr(evidence_context, "neighbors", fails)
     with pytest.raises(EvidenceUnavailable) as error:
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
     assert "synthetic-secret-error-payload" not in str(error.value)
     assert error.value.__suppress_context__
     assert not resolver._entries
@@ -453,7 +464,7 @@ def test_large_message_returns_unavailable_without_changing_canonical_text(store
     with stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET text=? WHERE creator_account_id=?", ("x" * 65_537, ACCOUNT))
     with pytest.raises(EvidenceUnavailable):
-        resolver.resolve(policy(), ref)
+        registered_card(resolver, policy(), ref)
     with stored.database.read() as db:
         assert db.execute("SELECT length(text) FROM account_messages WHERE creator_account_id=? LIMIT 1", (ACCOUNT,)).fetchone()[0] == 65_537
 
@@ -480,6 +491,10 @@ def test_resolver_uses_two_indexed_live_reads_not_account_materialization(stored
     timeouts, observations, plans, progress_handlers = [], [], [], []
 
     class CheckedConnection:
+        @property
+        def in_transaction(self):
+            return self.connection.in_transaction
+
         def __init__(self, connection):
             self.connection = connection
 
@@ -506,23 +521,24 @@ def test_resolver_uses_two_indexed_live_reads_not_account_materialization(stored
             yield CheckedConnection(connection)
         tick += 0.25
 
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         pytest.fail("evidence lookup materialized canonical account")
 
+    owns = stored.database.owns_connection
+    monkeypatch.setattr(stored.database, "owns_connection", lambda db: owns(db.connection))
     monkeypatch.setattr(stored.database, "read_snapshot", checked_read)
     monkeypatch.setattr(source, "account_read_model", forbidden)
-    assert resolver.resolve(policy(), ref).text == TEXT
+    assert registered_card(resolver, policy(), ref).anchor.text == TEXT
     if check_store:
-        assert observations == ["store", "message", "message", "store"]
-        assert timeouts == [5000, 4750, 4500, 4250]
+        assert observations == ["store", "message", "store", "message"]
     else:
         assert observations == ["message", "message"]
-        assert timeouts == [5000, 4750]
+    assert timeouts == [5000, 4750]
     assert len(plans) == 2
     for steps in plans:
         assert any("SEARCH m USING INDEX" in step for step in steps)
         assert not any("SCAN m" in step for step in steps)
-    assert progress_handlers == [(True, 100), (False, 0)] * len(observations)
+    assert progress_handlers == [(True, 100), (False, 0)] * len(timeouts)
 
 
 @pytest.mark.parametrize("fault", ["limit", "cancel"])
@@ -640,8 +656,8 @@ def test_sparse_attachment_text_can_be_resolved_without_a_model(stored):
     with stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET text='' WHERE creator_account_id=?", (ACCOUNT,))
     resolver, ref, _ = prepared(stored)
-    result = resolver.resolve(policy(), ref)
-    assert result.text == "" and result.browser_span is None
+    result = registered_card(resolver, policy(), ref)
+    assert result.anchor.text == "" and result.anchor.browser_span is None
 
 
 
@@ -674,16 +690,16 @@ def test_embedded_null_does_not_bypass_source_byte_limit(stored, monkeypatch):
 def test_resolution_time_budget(stored, monkeypatch, elapsed_seconds, expires):
     tick = [0.0]
     resolver, reference, source = prepared(stored, monotonic=lambda: tick[0])
-    read = source.read_evidence_message
+    read = evidence_context.neighbors
 
-    def delayed(account, location, budget):
-        result = read(account, location, budget)
+    def delayed(*args, **kwargs):
+        result = read(*args, **kwargs)
         tick[0] = elapsed_seconds
         return result
 
-    monkeypatch.setattr(source, "read_evidence_message", delayed)
+    monkeypatch.setattr(evidence_context, "neighbors", delayed)
     if expires:
         with pytest.raises(QuestionLimitExceeded):
-            resolver.resolve(policy(), reference)
+            registered_card(resolver, policy(), reference)
     else:
-        assert resolver.resolve(policy(), reference).reference == reference
+        assert registered_card(resolver, policy(), reference).reference == reference

@@ -115,7 +115,7 @@ function observe(page) {
     const url = new URL(request.url());
     if (url.origin === BRAIN_ORIGIN && request.method() === 'POST'
       && url.pathname.startsWith('/api/v1/insights/questions')
-      && !['/api/v1/insights/questions/evidence', '/api/v1/insights/questions/evidence/context'].includes(url.pathname)) errors.push('question_warmup');
+      && url.pathname !== '/api/v1/insights/questions/evidence/context') errors.push('question_warmup');
     if (url.origin !== BRAIN_ORIGIN || request.method() !== 'POST' || !url.pathname.startsWith('/api/v1/nlp/')) return;
     try { requests.push({ sequence: sequence++, path: url.pathname, body: request.postDataJSON(), csrf: Boolean(request.headers()['x-csrf-token']) }); }
     catch { errors.push('request_body'); }
@@ -195,7 +195,7 @@ export async function dropNextReply(page, pathname) {
 // isolated Brain and deliver its unmodified response back to the browser.
 export async function observeSavedRead(page, pathname, action, accept = () => true) {
   check(['/api/v1/insights/findings', '/api/v1/insights/findings/literals',
-    '/api/v1/insights/questions/evidence', '/api/v1/insights/questions/evidence/context'].includes(pathname), 'saved_read_path');
+    '/api/v1/insights/questions/evidence/context'].includes(pathname), 'saved_read_path');
   const matches = (url) => url.origin === BRAIN_ORIGIN && url.pathname === pathname;
   let resolve, reject, entered = false;
   const received = new Promise((done, fail) => { resolve = done; reject = fail; });
@@ -387,6 +387,24 @@ export async function assertSummary(page, envelope, scenario) {
     }
   }
 }
+export async function openMessageCard(page, reference) {
+  const dialog = page.getByRole('dialog', { name: 'Fan synthetic-fan', exact: true });
+  await expect(page.locator('[data-journey-state="findings.source"]').filter({ has: dialog })).toBeVisible();
+  const anchor = dialog.locator('[aria-current=true]');
+  await expect(anchor).toHaveAttribute('data-message-id', reference.message_ref);
+  await expect(anchor).toBeInViewport();
+  const text = anchor.locator('[role=article] > p');
+  const words = await text.textContent();
+  const message = fixture.messages.find((entry) => entry.text === words);
+  check(Boolean(message), 'source_message');
+  await expect(text).toHaveText(message.text);
+  await expect(anchor.getByRole('article', { name: message.direction === 'inbound' ? 'Inbound message' : 'Outbound message' })).toBeVisible();
+  await expect(anchor.locator('time')).toHaveAttribute('datetime', reference.sent_at);
+  const target = new URLSearchParams({ conversation: message.conversation_id, message: message.message_id });
+  await expect(dialog.getByRole('link', { name: 'Open chat', exact: true })).toHaveAttribute('href', '/inbox?' + target);
+  return { dialog, message, text };
+}
+
 export async function assertOccurrences(page, envelope) {
   const item = envelope.output.summaries.find((row) => row.kind === 'mention_category');
   check(item?.evidence.length === 4, 'occurrence_count');
@@ -400,22 +418,15 @@ export async function assertOccurrences(page, envelope) {
       region.getByRole('button', { name: new RegExp(`^Open quote ${index + 1} ·`) }).click(),
     ]);
     check(sameMeaning(request.postDataJSON(), evidence.reference) && Boolean(request.headers()['x-csrf-token']), 'shown_evidence_request');
-    const dialog = page.getByRole('dialog', { name: 'Saved message', exact: true });
-    await expect(page.locator('[data-journey-state="findings.source"]').filter({ has: dialog })).toBeVisible();
-    await expect(dialog.locator('blockquote')).toBeVisible();
-    const text = await dialog.locator('blockquote').textContent();
-    const message = fixture.messages.find((entry) => entry.text === text);
-    check(Boolean(message), 'source_message');
+    const { dialog, message, text } = await openMessageCard(page, evidence.reference);
     const expected = message.mentions.find((span) => span.start === evidence.reference.span.start && span.end === evidence.reference.span.end);
     check(Boolean(expected), 'occurrence_span');
     const key = `${message.message_id}:${expected.start}:${expected.end}`;
     check(!seen.has(key), 'duplicate_occurrence'); seen.add(key);
-    await expect(dialog.locator('blockquote')).toHaveText(message.text);
-    await expect(dialog.locator('mark')).toHaveText(expected.text);
-    const exact = await dialog.locator('mark').evaluate((mark) => ({ before: mark.previousSibling?.textContent ?? '', after: mark.nextSibling?.textContent ?? '' }));
+    await expect(text.locator('mark')).toHaveText(expected.text);
+    const exact = await text.locator('mark').evaluate((mark) => ({ before: mark.previousSibling?.textContent ?? '', after: mark.nextSibling?.textContent ?? '' }));
     const points = Array.from(message.text);
     check(exact.before === points.slice(0, expected.start).join('') && exact.after === points.slice(expected.end).join(''), 'unicode_highlight');
-    await expect(dialog.getByText(new RegExp(`^${message.direction === 'inbound' ? 'Received' : 'Sent'} ·`))).toBeVisible();
     await dialog.getByRole('button', { name: 'Close', exact: true }).click(); await expect(dialog).toHaveCount(0);
   }
   check(seen.size === fixture.messages.reduce((total, message) => total + message.mentions.length, 0), 'occurrence_inventory');

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
-from app.analytics.evidence_contracts import EvidenceContextRequest, ResolvedEvidence, ResolvedEvidenceContext
-from app.analytics.query_contracts import QuestionEvidence, QuestionPlan, QuestionResult
+from app.analytics.evidence_contracts import EvidenceContextRequest, ResolvedEvidenceContext
+from app.analytics.query_contracts import QuestionPlan, QuestionResult
 from app.api.security import verify_csrf_token, verify_same_origin
 
 
@@ -36,9 +37,9 @@ from app.models.insights import (
 )
 from app.services import insights_service
 from app.models.nlp_literals import LITERAL_OFFSET_CEILING, LiteralFindingsRequest, LiteralFindingsResponse
-from app.models.question_evidence import ReportEvidenceReference, SourceId
+from app.models.question_evidence import SourceId
 from app.models.recurring_mentions import (
-    ConversationSubjectsReport, ConversationSubjectsRequest, RecurringMentionsReport, RecurringMentionsRequest,
+    REPORT_PAGE_LIMIT, ConversationSubjectsReport, ConversationSubjectsRequest, RecurringMentionsExport, RecurringMentionsReport, RecurringMentionsRequest,
 )
 from app.models.nlp_observations import ObservationLinksRequest, ObservationLinksResponse
 
@@ -213,10 +214,12 @@ async def get_literal_findings(request: Request, response: Response,
 
 async def recurring_mentions(request: Request, response: Response,
         request_version: str = Query(...), expected_publication_id: str = Query(...),
+        view: Literal['report', 'export'] = Query('report'),
+        speaker_ref: str | None = Query(None, pattern=r'^p1:[0-9a-f]{64}$'),
         subject_id: int | None = Query(None, ge=1, le=9_007_199_254_740_991),
         expected_normalization_sha256: str | None = Query(None, pattern=r'^sha256:[0-9a-f]{64}$'),
-        row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(50, ge=1, le=100),
-        evidence_cursor: str | None = Query(None, max_length=512), evidence_limit: int = Query(50, ge=1, le=100),
+        row_cursor: str | None = Query(None, max_length=512), row_limit: int = Query(REPORT_PAGE_LIMIT, ge=1, le=100),
+        evidence_cursor: str | None = Query(None, max_length=512), evidence_limit: int = Query(REPORT_PAGE_LIMIT, ge=1, le=100),
         policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
     account_bound_to_session(policy, None)
     headers = {'Cache-Control': 'no-store'}
@@ -225,7 +228,7 @@ async def recurring_mentions(request: Request, response: Response,
         params = request.query_params
         if any(key not in RecurringMentionsRequest.model_fields or len(params.getlist(key)) != 1 for key in params):
             raise ValueError('invalid_report_parameters')
-        plan = RecurringMentionsRequest(request_version=request_version,
+        plan = RecurringMentionsRequest(request_version=request_version, view=view, speaker_ref=speaker_ref,
             expected_publication_id=expected_publication_id, subject_id=subject_id,
             expected_normalization_sha256=expected_normalization_sha256, row_cursor=row_cursor, row_limit=row_limit,
             evidence_cursor=evidence_cursor, evidence_limit=evidence_limit)
@@ -310,7 +313,7 @@ router.add_api_route('/findings/publication', findings_publication, methods=['GE
 
 
 router.add_api_route('/findings/recurring-mentions', recurring_mentions, methods=['GET'],
-                     response_model=RecurringMentionsReport, operation_id='fetchRecurringMentions',
+                     response_model=RecurringMentionsReport | RecurringMentionsExport, operation_id='fetchRecurringMentions',
                      responses=PROTECTED_ERROR_RESPONSES, route_class_override=_ProtectedFindingsReadRoute)
 
 
@@ -462,24 +465,6 @@ async def answer_question(request: Request, response: Response,
         return await insights_service.answer_question(policy, await _question_body(request))
     except (AnalyticsError, HTTPException) as error:
         raise _question_failure(error) from None
-
-
-async def resolve_evidence(request: Request, response: Response,
-                           policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        verify_same_origin(request)
-        verify_csrf_token(policy, request.headers.get("x-csrf-token"))
-        _question_parameters(request)
-        return await insights_service.resolve_question_evidence(policy, await _question_body(request))
-    except (AnalyticsError, HTTPException) as error:
-        raise _question_failure(error) from None
-
-
-router.add_api_route("/questions/evidence", resolve_evidence, methods=["POST"], response_model=ResolvedEvidence,
-                     operation_id="resolveAnalyticsEvidence", responses=PROTECTED_ERROR_RESPONSES,
-                     openapi_extra=_question_schema(QuestionEvidence | ReportEvidenceReference),
-                     route_class_override=_ProtectedFindingsReadRoute)
 
 
 async def resolve_evidence_context(request: Request, response: Response,

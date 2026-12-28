@@ -12,7 +12,6 @@ import { TaskFindings } from '../components/analytics/TaskFindings';
 import { TextAnalysisPreviews } from '../components/analytics/TextAnalysisPreviews';
 import { ModelDownloadControls } from '../components/NlpDependencyControls';
 import { TextAnalysisExecutionControls } from '../components/TextAnalysisExecutionControls';
-import { VisuallyHidden } from '../components/ui';
 import { StartupState } from '../components/ui/StateCard';
 import { useFindingsScope, useRecurringAccess } from '../hooks/useRecurringReport';
 import { useReportReset, useStartupMessage, useStartupState } from '../hooks/useStartupMessage';
@@ -52,17 +51,12 @@ function RecurringWorkspace({ account, scope, client, access, checkAccess, selec
     return () => clearTimeout(timer);
   }, [show]);
   const [enrollment, setEnrollment] = useState(0);
-  const introduction = <header><VisuallyHidden as="h2">Recurring mentions</VisuallyHidden>
-    <Typography variant="body2" color="text.secondary">Exact phrases that two or more fans used in messages to you.</Typography></header>;
   // Status lines set their content visible, which shows through a hidden parent.
   return (
     <Stack spacing={2} sx={shown || opening ? undefined : { visibility: 'hidden', '& [data-region-content]': { visibility: 'hidden' } }}>
-      {access.can_process ? <Stack spacing={2} sx={{ maxWidth: 840, alignSelf: 'center',
-        width: 'calc(100% + var(--recurring-report-gutter, 0px) + var(--recurring-report-gutter, 0px))' }}>
-        {introduction}
+      {access.can_process &&
         <PaidRecurringReport account={account} scope={scope} profile={access.profile_sha256}
-          client={client} files={files} uncertain={uncertain} checkAccess={checkAccess} onReady={show} wake={enrollment} />
-      </Stack> : introduction}
+          client={client} files={files} uncertain={uncertain} checkAccess={checkAccess} onReady={show} wake={enrollment} />}
       <AfterAnalyticsOpen fallback={!access.can_process && opening && <StartupState message={opening} />}>
         {!access.can_process && <RecurringMentionsReport account={account} baseline={baseline} client={client} selection={selection} onRefreshBaseline={analyticsStoreActions.refreshFindings} />}
         {uncertain ? <CheckingAccess /> : <>
@@ -102,7 +96,6 @@ export default function AnalyticsView() {
       recurringMentions={pending || !access && uncertain ? <CheckingAccess pending={pending} /> : access && account && <RecurringWorkspace key={JSON.stringify([scope, access.profile_sha256])}
         account={account} scope={scope} client={client} access={access} checkAccess={checkAccess}
         selection={selection} baseline={baseline} uncertain={uncertain} notifyAccess={notifyAccess} />}
-      wideRecurringReport={access?.can_process === true}
       state={state}
       dateRange={dateRange}
       diskFull={diskFull}

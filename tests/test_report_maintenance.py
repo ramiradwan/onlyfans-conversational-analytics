@@ -2602,8 +2602,10 @@ def test_subject_keyset_pages_have_bounded_steps_at_scale(tmp_path):
 
 def _check_subject_keyset_steps(tmp_path, sizes):
     from app.analytics.database import ProjectionsDatabase
-    from app.analytics.nlp_report_read import _read_pages
+    from app.analytics.nlp_report_read import _ranked_subject, _read_pages
+    from app.analytics.recurring_mentions import _fan_page
 
+    grouped = {}
     steps = {}
     for size in sizes:
         database = ProjectionsDatabase(tmp_path / f'subjects-{size}.sqlite3')
@@ -2633,6 +2635,20 @@ def _check_subject_keyset_steps(tmp_path, sizes):
                     finally:
                         db.set_progress_handler(None, 0)
 
+            subject = _ranked_subject(db, account, 1)
+            reader = MeasuredRead()
+            first = _fan_page(reader, account, subject, _subject_page_request(speaker_ref=None, evidence_limit=1))
+            next_page = _fan_page(reader, account, subject, _subject_page_request(
+                speaker_ref=None, evidence_limit=1, evidence_cursor=first['next_cursor']))
+            assert first['total'] == 2 and next_page['items'][0]['speaker_ref'] != first['items'][0]['speaker_ref']
+            older = _fan_page(reader, account, subject, _subject_page_request(speaker_ref='fan-0'))
+            after = _fan_page(reader, account, subject, _subject_page_request(
+                speaker_ref='fan-0', evidence_cursor=older['next_cursor']))
+            assert older['total'] == 149 and len(after['items']) == 5
+            assert older['items'][-1]['sent_at'] > after['items'][0]['sent_at']
+            grouped[size] = sum(reader.steps.values())
+            print(f'Grouped selection size={size}: {grouped[size]} VM steps for two fans and two earlier pages')
+
             request = _subject_page_request()
             for page in range(1, 41):
                 reader = MeasuredRead()
@@ -2641,6 +2657,7 @@ def _check_subject_keyset_steps(tmp_path, sizes):
                 steps[size, page] = reader.steps
                 request = _subject_page_request(row_cursor=ranking['next_cursor'],
                                                 evidence_cursor=evidence['next_cursor'])
+    assert max(grouped.values()) <= 1.25 * min(grouped.values())
     for size in sizes:
         for kind in ('ranking', 'evidence'):
             first, last = (steps[size, page][kind] for page in (1, 40))
@@ -2805,7 +2822,7 @@ def test_subject_after_cut_stays_in_the_saved_publication(env, tmp_path, monkeyp
         report = response.json()
         row, = report['row_page']['items']
         assert row['supporting_senders'] == 2
-        newest, oldest = report['evidence_page']['items']
+        oldest, newest = sorted(report['evidence_page']['items'], key=lambda hit: hit['reference']['sent_at'])
         end = datetime.fromisoformat(report['requested_window']['end'])
         assert end == datetime.fromisoformat(newest['reference']['sent_at'])
         assert end.timestamp() > x.cut > datetime.fromisoformat(oldest['reference']['sent_at']).timestamp()
@@ -3469,10 +3486,11 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
     from app.analytics.canonical_source import EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT
     from app.analytics.database import ProjectionsDatabase
     from app.analytics.opaque_refs import participant_ref
-    from tests.test_recurring_report_route import CONVERSATION_SUBJECTS, SUBJECTS_REQUEST, report_client
+    from tests.test_recurring_report_route import CONVERSATION_SUBJECTS, REPORT, SUBJECTS_REQUEST, _pin, report_client
 
     assert EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT == 128
     messages = [
+        ('chat-b', 'second', 'fan-2', 'ping', 63, 'inbound', False),
         ('chat-a', 'target', 'fan-1', 'ping ping', 60, 'inbound', False),
         ('chat-a', 'target-2', 'fan-1', 'ping', 60.3, 'inbound', False),
         ('chat-a', 'target-3', 'fan-1', 'ping', 60.6, 'inbound', False),
@@ -3529,6 +3547,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
 
     steps = {}
     page_steps = {}
+    grouped_steps = {}
     earlier_steps = {}
     continuation_steps = {}
     previous = len(messages)
@@ -3560,6 +3579,39 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
         full_reads.clear()
         timestamp_work.clear()
         with report_client(x, tmp_path / f'session-{size}', monkeypatch) as (client, _, __):
+            pin = _pin(client)
+            batches = []
+            read_batch = nlp_report_read.read_report_evidence
+
+            def counted_batch(db, owner, locations, budget, **options):
+                batches.append(len(locations))
+                return read_batch(db, owner, locations, budget, **options)
+
+            with monkeypatch.context() as patch:
+                vm_steps.clear()
+                patch.setattr(nlp_report_read, 'bounded_sql', measured_bounds)
+                patch.setattr(nlp_report_read, 'read_report_evidence', counted_batch)
+                response = client.get(REPORT, params=dict(pin, row_limit=1, evidence_limit=2))
+            assert response.status_code == 200
+            grouped = response.json()
+            assert len(vm_steps) == 6 and batches == [3]
+            grouped_steps[size] = sum(vm_steps)
+            print(f'Grouped messages size={size}: {sum(vm_steps)} VM steps, {len(batches)} canonical batch')
+            latest = grouped['evidence_page']['items']
+            assert len(latest) == 2 and grouped['row_page']['items'][0]['preview'] in latest
+            newer = next(item for item in latest if item['speaker_ref'] == fan)
+            assert newer['additional_messages'] == 2
+            earlier = dict(pin, subject_id=grouped['subject_id'], expected_normalization_sha256=grouped['normalization_sha256'],
+                           speaker_ref=fan, evidence_limit=1)
+            first = client.get(REPORT, params=earlier).json()['evidence_page']
+            assert first['total'] == 2 and first['has_more']
+            continuation = dict(earlier, evidence_cursor=first['next_cursor'])
+            last = client.get(REPORT, params=continuation).json()['evidence_page']
+            assert not last['has_more']
+            assert newer['reference']['sent_at'] > first['items'][0]['reference']['sent_at'] > last['items'][0]['reference']['sent_at']
+            other = next(item for item in latest if item['speaker_ref'] != fan)
+            assert client.get(REPORT, params=dict(continuation, speaker_ref=other['speaker_ref'])).status_code == 422
+
             params = dict(SUBJECTS_REQUEST, conversation_id='chat-a', row_limit=1)
             with monkeypatch.context() as patch:
                 vm_steps.clear()
@@ -3648,6 +3700,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
             resumed, _ = recurring_mentions._read_subjects(db, account, 'fan-0', tied_cursor, 1)
             assert resumed[0][0]['subject_id'] == new_subject and resumed[0][0]['last_seen'] == float(size)
 
+    assert max(grouped_steps.values()) <= 1.25 * min(grouped_steps.values())
     assert max(page_steps.values()) <= 1.25 * min(page_steps.values())
     assert max(earlier_steps.values()) <= 1.25 * min(earlier_steps.values())
     for label, measured in (('first', steps), ('continuation', continuation_steps)):

@@ -11,6 +11,7 @@
 - Amended: 2026-12-16 (profile references for full-analysis records).
 - Amended: 2026-12-18 (clarify the projection window).
 - Amended: 2026-12-23 (one fan's subjects during removals and the state of the saved report).
+- Amended: 2026-12-28 (message context and paged recurring report sources).
 - Extends: ADRs 0009, 0027 and 0056. ADR 0012 remains proposed.
 
 ## Decision
@@ -161,6 +162,14 @@ The subjects and counts of a fan cover every conversation with that fan. This am
 A removal commits in the canonical store before its messages are erased from the report. Each erasure transaction changes the rows, findings and counts together. The read holds one snapshot of the report and checks for removals before its query and again after its last look at the report, so a removal that is not yet erased in that snapshot refuses it. A conversation stays in the scope until its last row of this fan is erased. A retraction only takes rows away, so a page cursor and an open quote stay valid until the next cut. Their messages are still checked against the canonical store.
 
 The saved report has its own startup state. It is `ready` while the analysis store is open and no removal of the account is unfinished, whether or not the Summary can be read. A state sent after a removal names the conversations that lost messages, and says after how many removals these names are complete. A client keeps a fan's results only when every removal since the last state it knew is named and none concerns the conversations of that fan. In every other case it withdraws them at once, also after a lost connection when the count of removals changed or another run of the program answers. A changed publication marker alone can mean a new result or that a report reached its age limit. Either change prompts another read, including after a reconnect. The earlier results can remain visible during that read and a temporary failure such as `report_waiting_for_capture`. A `report_expired` answer withdraws the report. A replacement shows only its own results. This expiry is independent of counted message removals.
+
+### 2026-12-28 Read messages with a recurring report page
+
+`analytics-recurring-mentions.v4` replaces v3 for interactive reads. It keeps publication checks and keyset cursors. A page includes one example per phrase and the latest distinct message from each sender on the selected page. A sender cursor opens that sender's earlier messages. The export path keeps the occurrence references, including repeated mentions, and omits the message text and chat names.
+
+Resolve the page against the message store under the report's existing checks. Copying names or text into analysis storage would create another copy to update or erase. A separate request per quote would let one page span multiple reads of a changing publication. Bound work by the requested page size and keep the interactive response within 1 MiB. A long message can appear as a passage with a mark relative to the displayed text. The reference keeps its original source offsets.
+
+Opening a quote checks the source again. `analytics-evidence-context.v3` returns the full quote, its inbox location, the current chat name and any verified context together. A passage or an inbox link never authorizes a read. Account changes, source removal and expiry must also withdraw any affected passages and names already displayed.
 
 ## Consequences
 

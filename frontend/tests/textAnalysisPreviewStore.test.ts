@@ -1,3 +1,4 @@
+import { findingsSource } from '../src/story-only/findingsFixtures';
 import { webcrypto } from 'node:crypto';
 
 import { stalledBody } from './questionFixture';
@@ -34,9 +35,9 @@ async function fixture() {
     confirm: vi.fn<TextAnalysisApi['confirm']>(async () => { outcome = { ...outcome!, receipt: { ...outcome!.receipt, state: 'pending' } }; return outcome; }),
     savedList: vi.fn<TextAnalysisApi['savedList']>().mockResolvedValue({ items: [{ contribution_id: saved.output.contribution_id }], next_after: null }),
     saved: vi.fn<TextAnalysisApi['saved']>().mockResolvedValue(saved),
-    evidence: vi.fn<TextAnalysisApi['evidence']>(async (_contributionId, reference) => ({ reference,
-      location: { conversation_id: 'example-conversation', message_id: 'example-message' }, text: '😀 echo echo', direction: 'inbound',
-      checked_at: '2026-10-25T00:00:00Z', browser_span: reference.span ? { start: reference.span.start + 1, end: reference.span.end + 1 } : null })),
+    evidence: vi.fn<TextAnalysisApi['evidence']>(async (_contributionId, reference) => ({ ...findingsSource(reference, {
+      text: '😀 echo echo', browser_span: reference.span ? { start: reference.span.start + 1, end: reference.span.end + 1 } : null }),
+      location: { conversation_id: 'example-conversation', message_id: 'example-message' } })),
     retain: vi.fn<TextAnalysisApi['retain']>(async (intent) => {
       const record = { ...intent, schema_version: 'text-analysis-client-intent-record.v1' as const,
         body_sha256: await textAnalysisDigest(intent.body), retained_at: '2026-10-25T00:00:00Z' } as ClientIntentRecord;
@@ -128,10 +129,11 @@ describe('preview recovery and saved output state', () => {
     await store.actions.openSource({ ...mention, message_ref: `m1:${'f'.repeat(64)}` }); expect(api.evidence).not.toHaveBeenCalled();
     await store.actions.openSource(mention);
     expect(api.evidence).toHaveBeenCalledWith(saved.output.contribution_id, mention, expect.any(AbortSignal));
-    expect(store.getState().source?.browser_span).toEqual({ start: 8, end: 12 });
-    expect(store.getState().source?.text.slice(8, 12)).toBe('echo');
-    api.evidence.mockRejectedValueOnce(new Error('source unavailable')); await store.actions.openSource(mention);
-    expect(store.getState()).toMatchObject({ saved: null, source: null, sourceLoading: false });
+    expect(store.getState().source?.items[0].browser_span).toEqual({ start: 8, end: 12 });
+    expect(store.getState().source?.items[0].text.slice(8, 12)).toBe('echo');
+    api.evidence.mockRejectedValueOnce(new TextAnalysisApiError('conflict', 409)); await store.actions.openSource(mention);
+    expect(store.getState()).toMatchObject({ saved: null, source: null, sourceLoading: false,
+      sourceError: 'This message is no longer available.', retrySource: undefined });
   });
   it.each(['session', 'disconnect', 'role'] as const)('clears saved/source state and ignores delayed source reads after %s changes', async (change) => {
     const { api, saved } = await fixture(); await store.actions.openSaved(saved.output.contribution_id);
@@ -246,7 +248,7 @@ it('lets the reader reopen a preview quote after the local time limit', async ()
     const read = store.actions.openSource(reference);
     await vi.advanceTimersByTimeAsync(12_000);
     await read;
-    expect(store.getState().sourceError).toBe('Opening this quote took too long. Try again.');
+    expect(store.getState().sourceError).toBe('Opening this message took too long.');
     expect(store.getState().saved).toBe(saved);
     expect(store.getState().source).toBeNull();
   } finally { vi.useRealTimers(); }

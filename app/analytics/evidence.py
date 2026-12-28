@@ -15,13 +15,12 @@ from app.analytics.cancellation import CancellationCheck
 from app.analytics.errors import AnalyticsError
 from app.analytics.evidence_contracts import (
     EvidenceLocation, EvidenceMessage, EvidenceSource,
-    ResolvedEvidence,
 )
 from app.analytics.historical_derivation import (
     PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff,
 )
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
-from app.analytics.query_contracts import QuestionEvidence, SourceSpan, utc_instant
+from app.analytics.query_contracts import QuestionEvidence, utc_instant
 from app.analytics.query_cursor import digest
 from app.analytics.query_execution import (
     REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits,
@@ -33,7 +32,7 @@ from app.security.runtime_policy import RuntimePolicy, authorized_account
 
 class EvidenceUnavailable(AnalyticsError):
     code = "analytics_evidence_unavailable"
-    public_message = "This source is unavailable. Run the question again."
+    public_message = "This message is no longer available."
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -74,8 +73,8 @@ class EvidenceResolver:
         self._lock = RLock()
         self._epoch = 0
 
-    def _budget(self, cancellation: CancellationCheck | None) -> QuestionBudget:
-        return QuestionBudget(QuestionLimits(max_records=4, wall_clock_ms=REPORT_READ_WALL_CLOCK_MS),
+    def budget(self, cancellation: CancellationCheck | None, *, max_records=4) -> QuestionBudget:
+        return QuestionBudget(QuestionLimits(max_records=max_records, wall_clock_ms=REPORT_READ_WALL_CLOCK_MS),
                               monotonic=self._monotonic, cancellation_check=cancellation)
 
     @staticmethod
@@ -130,7 +129,7 @@ class EvidenceResolver:
             ref = self._reference(account, reference)
             target = EvidenceLocation.model_validate(location)
             self._matches_location(account, ref, target)
-            budget = self._budget(cancellation_check)
+            budget = self.budget(cancellation_check)
             with self._lock:
                 epoch = self._epoch
             message = self._read_exact(account, ref, target, budget)
@@ -215,73 +214,24 @@ class EvidenceResolver:
                                           tick + (expiry - now).total_seconds(), None, source_cut)))
         self._register(entries, now, budget, epoch)
 
-    def _check_store(self, entry, account, budget):
-        if entry.source_cut is None:
-            return
+    @contextmanager
+    def question_snapshot(self, entry, account, budget):
+        """Check the account and store in the same snapshot used for its messages."""
         from app.analytics.source_tokens import publication_cut
 
-        budget.check()
         with source_snapshot(self._source.history.database, budget) as db:
-            current = publication_cut(db, account)
-            if current is None or current[:8] != entry.source_cut[:8]:
-                raise EvidenceUnavailable()
-
-    def resolve(
-        self, policy: RuntimePolicy, reference: object, *,
-        cancellation_check: CancellationCheck | None = None, report_read=None,
-    ) -> ResolvedEvidence:
-        account = authorized_account(policy, None)
-        with _safe_errors():
-            ref = (ReportEvidenceReference.model_validate(reference) if report_read is not None
-                   else self._reference(account, reference))
-            budget = self._budget(cancellation_check)
-            budget.check()
-            key = digest(ref.model_dump(mode="json"))
-            now = utc_instant(self._clock())
-            with self._lock:
-                self._prune(now)
-                entry = self._entries.get(key)
-            if entry is None or entry.account != account_ref(account):
-                raise EvidenceUnavailable()
-            try:
-                if report_read is not None:
-                    message = report_read(ref, entry, budget)
-                else:
-                    self._check_store(entry, account, budget)
-                    message = self._read_exact(account, ref, entry.location, budget)
-                    if entry.source_state_token is not None and message.source_state_token != entry.source_state_token:
-                        raise EvidenceUnavailable()
-                browser_span = None
-                if ref.span is not None:
-                    browser_span = SourceSpan(
-                        start=len(message.text[:ref.span.start].encode("utf-16-le")) // 2,
-                        end=len(message.text[:ref.span.end].encode("utf-16-le")) // 2,
-                    )
-                if report_read is None:
-                    message = self._read_exact(account, ref, entry.location, budget)
-                    self._check_store(entry, account, budget)
-                    if entry.source_state_token is not None and message.source_state_token != entry.source_state_token:
-                        raise EvidenceUnavailable()
-            except EvidenceUnavailable:
-                if report_read is None:
-                    with self._lock:
-                        if self._entries.get(key) is entry:
-                            del self._entries[key]
-                raise
-            checked_at = utc_instant(self._clock())
-            with self._lock:
-                self._prune(checked_at)
-                if self._entries.get(key) is not entry:
+            if entry.source_cut is not None:
+                current = publication_cut(db, account)
+                if current is None or current[:8] != entry.source_cut[:8]:
                     raise EvidenceUnavailable()
-                self._entries.move_to_end(key)
-            budget.check()
-            return ResolvedEvidence(reference=ref, location=entry.location,
-                                    text=message.text, direction=message.direction,
-                                    stored_version_kept=message.stored_version_kept,
-                                    checked_at=checked_at, browser_span=browser_span)
+            token = self._source.observed_token_in(db, account)
+            if token is None or (entry.source_state_token is not None and
+                    f"{token.schema}:{token.value}:{token.revision}" != entry.source_state_token):
+                raise EvidenceUnavailable()
+            yield db
 
     @contextmanager
-    def registered_report(self, policy, reference, budget):
+    def registered(self, policy, reference, budget):
         """Keep the original anchor lease. Neighbors acquire no new registrations."""
         account = authorized_account(policy, None)
         with _safe_errors():
@@ -292,11 +242,20 @@ class EvidenceResolver:
             if entry is None or entry.account != account_ref(account):
                 raise EvidenceUnavailable()
             budget.check()
-            yield entry
+            try:
+                with _safe_errors():
+                    yield entry
+            except EvidenceUnavailable:
+                if not isinstance(reference, ReportEvidenceReference):
+                    with self._lock:
+                        if self._entries.get(key) is entry:
+                            del self._entries[key]
+                raise
             with self._lock:
                 self._prune(utc_instant(self._clock()))
                 if self._entries.get(key) is not entry:
                     raise EvidenceUnavailable()
+                self._entries.move_to_end(key)
             budget.check()
 
     def clear_account(self, policy: RuntimePolicy) -> None:

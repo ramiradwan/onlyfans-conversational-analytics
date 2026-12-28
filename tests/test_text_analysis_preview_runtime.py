@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.nlp.profiles import canonical_bytes
 from app.security.runtime_policy import authorized_account
 from app.services.text_analysis_preview import preview_service
+from tests.evidence_cards import card_item
 from tests.test_text_analysis_enrollment_runtime import eventually
 from tests.continuous_analytics_fixture import ACCOUNT, advance
 from tests.test_nlp_artifact_store import example, profile_from
@@ -502,7 +503,9 @@ async def test_nonwinning_positive_preview_is_shown_only_through_commit_and_orig
                     resolved = await asyncio.to_thread(client.post, PATH + '/results/' + contribution + '/evidence',
                                                        json=entry.reference.model_dump(mode='json'))
                     assert resolved.status_code == 200, resolved.text
-                    assert resolved.json()['text'][entry.reference.span.start:entry.reference.span.end] == 'echo'
+                    assert resolved.json()['conversation_title']
+                    assert card_item(resolved)['reference'] == entry.reference.model_dump(mode='json')
+                    assert card_item(resolved)['text'][entry.reference.span.start:entry.reference.span.end] == 'echo'
                 hidden = mention.evidence[0].reference.model_dump(mode='json')
                 hidden['span'] = dict(start=12, end=18)
                 refused = await asyncio.to_thread(client.post, PATH + '/results/' + contribution + '/evidence', json=hidden)

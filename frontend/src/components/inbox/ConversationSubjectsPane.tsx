@@ -9,6 +9,7 @@ import {
 } from '../../analytics/conversationSubjects';
 import { FindingsClientError } from '../../analytics/findingsClient';
 import type { FindingsPublication } from '../../analytics/findingsPublication';
+import { useReportExpiry } from '../../hooks/useReportExpiry';
 import { useReportReset, useResultLayout, useRetrying, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
 import { keepsTrying, quitAndOpen } from '../../services/startupCopy';
 import { readiness as startupReadiness, resultVersion } from '../../services/startupReadiness';
@@ -264,21 +265,7 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
     if (row) node.scrollTop += row.getBoundingClientRect().top - saved.top;
   }, [subjects]);
 
-  useLayoutEffect(() => {
-    const expiry = report?.expires_at;
-    if (!expiry) return;
-    const deadline = Date.parse(expiry);
-    let timer: ReturnType<typeof setTimeout>;
-    let active = true;
-    function checkExpiry() {
-      if (!active) return;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) renew();
-      else timer = setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
-    }
-    checkExpiry();
-    return () => { active = false; clearTimeout(timer); };
-  }, [renew, report]);
+  useReportExpiry(report?.expires_at, renew);
 
   const index = subjects.findIndex(row => subjectName(row) === opened);
   const subject = index < 0 ? null : subjects[index];

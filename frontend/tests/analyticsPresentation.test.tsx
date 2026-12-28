@@ -157,7 +157,7 @@ describe('analytics presentation states', () => {
     </ThemeProvider>;
     try {
       const mounted = render(view(false));
-      expect(screen.getByRole('tab', { name: 'Recurring mentions' }).getAttribute('aria-selected')).toBe('true');
+      expect(screen.getByRole('tab', { name: 'What fans keep saying' }).getAttribute('aria-selected')).toBe('true');
       expect(window.location.hash).toBe('#unlock');
       mounted.rerender(view(true));
       expect(document.activeElement).toBe(screen.getByRole('region', { name: 'Full report purchase' }));
@@ -171,20 +171,20 @@ describe('analytics presentation states', () => {
     const view = (pilot = false) => <ThemeProvider theme={theme}><AnalyticsPresentation state={storyAvailableState} dateRange={storyDateRange}
       onDateRangeChange={() => {}} findings={<div>Saved findings</div>} recurringMentions={pilot ? <div>Recurring report contents</div> : null} /></ThemeProvider>;
     const mounted = render(view());
-    expect(screen.queryByRole('tab', { name: 'Recurring mentions' })).toBeNull();
-    mounted.rerender(view(true)); fireEvent.click(screen.getByRole('tab', { name: 'Recurring mentions' }));
+    expect(screen.queryByRole('tab', { name: 'What fans keep saying' })).toBeNull();
+    mounted.rerender(view(true)); fireEvent.click(screen.getByRole('tab', { name: 'What fans keep saying' }));
     expect(screen.getByRole('tabpanel').textContent).toBe('Recurring report contents');
     fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
     expect(screen.getByRole('tabpanel').textContent).toBe('Saved findings');
-    fireEvent.click(screen.getByRole('tab', { name: 'Recurring mentions' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'What fans keep saying' }));
     mounted.rerender(view());
-    expect(screen.getByRole('tab', { name: 'Recurring mentions', selected: true })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'What fans keep saying', selected: true })).toBeTruthy();
     expect(within(screen.getByRole('tabpanel')).getByRole('status').textContent)
       .toBe('Reports aren’t enabled for this account on this computer.');
     expect(screen.queryByText('Recurring report contents')).toBeNull();
     fireEvent.click(screen.getByRole('tab', { name: 'Summary' }));
     expect(screen.getByRole('tab', { name: 'Summary', selected: true })).toBeTruthy();
-    expect(screen.queryByRole('tab', { name: 'Recurring mentions' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: 'What fans keep saying' })).toBeNull();
   });
   it('opens with every card in its place, a block for each value and no words', () => {
     analytics(storyAnalyticsState('loading'));

@@ -256,6 +256,7 @@ class TextAnalysisPreviewStore:
                 or canonical_bytes(output.selection_policy) != bytes(intent['preview_selection_policy'])):
             raise ValueError('preview_output_corrupt')
         budget = self.repository._budget(wall_clock_ms=validation_wall_clock_ms)
+        oldest = None
         for member in sources:
             try:
                 source = self.repository._source(db, spec, member, budget)
@@ -264,8 +265,9 @@ class TextAnalysisPreviewStore:
                     raise
                 raise PreviewSourceUnavailable('preview_source_unavailable') from error
             self.repository.source_guard.preview_source(output, profile, member, source)
+            oldest = source.sent_at if oldest is None else min(oldest, source.sent_at)
         budget.check()
-        return output
+        return output, oldest
 
     def validate_saved_reference_in(self, authority, auth_db, db, output):
         intent = self.repository._module_intent(db, output.job_id)

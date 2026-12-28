@@ -10,6 +10,7 @@ from app.analytics.nlp_runtime import FindingsConfiguration, FindingsRuntime
 from app.core.config import settings
 from app.nlp import v2
 from app.security.analysis_authorization import require_current_analysis_run
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import ACCOUNT, cleanup, make_fixture
 from tests.test_analysis_authorization import _policy
 from tests.test_nlp_dependencies import Environment
@@ -165,7 +166,7 @@ def test_saved_reads_and_inference_free_publication_work_in_production(ready, mo
     assert flat.tasks == grouped.tasks == observations.tasks
     assert literals.availability == observations.availability == 'available'
     evidence = literals.evidence_page.items[0].reference
-    assert ready.resources.resolve(ready.policy, evidence).text
+    assert read_card(ready.resources, ready.policy, evidence).anchor.text
     with ready.report.repository.database.transaction() as db:
         db.execute("INSERT INTO analytics_change_requests VALUES(?,'message','m-0-0',2,1)", (ACCOUNT,))
     assert ready.report.maintenance.run(ACCOUNT).outcome == 'applied'

@@ -6,16 +6,15 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from app.analytics.canonical_source import read_report_evidence, read_transaction_evidence
+from app.analytics.canonical_source import read_report_evidence
 from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
-from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.errors import InvalidAnalyticsRequest, ProjectionStorageUnavailable, ProjectionUnavailable
 from app.analytics.nlp_findings_store import require_erasure_idle
 from app.analytics.nlp_report_maintenance import (
     CONTRACT, COVERAGE, ReportMaintenance, ReportMaintenanceRefused, effective_selection, selected_profile, verify_tracking,
 )
-from app.analytics.opaque_refs import account_ref, conversation_ref
+from app.analytics.opaque_refs import account_ref, conversation_ref, participant_ref
 from app.analytics.query_sql import bounded_sql
 from app.models.analytics import AnalyticsWindow, WindowScope
 from app.models.question_evidence import FindingsPublication, ReportEvidenceReference, SourceSpan
@@ -185,12 +184,12 @@ def check_response_expiry():
         _acceptance.reset(token)
 
 
-def _accept(resources, deadline, *, evidence):
+def _accept(clock, deadline, *, evidence):
     if deadline is None:
         return
 
     def check():
-        if resources.report_clock().timestamp() >= deadline:
+        if clock().timestamp() >= deadline:
             if evidence:
                 raise EvidenceUnavailable()
             raise ReportReadUnavailable('report_expired', maintain=True)
@@ -238,7 +237,7 @@ def _check_removals(db, canonical, account, state, conversation, budget, *, open
 
 
 def read_report(resources, policy, budget, query, *, prepare=None, verify=None, evidence_reference=None,
-                conversation=None, chats=None):
+                conversation=None, chats=None, message_page=False):
     """Bracket one report cut with fresh account and authority observations.
 
     Appends can coexist with the selected publication until it retires.
@@ -291,7 +290,7 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
                 require_erasure_idle(closing, ref, scoped=chats is not None)
                 if current is None or (current['publication_id'] != state['publication_id'] if chats is None else
                                        report_cut(current) != report_cut(state)):
-                    _accept(resources, state['earliest_expiry'], evidence=evidence_reference is not None)
+                    _accept(resources.report_clock, state['earliest_expiry'], evidence=evidence_reference is not None)
                     if evidence_reference is not None:
                         raise EvidenceUnavailable()
                     raise ReportReadUnavailable('report_publication_changed')
@@ -304,7 +303,7 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
             ReportMaintenanceRefused, KeyError, TypeError, ValueError):
         raise ReportReadUnavailable('report_read_unavailable') from None
     budget.check()  # Closing the last authority snapshot is part of the read.
-    if check_registration is not None:
+    if checks is not None and (check_registration is not None or message_page):
         def check_invalidation():
             try:
                 with canonical.read_snapshot(require_wal=True) as c:
@@ -313,17 +312,20 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
                         'SELECT safety_revision FROM analytics_change_heads WHERE creator_account_id=?', (account,)
                     ).fetchone()
             except (sqlite_api.Error, SQLiteConfigurationError):
-                raise EvidenceUnavailable() from None
-            if live is None or live[0] != after.safety:
-                raise EvidenceUnavailable()
-            check_registration()
+                live = None
+            if message_page and (live is None or live[0] != after.safety or resources._cancelled(account, None)):
+                raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+            if check_registration is not None:
+                if live is None or live[0] != after.safety:
+                    raise EvidenceUnavailable()
+                check_registration()
 
         checks.append(check_invalidation)
-    _accept(resources, state['earliest_expiry'], evidence=evidence_reference is not None)
+    _accept(resources.report_clock, state['earliest_expiry'], evidence=evidence_reference is not None)
     return result
 
 
-def read_page(resources, policy, request, budget, query, present):
+def read_page(resources, policy, request, budget, query, present, *, messages=False):
     """Check only the displayed locations, in bounded batches on the closing snapshot."""
     epoch = resources.evidence.binding_epoch()
     report = None
@@ -344,8 +346,9 @@ def read_page(resources, policy, request, budget, query, present):
         checked = [*hits, *spellings]
         locations = [EvidenceLocation(conversation_id=h['conversation_id'], message_id=h['message_id']) for h in checked]
         live = {}
+        titles = {} if messages else None
         for start in range(0, len(locations), 64):
-            live.update(read_report_evidence(c, account, locations[start:start + 64], budget))
+            live.update(read_report_evidence(c, account, locations[start:start + 64], budget, titles=titles))
         bindings = []
         for index, (hit, loc) in enumerate(zip(checked, locations, strict=True)):
             budget.check()
@@ -359,49 +362,32 @@ def read_page(resources, policy, request, budget, query, present):
             if ((span is not None and span.end > len(message.text)) or original.message_ref != hit['source_ref']
                     or original.source_version_digest != 'sha256:' + hit['source_version']):
                 raise ReportReadUnavailable('report_evidence_changed', maintain=True)
-            if index >= len(hits):
+            if messages or index >= len(hits):
                 from app.nlp.normalization import normalize_literal_key
                 if span is None or normalize_literal_key(message.text[span.start:span.end]) != hit['literal_key']:
                     raise ReportReadUnavailable('report_evidence_changed', maintain=True)
-                continue
+                if index >= len(hits):
+                    continue
+            if messages:
+                if (participant_ref(account, message.sender_id) != hit['speaker_ref']
+                        or message.sent_at != _instant(hit['sent_at'])
+                        or message.source_revision < state['source_revision']):
+                    raise ReportReadUnavailable('report_evidence_changed', maintain=True)
+                hits[index] = dict(hit, text=message.text, conversation_title=titles[loc.conversation_id],
+                                   stored_version_kept=message.stored_version_kept)
             reference = ReportEvidenceReference(**original.model_dump(exclude={'source_revision'}),
                 source_revision=state['source_revision'], report_publication=state['publication_id'])
             bindings.append((reference, loc, _instant(hit['valid_until'])))
         return page, hits, bindings, report_cut(state)
 
     page, hits, bindings, cut = read_report(resources, policy, budget, pinned, verify=verify,
-        conversation=getattr(request, "conversation_ref", None))
+        conversation=getattr(request, "conversation_ref", None), message_page=messages)
     try:
         response = present(page, hits, [ref for ref, _, _ in bindings])
     except (ValueError, KeyError, TypeError):
         raise ReportReadUnavailable('report_invalid') from None
     resources.evidence.bind_report(policy, bindings, resources.report_clock(), budget, epoch, source_cut=cut)
     return response
-
-
-def resolve_report(resources, policy, reference, *, cancellation_check):
-    def exact(ref, entry, budget):
-        location = entry.location
-
-        def pinned(db, state, selected):
-            if entry.source_cut != report_cut(state) or state['availability'] != 'available':
-                raise EvidenceUnavailable()
-
-        def verify(c, account, state, _):
-            message = read_transaction_evidence(c, account, location, budget, exclude_system=True)
-            now = resources.report_clock()
-            if (message is None or (ref.span is not None and ref.span.end > len(message.text))
-                    or ref.sent_at <= historical_retention_cutoff(now)):
-                raise EvidenceUnavailable()
-            expected = message.reference(ref.span).model_copy(update={'source_revision': ref.source_revision})
-            if expected.model_dump() != ref.model_dump(exclude={'report_publication'}):
-                raise EvidenceUnavailable()
-            return message
-
-        return read_report(resources, policy, budget, pinned, verify=verify, evidence_reference=ref,
-                           chats=lambda *_: {location.conversation_id})
-
-    return resources.evidence.resolve(policy, reference, report_read=exact, cancellation_check=cancellation_check)
 
 
 def _publication(state):
@@ -427,8 +413,9 @@ def readiness(db, state, selected):
 _RANKING = 'SELECT id,senders,messages,occurrences,key FROM nlp_subjects WHERE account_ref=? AND senders>=2'
 _EVIDENCE = (
     'SELECT 1 AS recurring_subject,f.subject_id,f.sent_at,f.message_id,f.span_start,f.span_end,f.literal_key,s.source_ref,'
-    's.conversation_id,s.coverage AS assessment,s.source_version,s.valid_until '
+    'f.speaker_ref,s.conversation_id,s.coverage AS assessment,s.source_version,s.valid_until,fan.messages-1 AS additional_messages '
     'FROM nlp_report_findings f INDEXED BY nlp_report_subject_evidence CROSS JOIN nlp_report_sources s USING(account_ref,message_id) '
+    'CROSS JOIN nlp_subject_senders fan USING(account_ref,subject_id,speaker_ref) '
     'WHERE f.account_ref=? AND f.subject_id=? AND f.participant=1 AND f.subject_id IS NOT NULL'
 )
 
@@ -546,7 +533,7 @@ def _cursor_page(items, total, limit, cursor, next_cursor):
                 has_more=next_cursor is not None)
 
 
-def _read_pages(db, account, request, *, spellings=None):
+def _subject_rows(db, account, request, spellings):
     total = db.execute('SELECT recurring,occurrences FROM nlp_subject_totals WHERE account_ref=?', (account,)).fetchone()
     recurring, occurrences = total if total is not None else (0, 0)
     after = None
@@ -559,6 +546,12 @@ def _read_pages(db, account, request, *, spellings=None):
             for r in ranked[:request.row_limit]]
     rank_cursor = _cursor([rows[-1]['subject_id']]) if len(ranked) > request.row_limit else None
 
+    return _cursor_page(rows, recurring, request.row_limit, request.row_cursor, rank_cursor), occurrences
+
+
+def _read_pages(db, account, request, *, spellings=None):
+    """Export all occurrences, including repeated spans in the same source."""
+    rows, occurrences = _subject_rows(db, account, request, spellings)
     selected = None if request.subject_id is None else _ranked_subject(db, account, request.subject_id)
     subject, position = _evidence_position(db, account, request.evidence_cursor, selected)
     hits = list(_evidence_hits(db, account, selected, subject, position, request.evidence_limit + 1))
@@ -569,8 +562,7 @@ def _read_pages(db, account, request, *, spellings=None):
         evidence_cursor = _cursor([last['subject_id'], last['source_ref'], last['span_start'], last['span_end']])
     if selected is not None:
         occurrences = selected['occurrences']
-    return (_cursor_page(rows, recurring, request.row_limit, request.row_cursor, rank_cursor),
-            _cursor_page(hits, occurrences, request.evidence_limit, request.evidence_cursor, evidence_cursor))
+    return rows, _cursor_page(hits, occurrences, request.evidence_limit, request.evidence_cursor, evidence_cursor)
 
 
 def _coverage(db, account, state):

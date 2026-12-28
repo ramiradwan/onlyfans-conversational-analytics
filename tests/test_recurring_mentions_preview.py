@@ -260,7 +260,7 @@ def test_empty_releases_permission_then_frozen_mentions_run_spends_and_reopens(r
     assert saved.scope == prepared.scope and saved.output.summaries[0].literal_key == 'Thanks'
     assert saved.output.summaries[0].supporting_senders == 2
     for evidence in saved.output.summaries[0].evidence:
-        assert service.read_saved_evidence(x.http_policy(), result_id, evidence.reference).text == 'Thanks pricing'
+        assert service.read_saved_evidence(x.http_policy(), result_id, evidence.reference).anchor.text == 'Thanks pricing'
     with x.repository.database.transaction() as db:
         db.execute("UPDATE account_chats SET platform_user_id='replacement' WHERE chat_id='other-chat'")
         advance(db)

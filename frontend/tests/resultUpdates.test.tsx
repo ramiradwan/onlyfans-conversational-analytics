@@ -56,7 +56,7 @@ function workspace() {
   });
   const publication = vi.fn(async () => ({ ...identity, publication_revision: revision,
     publication_id: identity.publication_id.slice(0, -8) + revision.toString(16).padStart(8, '0') }));
-  const common = { evidence: vi.fn(), context: vi.fn() };
+  const common = { evidence: vi.fn() };
   const topics = vi.fn(async (r: Parameters<typeof findingsResponse>[0]) => r?.category_filter ? findingsFilteredResponse(r) : findingsResponse(r));
   const server = literalsServer();
   const phrases = vi.fn(async (r: Parameters<typeof literalsResponse>[0]) => server.read(r!));

@@ -1,3 +1,4 @@
+import { findingsSource } from '../src/story-only/findingsFixtures';
 import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
@@ -71,9 +72,8 @@ function fixture(partial = false, engineApi?: EngineAcquisitionApi) {
     saved: vi.fn<TextAnalysisApi['saved']>(async (id) => parseSavedPreview(clone(partial ? partialExample : savedExample), id)),
     evidence: vi.fn<TextAnalysisApi['evidence']>(async (_contributionId, reference) => {
       const text = '😀 echo echo', points = Array.from(text), span = reference.span;
-      return { reference, location: { conversation_id: 'example-chat', message_id: 'example-message' }, text, direction: 'inbound',
-        checked_at: '2026-10-26T00:00:00Z', browser_span: span ? { start: points.slice(0, span.start).join('').length,
-          end: points.slice(0, span.end).join('').length } : null };
+      return findingsSource(reference, { text, browser_span: span ? { start: points.slice(0, span.start).join('').length,
+          end: points.slice(0, span.end).join('').length } : null });
     }),
     retain: vi.fn<TextAnalysisApi['retain']>(async (intent) => {
       const record = await retained(intent); journal.set(`${intent.kind}:${intent.key}`, record); return record;
@@ -290,7 +290,7 @@ describe('Text analysis preview controls', () => {
     const x = fixture(); render(x.view()); const result = within(await openSaved());
     const mention = within(result.getByRole('region', { name: 'Preview mention winner' }));
     fireEvent.click(mention.getByRole('button', { name: /Open quote 1/ }));
-    let dialog = await screen.findByRole('dialog', { name: 'Saved message' });
+    let dialog = await screen.findByRole('dialog', { name: 'Riley Morgan' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('echo'));
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 ');
     expect(x.api.evidence.mock.calls[0][0]).toBe(savedExample.output.contribution_id);
@@ -298,7 +298,7 @@ describe('Text analysis preview controls', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(mention.getByRole('button', { name: /Open quote 2/ }));
-    dialog = await screen.findByRole('dialog', { name: 'Saved message' });
+    dialog = await screen.findByRole('dialog', { name: 'Riley Morgan' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('echo'));
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 echo ');
     expect(x.api.evidence.mock.calls[1][0]).toBe(savedExample.output.contribution_id);
@@ -320,7 +320,7 @@ describe('Text analysis preview controls', () => {
     expect((screen.getByRole('button', { name: 'Review preview sample' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByRole('combobox', { name: 'Approved preview profile' })).toBeNull();
     fireEvent.click(summary.getByRole('button', { name: /^Open quote 2/ }));
-    const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
+    const dialog = await screen.findByRole('dialog', { name: 'Riley Morgan' });
     await waitFor(() => expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 echo '));
     expect(x.api.evidence.mock.calls[0][1]).toEqual(recurringExample.output.summaries[0].evidence[1].reference);
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled();
@@ -353,7 +353,7 @@ describe('Text analysis preview controls', () => {
   it.each(['account', 'same_account_session', 'role'] as const)('clears saved output and evidence when %s changes', async (change) => {
     const x = fixture(), rendered = render(x.view()); const result = within(await openSaved());
     fireEvent.click(within(result.getByRole('region', { name: 'Preview topic winner' })).getByRole('button', { name: /Open quote 1/ }));
-    await screen.findByRole('dialog', { name: 'Saved message' });
+    await screen.findByRole('dialog', { name: 'Riley Morgan' });
     act(() => {
       if (change === 'account') connect(x.transport, 'other-account', '2');
       if (change === 'same_account_session') connect(x.transport, ACCOUNT, '2');
@@ -361,7 +361,7 @@ describe('Text analysis preview controls', () => {
     });
     if (change === 'account') rendered.rerender(x.view('other-account'));
     await waitFor(() => expect(screen.queryByLabelText('Verified shown preview')).toBeNull());
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Saved message' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Riley Morgan' })).toBeNull());
     expect(x.api.prepare).not.toHaveBeenCalled(); expect(x.api.confirm).not.toHaveBeenCalled();
   });
 

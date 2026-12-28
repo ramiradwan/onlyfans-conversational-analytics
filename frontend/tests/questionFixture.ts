@@ -1,5 +1,5 @@
 import { createQuestionApi } from '../src/services/questionApi';
-import type { QuestionCatalog, QuestionPlan, QuestionResult, SourceEvidence } from '../src/analytics/questionContract';
+import type { QuestionCatalog, QuestionPlan, QuestionResult, EvidenceContext } from '../src/analytics/questionContract';
 import type { MessagePageResponse } from '../src/protocol';
 import { createBridgeTransportStore } from '../src/store/transportStore';
 
@@ -31,10 +31,14 @@ export function answer(request: QuestionPlan = plan, index = 1): QuestionResult 
       evaluated_conversation_count: 1, undetermined_conversation_count: 0, total_matching_conversations: 1,
       has_more: false, truncated: false }, checked_at: NOW.toISOString(), next_cursor: null };
 }
-export function evidence(): SourceEvidence {
-  return { reference: answer().page.rows[0].evidence[0],
+export function evidence(): EvidenceContext {
+  const reference = answer().page.rows[0].evidence[0];
+  return { schema_version: 'analytics-evidence-context.v3', expires_at: '2099-12-31T23:59:59Z', reference, conversation_title: 'Riley Morgan',
     location: { conversation_id: 'synthetic-chat', message_id: 'synthetic-message' },
-    text: 'Synthetic <img src=x onerror=alert(1)>', direction: 'inbound', checked_at: NOW.toISOString(), browser_span: null };
+    checked_at: NOW.toISOString(), anchor_index: 0, has_earlier_stored_items: false, has_later_stored_items: false,
+    items: [{ reference, text: 'Synthetic <img src=x onerror=alert(1)>', direction: 'inbound', browser_span: null },
+      { reference: { ...reference, message_ref: 'm1:' + '3'.repeat(64) },
+        text: 'Synthetic saved conversation', direction: 'outbound', browser_span: null }] };
 }
 export function context() {
   return { ...createBridgeTransportStore().getState(), creatorAccountId: ACCOUNT, viewRevision: 7,

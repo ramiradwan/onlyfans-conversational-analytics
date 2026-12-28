@@ -10,6 +10,7 @@ import { analyticsStoreActions } from '@store/analyticsStore';
 import { bridgeTransportStore } from '@store/transportStore';
 import { useUserStore } from '@store/userStore';
 
+import { inboxSelection } from './components/inbox/inboxModel';
 import type { ProtocolErrorPayload } from './protocol';
 import { AppRouter } from './routing/AppRouter';
 import { authorityRecoveryApi, reconnectDesktopOnboarding } from './services/desktopOnboarding';
@@ -41,10 +42,9 @@ const globalStyles = (
 );
 
 export function returnPath({ pathname, searchParams }: URL) {
-  const values = searchParams.getAll('conversation');
-  const id = values.length === 1 && values[0];
-  return id && /^\P{Cc}{1,256}$/u.test(id) && id.trim()
-    ? pathname + '?' + new URLSearchParams({ conversation: id }) : pathname;
+  const { conversation, message } = inboxSelection(searchParams);
+  if (!conversation || pathname !== '/inbox' && Array.from(conversation).length > 256) return pathname;
+  return pathname + '?' + new URLSearchParams({ conversation, ...(message && pathname === '/inbox' ? { message } : {}) });
 }
 
 export function App() {

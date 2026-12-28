@@ -54,7 +54,7 @@ describe('LiteralFindings', () => {
     expect(screen.getByRole('table', { name: 'Phrases in messages' }).textContent).toContain('<img>');
     expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ subject_id: 2, category_id: 'synthetic-mention', evidence_offset: 0, expected_normalization_sha256: `sha256:${'4'.repeat(64)}` }), expect.any(AbortSignal));
     fireEvent.click(screen.getByRole('button', { name: 'Quote 1: message read in full' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
+    const dialog = await screen.findByRole('dialog', { name: 'Riley Morgan' });
     expect(dialog.querySelector('mark')?.textContent).toBe('item'); expect(dialog.querySelector('img')).toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

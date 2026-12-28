@@ -2,23 +2,26 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { WantedWords } from './fanSubjects';
 import { literalKey } from '../../analytics/literalsContract';
-import type { ReportEvidence, SourceEvidence } from '../../analytics/questionContract';
+import type { ReportEvidence, EvidenceContext } from '../../analytics/questionContract';
+import { useReportExpiry } from '../../hooks/useReportExpiry';
 import { QuestionApiError } from '../../services/questionApi';
 import { ResultRead } from '../../store/resultRead';
 
-export type SavedWords = Pick<SourceEvidence, 'text' | 'location' | 'browser_span'>;
-type Read = (reference: ReportEvidence, signal: AbortSignal) => Promise<SourceEvidence>;
+export type SavedWords = Pick<EvidenceContext['items'][number], 'text' | 'browser_span'> & Pick<EvidenceContext, 'location'>;
+type Read = (reference: ReportEvidence, signal: AbortSignal) => Promise<EvidenceContext>;
 
 /** The same version of a message has the same words in every report. */
 const wordsKey = ({ message_ref, source_version_digest, span }: ReportEvidence) =>
   JSON.stringify([message_ref, source_version_digest, span?.start, span?.end]);
 
-const sameWords = ({ text, direction, browser_span }: SourceEvidence, phrase?: string) => phrase === undefined ? direction === 'outbound'
+const sameWords = ({ text, direction, browser_span }: EvidenceContext['items'][number], phrase?: string) => phrase === undefined ? direction === 'outbound'
   : direction === 'inbound' && browser_span && literalKey(text.slice(browser_span.start, browser_span.end)) === phrase;
 
 /** Reads the words behind references, one message at a time. */
 export function useSavedWords(evidence: Read, refused: () => void) {
   const [words, setWords] = useState<ReadonlyMap<string, SavedWords>>(new Map());
+  const [expiry, setExpiry] = useState<string | null>(null);
+  useReportExpiry(expiry, refused);
   const [repeats] = useState(() => new ResultRead('fan'));
   const [attempt, setAttempt] = useState(0);
   const saved = useRef(new Map<string, SavedWords>());
@@ -32,9 +35,11 @@ export function useSavedWords(evidence: Read, refused: () => void) {
       const key = wordsKey(reference);
       if (saved.current.has(key)) continue;
       try {
-        const source = await evidence(reference, signal);
+        const { items: [source], location, expires_at } = await evidence(reference, signal);
         if (signal.aborted) return null;
-        if (sameWords(source, phrase)) saved.current.set(key, { text: source.text, location: source.location, browser_span: source.browser_span });
+        if (Date.parse(expires_at) <= Date.now()) { latest.current(); return null; }
+        setExpiry(last => !last || Date.parse(expires_at) < Date.parse(last) ? expires_at : last);
+        if (sameWords(source, phrase)) saved.current.set(key, { text: source.text, location, browser_span: source.browser_span });
         else missing.add(reference.message_ref);
         repeats.reset();
       } catch (error) {
@@ -74,6 +79,7 @@ export function useSavedWords(evidence: Read, refused: () => void) {
   const clear = useCallback(() => {
     stop();
     saved.current.clear();
+    setExpiry(null);
     setWords(new Map());
   }, [stop]);
   useEffect(() => stop, [stop]);

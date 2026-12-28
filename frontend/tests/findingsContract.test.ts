@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseFindings, type FindingsResponse } from '../src/analytics/findingsContract';
-import { parseSourceEvidence } from '../src/analytics/questionContract';
+import { parseEvidenceContext } from '../src/analytics/questionContract';
 import { findingsRequest, findingsResponse, findingsFilteredResponse, findingsSource, findingsSubsetResponse } from '../src/story-only/findingsFixtures';
 
 describe('findings contract', () => {
@@ -102,11 +102,12 @@ describe('findings contract', () => {
   it('validates exact repeated Unicode spans without changing codepoint references', () => {
     const first = findingsResponse().evidence_page.items[0].reference;
     const second = findingsResponse().evidence_page.items[1].reference;
-    const source = parseSourceEvidence(findingsSource(second), second);
+    const card = parseEvidenceContext(findingsSource(second), second);
+    const source = card.items[card.anchor_index];
     expect(second.span).toEqual({ start: 14, end: 18 });
     expect(source.browser_span).toEqual({ start: 15, end: 19 });
-    expect(() => parseSourceEvidence(findingsSource(first), second)).toThrow();
-    expect(() => parseSourceEvidence({ ...source, browser_span: second.span }, second)).toThrow();
+    expect(() => parseEvidenceContext(findingsSource(first), second)).toThrow();
+    expect(() => parseEvidenceContext({ ...card, items: [{ ...source, browser_span: second.span }] }, second)).toThrow();
   });
   it('rejects out-of-window or duplicate exact evidence', () => {
     const value = findingsResponse(); value.evidence_page.items[0].reference.sent_at = '2026-01-01T00:00:00Z';

@@ -1,8 +1,8 @@
-<!-- CODE-VERIFY: Check ConversationQuestions.tsx, QuestionSourceDialog.tsx, questionStore.ts, questionApi.ts, questionContract.ts and questionWindow.ts before changing behavior claims. -->
+<!-- CODE-VERIFY: Check ConversationQuestions.tsx, MessageCard.tsx, questionStore.ts, questionApi.ts, questionContract.ts and questionWindow.ts before changing behavior claims. -->
 
 # Use conversation questions
 
-Analytics has Summary and Conversation questions tabs. Question dates apply only to the question tab. The authenticated [question endpoints](question-endpoints.md) supply results and availability.
+The dates in Conversation questions apply only to that tab. The authenticated [question endpoints](question-endpoints.md) supply results and availability.
 
 ## Questions and dates
 
@@ -18,11 +18,11 @@ An empty result is separate from conversations whose status could not be determi
 
 ## Sources and conversation history
 
-Select a matching message to resolve its current source. Open conversation then loads saved messages from the existing history API. Older pages replace the current page. Text is rendered as text, never as HTML.
+Select a matching message to see its place in the chat. The card opens at its final size and requests the quote, chat name and nearby messages together. For a reply, the card shows the original in the bubble when available. A gap separates a more distant original from the nearby messages.
 
-The matching message remains above the conversation history, even when it is outside the latest page. When messages arrive, the dialog keeps the quote and history visible while it checks the original reference. Arrivals during a check request one follow-up at the newest revision. A late reply cannot reveal new text until that check passes. A failed check clears both texts and shows the quote error without changing the answer or its deadline.
+**Open chat** takes you to the highlighted message in the inbox. If the message has since disappeared, the inbox shows the latest messages in that chat. Closing the card returns focus to the selected source.
 
-A deletion of the quote, a visible message or its conversation hides the text immediately. A gap, resync or disconnect does the same. The dialog keeps its size and checks the reference again before restoring any open history.
+New arrivals trigger a check of the selected reference. Arrivals during a check request one follow-up at the newest revision. A deletion in the open conversation hides its text. A failed check clears the card's text without extending the answer's deadline.
 
 Changing the account, session, question or dates clears the answer. New messages leave it in place. While the app reconnects, it cancels pending requests and disables asking. The answer stays visible for the same account and session. Page responses from a different snapshot are rejected. Late responses cannot restore cleared data. Leaving Analytics clears the answer and source. Server source links keep their original deadline.
 
@@ -38,6 +38,6 @@ For the browser check, install the locked dependencies in `frontend` and `tools/
 node tools/visual-capture/question-interface.mjs /absolute/path/to/new-output
 ```
 
-The test page uses synthetic responses and is not a production entry point. The check exercises keyboard submission, pagination, source text, history loading, reconnection, arrivals, account changes, narrow layout, and accessibility. It records screenshots and a report.
+The test page uses synthetic responses and is not a production entry point. The check exercises keyboard submission, pagination, message context, inbox navigation, reconnection, arrivals, account changes, narrow layout, and accessibility. It records screenshots and a report.
 
 These checks do not establish pricing accuracy, production message-type evidence, laptop capacity, or installer size. No model or dependency download is introduced by the interface.

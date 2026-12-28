@@ -13,6 +13,7 @@ from app.models.insights import FindingsCategoryFilter, FindingsResponse, Findin
 from app.nlp import profile_authentication as authentication, v2
 from app.nlp.contracts import NlpBoundaryError
 from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_bytes, read_profile
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup, advance
 from tests.test_nlp_processing_publication import ConformanceAdapter, failed_response
 from tests.test_nlp_profile_authentication import keys, sign
@@ -196,8 +197,8 @@ def test_subset_processing_report_read_and_previous_window_use_only_declared_tas
     assert mentions.rows[0].occurrences == 4 and mentions.rows[0].supporting_messages == 2
     spans = [e.reference.span for e in response.evidence_page.items if e.task == 'concept_mentions']
     assert sorted((s.start, s.end) for s in spans) == [(2, 6), (2, 6), (7, 11), (7, 11)]
-    resolved = resources.resolve(policy, response.evidence_page.items[-1].reference)
-    assert resolved.text == '😀 echo echo'
+    resolved = read_card(resources, policy, response.evidence_page.items[-1].reference)
+    assert resolved.anchor.text == '😀 echo echo'
     bounded = resources.findings(policy, plan.model_copy(update={
         'start_date': fixture.clock.now - timedelta(days=9), 'end_date': fixture.clock.now}))
     assert {t.task for t in bounded.comparison.tasks} == declared
@@ -292,7 +293,7 @@ def test_subset_erasure_revokes_published_read_and_evidence(subset):
     reference = response.evidence_page.items[0].reference
     CreatorVaultRetention(fixture.repositories.database, clock=lambda: fixture.clock.now).delete_all(ACCOUNT)
     with pytest.raises(ProjectionUnavailable): resources.findings(policy, plan)
-    with pytest.raises(EvidenceUnavailable): resources.resolve(policy, reference)
+    with pytest.raises(EvidenceUnavailable): read_card(resources, policy, reference)
 
 
 def test_shared_published_subset_wire_fixture(subset, tmp_path):
@@ -302,7 +303,7 @@ def test_shared_published_subset_wire_fixture(subset, tmp_path):
         'start_date': fixture.clock.now - timedelta(days=9), 'end_date': fixture.clock.now}))
     reference = next(e.reference for e in response.evidence_page.items
                      if e.task == 'concept_mentions' and e.reference.span.start == 7)
-    evidence = resources.resolve(policy, reference)
+    evidence = read_card(resources, policy, reference)
     kind = 'mentions' if len(profile.bindings) == 1 else 'joint'
     for name, value in (
         (f'findings-response-{kind}.v5.json', response.model_dump(mode='json')),
