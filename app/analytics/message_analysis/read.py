@@ -223,9 +223,10 @@ class MessageAnalysis:
         if self.counted_from:
             return None
         messages, (chats, people) = self._sums["messages"], self._people
-        subjects = {kind: (count, uses) for kind, count, uses in self._db.execute(
-            "SELECT kind,count(*),sum(messages) FROM message_analysis_subjects WHERE account_no=? GROUP BY kind", (self._account_no,))}
-        (topics, topic_uses), (entities, entity_uses) = subjects.get(TOPIC, (0, 0)), subjects.get(ENTITY, (0, 0))
+        subjects = """SELECT count(*),ifnull(sum(messages),0) FROM message_analysis_subjects
+            WHERE account_no=? AND kind=?"""
+        topics, topic_uses = self._db.execute(subjects, (self._account_no, TOPIC)).fetchone()
+        entities, entity_uses = self._db.execute(subjects, (self._account_no, ENTITY)).fetchone()
         nodes = dict(affect_state=messages, conversation=chats, engagement_state=messages, entity=entities,
                      message=messages, participant=people + 1 if messages else 0, topic=topics)
         edges = dict(contains=messages, expresses_affect=messages, has_engagement_state=messages, mentions_entity=entity_uses,
@@ -262,9 +263,10 @@ class MessageAnalysis:
         # The days from start to stop count as a whole. Each part then adds messages, or takes away those outside the
         # period, whichever is less of its day.
         start, stop, parts = first // DAY_US, last // DAY_US + 1, []
-        if last - first < DAY_US // 2:
+        whole = first == self.first and last == self.last
+        if not whole and last - first < DAY_US // 2:
             stop, parts = start, [(first, last, 1)]
-        else:
+        elif not whole:
             if first % DAY_US > DAY_US // 2:
                 start += 1
                 parts.append((first, start * DAY_US - 1, 1))
@@ -276,10 +278,14 @@ class MessageAnalysis:
             else:
                 parts.append((last + 1, stop * DAY_US - 1, -1))
         self._add_sums(totals, start, stop, parts)
-        self._leave_out_earlier(totals.responses, first, last)
+        if whole:
+            # Every chat starts in the window, so its first turn is already correct in the day sums.
+            totals.responses.chats = self._people[0]
+        else:
+            self._leave_out_earlier(totals.responses, first, last)
         totals.first, totals.last = moment(first), moment(last)
         lower, upper = window.start or totals.first, window.end or totals.last
-        self._add_topics(totals, start, stop, parts, first, microseconds(lower + (upper - lower) / 2))
+        self._add_topics(totals, start, stop, parts, microseconds(lower + (upper - lower) / 2))
         return totals
 
     def _add_sums(self, totals: WindowTotals, start: int, stop: int, parts) -> None:
@@ -324,7 +330,7 @@ class MessageAnalysis:
         responses.ticks -= crossing_us
         responses.chats = chats
 
-    def _add_topics(self, totals: WindowTotals, start: int, stop: int, parts, first: int, middle: int) -> None:
+    def _add_topics(self, totals: WindowTotals, start: int, stop: int, parts, middle: int) -> None:
         """Count the topics of the period, and those of its first half for the trend."""
         db, account_no, split = self._db, self._account_no, middle // DAY_US
         for name, count, early in db.execute("""SELECT name,sum(mentions),sum(CASE WHEN key<? THEN mentions ELSE 0 END)
