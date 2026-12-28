@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from fractions import Fraction
 from functools import cached_property
@@ -25,6 +25,7 @@ from app.analytics.summary_buckets import ConversationTotals, Responses, WindowT
 from app.models.analytics import (
     AnalyticsWindow, AnalyzerProvenance, ConversationMetrics, CreatorMetrics, GraphProjectionSummary, WindowScope,
 )
+from app.persistence import sqlite_api
 from app.persistence.database import LocalSQLite
 
 # Later than any message.
@@ -61,10 +62,18 @@ class MessageAnalysisUnavailable(RuntimeError):
 @contextmanager
 def source_snapshot(database, budget=None):
     """Give every query on a pinned file the same deadline, including opening and closing witnesses."""
-    if budget is not None:
+    if budget is None:
+        with database.read_snapshot() as db:
+            yield db
+        return
+    timeout = max(1, int(budget.remaining_seconds() * 1000))
+    try:
+        with database.read_snapshot(busy_timeout_ms=timeout) as db, bounded_sql(db, budget):
+            yield db
+    except sqlite_api.OperationalError:
+        # A cold open can exhaust the deadline before the SQL progress handler exists.
         budget.check()
-    with database.read_snapshot() as db, bounded_sql(db, budget) if budget is not None else nullcontext():
-        yield db
+        raise
 
 
 @contextmanager

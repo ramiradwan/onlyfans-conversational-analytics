@@ -895,6 +895,55 @@ def test_shutdown_waits_for_a_cancelled_question_to_release_both_snapshots(world
     asyncio.run(cancel())
 
 
+@pytest.mark.parametrize("fail_at", [None, 1, 2, 3])
+def test_question_deadline_limits_new_connections_from_native_open(questions, monkeypatch, fail_at):
+    from functools import partial
+    from app.analytics import query_runtime
+
+    world, resources = questions
+    send(world, world.add_chat(world.accounts[0]), timedelta(days=1), inbound=False)
+    world.follow()
+    opens, now = [], 0.0
+
+    class Connection(database_module._TrackedConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.open_wait = kwargs["timeout"]
+
+        def execute(self, sql, parameters=(), /):
+            nonlocal now
+            if sql == "PRAGMA journal_mode":
+                wait = super().execute("PRAGMA busy_timeout").fetchone()[0]
+                opens.append((self._tracked_path, self.open_wait, wait))
+                if len(opens) == fail_at:
+                    now = 1.0
+                    raise database_module.sqlite3.OperationalError("database is locked")
+                now += 0.25
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(database_module, "_TrackedConnection", Connection)
+    monkeypatch.setattr(query_runtime, "AnalyticsQuestionService",
+                        partial(query_runtime.AnalyticsQuestionService, monotonic=lambda: now))
+    with world.messages.nothing_kept(), world.rows.nothing_kept():
+        with pytest.raises(QuestionLimitExceeded) if fail_at else nullcontext():
+            ask(world, resources)
+    expected = [(world.rows.path, 1, 1000), (world.messages.path, 0.75, 750), (world.messages.path, 0.5, 500)]
+    assert opens == expected[:fail_at]
+
+
+def test_short_snapshot_timeout_does_not_change_the_next_loan(questions):
+    world, _ = questions
+    for store in (world.messages, world.rows):
+        with store.nothing_kept(), store.read_snapshot() as baseline:
+            original = baseline.execute("PRAGMA busy_timeout").fetchone()[0]
+        with store.read_snapshot(busy_timeout_ms=123) as limited:
+            assert store.busy_timeout_ms == original
+            assert limited.execute("PRAGMA busy_timeout").fetchone()[0] == 123
+        with store.read_snapshot() as ordinary:
+            assert ordinary is limited
+            assert ordinary.execute("PRAGMA busy_timeout").fetchone()[0] == original
+
+
 @pytest.mark.parametrize("stage", ["head", "position", "closing"])
 def test_question_deadline_interrupts_opening_and_closing_sql(questions, monkeypatch, stage):
     from functools import partial
