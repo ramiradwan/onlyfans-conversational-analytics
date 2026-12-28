@@ -6,6 +6,7 @@
 - Amended: 2026-12-27 (Summary during cleanup).
 - Amended: 2026-12-28 (retire unused generation data by family).
 - Amended: 2026-12-28 (read bounded questions from the rows).
+- Amended: 2026-12-28 (use revision marks to retire old message locations).
 - Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), section "Analytics projection activation", once the last step below is done
 
 ## Decision
@@ -14,13 +15,13 @@
 
 One thread follows `canonical.sqlite3` after each commit. It reads the change record in the order of revisions and applies the changes in small transactions. The same transaction stores the position: the epoch, the revision and the random mark of that revision. The follower never writes to the messages file.
 
-The stored position moves at the end of a revision. A process that ends in the middle of one does that revision again from its start, and the comparison of chats behind a cleaned change record as a whole. When another connection holds the file, the thread waits and goes on where it was.
+The stored position distinguishes the revision of the snapshot from the last revision applied in full. A process that ends in the middle of a revision does that revision again from its start. When another connection holds the file, the thread waits and goes on where it was.
 
-The messages file keeps two additions. `canonical_revision_marks` holds a random mark for each of the last 20,000 revisions, so an older copy that reaches the same revision again is noticed. `canonical_consumed_locations` holds the revision up to which a finished generation has removed row numbers from the change record. A follower behind it compares the chats that changed since its position.
+The messages file keeps a random mark for each revision within the last 20,000 revision numbers. An older copy that reaches the same revision again has another mark. A follower can use the change record only if its snapshot still matches and the last revision applied in full is at least as recent as the oldest retained mark. Otherwise it retires the account's rows and starts again.
 
 A row is found by the row number of its message. SQLite can give the number of a removed message to a new one, so whatever a number has is removed before its present message is stored. The messages file is therefore never rebuilt with `VACUUM`.
 
-`read_message_analysis` is the only way to these rows. It opens a snapshot of each file and compares the positions. It refuses if the rows are behind, being compared or past their time, and it refuses a period in which rows are missing or of another analyzer version. It never answers from an earlier state and never adds up rows of two analyzer versions. Other modules don't name the tables.
+`read_message_analysis` is the only way to these rows. It opens a snapshot of each file and compares the positions. It refuses if the rows are behind, being retired or past their time, and it refuses a period in which rows are missing or of another analyzer version. It never answers from an earlier state and never adds up rows of two analyzer versions. Other modules don't name the tables.
 
 A row leaves with its message, and at the latest 90 days after the message was sent. The entry of a message without a row leaves in the same way. A deletion is acknowledged only when the rows have reached its revision.
 
@@ -38,8 +39,8 @@ The code opens each file on its own connection instead of attaching one to the o
 
 ## Consequences
 
-- A reader has to handle a refusal. A short one ends when the follower has caught up, a long one while an exchanged file is compared or messages are analyzed. After a change of the analyzers the long one ends for the newest period first.
-- Replaced files need no separate procedure. A new analytics file is filled again from the newest message on. After an older messages file, rows stay only if their message is still the same.
+- A reader has to handle a refusal. A short one ends when the follower has caught up. A longer one can last while the follower retires old analysis and counts messages again.
+- After a file replacement, the follower fills a new account from the newest message on. The newest periods can answer first.
 - A message whose analysis fails has no row. It counts as eligible, so the coverage of the values is below 1 until the analysis works or the message leaves. It is tried again after a start and then once a day. A generation isn't built at all when one message fails.
 - Once a day, and for the first time the day after an account was added, the follower analyzes every message again and compares rows and sums. It repairs and counts a difference and logs nothing but the number. Without this a wrong sum would stay unnoticed.
 - The rows are filled only while `MESSAGE_ANALYSIS_ENABLED` is on. Otherwise the thread removes the rows of an earlier run and ends.
@@ -71,6 +72,7 @@ A cursor identifies the read using the revision mark, source change token, store
 
 - [ADR 0009](0009-local-first-topology-and-persistence.md), [ADR 0019](0019-encrypted-local-persistence.md), [ADR 0020](0020-projection-store-topology-and-activation.md)
 - `app/analytics/message_analysis/`, `app/analytics/sql/0053_message_analysis.sql`, `app/persistence/sql/0040_canonical_revision_marks.sql`
+- `app/persistence/sql/0045_change_location_history.sql`
 
 ### 2026-12-28 Retiring unused generation data
 
@@ -79,3 +81,11 @@ After the last generation is retired, no publication can use its version tables.
 Clearing whole trees avoids rewriting the same index pages for each group of messages. A large tree can still hold the writer longer than a small batch. The follower checks for shutdown between trees and resumes from the remaining tables. If generations are enabled again, a new publication still discards that account’s remaining versions before writing its own.
 
 A tree clear skips row triggers. Each transaction that clears a family therefore advances the [generation content epoch](0036-validated-generation-receipts.md) once. A rollback restores the old data, schema and epoch together.
+
+### 2026-12-28 Retiring old message locations
+
+A publication used to remove old message locations. An account using rows has no publications, so those locations could accumulate. Migration 0045 removes the publication triggers and the separate record of consumed locations. During upgrade it discards marks before the last consumed revision of the same epoch. Marks at and after that revision still identify the same snapshots.
+
+When a writer commits changes, it retires locations older than the oldest retained mark in that account. The work is bounded by the number of stamps the transaction publishes, with a minimum budget of 64 so small writes can clear a backlog. A large import can take several commits to clear. The same transaction keeps the latest change to each conversation, including one that has lost its last message. Readers of conversation changes still see the same set. A write in progress keeps its location until it receives its final revision.
+
+The last applied revision can lie between marks when a writer skips revision numbers. The follower checks whether history covers that revision. If it does not, row numbers and stream positions alone cannot prove that the messages have the same content. The follower retires the old rows and missing entries in bounded groups, keeping reads closed through restarts and further file changes. Registration then starts the account at the current mark. The Summary marker also includes that mark so a different history at the same revision and message count triggers a new read.

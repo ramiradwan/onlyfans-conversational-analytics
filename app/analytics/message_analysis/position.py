@@ -22,16 +22,12 @@ class Head(NamedTuple):
     epoch: bytes
     revision: int
     mark: bytes
-    # Changes up to this revision may have lost the row numbers of their messages.
-    consumed: int
 
 
 def read_heads(source, account: str | None = None) -> dict[str, Head]:
-    return {row[0]: Head(*row) for row in source.execute("""SELECT h.creator_account_id,e.epoch,h.canonical_revision,m.mark,
-            CASE WHEN c.epoch=e.epoch THEN c.revision ELSE 0 END
+    return {row[0]: Head(*row) for row in source.execute("""SELECT h.creator_account_id,e.epoch,h.canonical_revision,m.mark
         FROM account_heads h JOIN canonical_change_epochs e USING (creator_account_id)
         JOIN canonical_revision_marks m ON m.creator_account_id=h.creator_account_id AND m.revision=h.canonical_revision
-        LEFT JOIN canonical_consumed_locations c ON c.creator_account_id=h.creator_account_id
         WHERE ?1 IS NULL OR h.creator_account_id=?1""", (account,))}
 
 
@@ -40,10 +36,15 @@ def read_position(db, account: str) -> Any | None:
 
 
 def continues(source, position, head: Head) -> bool:
-    """Whether the messages file still contains the state that the rows were read from."""
+    """Verify both the snapshot and the history needed to finish applying it.
+
+    Halfway through a group the mark can be current but the applied changes far
+    behind. A jump in revisions can leave applied between two marks.
+    """
     return position["epoch"] == head.epoch and source.execute(
-        "SELECT 1 FROM canonical_revision_marks WHERE creator_account_id=? AND revision=? AND mark=?",
-        (head.account, position["revision"], position["mark"])).fetchone() is not None
+        """SELECT 1 FROM canonical_revision_marks WHERE creator_account_id=?1 AND revision=?2 AND mark=?3
+           AND EXISTS (SELECT 1 FROM canonical_revision_marks WHERE creator_account_id=?1 AND revision<=?4)""",
+        (head.account, position["revision"], position["mark"], position["applied"])).fetchone() is not None
 
 
 def at_head(position, head: Head) -> bool:

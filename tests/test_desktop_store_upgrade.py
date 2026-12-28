@@ -251,7 +251,7 @@ def test_messages_keep_their_row_numbers_and_get_their_analysis(tmp_path):
     before = numbers()
     assert len(before) < before[-1][0]
     admit(root)
-    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (44, 53) and numbers() == before
+    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (45, 53) and numbers() == before
     world.catalogs = None, None
     world.open(root)
     world.follow()
@@ -319,7 +319,7 @@ def test_next_start_completes_the_state_a_failed_update_left(sealed_publications
     assert len(failed) == 1
     # Canonical storage is migrated, analytics storage is untouched and the intent is on disk.
     assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "intent"
-    assert version(desktop, CANONICAL) == 44 and contents(desktop, ANALYTICS) == before
+    assert version(desktop, CANONICAL) == 45 and contents(desktop, ANALYTICS) == before
     if installed:
         release(monkeypatch, tmp_path, "0.7.6")
     admit(desktop)
@@ -359,7 +359,7 @@ def test_closed_reading_keeps_its_proof_and_finds_an_unlisted_chat_before_admiss
     before = history.account_revision(account)[0]
     install(root)
     admit(root)
-    assert version(root, CANONICAL) == 44
+    assert version(root, CANONICAL) == 45
     with history.database.read() as db:
         assert not reading(db, account).complete
         applied_at, = db.execute("SELECT applied_at FROM schema_migrations WHERE version=42").fetchone()
@@ -420,7 +420,7 @@ def test_delete_all_upgrade_resets_lost_receipts_and_preserves_a_valid_first_upl
         dict(tombstone=False, message=newer)], stream_id=lost.agent_stream_id)).status == "accepted"
     install(root)
     admit(root)
-    assert version(root, CANONICAL) == 44
+    assert version(root, CANONICAL) == 45
     assert history.checkpoint(key) is None and history.pending_snapshot(key) is None
     assert history.pending_snapshot(lost) is None
     assert history.pending_snapshot(first) == (first_id, 1)

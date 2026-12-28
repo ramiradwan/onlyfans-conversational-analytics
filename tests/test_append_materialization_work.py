@@ -259,7 +259,7 @@ def _compare_publications(tmp_path, analytics_schema, chats, size):
 
 
 @pytest.mark.parametrize("removal", ["expiry", "erasure", "retirement"])
-def test_publication_retires_deleted_locator(tmp_path, analytics_schema, removal):
+def test_deleted_locator_ages_out_independently_of_publication(tmp_path, analytics_schema, removal):
     from datetime import timedelta
     from app.persistence.database import read_canonical_changes
     from app.persistence.retention import CreatorVaultRetention
@@ -291,14 +291,20 @@ def test_publication_retires_deleted_locator(tmp_path, analytics_schema, removal
             assert f.pipeline.project_account(ACCOUNT).changed
         with f.stores.database.read() as db:
             assert not db.execute("SELECT 1 FROM analysis_messages WHERE message_id='due'").fetchone()
+        with database.transaction() as db:
+            assert db.execute("SELECT 1 FROM canonical_change_record WHERE locator=?", (locator,)).fetchone()
+            assert read_canonical_changes(db, ACCOUNT, start) == expected
+            db.execute("INSERT INTO canonical_change_requests VALUES (?,'conversation','chat-0')", (ACCOUNT,))
+            db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+20000 WHERE creator_account_id=?",
+                       (ACCOUNT,))
         with database.read() as db:
             assert not db.execute("SELECT 1 FROM canonical_change_record WHERE locator=?", (locator,)).fetchone()
-            assert read_canonical_changes(db, ACCOUNT, start) == expected
+            assert read_canonical_changes(db, ACCOUNT, start)[1] == expected[1]
     finally:
         cleanup(f)
 
 
-def test_locator_count_tracks_unpublished_changes(tmp_path, analytics_schema):
+def test_publication_does_not_consume_late_or_earlier_locations(tmp_path, analytics_schema):
     from tests.continuous_analytics_fixture import make_fixture
 
     f = make_fixture(tmp_path, conversations=1, messages=1, schema=analytics_schema)
@@ -316,16 +322,23 @@ def test_locator_count_tracks_unpublished_changes(tmp_path, analytics_schema):
             f.pipeline.publish_candidate(candidate)
             with database.read() as db:
                 assert [tuple(row) for row in db.execute(
-                    "SELECT locator,revision FROM canonical_change_record ORDER BY revision"
-                )] == [("", candidate.source_revision), (latest, candidate.source_revision + 1)]
+                    "SELECT locator,revision FROM canonical_change_record WHERE revision>?", (candidate.source_revision,)
+                )] == [(latest, candidate.source_revision + 1)]
+                assert db.execute("SELECT count(*) FROM canonical_change_record WHERE locator!='' AND revision=?",
+                                  (candidate.source_revision,)).fetchone()[0] == 25
         cold_equal(f, f.pipeline.project_account(ACCOUNT).artifact)
+        for _ in range(2):
+            with database.transaction() as db:
+                db.execute("INSERT INTO canonical_change_requests VALUES (?,'conversation','chat-0')", (ACCOUNT,))
+                db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+20000 WHERE creator_account_id=?",
+                           (ACCOUNT,))
         with database.read() as db:
             assert db.execute("SELECT count(*) FROM canonical_change_record").fetchone()[0] == 1
     finally:
         cleanup(f)
 
 
-def test_point_changes_refuses_parent_before_consumed_cut(tmp_path, analytics_schema):
+def test_point_changes_refuses_superseded_parent(tmp_path, analytics_schema):
     from app.analytics.graph_analysis_inputs import point_changes
     from tests.continuous_analytics_fixture import make_fixture
 
@@ -344,6 +357,30 @@ def test_point_changes_refuses_parent_before_consumed_cut(tmp_path, analytics_sc
         with f.source.build_snapshot():
             current = f.source.analytics_snapshot(ACCOUNT)
             assert point_changes(current, ACCOUNT, previous, lambda: None) is None
+    finally:
+        cleanup(f)
+
+
+def test_point_changes_refuses_a_current_publication_outside_retained_history(tmp_path, analytics_schema):
+    from app.analytics.graph_analysis_inputs import point_changes
+    from tests.continuous_analytics_fixture import make_fixture
+
+    f = make_fixture(tmp_path, conversations=1, messages=1, schema=analytics_schema)
+    try:
+        f.pipeline.project_account(ACCOUNT)
+        with f.stores.database.read() as db:
+            parent = db.execute("SELECT * FROM projection_generations WHERE status='active'").fetchone()
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "extra", NOW, 2)
+        with f.source.build_snapshot():
+            assert point_changes(f.source.analytics_snapshot(ACCOUNT), ACCOUNT, parent, lambda: None)[0]["chat-0"]
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-0", "latest", NOW, 3)
+            db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+20000 WHERE creator_account_id=?",
+                       (ACCOUNT,))
+        with f.source.build_snapshot():
+            assert point_changes(f.source.analytics_snapshot(ACCOUNT), ACCOUNT, parent, lambda: None) is None
+        cold_equal(f, f.pipeline.project_account(ACCOUNT).artifact)
     finally:
         cleanup(f)
 

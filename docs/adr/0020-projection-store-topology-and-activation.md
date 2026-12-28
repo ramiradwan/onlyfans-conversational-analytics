@@ -13,6 +13,7 @@
 - Amended: 2026-12-24 (remove an unusable inbox or analytics file once its replacement is open).
 - Amended: 2026-12-24 (analysis rows without activation, ADR 0061).
 - Amended: 2026-12-27 (Summary during cleanup, ADR 0061).
+- Amended: 2026-12-28 (message locations follow the retained revision marks, ADR 0061).
 - Supersedes: the three-file count in the ADR 0009 decision-outcome headline, the `projections.sqlite3` authority-table row in ADR 0009, and the projection-ownership sentence in ADR 0010, for the placement of derived output only
 
 ## Context and problem statement
@@ -207,7 +208,7 @@ The verifier checks each distinct conversation's nonempty message stream, every 
 
 Canonical migration 0035 adds the address of the changed message to the existing conversation stamp. An empty address still represents the scope itself. The pending marker, revision and epoch follow the same commit, reset and restore rules. A move records both addresses. An address only locates a row within the pinned account and chat. It carries no text or message ID. A message barrier and its purge can share a stamp. Removing an entire chat covers its departing ordinary messages. Imported rows still receive their own stamps. Readers of conversation scopes continue to see a set.
 
-The canonical transaction that completes a publication keeps the latest stamp for each conversation and drops message addresses through the published revision. Later changes stay available for the next build. Withdrawing the last completed witness also releases addresses when no newer reservation or publication can use them. The builder checks the witness sequence in its pinned snapshot. If the sequence has advanced, it reads the complete inputs. Older publication checks use the conversation stamps.
+Since canonical migration 0045 the messages file retires old addresses as it advances its own revision marks. [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) defines the retained history. Publication and withdrawal leave it untouched. The builder checks both the witness sequence and the parent revision mark in its pinned snapshot. If the sequence has advanced or the parent has fallen outside the retained history, it reads the complete inputs. Older publication checks use the conversation stamps.
 
 The builder combines those locations with conversations whose messages cross the cutoff and changes in acquisition coverage. It reads current evidence, immediate ordering neighbours and declared analyzer context. It replaces the affected conversation contributions, participant bridges and graph records in a private copy of the verifier's proof. The verifier derives its own selection from the witnessed parent, actual closures and private SQL rows. A schema or lineage gap, lost proof or uncertain selection takes the complete path.
 
