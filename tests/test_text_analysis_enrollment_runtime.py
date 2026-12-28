@@ -6,13 +6,13 @@ import hashlib
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
 from app.analytics import runtime
 from app.analytics.nlp_runtime import FindingsConfiguration, FindingsRuntime
-from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline
 from app.models.insights import FindingsRequest
 from app.analytics.errors import ProjectionBuildCancelled, ProjectionCoordinatorClosed, ProjectionUnavailable
 from app.analytics.nlp_processing import FindingsRunner
@@ -56,7 +56,6 @@ async def configured_execution_runtime(x,path):
     with runtime._RUNTIME_LOCK:
         previous_configuration=runtime._DEFAULT_CONFIGURATION
         owned=runtime.configure_default_analytics_runtime(x.source,backend='sqlite',projections_path=path,
-            canonical_database=x.repository.database,activation=x.f.repositories.projection_activation,
             findings=configuration)
         owned_configuration=runtime._DEFAULT_CONFIGURATION
     try:
@@ -86,7 +85,7 @@ async def configured_execution_runtime(x,path):
     finally:
         with runtime._RUNTIME_LOCK:
             assert runtime._DEFAULT_CONFIGURATION is owned_configuration, 'Execution fixture configuration owner changed'
-            assert runtime._RUNTIMES.get(id(x.source)) is owned, 'Execution fixture runtime owner changed'
+            assert runtime._RUNTIME is owned, 'Execution fixture runtime owner changed'
         assert await runtime.shutdown_default_analytics_runtime(timeout=15)
         with runtime._RUNTIME_LOCK:
             assert runtime._DEFAULT_CONFIGURATION is owned_configuration, 'Execution fixture configuration owner changed'
@@ -225,7 +224,7 @@ async def test_canonical_source_invalidation_retries_before_publication(tmp_path
                                    'WHERE creator_account_id=? AND message_id=?',(ACCOUNT,'m-0-0'))
                         db.execute('UPDATE account_heads SET canonical_revision=canonical_revision+1 '
                                    'WHERE creator_account_id=?',(ACCOUNT,))
-                    invalidated.append(scope.identity)
+                    invalidated.append(scope.token)
                     injected=True
         except ProjectionUnavailable as error:
             if injected:
@@ -236,7 +235,8 @@ async def test_canonical_source_invalidation_retries_before_publication(tmp_path
     monkeypatch.setattr(x.source,'open_processing_scope',source_scope)
     try:
         first=x.service.command(x.http_policy(),command(x))
-        reads=x.source.full_reads
+        read_account = Mock(wraps=x.source.account_read_model)
+        monkeypatch.setattr(x.source, 'account_read_model', read_account)
         async with configured_execution_runtime(x,tmp_path/'retry-runtime.sqlite3') as (owned,service):
             await eventually(lambda: published(owned,service))
             assert len(invalidated) == len(rejected) == 1
@@ -254,7 +254,7 @@ async def test_canonical_source_invalidation_retries_before_publication(tmp_path
             assert len(owned.findings._enrollments) == 1
             assert service.dependencies is owned.findings._service
             assert service.dependencies.findings.state(ACCOUNT)['mode'] == 'enabled'
-        assert x.source.full_reads == reads
+        read_account.assert_not_called()
     finally:
         close_execution_fixture(x)
 
@@ -274,9 +274,10 @@ async def test_before_first_child_projection_loss_discovers_canonical_enrollment
     try:
         first=x.service.command(x.http_policy(),command(x))
         assert not canonical(x)
-        reads=x.source.full_reads
+        read_account = Mock(wraps=x.source.account_read_model)
+        monkeypatch.setattr(x.source, 'account_read_model', read_account)
         async with configured_execution_runtime(x,tmp_path/'new-runtime.sqlite3') as (owned,service):
-            assert type(owned.pipeline) is LicensedAnalyticsPipeline
+            assert not owned.rows._admitted(ACCOUNT)
             try:
                 await eventually(lambda: published(owned,service))
             except TimeoutError:
@@ -298,7 +299,7 @@ async def test_before_first_child_projection_loss_discovers_canonical_enrollment
             assert len(owned.findings._enrollments) <= 16
             assert owned.findings._executor is not None
             assert service.dependencies.findings.state(ACCOUNT)['mode'] == 'enabled'
-        assert x.source.full_reads == reads
+        read_account.assert_not_called()
     finally:
         close_execution_fixture(x)
 
@@ -372,7 +373,7 @@ async def test_canonical_owner_is_installed_before_delayed_legacy_selection_rest
         x.dependencies.persistence.operation(dict(id=key,kind='select',state='pending',account=ACCOUNT,
             source_token=x.source.erasure_source_identity(ACCOUNT),expected=findings.selection_token(ACCOUNT),
             profile=x.profile.identity_digest()))
-        path=x.f.stores.database.path
+        path=x.f.stores.projections.path
         x.f.stores.projections.close()
         async with configured_execution_runtime(x,path) as (_,service):
             operation=next(op for op in service.dependencies.persistence.operations() if op['id'] == key)
@@ -392,10 +393,10 @@ async def test_enrollment_without_retained_record_never_authorizes_starter(tmp_p
         x.service.command(x.http_policy(),command(x,'pause'))
         async with configured_execution_runtime(x,tmp_path/'unanchored.sqlite3') as (owned,service):
             await eventually(lambda: ACCOUNT in owned.findings._enrollments)
-            assert type(owned.pipeline) is LicensedAnalyticsPipeline
-            assert owned.scheduler.pipeline is owned.pipeline
+            assert not owned.rows._admitted(ACCOUNT)
+            assert owned.scheduler.rows is owned.rows
             with pytest.raises(RuntimeAuthorizationDenied):
-                owned.scheduler.pipeline.build_candidate(ACCOUNT)
+                runtime._require_analysis_run(ACCOUNT)
             assert not canonical(x)
     finally:
         close_execution_fixture(x)
@@ -415,18 +416,18 @@ def test_runtime_observer_preserves_active_failures_and_accepts_expected_stop(st
 
 @pytest.fixture
 def composed(tmp_path, monkeypatch):
-    from app.analytics import licensed_pipeline, runtime
+    from app.security import analysis_authorization
     from tests.text_analysis_execution_fixture import close_execution_fixture, command, make_execution_fixture
     x = make_execution_fixture(tmp_path, 'joint')
     try:
         verified_grants(monkeypatch, x)
         # Stands in for a stored capability licence, which this fixture doesn't have.
-        monkeypatch.setattr(licensed_pipeline, 'require_stored_analysis_run', lambda store, account: None)
+        monkeypatch.setattr(analysis_authorization, 'require_stored_analysis_run', lambda store, account: None)
         scheduler = runtime.InProcessProjectionScheduler
 
-        def notices_only(pipeline, **options):
+        def notices_only(rows, **options):
             # Without the periodic reconciliation only a runtime notice publishes within the bound.
-            return scheduler(pipeline, **{**options, 'reconciliation_interval': 3600})
+            return scheduler(rows, **{**options, 'reconciliation_interval': 3600})
         monkeypatch.setattr(runtime, 'InProcessProjectionScheduler', notices_only)
         x.service.command(x.http_policy(), command(x))
         yield x
@@ -434,14 +435,8 @@ def composed(tmp_path, monkeypatch):
         close_execution_fixture(x)
 
 
-def active_generation(owned):
-    store = owned.findings._dependencies.store
-    with store.database.read() as db:
-        row = db.execute("SELECT generation_id,pipeline_revision FROM projection_generations "
-                         "WHERE creator_account_id=? AND status='active'", (account_ref(ACCOUNT),)).fetchone()
-    if row is not None:
-        assert row[1] == owned.pipeline.pipeline_revision
-        return row[0]
+def analysis_marker(owned):
+    return owned.rows.heads(ACCOUNT, None).get("metrics")
 
 
 @asynccontextmanager
@@ -454,7 +449,7 @@ async def held_turns(owned):
         with turns:
             return turn()
     owned.findings._turn = gated
-    settled = lambda: ACCOUNT not in owned.scheduler._work and active_generation(owned) is not None and not owned.scheduler.report_pending
+    settled = lambda: analysis_marker(owned) is not None and not owned.scheduler.report_pending
     for _ in range(50):
         await eventually(settled)
         await asyncio.to_thread(turns.acquire)
@@ -475,25 +470,23 @@ def request_for(owned, policy):
                            expected_publication_id=reference.publication_id)
 
 
-async def unchanged_graph(owned, before):
+async def unchanged_analysis(owned, before):
     from app.services import insights_service
-    current = await insights_service.active_projection(ACCOUNT)
-    assert active_generation(owned) == before
-    assert current.pipeline_revision == owned.pipeline.pipeline_revision
-    assert ACCOUNT not in owned.scheduler._work
+    current = await insights_service.build_analytics_update(ACCOUNT, None, None, owned)
+    assert current.creator_metrics.message_count == 2
+    assert analysis_marker(owned) == before
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('event', ['withdraw', 'remove', 'withdraw_derived_write_fails'])
-async def test_withdrawal_or_removal_blocks_reports_without_rebuilding_graph(composed, tmp_path, monkeypatch, event):
+async def test_withdrawal_or_removal_blocks_reports_without_changing_message_analysis(composed, tmp_path, monkeypatch, event):
     x = composed
     async with configured_execution_runtime(x, tmp_path / 'runtime.sqlite3') as (owned, service):
         await eventually(lambda: published(owned, service))
         policy = x.http_policy()
         async with held_turns(owned):
             # No turn straddles the event and no publication is in flight when it commits.
-            x.source.prepare_question_identity(ACCOUNT)
-            before = active_generation(owned)
+            before = analysis_marker(owned)
             request = request_for(owned, policy)
             report = owned.questions.findings(policy, request)
             assert report.tasks and all(task.eligible_messages == 2 for task in report.tasks)
@@ -512,8 +505,8 @@ async def test_withdrawal_or_removal_blocks_reports_without_rebuilding_graph(com
                     assert str(error) == 'synthetic_derived_write_failure'
             with pytest.raises(ProjectionUnavailable):
                 owned.questions.findings(policy, request)
-            await unchanged_graph(owned, before)
-        await unchanged_graph(owned, before)
+            await unchanged_analysis(owned, before)
+        await unchanged_analysis(owned, before)
         with pytest.raises(ProjectionUnavailable):
             owned.questions.findings(policy, request)
         assert not owned.findings.observed_failures
@@ -527,8 +520,7 @@ async def test_turn_reads_the_stored_profile_before_its_mode_check(composed, tmp
         policy, ref = x.http_policy(), account_ref(ACCOUNT)
         database = service.dependencies.findings.database
         async with held_turns(owned) as turn:
-            x.source.prepare_question_identity(ACCOUNT)
-            before = active_generation(owned)
+            before = analysis_marker(owned)
             request = request_for(owned, policy)
             service.dependencies.findings.mode(ACCOUNT, 'removed')
             # The turn never reads a null profile: the column refuses it.
@@ -544,11 +536,11 @@ async def test_turn_reads_the_stored_profile_before_its_mode_check(composed, tmp
                 await asyncio.to_thread(turn)
             frames = [entry.name for entry in failed.traceback]
             assert frames[frames.index('_current_enrollment_turn') + 1] == 'read_profile'
-            await unchanged_graph(owned, before)
+            await unchanged_analysis(owned, before)
             with pytest.raises(ProjectionUnavailable):
                 owned.questions.findings(policy, request)
             with database.transaction() as db:
                 db.execute('UPDATE nlp_accounts SET profile_json=? WHERE account_ref=?', (stored, ref))
-        await unchanged_graph(owned, before)
+        await unchanged_analysis(owned, before)
         with pytest.raises(ProjectionUnavailable):
             owned.questions.findings(policy, request)

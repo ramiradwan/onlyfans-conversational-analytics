@@ -1497,9 +1497,9 @@ def test_restore_preserves_retirement_without_reusing_a_stale_projection(data, t
 
     f, repo, *_ = data
     seal(data)
-    f.pipeline.project_account(ACCOUNT)
+    f.follow()
     backup_canonical_database(repo.database, tmp_path / 'canonical.backup')
-    backup_projections_database(f.stores.database, tmp_path / 'projection.backup')
+    backup_projections_database(f.stores.projections.database, tmp_path / 'projection.backup')
     if retired:
         with repo.database.transaction() as db:
             retire_scope(db, ACCOUNT, 'message', 'm-0-0')
@@ -2247,28 +2247,49 @@ def test_caught_promotion_failure_poisons_the_writer(compact, monkeypatch):
         assert db.execute('SELECT state FROM knowledge_jobs WHERE job_id=?', (spec.job_id,)).fetchone()[0] == 'running'
         assert not db.execute('SELECT 1 FROM knowledge_results LIMIT 1').fetchone()
 
-def test_saved_marker_follows_sealed_result_and_metrics(data, monkeypatch):
+def test_saved_marker_follows_sealed_result_and_message_revision(data, monkeypatch):
     from types import SimpleNamespace
     from contextlib import nullcontext
     from app.api.endpoints import saved_data
     from app.startup_state import StartupStates
 
-    _, repo, spec, *_ = data
+    fixture, repo, spec, *_ = data
     owner = SimpleNamespace(creator_account_id=spec.creator_account_id, installation_id=spec.installation_id,
                             organization_id=spec.organization_id)
     monkeypatch.setattr(saved_data, "transport_manager", SimpleNamespace(canonical_database=repo.database))
     monkeypatch.setattr(saved_data, "_access_owner", lambda *_: owner)
     monkeypatch.setattr(saved_data, "_sessions", SimpleNamespace(is_open=lambda *_: True))
     store = SimpleNamespace(database=SimpleNamespace(transaction=lambda **_: nullcontext(None)))
-    state = SimpleNamespace(startup_states=StartupStates(lambda: None))
+    monkeypatch.setattr(saved_data, "analytics_source", SimpleNamespace(readiness=lambda _: "ready"))
+    state = SimpleNamespace(startup_states=StartupStates(lambda: None),
+                            analytics_scheduler=SimpleNamespace(rows=fixture.rows, closed=False))
     request = SimpleNamespace(app=SimpleNamespace(state=state), cookies={})
     watch = saved_data.saved_session_events(request, store)
     before = watch.read()
     seal(data)
+    sealed = watch.read()
+    assert sealed != before
+    wake = []
+    with watch.database.observe_commits(lambda: wake.append(True)):
+        fixture.follow()
+        assert wake
     after = watch.read()
-    assert after != before
+    assert after != sealed and after == watch.read()
     with repo.database.transaction() as db:
-        db.execute("""INSERT INTO analytics_projection_witness_sequences VALUES(?,1)
-                      ON CONFLICT(creator_account_id) DO UPDATE SET last_witness_sequence=last_witness_sequence+1""",
-                   (owner.creator_account_id,))
+        db.execute("""INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at)
+                      VALUES ('unrelated',1,?)""", (fixture.clock.now.isoformat(),))
+    assert watch.read() == after
+    state.analytics_scheduler.closed = True
+    assert watch.read() == sealed
+    state.analytics_scheduler.closed = False
+    fixture.clock.now += timedelta(days=90)
+    assert watch.read() == sealed
+    fixture.clock.now -= timedelta(days=90)
+    assert watch.read() == after
+    with repo.database.transaction() as db:
+        assert db.execute("""UPDATE account_heads SET canonical_revision=canonical_revision+1
+                             WHERE creator_account_id=?""", (owner.creator_account_id,)).rowcount == 1
     assert watch.read() != after
+    monkeypatch.setattr(saved_data._sessions, "is_open", lambda *_: False)
+    monkeypatch.setattr(fixture.rows, "read", lambda *_a, **_kw: pytest.fail("locked archive read"))
+    assert watch.read() == ("locked",)

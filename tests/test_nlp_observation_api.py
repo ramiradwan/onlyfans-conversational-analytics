@@ -8,14 +8,13 @@ import pytest
 from starlette.requests import Request
 
 from app.analytics.errors import ProjectionUnavailable
-from app.analytics.validation_receipt import content_stamp
 from app.api.activation import require_activated_runtime
 from app.api.dependencies import get_authenticated_account_session
 from app.api.endpoints import insights
 from app.security.local_sessions import build_runtime_policy
 from app.security.runtime_policy import AuthContext
 from app.services import insights_service
-from tests.test_nlp_read_projection import api, ready  # noqa: F401
+from tests.test_nlp_read_projection import api, ready, report_snapshot  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier('integration')
 PATH = '/api/v1/insights/findings/observations'
@@ -144,8 +143,8 @@ def test_observation_http_uses_existing_error_contract(closed_api):
 def test_observation_http_reads_topic_and_literal_sources_without_writes_or_recovery(api, ready):
     client, scheduler = api
     base = ready.request.model_dump(mode='json', include={'request_version', 'expected_publication_id'})
-    with ready.fixture.stores.database.read() as db:
-        before = content_stamp(db)
+    with ready.fixture.stores.projections.database.read() as db:
+        before = report_snapshot(db)
     topic = client.get(PATH, params=base | {'category_task': 'message_topics', 'category_id': 'topic.synthetic'})
     assert topic.status_code == 200, topic.text
     assert topic.headers['cache-control'] == 'no-store'
@@ -176,6 +175,6 @@ def test_observation_http_reads_topic_and_literal_sources_without_writes_or_reco
     stale = client.get(PATH, params=base | {'category_task': 'message_topics', 'category_id': 'topic.synthetic',
         'expected_view_sha256': DIGEST})
     assert stale.status_code == 503 and stale.headers['cache-control'] == 'no-store'
-    with ready.fixture.stores.database.read() as db:
-        assert content_stamp(db) == before
+    with ready.fixture.stores.projections.database.read() as db:
+        assert report_snapshot(db) == before
     assert not scheduler

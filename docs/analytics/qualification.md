@@ -25,9 +25,9 @@ python -m pytest tests/test_analytics_question_cases.py tests/test_analytics_bas
 python tools/qualify_analytics_baseline.py --output /path/to/new-baseline-evidence
 ```
 
-The baseline records source hashes, runtime versions, exact test selections, fixed Hypothesis seed, profiles, timings, exit codes and JUnit counts. Reports stay local until reviewed for sharing. An incomplete or timed-out run cannot qualify. Coverage includes analytics, graph storage, publication, authorization, retention, deterministic rebuilds, convergence, deletion and injected faults. Linux source tests supplement native Windows checks without establishing packaged behavior or laptop capacity.
+The baseline records source hashes, runtime versions, exact test selections, fixed Hypothesis seed, profiles, timings, exit codes and JUnit counts. Reports stay local until reviewed for sharing. An incomplete or timed-out run cannot qualify. Coverage includes stored rows, independent graph export, authorization, retention, deterministic analysis, convergence, deletion and injected faults. Linux source tests supplement native Windows checks without establishing packaged behavior or laptop capacity.
 
-Question fixtures contain manually specified answers checked by an independent structural validator. Enabling a query also requires endpoint authorization, pagination, generation-change, work-limit and source-resolution checks.
+Question fixtures contain manually specified answers checked by an independent structural validator. Enabling a query also requires endpoint authorization, pagination, snapshot changes, work-limit and source-resolution checks.
 
 ## Language quality
 
@@ -43,11 +43,13 @@ Use the manifest's Windows virtual-machine profiles with four virtual processors
 
 Exercise 10,000 and 100,000 retained messages. The 1,000,000-message workload is an optional stress case. Put half the messages in one conversation and distribute the remainder across 100 conversations. Use deterministic synthetic content, alternating direction and event times spread across the 48 hours before a fixed evaluation clock. Exercise stable timestamp ties separately.
 
-Measure a cold build, unchanged rebuild, one new message, 100 edits, 100 deletions and 10,000 historical messages interleaved with 100 live messages. Record source counts and revisions around each mutation. Compare semantic results with literal cases and an independent full rebuild.
+The `analytics-closure.v3` campaign dates synthetic messages from the UTC creation time in its immutable context. Each process uses the same dates. The verifier derives the clock again from that context. The manifest's fixed clock remains available for standalone fixtures. Keep query validity and expiry on system UTC. An answer must report a check time within the observed request interval. An aged-out fixture cannot qualify. Start a fresh campaign if the history falls outside retention.
 
-Report canonical ingestion, enrichment, graph construction, publication, end-to-end visibility, process-tree peak memory and backlog drain rate separately. Preparation stays outside operation latency and inside its execution guard. Retain failed and cancelled operations.
+Measure startup, an unchanged read, one new message, 100 conflicting observations of existing messages, 100 deletions and 10,000 historical messages interleaved with 100 live messages. Check that the conflicts leave the original text intact. A source-only diagnostic also exercises 100 direct edits to check that changed inputs update their rows. Record source counts and revisions around each mutation. Compare answers with literal cases and an independent calculation from canonical messages.
 
-For each enabled question, collect 100 warm calls after five warm-ups, with page size 50 and fixed filters. Report nearest-rank p95, maximum, errors, scanned records and truncation. At 100,000 messages the reference profile requires warm p95 at most one second and each committed-message visibility probe at most ten seconds, including cleanup and drained backlog. The constrained profile preserves correctness and stability checks and reports latency without these reference-profile limits.
+Report canonical ingestion, row catch-up, end-to-end visibility and process-tree peak memory separately. Preparation stays outside operation latency and inside its execution guard. Retain failed and cancelled operations.
+
+For each enabled question, collect 100 warm calls after five warm-ups, with page size 50 and fixed filters. Report nearest-rank p95, maximum, errors, scanned records and truncation. At 100,000 messages the reference profile requires warm p95 at most one second and each committed-message visibility probe at most ten seconds, including the check for current rows and completed cleanup. The constrained profile preserves correctness and stability checks and reports latency without these reference-profile limits.
 
 Before distributing an optional model, compare the same application build with and without its pack. Record compressed installer size, unpacked bytes, runtime and model download closure, temporary disk needs, cold and warm inference, and peak memory. Record unavailable measurements as null with a reason. Source tests cannot establish installer size or frozen-runtime compatibility.
 
@@ -110,7 +112,7 @@ Run every manifest case and state on both profiles. Each sample set uses a fresh
 
 ## Packaged behavior
 
-The packaged track runs the exact artifacts through normal Agent capture, consent, pairing and authenticated delivery. Creator deletions use the authenticated Vault command. Each operation records admitted canonical commits, actual source revisions, current question results, synchronous cleanup and drained backlog. Synthetic source writes cannot substitute for authorized ingestion.
+The packaged track runs the exact artifacts through normal Agent capture, consent, pairing and authenticated delivery. Creator deletions use the authenticated Vault command. Each operation records admitted commits, source revisions, the visible result and the check that all affected rows are current. Synthetic source writes cannot substitute for authorized ingestion.
 
 Production event kinds remain unknown. A current result reports the affected conversations as undetermined. Packaged interface checks verify that state without claiming a qualified positive no-reply list. Pricing remains unavailable until its separate language-quality gate is satisfied.
 
@@ -120,13 +122,13 @@ python tools/qualify_analytics_baseline.py --closure --output /path/to/evidence 
 python tools/qualify_analytics_baseline.py --closure --output /path/to/evidence --resume --run-package package --profile reference-windows-16g --package-inputs /path/to/package-inputs.json
 ```
 
-Both workload sizes, all fresh repetitions and both profiles remain mandatory. Visibility ends at the latest current visible result, required cleanup or drained backlog. Cold and bulk work retain their execution guards. The receipt observer records actual monotonic lifecycle boundaries without changing product state. Missing events, lost buffers, unjoined processes or artifact changes invalidate the result.
+Both workload sizes, all fresh repetitions and both profiles remain mandatory. Visibility ends when both the current result is visible and the row check has finished. Either can happen first. Cold and bulk work retain their execution guards. The receipt observer records actual monotonic lifecycle boundaries without changing product state. Missing events, lost buffers, unjoined processes or artifact changes invalidate the result.
 
 The supervisor supplies separate inherited pipes for passive receipts and parent lifetime. Closing the parent-owned lifetime pipe requests ordinary application shutdown, including for the windowed executable. It sends no commands through the receipt observer. A successful exit and complete joined-worker receipts are both required.
 
-For a cold full-size build, seed through admitted capture, close the process, launch the same package in a fresh process and request a full rebuild. Timing starts at process launch and requires the post-request generation and drained scheduler. The persisted predecessor remains present. This measures fresh-process full recomputation, with no claim about an empty store or cold disk cache. Independent read-only verification runs after the operation endpoint and within the same state budget. It compares all three persisted digests with a fresh canonical rebuild, checks obsolete generation access and validates retained storage.
+For the cold case, seed through admitted capture, close the process and launch the same package again with its existing store. Timing starts at process launch. This measures a process restart. It makes no claim about an empty database or disk cache. Check the stored rows against the same snapshot used for the visible result. Verify the per-message results, conversation metrics, account summary and source content independently. Include verification in the worker budget.
 
-The independent fixture also checks admitted message identities, conversations, senders, text, timestamps and direction after every mutation. Evidence stores the matching counts and digests. Working-only messages remain in scope without requiring Vault retention. Package cancellation requires a receipt from an interrupted full analytics build, joined shutdown and recovery in a fresh process. A build that completes before cancellation does not satisfy this check.
+After each mutation, also compare message identities, conversations, senders, text, timestamps and direction with the fixture. Evidence stores the matching counts and digests. Include working-only messages without requiring Vault retention. To check interruption, admit a history burst and request ordinary shutdown. The closed store must prove partial progress. A completed update or one that never started fails this check. Recover in a fresh process and verify the full fixture.
 
 ## Source diagnostics
 
@@ -146,4 +148,4 @@ Verification recomputes the verdict from immutable raw evidence and rechecks sou
 
 ## Reusable synthetic question preparation
 
-New campaigns use `verified-question-inputs.v1` from the acceptance manifest. The collector builds and independently verifies two input variants shared across profiles, then gives each question job a private copy and a new process. Unmodified jobs rescan and validate against the verified reference; mutation/pagination jobs still independently rebuild their changed expected outputs. See [Prepared question inputs](prepared-question-inputs.md) for storage, integrity, diagnostics and rollout. Old-protocol results and frozen source contexts are not rewritten.
+New campaigns require `verified-question-inputs.v2`. The collector builds and independently verifies two input variants shared across profiles, then gives each question job a private copy and a new process. Unmodified jobs rescan and validate against the verified reference. Mutation and pagination jobs independently recompute their changed outputs. See [Prepared question inputs](prepared-question-inputs.md) for storage, integrity, diagnostics and rollout. Old-protocol results and frozen source contexts are not rewritten.

@@ -11,7 +11,7 @@ from app.analytics.query_execution import QuestionCancelled
 from app.models.nlp_observations import ObservationLinksRequest, ObservationLinksResponse
 from app.nlp.profiles import AnalysisProfile
 from tests.continuous_analytics_fixture import ACCOUNT, advance
-from tests.test_nlp_read_projection import FixtureAdapter, ready  # noqa: F401
+from tests.test_nlp_read_projection import FixtureAdapter, ready, report_snapshot  # noqa: F401
 from tests.test_nlp_task_subsets import publish, subset  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier('integration')
@@ -167,7 +167,7 @@ def test_refusals_never_masquerade_as_empty_success_or_replace_pins(ready,monkey
         assert result.tasks==first.tasks
         with pytest.raises(ProjectionUnavailable):
             fetch(ready,task='concept_mentions',category='concept.synthetic',expected_normalization_sha256=first.normalization_sha256)
-    with ready.fixture.stores.database.transaction() as db:
+    with ready.fixture.stores.projections.database.transaction() as db:
         db.execute("UPDATE analytics_capacity SET audit_failed=1 WHERE name='report_rows'")
     with pytest.raises(ProjectionUnavailable):
         fetch(ready, task='concept_mentions', category='concept.synthetic')
@@ -274,7 +274,6 @@ def test_observation_revocation_refuses_read_without_account_discard(ready, monk
 
 
 def test_shared_slots_cancellation_and_no_persistent_reads(ready):
-    from app.analytics.validation_receipt import content_stamp
     with pytest.raises(QuestionCancelled):
         ready.resources.findings(ready.policy,plan(ready),cancellation_check=lambda:True)
     assert ready.resources._slots.acquire(False) and ready.resources._slots.acquire(False)
@@ -282,6 +281,6 @@ def test_shared_slots_cancellation_and_no_persistent_reads(ready):
         with pytest.raises(ProjectionBackpressure): fetch(ready)
     finally:
         ready.resources._slots.release();ready.resources._slots.release()
-    with ready.fixture.stores.database.read() as db: before=content_stamp(db)
+    with ready.fixture.stores.projections.database.read() as db: before=report_snapshot(db)
     fetch(ready)
-    with ready.fixture.stores.database.read() as db: assert content_stamp(db)==before
+    with ready.fixture.stores.projections.database.read() as db: assert report_snapshot(db)==before

@@ -30,7 +30,7 @@ async def recovered(scheduler, timeout=5):
         async with asyncio.timeout(timeout):
             while True:
                 try:
-                    await scheduler._ensure_projection_storage()
+                    await asyncio.to_thread(scheduler.rows.projections.ensure_ready)
                     return causes
                 except ProjectionStorageUnavailable as error:
                     # The store raises this from None, so the cause is only in the context.
@@ -43,11 +43,11 @@ async def recovered(scheduler, timeout=5):
 
 @asynccontextmanager
 async def configured(tmp_path, monkeypatch, *, hook=None, setup=None):
-    from app.analytics import licensed_pipeline
+    from app.security import analysis_authorization
     x = make_execution_fixture(tmp_path, 'split')
     try:
         verified_grants(monkeypatch, x)
-        monkeypatch.setattr(licensed_pipeline, 'require_stored_analysis_run', lambda store, account: None)
+        monkeypatch.setattr(analysis_authorization, 'require_stored_analysis_run', lambda store, account: None)
         x.service.command(x.http_policy(), command(x))
         e = x.environment
         if setup:
@@ -108,15 +108,14 @@ async def test_default_runtime_owns_no_optional_worker(tmp_path):
     with runtime._RUNTIME_LOCK:
         previous = runtime._DEFAULT_CONFIGURATION
         owned = runtime.configure_default_analytics_runtime(f.source, backend='sqlite',
-            projections_path=tmp_path/'analytics.sqlite3', canonical_path=tmp_path/'canonical.sqlite3',
-            activation=f.repositories.projection_activation)
+            projections_path=tmp_path/'analytics.sqlite3')
         configured = runtime._DEFAULT_CONFIGURATION
     try:
         await runtime.start_default_analytics_runtime()
-        await owned.scheduler.wait(ACCOUNT)
+        await eventually(lambda: owned.rows.heads(ACCOUNT, None).get("metrics"))
         assert owned.findings is None
         assert dependency_service() is None
-        assert owned.pipeline.projections.get(ACCOUNT) is not None
+        assert owned.rows.opened
     finally:
         assert await runtime.shutdown_default_analytics_runtime(timeout=10)
         # Shutdown keeps the configuration so the next caller can reopen its stores.
@@ -136,24 +135,21 @@ async def test_shutdown_retains_blocked_owner_and_does_not_lock_projections(tmp_
         async with configured(tmp_path, monkeypatch, hook=block) as e:
             await eventually(entered.is_set)
             async with asyncio.timeout(2):
-                assert await e.owned.scheduler.canonical_revision(ACCOUNT) == 1
+                assert await asyncio.to_thread(e.owned.source.account_revision, ACCOUNT) == 1
             assert not await runtime.shutdown_default_analytics_runtime(timeout=.03)
-            assert runtime._RUNTIMES[id(e.f.source)] is e.owned
+            assert runtime._RUNTIME is e.owned
             assert dependency_service() is e.current.dependencies
-            assert not e.owned.scheduler.closed
+            assert e.owned.scheduler.closed and e.owned.rows.opened
             previous_configuration = runtime._DEFAULT_CONFIGURATION
-            previous_startup = runtime._STARTUP_TASK
             with pytest.raises(ProjectionCoordinatorClosed):
                 runtime.configure_default_analytics_runtime(e.f.source, backend='sqlite',
-                    projections_path=tmp_path/'runtime.sqlite3', canonical_database=e.repository.database,
-                    activation=e.f.repositories.projection_activation,
+                    projections_path=tmp_path/'runtime.sqlite3',
                     findings=replace(previous_configuration.findings, interval=.03))
             assert runtime._DEFAULT_CONFIGURATION is previous_configuration
-            assert runtime._STARTUP_TASK is previous_startup
             runtime.reset_analytics_runtimes()
-            assert runtime._RUNTIMES[id(e.f.source)] is e.owned
+            assert runtime._RUNTIME is e.owned
             with pytest.raises(ProjectionCoordinatorClosed):
-                runtime.configure_default_analytics_runtime(object(), backend='memory')
+                runtime.configure_default_analytics_runtime(e.f.source, backend='memory')
             release.set()
             assert not canonical(e)
         assert len(e.calls) == 1
@@ -197,41 +193,8 @@ async def test_change_during_first_component_prevents_later_dispatch(tmp_path, m
         release.set()
 
 
-def test_account_pages_cover_registry_in_order_and_bound_queries(tmp_path):
-    f = make_fixture(tmp_path, conversations=1, messages=1)
-    try:
-        with f.repositories.database.transaction() as db:
-            for i in range(70):
-                db.execute('INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES(?,?,?)',
-                    (f'page-{i:03}', i, f.clock.now.isoformat()))
-        collected, after = [], None
-        while True:
-            page = f.source.account_revision_page(after=after, limit=7)
-            assert len(page) <= 7
-            if not page:
-                break
-            collected.extend(page)
-            after = page[-1][0]
-        assert collected == f.source.account_revisions()
-        assert f.source.account_revision_page(after=after, limit=64) == []
-        assert f.source.account_revision_page(after='zz-end') == []
-    finally:
-        cleanup(f)
-
-
-@pytest.mark.parametrize('arguments', [{'limit': True}, {'limit': 0}, {'limit': 65}, {'limit': 1.5},
-    {'after': ''}, {'after': 1}, {'after': 'x'*1025}])
-def test_account_pages_reject_invalid_arguments(tmp_path, arguments):
-    f = make_fixture(tmp_path, conversations=1, messages=1)
-    try:
-        with pytest.raises(ValueError, match='analytics_account_page_invalid'):
-            f.source.account_revision_page(**arguments)
-    finally:
-        cleanup(f)
-
-
 @pytest.mark.asyncio
-async def test_replaced_store_invalidates_inference_and_bound_graph(tmp_path, monkeypatch, record_property):
+async def test_replaced_store_invalidates_inference_and_bound_database(tmp_path, monkeypatch, record_property):
     entered, release = threading.Event(), threading.Event()
     def block(e, request, cancelled):
         entered.set()
@@ -239,14 +202,16 @@ async def test_replaced_store_invalidates_inference_and_bound_graph(tmp_path, mo
     try:
         async with configured(tmp_path, monkeypatch, hook=block) as e:
             await eventually(entered.is_set)
-            owner = e.owned.pipeline.projections
+            owner = e.owned.rows.projections
             previous_runner = e.owned.findings._enrollments[ACCOUNT].runner
             previous_service = e.current.dependencies
-            previous = e.owned.findings._dependencies.binding.projections
-            owner._mark_failed(previous.database.store, None, quarantine=True)
+            previous = e.owned.findings._dependencies.binding.findings.database
+            # A different store identity makes the owner set this file aside.
+            previous.store.store_identity = ("replaced",)
             record_property('recovery_refusals', await recovered(e.owned.scheduler))
             with pytest.raises(ProjectionStorageUnavailable):
-                previous.graph.partition_revision('unused')
+                with previous.lease():
+                    pytest.fail('previous lease admitted')
             with pytest.raises(ProjectionStorageUnavailable):
                 with previous_runner.findings.database.read():
                     pytest.fail('obsolete owner admitted')
@@ -254,7 +219,7 @@ async def test_replaced_store_invalidates_inference_and_bound_graph(tmp_path, mo
             await eventually(lambda: dependency_service() not in (None, previous_service))
             assert previous_service.stopping.is_set()
             assert not canonical(e)
-            assert e.owned.findings._store is not previous.database.store
+            assert e.owned.findings._store is not previous.store
     finally:
         release.set()
 
@@ -313,8 +278,7 @@ async def test_failed_preparation_is_not_repeated_and_baseline_remains_available
         await eventually(lambda: x.owned.findings._future is not first)
         assert x.environment.engine.prepares == before
         assert not x.calls
-        await x.owned.scheduler.wait(ACCOUNT)
-        assert x.owned.pipeline.projections.get(ACCOUNT).pipeline_revision == x.owned.pipeline.pipeline_revision
+        await eventually(lambda: x.owned.rows.heads(ACCOUNT, None).get("metrics"))
 
 
 def test_main_rejected_configuration_preserves_retained_configuration(monkeypatch):
@@ -439,13 +403,7 @@ async def test_selected_accounts_rotate_after_a_bounded_or_refused_turn(tmp_path
 
     monkeypatch.setattr(FindingsRunner, 'reconcile', scan)
     monkeypatch.setattr(FindingsRunner, 'process_batch', bounded)
-    built, turn = threading.Event(), FindingsRuntime._enrollment_turn
-    # The turns start after both builds, so no build can replace the store under them.
-    monkeypatch.setattr(FindingsRuntime, '_enrollment_turn', lambda self: turn(self) if built.is_set() else None)
     async with configured(tmp_path, monkeypatch, setup=setup) as x:
-        state = x.owned.scheduler.state
-        await eventually(lambda: all(state(account).availability == 'available' for account in (ACCOUNT, other)))
-        built.set()
         await eventually(lambda: len(completed) >= 4 or bool(x.owned.findings.observed_failures))
         if x.owned.findings.observed_failures:
             raise x.owned.findings.observed_failures[0]

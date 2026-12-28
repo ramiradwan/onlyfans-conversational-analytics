@@ -4,7 +4,7 @@
 
 `analytics-exchange.v1` is a versioned exchange of the active analytics model. Its `synthetic-conformance.v1` profile accepts named synthetic fixtures for compatibility testing. SQLite remains the local implementation. This contract does not add a production cloud backend, account management, upload, or synchronization.
 
-The envelope contains a `RebuildArtifact`, a logical `QuestionSnapshot`, explicit question facts, question definition digests, a source facts digest, and a content digest. The artifact carries the current projection, enrichments, conversation metrics, nodes, and edges. It retains the pipeline's graph digest version, including `graph.segment-root.v1`. Import does not reinterpret graph order as authoritative message order or graph labels as source event kinds.
+The envelope contains a `RebuildArtifact`, an `ExchangeSnapshot`, explicit question facts, question definition digests, a source facts digest, and a content digest. The artifact carries the current projection, enrichments, conversation metrics, nodes, and edges. It retains the pipeline's graph digest version, including `graph.segment-root.v1`. Import does not reinterpret graph order as authoritative message order or graph labels as source event kinds.
 
 Each observation retains its source-linked `QuestionEvidence`, role, event kind, optional source order, ordering provenance, and declared classification. Each conversation retains its coverage value. Unknown values remain unknown. The classification records its method, configuration digest, language, and input version digest. A classification for another source version remains stale. The declared fixture method exercises pricing question mechanics and does not qualify a production classifier.
 
@@ -18,9 +18,9 @@ The content and facts digests use SHA-256 over domain-separated canonical wire J
 
 ## Authority and publication
 
-An imported document is a derived result. It cannot establish its own source authority. Import requires an independently supplied account, canonical revision, canonical content digest, and source facts digest. The conformance harness seeds each SQLite target's canonical store from the named fixture and reads its current identity through the canonical gateway. Imported question facts are persisted separately and read from the receiving target. The original target's sidecar is not a fallback.
+An imported document is a derived result. It cannot establish its own source authority. Import requires an independently supplied account, canonical revision, canonical content digest, and source facts digest. The conformance harness seeds each SQLite target's canonical store from the named fixture and reads its current identity through the canonical gateway. The recipient stores the complete graph and question facts in one SQLite transaction. If a write stops before commit, the last complete exchange stays intact.
 
-The logical snapshot identity survives exchange. Each SQLite publication receives its own physical generation and passes the active projection activation checks. The sidecar becomes ready only after that publication succeeds and the source binding is checked again. Interrupted imports remain unreadable through the question adapter until resumed. Repeating the same complete import is idempotent. Different content under an existing identity is rejected.
+The exported snapshot keeps its original wire fields. Each target assigns its own receipt. Repeating the same import returns that receipt. The reader rejects different content under an existing identity. For a question, the reader uses the exchange content digest as the source snapshot digest. It checks the source binding and local database again before returning the answer.
 
 Source changes, deletion, or reaching the earliest observation's 90-day retention boundary invalidate the result. Validation uses the current independent source witness, including the question facts digest. A transported projection or ready marker cannot make stale evidence current.
 

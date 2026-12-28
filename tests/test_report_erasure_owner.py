@@ -22,7 +22,7 @@ from app.services.retention_maintenance import RetentionMaintenance
 from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, make_fixture
 from tests.test_knowledge_contributions import data
 from tests.test_report_maintenance import (
-    CHATS, MESSAGES, Lifecycle, _insert_message, _message_update, authority_basis, dirty, drain, env, maintained, oracle,
+    CHATS, MESSAGES, _insert_message, _message_update, authority_basis, dirty, drain, env, maintained, oracle,
 )
 
 
@@ -39,7 +39,7 @@ def counts(x):
 
 
 def owner(x):
-    return FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.now)
+    return FindingsErasure(x.f.source, x.f.stores.projections.database, clock=lambda: x.now)
 
 
 def finish(x, *, whole):
@@ -248,16 +248,16 @@ def test_account_receipt_waits_for_each_report_table(env, table, monkeypatch):
 def test_erasure_forgets_a_sweep_or_receipt_naming_the_removed_message(env):
     x = env()
     x.runner.reconcile(ACCOUNT, maximum=1)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         sweep = db.execute('SELECT sweep FROM nlp_queue_positions WHERE account_ref=?', (REF,)).fetchone()
         assert sweep and 'a1' in sweep[0]
     with x.repository.database.transaction() as db:
         _message_update('is_deleted', 1, 'a1')(db)
     assert finish(x, whole=False)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute('SELECT 1 FROM nlp_queue_positions WHERE account_ref=?', (REF,)).fetchone()
     assert x.runner.reconcile(ACCOUNT)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_sources WHERE message_id='a1'").fetchone()
         assert db.execute("SELECT 1 FROM nlp_sources WHERE message_id='a2'").fetchone()
 
@@ -266,22 +266,21 @@ def test_erasure_removes_the_rest_of_a_retired_multi_message_result(data):
     from uuid import uuid4
     from app.analytics.nlp_report_maintenance import ReportMaintenance
     from tests.test_nlp_recovery import prepare
-    from tests.test_report_maintenance import Lifecycle
     from app.persistence.retention import CreatorVaultRetention
 
     c, refs = prepare(data)
     f, repo, _, _, profile, _, _ = data
     c.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
-    reports = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    reports = ReportMaintenance(repo.database, f.stores.projections, clock=lambda: f.clock.now.timestamp())
     assert reports.run(ACCOUNT).findings == 4
     target = CreatorVaultRetention(repo.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
-    erasure = FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now)
+    erasure = FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now)
     for _ in range(128):
         if erasure.step(ACCOUNT, target, account_wide=0):
             break
     else:
         pytest.fail('erasure did not issue a receipt')
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_findings").fetchone()
         assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
 
@@ -294,7 +293,7 @@ def projection(request):
 
 def erasure_service(f, projection='first'):
     """The runtime's order and step limit. It counts the erasure's steps and history reads, not its SQL work."""
-    erasure = FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now)
+    erasure = FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now)
     operations = ManagedDeletionOperations(f.repositories.database)
     work = dict(steps=0, pages=0, messages=0)
 
@@ -330,7 +329,7 @@ def sweep(f):
 
 
 def rows(f, table):
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         return db.execute(f'SELECT count(*) FROM {table} WHERE account_ref=?', (REF,)).fetchone()[0]
 
 
@@ -338,7 +337,7 @@ def expire_one_per_sweep(tmp_path, schema, chats, projection):
     f = make_fixture(tmp_path / str(chats), conversations=chats, messages=20, schema=schema)
     try:
         # Every SQLite runtime keeps a report state row, with or without an enrolled analysis.
-        report = ReportMaintenance(f.repositories.database, Lifecycle(f.stores.projections),
+        report = ReportMaintenance(f.repositories.database, f.stores.projections,
                                    clock=lambda: f.clock.now.timestamp())
         assert report.run(ACCOUNT).outcome == 'applied'
         assert rows(f, 'nlp_report_state') == 1 and not rows(f, 'nlp_accounts')
@@ -367,20 +366,20 @@ def test_enrolled_account_without_queued_sources_finishes_in_one_step(env, proje
     x = env(messages=MESSAGES[:4])
     f = x.f
     assert rows(f, 'nlp_accounts') == 1 and not rows(f, 'nlp_sources')
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         before = tuple(db.execute('SELECT admission_epoch,queue_epoch FROM nlp_accounts').fetchone())
     operations, service, work = erasure_service(f, projection)
     assert sweep(f) == 1
     assert erase(operations, service)
     assert work == dict(steps=1, pages=0, messages=0)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         after = db.execute('SELECT admission_epoch,queue_epoch,scan_complete FROM nlp_accounts').fetchone()
         assert not db.execute('SELECT 1 FROM nlp_queue_positions').fetchone()
     # Work admitted before the expiry cannot complete after it.
     assert tuple(after) == (before[0] + 1, before[1] + 1, 0)
     drain(x)
     maintained(x, x.cut)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert {row[0] for row in db.execute('SELECT message_id FROM nlp_sources')} == {'a2', 'a3', 'a4'}
 
 
@@ -426,7 +425,7 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=dict.fromke
     # Opening an unrelated projection store would signal this worker too.
     rebuild = Mock()
     monkeypatch.setattr(runtime, 'findings_erasure_places', places)
-    monkeypatch.setattr(runtime, 'request_rebuild_from_worker', rebuild)
+    monkeypatch.setattr(runtime, 'request_report_maintenance', rebuild)
     monkeypatch.setattr(runtime, 'invalidate_question_sources', lambda account: None)
     # The sweep waits for the inbox, so without one that has failed it never comes.
     monkeypatch.setattr(bootstrap.bridge_store, 'value', None)
@@ -541,7 +540,7 @@ async def test_removal_without_a_request_that_cleans_up_is_erased_at_once(monkey
         await worker.waiting(5)
         # The transaction ended the full pause. Two passes ran out of time and the third was the last, each with a rest.
         assert at == 3 and not worker.operations.fenced_accounts()
-        worker.rebuild.assert_called_once_with(ACCOUNT, asyncio.get_running_loop())
+        worker.rebuild.assert_called_once_with(ACCOUNT, loop=asyncio.get_running_loop())
         assert worker.ended == ['signal'] + ['rest'] * 3 and [wait == 60 for wait in worker.waits] == [True] + [False] * 3 + [True]
 
 
@@ -697,7 +696,7 @@ def test_expired_message_is_erased_by_key_in_every_consumer_state(env, case, pro
     maintained(x, x.cut)
     if before:
         before(x)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         key = db.execute("SELECT source_ref FROM nlp_sources WHERE message_id='a1'").fetchone()[0]
         assert db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id='a1'").fetchone()
         kept = {table: db.execute(f"SELECT count(*) FROM {table} WHERE message_id!='a1'").fetchone()[0]
@@ -712,7 +711,7 @@ def test_expired_message_is_erased_by_key_in_every_consumer_state(env, case, pro
     assert erase(operations, service)
     # One step records the erasure and fences admitted work, the next erases. Neither reads the history.
     assert work == dict(steps=2, pages=0, messages=0)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         for table in ('nlp_sources', 'nlp_report_sources', 'nlp_report_findings'):
             assert not db.execute(f"SELECT 1 FROM {table} WHERE message_id='a1'").fetchone()
             if not first:
@@ -731,7 +730,7 @@ def test_erasure_by_key_leaves_discovery_in_its_place(env, projection):
     x.runner.reconcile(ACCOUNT, maximum=1)
 
     def position():
-        with f.stores.database.read() as db:
+        with f.stores.projections.database.read() as db:
             row = db.execute('SELECT sweep,receipts FROM nlp_queue_positions WHERE account_ref=?', (REF,)).fetchone()
             epoch = db.execute('SELECT progress_epoch FROM nlp_accounts WHERE account_ref=?', (REF,)).fetchone()[0]
             return row and (json.loads(row[0]), row[1]), epoch
@@ -748,7 +747,7 @@ def test_erasure_by_key_leaves_discovery_in_its_place(env, projection):
     drain(x)
     assert maintained(x, x.cut) == oracle(x, x.cut)
     assert position()[1] == epoch
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_sources WHERE message_id='a1'").fetchone()
         assert db.execute("SELECT 1 FROM nlp_sources WHERE message_id='a3'").fetchone()
 
@@ -770,7 +769,7 @@ def test_later_deletions_follow_a_running_scan_without_restarting_it(env, monkey
     for _ in range(96):
         if erase(operations, service):
             break
-        with f.stores.database.read() as db:
+        with f.stores.projections.database.read() as db:
             cursor, epoch = db.execute('SELECT cursor,scan_epoch FROM nlp_erasure_state').fetchone()
         place = json.loads(cursor)[1:2]
         if place:
@@ -784,7 +783,7 @@ def test_later_deletions_follow_a_running_scan_without_restarting_it(env, monkey
     assert ACCOUNT not in operations.fenced_accounts()
     assert places['a2'] > 'a2' and places['d1'] < 'd1' and places['b1'] < 'b1'
     assert len(scans) == 1 and work['pages'] <= len(MESSAGES) + 4
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         for table in ('nlp_sources', 'nlp_report_sources', 'nlp_report_findings'):
             assert not db.execute(f"SELECT 1 FROM {table} WHERE message_id IN ('e1','a2','d1','b1')").fetchone()
         assert db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id='c1'").fetchone()
@@ -800,9 +799,9 @@ def _shared_result(data):
     c, refs = prepare(data)
     f, repo, _, _, profile, _, _ = data
     c.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
-    reports = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    reports = ReportMaintenance(repo.database, f.stores.projections, clock=lambda: f.clock.now.timestamp())
     assert reports.run(ACCOUNT).findings == 4
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert db.execute("SELECT count(DISTINCT message_id),count(DISTINCT contribution_id) FROM nlp_report_sources "
                           "WHERE status='record'").fetchone()[:] == (2, 1)
     return f, repo
@@ -815,7 +814,7 @@ def _erase_shared_result(f, repo, projection):
     CreatorVaultRetention(repo.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
     # The stored result is not bound to one message, so the scan visits its other member.
     _finish_erasure(operations, service, 4)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_findings").fetchone()
         assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
 
@@ -871,7 +870,7 @@ def test_shared_result_behind_a_half_applied_report_is_erased_with_its_other_mem
     c, refs = prepare(data)
     f, repo, _, _, profile, _, _ = data
     c.begin(ACCOUNT, profile, (*refs, _second_result(data, monkeypatch, tmp_path)), intent=str(uuid4()))
-    reports = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp())
+    reports = ReportMaintenance(repo.database, f.stores.projections, clock=lambda: f.clock.now.timestamp())
     assert reports.run(ACCOUNT).findings == 8
     operations, service, work = erasure_service(f)
     CreatorVaultRetention(repo.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'm-0-0')
@@ -879,16 +878,16 @@ def test_shared_result_behind_a_half_applied_report_is_erased_with_its_other_mem
     with repo.database.transaction() as db:
         db.execute("INSERT INTO analytics_change_requests VALUES(?,'message','m-0-1',2,0)", (ACCOUNT,))
     # The report maintenance applies one page, which holds only the deleted member.
-    paged = ReportMaintenance(repo.database, Lifecycle(f.stores.projections), clock=lambda: f.clock.now.timestamp(),
+    paged = ReportMaintenance(repo.database, f.stores.projections, clock=lambda: f.clock.now.timestamp(),
                               page=1)
     assert paged.run(ACCOUNT).more
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id='m-0-0'").fetchone()
         assert db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id='m-0-1' AND status='record'").fetchone()
         assert tuple(db.execute('SELECT enrollment_id,complete FROM nlp_report_state').fetchone()) == (None, 0)
     # The deleted member's row no longer names the result, and the other member still holds it.
     _finish_erasure(operations, service, 6)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_findings WHERE message_id IN ('m-0-0','m-0-1')").fetchone()
         assert sorted(row[0] for row in db.execute(
             "SELECT message_id FROM nlp_report_sources WHERE status='record'")) == ['m-0-2', 'm-0-3']
@@ -917,12 +916,12 @@ def _scan_in_progress(env, monkeypatch, projection='first'):
 def _places(f):
     """What the deletion worker reads to decide whether a pass moved forward."""
     fenced = ManagedDeletionOperations(f.repositories.database).fenced_accounts()
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         return {account: nlp_erasure.erasure_place(db, account) for account in fenced}
 
 
 def erasure_state(f):
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         return dict(db.execute('SELECT * FROM nlp_erasure_state WHERE account_ref=?', (REF,)).fetchone())
 
 
@@ -957,7 +956,7 @@ def test_scan_starts_again_when_its_earlier_part_belongs_to_another_history(env,
     monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 64)
     service.max_steps = 16
     _finish_erasure(operations, service)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id IN ('e1','d1')").fetchone()
     drain(x)
     assert maintained(x, x.cut) == oracle(x, x.cut)
@@ -976,7 +975,7 @@ def test_more_later_deletions_than_one_page_start_the_scan_again(env, monkeypatc
     monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', 64)
     service.max_steps = 16
     _finish_erasure(operations, service)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id IN ('e1','d1','d2')").fetchone()
 
 
@@ -1009,22 +1008,22 @@ def _opened(canonical, projections, clock):
 
     repositories = create_canonical_repositories('sqlite', canonical_path=canonical)
     source = HistoryAnalyticsSource(repositories.history)
-    stores = create_analytics_stores('sqlite', projections_path=projections,
-                                     activation=repositories.projection_activation,
-                                     canonical_identity_reader=source.read_identity, retention_clock=lambda: clock.now)
+    stores = create_analytics_stores(projections_path=projections,
+                                     canonical_database=repositories.database,
+                                     retention_clock=lambda: clock.now)
     return SimpleNamespace(repositories=repositories, source=source, stores=stores, clock=clock)
 
 
 def _restarted_service(f, clock, budget):
     """The worker of a new process: every connection and object it uses is opened from the files again."""
-    opened = _opened(f.repositories.database.path, f.stores.database.path, f.clock)
+    opened = _opened(f.repositories.database.path, f.stores.projections.database.path, f.clock)
     operations, service, work = erasure_service(opened)
     service.monotonic, service.budget_seconds = clock, budget
     return opened, operations, service, work
 
 
 def _derived_messages(f):
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         return {table: sorted(row[0] for row in db.execute(f'SELECT message_id FROM {table} WHERE account_ref=?', (REF,)))
                 for table in ('nlp_sources', 'nlp_report_sources', 'nlp_report_findings')}
 
@@ -1072,7 +1071,7 @@ def test_backlog_larger_than_a_pass_moves_forward_in_every_pass(env, monkeypatch
             assert released and len(left) > 3 and not work['pages'] and again['steps'] and not again['pages']
         finally:
             for restarted, *_ in opened:
-                cleanup(restarted)
+                restarted.stores.projections.close()
     assert _derived_messages(f)['nlp_sources'] == ['a3', 'a4']
 
     # A second analysed store takes the same deletions through the scan.
@@ -1110,7 +1109,7 @@ def test_erasure_by_key_goes_to_the_scan_when_its_earlier_part_belongs_to_anothe
         if target == 'higher':
             CreatorVaultRetention(x.repository.database, clock=lambda: f.clock.now).delete_message(ACCOUNT, 'b1')
         revision, places = operations.target(ACCOUNT)[0], _places(f)
-        assert FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now).step(
+        assert FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now).step(
             ACCOUNT, revision, account_wide=0) is None
     # Giving the erasure by key up is no step forward for the worker's pacing.
     assert not nlp_erasure.moved_forward(places, _places(f))
@@ -1144,7 +1143,7 @@ def test_receipt_waits_for_a_source_row_that_a_delete_left(env, monkeypatch, tab
     # One message is analysed. An old message without findings has a queue source and a report source.
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     maintained(x, x.cut)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         left = set(db.execute(
             "SELECT s.message_id,s.source_ref FROM nlp_report_sources s JOIN nlp_sources USING(account_ref,message_id) "
             "WHERE s.message_id IN ('o0','o1') AND NOT EXISTS(SELECT 1 FROM nlp_report_findings f "
@@ -1176,7 +1175,7 @@ def test_later_page_cut_by_the_deadline_keeps_what_it_erased_and_starts_the_scan
     with monkeypatch.context() as limited:
         clock = _work_clock(limited)
         # The time is up after the first of the two later messages.
-        assert FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now).step(
+        assert FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now).step(
             ACCOUNT, target, account_wide=0, deadline=clock() + 2) is None
     after = erasure_state(f)
     assert (after['target_revision'], after['scan_epoch'], after['cursor']) == (target, before['scan_epoch'] + 1, '[]')
@@ -1193,7 +1192,7 @@ def test_last_page_at_the_deadline_is_kept_and_the_next_pass_only_finishes(env, 
     operations, _, _ = erasure_service(f)
     assert sweep(f) == len(BACKLOG)
     target = operations.target(ACCOUNT)[0]
-    erasure = FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now)
+    erasure = FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now)
     with monkeypatch.context() as limited:
         clock = _work_clock(limited)
         assert erasure.step(ACCOUNT, target, account_wide=0, deadline=clock() + 100) is None
@@ -1241,7 +1240,7 @@ def _stored_rows(f):
 
     These are the report's publication and the scan's place, which passes over removed rows a page at a time.
     """
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         stored = {table: [dict(row) for row in db.execute(f'SELECT * FROM {table}')] for table in (
             'nlp_accounts', 'nlp_jobs', 'nlp_sources', 'nlp_subjects', 'nlp_queue_positions', 'nlp_erasure_state', *TABLES)}
     for row in stored['nlp_report_state']:
@@ -1287,13 +1286,13 @@ def copied(env, tmp_path, still_clock):
         x = env(messages=messages)
         drain(x)
         maintained(x, x.cut)
-        with x.f.stores.database.transaction() as db:
+        with x.f.stores.projections.database.transaction() as db:
             for message, other in shared:
                 _share_result(db, message, other)
         for change in changes:
             _changed(x.f, *change)
         cleanup(x.f)
-        paths = [f.path for f in (x.repository.database, x.f.stores.database)]
+        paths = [x.repository.database.path, x.f.stores.projections.path]
 
         def copy():
             folder = tmp_path / f'copy{len(made)}'
@@ -1306,16 +1305,16 @@ def copied(env, tmp_path, still_clock):
         return copy
     yield analyse
     for f in made:
-        cleanup(f)
+        f.stores.projections.close()
 
 
 def _scan_step(f, target=None):
-    erasure = FindingsErasure(f.source, f.stores.projections, clock=lambda: f.clock.now)
+    erasure = FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now)
     return erasure.step(ACCOUNT, target or erasure.deletions.target(ACCOUNT)[0], account_wide=0)
 
 
 def _scan_place(f):
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         row = db.execute('SELECT scan_epoch,phase,cursor FROM nlp_erasure_state').fetchone()
     return tuple(row) if row else None
 
@@ -1434,12 +1433,12 @@ def test_a_stopped_scan_goes_on_after_its_last_page(copied, monkeypatch, point):
                 _scan_step(f)
     # Nothing of the page is stored. Stores opened again from the files end the scan as one that was not stopped.
     assert (_scan_place(f), _stored_rows(f)) == before
-    cleanup(f)
-    restarted = _opened(f.repositories.database.path, f.stores.database.path, f.clock)
+    f.stores.projections.close()
+    restarted = _opened(f.repositories.database.path, f.stores.projections.path, f.clock)
     try:
         assert _scan_to_the_end(restarted)[1:] == expected[1:]
     finally:
-        cleanup(restarted)
+        restarted.stores.projections.close()
 
 
 def test_connections_and_transactions_of_a_step_do_not_grow_with_its_page(copied, monkeypatch):
@@ -1488,7 +1487,7 @@ def test_a_scan_of_the_earlier_version_starts_again(copied, monkeypatch, steps, 
     epoch, reached, cursor = _scan_place(f)
     assert reached == phase
     _changed(f, 'removed', 'm04', 'chat-a')
-    with f.stores.database.transaction() as db:
+    with f.stores.projections.database.transaction() as db:
         # That version stored its page limit in the place, and it could mark a message after the place. That message
         # is gone since.
         db.execute("UPDATE nlp_sources SET erasure_seen_epoch=? WHERE message_id='m04'", (epoch,))
@@ -1668,7 +1667,7 @@ def test_a_shared_result_that_ends_during_a_scan_goes_with_both_messages(shared_
     _step_with_a_change(f, monkeypatch, when, change, target)
     place = _scan_place(f)[2]
     _scan_to_the_end(f, target=target)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
         assert not db.execute("SELECT 1 FROM nlp_report_sources WHERE status='record'").fetchone()
     # A page whose result ended before the commit stores nothing.
@@ -1682,5 +1681,5 @@ def test_a_shared_result_that_expires_before_the_receipt_starts_the_scan_again(s
     # The last step waits for the writer while the second message reaches the age limit.
     _step_with_a_change(f, monkeypatch, 'waiting', lambda: _expire_the_second(f))
     _scan_to_the_end(f)
-    with f.stores.database.read() as db:
+    with f.stores.projections.database.read() as db:
         assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()

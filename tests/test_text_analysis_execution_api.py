@@ -6,7 +6,7 @@ import pytest
 from app.persistence.auth import RevocationKey, RevocationScopeType
 from app.services.text_analysis_execution import configure_execution_service
 from tests.text_analysis_execution_fixture import (
-    make_execution_fixture, close_execution_fixture, command, execution_http_client,
+    make_execution_fixture, close_execution_fixture, command, execution_http_client, without_account_read,
 )
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
@@ -25,19 +25,20 @@ def http(tmp_path):
 
 def test_actual_session_command_read_and_unknown_outcome_recovery(http):
     x, client = http
-    before = (x.environment.engine.prepares, list(x.environment.requests), x.source.full_reads)
-    assert client.get(PATH).json()['mode_version'] == 0
-    cmd = command(x)
-    response = client.post(PATH, json=cmd.model_dump(mode='json'))
-    assert response.status_code == 200, response.text
-    first = response.json()
-    assert first['current']['enrollment_id']
-    assert client.get(PATH+'/commands/'+cmd.command_key).json() == first
-    assert client.get(PATH+'/commands/'+str(uuid4())).status_code == 404
-    x.environment.engine.present = False
-    retry = client.post(PATH, json=cmd.model_dump(mode='json'))
-    assert retry.status_code == 200 and retry.json() == first
-    assert before == (x.environment.engine.prepares, x.environment.requests, x.source.full_reads)
+    before = (x.environment.engine.prepares, list(x.environment.requests))
+    with without_account_read(x.source):
+        assert client.get(PATH).json()['mode_version'] == 0
+        cmd = command(x)
+        response = client.post(PATH, json=cmd.model_dump(mode='json'))
+        assert response.status_code == 200, response.text
+        first = response.json()
+        assert first['current']['enrollment_id']
+        assert client.get(PATH+'/commands/'+cmd.command_key).json() == first
+        assert client.get(PATH+'/commands/'+str(uuid4())).status_code == 404
+        x.environment.engine.present = False
+        retry = client.post(PATH, json=cmd.model_dump(mode='json'))
+        assert retry.status_code == 200 and retry.json() == first
+    assert before == (x.environment.engine.prepares, x.environment.requests)
     assert str(x.auth.database.path) not in response.text
 
 

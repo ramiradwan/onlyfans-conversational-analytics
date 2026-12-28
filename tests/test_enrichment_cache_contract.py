@@ -1,14 +1,14 @@
-"""Reject undeclared inputs and preserve limits and analysis admission."""
+"""Check the input bounds for exports and independent message analysis."""
 
 import pytest
 from pydantic import ValidationError
 
 from app.analytics.enrichment import EnrichmentStage
-from app.analytics.analyzers import AnalyzerCachePolicy
+from app.analytics.analyzers import AnalyzerCachePolicy, RuleBasedSentimentAnalyzer
 from app.analytics.errors import AnalyzerConfigurationInvalid
-from app.analytics.pipeline import AnalyticsPipeline
-from app.security.runtime_policy import RuntimeAuthorizationDenied
-from tests.test_enrichment_reuse import setup, counts, NOW, ACCOUNT, assert_cold_equal
+from app.analytics.message_analysis.rows import MessageAnalyzer
+from app.models.analytics import AnalysisMode
+from tests.test_enrichment_input_batches import contextual_stage, conversation
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -22,69 +22,28 @@ def test_input_policy_is_closed_and_bounded(fields):
         AnalyzerCachePolicy(**{"taxonomy_revision": "test.v1", **fields})
 
 
-def test_context_requires_an_explicit_analyzer_interface(setup):
-    _, _, analyzers, _ = setup
-    analyzers[0].cache_policy = AnalyzerCachePolicy(taxonomy_revision="test.v1", preceding_messages=1)
+def test_context_requires_an_explicit_analyzer_interface():
+    analyzer = RuleBasedSentimentAnalyzer()
+    analyzer.cache_policy = AnalyzerCachePolicy(taxonomy_revision="test.v1", preceding_messages=1)
     with pytest.raises(AnalyzerConfigurationInvalid):
-        EnrichmentStage(sentiment=analyzers[0])
+        EnrichmentStage(sentiment=analyzer)
 
 
-def test_runtime_input_policy_drift_is_rejected(setup):
-    _, pipeline, analyzers, _ = setup
-    pipeline.project_account(ACCOUNT)
-    analyzers[0].cache_policy = AnalyzerCachePolicy(taxonomy_revision="changed.v2")
+def test_runtime_input_policy_drift_is_rejected():
+    stage = EnrichmentStage()
+    stage.sentiment.cache_policy = AnalyzerCachePolicy(taxonomy_revision="changed.v2")
     with pytest.raises(AnalyzerConfigurationInvalid):
-        pipeline.rebuild_account(ACCOUNT)
+        stage.enrich_conversation("account", conversation(1))
 
 
-
-
-def test_warm_cache_does_not_bypass_analysis_admission(setup, monkeypatch):
-    from app.analytics import licensed_pipeline
-    source, pipeline, analyzers, stores = setup
-    pipeline.project_account(ACCOUNT)
-    def denied(*args):
-        raise RuntimeAuthorizationDenied("Analysis is not authorized")
-    monkeypatch.setattr(licensed_pipeline, "_auth_store", lambda _: object())
-    monkeypatch.setattr(licensed_pipeline, "require_stored_analysis_run", denied)
-    protected = licensed_pipeline.LicensedAnalyticsPipeline(source, projections=stores.projections,
-        enrichment=pipeline.enrichment, clock=lambda: NOW)
-    with pytest.raises(RuntimeAuthorizationDenied):
-        protected.rebuild_account(ACCOUNT)
-    assert counts(analyzers) == [3, 3, 3]
-
-
-def test_failed_analyzer_does_not_leave_reusable_partial_output(setup, monkeypatch):
-    _, pipeline, analyzers, _ = setup
-    original = analyzers[1].analyze
-    def failed(message):
-        raise RuntimeError("synthetic analyzer failure")
-    monkeypatch.setattr(analyzers[1], "analyze", failed)
-    with pytest.raises(RuntimeError):
-        pipeline.project_account(ACCOUNT)
-    assert counts(analyzers) == [1, 0, 0]
-    monkeypatch.setattr(analyzers[1], "analyze", original)
-    pipeline.project_account(ACCOUNT)
-    assert counts(analyzers) == [4, 3, 3]
-
-
-def test_one_new_message_does_not_invalidate_a_hundred_unchanged_messages(setup):
-    source, pipeline, analyzers, _ = setup
-    source.conversations["chat"]["messages"] = [source.message(i) for i in range(100)]
-    pipeline.project_account(ACCOUNT)
-    assert counts(analyzers) == [100, 100, 100]
-    source.conversations["chat"]["messages"].append(source.message(100))
-    source.revision += 1
-    result = pipeline.project_account(ACCOUNT)
-    assert counts(analyzers) == [101, 101, 101]
-    assert_cold_equal(source, pipeline, result.artifact)
-
-
-
-
-def test_model_reuse_requires_a_model_artifact(setup):
-    from app.models.analytics import AnalysisMode
-    _, _, analyzers, _ = setup
-    analyzers[0].mode = AnalysisMode.MODEL
+def test_model_reuse_requires_a_model_artifact():
+    analyzer = RuleBasedSentimentAnalyzer()
+    analyzer.mode = AnalysisMode.MODEL
     with pytest.raises(AnalyzerConfigurationInvalid):
-        EnrichmentStage(sentiment=analyzers[0])
+        EnrichmentStage(sentiment=analyzer)
+
+
+@pytest.mark.parametrize("before,after", [(1, 0), (0, 1)])
+def test_a_context_dependent_stage_cannot_analyze_independent_messages(before, after):
+    with pytest.raises(ValueError, match="message_analysis_needs_independent_messages"):
+        MessageAnalyzer(contextual_stage(before, after))

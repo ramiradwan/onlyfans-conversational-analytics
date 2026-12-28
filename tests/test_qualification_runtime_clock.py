@@ -144,10 +144,14 @@ def test_runtime_clock_observation_rejects_a_frozen_fixture_clock(tmp_path, monk
     config, report, observations, cutoff = collect_observed(tmp_path, monkeypatch, freeze_clock=True)
     assert report['scheduler_closed'] and report['detached_workers'] == report['backlog'] == 0, report
     calls = [report['first_query'], *report['calls']]
-    assert any(call['error'] == 'analytics_question_result_invalid' for call in calls), calls
-    assert all(call['error'] in {'analytics_question_result_invalid', LIMIT_ERROR}
-               and call['correct'] is False and call['actual'] is None for call in calls), calls
-    assert all(item['clock'] == cutoff and item['checked_at'] is None for item in observations), observations
+    # The row reader may produce a valid answer at the supplied time. Its timestamp
+    # must independently fall within the real request for the sample to qualify.
+    assert any(call['error'] is None for call in calls), calls
+    assert all(call['correct'] is False for call in calls), calls
+    assert all(call['error'] == LIMIT_ERROR or call['checked_utc'] == cutoff.timestamp() < call['started_utc']
+               for call in calls), calls
+    assert all(item['clock'] == cutoff and item['checked_at'] in {cutoff, None} for item in observations)
+    assert report['statistics']['p95_seconds'] is None
     assert q.check_questions(config['manifest'], 'questions/reference-windows-16g/empty/fresh', report)
     with pytest.raises(AssertionError):
         assert_recording(config, report)

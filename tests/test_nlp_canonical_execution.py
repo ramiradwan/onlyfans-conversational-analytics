@@ -66,7 +66,7 @@ def execution(tmp_path, authority_basis, analytics_schema):
             lifecycle=lifecycle,fixture_only=fixture_only)
         owner = CanonicalFindingsExecution(repository,authority,**owner_args)
         adapter = ConformanceAdapter(profile)
-        runner = FindingsRunner(f.source,f.stores.projections,authorize=lambda account:None,
+        runner = FindingsRunner(f.source,f.stores.projections.database,authorize=lambda account:None,
             dependencies=FixtureDependencies(adapter),clock=lambda:f.clock.now,
             lease_clock=lambda:f.clock.now.timestamp(),canonical_execution=owner)
         runner.findings.select(ACCOUNT,profile)
@@ -130,7 +130,7 @@ def test_canonical_literals_publish_exact_unicode_and_paused_reads_do_not_execut
         x.jobs.set_enrollment_mode_in(db, x.enrollment.enrollment_id, 'paused', policy=x.policy)
     x.runner.findings.mode(ACCOUNT, 'paused')
     publication, identity = report_reader(x, tmp_path, monkeypatch)
-    resources = QuestionResources(x.f.source, x.f.pipeline, clock=lambda:x.f.clock.now)
+    resources = QuestionResources(x.f.source, x.f.rows, clock=lambda:x.f.clock.now)
     request = LiteralFindingsRequest(request_version='analytics-findings-request.v1',
                                      expected_publication_id=publication())
     x.runner.dependencies.ready = lambda profile:pytest.fail('Saved read checked execution readiness')
@@ -163,14 +163,13 @@ def test_canonical_literals_publish_exact_unicode_and_paused_reads_do_not_execut
 
 def maintenance(x):
     from app.analytics.nlp_report_maintenance import ReportMaintenance
-    from tests.test_report_maintenance import Lifecycle
 
     raw = canonical_bytes(x.profile)
     with x.repository.database.transaction() as db:
         db.execute('INSERT INTO text_analysis_enrollment_capsules VALUES(?,?,?,?,?,?)',
                    (x.enrollment.enrollment_id, raw, hashlib.sha256(raw).hexdigest(),
                     b'{}', hashlib.sha256(b'{}').hexdigest(), '0' * 64))
-    return ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections),
+    return ReportMaintenance(x.repository.database, x.f.stores.projections,
                              clock=lambda: x.f.clock.now.timestamp())
 
 
@@ -502,12 +501,11 @@ def test_seal_crash_and_projection_loss_replay_without_dependencies_or_inference
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     raw = rows(x,'knowledge_results')[0]['payload']
     assert_done(x.runner, raw, x.profile)
-    rebuilt = create_analytics_stores('sqlite',
-        projections_path=x.f.stores.projections.database.path.with_name('rebuilt.sqlite3'),
-        activation=x.f.repositories.projection_activation,canonical_database=x.repository.database,
-        canonical_identity_reader=x.f.source.read_identity,retention_clock=lambda:x.f.clock.now)
+    rebuilt = create_analytics_stores(projections_path=x.f.stores.projections.database.path.with_name('rebuilt.sqlite3'),
+        canonical_database=x.repository.database,
+        retention_clock=lambda:x.f.clock.now)
     try:
-        restarted = FindingsRunner(x.f.source,rebuilt.projections,authorize=lambda a:None,
+        restarted = FindingsRunner(x.f.source,rebuilt.projections.database,authorize=lambda a:None,
             dependencies=FixtureDependencies(x.adapter),clock=lambda:x.f.clock.now,
             lease_clock=lambda:x.f.clock.now.timestamp(),canonical_execution=x.runner.canonical_execution)
         restarted.dependencies.ready = lambda p: False
@@ -516,7 +514,7 @@ def test_seal_crash_and_projection_loss_replay_without_dependencies_or_inference
         assert not restarted.process_batch(ACCOUNT, maximum=1)
         assert_done(restarted, raw, x.profile)
     finally:
-        rebuilt.projections.close_retention_scheduler()
+        rebuilt.projections.close()
     assert len(x.adapter.requests) == calls
     assert not rows(x,'knowledge_jobs')
 
@@ -810,9 +808,10 @@ def test_startup_keeps_the_saved_report_without_a_graph(execution, tmp_path, mon
     publication, _ = report_reader(x, tmp_path, monkeypatch)
     before = publication()
     _unrelated_writes(x)(1)
-    assert x.f.stores.projections.reconcile_startup() == dict(retired=0, activated=0, completed=0, cancelled=0)
+    x.f.stores.projections.ensure_ready()
     assert publication() == before
-    assert x.f.stores.projections.get(ACCOUNT) is None
+    with x.f.stores.projections.database.read() as db:
+        assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
 
 
 @pytest.mark.parametrize('same_account', [False, True])

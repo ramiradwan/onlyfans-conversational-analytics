@@ -8,7 +8,7 @@ import time
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -575,8 +575,11 @@ async def test_a_start_opens_the_inbox_first_and_analytics_after_a_complete_swee
     for gate in (main.canonical_store, main.bridge_store, main.analytics_source):
         for name, value in dict(value=None, failed=False, storage_state=None, needs_restart=None, account_fenced=None).items():
             monkeypatch.setattr(gate, name, value)
-    projections = SimpleNamespace(ensure_ready=lambda: None, startup_readiness=lambda: "ready")
-    runtime = SimpleNamespace(scheduler=None, pipeline=SimpleNamespace(projections=projections), message_analysis=None)
+    projections = SimpleNamespace(ensure_ready=lambda: None, startup_readiness=lambda: "ready",
+                                  initial_validation_failed=False)
+    rows = SimpleNamespace(projections=projections, start=Mock())
+    runtime = SimpleNamespace(scheduler=None, rows=rows, questions=SimpleNamespace(report_clock=lambda: three.now),
+                              dependencies=None, findings=None)
     owner = SimpleNamespace(start_default_analytics_runtime=AsyncMock(), startup_services_bound=lambda runtime: True)
     monkeypatch.setattr(main, "_analytics_runtime", lambda: owner)
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: runtime)
@@ -625,6 +628,7 @@ async def test_a_start_opens_the_inbox_first_and_analytics_after_a_complete_swee
     monkeypatch.setattr(retention_maintenance.RetentionMaintenance, "run_once", sweep)
     try:
         await main._start_durable_history(threading.Event())
+        rows.start.assert_called_once_with(analyze=False)
         shown_then = ["kept", "other"], "current"
         assert sweeps == [(*shown_then, "starting", 0)] + [(*shown_then, "unavailable", 0)] * 3
         assert told == ["unavailable"] * 3 + ["starting"] and rests == [5, 5, 5, 60]

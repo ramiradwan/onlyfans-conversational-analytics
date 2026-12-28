@@ -15,21 +15,83 @@ from tools import analytics_qualification as q
 from tools.analytics_qualification_tracks import check_profile, check_unknown_question
 
 
-def check_cancellation(cancellation, streams):
-    events = {event["sequence"]: event for event in streams.get(cancellation.get("process_instance"), [])}
-    started = events.get(cancellation.get("started_sequence"), {})
-    cancelled = events.get(cancellation.get("cancelled_sequence"), {})
-    identity = cancellation.get("attempt_id")
-    if (not isinstance(identity, str) or not identity
-            or started.get("event_type") != "build_started" or started.get("full_rebuild") is not True
-            or cancelled.get("event_type") != "build_cancelled"
-            or started.get("attempt_id") != identity or cancelled.get("attempt_id") != identity
-            or started.get("account_ref") != cancelled.get("account_ref")
-            or started.get("canonical_revision") != cancelled.get("canonical_revision")
-            or not cancellation.get("request_ns", -1) <= started.get("monotonic_ns", -2)
-            <= cancelled.get("monotonic_ns", -3)):
-        return ["packaged_analytics_cancellation_not_observed"]
+def check_interruption(record, streams, before, account, expected_count):
+    """Require both durable progress and unapplied admissions from this exact burst."""
+    from tools.analytics_qualification_package_process import receipt_account
+    invalid = ["packaged_interrupted_catch_up_not_observed"]
+    process = record.get("process_instance")
+    events = streams.get(process, [])
+    request = record.get("request_ns")
+    applied = record.get("applied_revision")
+    if (len(events) < 5 or process != before.get("process_instance")
+            or type(request) is not int or request <= before["verified_at_ns"]
+            or type(applied) is not int or events[-2]["event_type"] != "shutdown"
+            or events[-2].get("workers_joined") is not True or events[-1]["event_type"] != "footer"
+            or events[-1].get("complete") is not True):
+        return invalid
+    owner = receipt_account(events[0]["run_id"], account)
+    revision = before["source_after"]["revision"]
+    count = before["source_after"]["messages"]
+    stored = record.get("stored_message_count")
+    if type(stored) is not int or not count < stored < expected_count:
+        return invalid
+    progress = False
+    for event in events:
+        if event["event_type"] != "canonical_commit" or event["monotonic_ns"] < request:
+            continue
+        admitted = event.get("admitted_events")
+        if (event.get("account_ref") != owner or event.get("origin") != "authorized_agent"
+                or type(admitted) is not int or admitted <= 0
+                or event.get("before_message_count") != count
+                or event.get("after_message_count") != count + admitted
+                or type(event.get("canonical_revision")) is not int or event["canonical_revision"] <= revision):
+            return invalid
+        count += admitted
+        revision = event["canonical_revision"]
+        if revision <= applied:
+            if count > stored:
+                return invalid
+            progress = True
+    if (not progress or applied >= revision or revision != record.get("source_revision")
+            or count != record.get("message_count") or count != expected_count):
+        return invalid
     return []
+
+
+def _observed_read(observation, events):
+    ui = observation.get("ui", {})
+    api, result = observation.get("api"), observation.get("result")
+    return (len(events) >= 3 and type(observation.get("read_ns")) is int
+            and type(observation.get("received_ns")) is int and type(observation.get("rows_current_ns")) is int
+            and events[0]["monotonic_ns"] <= observation["read_ns"]
+            <= observation["received_ns"] <= observation["rows_current_ns"] <= events[-2]["monotonic_ns"]
+            and check_unknown_question(api) and check_unknown_question(result)
+            and api["question"]["snapshot"] == result["question"]["snapshot"]
+            and observation.get("position", {}).get("applied_revision") == api["question"]["snapshot"]["source_revision"]
+            and ui.get("status") == 200 and ui.get("visible") is True
+            and ui.get("uncertainty_visible") is True and ui.get("uncertainty_guidance_present") is True
+            and ui.get("source_links") == ui.get("positive_rows") == 0 and ui.get("body") == result)
+
+
+def _verified_rows(record, snapshot, count, content_hash, conflicts=0):
+    from app.analytics.query_contracts import QuestionSnapshot
+    try:
+        current = QuestionSnapshot.model_validate(snapshot)
+    except ValueError:
+        return False
+    return (record.get("schema") == "analytics-package-oracle.v2"
+            and record.get("source_snapshot_digest") == current.source_snapshot_digest
+            and record.get("source_revision") == current.source_revision
+            and record.get("position", {}).get("applied_revision") == current.source_revision
+            and type(record["position"].get("completed_deletion_revision")) is int
+            and current.source_message_count == record.get("expected_message_count") == count
+            and record.get("expected_messages_sha256") == record.get("actual_messages_sha256") == content_hash
+            and record.get("confirmed_conflicts") == conflicts
+            and q.verified_analysis(record)
+            and all(record.get(key) is True for key in (
+                "canonical_unchanged", "no_unpermitted_orphans", "fixture_content_equal"))
+            and record.get("persisted_verifier_binding") == {
+                "snapshot": current.model_dump(mode="json"), **record["actual"]})
 
 
 def artifact_context(inputs):
@@ -177,6 +239,7 @@ def run(root, directory, context, session, manifest, args):
         "subject_sha256": q.digest(context["source"]), "job": job, "mode": kind,
         "profile": profile, "messages": args.messages, "repeat": args.repeat,
         "inputs": inputs, "observed": observed, "output": str(attempt / "collector"),
+        "evaluation_clock": context["created"]["utc"],
         "hardware_runtime": hardware_evidence.runtime_paths}
     schedule = None
     limit = manifest["limits"]["whole_worker_seconds"]
@@ -246,6 +309,9 @@ def check_evidence(attempt, result, manifest, context):
         return ["packaged_source_binding_invalid"]
     if config.get("observed", {}).get("runtime_source") != release_source:
         return ["packaged_source_binding_mismatch"]
+    if (not config.get("evaluation_clock")
+            or config["evaluation_clock"] != context.get("created", {}).get("utc")):
+        return ["packaged_fixture_clock_mismatch"]
     artifacts = {key: value["sha256"] for key, value in context["artifacts"].items()}
     for name in ("network-isolation-before.json", "network-isolation-after.json"):
         if read(name) != {"active_adapters": 0, "default_routes": 0}:
@@ -280,62 +346,59 @@ def check_evidence(attempt, result, manifest, context):
     if not streams:
         return ["packaged_lifecycle_missing"]
     errors = []
-    phase_records = [read(name) for name in names if name.endswith("-phase.json")]
-    observations = [read(name) for name in names if name.startswith("observations/current-")]
+    phase_records = [read(name) for name in sorted(names) if name.endswith("-phase.json")]
+    observations = [read(name) for name in sorted(names) if name.startswith("observations/current-")]
     from tools.analytics_qualification_package_fixture import Fixture
     from tools.analytics_qualification_package_oracle import message_digest
     job = result["job"]
     size = (int(job.rsplit("/", 1)[-1]) if job.startswith("mutation/") else
             manifest["fixture"]["sizes"][-1] if job.startswith("package/") else manifest["visibility"]["messages"])
-    fixture = Fixture(size, manifest["fixture"]["evaluation_clock"])
+    fixture = Fixture(size, config["evaluation_clock"])
     mutation_index = 0
-    for phase in payload.get("phases", []) + payload.get("probes", []):
+    if not observations or not _observed_read(observations[0], streams.get(observations[0].get("process_instance"), [])):
+        return ["packaged_seed_observation_invalid"]
+    recorded = [p for p in phase_records if "probes" not in payload or p.get("case")]
+    if recorded != payload.get("phases", []) + payload.get("probes", []):
+        return ["packaged_durable_phase_missing_or_duplicate"]
+    previous = observations[0]["result"]["question"]["snapshot"]
+    completed = observations[0]["position"].get("completed_deletion_revision")
+    if type(completed) is not int or completed < 0:
+        return ["packaged_deletion_position_missing"]
+    if job.startswith("mutation/"):
+        seed = streams[observations[0]["process_instance"]]
+        cold = streams.get(phase_records[0]["process_instance"], []) if phase_records else []
+        if (len(streams) != 2 or not cold or seed[-1]["monotonic_ns"] >= cold[0]["monotonic_ns"]
+                or cold[0]["monotonic_ns"] / 1_000_000_000 < phase_records[0]["clocks"]["operation_started"]):
+            return ["packaged_cold_restart_invalid"]
+    for phase in phase_records:
         identity = phase.get("process_instance")
         events = streams.get(identity, [])
-        by_sequence = {event["sequence"]: event for event in events}
-        binding = phase.get("lifecycle_sequences", {})
         account_ref = receipt_account(processes.get(identity, {}).get("run_id", ""),
                                       config["inputs"]["synthetic_account_id"])
-        if sum(value == phase for value in phase_records) != 1:
-            errors.append("packaged_durable_phase_missing_or_duplicate")
         errors.extend(check_admitted_mutation(manifest, phase))
-        for event_type, field in (("activation_commit", "activation"),
-                                  ("cleanup_complete", "required_cleanup_complete"),
-                                  ("scheduler_drained", "backlog_drained")):
-            event = by_sequence.get(binding.get(event_type), {})
-            if (event.get("event_type") != event_type
-                    or event.get("account_ref") != account_ref
-                    or event.get("generation_id") != phase.get("generation_id")
-                    or event.get("canonical_revision") != phase.get("source_after", {}).get("revision")
-                    or event.get("monotonic_ns", -1) / 1_000_000_000 != phase.get("clocks", {}).get(field)):
-                errors.append("packaged_operation_lifecycle_mismatch:" + event_type)
-            if event_type == "scheduler_drained" and any(event.get(key) != 0 for key in
-                    ("pending_accounts", "recovery_requests", "active_publications")):
-                errors.append("packaged_backlog_not_drained")
-        for commit in phase.get("admitted_commits", []):
-            event = by_sequence.get(commit.get("sequence"), {})
-            if (event.get("event_type") != "canonical_commit"
-                    or event.get("account_ref") != account_ref
-                    or any(event.get(field) != commit.get(field) for field in
-                           ("canonical_revision", "origin", "monotonic_ns"))
-                    or event.get("admitted_events") != commit.get("operation_count")):
-                errors.append("packaged_admitted_commit_mismatch")
         observation = phase.get("observation", {})
+        start = phase["clocks"]["operation_started"]
+        commits = [dict(event, receipt_id=f"{event['run_id']}:{event['sequence']}",
+                        operation_count=event["admitted_events"])
+                   for event in events if event["event_type"] == "canonical_commit"
+                   and event["monotonic_ns"] / 1_000_000_000 >= start
+                   and event["monotonic_ns"] <= observation.get("read_ns", -1)]
+        if commits != phase.get("admitted_commits") or any(e.get("account_ref") != account_ref for e in commits):
+            errors.append("packaged_admitted_commit_mismatch")
         if sum(value == observation for value in observations) != 1:
             errors.append("packaged_durable_observation_missing_or_duplicate")
         snapshot = observation.get("result", {}).get("question", {}).get("snapshot", {})
-        if (not check_unknown_question(observation.get("result", {}))
-                or snapshot.get("generation_id") != phase.get("generation_id")
-                or snapshot.get("source_revision") != phase.get("source_after", {}).get("revision")
-                or snapshot.get("source_message_count") != phase.get("source_after", {}).get("messages")
-                or observation.get("ui", {}).get("visible") is not True
-                or observation.get("ui", {}).get("uncertainty_visible") is not True
-                or observation.get("ui", {}).get("uncertainty_guidance_present") is not True
-                or observation.get("ui", {}).get("source_links") != 0
-                or observation.get("ui", {}).get("positive_rows") != 0
-                or observation.get("ui", {}).get("body") != observation.get("result")
-                or observation.get("received_ns", -1) / 1_000_000_000
-                != phase.get("clocks", {}).get("first_valid_visible_result")):
+        clocks = phase.get("clocks", {})
+        if (not _observed_read(observation, events) or observation.get("process_instance") != identity
+                or snapshot.get("source_snapshot_digest") != phase.get("source_snapshot_digest")
+                or snapshot.get("source_revision") != phase["source_after"]["revision"]
+                or snapshot.get("source_message_count") != phase["source_after"]["messages"]
+                or phase["source_before"] != {"messages": previous["source_message_count"],
+                                             "revision": previous["source_revision"]}
+                or observation["rows_current_ns"] / 1_000_000_000 != clocks.get("rows_current")
+                or observation["position"] != phase.get("position")
+                or observation["received_ns"] / 1_000_000_000 != clocks.get("first_valid_visible_result")
+                or q.timestamps(phase, mutation=bool(phase.get("admitted_commits")))):
             errors.append("packaged_visible_question_invalid")
         verification_name = phase.get("verification_record")
         name = phase.get("phase")
@@ -345,48 +408,30 @@ def check_evidence(attempt, result, manifest, context):
                 mutation_index += 1
             else:
                 fixture.append("package-resumed-current" if job.startswith("package/") else "matrix-current", 1)
-        elif name == "100_edits":
-            fixture.edit()
+        elif name == "100_conflicting_observations":
+            fixture.offer_conflicts()
         elif name == "100_creator_deletions":
             fixture.delete()
+            completed += manifest["packaged_mutations"]["operations"][name]
         elif name == "10000_historical_interleaved_with_100_live":
             for batch in range(manifest["history"]["batches"]):
                 fixture.history_batch(batch)
+        if phase.get("position", {}).get("completed_deletion_revision") != completed:
+            errors.append("packaged_deletion_position_mismatch")
         expected_count, expected_hash = message_digest(fixture.rows())
         if verification_name not in names:
             errors.append("packaged_independent_verification_missing")
         else:
             verification = read(verification_name)
-            predecessors = [value for value in observations
-                if value.get("received_ns", 0) / 1_000_000_000 <= phase["clocks"]["operation_started"]
-                and value.get("result", {}).get("question", {}).get("snapshot", {}).get("source_revision")
-                == phase["source_before"]["revision"]]
-            predecessor = max(predecessors, key=lambda value: value["received_ns"]) if predecessors else {}
-            previous_generation = predecessor.get("result", {}).get("question", {}).get("snapshot", {}).get("generation_id")
-            if (verification.get("generation_id") != phase.get("generation_id")
-                    or previous_generation is None
-                    or verification.get("previous_generation_id") != previous_generation
-                    or verification.get("source_revision") != phase.get("source_after", {}).get("revision")
-                    or verification.get("expected") != phase.get("expected")
-                    or verification.get("actual") != phase.get("actual")
-                    or verification.get("expected") != verification.get("actual")
-                    or verification.get("canonical_unchanged") is not True
-                    or verification.get("fixture_content_equal") is not True
-                    or verification.get("expected_message_count") != expected_count
-                    or verification.get("expected_messages_sha256") != expected_hash
-                    or verification.get("actual_messages_sha256") != expected_hash
-                    or verification.get("stale_reference_rejected") != phase.get("stale_reference_rejected")
-                    or verification.get("no_unpermitted_orphans") != phase.get("no_unpermitted_orphans")
-                    or verification.get("independent_rebuild_equal") is not True
-                    or verification.get("persisted_content_revalidated") is not True):
+            changed = previous["source_revision"] != snapshot.get("source_revision")
+            if (not _verified_rows(verification, snapshot, expected_count, expected_hash, len(fixture.conflicts))
+                    or any(phase.get(key) != value for key, value in verification.items())
+                    or verification.get("previous_source_snapshot_digest") != previous.get("source_snapshot_digest")
+                    or (changed and (verification.get("stale_reference_rejected") is not True
+                                     or previous.get("source_snapshot_digest") == snapshot.get("source_snapshot_digest")))
+                    or (not changed and previous != snapshot)):
                 errors.append("packaged_independent_verification_invalid")
-            if any(snapshot.get(key) != verification.get("actual", {}).get(key)
-                   for key in ("projection_digest", "canonical_content_digest")):
-                errors.append("packaged_result_differs_from_persisted_verifier")
-            activation = by_sequence.get(binding.get("activation_commit"), {})
-            if any(activation.get(key) != verification.get("actual", {}).get(key)
-                   for key in ("projection_digest", "graph_digest", "canonical_content_digest")):
-                errors.append("packaged_committed_publication_differs_from_verifier")
+        previous = snapshot
     if "probes" in payload:
         from tools.analytics_qualification_execution import check_evidence as check_execution
         events = [{"value": phase, "observed": {"monotonic_ns": phase["verified_at_ns"]}}
@@ -394,13 +439,9 @@ def check_evidence(attempt, result, manifest, context):
         errors.extend(check_execution(manifest, config, result, names, read, events))
         cold_name = payload.get("cold_verification_record")
         cold = read(cold_name) if cold_name in names else {}
-        cold_count, cold_hash = message_digest(Fixture(size, manifest["fixture"]["evaluation_clock"]).rows())
-        if (cold.get("independent_rebuild_equal") is not True or cold.get("canonical_unchanged") is not True
-                or cold.get("fixture_content_equal") is not True
-                or cold.get("expected_message_count") != cold_count
-                or cold.get("expected_messages_sha256") != cold_hash
-                or cold.get("actual_messages_sha256") != cold_hash
-                or cold.get("persisted_content_revalidated") is not True
+        cold_count, cold_hash = message_digest(Fixture(size, config["evaluation_clock"]).rows())
+        if (not _verified_rows(cold, observations[0]["result"]["question"]["snapshot"], cold_count, cold_hash)
+                or cold.get("position") != observations[0]["position"]
                 or cold.get("source_revision") != payload["probes"][0]["source_before"]["revision"]):
             errors.append("packaged_cold_verification_missing_or_invalid")
         observed = payload.get("runtime_processes", [])
@@ -415,28 +456,33 @@ def check_evidence(attempt, result, manifest, context):
                 != last.get("source_before", {}).get("revision")):
             errors.append("packaged_restart_reference_missing_or_invalid")
     if result["job"].startswith("package/"):
-        if "production-question.json" not in names or not check_unknown_question(read("production-question.json")):
+        if ("production-question.json" not in names or read("production-question.json") != observations[0]["result"]):
             errors.append("packaged_unknown_question_evidence_missing")
-        if ("production-ui.json" not in names or "recovery-ui.json" not in names
+        if ("production-ui.json" not in names or read("production-ui.json") != observations[0]
+                or "recovery-ui.json" not in names
                 or "capture-paused.json" not in names
                 or read("capture-paused.json").get("state", {}).get("mode") != "paused"):
             errors.append("packaged_behavior_evidence_missing")
         recovery = read("recovery-ui.json") if "recovery-ui.json" in names else {}
-        recovered = recovery.get("body", {}).get("question", {}).get("snapshot", {})
+        recovered = recovery.get("result", {}).get("question", {}).get("snapshot", {})
         verified = read("recovery-verification.json") if "recovery-verification.json" in names else {}
+        for batch in range(manifest["history"]["batches"]):
+            fixture.history_batch(batch)
         count, content_hash = message_digest(fixture.rows())
-        if (recovery.get("visible") is not True or not check_unknown_question(recovery.get("body"))
-                or verified.get("generation_id") != recovered.get("generation_id")
-                or verified.get("source_revision") != recovered.get("source_revision")
-                or verified.get("fixture_content_equal") is not True
-                or verified.get("canonical_unchanged") is not True
-                or verified.get("persisted_content_revalidated") is not True
-                or verified.get("independent_rebuild_equal") is not True
-                or verified.get("expected_message_count") != count
-                or verified.get("expected_messages_sha256") != content_hash
-                or verified.get("actual_messages_sha256") != content_hash
-                or any(verified.get("actual", {}).get(key) != recovered.get(key)
-                       for key in ("projection_digest", "canonical_content_digest"))):
+        record = read("interruption.json") if "interruption.json" in names else {}
+        if len(phase_records) != 1 or phase_records[0]["phase"] != "one_committed_message":
+            return ["packaged_resume_phase_invalid"]
+        errors.extend(check_interruption(record, streams, phase_records[0],
+                                         config["inputs"]["synthetic_account_id"], count))
+        first = streams.get(record.get("process_instance"), [])
+        fresh = streams.get(recovery.get("process_instance"), [])
+        if (len(streams) != 2 or not first or not _observed_read(recovery, fresh)
+                or first[-1]["monotonic_ns"] >= fresh[0]["monotonic_ns"]
+                or recovery not in observations or recovered.get("source_revision") != record.get("source_revision")
+                or verified.get("previous_source_snapshot_digest") != previous.get("source_snapshot_digest")
+                or verified.get("position") != recovery["position"]
+                or verified.get("stale_reference_rejected") is not True
+                or not _verified_rows(verified, recovered, count, content_hash)):
             errors.append("packaged_recovery_verification_invalid")
         if "resources.json" not in names:
             errors.append("packaged_resource_samples_missing")
@@ -446,8 +492,6 @@ def check_evidence(attempt, result, manifest, context):
                     or any(payload.get(key) != resources.get(key) for key in
                            ("process_tree_peak_bytes", "temporary_disk_peak_bytes"))):
                 errors.append("packaged_resource_samples_mismatch")
-        cancellation = read("cancellation.json") if "cancellation.json" in names else {}
-        errors.extend(check_cancellation(cancellation, streams))
     return errors
 
 

@@ -10,8 +10,7 @@ pytestmark = [pytest.mark.ci_tier('fast')]
 
 def successful():
     return {"complete": True, "cleanup_complete": True, "clean_rebuild_equal": True,
-            "forced_unchanged_rebuild": True,
-            "phases": [{"phase": name} for name in ("cold", "unchanged_rebuild", "one_new_message")],
+            "phases": [{"phase": name} for name in ("cold", "unchanged_read", "one_new_message")],
             "query": {"samples": 100, "failures": {}, "warmup_failures": {}}}
 
 

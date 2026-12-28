@@ -6,15 +6,15 @@ from types import SimpleNamespace
 import pytest
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.errors import CanonicalRevisionChanged, ProjectionUnavailable
+from app.analytics.errors import ProjectionUnavailable
 from app.analytics.identity import canonical_identity
 from app.analytics.opaque_refs import conversation_ref
-from app.analytics.query_canonical import CanonicalQuestionScope
 from app.analytics.query_contracts import QuestionPlan
 from app.analytics.query_execution import QuestionBudget, QuestionLimits, QuestionLimitExceeded
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
 from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
 from app.persistence.database import finish_canonical_change_record
+from tests.question_scope import FullScanQuestionScope
 from tests.analytics_coverage_fixture import seed_coverage
 from tests.test_analytics_evidence import stored, ACCOUNT, OTHER, NOW
 from tests.test_analytics_query_endpoints import ready
@@ -33,7 +33,7 @@ def question(*, cutoff=NOW, clipped=False, kind="no_later_creator_reply.v1"):
 def facts(stored, requested=None):
     budget = QuestionBudget(QuestionLimits(wall_clock_ms=30_000))
     with stored.database.read() as db:
-        scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+        scope = FullScanQuestionScope(db, ACCOUNT, budget)
         return list(scope.conversations(requested or question(), budget))
 
 
@@ -82,13 +82,12 @@ def test_both_canonical_readers_use_coverage_without_promoting_kinds(covered, ki
 
 def test_generation_absence_and_missing_member_are_distinct(stored):
     source = HistoryAnalyticsSource(stored.history)
-    before = source.analytics_snapshot(ACCOUNT)
+    before = source.read_identity(ACCOUNT)
     assert {item.coverage for item in facts(stored)} == {"unknown"}
     with stored.database.transaction() as db:
         seed_coverage(db, ACCOUNT, CHATS[:1], NOW)
     assert sorted(item.coverage for item in facts(stored)) == ["complete", "partial"]
-    assert source.analytics_snapshot(ACCOUNT).identity != before.identity
-    assert source.verify_identity_proof(ACCOUNT, before.identity, before.identity_proof) is False
+    assert source.read_identity(ACCOUNT) != before
 
 
 def test_activity_withholds_only_conversations_an_erased_message_could_belong_to(covered):
@@ -130,14 +129,12 @@ def test_final_message_erasure_preserves_activity_coverage_and_paging(ready):
         start=through-timedelta(days=14), end=through, cutoff=through, page_size=1)
     with ready.stored.database.transaction() as db:
         seed_activity_inbox(db, account, through)
-    ready.resources.source = HistoryAnalyticsSource(ready.stored.history)
 
     def erase(condition):
         with ready.stored.database.transaction() as db:
             db.execute("UPDATE account_messages SET is_deleted=1 WHERE creator_account_id=? " + condition, (account,))
             db.execute("UPDATE account_heads SET canonical_revision=canonical_revision+1 WHERE creator_account_id=?", (account,))
-        ready.pipeline.project_account(account)
-        ready.resources.source.prepare_question_identity(account)
+        ready.follow()
 
     def answer(**changes):
         return ready.resources.execute(policy(account), QuestionPlan.model_validate(
@@ -183,7 +180,7 @@ def test_activity_gaps_use_retained_location_and_possible_send_time(covered):
     def inspect():
         budget = QuestionBudget(QuestionLimits(wall_clock_ms=30_000))
         with covered.database.read() as db:
-            scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+            scope = FullScanQuestionScope(db, ACCOUNT, budget)
             result = participant_activity_decline(scope, requested, None, budget)
             assert not result.rows
             return result.evaluated_conversation_count, result.undetermined_conversation_count
@@ -220,7 +217,7 @@ def test_located_erasure_uses_the_send_time_and_exclusive_retention_boundary(cov
                 (sent.isoformat(), (NOW+timedelta(days=1)).isoformat(), ACCOUNT, CHATS[0]))
         budget = QuestionBudget(QuestionLimits(wall_clock_ms=30_000))
         with covered.database.read() as db:
-            scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+            scope = FullScanQuestionScope(db, ACCOUNT, budget)
             page = participant_activity_decline(scope, requested, None, budget)
             assert page.evaluated_conversation_count == page.undetermined_conversation_count == expected
             assert not page.rows and not scope.locations
@@ -261,7 +258,7 @@ def test_empty_chats_do_not_create_evaluated_conversations(covered):
         db.execute("DELETE FROM account_messages WHERE creator_account_id=?", (ACCOUNT,))
     budget = QuestionBudget(QuestionLimits(wall_clock_ms=30_000))
     with covered.database.read() as db:
-        scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+        scope = FullScanQuestionScope(db, ACCOUNT, budget)
         page = no_later_creator_reply(scope, question(), None, budget)
     assert not page.rows and page.evaluated_conversation_count == 0
     assert page.coverage.history == "unknown"
@@ -287,42 +284,36 @@ def test_coverage_lookup_uses_the_question_budget(covered):
     "UPDATE account_coverage_heads SET active_generation_id=NULL WHERE creator_account_id=?",
     "DELETE FROM account_coverage_heads WHERE creator_account_id=?",
 ])
-def test_coverage_changes_invalidate_catalog_and_proof_without_revision_change(covered, sql):
+def test_coverage_changes_replace_source_identity_even_at_the_same_revision(covered, sql):
     source = HistoryAnalyticsSource(covered.history)
-    before = source.analytics_snapshot(ACCOUNT)
-    other = source.analytics_snapshot(OTHER)
-    # Simulate restore publication at the same revision without changing the source token separately.
+    before = source.read_identity(ACCOUNT)
+    other = source.read_identity(OTHER)
+    # Restore a different coverage record without advancing the message revision.
     with covered.database.transaction() as db:
         db.execute(sql, (ACCOUNT,))
         finish_canonical_change_record(db, restored=True)
-    after = source.analytics_snapshot(ACCOUNT)
-    assert before.identity.revision == after.identity.revision
-    assert before.identity != after.identity
-    assert source.verify_identity_proof(ACCOUNT, before.identity, before.identity_proof) is False
-    assert after.identity == canonical_identity(source.account_read_model(ACCOUNT))
-    assert after.conversation(CHATS[0]) == source.account_read_model(ACCOUNT).conversations[CHATS[0]]
-    with pytest.raises(CanonicalRevisionChanged):
-        before.conversation(CHATS[0])
-    assert source.analytics_snapshot(OTHER).identity == other.identity
+    after = source.read_identity(ACCOUNT)
+    assert before.revision == after.revision
+    assert before != after
+    assert after == canonical_identity(source.account_read_model(ACCOUNT))
+    assert source.read_identity(OTHER) == other
 
 
-def test_coverage_rollback_preserves_a_verified_catalog(covered):
+def test_coverage_rollback_preserves_source_identity(covered):
     source = HistoryAnalyticsSource(covered.history)
-    before = source.analytics_snapshot(ACCOUNT)
+    before = source.read_identity(ACCOUNT)
     with covered.database.read() as db:
         db.execute("BEGIN")
         db.execute("UPDATE coverage_members SET history_started_at=NULL")
-        supplied = HistoryAnalyticsSource(covered.history, connection=db)
-        assert supplied.analytics_snapshot(ACCOUNT).identity != before.identity
+        assert source.observed_token_in(db, ACCOUNT).identity != before
         db.rollback()
-    assert source.analytics_snapshot(ACCOUNT).identity == before.identity
-    assert source.verify_identity_proof(ACCOUNT, before.identity, before.identity_proof) is True
+    assert source.read_identity(ACCOUNT) == before
 
 
 def test_concurrent_coverage_change_refuses_the_pinned_scope(covered):
     budget = QuestionBudget(QuestionLimits(wall_clock_ms=30_000))
     with covered.database.read() as db:
-        scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+        scope = FullScanQuestionScope(db, ACCOUNT, budget)
         with covered.database.transaction() as changed:
             changed.execute("UPDATE coverage_members SET history_started_at=NULL")
         with pytest.raises(ProjectionUnavailable):
@@ -331,17 +322,17 @@ def test_concurrent_coverage_change_refuses_the_pinned_scope(covered):
 
 def test_catchup_current_does_not_extend_historical_completeness(covered):
     source = HistoryAnalyticsSource(covered.history)
-    before = source.analytics_snapshot(ACCOUNT)
+    before = source.read_identity(ACCOUNT)
     with covered.database.transaction() as db:
         db.execute("""INSERT INTO message_catchup(creator_account_id,gap_open,observing,last_closed_at)
             VALUES (?,0,1,?) ON CONFLICT(creator_account_id) DO UPDATE SET
             gap_open=0,observing=1,last_closed_at=excluded.last_closed_at""", (ACCOUNT, NOW.isoformat()))
-    assert source.analytics_snapshot(ACCOUNT).identity == before.identity
+    assert source.read_identity(ACCOUNT) == before
     assert {item.coverage for item in facts(covered, question(cutoff=NOW+timedelta(seconds=1)))} == {"partial"}
 
 
 def test_pre_upgrade_catalog_keeps_its_original_cutoff(tmp_path):
-    from app.analytics.query_publication import reading
+    from app.analytics.query_canonical import reading
     from tests.test_canonical_migration_lineages import ACCOUNT as account, _historical_database
 
     database, _ = _historical_database(tmp_path, "main")
@@ -367,7 +358,7 @@ def test_only_completed_catchup_with_omission_evidence_extends_question_cutoff(t
     def answer(cutoff=NOW):
         budget = QuestionBudget(QuestionLimits())
         with r.h.database.read() as db:
-            scope = CanonicalQuestionScope(db, ACCOUNT_ID, budget)
+            scope = FullScanQuestionScope(db, ACCOUNT_ID, budget)
             return no_later_creator_reply(scope, question(cutoff=cutoff), None, budget).coverage.history
 
     check = canary(r)  # closes the first gap without evidence about omitted chats
@@ -385,8 +376,7 @@ def test_only_completed_catchup_with_omission_evidence_extends_question_cutoff(t
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
-@pytest.mark.parametrize("ready", ["indexed"], indirect=True)
-def test_activity_cursor_rejects_lost_proof_on_the_same_publication(ready):
+def test_activity_cursor_rejects_lost_proof_on_the_same_messages(ready):
     from app.analytics.query_cursor import StaleQuestionCursor
     from tests.activity_question_fixture import seed_activity_inbox
     from tests.test_analytics_evidence import policy
@@ -400,7 +390,7 @@ def test_activity_cursor_rejects_lost_proof_on_the_same_publication(ready):
         seed_activity_inbox(db, account, through)
         db.execute("UPDATE coverage_generations SET as_of=? WHERE creator_account_id=?",
                    ((through-timedelta(hours=1)).isoformat(), account))
-    ready.pipeline.project_account(account)
+    ready.follow()
     with ready.stored.database.transaction() as db:
         db.execute("INSERT INTO message_catchup(creator_account_id,confirmed_through) VALUES (?,?)",
                    (account, through.isoformat()))
@@ -414,10 +404,7 @@ def test_activity_cursor_rejects_lost_proof_on_the_same_publication(ready):
     assert second.question.snapshot == first.question.snapshot
     assert (len(second.page.rows), second.page.total_matching_conversations) == (1, 2)
     with ready.stored.database.transaction() as db:
-        db.execute("""INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,
-            text,sent_at,direction,content_hash,winning_stream_epoch,winning_source_seq,updated_at)
-            VALUES (?,'late-note','meadow','meadow','Fictional',?,'inbound','synthetic',1,21,?)""",
-            (account, SOURCE_NOW.isoformat(), SOURCE_NOW.isoformat()))
+        db.execute("UPDATE message_catchup SET confirmed_through=NULL WHERE creator_account_id=?", (account,))
     with pytest.raises(StaleQuestionCursor):
         ready.resources.execute(policy(account), continuation)
     refreshed = ready.resources.execute(policy(account), plan)
@@ -426,8 +413,7 @@ def test_activity_cursor_rejects_lost_proof_on_the_same_publication(ready):
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
-@pytest.mark.parametrize("ready", ["indexed"], indirect=True)
-def test_published_proof_follows_only_an_unchanged_source(ready):
+def test_proof_is_current_for_the_selected_messages(ready):
     from tests.test_analytics_evidence import policy
     from tests.test_analytics_query_endpoints import SOURCE_NOW, _append_reply, plan
 
@@ -437,7 +423,7 @@ def test_published_proof_follows_only_an_unchanged_source(ready):
         seed_coverage(db, ACCOUNT, CHATS, earlier, state="partial")
         db.execute("INSERT INTO message_catchup(creator_account_id,confirmed_through) VALUES (?,?)",
                    (ACCOUNT, recorded.isoformat()))
-    ready.pipeline.project_account(ACCOUNT)
+    ready.follow()
 
     def answer(through, **filters):
         return ready.resources.execute(policy(), plan(
@@ -448,7 +434,6 @@ def test_published_proof_follows_only_an_unchanged_source(ready):
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE message_catchup SET confirmed_through=? WHERE creator_account_id=?",
                    (SOURCE_NOW.astimezone(timezone(timedelta(hours=-3))).isoformat(), ACCOUNT))
-    assert not ready.pipeline.project_account(ACCOUNT).changed
     current = answer(SOURCE_NOW)
     assert current.question.snapshot == first.question.snapshot
     assert current.page.coverage.history == "complete"
@@ -456,15 +441,17 @@ def test_published_proof_follows_only_an_unchanged_source(ready):
     with ready.stored.database.transaction() as db:
         _append_reply(db)
     for filters in ({}, {"conversation_ref": conversation_ref(ACCOUNT, CHATS[0])}):
-        behind = answer(SOURCE_NOW, **filters)
-        assert behind.question.snapshot.source_revision == first.question.snapshot.source_revision
-        assert behind.page.coverage.history == "partial"
-        assert {row.coverage for row in behind.page.rows} == {"partial"}
-        assert answer(recorded, **filters).page.coverage.history == "complete"
+        with pytest.raises(ProjectionUnavailable):
+            answer(SOURCE_NOW, **filters)
+    ready.follow()
+    updated = answer(SOURCE_NOW)
+    assert updated.question.snapshot.source_revision > first.question.snapshot.source_revision
+    assert len(updated.page.rows) == 1
+    assert updated.page.rows[0].conversation_ref == conversation_ref(ACCOUNT, CHATS[1])
+    assert len(answer(recorded).page.rows) == 2
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
-@pytest.mark.parametrize("ready", ["indexed", "scan"], indirect=True)
 def test_unread_chat_outside_window_affects_account_but_not_other_chats(ready):
     from tests.test_analytics_evidence import policy
     from tests.test_analytics_query_endpoints import SOURCE_NOW, plan
@@ -472,14 +459,9 @@ def test_unread_chat_outside_window_affects_account_but_not_other_chats(ready):
     def answer(**filters):
         return ready.resources.execute(policy(), plan(cutoff=SOURCE_NOW.isoformat(), filters=filters)).page
 
-    def publish():
-        ready.pipeline.project_account(ACCOUNT)
-        with ready.stores.database.read() as db:
-            return dict(db.execute("SELECT chat_key,row_id FROM analysis_metrics WHERE valid_to IS NULL"))
-
     with ready.stored.database.transaction() as db:
         seed_coverage(db, ACCOUNT, CHATS, SOURCE_NOW)
-    original = publish()
+    ready.follow()
     assert answer().coverage.history == "complete"
     with ready.stored.database.transaction() as db:
         db.execute("""INSERT INTO account_chats(creator_account_id,chat_id,record_kind,platform_user_id,
@@ -491,16 +473,14 @@ def test_unread_chat_outside_window_affects_account_but_not_other_chats(ready):
             (ACCOUNT, (SOURCE_NOW-timedelta(days=2)).isoformat(), SOURCE_NOW.isoformat()))
         db.execute("""INSERT INTO coverage_members(creator_account_id,generation_id,conversation_id,unread_reason)
             VALUES (?,'synthetic-coverage','late','refused')""", (ACCOUNT,))
-    extended = publish()
-    assert extended.keys() - original.keys() == {"late"}
-    assert original.items() <= extended.items()
+    ready.follow()
     page = answer()
     assert page.coverage.history == "partial"
     assert [row.coverage for row in page.rows] == ["complete", "complete"]
     assert answer(conversation_ref=conversation_ref(ACCOUNT, CHATS[0])).coverage.history == "complete"
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE coverage_members SET unread_reason='gone' WHERE conversation_id='late'")
-    assert publish() == extended
+    ready.follow()
     assert answer().coverage.history == "complete"
     gone = ready.resources.execute(policy(), plan(start=(SOURCE_NOW-timedelta(days=3)).isoformat(),
         cutoff=SOURCE_NOW.isoformat(), filters={"conversation_ref": conversation_ref(ACCOUNT, "late")}))
@@ -508,64 +488,46 @@ def test_unread_chat_outside_window_affects_account_but_not_other_chats(ready):
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
-@pytest.mark.parametrize("ready", ["indexed"], indirect=True)
-def test_upgrade_verifies_the_old_partial_index_then_repairs_only_one_chat(ready, monkeypatch):
-    from app.analytics.sqlite_projection_store import recompute_generation
+def test_new_reconciliation_proof_completes_the_affected_conversation(ready):
     from tests.test_analytics_evidence import policy
     from tests.test_analytics_query_endpoints import SOURCE_NOW, plan
 
     def answer():
-        return ready.resources.execute(policy(), plan(cutoff=SOURCE_NOW.isoformat()))
-
-    def verify(result):
-        generation = result.question.snapshot.generation_id
-        with ready.stores.database.read() as db:
-            recompute_generation(db, generation)
-            recompute_generation(db, generation, materialize_projection=False)
-            return dict(db.execute("SELECT chat_key,row_id FROM analysis_metrics WHERE valid_to IS NULL"))
+        result = ready.resources.execute(policy(), plan(cutoff=SOURCE_NOW.isoformat()))
+        return {row.conversation_ref: row.coverage for row in result.page.rows}
 
     with ready.stored.database.transaction() as db:
         seed_coverage(db, ACCOUNT, CHATS, SOURCE_NOW, state="partial")
         db.execute("UPDATE coverage_members SET head_reconciled_through=NULL WHERE conversation_id=?", (CHATS[1],))
-    stage = ready.pipeline.projections.stage_built_artifact
-
-    def previous_version(artifact, **kwargs):
-        kwargs.pop("reading")
-        return stage(artifact, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ready.pipeline.projections, "stage_built_artifact", previous_version)
-        ready.pipeline.publish_candidate(ready.pipeline.build_candidate(ACCOUNT, full_rebuild=True))
-    before = answer()
-    assert before.page.coverage.history == "partial"
-    original = verify(before)
+    ready.follow()
+    a, b = [conversation_ref(ACCOUNT, chat) for chat in CHATS]
+    assert answer() == {a: "complete", b: "partial"}
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE coverage_members SET head_reconciled_through=? WHERE conversation_id=?",
                    (SOURCE_NOW.isoformat(), CHATS[1]))
-    assert answer().page.coverage.history == "partial"
-    ready.pipeline.project_account(ACCOUNT)
-    after = answer()
-    assert after.page.coverage.history == "complete"
-    repaired = verify(after)
-    assert {key for key in original if repaired[key] != original[key]} == {CHATS[1]}
+    ready.follow()
+    assert answer() == {a: "complete", b: "complete"}
 
 
-def test_missing_coverage_tracking_refuses_prepared_questions(covered):
-    source = HistoryAnalyticsSource(covered.history)
-    source.prepare_question_identity(ACCOUNT)
-    with covered.database.transaction() as db:
+@pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
+def test_missing_coverage_tracking_refuses_questions(ready):
+    from tests.test_analytics_evidence import policy
+    from tests.test_analytics_query_endpoints import plan
+
+    assert ready.resources.execute(policy(), plan()).page.rows
+    with ready.stored.database.transaction() as db:
         db.execute("DROP TRIGGER analytics_source_token_coverage_members_update")
     with pytest.raises(ProjectionUnavailable):
-        source.prepare_question_identity(ACCOUNT)
+        ready.resources.execute(policy(), plan())
 
 
-@pytest.mark.asyncio
-async def test_accepted_acquisition_reaches_scheduled_production_questions(tmp_path):
+def test_accepted_acquisition_reaches_production_questions(tmp_path):
     from uuid import uuid4
     from app.analytics.factory import create_analytics_stores
-    from app.analytics.pipeline import AnalyticsPipeline
+    from app.analytics.message_analysis.thread import MessageAnalysisFollower
     from app.analytics.query_runtime import QuestionResources
-    from app.analytics.scheduling import InProcessProjectionScheduler
+    from tests.test_message_analysis import wait_until
+    from tests.wait_support import TEST_WAIT_SECONDS
     from app.persistence.factory import create_canonical_repositories
     from tests.test_analytics_evidence import policy
     from tests.test_history_v2 import (
@@ -592,21 +554,27 @@ async def test_accepted_acquisition_reaches_scheduled_production_questions(tmp_p
             dict(type="coverage.observed", evidence={**event, "generation_id": generation})))
         assert result.status == "accepted"
     source = HistoryAnalyticsSource(stored.history)
-    stores = create_analytics_stores("sqlite", projections_path=tmp_path/"analytics.sqlite3",
-        activation=stored.projection_activation, canonical_identity_reader=source.read_identity,
-        retention_clock=lambda: at)
-    pipeline = AnalyticsPipeline(source, projections=stores.projections, clock=lambda: at)
-    scheduler = InProcessProjectionScheduler(pipeline)
-    resources = QuestionResources(source, pipeline, clock=lambda: at)
+    stores = create_analytics_stores(projections_path=tmp_path/"analytics.sqlite3", canonical_database=stored.database)
+    rows = MessageAnalysisFollower(stored.database, stores.projections, lambda _: True, lambda: at)
+    resources = QuestionResources(source, rows, clock=lambda: at)
+    request = QuestionPlan(question="no_later_creator_reply.v1", timezone="UTC", start=at-timedelta(days=1),
+                           end=at, cutoff=at)
+
+    def answered():
+        try:
+            return resources.execute(policy(ACCOUNT_ID), request)
+        except ProjectionUnavailable as error:
+            if error.availability != "building":
+                raise
+            return None
+
     try:
-        await scheduler.schedule(ACCOUNT_ID, stored.history.account_revision(ACCOUNT_ID)[0])
-        assert (await scheduler.wait(ACCOUNT_ID)).availability.value == "available"
-        source.prepare_question_identity(ACCOUNT_ID)
-        result = resources.execute(policy(ACCOUNT_ID), QuestionPlan(question="no_later_creator_reply.v1",
-            timezone="UTC", start=at-timedelta(days=1), end=at, cutoff=at))
+        rows.start()
+        wait_until(answered)
+        result = resources.execute(policy(ACCOUNT_ID), request)
         assert result.page.coverage.history == "complete"
         assert result.page.undetermined_conversation_count == 1 and not result.page.rows
     finally:
         resources.close()
-        await scheduler.close()
-        stores.projections.close_retention_scheduler()
+        assert rows.close(TEST_WAIT_SECONDS)
+        stores.projections.close()

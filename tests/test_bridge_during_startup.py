@@ -34,7 +34,7 @@ from app.protocol import BRIDGE_TO_BRAIN_ADAPTER
 from app.transport import DEV_ACCOUNT_ID
 from app.transport.manager import InMemoryTransportManager
 from tests.test_projection_v2 import chat, commit_seed, raw_message
-from tests.test_websocket_transport import fixture, summary_question  # noqa: F401
+from tests.test_websocket_transport import fixture
 from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
 
 pytestmark = [pytest.mark.ci_tier("integration")]
@@ -97,10 +97,19 @@ def inbox(monkeypatch):
 
 
 @pytest.fixture
-def question(summary_question):  # noqa: F811
-    """An open question about the saved Summary, of a program that has nothing published."""
-    main.app.state.analytics_scheduler.pipeline = SimpleNamespace(projections=None, message_analysis=None)
-    return summary_question
+def opening_rows(inbox, monkeypatch):
+    """Keep row storage in its opening state while the inbox becomes ready."""
+    from app.core.readiness import look_again
+
+    scheduler = main.app.state.analytics_scheduler
+    with monkeypatch.context() as patch:
+        patch.setattr(type(scheduler.rows), "opened", property(lambda rows: False))
+
+        def finish():
+            patch.undo()
+            look_again()
+
+        yield finish
 
 
 def until(socket, last):
@@ -187,11 +196,11 @@ def test_the_state_is_repeated_only_after_its_time(inbox, monkeypatch):
         assert [startup(socket)["inbox"] for _ in range(3)] == ["unavailable"] * 3
 
 
-def test_the_first_state_waits_for_no_store(inbox, question):
+def test_the_first_state_waits_for_no_store(inbox, opening_rows):
     with inbox.client.websocket_connect("/ws/bridge") as socket:
         connect(socket)
-        assert "analytics" not in startup(socket)
-        assert not question.done()
+        state = startup(socket)
+        assert state["inbox"] == state["analytics"] == "starting"
 
 
 def commands():
@@ -228,7 +237,7 @@ def test_no_message_is_carried_out_before_the_inbox_opens(inbox, monkeypatch, ki
 # Where the inbox opens while a page connects. A closed one opens again for the page.
 @pytest.mark.parametrize("moment", ["before", "while the state is sent", "after", "closes before the binding",
                                     "closes during the list", "a projection pass lists it", "the read fails once"])
-def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, question, moment):
+def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, opening_rows, moment):
     calls, tell, snapshot, bind = [], transport_ws._tell_page, transport_manager.send_snapshot, transport_manager.bind_bridge
     window = transport_manager.projection.window_snapshot
 
@@ -254,10 +263,30 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
             calls.append("closed")
             inbox.become("starting")
             return None
+        if moment == "closes during the list":
+            calls.append("listed")
         if moment == "a projection pass lists it" and not calls:
             calls.append("passed")
             await snapshot(binding)
         return await snapshot(binding, *args, **kwargs)
+
+    reading, release = Event(), Event()
+    if moment == "closes during the list":
+        watch = transport_manager.watch_startup
+
+        async def watch_slow_heads(binding, states):
+            page = binding.websocket.state
+            original = page.publication_reader
+
+            def held(*args, **kwargs):
+                reading.set()
+                assert release.wait(TEST_WAIT_SECONDS)
+                return original(*args, **kwargs)
+
+            page.publication_reader = held
+            await watch(binding, states)
+
+        monkeypatch.setattr(transport_manager, "watch_startup", watch_slow_heads)
 
     monkeypatch.setattr(transport_ws, "_tell_page", told)
     monkeypatch.setattr(transport_manager, "bind_bridge", bound)
@@ -270,7 +299,15 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
         if moment == "after":
             assert startup(socket)["inbox"] == "starting"
             inbox.become("ready")
-        frames = until_companion(socket)
+        try:
+            frames = until_companion(socket)
+            if moment == "closes during the list":
+                # Let the convergence pass finish while the watcher's first state is still pending.
+                assert reading.wait(TEST_WAIT_SECONDS)
+                inbox.client.portal.call(transport_manager.project_committed_state, DEV_ACCOUNT_ID)
+                assert calls == ["closed"]
+        finally:
+            release.set()
         if moment in ("closes before the binding", "closes during the list"):
             # Companion and analytics can both arrive while the inbox is still closed.
             if not any(state["inbox"] == "starting" for state in states(frames)):
@@ -278,9 +315,9 @@ def test_a_page_gets_its_first_list_once_in_every_order(inbox, monkeypatch, ques
             assert not lists(frames)
             inbox.become("ready")
             frames += until(socket, lambda frame: frame["type"] == "state.snapshot")
-        # Nothing waited for the analysis, and its answer brings no second list.
-        assert not question.done()
-        question.set_result(True)
+        # Opening the analysis store must not send a second list.
+        assert states(frames)[-1]["analytics"] == "starting"
+        opening_rows()
         frames += until(socket, lambda frame: frame["payload"].get("startup", {}).get("analytics") == "ready")
         frames += the_rest(inbox.client, page, socket)
     kinds = [frame["type"] for frame in frames]
@@ -314,9 +351,12 @@ def test_a_removal_before_the_first_list_leaves_only_the_new_list(inbox, monkeyp
         if moment == "while it starts":
             inbox.client.portal.call(remove)
         inbox.become("ready")
-        frames = until_companion(socket) + the_rest(inbox.client, page, socket)
+        frames = until_companion(socket)
+        if not lists(frames):
+            frames += until(socket, lambda frame: frame["type"] == "state.snapshot")
+        frames += the_rest(inbox.client, page, socket)
     rows = [{row["conversation_id"] for row in item["conversations"]} for item in lists(frames)]
-    assert rows and all("kept" in names and "removed" not in names for names in rows)
+    assert rows == [{"kept"}]
     assert states(frames)[-1]["removals"] == removals + 1
 
 
@@ -332,7 +372,7 @@ def test_the_state_of_the_text_analysis_does_not_wait_for_the_analytics(inbox, m
         the_rest(inbox.client, page, socket)
 
 
-def test_an_inbox_that_opens_again_does_not_wait_for_a_running_question(inbox, question):
+def test_an_inbox_that_opens_again_does_not_wait_for_analysis(inbox, opening_rows):
     inbox.become("ready")
     with inbox.client.websocket_connect("/ws/bridge") as socket:
         connect(socket)
@@ -342,7 +382,7 @@ def test_an_inbox_that_opens_again_does_not_wait_for_a_running_question(inbox, q
         inbox.become("ready")
         frames = until(socket, lambda frame: frame["type"] == "state.snapshot")
         assert states(frames)[-1]["inbox"] == "ready"
-        assert not question.done()
+        assert states(frames)[-1]["analytics"] == "starting"
 
 
 @pytest.mark.parametrize("remove", [
@@ -368,6 +408,38 @@ def test_a_removal_that_nobody_reports_brings_its_state_and_one_list(inbox, remo
     # Each frame since then tells on its own which chat lost messages.
     for item in after:
         assert (item["removals"], item["removed"][name], item["removed_since"] <= removals) == (removals + 1, removals + 1, True)
+
+
+def test_an_activation_waits_for_the_state_that_names_a_removal(inbox, monkeypatch):
+    from app.analytics import publication_events
+
+    name, entered, release = seed(), Event(), Event()
+    read = publication_events.publication_heads
+
+    def held(*args, **kwargs):
+        entered.set()
+        assert release.wait(TEST_WAIT_SECONDS)
+        return read(*args, **kwargs)
+
+    inbox.become("ready")
+    with inbox.client.websocket_connect("/ws/bridge") as socket:
+        page = connect(socket)
+        until_companion(socket)
+        the_rest(inbox.client, page, socket)
+        monkeypatch.setattr(publication_events, "publication_heads", held)
+        try:
+            count = expire()
+            assert entered.wait(TEST_WAIT_SECONDS)
+            # Finish the inbox replay before the watcher can announce the removal.
+            inbox.client.portal.call(transport_manager.project_committed_state, DEV_ACCOUNT_ID)
+            binding = next(iter(transport_manager.bridges.values()))
+            assert binding.listed == count - 1
+        finally:
+            release.set()
+        frames = until(socket, lambda frame: frame["type"] == "state.snapshot")
+        assert states(frames)[-1]["removed"][name] == count
+        frames += the_rest(inbox.client, page, socket)
+        assert [item["removals"] for item in lists(frames)] == [count]
 
 
 def test_a_removal_right_after_the_first_list_brings_another_one(inbox, monkeypatch):
@@ -580,8 +652,12 @@ def test_every_page_of_the_account_hears_of_a_removal_and_no_page_of_another(inb
         for page, socket in zip(pages, sockets):
             frames = until(socket, lambda frame: frame["type"] == "state.snapshot") + the_rest(inbox.client, page, socket)
             assert [item["removals"] for item in lists(frames)] == [removals]
-            assert all(item["removed"][names[0]] == removals and names[1] not in item["removed"]
-                       for item in lists(frames) + states(frames))
+            # A row update for the old count may already be on its way when the removal commits.
+            counts = [item["removals"] for item in states(frames)]
+            assert counts == sorted(counts) and set(counts) <= {before, removals} and counts[-1] == removals
+            for item in lists(frames) + states(frames):
+                assert names[1] not in item["removed"]
+                assert item["removed"].get(names[0]) == (removals if item["removals"] == removals else None)
 
 
 def test_many_pages_leave_nothing_behind_when_they_close_during_a_start(inbox):
@@ -658,8 +734,9 @@ async def test_the_state_tells_whether_the_program_tries_again(monkeypatch, caus
                                   initial_validation_failed=cause == "validation", ensure_ready=lambda: None)
     owner = SimpleNamespace(startup_services_bound=lambda _: cause != "services",
                             start_default_analytics_runtime=AsyncMock(side_effect=RuntimeError if cause == "start" else None))
-    runtime = SimpleNamespace(pipeline=SimpleNamespace(projections=projections), scheduler=None, questions=None,
-                              dependencies=services, findings=None, message_analysis=None)
+    runtime = SimpleNamespace(rows=SimpleNamespace(projections=projections, start=lambda **_: None),
+                              scheduler=None, questions=SimpleNamespace(report_clock=None),
+                              dependencies=services, findings=None)
     source = StartupStore("analytics_projection_storage_unavailable")
     for module in (main, bootstrap):
         monkeypatch.setattr(module, "analytics_source", source)

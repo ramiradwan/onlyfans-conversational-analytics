@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from app.analytics.database import ProjectionUpgradeError
 from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
 from app.core.startup_maintenance import StartupRefused
 from app.persistence import sqlite_api as sqlite3, upgrade_lifecycle as upgrade
@@ -19,7 +20,7 @@ from app.persistence.history import ProjectionRepository
 from app.persistence.migrations import (DamagedPagesError, MigrationCancelled, MigrationIntegrityError, MigrationRunner,
                                         is_unreadable, naming_damaged_pages, startup_migration_supervision)
 from app.persistence.private_files import private_file_identity
-from app.persistence.projection_activation import SQLiteProjectionActivationRepository
+from app.persistence.contributions import ContributionRepository
 from app.services.retention_maintenance import RetentionMaintenance
 from tests import test_projection_v2 as inbox
 from tests.test_desktop_store_upgrade import (
@@ -139,8 +140,10 @@ def test_failed_or_cancelled_creation_leaves_a_new_store(tmp_path, monkeypatch, 
 
     with monkeypatch.context() as patch:
         patch.setattr(MigrationRunner, "_apply", staticmethod(fail))
-        with pytest.raises(RuntimeError, match="synthetic failure"):
+        with pytest.raises(ProjectionUpgradeError if store is ANALYTICS else RuntimeError) as failed:
             _owner(store)(path)
+        error = failed.value.__cause__ if store is ANALYTICS else failed.value
+        assert type(error) is RuntimeError and str(error) == "synthetic failure after the last migration"
     assert is_new(tmp_path, store)
     with monkeypatch.context() as patch:
         patch.setattr(MigrationRunner, "_apply", staticmethod(record))
@@ -259,10 +262,9 @@ def start(root):
             if store is INBOX:
                 ProjectionRepository.open_database(root / store.filename)
             else:
-                activation = SQLiteProjectionActivationRepository(_owner(CANONICAL)(root / CANONICAL.filename).database)
+                contributions = ContributionRepository(_owner(CANONICAL)(root / CANONICAL.filename).database)
                 analysis = LazySQLiteAnalyticsProjectionStore(
-                    root / store.filename, activation=activation, canonical_identity_reader=None)
-                analysis.require_startup_validation()
+                    root / store.filename, contributions=contributions)
                 analysis.ensure_ready()
                 analysis.close()
     return set(checks)
@@ -429,7 +431,7 @@ from app.analytics import resilient_projection_store as analysis
 from app.persistence import history as inbox
 from app.persistence.database import LocalSQLite
 from app.persistence.factory import open_canonical_history
-from app.persistence.projection_activation import SQLiteProjectionActivationRepository
+from app.persistence.contributions import ContributionRepository
 path, ended, connect, replace = Path(sys.argv[1]), sys.argv[2], LocalSQLite.connect, os.replace
 def traced(database, *args, **options):
     if ended == 'before' and not path.exists():
@@ -442,7 +444,7 @@ def move(source, target):
     if ended == 'one-file-left' and sum(Path(f'{path}{suffix}').exists() for suffix in ('', '-wal', '-shm')) == 1:
         os._exit(91)
     replace(source, target)
-activation = SQLiteProjectionActivationRepository(open_canonical_history(path.with_name('canonical.sqlite3')).database)
+contributions = ContributionRepository(open_canonical_history(path.with_name('canonical.sqlite3')).database)
 LocalSQLite.connect, os.replace = traced, move
 if ended == 'created':
     analysis.remove_set_aside_stores = inbox.remove_set_aside_stores = lambda directory: os._exit(91)
@@ -450,7 +452,7 @@ if path.name == 'projections.sqlite3':
     inbox.ProjectionRepository.open_database(path)
 else:
     analysis.LazySQLiteAnalyticsProjectionStore(
-        path, activation=activation, canonical_identity_reader=None).ensure_ready()
+        path, contributions=contributions).ensure_ready()
 """
     root = updated(tmp_path)
     path = root / store.filename

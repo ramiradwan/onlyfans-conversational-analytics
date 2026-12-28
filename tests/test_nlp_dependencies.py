@@ -119,7 +119,7 @@ class Environment:
         self.objects.update({'data/' + hashlib.sha256(raw).hexdigest(): raw for raw in payloads.values()})
         self.persistence = DependencyPersistence(SQLiteAuthenticationStore(tmp_path / 'auth.sqlite3'))
         self.artifacts = ArtifactStore(tmp_path / 'artifacts', StoreLimits(1024 * 1024, 4 * 1024 * 1024, 0))
-        self.findings = FindingsStore(self.fixture.stores.database)
+        self.findings = FindingsStore(self.fixture.stores.projections.database)
         self.policy = ResourcePolicy(download_bytes=1024 * 1024, installed_bytes=4 * 1024 * 1024,
             temporary_bytes=4 * 1024 * 1024, transition_peak_memory_bytes=1024 * 1024, inference_threads=2)
 
@@ -259,7 +259,7 @@ def test_signed_acquisition_storage_selection_and_both_task_publication(tmp_path
         x = licensed_runner(e)
         assert x.runner.process_batch(ACCOUNT)
         maintained(x, x.cut)
-        with e.fixture.stores.database.read() as db:
+        with e.fixture.stores.projections.database.read() as db:
             assert [tuple(row) for row in db.execute(
                 'SELECT status,coverage,topic_coverage FROM nlp_report_sources'
             )] == [('record', 'complete', 'complete')] * 2
@@ -839,7 +839,13 @@ async def test_optional_startup_failure_preserves_authority_and_base_startup(env
     monkeypatch.setattr(main.broadcast, 'connect', connect)
     monkeypatch.setattr(main.broadcast, 'disconnect', disconnect_broadcast)
     monkeypatch.setattr(main.transport_manager, 'start', start_transport)
-    monkeypatch.setattr(main.analytics_runtime, 'launch_default_analytics_runtime', lambda: calls.append('analytics'))
+    start = main.analytics_runtime.start_default_analytics_runtime
+
+    async def start_analytics():
+        await start()
+        calls.append('analytics')
+
+    monkeypatch.setattr(main.analytics_runtime, 'start_default_analytics_runtime', start_analytics)
     try:
         await main.startup_event()
         assert calls == ['broadcast', 'transport', 'analytics']
@@ -1097,7 +1103,7 @@ def test_reselect_current_preserves_distinct_rollback_and_its_artifacts(env, wit
     assert repeated['admission_epoch'] == before['admission_epoch'] + 1
     assert repeated['queue_epoch'] == before['queue_epoch'] + 1
     assert not e.findings.valid_claim(claim)
-    with e.fixture.stores.database.read() as db:
+    with e.fixture.stores.projections.database.read() as db:
         assert db.execute('SELECT count(*) FROM nlp_jobs').fetchone()[0] == 0
     assert AnalysisProfile.model_validate_json(repeated['previous_profile_json']) == previous
     # A requested collection cannot remove the retained rollback closure.
@@ -1122,7 +1128,7 @@ def test_reselect_first_profile_does_not_create_self_rollback(env):
     e.selected()
     before = e.findings.state(ACCOUNT)
     assert before['previous_profile_json'] is None
-    with e.fixture.stores.database.transaction() as db:
+    with e.fixture.stores.projections.database.transaction() as db:
         db.execute('UPDATE nlp_accounts SET profile_json=?',
                    (json.dumps(json.loads(before['profile_json']), indent=2),))
     e.service.select(ACCOUNT, e.profile.profile_id, e.profile.revision)

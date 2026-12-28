@@ -198,7 +198,7 @@ async def test_periodic_erasure_revisits_incomplete_startup_work(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_each_acknowledged_deletion_requests_one_rebuild_while_fenced(tmp_path):
+async def test_each_acknowledged_deletion_requests_report_maintenance_once_while_fenced(tmp_path):
     from app.analytics.opaque_refs import account_ref
     from app.persistence.deletion_operations import ManagedDeletionOperations
     from app.persistence.factory import open_canonical_history
@@ -219,13 +219,13 @@ async def test_each_acknowledged_deletion_requests_one_rebuild_while_fenced(tmp_
             "deletion_evidence": operations.evidence(account_id, revision),
         }
 
-    def request_rebuild(account_id):
+    def maintain_reports(account_id):
         requested.append((account_id, operations.fenced_accounts()))
         if len(requested) == 1:
             raise RuntimeError("synthetic request failure")
 
     service = DerivedDeletionService(
-        operations, project_committed=project, reconcile_findings=erase, request_rebuild=request_rebuild,
+        operations, project_committed=project, reconcile_findings=erase, maintain_reports=maintain_reports,
     )
     for message in ("message-1", "message-2"):
         CreatorVaultRetention(database).delete_message("owner", message)

@@ -394,7 +394,7 @@ class QueueChanges:
     def reconcile(self, account, enrollment, budget, maximum, *, connections=None, notify=None):
         ref = account_ref(account)
         count = 0
-        with self.source.open_processing_scope(account,budget,prepare_identity=False) as scope:
+        with self.source.open_processing_scope(account, budget) as scope:
             while count < maximum:
                 cut = self.clock().timestamp()
                 limit = min(PAGE_SIZE,maximum-count)

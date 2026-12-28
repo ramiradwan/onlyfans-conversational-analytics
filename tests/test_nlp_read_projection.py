@@ -19,6 +19,11 @@ from tests.test_nlp_processing_publication import ConformanceAdapter, FIXTURES
 pytestmark = pytest.mark.ci_tier("integration")
 
 
+def report_snapshot(db):
+    return {name: [tuple(row) for row in db.execute(f"SELECT * FROM {name} ORDER BY 1,2")]
+            for name in ("nlp_report_state", "nlp_report_sources", "nlp_report_findings")}
+
+
 class FixtureAdapter(ConformanceAdapter):
     def __call__(self, request, cancelled):
         response = json.loads(super().__call__(request, cancelled))
@@ -308,7 +313,7 @@ def test_filter_comparison_boundary_conversation_and_zero_denominator(ready):
 
 def test_mutable_jobs_and_source_index_cannot_change_published_counts(ready):
     before = ready.resources.findings(ready.policy, ready.request)
-    with ready.fixture.stores.database.transaction() as db:
+    with ready.fixture.stores.projections.database.transaction() as db:
         db.execute("DELETE FROM nlp_jobs")
         db.execute("DELETE FROM nlp_sources")
     assert ready.resources.findings(ready.policy, ready.request) == before
@@ -366,7 +371,7 @@ def test_full_source_capacity_is_counted_once_across_tasks_comparison_and_eviden
         'evidence_limit': 2, 'category_filter': FindingsCategoryFilter(task='message_topics',
             category_id='topic.synthetic') if category_filtered else None})
     # Expand only the synthetic population for this query. The two displayed locators stay bounded.
-    with ready.fixture.stores.database.read() as source:
+    with ready.fixture.stores.projections.database.read() as source:
         columns = [row[1] for row in source.execute('PRAGMA table_info(nlp_report_sources)')]
         rows = [tuple(row) for row in source.execute('SELECT * FROM nlp_report_sources')]
         findings = [tuple(row) for row in source.execute('SELECT * FROM nlp_report_findings')]

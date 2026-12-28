@@ -10,7 +10,10 @@ import pytest
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.errors import CanonicalAccountNotFound
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref, participant_ref
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.factory import create_analytics_stores
+from app.analytics.message_analysis.thread import MessageAnalysisFollower
+from app.analytics.query_runtime import QuestionResources
+from tests.analytics_runtime_fixture import follow
 from app.analytics.runtime import AnalyticsRuntime
 from app.analytics.scheduling import InProcessProjectionScheduler
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
@@ -82,13 +85,13 @@ def _runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AnalyticsRuntime:
     source = HistoryAnalyticsSource(repositories.history)
-    pipeline = AnalyticsPipeline(source, clock=lambda: NOW)
-    runtime = AnalyticsRuntime(
-        source=source,
-        pipeline=pipeline,
-        scheduler=InProcessProjectionScheduler(pipeline),
-    )
-    monkeypatch.setattr(insights_service, "analytics_runtime", lambda source=None: runtime)
+    projections = create_analytics_stores(canonical_database=repositories.database,
+        projections_path=repositories.database.path.with_name("rows.sqlite3")).projections
+    rows = MessageAnalysisFollower(repositories.database, projections, lambda _: True, lambda: NOW)
+    runtime = AnalyticsRuntime(source, rows, InProcessProjectionScheduler(rows),
+                               QuestionResources(source, rows, clock=lambda: NOW))
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda: runtime)
+    follow(runtime)
     return runtime
 
 
@@ -132,23 +135,19 @@ async def test_answers_use_only_retained_messages(
     runtime = _runtime(repositories, monkeypatch)
     try:
         canonical_before = runtime.source.account_read_model(ACCOUNT)
-        projection = runtime.pipeline.project_account(ACCOUNT).artifact.projection
-        answer = await insights_service.build_analytics_update(ACCOUNT, None, None, source=runtime.source)
+        answer = await insights_service.build_analytics_update(ACCOUNT, None, None)
         saved = insights_service.saved_metrics(ACCOUNT)
 
         assert answer.creator_metrics.message_count == expected
         assert not {"message_enrichments", "conversation_metrics", "priorityScores",
                     "unreadCounts"}.intersection(answer.model_dump())
-        stored = runtime.pipeline.projections.get(ACCOUNT)
-        assert stored.message_enrichments == projection.message_enrichments
-        assert stored.conversation_metrics == projection.conversation_metrics
         assert answer.all_conversations_model == all(
-            item.provenance.mode == "model" and item.provenance.calibration_status == "calibrated"
-            for item in projection.conversation_metrics
+            item["provenance"]["mode"] == "model" and item["provenance"]["calibration_status"] == "calibrated"
+            for item in saved["conversation_metrics"]
         )
         assert answer.account_ref == account_ref(ACCOUNT)
         assert answer.source_revision == saved["source_revision"] == canonical_before.view_revision
-        assert answer.requested_window == answer.slice_windows["conversation_metrics"] == projection.window
+        assert answer.requested_window == answer.slice_windows["conversation_metrics"]
         provenance = answer.slice_provenance["conversation_metrics"]
         assert provenance.source_revision == canonical_before.view_revision
         assert provenance.sample_count == provenance.eligible_sample_count == expected
@@ -177,7 +176,7 @@ async def test_answers_use_only_retained_messages(
                 assert message_ref(ACCOUNT, chat_id, message_id) not in serialized
         assert runtime.source.account_read_model(ACCOUNT) == canonical_before
         with pytest.raises(CanonicalAccountNotFound):
-            await insights_service.build_analytics_update("unknown-account", None, None, source=runtime.source)
+            await insights_service.build_analytics_update("unknown-account", None, None)
     finally:
         assert await runtime.scheduler.close(timeout=1)
 
@@ -204,8 +203,7 @@ async def test_answers_do_not_mix_accounts_with_identical_local_ids(
     runtime = _runtime(repositories, monkeypatch)
     try:
         for account_id in ("account-a", "account-b"):
-            runtime.pipeline.project_account(account_id)
-            answer = await insights_service.build_analytics_update(account_id, None, None, source=runtime.source)
+            answer = await insights_service.build_analytics_update(account_id, None, None)
             assert answer.account_ref == account_ref(account_id)
             assert answer.creator_metrics.message_count == 1
             [chat] = insights_service.saved_metrics(account_id)["conversation_metrics"]

@@ -1,9 +1,7 @@
 # ADR 0039: Reuse immutable conversation graph units
 
-- Status: accepted
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 - Amended: 2026-12-23 (ADR 0036 defines how long a positive-currentness proof holds).
-
-See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

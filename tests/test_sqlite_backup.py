@@ -10,18 +10,9 @@ from uuid import UUID
 
 import pytest
 
-from tests.graph_algorithm_fixture import seed_legacy_metric
-
 from app.analytics.factory import AnalyticsStores, create_analytics_stores
 from app.analytics.identity import canonical_identity
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.opaque_refs import account_ref
-from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.query_execution import QuestionBudget, QuestionLimits
-from app.analytics.source_tokens import publication_cut
-from app.analytics.validation_receipt import content_stamp
-from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
-from app.models.analytics import GraphAlgorithmBounds
 from app.persistence import backup as backup_module
 from app.persistence import retention_restore
 from app.persistence.backup import (
@@ -64,7 +55,6 @@ class Runtime:
     repositories: CanonicalRepositories
     stores: AnalyticsStores
     creator_account_id: str
-    artifact: object
 
 
 def history_source_for(repositories: CanonicalRepositories) -> HistoryAnalyticsSource:
@@ -163,35 +153,23 @@ def seed_canonical_snapshot(history: HistoryRepository, fixture_name: str) -> st
     return identity["creator_account_id"]
 
 
-async def seeded_runtime(tmp_path: Path, *, owned: bool = False) -> Runtime:
+async def seeded_runtime(tmp_path: Path) -> Runtime:
     canonical_path = tmp_path / "canonical.sqlite3"
     projections_path = tmp_path / "analytics-projections.sqlite3"
     repositories = create_canonical_repositories(
         "sqlite", canonical_path=canonical_path
     )
     creator_account_id = seed_canonical_snapshot(repositories.history, "creator-beta")
-    stores = create_analytics_stores(
-        "sqlite",
-        projections_path=projections_path,
-        canonical_path=canonical_path,
-        activation=repositories.projection_activation,
-        canonical_identity_reader=identity_reader(repositories),
-    )
-    from tests.continuous_analytics_fixture import OwnedGraphProjector
+    from tests.message_analysis_fixture import settle_rows
 
-    artifact = AnalyticsPipeline(
-        history_source_for(repositories),
-        graph_projector=OwnedGraphProjector() if owned else None,
-        projections=stores.projections,
-        graph=stores.graph,
-    ).project_account(creator_account_id).artifact
+    stores = create_analytics_stores(projections_path=projections_path, canonical_database=repositories.database)
+    settle_rows(repositories.database, stores.projections.database, lambda: datetime.now(timezone.utc))
     return Runtime(
         canonical_path,
         projections_path,
         repositories,
         stores,
         creator_account_id,
-        artifact,
     )
 
 
@@ -203,26 +181,6 @@ def refresh_external_hash(backup_path: Path) -> None:
         json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-
-
-def populate_algorithm_metric(runtime: Runtime) -> None:
-    partition_ref = account_ref(runtime.creator_account_id)
-    result = runtime.stores.graph.compute_centrality(
-        partition_ref,
-        algorithm="degree",
-        bounds=GraphAlgorithmBounds(
-            creator_account_id=partition_ref,
-            start_time=datetime(1970, 1, 1, tzinfo=timezone.utc),
-            end_time=datetime(2100, 1, 1, tzinfo=timezone.utc),
-            max_hops=8,
-            max_nodes=500,
-            max_edges=2_000,
-            max_queue=500,
-        ),
-        seed=1729,
-    )
-    assert result.parameter_hash.startswith("sha256:")
-    seed_legacy_metric(runtime.stores.database, partition_ref, result)
 
 
 @pytest.mark.asyncio
@@ -261,231 +219,158 @@ async def test_canonical_only_restore_discards_projection_and_rebuilds(
     restored = create_canonical_repositories(
         "sqlite", canonical_path=restored_canonical_path
     )
-    restored_stores = create_analytics_stores(
-        "sqlite",
-        projections_path=restored_projection_path,
-        activation=restored.projection_activation,
-        canonical_identity_reader=identity_reader(restored),
-    )
-    rebuilt = AnalyticsPipeline(
-        history_source_for(restored),
-        projections=restored_stores.projections,
-        graph=restored_stores.graph,
-    ).rebuild_account(runtime.creator_account_id).artifact
-    assert rebuilt == runtime.artifact
+    from tests.message_analysis_fixture import settle_rows
+
+    with restored.database.read_snapshot() as db:
+        assert history_source_for(restored)._untracked_identity(db, runtime.creator_account_id) == identity
+    analysis = create_analytics_stores(projections_path=restored_projection_path,
+                                       canonical_database=restored.database)
+    settle_rows(restored.database, analysis.projections.database, lambda: datetime.now(timezone.utc))
+    with analysis.projections.database.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM message_analysis_accounts").fetchone()[0] == 1
+    analysis.projections.close()
 
 
-@pytest.mark.asyncio
-async def test_matching_backup_pair_round_trips_full_completed_witness(
-    tmp_path: Path,
-) -> None:
-    runtime = await seeded_runtime(tmp_path / "source")
-    assert runtime.repositories.database is not None
-    assert runtime.stores.database is not None
-    canonical_backup = tmp_path / "canonical.backup.sqlite3"
-    projection_backup = tmp_path / "projections.backup.sqlite3"
-    canonical_manifest = backup_canonical_database(
-        runtime.repositories.database, canonical_backup
-    )
-    projection_manifest = backup_projections_database(
-        runtime.stores.database, projection_backup
-    )
-    account = runtime.creator_account_id
-    with runtime.repositories.database.read_snapshot() as db:
-        original_cut = publication_cut(db, account)
-    assert original_cut is not None
-    active = projection_manifest.high_water["active_generations"][0]
-    witness = canonical_manifest.canonical_witnesses[0]
-    for key in (
-        "account_ref",
-        "generation_id",
-        "canonical_revision",
-        "canonical_content_digest",
-        "projection_digest",
-        "graph_digest",
-        "pipeline_revision",
-        "pipeline_config_digest",
-        "pipeline_identity_digest",
-        "witness_sequence",
-    ):
-        assert active[key] == witness[key]
-    assert active["intent_id"] == witness["intent_id"]
-
-    restored_canonical = tmp_path / "pair" / "canonical.sqlite3"
-    restored_projection = tmp_path / "pair" / "analytics-projections.sqlite3"
-    _, restored_projection_manifest = restore_backup_pair_with_deletion_barriers(
-        canonical_backup,
-        restored_canonical,
-        projections_backup=projection_backup,
-        projections_destination=restored_projection,
-    )
-    assert restored_projection_manifest == projection_manifest
-    repositories = create_canonical_repositories(
-        "sqlite", canonical_path=restored_canonical
-    )
-    stores = create_analytics_stores(
-        "sqlite",
-        projections_path=restored_projection,
-        activation=repositories.projection_activation,
-        canonical_identity_reader=identity_reader(repositories),
-    )
-    assert isinstance(stores.projections, SQLiteAnalyticsProjectionStore)
-    assert stores.projections.get_artifact(
-        runtime.creator_account_id
-    ) == runtime.artifact
-    assert stores.projections.published_read(account, lambda value: value) == runtime.artifact.projection
-    with repositories.database.read_snapshot() as db:
-        current_cut = publication_cut(db, account)
-    assert current_cut is not None
-    assert [i for i in range(10) if original_cut[i] != current_cut[i]] == [0, 2]
-    with stores.database.read() as db:
-        assert content_stamp(db) is not None
-    source = history_source_for(repositories)
-    budget = QuestionBudget(QuestionLimits())
-    with source.published_questions(), source.open_question_scope(account, budget) as scope:
-        scope.conversation = None
-        snapshot, _, _ = stores.projections.question_snapshot(account, scope, budget)
-        assert snapshot.generation_id == witness["generation_id"]
-        assert scope.cut == current_cut
+def _analysis_counts(db):
+    return {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'message_analysis*'")}
 
 
-@pytest.mark.asyncio
-async def test_matching_witness_cannot_rebind_an_unrelated_history(tmp_path: Path) -> None:
-    from app.persistence.database import finish_canonical_change_record
+def test_detached_retirement_rolls_back_trigger_and_data_changes(tmp_path):
+    from app.analytics.message_analysis import backup
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
 
-    runtime = await seeded_runtime(tmp_path / "source")
-    projection_backup = tmp_path / "projections.backup.sqlite3"
-    canonical_backup = tmp_path / "canonical.backup.sqlite3"
-    backup_projections_database(runtime.stores.database, projection_backup)
-    with runtime.repositories.database.transaction() as db:
-        finish_canonical_change_record(db, restored=True)
-    backup_canonical_database(runtime.repositories.database, canonical_backup)
-    destination = tmp_path / "pair" / "analytics-projections.sqlite3"
+    fixture = make_fixture(tmp_path / "source")
+    fixture.follow()
+    database = fixture.stores.projections.database
+    with database.read() as db:
+        before = _analysis_counts(db)
+        assert before["message_analysis_sums"] and before["message_analysis_label_sums"]
+        owner = backup.checked_store_id(db)
+    with pytest.raises(RuntimeError, match="interrupted"), database.transaction() as db:
+        backup.retire_restored_rows(db)
+        assert not any(_analysis_counts(db).values())
+        assert backup.checked_store_id(db) == owner
+        raise RuntimeError("interrupted")
+    with database.read() as db:
+        assert _analysis_counts(db) == before
+        assert backup.checked_store_id(db) == owner
+
+    with database.transaction() as db:
+        db.execute("DROP TRIGGER message_analysis_removed")
+        db.execute("CREATE TRIGGER message_analysis_removed AFTER DELETE ON message_analysis BEGIN SELECT 1; END")
+        with pytest.raises(ValueError, match="guards_invalid"):
+            backup.retire_restored_rows(db)
+        assert _analysis_counts(db) == before
+    cleanup(fixture)
+
+
+def _paused_queue(fixture, database, *, unbound=False):
+    from app.analytics.nlp_findings_store import FindingsStore
+    from app.analytics.nlp_queue_changes import QueueChanges
+    from app.analytics.query_execution import QuestionBudget, QuestionLimits
+    from app.nlp.profiles import read_profile
+    from tests.continuous_analytics_fixture import ACCOUNT
+
+    findings = FindingsStore(database)
+    profile = Path(__file__).parents[1] / "shared/nlp/v2/fixtures/joint-profile.json"
+    findings.select(ACCOUNT, read_profile(profile.read_bytes()), mode="paused")
+    if not unbound:
+        queue = QueueChanges(fixture.source, findings, lambda: fixture.clock.now)
+        queue.reconcile(ACCOUNT, None, QuestionBudget(QuestionLimits()), 1)
+        with database.read() as db:
+            assert db.execute("SELECT count(*) FROM nlp_queue_positions").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("case", ["queue", "foreign-queue", "foreign-file", "unbound"])
+def test_restore_checks_queue_owners_before_the_first_analysis_pass(tmp_path, case):
+    from tests.continuous_analytics_fixture import make_fixture, cleanup
+
+    source = make_fixture(tmp_path / "source")
+    owner = make_fixture(tmp_path / "other") if case == "foreign-queue" else source
+    database = source.stores.projections.database
+    _paused_queue(owner, database, unbound=case == "unbound")
+    if case == "foreign-file":
+        with database.transaction() as db:
+            db.execute("UPDATE nlp_queue_positions SET store_id='other'")
+
+    canonical, projections = tmp_path / "canonical.backup", tmp_path / "analytics.backup"
+    backup_canonical_database(source.repositories.database, canonical)
+    manifest = backup_projections_database(database, projections)
+    assert not manifest.high_water["positions"] and not manifest.high_water["reports"]
+    target = tmp_path / "restored" / "canonical.sqlite3"
+    analysis = target.with_name("analytics.sqlite3")
     _, restored = restore_backup_pair_with_deletion_barriers(
-        canonical_backup, tmp_path / "pair" / "canonical.sqlite3",
-        projections_backup=projection_backup, projections_destination=destination,
+        canonical, target, projections_backup=projections, projections_destination=analysis, now=source.clock.now,
     )
-    assert restored is None and not destination.exists()
+    keep = case == "queue"
+    assert target.exists() and analysis.exists() == keep
+    assert restored == (manifest if keep else None)
+    cleanup(source)
+    if owner is not source:
+        cleanup(owner)
 
 
-@pytest.mark.asyncio
-async def test_mismatched_backup_pair_exposes_no_projection_and_rebuilds(
-    tmp_path: Path,
-) -> None:
-    runtime = await seeded_runtime(tmp_path / "source")
-    assert runtime.repositories.database is not None
-    assert runtime.stores.database is not None
-    projection_backup = tmp_path / "old-projections.backup.sqlite3"
-    backup_projections_database(runtime.stores.database, projection_backup)
-    with runtime.repositories.database.transaction() as connection:
-        connection.execute(
-            """
-            UPDATE account_heads SET canonical_revision=2
-            WHERE creator_account_id=?
-            """,
-            (runtime.creator_account_id,),
-        )
-    canonical_backup = tmp_path / "new-canonical.backup.sqlite3"
-    backup_canonical_database(runtime.repositories.database, canonical_backup)
+@pytest.mark.parametrize("different", [False, True])
+def test_restore_matches_the_source_mark_before_forking(tmp_path, different):
+    from tests.continuous_analytics_fixture import make_fixture, cleanup
+    from tests.message_analysis_fixture import settle_rows
 
-    restored_canonical = tmp_path / "mismatch" / "canonical.sqlite3"
-    restored_projection = tmp_path / "mismatch" / "analytics-projections.sqlite3"
-    restored_projection.parent.mkdir(parents=True)
-    restored_projection.write_bytes(b"must be discarded")
-    _, projection_manifest = restore_backup_pair_with_deletion_barriers(
-        canonical_backup,
-        restored_canonical,
-        projections_backup=projection_backup,
-        projections_destination=restored_projection,
+    source = make_fixture(tmp_path / "source")
+    other = make_fixture(tmp_path / "other") if different else source
+    source.follow()
+    other.follow()
+    canonical, projections = tmp_path / "canonical.backup", tmp_path / "analytics.backup"
+    messages = source.repositories.database
+    with messages.read() as db:
+        prior = db.execute("SELECT epoch FROM canonical_change_epochs").fetchone()[0]
+    # Keep the queue owner correct even when only the row positions disagree.
+    _paused_queue(source, other.stores.projections.database)
+    backup_canonical_database(messages, canonical)
+    manifest = backup_projections_database(other.stores.projections.database, projections)
+    assert verify_backup(projections, expected_store="projections") == manifest
+    target = tmp_path / "restored" / "canonical.sqlite3"
+    analysis = target.with_name("analytics.sqlite3")
+    _, restored = restore_backup_pair_with_deletion_barriers(
+        canonical, target, projections_backup=projections, projections_destination=analysis, now=source.clock.now,
     )
-    assert projection_manifest is None
-    assert not restored_projection.exists()
-
-    repositories = create_canonical_repositories(
-        "sqlite", canonical_path=restored_canonical
-    )
-    stores = create_analytics_stores(
-        "sqlite",
-        projections_path=restored_projection,
-        activation=repositories.projection_activation,
-        canonical_identity_reader=identity_reader(repositories),
-    )
-    assert stores.projections.get(runtime.creator_account_id) is None
-    rebuilt = AnalyticsPipeline(
-        history_source_for(repositories),
-        projections=stores.projections,
-        graph=stores.graph,
-    ).project_account(runtime.creator_account_id)
-    assert rebuilt.artifact.projection.source_revision == 2
+    assert restored == (None if different else manifest)
+    assert analysis.exists() == (not different)
+    copy = create_canonical_repositories("sqlite", canonical_path=target)
+    with copy.database.read() as db:
+        assert db.execute("SELECT epoch FROM canonical_change_epochs").fetchone()[0] != prior
+    stores = create_analytics_stores(projections_path=analysis, canonical_database=copy.database)
+    with stores.projections.database.read() as db:
+        assert not any(_analysis_counts(db).values())
+        assert bool(db.execute("SELECT 1 FROM nlp_accounts").fetchone()) == (not different)
+    settle_rows(copy.database, stores.projections.database, lambda: source.clock.now)
+    with stores.projections.database.read() as db:
+        assert db.execute("SELECT count(*) FROM message_analysis").fetchone()[0] == 9
+        assert db.execute("SELECT messages FROM message_analysis_sums WHERE scope=0").fetchone()[0] == 9
+    stores.projections.close()
+    cleanup(source)
+    if different:
+        cleanup(other)
 
 
-@pytest.mark.asyncio
-async def test_projection_backup_recomputes_rows_and_rejects_property_tamper(
-    tmp_path: Path,
-) -> None:
-    runtime = await seeded_runtime(tmp_path / "source", owned=True)
-    assert runtime.stores.database is not None
-    backup_path = tmp_path / "projections.backup.sqlite3"
-    backup_projections_database(runtime.stores.database, backup_path)
-    marker = "SYNTHETIC-TAMPERED-PROPERTY-991"
-    connection = open_encrypted_backup(backup_path, "projections")
+@pytest.mark.parametrize("field", ["mark", "epoch"])
+def test_backup_rejects_changed_row_position_after_hash_refresh(tmp_path, field):
+    from tests.continuous_analytics_fixture import make_fixture, cleanup
+
+    fixture = make_fixture(tmp_path / "source")
+    fixture.follow()
+    archive = tmp_path / "projections.backup"
+    backup_projections_database(fixture.stores.projections.database, archive)
+    db = open_encrypted_backup(archive, "projections")
     try:
-        connection.execute("DROP TRIGGER graph_node_building_update")
-        connection.execute(
-            """
-            UPDATE graph_nodes SET properties_json=?
-            WHERE node_id=(SELECT MIN(node_id) FROM graph_nodes)
-            """,
-            (json.dumps({"unsafe_marker": marker}),),
-        )
-        connection.commit()
+        db.execute(f"UPDATE message_analysis_accounts SET {field}=zeroblob(length({field}))")
+        db.commit()
     finally:
-        connection.close()
-    refresh_external_hash(backup_path)
-
-    with pytest.raises(SQLiteBackupError, match="rows do not match digests"):
-        verify_backup(backup_path, expected_store="projections")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tamper", ["result", "parameter_hash"])
-async def test_projection_backup_rejects_algorithm_metric_tamper_after_sha_refresh(
-    tmp_path: Path, tamper: str
-) -> None:
-    runtime = await seeded_runtime(tmp_path / "source")
-    assert runtime.stores.database is not None
-    populate_algorithm_metric(runtime)
-    backup_path = tmp_path / "projections.backup.sqlite3"
-    backup_projections_database(runtime.stores.database, backup_path)
-
-    connection = open_encrypted_backup(backup_path, "projections")
-    try:
-        connection.execute("DROP TRIGGER graph_metric_update_blocked")
-        row = connection.execute(
-            "SELECT * FROM graph_algorithm_metrics LIMIT 1"
-        ).fetchone()
-        assert row is not None
-        if tamper == "result":
-            document = json.loads(row["result_json"])
-            document["algorithm"] = "tampered"
-            connection.execute(
-                "UPDATE graph_algorithm_metrics SET result_json=?",
-                (json.dumps(document, sort_keys=True),),
-            )
-        else:
-            replacement = "sha256:" + "0" * 64
-            assert replacement != row["parameter_hash"]
-            connection.execute(
-                "UPDATE graph_algorithm_metrics SET parameter_hash=?",
-                (replacement,),
-            )
-        connection.commit()
-    finally:
-        connection.close()
-    refresh_external_hash(backup_path)
-
-    with pytest.raises(SQLiteBackupError, match="rows do not match digests"):
-        verify_backup(backup_path, expected_store="projections")
+        db.close()
+    refresh_external_hash(archive)
+    with pytest.raises(SQLiteBackupError, match="manifest"):
+        verify_backup(archive, expected_store="projections")
+    cleanup(fixture)
 
 
 @pytest.mark.asyncio
@@ -525,9 +410,9 @@ async def test_restore_rejects_aliases_and_open_application_handles(
     tmp_path: Path,
 ) -> None:
     runtime = await seeded_runtime(tmp_path / "source")
-    assert runtime.stores.database is not None
+    assert runtime.stores.projections.database is not None
     backup_path = tmp_path / "projections.backup.sqlite3"
-    backup_projections_database(runtime.stores.database, backup_path)
+    backup_projections_database(runtime.stores.projections.database, backup_path)
     with pytest.raises(SQLiteBackupError, match="alias"):
         restore_backup(
             backup_path,
@@ -536,7 +421,7 @@ async def test_restore_rejects_aliases_and_open_application_handles(
             overwrite=True,
         )
 
-    connection = runtime.stores.database.connect()
+    connection = runtime.stores.projections.database.connect()
     try:
         with pytest.raises(SQLiteBackupError, match="in use"):
             restore_backup(
@@ -601,11 +486,11 @@ async def test_paired_restore_rejects_cross_destination_hardlinks_atomically(
 ) -> None:
     runtime = await seeded_runtime(tmp_path / "source")
     assert runtime.repositories.database is not None
-    assert runtime.stores.database is not None
+    assert runtime.stores.projections.database is not None
     canonical_backup = tmp_path / "canonical.backup.sqlite3"
     projection_backup = tmp_path / "projections.backup.sqlite3"
     backup_canonical_database(runtime.repositories.database, canonical_backup)
-    backup_projections_database(runtime.stores.database, projection_backup)
+    backup_projections_database(runtime.stores.projections.database, projection_backup)
 
     target_dir = tmp_path / "targets"
     target_dir.mkdir()
@@ -633,11 +518,11 @@ async def test_paired_restore_honors_overwrite_false_for_each_destination(
 ) -> None:
     runtime = await seeded_runtime(tmp_path / "source")
     assert runtime.repositories.database is not None
-    assert runtime.stores.database is not None
+    assert runtime.stores.projections.database is not None
     canonical_backup = tmp_path / "canonical.backup.sqlite3"
     projection_backup = tmp_path / "projections.backup.sqlite3"
     backup_canonical_database(runtime.repositories.database, canonical_backup)
-    backup_projections_database(runtime.stores.database, projection_backup)
+    backup_projections_database(runtime.stores.projections.database, projection_backup)
 
     first = tmp_path / "first"
     first.mkdir()
@@ -678,11 +563,11 @@ async def test_projection_publication_failure_leaves_restored_authority_only(
 ) -> None:
     runtime = await seeded_runtime(tmp_path / "source")
     assert runtime.repositories.database is not None
-    assert runtime.stores.database is not None
+    assert runtime.stores.projections.database is not None
     canonical_backup = tmp_path / "canonical.backup.sqlite3"
     projection_backup = tmp_path / "projections.backup.sqlite3"
     backup_canonical_database(runtime.repositories.database, canonical_backup)
-    backup_projections_database(runtime.stores.database, projection_backup)
+    backup_projections_database(runtime.stores.projections.database, projection_backup)
     canonical_target = tmp_path / "restored" / "canonical.sqlite3"
     projection_target = tmp_path / "restored" / "analytics-projections.sqlite3"
     original_publish = retention_restore._publish_staged_file
@@ -742,14 +627,14 @@ async def test_backup_source_symlink_or_reparse_alias_is_rejected_when_supported
 @pytest.mark.asyncio
 async def test_windows_raw_open_handle_refuses_restore(tmp_path: Path) -> None:
     runtime = await seeded_runtime(tmp_path / "source")
-    assert runtime.stores.database is not None
+    assert runtime.stores.projections.database is not None
     backup_path = tmp_path / "projections.backup.sqlite3"
-    backup_projections_database(runtime.stores.database, backup_path)
-    raw = runtime.stores.database.connect()
+    backup_projections_database(runtime.stores.projections.database, backup_path)
+    raw = runtime.stores.projections.database.connect()
     try:
         raw.execute("PRAGMA journal_mode=WAL")
         raw.execute("BEGIN")
-        raw.execute("SELECT COUNT(*) FROM projection_generations").fetchone()
+        raw.execute("SELECT COUNT(*) FROM message_analysis").fetchone()
         with pytest.raises(SQLiteBackupError):
             restore_backup(
                 backup_path,
@@ -769,11 +654,11 @@ async def test_windows_canonical_projection_and_backup_files_are_private(
 ) -> None:
     runtime = await seeded_runtime(tmp_path / "source")
     assert runtime.repositories.database is not None
-    assert runtime.stores.database is not None
+    assert runtime.stores.projections.database is not None
     canonical_backup = tmp_path / "canonical.backup.sqlite3"
     projection_backup = tmp_path / "projections.backup.sqlite3"
     backup_canonical_database(runtime.repositories.database, canonical_backup)
-    backup_projections_database(runtime.stores.database, projection_backup)
+    backup_projections_database(runtime.stores.projections.database, projection_backup)
     candidates = [
         runtime.canonical_path,
         runtime.projections_path,

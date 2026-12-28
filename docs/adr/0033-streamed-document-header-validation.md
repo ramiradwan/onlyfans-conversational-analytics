@@ -1,6 +1,6 @@
 # ADR 0033: Validate large projection documents one record at a time
 
-- Status: accepted
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 
 ## Decision
 

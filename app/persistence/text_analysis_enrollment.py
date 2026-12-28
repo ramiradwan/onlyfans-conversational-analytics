@@ -75,16 +75,17 @@ class TextAnalysisEnrollmentStore:
         _, intent = self.jobs.read_enrollment_in(db, enrollment_id, policy=policy)
         return self._capsule_in(db, enrollment_id, intent)
 
-    def _capsule_in(self, db, enrollment_id, intent):
+    @classmethod
+    def _capsule_in(cls, db, enrollment_id, intent):
         row = db.execute('SELECT * FROM text_analysis_enrollment_capsules WHERE enrollment_id=?', (enrollment_id,)).fetchone()
         if row is None:
             raise ValueError('text_analysis_capsule_unavailable')
         profile_raw, identity_raw = bytes(row['profile']), bytes(row['identity'])
         identity = _load(EnrollmentIdentity, identity_raw)
         if (row['profile_bytes_sha256'] != _sha(profile_raw) or row['identity_sha256'] != _sha(identity_raw)
-                or row['capsule_sha256'] != self._capsule_digest(intent, identity_raw, _sha(profile_raw))):
+                or row['capsule_sha256'] != cls._capsule_digest(intent, identity_raw, _sha(profile_raw))):
             raise ValueError('text_analysis_capsule_corrupt')
-        self._validate_capsule(intent, identity, profile_raw)
+        cls._validate_capsule(intent, identity, profile_raw)
         return EnrollmentCapsule(enrollment_id=enrollment_id, intent=intent, identity=identity,
             profile_bytes=profile_raw, profile_bytes_sha256=row['profile_bytes_sha256'], capsule_sha256=row['capsule_sha256'])
 

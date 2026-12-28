@@ -350,25 +350,22 @@
       ]
     },
     {
-      "id": "persistence-projection-coordination",
+      "id": "persistence-inbox-projections",
       "path_patterns": [
-        "app/persistence/projection_activation.py",
         "app/persistence/projection_sql/**"
       ],
-      "role": "Coordination between canonical revisions and projection publication activation; entangled composition seam recorded under current design.",
-      "authority": "composition",
+      "role": "Schema migrations for the rebuildable Bridge inbox read model.",
+      "authority": "derived",
       "zone": "orange",
       "protected_invariants": [
         "projection-publication-revision",
         "derived-referential-closure"
       ],
       "permitted_inputs": [
-        "canonical revision identity",
-        "projection activation requests"
+        "canonical inbox revisions"
       ],
       "permitted_outputs": [
-        "active projection descriptor",
-        "projection publication state"
+        "inbox read model tables and indexes"
       ]
     },
     {
@@ -672,45 +669,29 @@
         "app/analytics/nlp_execution.py",
         "app/analytics/nlp_runtime.py",
         "app/analytics/nlp_dependency_runtime.py",
-        "app/analytics/pipeline.py",
-        "app/analytics/licensed_pipeline.py",
         "app/analytics/graph_*.py",
         "app/analytics/*projection_store.py",
-        "app/analytics/*graph_store.py",
-        "app/analytics/retention_store.py",
         "app/analytics/provenance.py",
         "app/analytics/scheduling.py",
         "app/analytics/publication_events.py",
         "app/analytics/runtime.py",
         "app/analytics/rebuild.*",
         "app/analytics/identity.py",
-        "app/analytics/ownership.py",
         "app/analytics/historical_derivation.py",
         "app/analytics/factory.py",
         "app/analytics/database.py",
         "app/analytics/sql/**",
-        "app/analytics/types.py",
         "app/analytics/errors.py",
         "app/analytics/cancellation.py",
-        "app/analytics/networkx_adapter.py",
         "app/analytics/opaque_refs.py",
         "app/analytics/query_*.py",
-        "app/analytics/question_connections.py",
         "app/analytics/evidence*.py",
         "app/analytics/__init__.py",
         "app/analytics/README.md",
         "app/analytics/source_snapshot.py",
-        "app/analytics/pending_questions.py",
         "app/analytics/source_tokens.py",
-        "app/analytics/generation_reference.py",
         "app/analytics/projection_encoding.py",
-        "app/analytics/projection_verification.py",
-        "app/analytics/generation_verification.py",
         "app/analytics/summary_buckets.py",
-        "app/analytics/publication_results.py",
-        "app/analytics/validation_receipt.py",
-        "app/analytics/currentness.py",
-        "app/analytics/sql/0012_generation_content_epoch.sql",
         "app/analytics/source_coverage.py",
         "app/analytics/exchange_*.py",
         "app/analytics/nlp_literals.py",
@@ -725,7 +706,7 @@
         "app/analytics/nlp_preview_execution.py",
         "app/analytics/nlp_preview_scope.py"
       ],
-      "role": "Derived semantic foundation: canonical-read gateway, graph identity and schema, deterministic pipeline, projection stores, and explicitly configured process-local analytics runtime.",
+      "role": "Canonical reads, message analysis, report storage, deterministic graph export and analytics runtime.",
       "authority": "derived",
       "zone": "orange",
       "protected_invariants": [
@@ -739,14 +720,13 @@
         "deletion-closure"
       ],
       "permitted_inputs": [
-        "canonical history via canonical_source.py",
-        "canonical revision identity",
-        "pipeline configuration",
-        "bootstrap-injected canonical read source, storage paths, and projection activation"
+        "committed canonical snapshots and revision marks",
+        "analyzer configuration",
+        "bootstrap-injected canonical read source and storage paths"
       ],
       "permitted_outputs": [
-        "rebuildable graph and projection stores",
-        "analytics generations",
+        "rebuildable analysis rows, totals and reports",
+        "offline graph exports",
         "feature read models"
       ]
     },
@@ -942,7 +922,6 @@
       "source_modules": [
         "analytics-semantic-foundation",
         "persistence-coordination",
-        "persistence-projection-coordination",
         "brain-transport"
       ],
       "target_modules": [
@@ -1028,23 +1007,6 @@
         "enforced_by": [
           "tests/test_architecture_contracts.py::test_persistence_factory_analytics_separation_contract",
           "tests/test_architecture_contracts.py::test_negative_control_persistence_factory_imports_analytics"
-        ]
-      }
-    },
-    {
-      "id": "rule-projection-coordination-boundary",
-      "description": "Projection activation coordination between canonical revisions and analytics projection publication is an entangled composition seam recorded under current design.",
-      "source_modules": [
-        "persistence-projection-coordination"
-      ],
-      "target_modules": [
-        "analytics-semantic-foundation"
-      ],
-      "type": "boundary",
-      "enforcement": {
-        "status": "documented",
-        "enforced_by": [
-          "planned:projection-coordination-boundary-control"
         ]
       }
     },
@@ -1256,7 +1218,8 @@
         "evidence": [
           "tests/stateful/test_brain_ingestion.py::TestBrainIngestionDeletion",
           "tests/stateful/test_brain_persistent_ingestion.py::TestPersistentDeletion",
-          "tests/stateful/test_analytics_equivalence.py::TestAnalyticsDeletionConvergence"
+          "tests/stateful/test_analytics_equivalence.py::TestAnalyticsDeletionConvergence",
+          "tests/test_continuous_recovery.py::test_creator_deletion_without_notification_is_recovered"
         ],
         "falsifier": "tests/stateful/test_analytics_equivalence.py::test_analytics_convergence_falsifiers_reject_metric_provenance_identity_graph_and_deletion_faults"
       }
@@ -1356,7 +1319,7 @@
     },
     {
       "id": "derived-state-determinism",
-      "owner": "Brain analytics pipeline",
+      "owner": "Brain analytics",
       "severity": "high",
       "requirement_or_scenario": "Clean rebuilds of analytics metrics and graph from identical canonical state produce identical semantic outputs within ReproducibilityContext. (Rebuild equivalence contract)",
       "assurance": {
@@ -1389,21 +1352,24 @@
         "status": "qualified",
         "evidence": [
           "tests/stateful/test_analytics_equivalence.py::TestAnalyticsConvergence",
-          "tests/stateful/test_analytics_equivalence.py::TestAnalyticsDeletionConvergence"
+          "tests/stateful/test_analytics_equivalence.py::TestAnalyticsDeletionConvergence",
+          "tests/test_continuous_analytics.py::test_changed_and_deleted_sources_converge"
         ],
         "falsifier": "tests/stateful/test_analytics_equivalence.py::test_analytics_convergence_falsifiers_reject_metric_provenance_identity_graph_and_deletion_faults"
       }
     },
     {
       "id": "projection-publication-revision",
-      "owner": "Brain analytics publication",
+      "owner": "Brain analytics",
       "severity": "critical",
-      "requirement_or_scenario": "Projections refuse publication if their source revision does not match the authoritative canonical revision; active projection and graph material matches canonical head under ReproducibilityContext. (ADR 0020, rebuild equivalence contract)",
+      "requirement_or_scenario": "Analysis reads require a complete match with the committed message snapshot. Graph exports must match their canonical input. (ADR 0020, ADR 0061, rebuild equivalence contract)",
       "assurance": {
         "status": "qualified",
         "evidence": [
-          "tests/stateful/test_analytics_equivalence.py::test_stale_candidate_is_rejected_and_active_publication_stays_current",
-          "tests/stateful/test_analytics_equivalence.py::test_active_publication_oracle_rejects_stale_deleted_material_with_current_witness"
+          "tests/stateful/test_analytics_equivalence.py::test_stale_results_are_refused_until_the_worker_catches_up",
+          "tests/stateful/test_analytics_equivalence.py::test_active_publication_oracle_rejects_stale_deleted_material_with_current_witness",
+          "tests/test_continuous_recovery.py::test_published_cut_cannot_mix_a_deletion_with_an_earlier_head",
+          "tests/test_analytics_retention.py::test_expiry_blocks_reads_until_only_permitted_rows_remain"
         ],
         "falsifier": "tests/stateful/test_analytics_equivalence.py::test_active_publication_oracle_rejects_stale_deleted_material_with_current_witness"
       }
@@ -1423,14 +1389,15 @@
     },
     {
       "id": "provenance-integrity",
-      "owner": "Brain analytics pipeline",
+      "owner": "Brain analytics",
       "severity": "medium",
-      "requirement_or_scenario": "Published analytics generations carry canonical revision, content digests, and pipeline identity witnesses. (ADR 0020, Section 5)",
+      "requirement_or_scenario": "Analysis records the account history, revision mark and analyzer identity. Exports carry the canonical revision, content digest and analyzer configuration. (ADR 0020, ADR 0061, rebuild equivalence contract)",
       "assurance": {
         "status": "qualified",
         "evidence": [
           "tests/stateful/test_analytics_equivalence.py::TestAnalyticsConvergence",
-          "tests/stateful/test_analytics_equivalence.py::test_stale_candidate_is_rejected_and_active_publication_stays_current"
+          "tests/stateful/test_analytics_equivalence.py::test_stale_results_are_refused_until_the_worker_catches_up",
+          "tests/stateful/test_analytics_equivalence.py::test_changed_analyzer_context_is_not_treated_as_equivalent"
         ],
         "falsifier": "tests/stateful/test_analytics_equivalence.py::test_analytics_convergence_falsifiers_reject_metric_provenance_identity_graph_and_deletion_faults"
       }
@@ -1484,10 +1451,11 @@
       {
         "invariant": "canonical-authority",
         "path_patterns": [
+          "app/analytics/query_canonical.py",
+          "app/analytics/message_analysis/position.py",
           "app/persistence/findings_selection.py",
           "app/persistence/sql/0025_analytics_change_tracking.sql",
           "app/analytics/nlp_report_*.py",
-          "app/analytics/question_connections.py",
           "app/persistence/history.py",
           "app/persistence/database.py",
           "app/persistence/migrations.py",
@@ -1536,36 +1504,35 @@
         "path_patterns": [
           "app/analytics/message_analysis/**",
           "app/analytics/sql/0053_message_analysis.sql",
+          "app/analytics/sql/0054_retire_analysis_generations.sql",
+          "app/persistence/sql/0045_change_location_history.sql",
+          "app/persistence/sql/0046_retire_analytics_activation.sql",
+          "app/analytics/graph_export.py",
+          "app/analytics/rebuild.*",
+          "app/analytics/nlp_erasure.py",
+          "app/services/derived_deletion.py",
           "app/analytics/nlp_report_*.py",
           "app/analytics/nlp_queue_changes.py",
           "app/persistence/findings_selection.py",
           "app/persistence/sql/0025_analytics_change_tracking.sql",
           "app/analytics/sql/0038_findings_reports.sql",
-          "app/analytics/question_connections.py",
           "app/persistence/deletion_operations.py",
           "app/persistence/deletion_scope.py",
           "app/persistence/sql/0041_deletion_scope.sql",
           "app/persistence/history.py",
-          "app/analytics/pipeline.py",
-          "app/analytics/retention_store.py",
           "app/analytics/query_*.py",
           "app/analytics/evidence*.py",
           "app/analytics/canonical_source.py",
           "app/analytics/enrichment*.py",
           "app/analytics/sql/0005_enrichment_reuse.sql",
-          "app/analytics/conversation_*.py",
           "app/analytics/source_snapshot.py",
           "app/analytics/sql/0006_conversation_fragments.sql",
           "app/analytics/scheduling.py",
           "app/persistence/sql/0010_analytics_source_tokens.sql",
           "app/persistence/sql/legacy_analytics_v9/0009_analytics_source_tokens.sql",
           "app/analytics/source_tokens.py",
-          "app/analytics/generation_reference.py",
           "app/analytics/sql/0010_shared_graph_segments.sql",
           "app/analytics/sql/0011_conversation_pages.sql",
-          "app/analytics/projection_verification.py",
-          "app/analytics/validation_receipt.py",
-          "app/analytics/currentness.py",
           "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
@@ -1617,10 +1584,9 @@
       {
         "invariant": "graph-identity",
         "path_patterns": [
+          "app/analytics/opaque_refs.py",
           "app/analytics/identity.py",
-          "app/analytics/pending_questions.py",
           "app/analytics/graph_*.py",
-          "app/analytics/*graph_store.py",
           "app/analytics/sql/0010_shared_graph_segments.sql"
         ]
       },
@@ -1629,36 +1595,36 @@
         "path_patterns": [
           "app/analytics/message_analysis/**",
           "app/analytics/sql/0053_message_analysis.sql",
+          "app/analytics/sql/0054_retire_analysis_generations.sql",
+          "app/persistence/sql/0045_change_location_history.sql",
+          "app/persistence/sql/0046_retire_analytics_activation.sql",
+          "app/analytics/graph_export.py",
+          "app/analytics/rebuild.*",
+          "app/analytics/summary_buckets.py",
           "app/analytics/nlp_report_*.py",
           "app/analytics/nlp_queue_changes.py",
           "app/analytics/sql/0038_findings_reports.sql",
-          "app/analytics/pipeline.py",
           "app/analytics/runtime.py",
           "app/analytics/nlp_runtime.py",
-          "app/analytics/rebuild.*",
           "app/analytics/analyzers.py",
           "app/analytics/metrics.py",
           "app/analytics/enrichment*.py",
           "app/analytics/sql/0005_enrichment_reuse.sql",
-          "app/analytics/conversation_*.py",
           "app/analytics/source_snapshot.py",
           "app/analytics/sql/0006_conversation_fragments.sql",
           "app/analytics/scheduling.py",
           "app/analytics/projection_encoding.py",
           "app/analytics/sql/0011_conversation_pages.sql",
-          "app/analytics/projection_verification.py",
-          "app/analytics/validation_receipt.py",
-          "app/analytics/currentness.py",
           "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
       {
         "invariant": "graph-semantic-reproducibility",
         "path_patterns": [
+          "app/analytics/rebuild.*",
+          "app/analytics/enrichment*.py",
+          "app/analytics/metrics.py",
           "app/analytics/graph_*.py",
-          "app/analytics/*graph_store.py",
-          "app/analytics/pipeline.py",
-          "app/analytics/conversation_*.py",
           "app/analytics/source_snapshot.py",
           "app/analytics/sql/0006_conversation_fragments.sql",
           "app/analytics/scheduling.py",
@@ -1669,21 +1635,23 @@
       {
         "invariant": "projection-reproducibility",
         "path_patterns": [
+          "app/analytics/message_analysis/**",
+          "app/analytics/sql/0053_message_analysis.sql",
+          "app/analytics/sql/0054_retire_analysis_generations.sql",
+          "app/persistence/sql/0045_change_location_history.sql",
+          "app/persistence/sql/0046_retire_analytics_activation.sql",
+          "app/analytics/graph_export.py",
+          "app/analytics/rebuild.*",
+          "app/analytics/summary_buckets.py",
           "app/analytics/nlp_report_*.py",
           "app/analytics/sql/0038_findings_reports.sql",
-          "app/analytics/pipeline.py",
           "app/analytics/*projection_store.py",
-          "app/analytics/rebuild.*",
-          "app/analytics/conversation_*.py",
           "app/analytics/source_snapshot.py",
           "app/analytics/sql/0006_conversation_fragments.sql",
           "app/analytics/scheduling.py",
           "app/analytics/projection_encoding.py",
           "app/analytics/sql/0010_shared_graph_segments.sql",
           "app/analytics/sql/0011_conversation_pages.sql",
-          "app/analytics/projection_verification.py",
-          "app/analytics/validation_receipt.py",
-          "app/analytics/currentness.py",
           "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
@@ -1692,17 +1660,21 @@
         "path_patterns": [
           "app/analytics/message_analysis/**",
           "app/analytics/sql/0053_message_analysis.sql",
+          "app/analytics/sql/0054_retire_analysis_generations.sql",
+          "app/persistence/sql/0045_change_location_history.sql",
+          "app/persistence/sql/0046_retire_analytics_activation.sql",
+          "app/analytics/graph_export.py",
+          "app/analytics/rebuild.*",
+          "app/persistence/projection_sql/**",
+          "app/analytics/runtime.py",
           "app/analytics/nlp_report_*.py",
           "app/persistence/findings_selection.py",
-          "app/analytics/question_connections.py",
-          "app/persistence/projection_activation.py",
           "app/analytics/*projection_store.py",
           "app/analytics/query_*.py",
           "app/analytics/evidence*.py",
           "app/analytics/canonical_source.py",
           "app/analytics/enrichment*.py",
           "app/analytics/sql/0005_enrichment_reuse.sql",
-          "app/analytics/conversation_*.py",
           "app/analytics/source_snapshot.py",
           "app/analytics/sql/0006_conversation_fragments.sql",
           "app/analytics/scheduling.py",
@@ -1710,14 +1682,10 @@
           "app/persistence/sql/legacy_analytics_v9/0009_analytics_source_tokens.sql",
           "app/analytics/source_tokens.py",
           "app/analytics/sql/0007_projection_query_metadata.sql",
-          "app/analytics/generation_reference.py",
           "app/analytics/sql/0008_projection_metadata_parsing.sql",
           "app/analytics/sql/0009_projection_validation_header.sql",
           "app/analytics/sql/0010_shared_graph_segments.sql",
           "app/analytics/sql/0011_conversation_pages.sql",
-          "app/analytics/projection_verification.py",
-          "app/analytics/validation_receipt.py",
-          "app/analytics/currentness.py",
           "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
@@ -1726,58 +1694,56 @@
         "path_patterns": [
           "app/analytics/message_analysis/**",
           "app/analytics/sql/0053_message_analysis.sql",
+          "app/analytics/sql/0054_retire_analysis_generations.sql",
+          "app/persistence/sql/0045_change_location_history.sql",
+          "app/persistence/sql/0046_retire_analytics_activation.sql",
+          "app/analytics/graph_export.py",
+          "app/analytics/rebuild.*",
+          "app/persistence/projection_sql/**",
           "app/analytics/nlp_report_*.py",
           "app/analytics/sql/0038_findings_reports.sql",
-          "app/analytics/question_connections.py",
-          "app/persistence/projection_activation.py",
           "app/analytics/*projection_store.py",
-          "app/analytics/*graph_store.py",
           "app/analytics/query_*.py",
           "app/analytics/evidence*.py",
           "app/analytics/canonical_source.py",
-          "app/analytics/conversation_*.py",
           "app/analytics/source_snapshot.py",
           "app/analytics/sql/0006_conversation_fragments.sql",
           "app/analytics/scheduling.py",
           "app/analytics/sql/0007_projection_query_metadata.sql",
-          "app/analytics/generation_reference.py",
           "app/analytics/sql/0008_projection_metadata_parsing.sql",
           "app/analytics/sql/0009_projection_validation_header.sql",
           "app/analytics/sql/0010_shared_graph_segments.sql",
           "app/analytics/sql/0011_conversation_pages.sql",
-          "app/analytics/projection_verification.py",
-          "app/analytics/validation_receipt.py",
-          "app/analytics/currentness.py",
           "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
       {
         "invariant": "provenance-integrity",
         "path_patterns": [
+          "app/analytics/message_analysis/**",
+          "app/analytics/sql/0053_message_analysis.sql",
+          "app/analytics/sql/0054_retire_analysis_generations.sql",
+          "app/persistence/sql/0045_change_location_history.sql",
+          "app/persistence/sql/0046_retire_analytics_activation.sql",
+          "app/analytics/graph_export.py",
+          "app/analytics/rebuild.*",
           "app/analytics/nlp_report_*.py",
           "app/analytics/nlp_read_projection.py",
           "app/analytics/nlp_literal_read.py",
-          "app/analytics/question_connections.py",
           "app/analytics/provenance.py",
-          "app/analytics/pipeline.py",
           "app/analytics/query_*.py",
           "app/analytics/evidence*.py",
           "app/analytics/canonical_source.py",
           "app/analytics/enrichment*.py",
           "app/analytics/sql/0005_enrichment_reuse.sql",
-          "app/analytics/conversation_*.py",
           "app/analytics/source_snapshot.py",
           "app/analytics/sql/0006_conversation_fragments.sql",
           "app/analytics/scheduling.py",
           "app/persistence/sql/0010_analytics_source_tokens.sql",
           "app/persistence/sql/legacy_analytics_v9/0009_analytics_source_tokens.sql",
           "app/analytics/source_tokens.py",
-          "app/analytics/generation_reference.py",
           "app/analytics/projection_encoding.py",
           "app/analytics/sql/0011_conversation_pages.sql",
-          "app/analytics/projection_verification.py",
-          "app/analytics/validation_receipt.py",
-          "app/analytics/currentness.py",
           "app/analytics/sql/0012_generation_content_epoch.sql"
         ]
       },
@@ -1815,17 +1781,5 @@
       }
     ]
   },
-  "exceptions": [
-    {
-      "source": "app/persistence/projection_activation.py",
-      "target": "app.analytics",
-      "rule": "rule-projection-coordination-boundary",
-      "reason": "Projection activation coordinates canonical revisions with analytics publication identity.",
-      "status": "current_design",
-      "introduced_by": "ADR 0020",
-      "tracking_issue": "DESIGN-PROJECTION-ACTIVATION-IDENTITY",
-      "expires": null,
-      "removal_task": null
-    }
-  ]
+  "exceptions": []
 }

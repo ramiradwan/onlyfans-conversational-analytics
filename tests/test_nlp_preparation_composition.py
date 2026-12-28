@@ -178,34 +178,25 @@ def test_factory_refuses_unverified_existing_root_without_repair(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_analytics_composes_independent_owner_and_shutdown_without_findings(monkeypatch):
-    from types import SimpleNamespace
+async def test_analytics_composes_independent_owner_and_shutdown_without_findings(monkeypatch, tmp_path):
     from app.analytics import runtime
-    owner, projections, events, services = setup_owner()
-    pipeline = SimpleNamespace(projections=projections, _retention_clock=lambda: 0)
-    class Scheduler:
-        closed = False
-        async def start(self, **kwargs):
-            pass
-        async def close(self, **kwargs):
-            self.closed = True
-            return True
-        def abort(self):
-            self.closed = True
-    monkeypatch.setattr(runtime, '_RUNTIMES', {})
+    from tests.continuous_analytics_fixture import cleanup, make_fixture
+
+    owner, _, _, services = setup_owner()
+    fixture = make_fixture(tmp_path)
+    monkeypatch.setattr(runtime, '_RUNTIME', None)
     monkeypatch.setattr(runtime, '_DEFAULT_CONFIGURATION', None)
-    monkeypatch.setattr(runtime, '_STARTUP_TASK', None)
-    monkeypatch.setattr(runtime, '_build_pipeline', lambda *a, **k: pipeline)
-    monkeypatch.setattr(runtime, 'QuestionResources', lambda *a, **k: None)
-    monkeypatch.setattr(runtime, 'InProcessProjectionScheduler', lambda *a, **k: Scheduler())
-    configured = runtime.configure_default_analytics_runtime(owner.source, backend='sqlite',
-        dependencies=DependencyConfiguration(owner.factory))
-    assert configured.findings is None and configured.dependencies is not None
-    assert not services
-    await runtime.start_default_analytics_runtime()
-    await until(lambda: len(services) == 1)
-    assert services[0].starts == 1 and not hasattr(services[0], 'execution_owner')
-    assert await runtime.shutdown_default_analytics_runtime(timeout=1)
+    configured = runtime.configure_default_analytics_runtime(fixture.source, backend='sqlite',
+        projections_path=tmp_path / 'independent.sqlite3', dependencies=DependencyConfiguration(owner.factory))
+    try:
+        assert configured.findings is None and configured.dependencies is not None
+        assert not services
+        await runtime.start_default_analytics_runtime()
+        await until(lambda: len(services) == 1)
+        assert services[0].starts == 1 and not hasattr(services[0], 'execution_owner')
+    finally:
+        assert await runtime.shutdown_default_analytics_runtime(timeout=TEST_WAIT_SECONDS)
+        cleanup(fixture)
     assert nlp_dependencies.dependency_service() is None
 
 

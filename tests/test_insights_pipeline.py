@@ -11,7 +11,6 @@ from fastapi.testclient import TestClient
 from app.api.dependencies import get_authenticated_account_session
 from app.api.security import AuthContext
 from app.analytics import runtime as analytics_runtime
-from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.opaque_refs import account_ref
 from app.bootstrap import transport_manager
 from app.main import app
@@ -25,6 +24,7 @@ from app.protocol.payloads import (
 from app.services import insights_service, retention_maintenance
 from app.security.runtime_policy import AuthorizationEpoch, RuntimePolicy
 from tests.analytics_fixture_clock import fixture_clock
+from tests.analytics_runtime_fixture import follow
 
 pytestmark = [pytest.mark.ci_tier('fast')]
 
@@ -146,6 +146,7 @@ def seed_canonical_snapshot(history: HistoryRepository, payload: FixtureSnapshot
 @pytest.fixture(autouse=True)
 def reset_runtime(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(retention_maintenance, "utc_now", fixture_clock)
+    monkeypatch.setattr(analytics_runtime, "_utc_now", fixture_clock)
     transport_manager.reset()
     analytics_runtime.reset_analytics_runtimes()
     app.dependency_overrides.clear()
@@ -158,14 +159,7 @@ def reset_runtime(monkeypatch: pytest.MonkeyPatch):
 async def seed_default_runtime() -> FixtureSnapshot:
     payload = alpha_snapshot()
     seed_canonical_snapshot(transport_manager.history, payload)
-    account = HistoryAnalyticsSource(transport_manager.history).account_read_model(
-        payload.creator_account_id
-    )
-    # This runtime belongs to reset_runtime and is disposed after each test.
-    analytics_runtime.analytics_pipeline()._retention_clock = fixture_clock
-    scheduler = analytics_runtime.projection_scheduler()
-    await scheduler.schedule(payload.creator_account_id, account.view_revision)
-    await scheduler.wait(payload.creator_account_id)
+    follow(analytics_runtime.analytics_runtime())
     return payload
 
 

@@ -14,9 +14,8 @@ pytestmark = pytest.mark.ci_tier('integration')
 
 
 def _scheduler(**kwargs):
-    pipeline = SimpleNamespace(set_projection_failure_callback=lambda callback: None,
-                               close_projection_storage=lambda: None)
-    return scheduling.InProcessProjectionScheduler(pipeline, **kwargs)
+    rows = SimpleNamespace(projections=SimpleNamespace(close=lambda: None), close=lambda timeout: True)
+    return scheduling.InProcessProjectionScheduler(rows, **kwargs)
 
 
 async def _eventually(predicate, timeout=10):
@@ -77,16 +76,16 @@ async def quiet(scheduler):
 
 
 @pytest.mark.asyncio
-async def test_busy_graph_and_report_owners_make_independent_progress():
+async def test_busy_summary_reads_and_report_owners_make_independent_progress():
     work = Work()
     scheduler = _scheduler()
     scheduler.attach_report_maintenance(work)
-    release, graphs = threading.Event(), threading.Barrier(3)
+    release, readers = threading.Event(), threading.Barrier(3)
     blocked = threading.Event()
     calls = []
-    def graph():
+    def read():
         calls.append(threading.get_ident())
-        graphs.wait(10)
+        readers.wait(10)
         release.wait(10)
 
     def hold(key):
@@ -95,8 +94,8 @@ async def test_busy_graph_and_report_owners_make_independent_progress():
 
     work.outcome = hold
     try:
-        tasks = [scheduler._executor.submit(graph) for _ in range(2)]
-        await asyncio.to_thread(graphs.wait, 10)
+        tasks = [asyncio.create_task(scheduler.run_read(read)) for _ in range(2)]
+        await asyncio.to_thread(readers.wait, 10)
         scheduler.request_report_maintenance('first')
         await asyncio.sleep(.1)
         assert work.runs == ['first']
@@ -108,8 +107,8 @@ async def test_busy_graph_and_report_owners_make_independent_progress():
         assert scheduler.report_pending == 2 + 1
         release.set()
         for task in tasks:
-            await asyncio.wrap_future(task)
-        assert await scheduler._run_owned(lambda: True)
+            await task
+        assert await scheduler.run_read(lambda: True)
         blocked.set()
         await quiet(scheduler)
         assert work.runs == ['first','second']
@@ -265,7 +264,7 @@ async def test_closing_owns_the_blocked_call_until_join_and_restart():
     held, closed = threading.Event(), threading.Event()
     work = Work(['retry','held','queued'])
     scheduler, clock = owned(work)
-    scheduler.pipeline.close_projection_storage = closed.set
+    scheduler.rows.projections.close = closed.set
     def outcome(key):
         if key == 'held':
             held.wait(10)
@@ -284,7 +283,7 @@ async def test_closing_owns_the_blocked_call_until_join_and_restart():
         assert await scheduler.close()
         assert closed.is_set() and scheduler.detached_worker_count == 0
         assert work.runs == ['retry','held'] and not scheduler.report_pending
-        assert scheduler.executor_thread_count == scheduler.report_thread_count == 0
+        assert scheduler.report_thread_count == 0
     finally:
         held.set()
         await scheduler.close()
@@ -368,14 +367,15 @@ async def test_discovery_cannot_hide_a_timed_out_owner(monkeypatch):
     work=Work(['key'])
     scheduler,clock=owned(work)
     held,entered,closed=threading.Event(),threading.Event(),threading.Event()
-    scheduler.pipeline.close_projection_storage=closed.set
+    scheduler.rows.projections.close=closed.set
     discover=work.accounts_with_work
     def block(*args):
         entered.set()
         held.wait(10)
         return discover(*args)
     work.accounts_with_work=block
-    old=runtime.AnalyticsRuntime(object(),scheduler.pipeline,scheduler)
+    questions = SimpleNamespace(close=lambda: None, wait_closed=lambda timeout: True)
+    old = runtime.AnalyticsRuntime(object(), scheduler.rows, scheduler, questions)
     try:
         await scheduler.reconcile_reports()
         assert await asyncio.to_thread(entered.wait, 6)

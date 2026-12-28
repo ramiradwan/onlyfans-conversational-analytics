@@ -19,7 +19,7 @@ from uuid import uuid4
 from tools import analytics_qualification as q
 
 SCHEMA = "analytics-question-baseline.v1"
-PROTOCOL = "verified-question-inputs.v1"
+PROTOCOL = "verified-question-inputs.v2"
 INBOX_SCHEMA = 4
 DATABASES = ("canonical.sqlite3", "analytics.sqlite3", "projections.sqlite3")
 MIGRATION_LOCKS = {".bridge-installation-migration.lock", ".projection-migration.lock"}
@@ -33,7 +33,7 @@ def require(condition, reason):
 
 
 def variant(case: str) -> str:
-    require(case in {"populated", "empty", "generation_bound_pagination", "tied_time"}, "unknown_case")
+    require(case in {"populated", "empty", "snapshot_bound_pagination", "tied_time"}, "unknown_case")
     return "tied_time" if case == "tied_time" else "ordinary"
 
 
@@ -85,7 +85,8 @@ def read_record(path: Path) -> dict:
 def validate_record(record: dict, expected: dict) -> None:
     require(set(record) == {"schema", "binding", "files", "verification", "source_counts",
                            "producer", "build_seconds", "closed_connections", "checkpointed"}, "manifest_fields")
-    require(record["schema"] == SCHEMA and record["binding"] == expected, "binding_mismatch")
+    require(record["schema"] == SCHEMA and record["binding"] == expected
+            and expected["protocol"] == PROTOCOL, "binding_mismatch")
     require(record["closed_connections"] is True and record["checkpointed"] is True,
             "database_pair_not_closed")
     require(q.finite(record["build_seconds"]), "build_timing")
@@ -96,12 +97,7 @@ def validate_record(record: dict, expected: dict) -> None:
                 and type(row["bytes"]) is int and row["bytes"] > 0
                 and isinstance(row["sha256"], str) and len(row["sha256"]) == 64
                 and all(c in "0123456789abcdef" for c in row["sha256"]), "file_record")
-    check = record["verification"]
-    require(type(check) is dict and check.get("independent_rebuild_equal") is True
-            and check.get("persisted_content_revalidated") is True
-            and check.get("expected") == check.get("actual")
-            and set(check.get("expected", {})) ==
-                {"canonical_content_digest", "projection_digest", "graph_digest"}, "independent_verification")
+    require(q.verified_analysis(record["verification"]), "independent_verification")
     require(record["source_counts"] == {"messages": expected["messages"], "revision": 1}, "source_counts")
     require(isinstance(record["producer"], dict) and record["producer"].get("instance")
             and record["producer"].get("subject_sha256") == expected["subject_sha256"]
@@ -205,11 +201,9 @@ def build_input(config: dict, directory: Path, progress) -> tuple[dict, dict]:
             work = Workload(directory, config["manifest"], config["messages"],
                             question_case=case, known_kinds=config["known_kinds"])
         work.qualification_progress = progress
-        with progress.phase("baseline.build_and_publish"):
-            candidate = work.f.pipeline.build_candidate(work.account, force=True)
-            work.f.pipeline.publish_candidate(candidate)
+        with progress.phase("baseline.follow_messages"):
+            work.f.follow()
         verification, counts = work.verify(), work.counts()
-        verification["source_content_digest"] = work.source_content_digest()
         with progress.phase("baseline.close_and_checkpoint"):
             work.close_for_snapshot()
         # The repository factory also maintains the inbox database.
@@ -288,11 +282,8 @@ def check_input_receipt(data: dict, manifest: dict, profile: str, case: str) -> 
                 and q.finite(receipt["copy"]["seconds"]), "copy_evidence")
         require(data.get("working_copy_cleanup") == "removed_after_joined_success", "working_copy_cleanup")
         check = data["verification"]
-        require(check.get("independent_rebuild_equal") is True and check.get("persisted_content_revalidated") is True
-                and check.get("expected") == check.get("actual")
-                and set(check.get("expected", {})) == {"canonical_content_digest", "projection_digest", "graph_digest"},
-                "final_verification")
-        reuse = case != "generation_bound_pagination" and data["state"] != "mutated"
+        require(q.verified_analysis(check), "final_verification")
+        reuse = case != "snapshot_bound_pagination" and data["state"] != "mutated"
         require(check.get("reference_mode") == ("verified_baseline" if reuse else "independent_rebuild"),
                 "wrong_verification_mode")
         if reuse:
@@ -352,10 +343,8 @@ def check_adoption(donor, donor_source, target_source, config, runtime):
 def adopt_verified_input(config, producer, donor_directory, donor_source_root, progress):
     """Independently verify one copied variant on the new source before reuse.
 
-    Does not construct messages or publish analytics. Full independent canonical
-    reference and persisted-content checks run on the new code, outside the
-    optimized startup handoff. Any incompatibility fails; caller may then choose
-    a genuine necessary new baseline build rather than silently relabeling input.
+    Run the canonical calculation and stored-row checks on the target source
+    before sealing the copy. Any differing result prevents adoption.
     """
     import subprocess
     from tools.analytics_qualification_fixture import Workload
@@ -369,6 +358,7 @@ def adopt_verified_input(config, producer, donor_directory, donor_source_root, p
         require(file_record(donor_directory/name) == row, "adoption_donor_changed")
     stable = [name for name in donor_source["files"] if name.startswith('app/persistence/')
               or name.endswith('.sql') or name in {'app/analytics/database.py',
+              'app/analytics/message_analysis/rows.py', 'tests/message_analysis_fixture.py',
               'tests/continuous_analytics_fixture.py', 'tools/analytics_qualification_fixture.py'}]
     def blob(root, name):
         return subprocess.check_output(['git','--no-optional-locks','-C',str(root),
@@ -395,11 +385,8 @@ def adopt_verified_input(config, producer, donor_directory, donor_source_root, p
             work = Workload(destination, config['manifest'], config['messages'], reopen=True,
                             question_case=config['case'], known_kinds=config['known_kinds'])
             work.qualification_progress = progress
-            work.f.pipeline.ensure_projection_storage()
+            work.f.stores.projections.ensure_ready()
             verified, counts = work.verify(), work.counts()
-            verified["source_content_digest"] = work.source_content_digest()
-            require(verified["source_content_digest"] == donor["verification"]["source_content_digest"],
-                    "adoption_canonical_content_differs")
             require(verified.get('reference_mode') == 'independent_rebuild'
                     and verified['expected'] == verified['actual'] == donor['verification']['expected'],
                     'adoption_independent_results_differ')
@@ -418,7 +405,7 @@ def adopt_verified_input(config, producer, donor_directory, donor_source_root, p
             return verified, counts
         finally:
             if work is not None:
-                work.close();work.f.pipeline.close_projection_storage()
+                work.close()
     directory, record, created = prepare(target.parent, expected, copied_producer, verify_copy)
     require(created and q.source_context(target_root)==target_source and q.source_context(donor_source_root)==donor_source,
             'adoption_source_changed_during_verification')

@@ -55,6 +55,13 @@ Safety evidence:
 """
 
 
+def _with_exception() -> dict:
+    manifest = copy.deepcopy(MANIFEST)
+    path = FIXTURES.parent / "architecture_boundaries" / "valid_exception.json"
+    manifest["exceptions"].append(json.loads(path.read_text(encoding="utf-8")))
+    return manifest
+
+
 def _manifest_for_fixture(fixture: dict[str, object]) -> dict[str, object]:
     manifest = copy.deepcopy(MANIFEST)
     if fixture.get("expired_temporary_exception"):
@@ -72,7 +79,8 @@ def _manifest_for_fixture(fixture: dict[str, object]) -> dict[str, object]:
             }
         )
     if fixture.get("duplicate_exception_identity"):
-        manifest["exceptions"].append(copy.deepcopy(manifest["exceptions"][0]))
+        manifest = _with_exception()
+        manifest["exceptions"].append(copy.deepcopy(manifest["exceptions"][-1]))
     return manifest
 
 
@@ -200,39 +208,22 @@ def test_enforced_rule_identifier_spoof_is_not_a_boundary_declaration() -> None:
 
 
 def test_exception_ledger_change_requires_evidence() -> None:
-    previous = copy.deepcopy(MANIFEST)
-    current = copy.deepcopy(MANIFEST)
-    current["exceptions"][0]["reason"] += " Updated rationale."
+    previous = _with_exception()
+    current = copy.deepcopy(previous)
+    current["exceptions"][-1]["reason"] += " Updated rationale."
 
     impact, errors = validate_gate(
         ["docs/architecture-boundaries.json"], TEMPLATE_BODY, current, base_manifest=previous
     )
     assert impact.exceptions_changed == (
-        "rule-projection-coordination-boundary: app/persistence/projection_activation.py -> app.analytics",
+        "rule-persistence-factory-no-analytics: app/persistence/factory.py -> app.analytics",
     )
     assert any("Safety evidence" in error for error in errors)
 
 
 def test_exception_addition_and_removal_each_require_evidence() -> None:
-    previous = copy.deepcopy(MANIFEST)
-    added = copy.deepcopy(MANIFEST)
-    added["exceptions"].append(
-        {
-            "source": "app/persistence/factory.py",
-            "target": "app.analytics.canonical_source",
-            "rule": "rule-persistence-factory-no-analytics",
-            "reason": "Permanent gate fixture for exception-ledger addition.",
-            "status": "temporary_exception",
-            "introduced_by": "test fixture",
-            "tracking_issue": "TEST-EXCEPTION-ADDITION",
-            "expires": "2027-12-31",
-            "removal_task": "TEST-EXCEPTION-ADDITION",
-        }
-    )
-    removed = copy.deepcopy(MANIFEST)
-    removed["exceptions"] = []
-
-    for current in (added, removed):
+    added = _with_exception()
+    for previous, current in ((MANIFEST, added), (added, MANIFEST)):
         impact, errors = validate_gate(
             ["docs/architecture-boundaries.json"], TEMPLATE_BODY, current, base_manifest=previous
         )
@@ -308,6 +299,28 @@ def test_permanent_invalid_declaration_fixtures_are_rejected(fixture_name: str) 
         reference_date=dt.date(2026, 9, 10),
     )
     assert any(fixture["expected_diagnostic"].lower() in error.lower() for error in errors), errors
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "app/analytics/message_analysis/follow.py",
+        "app/analytics/message_analysis/read.py",
+        "app/analytics/sql/0053_message_analysis.sql",
+        "app/persistence/sql/0045_change_location_history.sql",
+        "app/analytics/graph_export.py",
+    ],
+)
+def test_analysis_changes_require_review_of_source_and_result_consistency(path: str) -> None:
+    impact = classify_architecture_impact([path], MANIFEST)
+    assert {
+        "deletion-closure",
+        "derived-referential-closure",
+        "derived-state-determinism",
+        "projection-publication-revision",
+        "projection-reproducibility",
+        "provenance-integrity",
+    } <= set(impact.potentially_affected_invariants)
 
 
 def test_deleted_module_keeps_previous_ownership_without_excusing_a_surviving_file() -> None:
@@ -396,8 +409,9 @@ def test_first_manifest_introduction_requires_all_governance_disclosures(
     assert previous == {}
 
     changed_paths = ["docs/architecture-boundaries.json"]
+    introduced = _with_exception()
     impact, errors = validate_gate(
-        changed_paths, TEMPLATE_BODY, MANIFEST, base_manifest=previous
+        changed_paths, TEMPLATE_BODY, introduced, base_manifest=previous
     )
     assert set(impact.affected_rules) == {
         rule["id"]
@@ -417,7 +431,7 @@ def test_first_manifest_introduction_requires_all_governance_disclosures(
         actual="; ".join((*impact.affected_rules, "authority", "invariant", "mapping", "exception")),
         evidence="python -m pytest tests/test_boundary_declaration.py tests/test_architecture_boundaries.py",
     )
-    _, errors = validate_gate(changed_paths, body, MANIFEST, base_manifest=previous)
+    _, errors = validate_gate(changed_paths, body, introduced, base_manifest=previous)
     assert not errors
 
 

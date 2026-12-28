@@ -14,7 +14,6 @@ import pytest
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
-from app.analytics.errors import CanonicalRevisionChanged
 from app.persistence import database as database_module, sqlite_api as sqlite3
 from app.persistence.backup import SQLiteBackupError, _pinned_read_snapshot, create_online_backup
 from app.persistence.database import (
@@ -284,23 +283,22 @@ def test_an_operation_that_has_ended_cannot_use_its_connection(store, running):
     assert entries(store) == 2 and count(store) == 1
 
 
-def test_what_a_build_has_read_from_ends_with_it(analytics_schema, tmp_path, running):
-    """The next build has the same connection and reads other messages."""
+def test_reused_connection_reads_a_fresh_snapshot_after_an_insert(analytics_schema, tmp_path, running):
     copyfile(analytics_schema[0], tmp_path / "canonical.sqlite3")
     copyfile(analytics_schema[2], tmp_path / "analytics-projections.sqlite3")
     world = World(tmp_path)
     [account] = world.accounts
-    source, chat = HistoryAnalyticsSource(world.history), world.add_chat(account)
-    with source.build_snapshot():
-        old = source.analytics_snapshot(account.name)
-        connection = old.question_db
-        assert old.load(chat) is not None and connection.in_transaction
-    assert old.question_db is None
-    world.add_message(account, chat, world.now)
-    with source.build_snapshot():
-        assert source.analytics_snapshot(account.name).question_db is connection
-        with pytest.raises(CanonicalRevisionChanged):
-            old.load(chat)
+    chat = world.add_chat(account)
+    with world.messages.read() as connection:
+        source = HistoryAnalyticsSource(world.history, connection=connection)
+        before = source.account_read_model(account.name)
+        assert not connection.in_transaction
+        world.add_message(account, chat, world.now)
+        after = source.account_read_model(account.name)
+        assert not connection.in_transaction
+        assert before.conversations[chat]["messages"] == []
+        assert len(after.conversations[chat]["messages"]) == 1
+        assert before.source_token != after.source_token
 
 
 def test_an_operation_that_fails_ends_with_its_connection(store, running):
@@ -681,14 +679,6 @@ def test_a_reader_that_ends_last_empties_the_log(store, running):
     assert wal(store).stat().st_size == 0 and entries(store) == 2
 
 
-@named("analytics")
-def test_the_log_of_the_analytics_file_stays_while_its_anchor_is_held(store, running):
-    """The scheduler empties it at times of its own then."""
-    store.retain_wal_anchor()
-    add(store)
-    assert entries(store) == 1 and wal(store).stat().st_size > 0
-    store.release_wal_anchor()
-    assert wal(store).stat().st_size == 0
 
 
 def test_removed_rows_leave_the_log_as_soon_as_no_reader_needs_them(store, running):

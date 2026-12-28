@@ -1,5 +1,7 @@
 # Publish a staged generation without copying its graph
 
+> Historical design. [Message analysis rows](../adr/0061-analysis-rows-that-follow-the-messages.md) replaced this storage path. See [continuous processing](continuous-processing.md) for current behavior and tests.
+
 `build_candidate` returns a small stored reference for staged SQLite generations. `publish_candidate` verifies it and activates the complete generation without returning graph objects to the scheduler. The reference does not grant authority or replace validation of the stored data.
 
 ## Artifact access

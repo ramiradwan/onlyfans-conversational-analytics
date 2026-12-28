@@ -75,9 +75,9 @@ class _EnrollmentRunner:
 
 
 class FindingsRuntime:
-    def __init__(self, source, pipeline, configuration, authorize, *, open_conversations=None):
+    def __init__(self, source, projections, configuration, authorize, *, open_conversations=None):
         require_findings_execution()
-        self.source, self.pipeline = source, pipeline
+        self.source, self.projections = source, projections
         self._open_conversations = open_conversations or (lambda account: ())
         self.configuration, self.authorize_account = configuration, authorize
         self._stop = threading.Event()
@@ -90,7 +90,7 @@ class FindingsRuntime:
         self._closing = None
         authority = configuration.execution or configuration.preview
         self._gate = (authority.authentication.database.dependency_authority_gate if authority is not None else None)
-        self._dependencies = DependencyRuntime(source, pipeline.projections, configuration.dependencies, gate=self._gate)
+        self._dependencies = DependencyRuntime(source, projections, configuration.dependencies, gate=self._gate)
         self._execution_service = None
         self._enrollments = OrderedDict()
         self._locator_page = deque()
@@ -174,7 +174,7 @@ class FindingsRuntime:
             if self.configuration.execution.installation_id() is None:
                 return False
         try:
-            with self.pipeline.projections.lifecycle_store() as store:
+            with self.projections.lifecycle_store() as store:
                 current_store = store
         except ProjectionStorageUnavailable:
             current_store = None
@@ -318,7 +318,7 @@ class FindingsRuntime:
         key = (locator.enrollment_id, locator.mode_version, binding.capsule.capsule_sha256)
         entry = self._enrollments.get(account)
         if entry is None or entry.key != key:
-            runner = FindingsRunner(self.source, self._dependencies.binding.projections, authorize=partial(service.authorize_binding, binding),
+            runner = FindingsRunner(self.source, self._dependencies.binding.findings.database, authorize=partial(service.authorize_binding, binding),
                 dependencies=self._service,
                 clock=self.configuration.clock, cancellation_check=self._stop.is_set,
                 canonical_execution=binding.execution, execution_service=service, execution_binding=binding)

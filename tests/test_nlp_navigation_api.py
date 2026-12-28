@@ -6,11 +6,10 @@ import pytest
 
 from app.analytics.errors import ProjectionBackpressure, ProjectionUnavailable
 from app.analytics.nlp_navigation import NavigationRegistry
-from app.analytics.validation_receipt import content_stamp
 from app.models.insights import GroupedFindingsRequest
 from app.nlp.navigation import navigation_identity
 from tests.test_nlp_navigation_read import descriptor
-from tests.test_nlp_read_projection import ready
+from tests.test_nlp_read_projection import ready, report_snapshot
 
 pytestmark = pytest.mark.ci_tier('integration')
 
@@ -31,9 +30,9 @@ def query(ready):
 def test_grouped_http_reuses_saved_report_and_exact_source_evidence(navigation_api, ready):
     api = navigation_api
     path = '/api/v1/insights/findings'
-    with ready.fixture.stores.database.read() as db:
-        before = content_stamp(db)
-        assert before is not None
+    with ready.fixture.stores.projections.database.read() as db:
+        before = report_snapshot(db)
+        assert before["nlp_report_findings"]
     flat = api.client.get(path, params=query(ready))
     grouped = api.client.get(path, params=query(ready) | {'view': 'grouped'})
     assert flat.status_code == grouped.status_code == 200
@@ -49,8 +48,8 @@ def test_grouped_http_reuses_saved_report_and_exact_source_evidence(navigation_a
                      if item['reference']['span'] and item['reference']['span']['start'] == 7)
     source = api.client.post('/api/v1/insights/questions/evidence', json=reference)
     assert source.status_code == 200 and source.json()['text'][7:11] == 'echo'
-    with ready.fixture.stores.database.read() as db:
-        assert content_stamp(db) == before
+    with ready.fixture.stores.projections.database.read() as db:
+        assert report_snapshot(db) == before
     assert not api.scheduled
 
 

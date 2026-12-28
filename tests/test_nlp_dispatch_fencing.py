@@ -165,8 +165,8 @@ class Matrix:
             if self.previous is None:
                 self.previous = (runtime._DEFAULT_CONFIGURATION,)
             self.owned = runtime.configure_default_analytics_runtime(x.source, backend='sqlite',
-                projections_path=self.tmp_path / 'findings.sqlite3', canonical_database=x.repository.database,
-                activation=x.f.repositories.projection_activation, findings=configuration)
+                projections_path=self.tmp_path / 'findings.sqlite3',
+                findings=configuration)
 
         async def idle(scheduler):
             return None
@@ -228,7 +228,7 @@ class Matrix:
 
     def visible(self):
         """Return the source identities at the independently maintained report cut."""
-        with self.owned.pipeline.projections.database.read() as db:
+        with self.owned.rows.projections.database.read() as db:
             return {row[0] for row in db.execute(
                 "SELECT source_ref FROM nlp_report_sources WHERE account_ref=? AND status='record'",
                 (account_ref(ACCOUNT),))}
@@ -414,11 +414,18 @@ def shutdown(m, p):
 
 
 def store_quarantined(m, p):
-    projections, done = m.owned.pipeline.projections, threading.Event()
+    projections, done = m.owned.rows.projections, threading.Event()
 
     def mark():
         try:
-            projections._mark_failed(projections._store, ACCOUNT, quarantine=True)
+            from app.analytics.errors import ProjectionStorageUnavailable
+            with projections.database.transaction() as db:
+                db.execute("UPDATE projection_store_identity SET store_id=lower(hex(randomblob(16)))")
+            try:
+                projections.ensure_ready()
+            except ProjectionStorageUnavailable:
+                # The staged operation can still hold a connection. Recovery must wait.
+                assert projections.database is None
         finally:
             done.set()
     threading.Thread(target=mark, daemon=True).start()

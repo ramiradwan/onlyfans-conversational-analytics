@@ -18,7 +18,7 @@ from app.persistence.authoritative_pair import (
 )
 from app.persistence.database import AuthSQLite, CanonicalSQLite, open_encrypted_sqlite
 from app.persistence.backup import (
-    SQLiteBackupError, BackupManifest, _canonical_high_water, _witnesses, _manifest_path,
+    SQLiteBackupError, BackupManifest, _canonical_high_water, _manifest_path,
     _key_path, _identity_preflight, _stage_verified_file_unlocked, _publish_staged_file,
     _exclusive_targets, _verify_database, create_online_backup, verify_backup,
     _pinned_read_snapshot, _require_exclusive,

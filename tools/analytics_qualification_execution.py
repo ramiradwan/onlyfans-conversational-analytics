@@ -139,7 +139,7 @@ def check_evidence(manifest, config, result, names, read, events):
     for event in events:
         value = event['value']
         phase = value.get('phase')
-        state = ('cold' if phase == 'cold' else 'rebuilt' if phase == 'unchanged_rebuild'
+        state = ('cold' if phase == 'cold' else 'rechecked' if phase == 'unchanged_read'
                  else str(value.get('case', '')).split('/')[0])
         if state not in ranges:
             continue

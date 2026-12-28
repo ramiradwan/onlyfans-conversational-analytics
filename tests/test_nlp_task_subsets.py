@@ -258,7 +258,7 @@ def test_subset_late_changes_never_complete_claim(subset, change):
     with fixture.repositories.database.read() as db:
         assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
         assert not db.execute('SELECT 1 FROM knowledge_members').fetchone()
-    with fixture.stores.database.read() as db:
+    with fixture.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='done'").fetchone()
 
 

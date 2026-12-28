@@ -68,15 +68,6 @@ class MessageAnalysisWorker:
             self._write(group)
         return group
 
-    def leave(self) -> Group | None:
-        """Remove one group of rows, whatever account they belong to."""
-        with self._rows.read_snapshot() as db:
-            position = db.execute("SELECT * FROM message_analysis_accounts LIMIT 1").fetchone()
-            group = None if position is None else self._leave(db, Work(None, position, 0))
-        if group is not None:
-            self._write(group)
-        return group
-
     def _register_analyzer(self) -> None:
         """A new analyzer version replaces the rows of the earlier one, newest first."""
         with self._rows.transaction() as db:

@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StrictInt, StrictStr
 
 from app.analytics.query_contracts import (
-    Coverage, Instant, QuestionEvidence, QuestionRecord, QuestionSnapshot,
+    Count, Coverage, Instant, QuestionEvidence, QuestionRecord,
 )
 from app.models.analytics import (
     AccountRef, ConversationRef, RebuildArtifact, Sha256Digest,
@@ -46,11 +46,27 @@ class ExchangeFacts(QuestionRecord):
     observations: Annotated[tuple[ExchangeObservation, ...], Field(max_length=10000)]
 
 
+class ExchangeSnapshot(QuestionRecord):
+    """Identity of an exported graph and its retained question facts."""
+
+    account_ref: AccountRef
+    source_revision: Count
+    source_message_count: Count
+    retention_due_at: Instant | None
+    projection_generation: Annotated[StrictInt, Field(ge=1)]
+    generation_id: Annotated[
+        StrictStr, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9:_-]+$")
+    ]
+    canonical_content_digest: Sha256Digest
+    projection_digest: Sha256Digest
+    derived_at: Instant
+
+
 class ExchangeBundle(QuestionRecord):
     schema_version: Literal["analytics-exchange.v1"] = "analytics-exchange.v1"
     profile: Literal["synthetic-conformance.v1"] = "synthetic-conformance.v1"
     artifact: RebuildArtifact
-    snapshot: QuestionSnapshot
+    snapshot: ExchangeSnapshot
     facts: ExchangeFacts
     source_facts_digest: Sha256Digest
     question_definitions: dict[StrictStr, Sha256Digest]

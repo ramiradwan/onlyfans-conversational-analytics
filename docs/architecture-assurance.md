@@ -13,7 +13,7 @@ Python composition checks require:
 
 Agent and Bridge checks reject cycles in protected modules. The manifest and language-specific contracts define allowed dependency direction.
 
-The current-design exception `DESIGN-PROJECTION-ACTIVATION-IDENTITY` permits the composition seam from `app/persistence/projection_activation.py` to `app.analytics`. There are no temporary exceptions.
+The exception ledger is empty. Analytics checks the positions of the messages and analysis rows at read time. Inbox migrations remain separate from analytics.
 
 ## Computed repository-local counts
 
@@ -23,13 +23,13 @@ The current-design exception `DESIGN-PROJECTION-ACTIVATION-IDENTITY` permits the
 | Semantic invariants | 22 |
 | Qualified semantic invariants | 13 |
 | Unique permanent semantic-oracle falsifiers | 8 |
-| Rules | 13 |
+| Rules | 12 |
 | Enforced rules | 11 |
-| Documented rules | 2 |
+| Documented rules | 1 |
 | Rule-scoped permanent architecture negative controls | 11 |
 | Python prohibited dependency contracts | 5 |
 | Temporary exceptions | 0 |
-| Current-design exceptions | 1 |
+| Current-design exceptions | 0 |
 | Protected-impact classifier mappings | 22 |
 | Unclassified tracked production paths | 0 |
 

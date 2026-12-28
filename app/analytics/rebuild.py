@@ -23,7 +23,6 @@ from app.analytics.opaque_refs import account_ref
 from app.models.analytics import RebuildArtifact
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import CanonicalSQLite, open_encrypted_sqlite
-from app.persistence.history import HistoryRepository
 from app.persistence.migrations import (
     Migration,
     MigrationError,
@@ -419,13 +418,7 @@ def _open_source(
     database = ReadOnlyCanonicalDatabase(canonical_path)
     with database:
         database.validate_schema()
-        # The pinned read-only connection is bound directly; HistoryRepository
-        # itself is never touched (see HistoryAnalyticsSource._read), so an
-        # uninitialized instance is safe here.
-        source = HistoryAnalyticsSource(
-            HistoryRepository.__new__(HistoryRepository),
-            connection=database.connection,
-        )
+        source = HistoryAnalyticsSource(connection=database.connection)
         yield source, database
 
 

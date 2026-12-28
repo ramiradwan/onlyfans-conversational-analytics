@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 UNIT_TESTS = [
     "test_analytics_analyzers.py", "test_analytics_backend_rework.py",
     "test_analytics_pipeline.py", "test_analytics_retention.py",
+    "test_message_analysis.py", "test_message_analysis_reads.py",
+    "test_append_materialization_work.py", "test_dominant_append_reuse.py",
+    "test_tied_insertion_reuse.py", "test_final_visibility_runtime.py",
     "test_analytics_runtime.py", "test_graph_store_contract.py",
     "test_sqlite_graph_store.py", "test_sqlite_projection_store.py",
     "test_analysis_authorization.py", "test_licensed_analytics_pipeline.py",
@@ -32,7 +35,7 @@ RUNS = [
         "test_analytics_question_cases.py", "test_analytics_question_contracts.py",
         "test_analytics_question_service.py", "test_analytics_query_handlers.py",
         "test_analytics_query_endpoints.py", "test_question_route_guards.py",
-        "test_analytics_evidence.py", "test_readiness_identity.py",
+        "test_analytics_evidence.py", "test_question_identity_preparation.py",
     )]),
     ("determinism", "analytics_determinism_fast", [
         STATEFUL + "test_analytics_determinism.py",

@@ -11,7 +11,7 @@ from app.analytics.query_contracts import QuestionEvidence, QuestionPlan, Questi
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline, pricing_discussions
-from app.analytics.query_publication import Reading
+from app.analytics.query_canonical import Reading
 from tests.state_models.analytics_question_cases import instant, load_cases
 
 pytestmark = [pytest.mark.ci_tier('fast')]
@@ -57,9 +57,8 @@ def test_handlers_match_literal_cases(case):
     plan = QuestionPlan(question=case["question"], start=case["start"], end=case["end"],
                         cutoff=case["cutoff"], timezone="UTC")
     snapshot = QuestionSnapshot(account_ref=account_ref(case["account"]),
-        source_revision=case["source_revision"], projection_generation=case["projection_generation"],
-        generation_id="synthetic-generation", canonical_content_digest=sha("canonical"),
-        projection_digest=sha("projection"), derived_at=now, source_message_count=1,
+        source_revision=case["source_revision"], source_snapshot_digest=sha("source"),
+        source_message_count=1,
         retention_due_at=now + timedelta(days=1))
     resolved = ResolvedQuestion(plan=plan, account_ref=snapshot.account_ref,
         cutoff=plan.cutoff, retention_cutoff_exclusive=now-timedelta(days=90),

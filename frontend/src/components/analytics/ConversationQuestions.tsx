@@ -5,7 +5,7 @@ import { useStore } from 'zustand';
 import { QuestionSourceDialog } from './QuestionSourceDialog';
 import { ReadingTable } from './ReadingTable';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
-import { activityWeekMs, questionThroughDate, type QuestionId } from '../../analytics/questionContract';
+import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
 import { useInterrupted } from '../../hooks/useInterrupted';
 import { usePageStatus } from '../../hooks/usePageStatus';
@@ -72,7 +72,6 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   const feedbackError = state.canRun && !startup && (Boolean(validation) || state.status === 'error');
   const result = state.result;
   const resultsLive = useQuietReturn(renewing, result && String(state.pageNumber));
-  const throughDate = result && questionThroughDate(result);
   const activityResult = result?.question.plan.question === 'participant_activity_decline.v1';
   const undetermined = result?.page.undetermined_conversation_count ?? 0;
   function submit(event: React.FormEvent) {
@@ -159,7 +158,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             : 'This checks saved messages only. A message without a later reply does not necessarily need one. Some messages do not include enough information to determine reply status.'}
         </Typography>
         {(result || renewing) && <Box aria-live={resultsLive}><ResultSlot empty={renewing}>{result && <Stack spacing={1.5} data-journey-state="questions.results">
-          <Typography variant="caption" color="text.secondary">Messages up to {formatMessageTime(throughDate!)}.</Typography>
+          <Typography variant="caption" color="text.secondary">Messages up to {formatMessageTime(result.question.cutoff)}.</Typography>
           {result.question.selection_clipped_by_retention && <Alert severity="info">Messages older than 90 days were not read.</Alert>}
           {result.page.coverage.history !== 'complete' && <Alert severity="info">The saved history may be incomplete. These results describe only the messages read.</Alert>}
           {undetermined > 0 && <Alert severity="warning" data-journey-state="questions.undetermined">

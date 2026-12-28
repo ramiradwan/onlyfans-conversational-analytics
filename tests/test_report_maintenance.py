@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.analytics.database import GENERATION_RETIREMENT_CACHE_KIB
+from app.analytics.database import REPORT_WRITE_CACHE_KIB
 from app.analytics.factory import create_analytics_stores
 from app.analytics.nlp_canonical_execution import CanonicalFindingsExecution
 from app.analytics.nlp_contribution_sources import ContributionSourceGuard
@@ -122,15 +122,6 @@ class MentionAdapter(ConformanceAdapter):
         return json.dumps(value).encode()
 
 
-class Lifecycle:
-    """A store opened without a lease, offered the way the lazy store offers its lease."""
-
-    def __init__(self, store):
-        self.store = store
-
-    @contextmanager
-    def lifecycle_store(self):
-        yield self.store
 
 
 def _profile():
@@ -207,7 +198,7 @@ def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, present
         identity_policy=policy, current_evidence=evidence,
         lifecycle=FixtureTextAnalysisLifecycle(auth.database, repository.database), fixture_only=True)
     adapter = MentionAdapter(profile)
-    runner = FindingsRunner(f.source, f.stores.projections, authorize=lambda account: None,
+    runner = FindingsRunner(f.source, f.stores.projections.database, authorize=lambda account: None,
         dependencies=FixtureDependencies(adapter), clock=lambda: f.clock.now,
         lease_clock=lambda: f.clock.now.timestamp(), canonical_execution=owner)
     if legacy:
@@ -223,7 +214,7 @@ def build(path, basis, messages=MESSAGES, *, profile=None, fixture=None, present
     x = SimpleNamespace(f=f, policy=policy, repository=repository, jobs=jobs, enrollment=enrollment,
                         runner=runner, adapter=adapter, profile=profile, now=now, cut=now.timestamp(),
                         installation=context.installation_id)
-    x.maintenance = ReportMaintenance(repository.database, Lifecycle(f.stores.projections), clock=lambda: x.cut)
+    x.maintenance = ReportMaintenance(repository.database, f.stores.projections, clock=lambda: x.cut)
     return x
 
 
@@ -381,7 +372,7 @@ def test_all_task_rows_match_sealed_results_and_retract_together(env):
             states[key] = (direction, participant, gap, gap)
 
     def verify():
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert {row[0]: tuple(row)[1:] for row in db.execute(
                 'SELECT message_id,direction,participant,coverage,topic_coverage FROM nlp_report_sources')} == states
             actual = [tuple(row) for row in db.execute(
@@ -420,7 +411,7 @@ def test_literal_and_observation_pages_match_sealed_occurrences(env, monkeypatch
         records = [v2.read_record(row[0], profile=x.profile) for row in db.execute('SELECT payload FROM knowledge_results')]
     budget = QuestionBudget(QuestionLimits())
     pins = dict(request_version='analytics-findings-request.v1', expected_publication_id=uuid4().hex)
-    with x.f.stores.database.read_snapshot() as db:
+    with x.f.stores.projections.database.read_snapshot() as db:
         state = db.execute('SELECT * FROM nlp_report_state').fetchone()
         subjects = dict(db.execute('SELECT key,id FROM nlp_subjects WHERE account_ref=?', (ref,)))
         expected, topics, skipped, topic_sources = [], [], [], set()
@@ -503,12 +494,12 @@ def test_subject_groups_are_shared_across_categories_and_ids_are_not_reused(env)
     assert x.maintenance.run(ACCOUNT).complete
 
     def keys():
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             return dict(db.execute('SELECT key,id FROM nlp_subjects'))
 
     before = keys()
     assert before
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert db.execute("SELECT count(DISTINCT subject_id) FROM nlp_report_findings "
                           "WHERE literal_key='echo'").fetchone()[0] == 1
     with x.repository.database.transaction() as db:
@@ -556,7 +547,7 @@ def test_category_pages_match_sealed_reference_across_windows_and_groups(env):
                dict(conversation_ref=conversation_ref(ACCOUNT, 'chat-b'), category_filter=category),
                dict(category_filter=dict(task='message_topics', category_id='topic.synthetic')),
                dict(conversation_ref=conversation_ref(ACCOUNT, 'missing'))]
-    with x.f.stores.database.read_snapshot() as db:
+    with x.f.stores.projections.database.read_snapshot() as db:
         state = db.execute('SELECT * FROM nlp_report_state').fetchone()
         for options in filters:
             request = FindingsRequest(request_version='analytics-findings-request.v1', expected_publication_id=uuid4().hex,
@@ -613,7 +604,7 @@ def test_ranked_pages_match_independent_population_and_spans(env):
     maintained(x, cut)
     expected = oracle(x, cut)
     ref = account_ref(ACCOUNT)
-    with x.f.stores.database.read_snapshot() as db:
+    with x.f.stores.projections.database.read_snapshot() as db:
         state = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
         coverage, effective = read._coverage(db, ref, state)
         assert coverage == expected['coverage']
@@ -645,87 +636,63 @@ def test_ranked_pages_match_independent_population_and_spans(env):
 def test_report_store_wait_is_bounded_and_cannot_start_recovery(env, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from app.analytics.errors import ProjectionStorageUnavailable
-    from app.analytics.query_execution import QuestionBudget, QuestionLimits
     from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
 
     x = env()
-    owner = LazySQLiteAnalyticsProjectionStore(x.f.stores.database.path, activation=x.f.repositories.projection_activation,
-                                               canonical_identity_reader=x.f.source.read_identity)
+    owner = LazySQLiteAnalyticsProjectionStore(x.f.stores.projections.path, contributions=x.f.stores.contributions)
     monkeypatch.setattr(owner, '_open_checked_store', lambda: pytest.fail('read opened an unprepared store'))
 
     def borrow():
-        with owner.lifecycle_store(budget=QuestionBudget(QuestionLimits(wall_clock_ms=50))):
+        with owner.report_read_snapshot():
             pytest.fail('borrowed unprepared store')
 
     with pytest.raises(ProjectionStorageUnavailable):
         borrow()
+    # Report reads do not wait for a maintenance lease, even during startup.
     with ThreadPoolExecutor(max_workers=1) as pool, owner._lock:
-        with pytest.raises(QuestionLimitExceeded):
+        with pytest.raises(ProjectionStorageUnavailable):
             pool.submit(borrow).result(timeout=TEST_WAIT_SECONDS)
     assert not owner.recovery_count
     owner.close()
 
 
-@pytest.mark.asyncio
-async def test_read_before_startup_preserves_store_and_findings_publication(env, monkeypatch):
-    import asyncio
-
-    from app.analytics.errors import ProjectionUnavailable
-    from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
-    from app.analytics.runtime import AnalyticsRuntime
-    from app.analytics.scheduling import InProcessProjectionScheduler
+def test_read_before_startup_preserves_store_and_findings_publication(env, monkeypatch):
+    from app.analytics.errors import ProjectionStorageUnavailable
+    from app.analytics.message_analysis.read import MessageAnalysisUnavailable
     from app.persistence.private_files import private_file_identity
-    from app.services import insights_service
 
     x = env()
     drain(x)
     maintained(x, x.cut)
     _, findings, state = report_rows(x)
     assert findings and state['publication_id']
-    pipeline = x.f.pipeline
-    original = pipeline.project_account(ACCOUNT).artifact.projection
-    path = x.f.stores.database.path
+    x.f.follow()
+    original = x.f.rows.read(ACCOUNT, lambda state: state.creator_metrics)
+    path = x.f.stores.projections.path
     x.f.stores.projections.close()
-    file_identity = private_file_identity(path, repair_permissions=False)
-    store = LazySQLiteAnalyticsProjectionStore(
-        path, activation=x.f.repositories.projection_activation,
-        canonical_identity_reader=x.f.source.read_identity,
-    )
-    pipeline.projections, pipeline.graph = store, store.graph
-    scheduler = InProcessProjectionScheduler(pipeline)
-    runtime = AnalyticsRuntime(x.f.source, pipeline, scheduler)
-    monkeypatch.setattr(insights_service, 'analytics_runtime', lambda source=None: runtime)
-    try:
-        assert store.database is None
-        with pytest.raises(ProjectionUnavailable) as early:
-            await insights_service.active_projection(ACCOUNT)
-        demand_recovery = scheduler._recovery_task
-        assert demand_recovery is not None
-        await asyncio.wait_for(demand_recovery, timeout=15)
-        assert store.recovery_count == 1
-        assert store.database is not None
-        await scheduler.start(recover=True)
-        await asyncio.wait_for(scheduler.wait(ACCOUNT), timeout=15)
-        projection = await insights_service.active_projection(ACCOUNT)
-        assert projection.content_digest == original.content_digest
-
-        x.maintenance = ReportMaintenance(x.repository.database, store, clock=lambda: x.cut)
-        maintained(x, x.cut)
-        _, current_findings, current_state = report_rows(x)
-        assert {
-            'quarantines': len(list(path.parent.glob(f'.{path.name}.*.quarantine'))),
-            'same_file': private_file_identity(path, repair_permissions=False) == file_identity,
-            'same_publication': current_state['publication_id'] == state['publication_id'],
-            'same_findings': current_findings == findings,
-        } == {'quarantines': 0, 'same_file': True, 'same_publication': True, 'same_findings': True}
-        assert early.value.availability in {'building', 'unavailable'}
-        assert store.recovery_count == 1
-    finally:
-        assert await scheduler.close(timeout=5)
+    identity = private_file_identity(path, repair_permissions=False)
+    x.f.stores = create_analytics_stores(projections_path=path, canonical_database=x.repository.database,
+                                         lazy=True, retention_clock=lambda: x.f.clock.now)
+    store = x.f.rows.projections = x.f.stores.projections
+    with pytest.raises(MessageAnalysisUnavailable, match="opening"):
+        x.f.rows.read(ACCOUNT, lambda state: state.creator_metrics)
+    with pytest.raises(ProjectionStorageUnavailable), store.report_read_snapshot():
+        pytest.fail("unvalidated report")
+    assert not store.recovery_count
+    store.ensure_ready()
+    assert x.f.rows.read(ACCOUNT, lambda state: state.creator_metrics) == original
+    x.maintenance = ReportMaintenance(x.repository.database, store, clock=lambda: x.cut)
+    maintained(x, x.cut)
+    _, current_findings, current_state = report_rows(x)
+    assert not list(path.parent.glob(f'.{path.name}.*.quarantine'))
+    assert private_file_identity(path, repair_permissions=False) == identity
+    assert current_state['publication_id'] == state['publication_id']
+    assert current_findings == findings
+    assert store.recovery_count == 1
 
 
 def _reader(x, tmp_path, monkeypatch, *, authentication=None):
-    from app.analytics import licensed_pipeline
+    from app.analytics import runtime
     from app.analytics.nlp_report_read import read_report as read
     from app.analytics.query_execution import QuestionBudget, QuestionLimits
     from app.core.config import settings
@@ -737,8 +704,8 @@ def _reader(x, tmp_path, monkeypatch, *, authentication=None):
     monkeypatch.setattr(settings, 'identity_binding_source', 'verified_grants')
     identity = make_identity_fixture(tmp_path / 'reader.sqlite3', creator_account_id=ACCOUNT, now=x.now, scope=scope,
                                      authentication=authentication)
-    monkeypatch.setattr(licensed_pipeline, '_auth_store', lambda _: identity.auth)
-    resources = SimpleNamespace(source=x.f.source, pipeline=x.f.pipeline, report_clock=lambda: x.f.clock.now)
+    monkeypatch.setattr(runtime, '_auth_store', lambda _: identity.auth)
+    resources = SimpleNamespace(source=x.f.source, rows=x.f.rows, report_clock=lambda: x.f.clock.now)
 
     def publication(interrupt=lambda: None, *, policy=identity.policy):
         def query(db, state, selected):
@@ -759,11 +726,10 @@ def test_report_reads_committed_cut_while_maintenance_owns_store(env, tmp_path, 
     x = env()
     maintained(x, x.cut)
     owner = LazySQLiteAnalyticsProjectionStore(
-        x.f.stores.database.path, activation=x.f.repositories.projection_activation,
-        canonical_identity_reader=x.f.source.read_identity,
+        x.f.stores.projections.path, contributions=x.f.stores.contributions,
     )
     owner.ensure_ready()
-    monkeypatch.setattr(x.f.pipeline, 'projections', owner)
+    monkeypatch.setattr(x.f.rows, 'projections', owner)
     publication, _ = _reader(x, tmp_path, monkeypatch)
     first = publication()
 
@@ -772,7 +738,7 @@ def test_report_reads_committed_cut_while_maintenance_owns_store(env, tmp_path, 
             pytest.fail('published report read tried to acquire the lifecycle lock')
 
     try:
-        with owner.lifecycle_store() as store, store.database.transaction() as writer:
+        with owner.lifecycle_store() as store, store.transaction() as writer:
             writer.execute('UPDATE nlp_report_state SET complete=0 WHERE account_ref=?', (account_ref(ACCOUNT),))
             with monkeypatch.context() as held:
                 held.setattr(owner, '_lock', HeldLock())
@@ -790,11 +756,10 @@ def test_report_reads_one_cut_during_publication(env, tmp_path, monkeypatch):
     x = env()
     maintained(x, x.cut)
     owner = LazySQLiteAnalyticsProjectionStore(
-        x.f.stores.database.path, activation=x.f.repositories.projection_activation,
-        canonical_identity_reader=x.f.source.read_identity,
+        x.f.stores.projections.path, contributions=x.f.stores.contributions,
     )
     owner.ensure_ready()
-    monkeypatch.setattr(x.f.pipeline, 'projections', owner)
+    monkeypatch.setattr(x.f.rows, 'projections', owner)
     publication, _ = _reader(x, tmp_path, monkeypatch)
     database = owner.database
     previous = publication()
@@ -825,11 +790,10 @@ def test_report_refuses_live_identity_change_after_snapshot(env, tmp_path, monke
     x = env()
     maintained(x, x.cut)
     owner = LazySQLiteAnalyticsProjectionStore(
-        x.f.stores.database.path, activation=x.f.repositories.projection_activation,
-        canonical_identity_reader=x.f.source.read_identity,
+        x.f.stores.projections.path, contributions=x.f.stores.contributions,
     )
     owner.ensure_ready()
-    monkeypatch.setattr(x.f.pipeline, 'projections', owner)
+    monkeypatch.setattr(x.f.rows, 'projections', owner)
     publication, _ = _reader(x, tmp_path, monkeypatch)
     database = owner.database
 
@@ -879,7 +843,7 @@ def report_session(fixture, adapter, tmp_path, monkeypatch, *, presentation=None
     _, identity = _reader(x, tmp_path, monkeypatch)
     x.read_identity = identity
     x.read_policy = identity.policy
-    x.resources = QuestionResources(fixture.source, fixture.pipeline, clock=lambda: fixture.clock.now)
+    x.resources = QuestionResources(fixture.source, fixture.rows, clock=lambda: fixture.clock.now)
     try:
         yield x
     finally:
@@ -899,7 +863,7 @@ def test_pinned_findings_recheck_original_cut(env, tmp_path, monkeypatch, event)
     first = publication()
 
     def replace():
-        with x.f.stores.database.transaction() as writer:
+        with x.f.stores.projections.database.transaction() as writer:
             writer.execute("UPDATE nlp_report_state SET publication_id=?,earliest_expiry=NULL",
                            (uuid4().hex,))
         if event == "delete":
@@ -908,7 +872,7 @@ def test_pinned_findings_recheck_original_cut(env, tmp_path, monkeypatch, event)
         else:
             x.f.clock.now += timedelta(seconds=2)
 
-    with x.f.stores.database.transaction() as writer:
+    with x.f.stores.projections.database.transaction() as writer:
         writer.execute("UPDATE nlp_report_state SET earliest_expiry=? WHERE publication_id=?",
                        (x.f.clock.now.timestamp() + 1, first))
     with pytest.raises(ReportReadUnavailable) as caught:
@@ -961,7 +925,7 @@ def test_report_read_refuses_untrusted_state_without_self_repair(env, tmp_path, 
             else:
                 db.execute('UPDATE knowledge_store_identity SET restore_incarnation=?', (uuid4().hex,))
     else:
-        with x.f.stores.database.transaction() as db:
+        with x.f.stores.projections.database.transaction() as db:
             if fault == 'audit':
                 db.execute("UPDATE analytics_capacity SET audit_failed=1 WHERE name='report_rows'")
             elif fault == 'accounting':
@@ -1025,7 +989,7 @@ def test_read_rechecks_live_withdrawal_and_clock_after_query(env, tmp_path, monk
     with pytest.raises(ReportReadUnavailable):
         publication(lambda: setattr(x.f.clock, 'now', later), policy=replace(identity.policy, expires_at=later))
     x.f.clock.now = x.now
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         db.execute('UPDATE nlp_report_state SET earliest_expiry=?', (later.timestamp(),))
     with pytest.raises(ReportReadUnavailable) as expired:
         publication(lambda: setattr(x.f.clock, 'now', later))
@@ -1579,11 +1543,11 @@ def test_lost_report_store_is_reconstructed_without_inference(env, tmp_path, rep
     with x.repository.database.read() as db:
         compact_origins = db.execute('SELECT count(*) FROM knowledge_seals').fetchone()[0]
     assert bool(compact_origins) == (representation == 'compact')
-    stores = create_analytics_stores('sqlite', projections_path=tmp_path / 'replacement.sqlite3',
-        activation=x.f.repositories.projection_activation, canonical_database=x.repository.database,
-        canonical_identity_reader=x.f.source.read_identity, retention_clock=lambda: x.f.clock.now)
+    stores = create_analytics_stores(projections_path=tmp_path / 'replacement.sqlite3',
+        canonical_database=x.repository.database,
+        retention_clock=lambda: x.f.clock.now)
     try:
-        replacement = ReportMaintenance(x.repository.database, Lifecycle(stores.projections), clock=lambda: x.cut)
+        replacement = ReportMaintenance(x.repository.database, stores.projections, clock=lambda: x.cut)
         assert replacement.accounts_with_work() == [ACCOUNT]
         statements = []
         with traced(x.repository.database, statements):
@@ -1600,7 +1564,7 @@ def test_lost_report_store_is_reconstructed_without_inference(env, tmp_path, rep
         assert x.maintenance.accounts_with_work() == [ACCOUNT]
         assert x.maintenance.run(ACCOUNT).reconstructed
     finally:
-        stores.projections.close_retention_scheduler()
+        stores.projections.close()
 
 
 def test_rows_of_another_contract_are_rebuilt(env):
@@ -1612,6 +1576,54 @@ def test_rows_of_another_contract_are_rebuilt(env):
     assert not dirty(x) and x.maintenance.accounts_with_work() == [ACCOUNT]
     assert x.maintenance.run(ACCOUNT).reconstructed
     assert read_report_of(x) == before and report_rows(x)[2]['contract'] == CONTRACT
+
+
+@pytest.mark.parametrize("at_expiry", [False, True])
+def test_paired_restore_keeps_saved_findings_until_expiry(env, tmp_path, at_expiry):
+    from app.analytics.database import ProjectionsDatabase
+    from app.persistence.backup import backup_canonical_database, backup_projections_database
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+
+    x = env(messages=(MESSAGES[0], MESSAGES[4]))
+    while x.runner.process_batch(ACCOUNT, maximum=1):
+        pass
+    before = maintained(x, x.cut)
+    _, findings, state = report_rows(x)
+    assert findings
+    expiry = datetime.fromtimestamp(state['earliest_expiry'], timezone.utc)
+    now = expiry if at_expiry else expiry - timedelta(seconds=1)
+
+    def kept(db):
+        return [tuple(row) for row in db.execute(
+            "SELECT r.message_id,r.payload FROM knowledge_results r JOIN knowledge_seals s USING(job_id) "
+            "LEFT JOIN knowledge_retiring t USING(job_id) WHERE t.job_id IS NULL AND s.source_valid_until>? "
+            "ORDER BY r.message_id", (now.timestamp(),))]
+
+    with x.repository.database.read() as db:
+        selection = tuple(db.execute("SELECT * FROM findings_selections").fetchone())
+        records = kept(db)
+        assert len(records) == (1 if at_expiry else 2)
+    x.f.follow()
+    canonical, analysis = tmp_path / 'canonical.backup', tmp_path / 'analysis.backup'
+    backup_canonical_database(x.repository.database, canonical)
+    publication = backup_projections_database(x.f.stores.projections.database, analysis)
+    assert publication.high_water['positions'] and publication.high_water['reports']
+    target = tmp_path / 'restored' / 'analytics.sqlite3'
+    history = target.with_name('canonical.sqlite3')
+    _, restored = restore_backup_pair_with_deletion_barriers(
+        canonical, history, projections_backup=analysis, projections_destination=target, now=now,
+    )
+    with CanonicalSQLite(history).read() as db:
+        assert tuple(db.execute("SELECT * FROM findings_selections").fetchone()) == selection
+        assert kept(db) == records
+    if at_expiry:
+        assert restored is None and not target.exists()
+        return
+    assert restored == publication
+    with ProjectionsDatabase(target).read() as db:
+        assert read_report(db, ACCOUNT, x.cut) == before
+        assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
+        assert not db.execute("SELECT 1 FROM message_analysis_sums").fetchone()
 
 
 def test_restored_pair_reconstructs_without_a_dirty_scope(env):
@@ -1694,8 +1706,7 @@ IDENTITY = {'authoritative_pair', 'knowledge_store_identity', 'sqlite_master', '
 READ_GUARDS = {'knowledge_meter', 'knowledge_retiring', 'canonical_change_epochs'}
 NO_INPUT = {
     'canonical_change_record', 'canonical_change_unpublished', 'canonical_revision_marks',
-    'account_coverage_heads', 'analytics_insert_notes', 'analytics_projection_activation_intents',
-    'analytics_projection_publication_epochs', 'analytics_projection_witness_sequences',
+    'account_coverage_heads', 'analytics_insert_notes',
     'analytics_source_tokens', 'archive_membership', 'archive_policies', 'canonical_capacity',
     'capture_daily_counters', 'capture_report_receipts', 'command_result_receipts', 'command_results',
     'command_transitions', 'commands', 'committed_snapshots', 'config_documents',
@@ -1735,7 +1746,7 @@ def test_inventory_of_report_inputs_is_closed(env):
     x = env()
     drain(x)
     reads = {}
-    fresh = ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections), clock=lambda: x.cut)
+    fresh = ReportMaintenance(x.repository.database, x.f.stores.projections, clock=lambda: x.cut)
     with recorded(x.repository.database, reads):
         assert fresh.run(ACCOUNT).reconstructed
         with x.repository.database.transaction() as db:
@@ -2009,7 +2020,7 @@ def test_invalid_status_is_reconstructed_and_clears_after_repair(env):
     maintained(x, x.now.timestamp())
     rows = report_rows(x)
     assert rows[2]['invalid_count'] == 1
-    x.maintenance = ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections), clock=lambda: x.cut)
+    x.maintenance = ReportMaintenance(x.repository.database, x.f.stores.projections, clock=lambda: x.cut)
     assert x.maintenance.run(ACCOUNT).outcome == 'idle'
     assert report_rows(x) == rows
     with x.f.stores.projections.database.transaction() as db:
@@ -2335,7 +2346,7 @@ def _subject_counts_from_findings(db):
 
 
 def _assert_subject_counts(x):
-    with x.f.stores.database.read_snapshot() as db:
+    with x.f.stores.projections.database.read_snapshot() as db:
         expected, rollups = _subject_counts_from_findings(db)
         assert [tuple(row) for row in db.execute(
             'SELECT id,mentions,senders,messages,occurrences FROM nlp_subjects ORDER BY id'
@@ -2354,7 +2365,7 @@ def _assert_subject_counts(x):
         assert [tuple(row) for row in db.execute(
             'SELECT coverage,messages,unrepresentable FROM nlp_report_fan_coverage ORDER BY coverage'
         )] == [tuple(row) for row in expected_coverage]
-        assert x.f.stores.database.scan_capacity(db)['literal_bytes'] == db.execute(
+        assert x.f.stores.projections.database.scan_capacity(db)['literal_bytes'] == db.execute(
             "SELECT value FROM analytics_capacity WHERE name='literal_bytes'").fetchone()[0]
 
 
@@ -2385,7 +2396,7 @@ def test_subject_counts_follow_seeded_maintenance_batches(env):
     CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now).delete_conversation(ACCOUNT, 'chat-c')
     assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
     _assert_subject_counts(x)
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         db.execute("UPDATE nlp_report_state SET contract='needs-reconstruction'")
     assert x.maintenance.run(ACCOUNT).reconstructed
     _assert_subject_counts(x)
@@ -2398,16 +2409,16 @@ def test_subject_key_leaves_with_last_mention_and_account_erasure(env):
                       ('chat-b', 'second', 'fan-2', 'echo', 1, 'inbound', False)))
     drain(x)
     assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert db.execute("SELECT id FROM nlp_subjects WHERE key='wave'").fetchone()
     x.cut += 2 * 86400
     assert x.maintenance.run(ACCOUNT).outcome == 'applied'
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert db.execute("SELECT id FROM nlp_subjects WHERE key='wave'").fetchone() is None
         assert db.execute("SELECT id FROM nlp_subjects WHERE key='echo'").fetchone()
     CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now).delete_all(ACCOUNT)
     assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         for table in ('nlp_subjects', 'nlp_subject_senders', 'nlp_report_findings'):
             assert not db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
 
@@ -2417,7 +2428,7 @@ def test_subject_finding_copies_are_checked(env, column, value):
     x = env()
     drain(x)
     assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         first = dict(db.execute('SELECT * FROM nlp_report_findings WHERE participant=1 LIMIT 1').fetchone())
         first[column] = value
         first['category_id'] += '.copy'
@@ -2664,7 +2675,7 @@ def _check_subject_reads(tmp_path, env, monkeypatch, *, size):
     maintained(x, x.cut)
     labels = {(r['task_contract'], r['category_id']): r for r in frozen_labels(x.profile)}
     account = account_ref(ACCOUNT)
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         count_findings = "SELECT count(*) FROM nlp_report_findings WHERE task='concept_mentions'"
         existing_findings = db.execute(count_findings).fetchone()[0]
         db.executemany('INSERT INTO nlp_subjects(account_ref,key) VALUES(?,?)',
@@ -2694,7 +2705,7 @@ def _check_subject_reads(tmp_path, env, monkeypatch, *, size):
             LiteralFindingsRequest(request_version='analytics-findings-request.v1', expected_publication_id=publication_id), budget)
         assert literal['unavailable_reason'] is None and literal['row_page']['items']
     _, identity = _reader(x, tmp_path, monkeypatch)
-    resources = QuestionResources(x.f.source, x.f.pipeline, clock=lambda: x.f.clock.now)
+    resources = QuestionResources(x.f.source, x.f.rows, clock=lambda: x.f.clock.now)
     try:
         report = resources.findings(identity.policy, RecurringMentionsRequest(
             request_version='analytics-findings-request.v1', expected_publication_id=publication_id))
@@ -2716,7 +2727,7 @@ def test_subject_case_variants_share_ranking_and_preserve_evidence(env, monkeypa
                       ('chat-b', 'middle', 'fan-2', 'CUSTOM VIDEO', 3, 'inbound', False)))
     drain(x)
     assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
-    with x.f.stores.database.read_snapshot() as db:
+    with x.f.stores.projections.database.read_snapshot() as db:
         ref = account_ref(ACCOUNT)
         ranking, evidence = _read_pages(db, ref, _subject_page_request(subject_id=None))
         row, = ranking['items']
@@ -2760,13 +2771,15 @@ def test_subject_contract_rebuilds_an_invalidated_publication(env, tmp_path):
         canonical.execute('UPDATE analytics_change_heads SET findings_store_id=? WHERE creator_account_id=?',
                           (store, ACCOUNT))
         fence = _canonical(canonical, ACCOUNT, {})
-    upgraded = ProjectionsDatabase(path)
+    projections = create_analytics_stores(projections_path=path, canonical_database=x.repository.database,
+                                          retention_clock=lambda: x.now).projections
+    upgraded = projections.database
     with upgraded.read_snapshot() as db:
         assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
         with pytest.raises(ReportReadUnavailable) as failure:
             _report_state(db, ref, fence, x.now)
         assert failure.value.maintain
-    maintenance = ReportMaintenance(x.repository.database, Lifecycle(SimpleNamespace(database=upgraded)), clock=lambda: x.cut)
+    maintenance = ReportMaintenance(x.repository.database, projections, clock=lambda: x.cut)
     assert maintenance.run(ACCOUNT).reconstructed
     assert len(x.adapter.requests) == requests
     with upgraded.read_snapshot() as db:
@@ -2775,6 +2788,7 @@ def test_subject_contract_rebuilds_an_invalidated_publication(env, tmp_path):
         assert (row['literal_key'], row['supporting_senders'], row['supporting_messages'], row['occurrences']) == (
             'Café', 2, 3, 3)
         assert [hit['literal_key'] for hit in evidence['items']] == ['Café', 'café', 'café']
+    projections.close()
 
 
 def test_subject_after_cut_stays_in_the_saved_publication(env, tmp_path, monkeypatch):
@@ -2852,7 +2866,7 @@ def test_a_saved_view_checks_its_profile_document_once(contribution_data, profil
     with repository.database.transaction() as db:
         select_in(db, template.installation_id, ACCOUNT, profile.identity_digest(), intent=str(uuid4()),
                   binding=_binding(refs, None, nlp_literals._POLICY_BYTES, template.organization_id))
-    maintenance = ReportMaintenance(repository.database, Lifecycle(f.stores.projections),
+    maintenance = ReportMaintenance(repository.database, f.stores.projections,
                                     clock=lambda: f.clock.now.timestamp())
     profile_checks.clear()
     result = maintenance.run(ACCOUNT)
@@ -2879,7 +2893,7 @@ def test_a_changed_profile_document_is_checked_again(env):
 def test_report_write_returns_its_cache(env, monkeypatch, fails):
     x = env()
     drain(x)
-    database, sizes = x.f.stores.database, []
+    database, sizes = x.f.stores.projections.database, []
     transaction, insert = database.transaction, ReportMaintenance._insert
 
     def cache_size(db):
@@ -2905,7 +2919,7 @@ def test_report_write_returns_its_cache(env, monkeypatch, fails):
     with pytest.raises(RuntimeError, match='failed write') if fails else nullcontext():
         assert x.maintenance.run(ACCOUNT).outcome == 'applied'
     before, during, after = sizes
-    assert during == -GENERATION_RETIREMENT_CACHE_KIB
+    assert during == -REPORT_WRITE_CACHE_KIB
     assert before == after != during
 
 
@@ -3188,14 +3202,16 @@ def test_report_upgrade_rebuilds_at_the_locator_ceiling(contribution_data, tmp_p
 
     started = time.monotonic()
     with _sample_scale_phase('locator_schema_upgrade', path):
-        upgraded = ProjectionsDatabase(path)
-    upgraded.retain_wal_anchor()
-    try:
+        projections = create_analytics_stores(projections_path=path, canonical_database=repository.database,
+                                              retention_clock=lambda: now).projections
+        upgraded = projections.database
+    # Keep the WAL observable across the measured phases, including between transactions.
+    with closing(projections), closing(upgraded.connect()):
         with upgraded.read_snapshot() as db:
             with pytest.raises(ReportReadUnavailable) as failure:
                 _report_state(db, ref, fence, now)
             assert failure.value.maintain
-        maintenance = ReportMaintenance(repository.database, Lifecycle(SimpleNamespace(database=upgraded)), clock=lambda: cut)
+        maintenance = ReportMaintenance(repository.database, projections, clock=lambda: cut)
         for phase in ('upgrade', 'reconstruction'):
             with _sample_scale_phase(f'locator_{phase}', path):
                 result = maintenance.run(ACCOUNT)
@@ -3210,8 +3226,6 @@ def test_report_upgrade_rebuilds_at_the_locator_ceiling(contribution_data, tmp_p
             if phase == 'upgrade':
                 with upgraded.transaction() as db:
                     db.execute("UPDATE nlp_report_state SET contract='needs-reconstruction'")
-    finally:
-        upgraded.release_wal_anchor()
 
 
 @pytest.mark.ci_tier('scale')
@@ -3254,7 +3268,7 @@ def test_oversized_conversation_scope_rebuilds_and_publishes_atomically(env, tmp
         replacement = x.maintenance.run(ACCOUNT)
         assert (replacement.outcome, replacement.reconstructed, replacement.sources) == ('applied', True, size)
         assert current()
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert tuple(db.execute('SELECT count(*),sum(participant) FROM nlp_report_sources').fetchone()) == (size, 0)
 
 
@@ -3343,9 +3357,9 @@ def test_many_subjects_per_saved_result_and_ordered_rollup_pages(contribution_da
     with repository.database.transaction() as db:
         select_in(db, template.installation_id, ACCOUNT, profile.identity_digest(), intent=str(uuid4()),
                   binding=_binding(refs, None, nlp_literals._POLICY_BYTES, template.organization_id))
-    maintenance = ReportMaintenance(repository.database, Lifecycle(f.stores.projections), clock=lambda: now.timestamp())
+    maintenance = ReportMaintenance(repository.database, f.stores.projections, clock=lambda: now.timestamp())
     for method, phase, path in (('_rebuild_rows', 'derive_publication', repository.database.path),
-                                ('_apply', 'write_publication', f.stores.database.path)):
+                                ('_apply', 'write_publication', f.stores.projections.database.path)):
         original = getattr(maintenance, method)
 
         def measured(*args, original=original, phase=phase, path=path):
@@ -3353,13 +3367,10 @@ def test_many_subjects_per_saved_result_and_ordered_rollup_pages(contribution_da
                 return original(*args)
 
         monkeypatch.setattr(maintenance, method, measured)
-    f.stores.database.retain_wal_anchor()
-    try:
+    with closing(f.stores.projections.database.connect()):
         result = maintenance.run(ACCOUNT)
-    finally:
-        f.stores.database.release_wal_anchor()
     assert (result.outcome, result.sources, result.findings) == ('applied', records, records * per_result)
-    with f.stores.database.read_snapshot() as db:
+    with f.stores.projections.database.read_snapshot() as db:
         assert db.execute('SELECT count(*) FROM nlp_subjects WHERE mentions=1 AND senders=1').fetchone()[0] == records * per_result
         exact = db.execute('SELECT message_id,count(DISTINCT subject_id) FROM nlp_report_findings GROUP BY message_id')
         assert dict(exact) == {message: per_result for message, _ in sources}
@@ -3648,14 +3659,14 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
 def test_publication_heads_follow_alternate_report_writes_and_rollback(env):
     from app.analytics.publication_events import publication_heads
     x = env()
-    db = x.f.stores.database
+    db = x.f.stores.projections.database
     before = publication_heads(db, ACCOUNT, now=x.cut)
     calls = []
     with db.observe_commits(lambda: calls.append(publication_heads(db, ACCOUNT, now=x.cut))):
         maintained(x, x.cut)
         current = publication_heads(db, ACCOUNT, now=x.cut)
         assert current["findings"] != before["findings"]
-        assert current["metrics"] == before["metrics"]
+        assert current.keys() == before.keys() == {"findings"}
         assert current in calls
         calls.clear()
         with pytest.raises(RuntimeError):
@@ -3666,7 +3677,7 @@ def test_publication_heads_follow_alternate_report_writes_and_rollback(env):
         with db.transaction() as writer:
             writer.execute('UPDATE nlp_report_state SET complete=0 WHERE account_ref=?', (account_ref(ACCOUNT),))
         assert calls[-1]["findings"] != current["findings"]
-        assert calls[-1]["metrics"] == current["metrics"]
+        assert calls[-1].keys() == current.keys()
         with db.transaction() as writer:
             writer.execute('DELETE FROM nlp_report_state WHERE account_ref=?', (account_ref(ACCOUNT),))
         assert calls[-1] == before
@@ -3676,12 +3687,12 @@ def test_publication_heads_expire_a_finding_without_another_write(env):
 
     x = env()
     maintained(x, x.cut)
-    db = x.f.stores.database
+    db = x.f.stores.projections.database
     with db.transaction() as writer:
         writer.execute("UPDATE nlp_report_state SET earliest_expiry=?", (x.cut,))
     dues = []
     before = publication_heads(db, ACCOUNT, now=x.cut - 1, schedule=dues.append)
     after = publication_heads(db, ACCOUNT, now=x.cut, schedule=dues.append)
     assert dues == [1]
-    assert before["metrics"] == after["metrics"]
+    assert before.keys() == after.keys() == {"findings"}
     assert before["findings"] != after["findings"]

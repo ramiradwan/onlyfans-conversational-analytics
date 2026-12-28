@@ -1,36 +1,33 @@
-"""Synthetic exchange targets using the active SQLite projection implementation."""
+"""Synthetic graph exchange with an independent SQLite round trip."""
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 import sqlite3
+from uuid import uuid4
 
 from app.analytics.exchange_codec import (
     ExchangeInvalid, decode_exchange, encode_exchange, facts_digest,
     question_definitions, seal_exchange, source_binding, validate_exchange,
 )
-from app.analytics.exchange_contracts import PublishedExchange
-from app.analytics.factory import create_analytics_stores
-from app.analytics.graph_projection import RelationshipGraphProjector
+from app.analytics.exchange_contracts import ExchangeSnapshot, PublishedExchange
+from app.analytics.graph_export import export_account
+from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.opaque_refs import account_ref
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.query_canonical import Reading
 from app.analytics.query_contracts import QuestionSnapshot
-from app.analytics.query_execution import QuestionBudget, QuestionLimits
-from app.analytics.errors import ProjectionUnavailable
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
 from app.analytics.query_handlers import no_later_creator_reply, pricing_discussions
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
-from app.analytics.query_publication import Reading
-from app.persistence.database import keep_connections
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, RuntimePolicy
 
 
 def bundle_from_artifact(source, artifact):
     facts = source.facts()
     projection = artifact.projection
-    snapshot = QuestionSnapshot(account_ref=projection.account_ref, source_revision=projection.source_revision,
+    snapshot = ExchangeSnapshot(account_ref=projection.account_ref, source_revision=projection.source_revision,
         projection_generation=projection.projection_generation, generation_id="exchange-" + projection.projection_digest[7:],
         canonical_content_digest=projection.canonical_content_digest, projection_digest=projection.projection_digest,
         derived_at=source.now, source_message_count=len(facts.observations),
@@ -41,168 +38,92 @@ def bundle_from_artifact(source, artifact):
                          source_facts_digest=facts_digest(facts), question_definitions=question_definitions())
 
 
-class _ExchangeProjector(RelationshipGraphProjector):
-    """Build the complete graph represented by the exchange."""
-
-
 class SQLiteExchangeTarget:
+    """Keep a single complete exchange in a local conformance database."""
+
     def __init__(self, directory: Path, source):
         directory.mkdir(parents=True, exist_ok=True)
         self.source = source
         self.repositories = source.attach_canonical(directory)
-        self.activation = self.repositories.projection_activation
-        self.stores = create_analytics_stores("sqlite", projections_path=directory / "analytics.sqlite3",
-            activation=self.activation, canonical_identity_reader=source.read_identity,
-            retention_clock=lambda: source.now)
-        self.sidecar_path = directory / "exchange.sqlite3"
-        self.sidecar = sqlite3.connect(self.sidecar_path)
-        self.sidecar.execute("""CREATE TABLE IF NOT EXISTS exchanges (
-            digest TEXT PRIMARY KEY, generation TEXT NOT NULL, state TEXT NOT NULL,
-            document BLOB NOT NULL)""")
-        self.sidecar.commit()
-        self.prepared = {}
-        self.pending = set()
-
-    def _pipeline(self):
-        return AnalyticsPipeline(self.source, projections=self.stores.projections,
-                                 graph_projector=_ExchangeProjector(), clock=lambda: self.source.now)
+        self.path = directory / "exchange.sqlite3"
+        self.database = sqlite3.connect(self.path)
+        self.database.execute("""CREATE TABLE IF NOT EXISTS exchanges (
+            slot INTEGER PRIMARY KEY CHECK(slot=1), digest TEXT NOT NULL,
+            generation TEXT NOT NULL, document BLOB NOT NULL)""")
+        self.prepared = None
 
     def build(self):
-        artifact = self._pipeline().rebuild_account(self.source.account).artifact
-        bundle = bundle_from_artifact(self.source, artifact)
-        generation = self.active_generation()
-        with self.sidecar:
-            self.sidecar.execute("INSERT INTO exchanges VALUES (?,?,'ready',?)",
-                                 (bundle.content_digest, generation, encode_exchange(bundle)))
-        receipt = self.receipt(bundle, generation)
-        self.prepared[bundle.content_digest] = (receipt, bundle, self.sidecar_token())
-        return receipt
+        artifact = export_account(self.source.account, self.source.account_read_model(self.source.account),
+                                  cutoff=historical_retention_cutoff(self.source.now))
+        return self.import_bytes(encode_exchange(bundle_from_artifact(self.source, artifact)))
 
-    def active_generation(self, budget=None):
-        budget = budget or QuestionBudget(QuestionLimits(wall_clock_ms=30000))
-        budget.check()
-        try:
-            snapshot, _, _ = self.stores.projections.question_snapshot(self.source.account,
-                self.source.read_identity(self.source.account), budget)
-            return snapshot.generation_id
-        except ProjectionUnavailable:
-            return None
-
-    def receipt(self, bundle, generation):
+    @staticmethod
+    def receipt(bundle, generation):
         return PublishedExchange(account_ref=bundle.snapshot.account_ref, generation_id=generation,
             content_digest=bundle.content_digest, source=source_binding(bundle),
             retention_due_at=bundle.snapshot.retention_due_at)
 
     def import_bytes(self, raw, *, fault=lambda _: None):
         bundle = decode_exchange(raw, expected=self.source.binding(), now=self.source.now)
-        existing = self.sidecar.execute("SELECT generation,state,document FROM exchanges WHERE digest=?",
-                                        (bundle.content_digest,)).fetchone()
-        if existing is not None and bytes(existing[2]) != encode_exchange(bundle):
-            raise ExchangeInvalid("analytics_exchange_identity_conflict")
-        if existing is not None and existing[1] == "ready":
-            receipt = self.receipt(bundle, existing[0])
-            self.export(receipt)
-            return receipt
-        account = self.source.account
-        identity = self.source.read_identity(account)
-        generation = existing[0] if existing else None
-        if generation is None or self.active_generation() != generation:
-            if generation is not None:
-                self.stores.projections.reconcile_startup()
-                self.stores.projections.discard_generation(generation)
-            # An interrupted stage can advance the local sequence. Reproduce the
-            # transported generation from local inputs before staging a new copy.
-            artifact = self._pipeline()._build(account, self.source.account_read_model(account),
-                                               projection_generation=bundle.snapshot.projection_generation)
-            if artifact != bundle.artifact:
-                raise ExchangeInvalid("analytics_exchange_source_changed")
-            generation = self.stores.projections.stage_artifact(
-                artifact, creator_account_id=account, canonical_identity=identity)
-            self.pending.add(generation)
-            with self.sidecar:
-                self.sidecar.execute("INSERT OR REPLACE INTO exchanges VALUES (?,?,'building',?)",
-                                     (bundle.content_digest, generation, encode_exchange(bundle)))
-        fault("staged")
-        validate_exchange(bundle, expected=self.source.binding(), now=self.source.now)
-        if self.active_generation() != generation:
-            self.stores.projections.publish_generation(generation, creator_account_id=account,
-                                                       canonical_identity=identity)
-        self.pending.discard(generation)
-        fault("projection_published")
-        validate_exchange(bundle, expected=self.source.binding(), now=self.source.now)
-        with self.sidecar:
-            self.sidecar.execute("UPDATE exchanges SET state='ready' WHERE digest=? AND generation=?",
-                                 (bundle.content_digest, generation))
+        document = encode_exchange(bundle)
+        with self.database:
+            self.database.execute("BEGIN IMMEDIATE")
+            existing = self.database.execute("SELECT digest,generation,document FROM exchanges").fetchone()
+            if existing and existing[0] == bundle.content_digest:
+                if existing[2] != document:
+                    raise ExchangeInvalid("analytics_exchange_identity_conflict")
+                generation = existing[1]
+            else:
+                generation = uuid4().hex
+                self.database.execute("INSERT OR REPLACE INTO exchanges VALUES (1,?,?,?)",
+                                      (bundle.content_digest, generation, document))
+                fault("stored")
+                validate_exchange(bundle, expected=self.source.binding(), now=self.source.now)
         receipt = self.receipt(bundle, generation)
-        self.prepared[bundle.content_digest] = (receipt, bundle, self.sidecar_token())
+        self.export(receipt)
         return receipt
 
     def export(self, receipt):
-        if receipt.source != self.source.binding():
-            raise ExchangeInvalid("analytics_exchange_source_changed")
-        row = self.sidecar.execute("SELECT generation,state,document FROM exchanges WHERE digest=?",
-                                  (receipt.content_digest,)).fetchone()
-        if row is None or row[0] != receipt.generation_id or row[1] != "ready":
+        token = self.database_token()
+        row = self.database.execute("SELECT document FROM exchanges WHERE digest=? AND generation=?",
+                                    (receipt.content_digest, receipt.generation_id)).fetchone()
+        if row is None:
             raise ExchangeInvalid("analytics_exchange_not_published")
-        bundle = decode_exchange(bytes(row[2]), expected=self.source.binding(), now=self.source.now)
-        artifact = self.stores.projections.get_artifact(self.source.account,
-            canonical_identity=self.source.read_identity(self.source.account))
-        if artifact is None or self.active_generation() != receipt.generation_id:
+        bundle = decode_exchange(row[0], expected=self.source.binding(), now=self.source.now)
+        if receipt != self.receipt(bundle, receipt.generation_id) or self.database_token() != token:
             raise ExchangeInvalid("analytics_exchange_source_changed")
-        artifact = artifact.model_copy(update={"nodes": sorted(artifact.nodes, key=lambda n: n.node_id),
-                                               "edges": sorted(artifact.edges, key=lambda e: e.edge_id)})
-        recovered = bundle.model_copy(update={"artifact": artifact})
-        raw = encode_exchange(validate_exchange(recovered, expected=self.source.binding(), now=self.source.now))
-        self.prepared[bundle.content_digest] = (receipt, recovered, self.sidecar_token())
-        return raw
+        self.prepared = (bundle, token)
+        return encode_exchange(bundle)
 
-    def sidecar_token(self):
-        stat = self.sidecar_path.stat()
-        return (self.sidecar.total_changes, self.sidecar.execute("PRAGMA data_version").fetchone()[0],
-                self.sidecar.execute("PRAGMA schema_version").fetchone()[0], stat.st_dev, stat.st_ino)
-
-    def assert_current(self, receipt, bundle, token, budget):
-        budget.check()
-        if self.sidecar_token() != token:
-            raise ExchangeInvalid("analytics_exchange_source_changed")
-        if receipt.source != self.source.binding() or self.active_generation(budget) != receipt.generation_id:
-            raise ExchangeInvalid("analytics_exchange_source_changed")
-        if bundle.snapshot.retention_due_at is not None and bundle.snapshot.retention_due_at <= self.source.now:
-            raise ExchangeInvalid("analytics_exchange_expired")
-        row = self.sidecar.execute("SELECT state FROM exchanges WHERE digest=? AND generation=?",
-                                  (receipt.content_digest, receipt.generation_id)).fetchone()
-        if row is None or row[0] != "ready":
-            raise ExchangeInvalid("analytics_exchange_not_published")
-        budget.check()
+    def database_token(self):
+        stat = self.path.stat()
+        return (self.database.total_changes, self.database.execute("PRAGMA data_version").fetchone()[0],
+                self.database.execute("PRAGMA schema_version").fetchone()[0], stat.st_dev, stat.st_ino)
 
     @contextmanager
     def open(self, account, budget):
         budget.check()
         if account != account_ref(self.source.account):
             raise ExchangeInvalid("analytics_exchange_account")
-        # The running app keeps its connections open between the reads of a question.
-        keep_connections(True)
-        with ExitStack() as after:
-            after.callback(keep_connections, False)
-            row = self.sidecar.execute("SELECT digest,generation FROM exchanges WHERE state='ready' AND generation=?",
-                                      (self.active_generation(budget),)).fetchone()
-            if row is None:
-                raise ExchangeInvalid("analytics_exchange_not_published")
-            prepared = self.prepared.get(row[0])
-            if prepared is None:
-                raise ExchangeInvalid("analytics_exchange_not_prepared")
-            receipt, bundle, token = prepared
-            self.assert_current(receipt, bundle, token, budget)
-            session = ExchangeFactsSession(bundle, lambda: self.assert_current(receipt, bundle, token, budget))
-            yield session
-            session.assert_current(session.snapshot, budget)
+        if self.prepared is None:
+            raise ExchangeInvalid("analytics_exchange_not_prepared")
+        bundle, token = self.prepared
+
+        def current():
+            budget.check()
+            if self.source.binding() != source_binding(bundle) or self.database_token() != token:
+                raise ExchangeInvalid("analytics_exchange_source_changed")
+            if bundle.snapshot.retention_due_at is not None and bundle.snapshot.retention_due_at <= self.source.now:
+                raise ExchangeInvalid("analytics_exchange_expired")
+            budget.check()
+
+        current()
+        session = ExchangeFactsSession(bundle, current)
+        yield session
+        session.assert_current(session.snapshot, budget)
 
     def close(self):
-        for generation in self.pending:
-            self.stores.projections.discard_generation(generation)
-        self.sidecar.close()
-        self.stores.projections.close_retention_scheduler()
-        self.stores.projections.close()
+        self.database.close()
 
 
 class ExchangeFactsSession:
@@ -211,7 +132,11 @@ class ExchangeFactsSession:
 
     def __init__(self, bundle, current):
         self.bundle, self.current = bundle, current
-        self.snapshot = bundle.snapshot
+        snapshot = bundle.snapshot
+        self.expired_at = historical_retention_cutoff(snapshot.derived_at)
+        self.snapshot = QuestionSnapshot(account_ref=snapshot.account_ref, source_revision=snapshot.source_revision,
+            source_message_count=snapshot.source_message_count, retention_due_at=snapshot.retention_due_at,
+            source_snapshot_digest=bundle.content_digest)
         self.references = {m.message_ref: m.evidence for m in bundle.facts.observations}
 
     def assert_current(self, snapshot, budget):

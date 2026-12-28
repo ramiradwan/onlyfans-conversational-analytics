@@ -195,11 +195,19 @@ def test_report_reads_use_one_publication_boundary() -> None:
                 assert node.attr not in retired, path.name
 
 
-def message_analysis_bypasses(source: str) -> list[str]:
+def message_analysis_bypasses(source: str, path: Path | None = None) -> list[str]:
     """What this module uses of the analysis rows apart from their reader and their thread."""
     package, found = "app.analytics.message_analysis", []
     public = {"read": {"MessageAnalysisUnavailable"}, "thread": {"MessageAnalysisFollower"}}
-    for node in ast.walk(ast.parse(source)):
+    if path == ROOT / "app" / "persistence" / "backup.py":
+        public["backup"] = {"analysis_high_water", "analysis_pair_matches", "retire_restored_rows"}
+    tree = ast.parse(source)
+    annotations = set()
+    if path == ROOT / "app" / "services" / "insights_service.py":
+        annotations = {statement for guard in tree.body
+                       if isinstance(guard, ast.If) and isinstance(guard.test, ast.Name) and guard.test.id == "TYPE_CHECKING"
+                       for statement in guard.body}
+    for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             found += re.findall(r"\bmessage_analysis\w*", node.value)
         elif isinstance(node, ast.Import):
@@ -208,7 +216,8 @@ def message_analysis_bypasses(source: str) -> list[str]:
             module = node.module or ""
             if module == package or module.startswith(package + "."):
                 found += [f"{module}.{name.name}" for name in node.names
-                          if name.name not in public.get(module.removeprefix(package + "."), ())]
+                          if name.name not in public.get(module.removeprefix(package + "."), ())
+                          and not (node in annotations and module == package + ".read" and name.name == "MessageAnalysis")]
             elif module == "app.analytics" or node.level:
                 found += [name.name for name in node.names if name.name == "message_analysis"]
     return found
@@ -217,9 +226,17 @@ def message_analysis_bypasses(source: str) -> list[str]:
 def test_analysis_rows_are_read_through_one_function() -> None:
     owner = ROOT / "app" / "analytics" / "message_analysis"
     found = {path.relative_to(ROOT).as_posix(): bypasses for path in (ROOT / "app").rglob("*.py") if owner not in path.parents
-             if "message_analysis" in (source := path.read_text(encoding="utf-8")) and (bypasses := message_analysis_bypasses(source))}
+             if "message_analysis" in (source := path.read_text(encoding="utf-8")) and (bypasses := message_analysis_bypasses(source, path))}
     assert found == {}
+    service = ROOT / "app" / "services" / "insights_service.py"
+    state_import = "from app.analytics.message_analysis.read import MessageAnalysis"
+    assert message_analysis_bypasses(state_import, service)
+    assert message_analysis_bypasses(f"if TYPE_CHECKING:\n    {state_import}")
+    assert not message_analysis_bypasses(f"if TYPE_CHECKING:\n    {state_import}", service)
     for source in ("db.execute(f'SELECT {names} FROM message_analysis WHERE place=?')", "SUMS = 'message_analysis_sums'",
+                   "from app.analytics.message_analysis.backup import retire_restored_rows",
+                   "from app.analytics.message_analysis.backup import analysis_pair_matches",
+                   "from app.analytics.message_analysis.backup import analysis_high_water",
                    "from app.analytics.message_analysis.position import read_position",
                    "from app.analytics.message_analysis.read import read_message_analysis",
                    "from app.analytics.message_analysis import read", "from app.analytics import message_analysis",

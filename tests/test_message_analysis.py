@@ -13,7 +13,7 @@ from shutil import copyfile
 import sqlite3
 import subprocess
 import sys
-from threading import Event, current_thread
+from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import app.main as main
-from app.analytics import licensed_pipeline, runtime as analytics_runtime
+from app.analytics import runtime as analytics_runtime
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.message_analysis import check, follow, thread as thread_module
@@ -34,7 +34,6 @@ from app.persistence import database as database_module, retention
 from app.persistence.backup import backup_canonical_database, backup_projections_database
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.migrations import load_migration_catalog
-from app.persistence.projection_activation import SQLiteProjectionActivationRepository
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
 from app.security import analysis_authorization
 from app.services.derived_deletion import DerivedDeletionService
@@ -598,8 +597,8 @@ def test_without_a_licence_rows_are_only_removed(world):
 
 @pytest.mark.parametrize("waiting,older", [(False, True), (True, True), (True, False)],
                          ids=["analyzed", "mixed", "waiting_only"])
-def test_reenabling_after_one_removal_recounts_from_the_newest_message(tmp_path, monkeypatch, waiting, older):
-    """The source didn't change while the analysis was off, so no change record will restore the lost row."""
+def test_restoration_after_one_removal_recounts_from_the_newest_message(tmp_path, monkeypatch, waiting, older):
+    """The account returns at its previous revision, without a change record to restore the lost row."""
     world = World(tmp_path)
     account = world.accounts[0]
     monkeypatch.setattr(follow, "COMPARED", 1)
@@ -617,7 +616,9 @@ def test_reenabling_after_one_removal_recounts_from_the_newest_message(tmp_path,
         assert value(world, "SELECT count(*) FROM message_analysis_missing") == (2 if waiting else 0)
         if not older:
             assert not stored_rows(world, account)
-        assert world.new_worker().leave().outcomes == [(place_of(world, account, latest), None)]
+        with monkeypatch.context() as missing:
+            missing.setattr(follow, "read_heads", lambda source: {})
+            assert world.new_worker().step().outcomes == [(place_of(world, account, latest), None)]
         assert message_analysis_follows(world.rows, world.messages, account.name, inf)
 
         world.admitted = True
@@ -654,13 +655,16 @@ def test_removing_a_whole_chat_works_backwards_in_bounded_groups(tmp_path, monke
             expected = [r[0] for r in db.execute("SELECT place FROM message_analysis ORDER BY at DESC,source_seq DESC LIMIT 5")]
             missing = {r[0] for r in db.execute("SELECT place FROM message_analysis_missing")}
             assert len(missing) == 7
-        if not leave:
+        if leave:
+            with world.messages.transaction() as db:
+                db.execute("DELETE FROM account_heads WHERE creator_account_id=?", (account.name,))
+        else:
             world.retention.delete_conversation(account.name, chat)
         monkeypatch.setattr(follow, "WRITE_SECONDS", 0)
         for _ in range(12):
             # Start over after each commit, including in the middle of a group.
             worker = world.new_worker()
-            group = worker.leave() if leave else worker.step()
+            group = worker.step()
             assert 0 < len(group.outcomes) <= 3
             if group.outcomes[0][0] not in missing:
                 assert group.outcomes[0] == (expected.pop(0), None)
@@ -668,8 +672,8 @@ def test_removing_a_whole_chat_works_backwards_in_bounded_groups(tmp_path, monke
         assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
         assert value(world, "SELECT count(*) FROM message_analysis") == (0 if leave else 1)
         if leave:
-            assert world.worker.leave() is not None
-            assert world.worker.leave() is None
+            assert world.worker.step() is not None
+            assert world.worker.step() is None
         else:
             world.admitted = True
             world.follow()
@@ -679,7 +683,8 @@ def test_removing_a_whole_chat_works_backwards_in_bounded_groups(tmp_path, monke
             with world.read(account) as values:
                 assert values.creator_metrics.message_count == 0
                 assert not values.conversation_metrics
-                assert values.graph.node_count == values.graph.edge_count == 0
+                assert values.graph.node_counts_by_kind == {"participant": 1}
+                assert values.graph.node_count == 1 and values.graph.edge_count == 0
         for suffix in ("", "_chats", "_mentions", "_subjects", "_sums", "_label_sums", "_missing"):
             assert value(world, f"SELECT count(*) FROM message_analysis{suffix}") == 0
 
@@ -947,9 +952,12 @@ def checked(template, tmp_path_factory):
     return world, (stored_rows(world), stored_sums(world))
 
 
-def follower(world, projections=None, *, enabled=True):
-    return MessageAnalysisFollower(world.messages, projections or SimpleNamespace(database=world.rows), lambda account: world.admitted,
-                                   lambda: world.now, enabled=enabled)
+def follower(world, projections=None):
+    if projections is None:
+        projections = SimpleNamespace(database=world.rows)
+    projections.ensure_ready = lambda: None
+    projections.initial_validation_failed = False
+    return MessageAnalysisFollower(world.messages, projections, lambda account: world.admitted, lambda: world.now)
 
 
 def wait_until(condition) -> None:
@@ -1227,26 +1235,22 @@ def test_a_damaged_analytics_file_stops_only_the_analysis(world, caplog):
 @pytest.fixture
 def runtime(world, monkeypatch):
     """The app's own composition over these two files."""
-    def configure(enabled):
-        monkeypatch.setattr(settings, "message_analysis_enabled", enabled)
-        configured = analytics_runtime.configure_default_analytics_runtime(
-            source, backend="sqlite", projections_path=world.rows.path, canonical_path=world.messages.path,
-            canonical_database=world.messages, activation=SQLiteProjectionActivationRepository(world.messages))
-        configured.message_analysis._clock = lambda: world.now
-        return configured
+    def configure():
+        return analytics_runtime.configure_default_analytics_runtime(
+            source, backend="sqlite", projections_path=world.rows.path)
 
+    monkeypatch.setattr(analytics_runtime, "_utc_now", lambda: world.now)
     source, previous = HistoryAnalyticsSource(world.history), analytics_runtime._DEFAULT_CONFIGURATION
     yield configure
     analytics_runtime.reset_analytics_runtimes()
     analytics_runtime._DEFAULT_CONFIGURATION = previous
 
 
-@pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
-def test_the_app_acknowledges_a_deletion_once_its_rows_are_gone(world, runtime, monkeypatch, enabled):
+def test_the_app_acknowledges_a_deletion_once_its_rows_are_gone(world, runtime):
     message = world.pick(world.accounts[0])
     place = place_of(world, world.accounts[0], message["message_id"])
     world.retention.delete_message("first", message["message_id"])
-    configured = runtime(enabled)
+    runtime().rows.projections.ensure_ready()
     operations = ManagedDeletionOperations(world.messages)
     deletions = DerivedDeletionService(operations, project_committed=None, budget_seconds=0.1,
                                        reconcile_findings=analytics_runtime.reconcile_findings_erasure)
@@ -1255,28 +1259,14 @@ def test_the_app_acknowledges_a_deletion_once_its_rows_are_gone(world, runtime, 
     assert "first" in operations.fenced_accounts() and place in stored_rows(world)
 
     async def run():
-        await analytics_runtime.start_default_analytics_runtime(defer_rebuild=True)
+        await analytics_runtime.start_default_analytics_runtime()
         try:
             await asyncio.to_thread(wait_until, lambda: deletions.reconcile("first"))
-            for table in () if enabled else ("", "_accounts", "_chats", "_subjects", "_sums", "_label_sums", "_missing", "_mentions"):
-                await asyncio.to_thread(wait_until, lambda: value(world, f"SELECT count(*) FROM message_analysis{table}") == 0)
         finally:
             assert await analytics_runtime.shutdown_default_analytics_runtime()
 
     asyncio.run(run())
     assert "first" not in operations.fenced_accounts() and place not in stored_rows(world)
-    if not enabled:
-        # The next start doesn't look into the file itself, and its thread ends when it finds nothing to remove.
-        again = runtime(False)
-        assert again is not configured
-        again.pipeline.projections.ensure_ready()
-        database, looks = again.message_analysis._projections.database, []
-        connect = database.connect
-        monkeypatch.setattr(database, "connect", lambda **options: looks.append(current_thread()) or connect(**options))
-        again.message_analysis.start()
-        started = again.message_analysis._thread
-        wait_until(lambda: not started.is_alive())
-        assert set(looks) == {started}
 
 
 def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyzed(world, runtime, monkeypatch):
@@ -1285,7 +1275,7 @@ def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyz
     place = place_of(world, first, message["message_id"])
     world.retention.delete_message("first", message["message_id"])
     new = world.add_message(first, message["chat_id"], world.now)
-    configured, first_sweep, cancel = runtime(True), FirstSweep(), Event()
+    configured, first_sweep, cancel = runtime(), FirstSweep(), Event()
     operations = ManagedDeletionOperations(world.messages)
     deletions = DerivedDeletionService(operations, project_committed=None,
                                        reconcile_findings=analytics_runtime.reconcile_findings_erasure)
@@ -1318,18 +1308,18 @@ def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyz
 
 
 def test_a_reset_of_the_app_ends_the_thread(world, runtime):
-    configured = runtime(True)
-    configured.pipeline.projections.ensure_ready()
-    configured.message_analysis.start()
+    configured = runtime()
+    configured.rows.projections.ensure_ready()
+    configured.rows.start()
     analytics_runtime.reset_analytics_runtimes()
     # A runtime is kept while its thread is still closing the files. The next reset drops it.
-    wait_until(lambda: not configured.message_analysis._thread.is_alive())
+    wait_until(lambda: not configured.rows._thread.is_alive())
     analytics_runtime.reset_analytics_runtimes()
-    assert configured not in analytics_runtime._RUNTIMES.values()
+    assert analytics_runtime._RUNTIME is None
 
 
 def test_the_app_analyzes_only_with_an_admitted_policy(world, runtime, monkeypatch):
-    """The check is the one before a generation is built. If it can't answer, rows are still removed."""
+    """When the licence check cannot answer, rows are still removed."""
     answers = [ValueError("no answer")]
 
     def require(store, account):
@@ -1337,16 +1327,16 @@ def test_the_app_analyzes_only_with_an_admitted_policy(world, runtime, monkeypat
             raise answers[0]
 
     monkeypatch.setattr(analysis_authorization, "require_stored_analysis_run", require)
-    monkeypatch.setattr(licensed_pipeline, "_auth_store", lambda path: None)
+    monkeypatch.setattr(analytics_runtime, "_auth_store", lambda path: None)
     monkeypatch.setattr(settings, "identity_binding_source", "verified_grants")
     first, second = world.accounts
     message = world.pick(first)
     place = place_of(world, first, message["message_id"])
     world.retention.delete_message("first", message["message_id"])
     new = [world.add_message(account, world.pick(account)["chat_id"], world.now) for account in (first, second)]
-    configured = runtime(True)
-    configured.pipeline.projections.ensure_ready()
-    thread = configured.message_analysis
+    configured = runtime()
+    configured.rows.projections.ensure_ready()
+    thread = configured.rows
     monkeypatch.setattr(thread_module, "UNADMITTED_SECONDS", 0.05)
     thread.start()
     try:

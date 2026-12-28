@@ -29,7 +29,7 @@ def load_cases() -> list[dict[str, Any]]:
 
 def validate_case(case: dict[str, Any]) -> None:
     required = {"id", "question", "account", "start", "end", "cutoff", "now",
-                "coverage", "source_revision", "projection_generation", "replays",
+                "coverage", "source_revision", "replays",
                 "messages", "expected"}
     if set(case) != required:
         raise ValueError("case_fields_invalid")
@@ -42,8 +42,6 @@ def validate_case(case: dict[str, Any]) -> None:
         raise ValueError("coverage_invalid")
     if type(case["source_revision"]) is not int or case["source_revision"] < 0:
         raise ValueError("source_revision_invalid")
-    if type(case["projection_generation"]) is not int or case["projection_generation"] < 1:
-        raise ValueError("generation_invalid")
     records = {}
     message_fields = {"account", "conversation", "id", "version", "at", "role", "kind",
                       "order", "ordering", "deleted", "pricing", "finding_version", "language"}

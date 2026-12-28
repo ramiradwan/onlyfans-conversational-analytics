@@ -1,4 +1,4 @@
-"""One-time adoption of an existing saved decision during the report migration.
+"""Verify an existing saved decision during report migration or restore.
 
 Only the original, matching command and its reconciled projection establish
 the choice. Neither can authorize a read or a new execution.
@@ -17,7 +17,6 @@ from app.persistence.contributions import _load
 from app.persistence.findings_selection import select_in
 from app.persistence.migrations import MigrationError
 from app.persistence.text_analysis_enrollment import TextAnalysisEnrollmentStore
-from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 
 
 def _presentation(db, ref, profile):
@@ -61,7 +60,7 @@ def _command(db, owner):
     return result
 
 
-def _verified_choice(db, enrollment_store, owner, mirror):
+def verified_choice(db, owner, mirror):
     receipt, command = _command(db, owner)
     current = CurrentEnrollment(**dict(owner), state=receipt.state, capsule_available=bool(receipt.enrollment_id))
     enrollment = current.enrollment_id or command.expected_enrollment_id
@@ -71,7 +70,7 @@ def _verified_choice(db, enrollment_store, owner, mirror):
     if (row is None or row['state'] != current.state or hashlib.sha256(row['meaning']).hexdigest() != row['meaning_sha256']):
         raise ValueError('saved_enrollment_mismatch')
     intent = _load(EnrollmentIntent, row['meaning'])
-    capsule = enrollment_store._capsule_in(db, enrollment, intent)
+    capsule = TextAnalysisEnrollmentStore._capsule_in(db, enrollment, intent)
     identity = capsule.identity
     profile = read_profile(capsule.profile_bytes)
     profile_id = profile.identity_digest()
@@ -114,7 +113,6 @@ def adopt_saved_choices(projection, repository):
 
 
 def _adopt(projection, repository, db):
-    enrollment_store = TextAnalysisEnrollmentStore(TextAnalysisJobStore(repository))
     mirrors = {r['account_ref']: r for r in projection.execute(
         'SELECT a.account_ref,a.mode,a.profile_json,r.canonical_store_id,r.enrollment_id,r.mode_version,'
         'r.profile_sha256,r.binding_sha256 FROM nlp_accounts a JOIN nlp_enrollment_reconciliation r USING(account_ref) '
@@ -133,7 +131,7 @@ def _adopt(projection, repository, db):
         if mirror is None or mirror['canonical_store_id'] != store:
             continue
         try:
-            enrollment, profile = _verified_choice(db, enrollment_store, owner, mirror)
+            enrollment, profile = verified_choice(db, owner, mirror)
             removed = mirror['mode'] == 'removed'
             binding = None if removed else _presentation(projection, ref, profile)
         except (TypeError, KeyError, ValueError):

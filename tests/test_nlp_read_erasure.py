@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from app.analytics import nlp_erasure, nlp_findings_store
-from app.analytics.graph_analysis_facts import binary
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded
 from app.persistence.history import StreamKey
@@ -26,12 +25,12 @@ pytestmark = pytest.mark.ci_tier("integration")
 
 
 def state(x):
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         return dict(db.execute('SELECT * FROM nlp_erasure_state WHERE account_ref=?', (account_ref(ACCOUNT),)).fetchone())
 
 
 def step(x, revision):
-    owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.f.clock.now)
+    owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections.database, clock=lambda: x.f.clock.now)
     return owner.step(ACCOUNT, revision, account_wide=0)
 
 
@@ -50,8 +49,9 @@ def test_normal_erasure_clears_fence_only_after_all_deleted_rows_are_gone(proces
     monkeypatch.setattr(erasure, '_scan', lambda *_: pytest.fail('unexpected history scan'))
     deleted = {'a1', 'a3'} if case == 'two' else {'a1'}
     if case == 'retired':
-        x.f.pipeline.project_account(ACCOUNT)
-        prior = x.f.stores.database.active_generation(ACCOUNT).generation_id
+        x.f.follow()
+        with x.f.stores.projections.database.read() as db:
+            assert db.execute("SELECT 1 FROM message_analysis WHERE message_id='a1'").fetchone()
     if case == 'incremental':
         with x.repository.database.transaction() as db:
             _insert_message(db, x.now, 5, *MESSAGES[4])
@@ -61,12 +61,12 @@ def test_normal_erasure_clears_fence_only_after_all_deleted_rows_are_gone(proces
         deleted = {'b1'}
 
     def rows():
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             return {table: [tuple(row) for row in db.execute('SELECT * FROM ' + table)]
                     for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources', 'nlp_jobs')}
 
     before = rows()
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         keys = {key for message, key in db.execute('SELECT message_id,source_ref FROM nlp_sources')
                 if message in deleted}
     assert len(keys) == len(deleted)
@@ -77,11 +77,9 @@ def test_normal_erasure_clears_fence_only_after_all_deleted_rows_are_gone(proces
             _insert_message(db, x.now, 5, *MESSAGES[4])
             advance(db)
     if case == 'retired':
-        x.f.pipeline.project_account(ACCOUNT)
-        with x.f.stores.database.read() as db:
-            assert not db.execute('SELECT 1 FROM projection_generations WHERE generation_id=?', (prior,)).fetchone()
-            assert not db.execute('SELECT 1 FROM analysis_messages WHERE message_ref=?',
-                                  (binary(next(iter(keys))),)).fetchone()
+        x.f.follow()
+        with x.f.stores.projections.database.read() as db:
+            assert not db.execute("SELECT 1 FROM message_analysis WHERE message_id='a1'").fetchone()
     assert ACCOUNT in operations.fenced_accounts()
     assert service.reconcile(ACCOUNT)
     assert ACCOUNT not in operations.fenced_accounts()
@@ -91,7 +89,7 @@ def test_normal_erasure_clears_fence_only_after_all_deleted_rows_are_gone(proces
         removed = deleted if table.startswith('nlp_report') else keys
         assert {row[1] for row in records} >= removed
         assert sorted(after[table]) == sorted(row for row in records if row[1] not in removed)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert tuple(db.execute('SELECT initialized, receipts FROM nlp_queue_positions').fetchone()) == (1, '[]')
     if case == 'arrival':
         with x.repository.database.read() as db:
@@ -103,7 +101,7 @@ def pending(env):
     x = env(messages=MESSAGES[:4])
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     maintained(x, x.cut)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         rows = db.execute('SELECT message_id,source_ref FROM nlp_report_sources '
                           'WHERE contribution_id IS NULL ORDER BY message_id LIMIT 2').fetchall()
     return x, CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now), rows
@@ -153,7 +151,7 @@ def test_platform_deletion_beside_a_barrier_is_left_to_the_consumers(pending, tm
     assert ACCOUNT not in operations.fenced_accounts()
 
     def remaining(message):
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             return [table for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources')
                     if db.execute(f'SELECT 1 FROM {table} WHERE message_id=?', (message,)).fetchone()]
 
@@ -164,7 +162,7 @@ def test_platform_deletion_beside_a_barrier_is_left_to_the_consumers(pending, tm
     drain(x)
     maintained(x, x.cut)
     assert not remaining(other) and publication()
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute('SELECT 1 FROM nlp_jobs WHERE source_ref=?', (key,)).fetchone()
 
 
@@ -173,7 +171,7 @@ def test_platform_deletion_beside_a_barrier_is_left_to_the_consumers(pending, tm
 def test_canonical_changes_during_erasure(processed, monkeypatch, point, arrival):
     x, retention = processed
     erasure, operations, service = resources(x.f, max_steps=2)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         key = db.execute("SELECT source_ref FROM nlp_sources WHERE message_id='a3'").fetchone()[0]
     target = retention.delete_message(ACCOUNT, 'a1')
     obj, attr = {'proof': (erasure, '_erase_keys'), 'finish': (erasure, '_finish'),
@@ -206,12 +204,12 @@ def test_canonical_changes_during_erasure(processed, monkeypatch, point, arrival
         with x.repository.database.read() as db:
             assert db.execute("SELECT count(*) FROM analytics_dirty_scopes WHERE scope_key='b1'").fetchone()[0] == 2
     else:
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert db.execute("SELECT 1 FROM nlp_report_sources WHERE message_id='a3'").fetchone()
         # The platform deletion goes with the consumers' next pass.
         drain(x)
         maintained(x, x.cut)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources'):
             assert bool(db.execute(f"SELECT 1 FROM {table} WHERE message_id='a3'").fetchone()) is arrival
         assert bool(db.execute('SELECT 1 FROM nlp_jobs WHERE source_ref=?', (key,)).fetchone()) is arrival
@@ -244,7 +242,7 @@ def test_restored_history_with_a_later_barrier_time_is_erased_again(processed, t
     assert not service.reconcile(ACCOUNT)
     assert ACCOUNT in operations.fenced_accounts() and state(x)['receipt'] is None
     assert service.reconcile(ACCOUNT)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_report_findings WHERE message_id='a1'").fetchone()
 
 
@@ -278,11 +276,11 @@ def test_receipt_replay_requires_same_projection_store(processed):
         if receipt:
             break
     assert receipt and ACCOUNT in operations.fenced_accounts()
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         db.execute('UPDATE projection_store_identity SET store_id=lower(hex(randomblob(16)))')
     assert not service.reconcile(ACCOUNT)
     assert ACCOUNT in operations.fenced_accounts()
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         db.execute('UPDATE projection_store_identity SET store_id=?', (receipt['store_identity'],))
     assert service.reconcile(ACCOUNT)
 
@@ -320,7 +318,7 @@ def test_account_erasure_sweeps_all_pages(processed, monkeypatch):
             break
     assert ACCOUNT not in operations.fenced_accounts()
     assert json.loads(state(x)['receipt'])['account_revision'] == target
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not nlp_erasure._has_payload(db, account_ref(ACCOUNT))
 
 
@@ -436,7 +434,7 @@ def test_slow_evidence_commits_a_prefix_and_keeps_the_page_size(processed, monke
     for _ in range(2):
         deadline = elapsed + 1
         before = state(x)['cursor']
-        owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.now)
+        owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections.database, clock=lambda: x.now)
         assert owner.step(ACCOUNT, target, account_wide=0, deadline=deadline) is None
         assert elapsed < deadline and before != state(x)['cursor']
     assert limits == [nlp_erasure.PAGE_SIZE] * 2
@@ -444,7 +442,7 @@ def test_slow_evidence_commits_a_prefix_and_keeps_the_page_size(processed, monke
         if step(x, target):
             break
     assert state(x)['phase'] == 'complete'
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         for table in ('nlp_report_sources', 'nlp_sources'):
             assert {r[0] for r in db.execute('SELECT message_id FROM ' + table)} == {'a1', 'a2', 'a4'}
 
@@ -510,7 +508,7 @@ def test_expiry_restarts_a_partial_scan_and_preserves_surviving_support(scan):
             break
     else:
         pytest.fail('erasure retry did not finish')
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         for table in ('nlp_report_sources', 'nlp_sources'):
             assert {r[0] for r in db.execute('SELECT message_id FROM ' + table)} == {'a2', 'a4'}
         assert not db.execute("SELECT 1 FROM nlp_report_findings WHERE message_id IN ('a1','a3')").fetchone()
@@ -524,13 +522,13 @@ def test_message_erasure_by_key_ignores_the_consumers_state(env, monkeypatch, fa
     x = env(messages=MESSAGES[:4])
     assert x.runner.process_batch(ACCOUNT, maximum=1)
     maintained(x, x.cut)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         reports = list(db.execute('SELECT message_id,contribution_id FROM nlp_report_sources ORDER BY message_id'))
     deleted = next(row[0] for row in reports if row[1] is None)
     expected = [tuple(row) for row in reports if row[0] != deleted]
     retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
     target = retention.delete_message(ACCOUNT, deleted)
-    owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.f.clock.now)
+    owner = nlp_erasure.FindingsErasure(x.f.source, x.f.stores.projections.database, clock=lambda: x.f.clock.now)
     assert owner.step(ACCOUNT, target, account_wide=0, startup=True) is None
     if fault:
         mutations = {
@@ -546,7 +544,7 @@ def test_message_erasure_by_key_ignores_the_consumers_state(env, monkeypatch, fa
             'sweep-false': "UPDATE nlp_queue_positions SET sweep='false'",
             'sweep-invalid': "UPDATE nlp_queue_positions SET sweep='['",
         }
-        with x.f.stores.database.transaction() as db:
+        with x.f.stores.projections.database.transaction() as db:
             db.execute(mutations[fault])
     old_scan = owner._scan
     scans = []
@@ -558,7 +556,7 @@ def test_message_erasure_by_key_ignores_the_consumers_state(env, monkeypatch, fa
     monkeypatch.setattr(owner, '_scan', scan)
     receipt = owner.step(ACCOUNT, target, account_wide=0, startup=True)
     assert not scans and receipt['target_revision'] == target, 'a consumer state sent the erasure to the scan'
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert [tuple(row) for row in db.execute(
             'SELECT message_id,contribution_id FROM nlp_report_sources ORDER BY message_id'
         )] == expected
@@ -645,7 +643,7 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
         db.execute("INSERT INTO raw_ingest_events VALUES (?,'installation','stream','event',1,'passive',?,?,?,?)",
                    (ACCOUNT, now, 'fingerprint', json.dumps({'nested': [{'message_id': 'a1'}]}), now))
         assert db.execute("SELECT 1 FROM raw_ingest_events").fetchone()
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         source = db.execute("SELECT source_ref FROM nlp_sources WHERE message_id='a1'").fetchone()[0]
         assert db.execute("SELECT 1 FROM nlp_jobs WHERE source_ref=?", (source,)).fetchone()
 
@@ -670,7 +668,7 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
                                  ('raw_event_references', 'scope_key')):
                 assert not db.execute(f"SELECT 1 FROM {table} WHERE {field}='a1'").fetchone()
             assert not db.execute("SELECT 1 FROM raw_ingest_events WHERE event_id='event'").fetchone()
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             for table in ('nlp_report_findings', 'nlp_report_sources', 'nlp_sources'):
                 assert not db.execute(f"SELECT 1 FROM {table} WHERE message_id='a1'").fetchone()
             assert not db.execute("SELECT 1 FROM nlp_jobs WHERE source_ref=?", (source,)).fetchone()
@@ -698,7 +696,7 @@ def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monke
 
 
 def derived(x):
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         return {table: sorted(row[0] for row in db.execute(f'SELECT message_id FROM {table}'))
                 for table in ('nlp_sources', 'nlp_report_sources')}
 

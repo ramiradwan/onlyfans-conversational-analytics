@@ -58,9 +58,7 @@ class ReceiptStream:
                     or not self.started_ns <= value["monotonic_ns"] <= received_ns
                     or (self.records and (self.records[-1].get("event_type") == "footer"
                         or value["monotonic_ns"] < self.records[-1]["monotonic_ns"]))
-                    or value.get("event_type") not in {"startup", "canonical_commit", "activation_commit",
-                        "cleanup_complete", "scheduler_drained", "persisted_validation", "shutdown", "footer",
-                        "build_started", "build_completed", "build_cancelled"}):
+                    or value.get("event_type") not in {"startup", "canonical_commit", "shutdown", "footer"}):
                 raise ValueError("lifecycle_identity_sequence_or_clock_invalid")
             if not self.records and (value.get("event_type") != "startup"
                     or not value.get("clock_implementation")

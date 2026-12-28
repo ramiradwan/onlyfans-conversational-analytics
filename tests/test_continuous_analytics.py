@@ -1,16 +1,17 @@
-"""Check changed-conversation processing against full deterministic rebuilds."""
+"""Check changes to live rows against fresh whole-account analysis."""
 
 from datetime import timedelta
-from contextlib import nullcontext
 
 import pytest
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.identity import canonical_identity
-from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.errors import CanonicalRevisionChanged
+from app.analytics.message_analysis.read import MessageAnalysisUnavailable
+from app.analytics.message_analysis.rows import MessageAnalyzer
+from app.analytics.opaque_refs import account_ref
+from app.services import insights_service
 from tests.continuous_analytics_fixture import (
-    ACCOUNT, NOW, advance, cleanup, cold_equal, insert_message, make_fixture,
+    ACCOUNT, NOW, advance, check_summary, cleanup, insert_message, make_fixture,
 )
 
 pytestmark = [pytest.mark.ci_tier('integration')]
@@ -23,91 +24,88 @@ def ready(tmp_path, analytics_schema):
     cleanup(fixture)
 
 
-def test_catalog_matches_canonical_identity_without_materializing_an_account(ready):
-    catalog = ready.source.analytics_snapshot(ACCOUNT)
-    raw = HistoryAnalyticsSource(ready.repositories.history).account_read_model(ACCOUNT)
-    assert catalog.identity == canonical_identity(raw)
-    assert len(catalog.chat_ids()) == 3
-    assert ready.source.full_reads == 0
-    for chat in catalog.chat_ids():
-        assert catalog.conversation(chat) == raw.conversations[chat]
+@pytest.fixture
+def analyzed(monkeypatch):
+    calls = []
+    analyze = MessageAnalyzer.__call__
+
+    def observe(self, account, message):
+        calls.append((account, message["message_id"]))
+        return analyze(self, account, message)
+
+    monkeypatch.setattr(MessageAnalyzer, "__call__", observe)
+    return calls
 
 
-def test_saved_metrics_read_only_retained_current_publication(ready, monkeypatch):
-    from types import SimpleNamespace
-    from app.services import insights_service
+def test_identity_matches_the_account_without_materializing_it(ready, monkeypatch):
+    expected = canonical_identity(ready.source.account_read_model(ACCOUNT))
+    monkeypatch.setattr(HistoryAnalyticsSource, "account_read_model", lambda *_: pytest.fail("whole account"))
+    assert ready.source.read_identity(ACCOUNT) == expected
+    ready.follow()
+    with ready.rows.snapshot(ACCOUNT) as (state, _):
+        assert state.source_revision == expected.revision
+        assert state.creator_metrics.message_count == 9
 
-    runtime = SimpleNamespace(source=ready.source, pipeline=ready.pipeline)
-    monkeypatch.setattr(insights_service, "analytics_runtime", lambda: runtime)
+
+def test_saved_metrics_read_only_retained_current_rows(ready, monkeypatch, analyzed):
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda: ready)
     assert insights_service.saved_metrics(ACCOUNT) is None
-    projection = ready.pipeline.project_account(ACCOUNT).artifact.projection
-    calls = [analyzer.calls for analyzer in ready.analyzers]
+    projection = check_summary(ready).projection
+    assert len(analyzed) == 9
     expected = projection.model_dump(mode="json", include={
         "source_revision", "creator_metrics", "conversation_metrics",
     })
+    expected["conversation_metrics"].sort(key=lambda m: m["conversation_ref"])
     assert insights_service.saved_metrics(ACCOUNT) == expected
     assert expected["creator_metrics"]["message_count"] == 9
-    assert not insights_service.saved_metrics("other-creator")
-    with monkeypatch.context() as scoped:
-        scoped.setattr(ready.pipeline, "_retention_clock", lambda: NOW + timedelta(days=91))
-        assert insights_service.saved_metrics(ACCOUNT) is None
+    assert insights_service.saved_metrics("other-creator") is None
+    ready.clock.now += timedelta(days=91)
+    assert insights_service.saved_metrics(ACCOUNT) is None
+    ready.clock.now = NOW
     with ready.repositories.database.transaction() as db:
         db.execute("DELETE FROM account_messages WHERE message_id='m-0-0'")
         advance(db)
     assert insights_service.saved_metrics(ACCOUNT) is None
-    assert [analyzer.calls for analyzer in ready.analyzers] == calls
+    ready.follow()
+    assert insights_service.saved_metrics(ACCOUNT)["creator_metrics"]["message_count"] == 8
+    assert len(analyzed) == 9
 
 
-def test_append_recomputes_one_conversation_and_preserves_independent_enrichment(ready):
-    first = ready.pipeline.project_account(ACCOUNT)
-    assert ready.source.loaded == ['chat-0', 'chat-1', 'chat-2']
-    cold_equal(ready, first.artifact)
-    ready.source.loaded.clear()
+def test_append_analyzes_only_the_new_message(ready, analyzed):
+    check_summary(ready)
+    assert len(analyzed) == 9
+    analyzed.clear()
     with ready.repositories.database.transaction() as db:
         insert_message(db, 'chat-1', 'new', NOW-timedelta(hours=1), 4)
         advance(db)
-    result = ready.pipeline.project_account(ACCOUNT)
-    assert ready.source.loaded == ['chat-1']
-    assert [a.calls for a in ready.analyzers] == [10, 10, 10]
-    assert ready.source.full_reads == 0
-    cold_equal(ready, result.artifact)
+    check_summary(ready)
+    assert analyzed == [(ACCOUNT, 'new')]
 
 
-def test_revision_only_rebuild_copies_all_parts_without_source_body_loads(ready):
-    ready.pipeline.project_account(ACCOUNT)
-    ready.source.loaded.clear()
+@pytest.mark.parametrize("coverage", [False, True])
+def test_revision_and_coverage_only_changes_reuse_message_enrichment(ready, analyzed, coverage):
+    from tests.analytics_coverage_fixture import seed_coverage
+
+    previous = check_summary(ready).projection.source_revision
+    analyzed.clear()
     with ready.repositories.database.transaction() as db:
+        if coverage:
+            seed_coverage(db, ACCOUNT, ("chat-0", "chat-1", "chat-2"), NOW)
         advance(db)
-    result = ready.pipeline.project_account(ACCOUNT)
-    assert ready.source.loaded == []
-    assert [a.calls for a in ready.analyzers] == [9, 9, 9]
-    cold_equal(ready, result.artifact)
+    assert check_summary(ready).projection.source_revision == previous + 1
+    assert not analyzed
     with ready.repositories.database.transaction() as db:
         db.execute("UPDATE account_messages SET text='synthetic changed price' WHERE message_id='m-1-1'")
         advance(db)
-    ready.pipeline.project_account(ACCOUNT)
-    assert [a.calls for a in ready.analyzers] == [10, 10, 10]
+    check_summary(ready)
+    assert analyzed == [(ACCOUNT, 'm-1-1')]
 
 
-def test_coverage_only_changes_reuse_message_enrichment(ready):
-    from tests.analytics_coverage_fixture import seed_coverage
-
-    ready.pipeline.project_account(ACCOUNT)
-    with ready.repositories.database.transaction() as db:
-        seed_coverage(db, ACCOUNT, ("chat-0", "chat-1", "chat-2"), NOW)
-        advance(db)
-    result = ready.pipeline.project_account(ACCOUNT)
-    assert [analyzer.calls for analyzer in ready.analyzers] == [9, 9, 9]
-    assert ready.source.full_reads == 0
-    cold_equal(ready, result.artifact)
-
-
-@pytest.mark.parametrize('change', ['edit', 'late', 'direction', 'participant', 'delete', 'conversation', 'same_revision'])
+@pytest.mark.parametrize('change', ['edit', 'late', 'direction', 'participant', 'delete', 'conversation', 'implicit_revision'])
 def test_changed_and_deleted_sources_converge(ready, change):
-    ready.pipeline.project_account(ACCOUNT)
-    ready.source.loaded.clear()
+    previous = check_summary(ready).projection.source_revision
     with ready.repositories.database.transaction() as db:
-        if change in {'edit', 'same_revision'}:
+        if change in {'edit', 'implicit_revision'}:
             db.execute("UPDATE account_messages SET text='synthetic support issue' WHERE message_id='m-1-1'")
         elif change == 'late':
             insert_message(db, 'chat-1', 'late', NOW-timedelta(days=9), 4)
@@ -120,59 +118,20 @@ def test_changed_and_deleted_sources_converge(ready, change):
         else:
             db.execute("DELETE FROM account_messages WHERE chat_id='chat-1'")
             db.execute("DELETE FROM account_chats WHERE chat_id='chat-1'")
-        if change != 'same_revision':
+        if change != 'implicit_revision':
             advance(db)
-    result = ready.pipeline.project_account(ACCOUNT)
-    assert ready.source.loaded == ([] if change == 'conversation' else ['chat-1'])
-    assert ready.source.full_reads == 0
-    cold_equal(ready, result.artifact)
+    with pytest.raises(MessageAnalysisUnavailable, match="behind"), ready.rows.snapshot(ACCOUNT):
+        pytest.fail("served older rows")
+    result = check_summary(ready)
+    assert result.projection.source_revision == previous + 1
     if change == 'conversation':
-        links = [e for e in result.artifact.edges if e.properties.get('scope') == 'conversation']
-        assert len(links) == 1
-        assert len(result.artifact.projection.conversation_metrics) == 2
+        assert len(result.projection.conversation_metrics) == 2
 
 
-def test_late_source_change_invalidates_catalog_instead_of_mixing_versions(ready):
-    catalog = ready.source.analytics_snapshot(ACCOUNT)
-    with ready.repositories.database.transaction() as db:
-        db.execute("UPDATE account_messages SET text='synthetic replacement' WHERE chat_id='chat-1'")
-    with pytest.raises(CanonicalRevisionChanged):
-        catalog.conversation('chat-1')
-
-
-def test_stale_candidate_cannot_publish_or_supply_parts(ready):
-    ready.pipeline.project_account(ACCOUNT)
-    with ready.repositories.database.transaction() as db:
-        insert_message(db, 'chat-1', 'new', NOW-timedelta(hours=1), 4)
-        advance(db)
-    candidate = ready.pipeline.build_candidate(ACCOUNT)
-    with ready.repositories.database.transaction() as db:
-        db.execute("DELETE FROM account_messages WHERE message_id='new'")
-        advance(db)
-    with pytest.raises(CanonicalRevisionChanged):
-        ready.pipeline.publish_candidate(candidate)
-    ready.pipeline.discard_candidate(candidate)
-    result = ready.pipeline.project_account(ACCOUNT)
-    cold_equal(ready, result.artifact)
-
-
-def test_expiry_without_new_ingestion_rebuilds_only_permitted_sources(ready):
-    with ready.repositories.database.transaction() as db:
-        db.execute("UPDATE account_messages SET sent_at=? WHERE message_id='m-0-0'",
-                   ((NOW-timedelta(days=89)).isoformat(),))
-    ready.pipeline.project_account(ACCOUNT)
-    ready.clock.now += timedelta(days=2)
-    result = ready.pipeline.project_account(ACCOUNT)
-    assert len(result.artifact.projection.message_enrichments) == 8
-    cold_equal(ready, result.artifact)
-
-
-
-
-
-
-def test_identical_native_ids_and_text_do_not_cross_account_cache_boundaries(ready):
-    ready.pipeline.project_account(ACCOUNT)
+def test_identical_native_ids_and_text_do_not_cross_account_cache_boundaries(ready, analyzed):
+    ready.follow()
+    assert len(analyzed) == 9
+    analyzed.clear()
     other = 'synthetic-separate-owner'
     with ready.repositories.database.transaction() as db:
         for table in ('account_heads', 'account_chats', 'account_messages'):
@@ -180,43 +139,36 @@ def test_identical_native_ids_and_text_do_not_cross_account_cache_boundaries(rea
             selected = ','.join('?' if name == 'creator_account_id' else '"'+name+'"' for name in columns)
             db.execute(f'INSERT INTO {table} SELECT {selected} FROM {table} WHERE creator_account_id=?',
                        (other, ACCOUNT))
-    ready.source.loaded.clear()
-    result = ready.pipeline.project_account(other)
-    assert ready.source.loaded == ['chat-0', 'chat-1', 'chat-2']
-    assert [a.calls for a in ready.analyzers] == [18, 18, 18]
-    from app.analytics.opaque_refs import account_ref
-    assert all(n.account_ref == account_ref(other) for n in result.artifact.nodes)
+    ready.follow()
+    assert sorted(analyzed) == [(other, f'm-{chat}-{message}') for chat in range(3) for message in range(3)]
+    with ready.rows.snapshot(ACCOUNT) as (first, _), ready.rows.snapshot(other) as (second, _):
+        assert second.account_ref == account_ref(other)
+        assert first.creator_metrics.message_count == second.creator_metrics.message_count == 9
+        assert {m.conversation_ref for m in first.conversation_metrics}.isdisjoint(
+            m.conversation_ref for m in second.conversation_metrics
+        )
 
 
-def test_source_cancellation_closes_its_read_connection(ready):
-    from app.analytics.errors import ProjectionBuildCancelled
-    from app.persistence.database import LocalSQLite
-    with pytest.raises(ProjectionBuildCancelled):
-        ready.source.analytics_snapshot(ACCOUNT, cancellation_check=lambda: True)
-    assert LocalSQLite.open_connection_count(ready.repositories.database.path) == 0
-    assert ready.pipeline.project_account(ACCOUNT).changed
+def test_change_during_analysis_is_followed_before_rows_can_answer(ready, monkeypatch):
+    from app.analytics.message_analysis.follow import MessageAnalysisWorker
 
-
-def test_build_retries_a_source_change_before_staging(ready, monkeypatch):
-    ready.pipeline.project_account(ACCOUNT)
+    ready.follow()
     with ready.repositories.database.transaction() as db:
         db.execute("UPDATE account_messages SET text='synthetic first edit' WHERE message_id='m-1-1'")
         advance(db)
-    original = ready.source.conversation_read_model
-    changed = False
-    def concurrent_edit(account, conversation, **kwargs):
-        nonlocal changed
-        value = original(account, conversation, **kwargs)
-        if not changed:
-            changed = True
-            with ready.repositories.database.transaction() as db:
-                db.execute("UPDATE account_messages SET text='synthetic second edit' WHERE message_id='m-1-1'")
-                advance(db)
-        return value
-    monkeypatch.setattr(ready.source, 'conversation_read_model', concurrent_edit)
-    result = ready.pipeline.project_account(ACCOUNT)
-    assert result.attempts == 2 and result.artifact.projection.source_revision == 3
-    cold_equal(ready, result.artifact)
+    write = MessageAnalysisWorker._write
+
+    def concurrent_edit(worker, group):
+        with ready.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET text='synthetic second edit' WHERE message_id='m-1-1'")
+            advance(db)
+        write(worker, group)
+        with pytest.raises(MessageAnalysisUnavailable, match="behind"), ready.rows.snapshot(ACCOUNT):
+            pytest.fail("served an intermediate edit")
+        monkeypatch.setattr(MessageAnalysisWorker, "_write", write)
+
+    monkeypatch.setattr(MessageAnalysisWorker, "_write", concurrent_edit)
+    assert check_summary(ready).projection.source_revision == 3
 
 
 @pytest.mark.parametrize('in_transaction', [False, True])

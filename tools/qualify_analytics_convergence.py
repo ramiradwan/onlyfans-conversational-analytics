@@ -123,8 +123,8 @@ def collect() -> dict[str, Any]:
                 "through HistoryRepository"
             ),
             "derived_stores": (
-                "fresh in-process InMemoryAnalyticsProjectionStore and "
-                "InMemoryGraphRepository for each incremental or clean pipeline"
+                "temporary file-backed SQLCipher ProjectionsDatabase for incremental message "
+                "analysis and each clean comparison, with independent in-memory graph exports"
             ),
         },
         "runtime": general_document["runtime"],
@@ -156,7 +156,7 @@ def collect() -> dict[str, Any]:
         "limitations": [
             "Local timing is not hosted-runner p95 evidence.",
             "Temporary canonical SQLCipher files do not qualify shipped fixed-runtime persistence.",
-            "Fresh in-memory derived stores do not qualify persistent projection/graph restart behavior.",
+            "The harness reopens temporary stores and does not qualify installed recovery or backup.",
             "No live creator data, external enrichment, or production traffic trace was used.",
         ],
     }

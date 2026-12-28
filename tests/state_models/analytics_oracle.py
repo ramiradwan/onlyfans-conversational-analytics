@@ -1255,50 +1255,6 @@ def assert_incremental_rebuild_convergence(
             )
 
 
-def assert_active_publication_witness(
-    *,
-    active_projection: Any | None,
-    active_nodes: list[Any],
-    active_edges: list[Any],
-    active_graph_revision: int | None,
-    context: ReproducibilityContext,
-    expected_semantics: dict[str, Any],
-) -> None:
-    """Require live active material and its witness to match canonical head."""
-
-    if active_projection is None:
-        raise AnalyticsOracleMismatch("active publication is absent")
-    expected = {
-        "source_revision": context.canonical_view_revision,
-        "canonical_content_digest": context.canonical_content_digest,
-        "pipeline_revision": context.pipeline_revision,
-        "pipeline_config_digest": context.pipeline_config_digest,
-        "graph_digest": expected_semantics["semantic_projection"]["graph_digest"],
-    }
-    observed = {
-        "source_revision": active_projection.source_revision,
-        "canonical_content_digest": active_projection.canonical_content_digest,
-        "pipeline_revision": active_projection.pipeline_revision,
-        "pipeline_config_digest": active_projection.pipeline_config_digest,
-        "graph_digest": active_projection.graph_digest,
-    }
-    if observed != expected or active_graph_revision != context.canonical_view_revision:
-        raise AnalyticsOracleMismatch(
-            "active publication witness mismatch: "
-            f"expected={expected!r}, observed={observed!r}, "
-            f"active_graph_revision={active_graph_revision!r}"
-        )
-    # Materialize content to detect stale projections with current metadata.
-    assert_artifact_matches_canonical_semantics(
-        RebuildArtifact(
-            projection=active_projection,
-            nodes=active_nodes,
-            edges=active_edges,
-        ),
-        expected_semantics,
-    )
-
-
 def _graph_node_ref(account_ref: str, kind: str, identity_ref: str) -> str:
     """Independent graph-node identity calculation for deletion absence checks."""
 

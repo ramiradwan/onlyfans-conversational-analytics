@@ -205,7 +205,7 @@ async def test_selection_after_account_erasure_never_reuses_the_erased_epoch(rea
     assert findings.state(neighbor) == neighbor_state
 
     await drain(service, operation)
-    with fixture.stores.database.read() as db:
+    with fixture.stores.projections.database.read() as db:
         assert db.execute('SELECT 1 FROM nlp_accounts WHERE account_ref=?', (ref,)).fetchone() is None
         assert db.execute('SELECT selection_epoch FROM nlp_epoch_ledger WHERE account_ref=?',
                           (ref,)).fetchone()[0] == erased
@@ -221,10 +221,10 @@ async def test_selection_after_account_erasure_never_reuses_the_erased_epoch(rea
 def test_unreadable_queue_profile_cannot_change_report_authority(ready):
     ref = account_ref(ACCOUNT)
     with pytest.raises(Exception, match='NOT NULL'):
-        with ready.fixture.stores.database.transaction() as db:
+        with ready.fixture.stores.projections.database.transaction() as db:
             db.execute('UPDATE nlp_accounts SET profile_json=NULL WHERE account_ref=?', (ref,))
     before = ready.resources.findings(ready.policy, ready.request)
-    with ready.fixture.stores.database.transaction() as db:
+    with ready.fixture.stores.projections.database.transaction() as db:
         db.execute("UPDATE nlp_accounts SET profile_json='{}' WHERE account_ref=?", (ref,))
     assert ready.resources.findings(ready.policy, ready.request) == before
     retract(ready, 'removed')

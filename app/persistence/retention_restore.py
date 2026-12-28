@@ -1,39 +1,26 @@
 """Barrier-aware restore for authoritative canonical and disposable analytics persistence."""
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from app.analytics.opaque_refs import (
-    account_ref as analytics_account_ref,
-    message_ref as analytics_message_ref,
-)
-from app.analytics.projection_store import CLEAR_PIPELINE_REVISION
-from app.analytics.source_tokens import publication_cut
-from app.analytics.validation_receipt import content_stamp
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
-from app.analytics.retention_store import BOUNDED_PIPELINE_PREFIX, generation_retention
-from app.models.analytics import AnalyticsProjection
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.backup import (
     BackupManifest,
     SQLiteBackupError,
-    _canonical_high_water,
     _destination_database,
     _discard_projection_file_unlocked,
     _exclusive_targets,
     _identity_preflight,
     _key_path,
     _manifest_path,
-    _paired_witnesses_match,
+    _analysis_pair_matches,
     _path_identity,
     _publish_staged_file,
     _replace_canonical_history,
     _stage_verified_file_unlocked,
-    _witnesses,
     verify_backup,
 )
 from app.persistence.deletion_scope import covered
@@ -254,8 +241,12 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
                 )
             ),
         )
-        if decision.rowcount and row["scope_kind"] == "account":
-            retire_restored_account(connection, row["creator_account_id"])
+        if decision.rowcount:
+            # Even a more recent barrier without a matching message invalidates
+            # old findings and queued work from the staged copy.
+            removed = True
+            if row["scope_kind"] == "account":
+                retire_restored_account(connection, row["creator_account_id"])
     # A newer message can have a parent with older list metadata.
     # Match the UTC ISO format of indexed import starts. Convert only the
     # cutoff so a participant mark can skip every newer import by that sender.
@@ -270,13 +261,15 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
         for lifecycle in ("m.lifecycle_origin='ordinary'",
                           "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at IS NULL",
                           "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at<=restore_import_bound(b.deleted_at)"):
-            connection.execute(f"""DELETE FROM account_messages WHERE rowid IN (
+            deleted = connection.execute(f"""DELETE FROM account_messages WHERE rowid IN (
                 SELECT m.rowid FROM {source} b CROSS JOIN account_messages m
                 WHERE m.creator_account_id=b.creator_account_id AND {match} AND {lifecycle}
                   AND {covered("m", message=True)})""")
-    connection.execute(f"""DELETE FROM account_chats AS c WHERE {covered('c', message=False)}
+            removed |= deleted.rowcount > 0
+    deleted = connection.execute(f"""DELETE FROM account_chats AS c WHERE {covered('c', message=False)}
         AND NOT EXISTS (SELECT 1 FROM account_messages m
                         WHERE m.creator_account_id=c.creator_account_id AND m.chat_id=c.chat_id)""")
+    removed |= deleted.rowcount > 0
     from app.persistence.history import HistoryRepository
 
     changed_accounts = set()
@@ -302,141 +295,58 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
     return removed or bool(changed_accounts)
 
 
-def _reconciled_canonical_manifest(
-    connection: sqlite3.Connection,
-    source: BackupManifest,
-) -> BackupManifest:
-    return BackupManifest(
-        "canonical",
-        source.schema_version,
-        _canonical_high_water(connection),
-        _witnesses(connection),
-        source.created_at,
-        source.file_sha256,
-    )
+def _findings_match(canonical, projection, pair, *, now: datetime):
+    """Check each retained owner even if the follower has never run."""
+    from app.analytics.nlp_findings_store import encoded
+    from app.analytics.nlp_report_upgrade import verified_choice
+    from app.analytics.opaque_refs import account_ref
 
-
-def _projection_retention_is_current(
-    canonical: sqlite3.Connection,
-    projection: sqlite3.Connection,
-    *,
-    identities,
-    now: datetime,
-) -> bool:
-    if any(expired for _, expired, _ in generation_retention(projection, now, detached_restore=True)):
+    if projection.execute(
+        "SELECT 1 FROM nlp_report_sources WHERE valid_until<=? LIMIT 1", (now.timestamp(),)
+    ).fetchone():
         return False
-    cutoff = _utc(now) - timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
-    accounts = {
-        analytics_account_ref(str(row["creator_account_id"])): str(row["creator_account_id"])
-        for row in canonical.execute(
-            "SELECT creator_account_id FROM account_heads ORDER BY creator_account_id"
-        )
-    }
-    canonical_messages = {
-        (
-            str(row["creator_account_id"]),
-            analytics_message_ref(str(row["creator_account_id"]), str(row["chat_id"]), str(row["message_id"])),
-        )
-        for row in canonical.execute(
-            """
-            SELECT creator_account_id,chat_id,message_id
-            FROM account_messages WHERE is_deleted=0
-            """
-        )
-    }
-    for row in projection.execute(
-        """
-        SELECT g.generation_id,g.creator_account_id,g.pipeline_revision,g.canonical_high_water_json
-        FROM projection_generations g
-        JOIN analytics_projections p
-          ON p.generation_id=g.generation_id
-         AND p.creator_account_id=g.creator_account_id
-        WHERE g.status='active'
-        """
+    unbound = {row[0] for row in projection.execute("SELECT account_ref FROM nlp_accounts")}
+    heads = {account_ref(account): revision for account, revision in canonical.execute(
+        "SELECT creator_account_id, canonical_revision FROM account_heads"
+    )}
+    for account, store, incarnation, revision in projection.execute(
+        "SELECT account_ref,canonical_store_id,pair_incarnation,source_revision FROM nlp_report_state"
     ):
-        account = accounts.get(str(row["creator_account_id"]))
-        if account is None:
+        if (store, incarnation) != pair[:2] or heads.get(account) != revision:
             return False
-        from app.analytics.sqlite_projection_store import recompute_generation
+        unbound.discard(account)
 
+    identity = encoded(pair).decode()
+    for account, source, store, projection_id, revision in projection.execute(
+        "SELECT q.account_ref,q.canonical_pair,q.store_id,s.store_id,q.source_revision "
+        "FROM nlp_queue_positions q CROSS JOIN projection_store_identity s WHERE s.singleton=1"
+    ):
+        if source != identity or store != projection_id or revision > heads.get(account, -1):
+            return False
+        unbound.discard(account)
+
+    # A future version or conflicting receipt would permanently block reconciliation.
+    mirrors = {row["account_ref"]: row for row in projection.execute(
+        "SELECT r.*,a.mode,a.profile_json FROM nlp_enrollment_reconciliation r "
+        "LEFT JOIN nlp_accounts a USING(account_ref)"
+    )}
+    if not mirrors:
+        return not unbound
+    for current in canonical.execute(
+        "SELECT * FROM text_analysis_account_current "
+        "WHERE ? IS NULL OR installation_id=?", (pair.installation, pair.installation)
+    ):
+        account = account_ref(current["creator_account_id"])
+        mirror = mirrors.get(account)
+        if mirror is None or mirror["canonical_store_id"] != pair.store_id:
+            continue
         try:
-            values = recompute_generation(
-                projection, str(row["generation_id"]),
-                materialize_projection=True,
-            )
-        except Exception:
-            return False
-        document = values["projection"]
-        if document.pipeline_revision != row["pipeline_revision"]:
-            return False
-        if document.pipeline_revision == CLEAR_PIPELINE_REVISION:
-            if document.message_enrichments:
-                return False
+            verified_choice(canonical, current, mirror)
+        except (TypeError, KeyError, ValueError):
             continue
-        if not document.pipeline_revision.startswith(BOUNDED_PIPELINE_PREFIX):
-            return False
-        from app.analytics.query_facts import selection_matches
-        watermark = json.loads(row["canonical_high_water_json"])
-        if watermark.get("source_rows") == 1:
-            if not selection_matches(canonical, projection, account, row):
-                return False
-        elif watermark.get("content_digest") != identities[account]["content_digest"]:
-            return False
-        elif watermark.get("cut"):
-            from app.analytics.query_canonical import removals_match
-
-            if not removals_match(canonical, account, watermark):
-                return False
-        for item in document.message_enrichments:
-            if _utc(item.sent_at) <= cutoff or (account, item.message_ref) not in canonical_messages:
-                return False
-    return True
-
-
-def _restore_publication_cuts(canonical, projection, original_cuts) -> bool:
-    """Bind only verified active publications to the restored history."""
-    updates = []
-    for generation, partition, raw in projection.execute(
-        "SELECT generation_id, creator_account_id, canonical_high_water_json "
-        "FROM projection_generations WHERE status='active'"
-    ):
-        watermark = json.loads(raw)
-        if "cut" not in watermark:
-            continue
-        account, original = original_cuts[partition]
-        current = publication_cut(canonical, account)
-        if (original is None or watermark["cut"] != list(original) or current is None
-                or original[1] != current[1] or original[3:] != current[3:]):
-            return False
-        updates.append((current[0], current[2], generation))
-    if not updates:
-        return True
-
-    # Only the detached copy can change these two fields. Verify the complete
-    # trigger catalog before and after the change in one transaction.
-    projection.execute("PRAGMA foreign_keys=ON")
-    projection.execute("BEGIN IMMEDIATE")
-    try:
-        if content_stamp(projection) is None:
-            return False
-        guard = projection.execute(
-            "SELECT sql FROM sqlite_master WHERE type='trigger' "
-            "AND name='projection_generation_identity_immutable'"
-        ).fetchone()[0]
-        projection.execute("DROP TRIGGER projection_generation_identity_immutable")
-        projection.executemany(
-            "UPDATE projection_generations SET canonical_high_water_json="
-            "json_set(canonical_high_water_json, '$.cut[0]', ?, '$.cut[2]', ?) "
-            "WHERE generation_id=? AND status='active'", updates,
-        )
-        projection.execute(guard)
-        if content_stamp(projection) is None:
-            return False
-        projection.commit()
-        return True
-    finally:
-        if projection.in_transaction:
-            projection.rollback()
+        del mirrors[account]
+        unbound.discard(account)
+    return not mirrors and not unbound
 
 
 def _queue_projection_reseed(connection: sqlite3.Connection, *, now: datetime) -> None:
@@ -556,12 +466,16 @@ def restore_backup_pair_with_deletion_barriers(
             try:
                 staged_canonical.execute("PRAGMA foreign_keys=ON")
                 staged_canonical.execute("BEGIN IMMEDIATE")
-                original_cuts = {}
                 if projection_manifest is not None:
-                    for account in canonical_manifest.high_water["account_identities"]:
-                        original_cuts[analytics_account_ref(account)] = (
-                            account, publication_cut(staged_canonical, account),
-                        )
+                    from app.analytics.nlp_report_maintenance import ReportMaintenance, ReportMaintenanceRefused
+
+                    # Remember the backup's identity before the restore forks it.
+                    try:
+                        source_pair = ReportMaintenance._pair(staged_canonical)
+                    except ReportMaintenanceRefused:
+                        source_pair = None
+                    if source_pair is None or not _analysis_pair_matches(staged_canonical, projection_manifest):
+                        projection_manifest = None
                     _replace_canonical_history(staged_canonical)
                 retired = _merge_authority(staged_canonical, authority)
                 _queue_projection_reseed(staged_canonical, now=current_time)
@@ -576,16 +490,12 @@ def restore_backup_pair_with_deletion_barriers(
                         "restore_barrier_reconciliation_integrity_failed"
                     )
                 staged_canonical.commit()
-                reconciled_manifest = _reconciled_canonical_manifest(
-                    staged_canonical, canonical_manifest
-                )
                 compatible = (
                     not retired
                     and projection_manifest is not None
                     and projection_source is not None
                     and projection_target is not None
                     and projection_temporary is not None
-                    and _paired_witnesses_match(reconciled_manifest, projection_manifest, staged_canonical)
                 )
                 if compatible:
                     try:
@@ -599,14 +509,7 @@ def restore_backup_pair_with_deletion_barriers(
                             projection_temporary
                         )
                         try:
-                            compatible = _projection_retention_is_current(
-                                staged_canonical,
-                                staged_projection,
-                                identities=reconciled_manifest.high_water["account_identities"],
-                                now=current_time,
-                            ) and _restore_publication_cuts(
-                                staged_canonical, staged_projection, original_cuts,
-                            )
+                            compatible = _findings_match(staged_canonical, staged_projection, source_pair, now=current_time)
                         finally:
                             staged_projection.close()
                     except SQLiteBackupError:

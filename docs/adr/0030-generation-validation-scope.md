@@ -1,6 +1,6 @@
 # ADR 0030: Separate generation validation from whole-file integrity checks
 
-- Status: accepted
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 - Amended: 2026-12-14 (scope of report reads).
 - Amended: 2026-12-22 (when the startup file check runs and what it verifies).
 

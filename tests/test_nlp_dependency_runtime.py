@@ -20,7 +20,7 @@ class Projections:
 
     @staticmethod
     def new_store(name):
-        return SimpleNamespace(database=object(), graph=SimpleNamespace(read=lambda: name))
+        return SimpleNamespace(name=name)
 
     @contextmanager
     def lifecycle_store(self, *, connections=None):
@@ -99,7 +99,8 @@ def test_one_service_registration_and_callback_order():
 def test_store_replacement_waits_for_drain_and_invalidates_old_leases():
     owner, projections, events, services = setup_owner()
     previous = owner.bind()
-    assert previous.projections.graph.read() == 'first'
+    with previous.findings.database.lease() as database:
+        assert database.name == 'first'
     services[0].drained = False
     projections.store = projections.new_store('second')
     detached = []
@@ -108,11 +109,13 @@ def test_store_replacement_waits_for_drain_and_invalidates_old_leases():
     assert owner.binding is previous
     assert nlp_dependencies.dependency_service() is services[0]
     with pytest.raises(ProjectionStorageUnavailable):
-        previous.projections.graph.read()
+        with previous.findings.database.lease():
+            pytest.fail('obsolete lease admitted')
     services[0].drained = True
     current = owner.bind(before_clear=lambda: detached.append(True))
     assert detached == [True] and len(services) == 2
-    assert current.projections.graph.read() == 'second'
+    with current.findings.database.lease() as database:
+        assert database.name == 'second'
     assert nlp_dependencies.dependency_service() is services[1]
     assert owner.close()
 
@@ -203,7 +206,7 @@ async def test_findings_shutdown_clears_failed_factory_binding_without_service()
         raise RuntimeError('factory failed')
 
     configuration = FindingsConfiguration(dependencies=failing, authorize=lambda account: None)
-    runtime = FindingsRuntime(source, SimpleNamespace(projections=projections), configuration, lambda account: None)
+    runtime = FindingsRuntime(source, projections, configuration, lambda account: None)
     with pytest.raises(RuntimeError, match='factory failed'):
         runtime._bind()
     assert runtime._store is projections.store and runtime._service is None
@@ -258,7 +261,7 @@ def test_bound_database_has_every_attribute_its_callers_use():
     from pathlib import Path
     from app.analytics.nlp_dependency_runtime import _BoundDatabase
 
-    # Receivers that hold a findings store or a bound projection owner, and the findings store's own methods.
+    # Receivers that hold a findings store and the store's own methods.
     used = set()
     for path in sorted((Path(__file__).resolve().parents[1] / 'app').rglob('*.py')):
         tree = ast.parse(path.read_bytes(), filename=str(path))
@@ -270,7 +273,7 @@ def test_bound_database_has_every_attribute_its_callers_use():
                 continue
             receiver = node.value.value
             name = getattr(receiver, 'id', None) or getattr(receiver, 'attr', None)
-            if name in ('findings', 'projections') or (name == 'self' and id(node) in own):
+            if name == 'findings' or (name == 'self' and id(node) in own):
                 used.add(node.attr)
     assert {'read', 'read_snapshot', 'transaction'} <= used
     assert sorted(name for name in used if not hasattr(_BoundDatabase, name)) == []
@@ -280,13 +283,13 @@ def test_bound_database_has_every_attribute_its_callers_use():
 def lazy_projection_binding(tmp_path):
     """A real lazy projection store and a bound database over its current store."""
     from app.analytics.nlp_dependency_runtime import _BoundDatabase
+    from app.analytics.factory import create_contribution_reader
     from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
     from app.persistence.factory import create_canonical_repositories
 
     repositories = create_canonical_repositories('sqlite', canonical_path=tmp_path / 'canonical.sqlite3')
     owner = LazySQLiteAnalyticsProjectionStore(tmp_path / 'analytics.sqlite3',
-                                               activation=repositories.projection_activation,
-                                               canonical_identity_reader=lambda _account: None,
+                                               contributions=create_contribution_reader(repositories.database),
                                                retry_backoff_seconds=0)
     try:
         owner.ensure_ready()
@@ -315,7 +318,7 @@ def store_lock_is_free(owner):
 
 def test_bound_snapshot_opens_its_connection_under_the_store_lock(tmp_path, monkeypatch):
     with lazy_projection_binding(tmp_path) as (owner, store, database):
-        observed, original = [], store.database.read_snapshot
+        observed, original = [], store.read_snapshot
 
         @contextmanager
         def snapshot():
@@ -324,7 +327,7 @@ def test_bound_snapshot_opens_its_connection_under_the_store_lock(tmp_path, monk
                 observed.append(store_lock_is_free(owner))
                 yield connection
 
-        monkeypatch.setattr(store.database, 'read_snapshot', snapshot)
+        monkeypatch.setattr(store, 'read_snapshot', snapshot)
         with database.read_snapshot() as connection:
             observed.append(store_lock_is_free(owner))
             assert connection.execute('SELECT count(*) FROM sqlite_master').fetchone()[0]
@@ -338,13 +341,13 @@ def test_bound_snapshot_holds_off_a_quarantine_and_never_recreates_a_quarantined
     with lazy_projection_binding(tmp_path) as (owner, store, database):
         path = owner.path
         before = (path.stat().st_dev, path.stat().st_ino)
-        refused, workers, original = [], [], store.database.read_snapshot
+        refused, workers, original = [], [], store.read_snapshot
 
         def unavailable():
             raise SQLiteConfigurationError('fictional reopen failure')
 
         def recover():
-            owner._mark_failed(store, None, quarantine=True)
+            store.store_identity = ("replaced",)
             try:
                 owner.ensure_ready()
             except ProjectionStorageUnavailable:
@@ -362,7 +365,7 @@ def test_bound_snapshot_holds_off_a_quarantine_and_never_recreates_a_quarantined
 
         # A recovery that quarantines the store and then cannot reopen it leaves the store path empty.
         monkeypatch.setattr(owner, '_open_checked_store', unavailable)
-        monkeypatch.setattr(store.database, 'read_snapshot', snapshot)
+        monkeypatch.setattr(store, 'read_snapshot', snapshot)
         with pytest.raises(ProjectionStorageUnavailable):
             with database.read_snapshot():
                 workers[0].join(10)
@@ -410,7 +413,7 @@ async def test_retirement_callback_stop_prevents_replacement_factory():
         return service
 
     configuration = FindingsConfiguration(dependencies=factory, authorize=lambda account: None)
-    runtime = FindingsRuntime(source, SimpleNamespace(projections=projections), configuration, lambda account: None)
+    runtime = FindingsRuntime(source, projections, configuration, lambda account: None)
     runtime._dependencies.bind()
     projections.store = projections.new_store('replacement')
     runtime._clear_binding = runtime.begin_stop

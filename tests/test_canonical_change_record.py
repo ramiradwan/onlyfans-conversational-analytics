@@ -4,6 +4,7 @@ import ast
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import random
@@ -17,9 +18,8 @@ from app.analytics import canonical_source
 from app.analytics import query_canonical, source_tokens
 from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.opaque_refs import conversation_ref
-from app.analytics.query_canonical import CanonicalQuestionScope
 from app.analytics.query_contracts import QuestionPlan
-from app.analytics.query_facts import MESSAGE_INPUT
+from app.analytics.identity import model_content_identity
 from app.analytics.source_snapshot import scan_identity
 from app.persistence import retention_restore, sqlite_api, upgrade_lifecycle
 from app.persistence.backup import backup_canonical_database
@@ -32,6 +32,7 @@ from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
 from tests.activity_question_fixture import seed_activity_inbox
 from tests.analytics_coverage_fixture import seed_coverage
+from tests.question_scope import FullScanQuestionScope
 from tests.test_projection_v2 import chat, commit_message_delta, commit_seed, envelope, identity, raw_message, stage_snapshot
 
 
@@ -44,7 +45,6 @@ NOW = CLOCK.isoformat()
 
 # Render the SQL variants that expose the complete set of referenced columns.
 SQL_PARTS = {
-    "MESSAGE_INPUT": MESSAGE_INPUT,
     "read_columns": source_tokens._READ_HEAD_COLUMNS,
     "read_join": source_tokens._READ_HEAD_JOIN,
     **{name: getattr(canonical_source, name) for name in (
@@ -62,7 +62,7 @@ INBOX_SOURCE_METHODS = {
 }
 WORKFLOW_TABLES = {"projection_work", "projection_activation_intents", "analytics_source_tokens",
                    "canonical_change_epochs", "canonical_change_record", "canonical_revision_marks", "knowledge_store_identity",
-                   "authoritative_pair", "analytics_change_heads", "analytics_projection_witness_sequences"}
+                   "authoritative_pair", "analytics_change_heads"}
 
 
 def _render_query(argument, parts):
@@ -78,8 +78,11 @@ def _render_query(argument, parts):
     raise AssertionError(f"Unsupported query expression {ast.unparse(argument)}")
 
 
-def _queries(source, connection, *, inbox=False):
+def _queries(source, connection, *, inbox=False, progress=False):
     tree = ast.parse(source)
+    if progress:
+        # The independently read confirmation can change without a message revision.
+        tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name == "reading")]
     scopes = [tree] if not inbox else [
         node for cls in tree.body if isinstance(cls, ast.ClassDef)
         for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in INBOX_SOURCE_METHODS
@@ -119,7 +122,7 @@ def _queries(source, connection, *, inbox=False):
 def _inputs(connection, *, scratch_source=None):
     paths = (
         "app/analytics/source_snapshot.py", "app/analytics/source_coverage.py",
-        "app/analytics/graph_analysis_inputs.py", "app/analytics/query_facts.py",
+        "app/analytics/query_facts.py",
         "app/analytics/canonical_source.py", "app/analytics/source_tokens.py", "app/analytics/query_canonical.py",
         "app/analytics/query_reader.py", "app/analytics/query_reply_source.py", "app/persistence/history.py",
     )
@@ -141,7 +144,8 @@ def _inputs(connection, *, scratch_source=None):
             source = (ROOT / path).read_text(encoding="utf-8")
             if scratch_source is not None and path.endswith("/source_snapshot.py"):
                 source = scratch_source.read_text(encoding="utf-8")
-            for sql in _queries(source, connection, inbox=path.endswith("/history.py")):
+            for sql in _queries(source, connection, inbox=path.endswith("/history.py"),
+                                progress=path == "app/analytics/query_canonical.py"):
                 named = re.findall(r"[:@$]([A-Za-z_]\w*)", sql)
                 bindings = dict.fromkeys(named) if named else (None,) * sql.count("?")
                 connection.execute("EXPLAIN " + sql, bindings).fetchall()
@@ -155,6 +159,28 @@ def database(tmp_path):
     database = CanonicalSQLite(tmp_path / "canonical.sqlite3")
     MigrationRunner(database).run()
     return database
+
+
+def test_reading_progress_has_only_direct_evidence_inputs(database):
+    # The view expands g.*. Keep this query separate from the message replay inputs.
+    reads = {}
+
+    def authorize(action, table, column, _db, _source):
+        if action == sqlite_api.SQLITE_READ:
+            reads.setdefault(table, set()).add(column)
+        return 0
+
+    with database.read() as connection:
+        connection.set_authorizer(authorize)
+        try:
+            query_canonical.reading(connection, ACCOUNT)
+        finally:
+            connection.set_authorizer(None)
+    assert set(reads) == {"account_coverage_heads", "reading_progress", "coverage_generations",
+                          "coverage_members", "inbox_coverage_counts", "message_catchup"}
+    assert reads["message_catchup"] == {"creator_account_id", "confirmed_through"}
+    assert reads["reading_progress"] == {"creator_account_id", "generation_id", "closed_at",
+                                         "inventory_ended_at", "total", "complete"}
 
 
 def test_source_queries_have_change_triggers(database):
@@ -203,13 +229,25 @@ def _setup(database):
         _message(connection, "second", "old", at=(CLOCK - timedelta(days=91)).isoformat())
 
 
+def _conversation_digests(connection):
+    """Compare the streamed recovery digest with the complete export, then detect changed chats."""
+    source = canonical_source.HistoryAnalyticsSource(connection=connection)
+    account = source.account_read_model(ACCOUNT)
+    assert scan_identity(connection, ACCOUNT, account.view_revision) == model_content_identity(account)
+    return {
+        chat: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                        separators=(",", ":")).encode()).hexdigest()
+        for chat, value in account.conversations.items()
+    }
+
+
 def _hashes(database, *, evidence=False):
     with database.read_snapshot() as connection:
         position = _position(connection)
         revision = position[1]
         if revision is None:
             return position, {}
-        digests = scan_identity(connection, ACCOUNT, revision)[1]
+        digests = _conversation_digests(connection)
         if not evidence:
             return position, digests
         eligible = {chat: [] for chat in digests}
@@ -245,7 +283,7 @@ def _question_snapshot(database):
             return position, {}, {}
 
         def read_facts():
-            digests = scan_identity(connection, ACCOUNT, revision)[1]
+            digests = _conversation_digests(connection)
             activity = _activity(connection, digests)
             replies = _activity(connection, digests, kind="no_later_creator_reply.v1")
             return {key: (digest, activity.get(key), replies.get(key)) for key, digest in digests.items()}
@@ -514,13 +552,13 @@ def test_head_gap_requires_full_verification(database):
         _message(connection, "first", "one")
     with database.read_snapshot() as connection:
         before = _position(connection)
-        prior = scan_identity(connection, ACCOUNT, 10)[1]
+        prior = _conversation_digests(connection)
     with database.transaction() as connection:
         connection.execute("DELETE FROM account_heads")
         connection.execute("UPDATE account_chats SET display_name='edited'")
         _head(connection, 11)
     with database.read_snapshot() as connection:
-        assert prior != scan_identity(connection, ACCOUNT, 11)[1]
+        assert prior != _conversation_digests(connection)
         assert _restart(connection, before)[1] == 11
         assert not connection.execute("SELECT 1 FROM canonical_change_record").fetchone()
 
@@ -538,7 +576,7 @@ def test_reset_reingestion_requires_full_verification(database):
     delta(seed(), 1, "first")
     with database.read_snapshot() as connection:
         before = _position(connection)
-        prior = scan_identity(connection, ACCOUNT, 2)[1]
+        prior = _conversation_digests(connection)
     repo.history.reset()
     with database.read_snapshot() as connection:
         erased = _restart(connection, before)
@@ -553,7 +591,7 @@ def test_reset_reingestion_requires_full_verification(database):
         with database.read_snapshot() as connection:
             assert _stamps(connection, (reseed[0], seq)) == {("conversation", "second")}
     with database.read_snapshot() as connection:
-        assert prior["first"] != scan_identity(connection, ACCOUNT, 3)[1]["first"]
+        assert prior["first"] != _conversation_digests(connection)["first"]
         assert _restart(connection, before) == (reseed[0], 3)
 
 
@@ -605,7 +643,7 @@ def test_pre_upgrade_removal_requires_full_verification(legacy):
         MigrationRunner._apply(connection, catalog[29])
         database.version = 30
         assert contents() == prior
-        assert set(scan_identity(connection, ACCOUNT, 11)[1]) == {"second"}
+        assert set(_conversation_digests(connection)) == {"second"}
         position = _restart(connection, (None, 10))
         assert position[1] == 11
         assert not connection.execute("SELECT 1 FROM canonical_change_record").fetchone()
@@ -940,7 +978,7 @@ def _activity(connection, chats, *, kind="participant_activity_decline.v1"):
     question = SimpleNamespace(plan=plan, cutoff=CLOCK, selection_clipped_by_retention=False,
                                retention_cutoff_exclusive=historical_retention_cutoff(CLOCK))
     ids_by_ref = {conversation_ref(ACCOUNT, chat_id): chat_id for chat_id in chats}
-    scope = CanonicalQuestionScope(connection, ACCOUNT, budget)
+    scope = FullScanQuestionScope(connection, ACCOUNT, budget)
     return {ids_by_ref[row.conversation_ref]: row for row in scope.conversations(question, budget)}
 
 
@@ -1038,7 +1076,7 @@ def test_ordinary_write_exact_scopes(database, operation, expected):
     with database.read_snapshot() as connection:
         previous = _position(connection)
         before = _activity(connection, ("first", "second", "other"))
-        second_digest = scan_identity(connection, ACCOUNT, previous[1])[1]["second"]
+        second_digest = _conversation_digests(connection)["second"]
     retention = CreatorVaultRetention(database, clock=lambda: CLOCK)
     if operation == "retention":
         assert retention.enforce(ACCOUNT) == ["old"]
@@ -1065,7 +1103,7 @@ def test_ordinary_write_exact_scopes(database, operation, expected):
         assert _stamps(connection, previous) == expected
         if operation == "rename":
             assert _activity(connection, ("first", "second", "other"))["second"] == before["second"]
-            assert scan_identity(connection, ACCOUNT, _revision(connection))[1]["second"] == second_digest
+            assert _conversation_digests(connection)["second"] == second_digest
 
 
 def test_repeated_ingest_delete_leaves_no_stamp(database):
@@ -1237,7 +1275,7 @@ def test_canonical_maintenance_connection_options(database, tmp_path, monkeypatc
 def test_message_locations_follow_commit_revision_and_reset(database):
     _setup(database)
     with database.transaction() as db:
-        from app.analytics.query_canonical import capture_removals
+        from app.analytics.query_canonical import _removed_rows
         plans = []
 
         class Reader:
@@ -1245,7 +1283,7 @@ def test_message_locations_follow_commit_revision_and_reset(database):
                 plans.extend(row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args))
                 return db.execute(sql, args)
 
-        assert not capture_removals(Reader(), ACCOUNT)
+        assert not list(_removed_rows(Reader(), ACCOUNT, NOW, NOW, 1))
         assert any("account_messages_removed" in line for line in plans)
         original = dict(db.execute("SELECT message_id,rowid FROM account_messages"))
         revision = db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0]

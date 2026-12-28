@@ -12,7 +12,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -54,7 +53,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -105,7 +103,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -162,7 +159,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -213,7 +209,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -264,7 +259,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -321,7 +315,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -374,7 +367,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -427,7 +419,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -478,7 +469,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -531,7 +521,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "partial",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -573,7 +562,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "unknown",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -615,7 +603,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [
         "m1",
         "m1"
@@ -660,7 +647,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -696,7 +682,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "partial",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -753,7 +738,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -810,7 +794,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -867,7 +850,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -924,7 +906,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "partial",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -960,7 +941,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {
@@ -1017,7 +997,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [],
       "expected": {
@@ -1037,7 +1016,6 @@
       "now": "2026-09-18T12:00:00Z",
       "coverage": "complete",
       "source_revision": 4,
-      "projection_generation": 2,
       "replays": [],
       "messages": [
         {

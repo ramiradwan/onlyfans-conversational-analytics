@@ -177,19 +177,12 @@ describe('Question lifecycle', () => {
     await vi.advanceTimersByTimeAsync(15 * 60_000);
     expect(controller.getState().source).toBeNull(); expect(controller.getState().status).toBe('stale');
   });
-  it.each(['generation', 'row identity'])('rejects a changed %s on the next page', async (identity) => {
+  it('rejects a changed row identity on the next page', async () => {
     await setup({ answer: async (p) => {
       const value = answer(p, p.cursor ? 2 : 1);
       value.next_cursor = p.cursor ? null : 'synthetic-next';
       value.page.has_more = !p.cursor; value.page.total_matching_conversations = 2;
-      const snapshot = value.question.snapshot;
-      if (identity === 'row identity') {
-        const { account_ref, source_revision, source_message_count, retention_due_at } = snapshot;
-        value.question.snapshot = { account_ref, source_revision, source_message_count, retention_due_at,
-          source_snapshot_digest: `sha256:${(p.cursor ? '2' : '1').repeat(64)}` };
-      } else if (p.cursor && 'projection_generation' in snapshot) {
-        snapshot.projection_generation = 3;
-      }
+      value.question.snapshot.source_snapshot_digest = `sha256:${(p.cursor ? '2' : '1').repeat(64)}`;
       return value;
     } });
     await controller.actions.run(plan);

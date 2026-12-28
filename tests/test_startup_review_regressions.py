@@ -5,8 +5,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import sys
-from threading import Barrier, Event
-import time
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -18,11 +17,10 @@ import pytest
 from starlette.datastructures import State
 from starlette.requests import Request
 
-from app import bootstrap, main, startup_state
+from app import bootstrap, main
 from app.analytics import runtime
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
-from app.analytics.errors import ProjectionBackpressure, ProjectionCoordinatorClosed
 from app.analytics.scheduling import InProcessProjectionScheduler
 from app.api import activation, dependencies
 from app.api.endpoints import (
@@ -30,7 +28,7 @@ from app.api.endpoints import (
 )
 from app.bootstrap import StartupStore
 from app.core.readiness import look_again, startup_owner
-from app.persistence.database import LocalSQLite, SQLiteConfigurationError
+from app.persistence.database import LocalSQLite
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import StreamKey
@@ -44,43 +42,10 @@ from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
 pytestmark = [pytest.mark.asyncio, pytest.mark.ci_tier("integration")]
 
 
-class FixturePipeline:
-    def __init__(self):
-        self.source = SimpleNamespace(account_revisions=lambda: [("first", 1), ("other", 1)])
-        self.message_analysis = None
-
-    def set_projection_failure_callback(self, callback):
-        pass
-
-    def projection_storage_requires_recovery(self):
-        return False
-
-    def open_publication_epoch(self, *args, **kwargs):
-        return "fixture"
-
-    def fence_publication_epoch(self, *args):
-        pass
-
-    def revoke_publication_epoch(self, *args):
-        pass
-
-    def passive_projection_checkpoint(self):
-        pass
-
-    def close_projection_storage(self):
-        pass
-
-    def build_candidate(self, *args, **kwargs):
-        raise OSError("fixture")
-
-    def prepare_questions(self, *args, **kwargs):
-        return True
-
-
 @asynccontextmanager
 async def scheduler(monkeypatch):
-    pipeline = FixturePipeline()
-    scheduler = InProcessProjectionScheduler(pipeline, reconciliation_interval=0)
+    rows = SimpleNamespace(opened=True, projections=SimpleNamespace(close=lambda: None))
+    scheduler = InProcessProjectionScheduler(rows, reconciliation_interval=0)
     store = StartupStore("fixture")
     store.value = object()
     monkeypatch.setattr(main.app, "state", State(dict(
@@ -105,143 +70,6 @@ async def readiness(accounts=("first", "other", "empty")):
     ]
 
 
-@pytest.mark.parametrize("operation", ["discovery", "check", "rebuild", "recovery"])
-async def test_readiness_waits_for_work_on_another_account(monkeypatch, operation):
-    async with scheduler(monkeypatch) as owner:
-        if operation != "discovery":
-            await owner.reconcile_once()
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def hold_check(account, revision, **_):
-            if account == "other":
-                entered.set()
-                await release.wait()
-            return True
-
-        async def hold_rebuild(*args):
-            entered.set()
-            await release.wait()
-            await drain(*args)
-
-        drain = owner._drain_account
-        monkeypatch.setattr(owner, "_projection_is_current", hold_check)
-        if operation == "discovery":
-            await owner.start(defer_rebuild=True)
-            work = owner._reconciliation_task
-        elif operation == "check":
-            work = asyncio.create_task(owner.reconcile_once())
-        elif operation == "recovery":
-            await owner.request_recovery("other", 1)
-            work = owner._recovery_task
-        else:
-            monkeypatch.setattr(owner, "_drain_account", hold_rebuild)
-            await owner.schedule("other", 1, force=True)
-            work = asyncio.gather(*owner._workers)
-        try:
-            await asyncio.wait_for(entered.wait(), 5)
-            assert await readiness() == ["starting"] * 3
-        finally:
-            release.set()
-            await work
-        assert await readiness() == ["ready", "unavailable" if operation == "rebuild" else "ready", "ready"]
-
-
-async def test_one_finished_check_does_not_hide_an_overlapping_check(monkeypatch):
-    async with scheduler(monkeypatch) as owner:
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def check(account, revision):
-            if asyncio.current_task() is held:
-                entered.set()
-                await release.wait()
-            return True
-
-        monkeypatch.setattr(owner, "_projection_is_current", check)
-        held = asyncio.create_task(owner.reconcile_once())
-        try:
-            await asyncio.wait_for(entered.wait(), 5)
-            await owner.reconcile_once()
-            assert await readiness() == ["starting"] * 3
-        finally:
-            release.set()
-            await held
-
-
-async def test_verified_projection_clears_superseded_failure(monkeypatch):
-    async with scheduler(monkeypatch) as owner:
-        await owner.schedule("other", 1, force=True)
-        await asyncio.gather(*owner._workers)
-        assert await readiness() == ["ready", "unavailable", "ready"]
-        await owner.reconcile_once()
-        assert await readiness() == ["ready"] * 3
-
-
-async def test_older_verification_preserves_a_newer_rebuild_failure(monkeypatch):
-    async with scheduler(monkeypatch) as owner:
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def hold_check(account, revision):
-            if account == "other":
-                assert revision == 1
-                entered.set()
-                await release.wait()
-            return True
-
-        monkeypatch.setattr(owner, "_projection_is_current", hold_check)
-        check = asyncio.create_task(owner.reconcile_once())
-        try:
-            await asyncio.wait_for(entered.wait(), 5)
-            await owner.schedule("other", 2, force=True)
-            await asyncio.gather(*owner._workers)
-        finally:
-            release.set()
-            await check
-        assert await readiness() == ["ready", "unavailable", "ready"]
-
-
-async def test_storage_error_completes_recovery_with_failure_and_rescan_recovers(monkeypatch):
-    async def storage_failed():
-        await asyncio.sleep(0)
-        raise OSError("fixture")
-
-    async with scheduler(monkeypatch) as owner:
-        heard = []
-        with (startup_owner.listen(lambda: heard.append(owner.startup_readiness("other"))),
-              monkeypatch.context() as fault):
-            fault.setattr(owner, "_ensure_projection_storage", storage_failed)
-            await owner.request_recovery("other", 1)
-            await owner._recovery_task
-        assert heard == ["starting", "unavailable"]
-        assert not owner._recovery_requests
-        assert await readiness() == ["ready", "unavailable", "ready"]
-        await owner.reconcile_once()
-        assert await readiness() == ["ready"] * 3
-
-
-async def test_failed_discovery_exits_starting_and_can_be_rechecked(monkeypatch):
-    async with scheduler(monkeypatch) as owner:
-        def discovery_failed():
-            raise OSError("fixture")
-
-        with monkeypatch.context() as fault:
-            fault.setattr(owner.pipeline.source, "account_revisions", discovery_failed)
-            await owner.start(defer_rebuild=True)
-            await owner._reconciliation_task
-        assert await readiness() == ["unavailable"] * 3
-        await owner.reconcile_once()
-        assert await readiness() == ["ready"] * 3
-
-
-async def test_one_shot_recheck_retries_backpressure(monkeypatch):
-    async with scheduler(monkeypatch) as owner:
-        check = AsyncMock(side_effect=[ProjectionBackpressure(), True, True])
-        monkeypatch.setattr(owner, "_projection_is_current", check)
-        await owner.start(defer_rebuild=True)
-        await asyncio.wait_for(owner._reconciliation_task, 5)
-        assert check.await_count == 3
-        assert await readiness() == ["ready"] * 3
-
-
 async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monkeypatch):
     from app.analytics import nlp_preview_execution, runtime
     from app.analytics.nlp_runtime import FindingsRuntime
@@ -258,11 +86,13 @@ async def test_failed_binding_reports_unavailable_and_can_retry_same_store(monke
         execution=None, preview=preview, clock=lambda: datetime.now(timezone.utc), interval=0.25,
         dependencies=lambda source, findings: Service(source, findings, []),
     )
-    findings = FindingsRuntime(object(), SimpleNamespace(projections=projections), configuration, lambda _: None)
+    findings = FindingsRuntime(object(), projections, configuration, lambda _: None)
     store = StartupStore("fixture")
     runtime_instance = SimpleNamespace(
-        findings=findings, dependencies=None, message_analysis=None, scheduler=object(),
-        pipeline=SimpleNamespace(projections=SimpleNamespace(ensure_ready=lambda: None, startup_readiness=lambda: "ready")),
+        findings=findings, dependencies=None, scheduler=object(),
+        rows=SimpleNamespace(start=Mock(), projections=SimpleNamespace(
+            ensure_ready=lambda: None, startup_readiness=lambda: "ready")),
+        questions=SimpleNamespace(report_clock=Mock()),
     )
     runtime_owner = SimpleNamespace(
         startup_services_bound=runtime.startup_services_bound,
@@ -561,66 +391,8 @@ async def test_signing_trust_file_is_read_in_worker(monkeypatch):
     assert observed == ["worker"]
 
 
-@pytest.mark.parametrize(("change", "state"), [
-    (None, "ready"), ("error", "starting"), ("fence", "starting"), ("close", "unavailable"),
-])
-async def test_newer_states_win_over_the_saved_analysis_answer(monkeypatch, change, state):
-    async with scheduler(monkeypatch) as owner:
-        entered, release = Event(), Event()
-
-        def answers(asked, account):
-            assert (asked, account, thread_location()) == (owner, "first", "worker")
-            entered.set()
-            assert release.wait(2 * TEST_WAIT_SECONDS)
-            if change == "error":
-                raise OSError("fixture")
-            return True
-
-        monkeypatch.setattr(startup_state, "summary_answers", answers)
-        assert await readiness(["first"]) == ["ready"]
-        assert not entered.is_set()
-        monkeypatch.setattr(owner, "_discovery_pending", True)
-        question = asyncio.create_task(readiness(["first"]))
-        try:
-            assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
-            if change == "fence":
-                main.analytics_source.account_fenced = lambda account: account == "first"
-            elif change == "close":
-                assert not await owner.close(timeout=.1), "the question still runs"
-            if change in ("fence", "close"):
-                assert await asyncio.wait_for(question, TEST_WAIT_SECONDS) == [state], "the state waited for the answer"
-        finally:
-            release.set()
-        assert await question == [state]
-
-
-class Clock:
-    """The running loop as the app sees it, with a time that only the test moves."""
-
-    def __init__(self, monkeypatch):
-        self.now, self.timers, self.loop = 1000, {}, asyncio.get_running_loop()
-        self.call_soon_threadsafe = self.loop.call_soon_threadsafe
-        view = SimpleNamespace(**dict(vars(asyncio), get_running_loop=lambda: self))
-        monkeypatch.setattr(startup_state, "asyncio", view)
-
-    def time(self):
-        return self.now
-
-    def call_later(self, delay, callback):
-        key = object()
-        self.timers[key] = self.now + delay, callback
-        return SimpleNamespace(cancel=lambda: self.timers.pop(key, None))
-
-    def advance(self, seconds):
-        self.now += seconds
-        for key, (due, callback) in tuple(self.timers.items()):
-            if due <= self.now:
-                del self.timers[key]
-                callback()
-
-
 @contextmanager
-def followed(account="first", *, summary=True):
+def followed(account="first"):
     """One listener of the startup state."""
     changed = asyncio.Event()
 
@@ -631,74 +403,8 @@ def followed(account="first", *, summary=True):
                 changed.clear()
             return state
 
-    with main.app.state.startup_states.listen(account, changed.set, summary=summary) as next_state:
+    with main.app.state.startup_states.listen(account, changed.set) as next_state:
         yield SimpleNamespace(heard=heard, now=lambda: next_state(True))
-
-
-async def test_a_yes_stands_until_its_time_ends_or_memory_rules_it_out(monkeypatch):
-    answers, took, deletions, questions = True, 1 / 32, 0, []
-
-    def ask(*_):
-        questions.append(None)
-        clock.now += took
-        return answers
-
-    async def heard():
-        state = await page.heard()
-        return state.findings, state.analytics, len(questions), [due - clock.now for due, _ in clock.timers.values()]
-
-    async def asked(count):
-        await wait_for_test_state(lambda: len(questions) == count and not states._accounts[clock, "first"].summary.question)
-        return page.now().analytics, [due - clock.now for due, _ in clock.timers.values()]
-
-    async with scheduler(monkeypatch) as owner:
-        clock = Clock(monkeypatch)
-        monkeypatch.setattr(owner, "_discovery_pending", True)
-        # A listener doesn't hear of a state that is over before it looks. The test holds the answer that ends one.
-        gate = Gate(ask)
-        monkeypatch.setattr(startup_state, "summary_answers", gate)
-        monkeypatch.setattr(main.canonical_store, "value", SimpleNamespace(
-            database=SimpleNamespace(named_removals=lambda account: {"removals": deletions}, committing_deletion=None)))
-        states = main.app.state.startup_states
-        with followed() as page:
-            assert page.now().analytics is None
-            # A yes stands for fifty times as long as its question took.
-            assert await heard() == ("ready", "ready", 1, [50 / 32])
-            answers = False
-            clock.advance(1)
-            look_again()
-            await asyncio.sleep(0)
-            assert await asked(1) == ("ready", [50 / 32 - 1])
-            clock.advance(50 / 32 - 1)
-            # A no has no end of its own. Any change brings the next question.
-            assert await heard() == ("ready", "starting", 2, [])
-            look_again()
-            assert await asked(3) == ("starting", [])
-            answers, took = True, 1
-            look_again()
-            assert await heard() == ("ready", "ready", 4, [2])
-            # A deletion ends the yes, even one that began and ended between two looks.
-            deletions = 1
-            gate.hold()
-            look_again()
-            # The saved report does not wait for the question about the Summary.
-            state = await page.heard()
-            assert (state.findings, state.analytics, state.removals) == ("ready", "starting", 1)
-            gate.open.set()
-            assert await heard() == ("ready", "ready", 5, [2])
-            main.analytics_source.account_fenced = lambda account: True
-            assert await heard() == ("starting", "starting", 5, [])
-            gate.hold()
-            main.analytics_source.account_fenced = lambda account: False
-            state = await page.heard()
-            assert (state.findings, state.analytics) == ("ready", "starting")
-            gate.open.set()
-            assert await heard() == ("ready", "ready", 6, [2])
-            # The clock can show no time at all for a question. The next one still has to wait.
-            took = 0
-            clock.advance(2)
-            assert await asked(7) == ("ready", [pytest.approx(.1)])
-        assert not clock.timers and not states._accounts
 
 
 @asynccontextmanager
@@ -733,7 +439,7 @@ async def connected(database, account):
     connection.publish = publish
     connection.state = SimpleNamespace(
         publication_delay=None, publication_wait=None, publication_path=Path("analytics.sqlite3").absolute(),
-        publication_reader=lambda known: connection.known.append(known and known["metrics"]) or connection.sampled() or dict(heads),
+        publication_reader=lambda known, **options: connection.known.append(known and known["metrics"]) or connection.sampled() or dict(heads),
         storage_reader=lambda known: None)
     # The page of this connection has its first list.
     binding = SimpleNamespace(creator_account_id=account, marker="", model=None, report=None, watching=None,
@@ -768,51 +474,17 @@ async def watched(monkeypatch):
         yield connection
 
 
-async def test_a_yes_ends_without_another_change(monkeypatch):
-    answers, asked = True, 0
-
-    def ask(*_):
-        nonlocal asked
-        asked, clock.now = asked + 1, clock.now + 1
-        return answers
-
-    async with scheduler(monkeypatch) as owner:
-        clock = Clock(monkeypatch)
-        monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(startup_state, "summary_answers", ask)
-        async with watched(monkeypatch) as connection:
-            assert await connection.sent() == ("ready", "ready", "ready", "1")
-            for count in range(1, 4):
-                await wait_for_test_state(lambda: asked == count and clock.timers)
-                answers = count < 3
-                # Only the end of the yes wakes the watcher here.
-                clock.advance(2)
-            assert await connection.sent() == ("ready", "ready", "starting", "1")
-            assert asked == 4
+async def test_a_publication_deadline_wakes_a_connection_without_a_commit(monkeypatch):
+    async with scheduler(monkeypatch), watched(monkeypatch) as connection:
+        connection.state.publication_delay = .01
+        assert await connection.sent() == ("ready", "ready", "ready", "1")
+        connection.heads["metrics"] = "2"
+        assert await connection.sent() == ("ready", "ready", "ready", "2")
 
 
-async def test_a_publication_deadline_does_not_wait_for_the_end_of_a_yes(monkeypatch):
-    def ask(*_):
-        clock.now += 1
-        return True
-
-    async with scheduler(monkeypatch) as owner:
-        clock = Clock(monkeypatch)
-        monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(startup_state, "summary_answers", ask)
-        async with watched(monkeypatch) as connection:
-            connection.state.publication_delay = .01
-            assert await connection.sent() == ("ready", "ready", "ready", "1")
-            # The clock stands still, so the yes from the first frame stands.
-            connection.heads["metrics"] = "2"
-            assert await connection.sent() == ("ready", "ready", "ready", "2")
-
-
-@pytest.mark.parametrize("pending,removal", [(False, "delete"), (True, "expire")])
-async def test_a_connection_sees_a_removal_that_ended_between_two_frames(monkeypatch, pending, removal):
-    async with scheduler(monkeypatch) as owner:
-        monkeypatch.setattr(owner, "_discovery_pending", pending)
-        monkeypatch.setattr(startup_state, "summary_answers", lambda *_: True)
+@pytest.mark.parametrize("removal", ["delete", "expire"])
+async def test_a_connection_sees_a_removal_that_ended_between_two_frames(monkeypatch, removal):
+    async with scheduler(monkeypatch):
         async with watched(monkeypatch) as connection:
             assert await connection.sent() == ("ready", "ready", "ready", "1")
             connection.publish("2")
@@ -820,14 +492,11 @@ async def test_a_connection_sees_a_removal_that_ended_between_two_frames(monkeyp
             # The watcher cannot run between these two calls.
             assert getattr(connection, removal)()
             connection.finish()
-            if pending:
-                # The saved report does not wait for the question about the Summary.
-                assert await connection.sent() == ("ready", "ready", "starting", "2")
             assert await connection.sent() == ("ready", "ready", "ready", "2")
             assert connection.frames.empty()
             # The count is what tells the page of it.
             counts = [payload["startup"]["removals"] for payload in connection.payloads]
-            assert counts == [0, 0, *[1] * (1 + pending)]
+            assert counts == [0, 0, 1]
             # What was told before the removal is not known afterwards, so it can't be repeated.
             assert connection.known[:3] == [None, "1", None]
 
@@ -903,42 +572,6 @@ def test_only_removals_are_counted_and_only_a_limited_number_of_names_is_kept():
     assert named() == (5, 3, {"chat-1": 4, **dict.fromkeys(map(str, range(99)), 5)})
 
 
-async def test_a_connection_hears_of_a_deletion_during_its_only_question(monkeypatch):
-    running, most, asked = 0, 0, 0
-
-    def answers(*_):
-        nonlocal running, most, asked
-        running, asked, clock.now = running + 1, asked + 1, clock.now + 1
-        most = max(most, running)
-        try:
-            return gate()
-        finally:
-            running -= 1
-
-    gate = Gate(lambda: True)
-    async with scheduler(monkeypatch) as owner:
-        clock = Clock(monkeypatch)
-        monkeypatch.setattr(owner, "_discovery_pending", True)
-        monkeypatch.setattr(startup_state, "summary_answers", answers)
-        async with watched(monkeypatch) as connection:
-            assert await connection.sent() == ("ready", "ready", "ready", "1")
-            gate.hold()
-            try:
-                connection.delete()
-                connection.finish()
-                assert await connection.sent() == ("ready", "ready", "starting", "1")
-                await gate.reached()
-                connection.delete()
-                assert await connection.sent() == ("starting", "ready", "starting", "1")
-                connection.finish()
-                assert await connection.sent() == ("ready", "ready", "starting", "1")
-                assert asked == 2
-            finally:
-                gate.open.set()
-            assert await connection.sent() == ("ready", "ready", "ready", "1")
-            assert (most, asked) == (1, 3)
-
-
 # The steps below compare the reported state with the Summary endpoint on the real stores.
 ACCOUNT = "synthetic-readiness-owner"
 # Ingest dates its records from the system clock, so the history is dated from it too.
@@ -990,17 +623,10 @@ async def served(tmp_path, monkeypatch):
     with runtime._RUNTIME_LOCK:
         previous = runtime._DEFAULT_CONFIGURATION
         owned = runtime.configure_default_analytics_runtime(
-            HistoryAnalyticsSource(s.history), backend="sqlite", projections_path=s.path,
-            canonical_path=canonical_path, activation=repositories.projection_activation,
-            require_startup_validation=True)
-    pipeline, s.scheduler, s.projections = owned.pipeline, owned.scheduler, owned.pipeline.projections
-    pipeline._retention_clock = s.projections._retention_clock = lambda: s.clock.now
-    # No periodic pass repairs what a step leaves behind.
-    monkeypatch.setattr(s.scheduler, "reconciliation_interval", 0)
-    s.build, s.check = Gate(pipeline.build_candidate), Gate(pipeline.prepare_questions, after=True)
+            HistoryAnalyticsSource(s.history), backend="sqlite", projections_path=s.path)
+    s.scheduler, s.projections, s.rows = owned.scheduler, owned.rows.projections, owned.rows
+    s.rows._clock = lambda: s.clock.now
     s.erasure = Gate(runtime.reconcile_findings_erasure)
-    monkeypatch.setattr(pipeline, "build_candidate", s.build)
-    monkeypatch.setattr(pipeline, "prepare_questions", s.check)
     monkeypatch.setattr(runtime, "reconcile_findings_erasure", s.erasure)
 
     inbox = SimpleNamespace(canonical_database=s.database, project_committed_state=AsyncMock())
@@ -1022,31 +648,21 @@ async def served(tmp_path, monkeypatch):
     api.dependency_overrides[activation.require_activated_runtime] = lambda: None
     api.dependency_overrides[dependencies.get_authenticated_account_session] = lambda: SimpleNamespace()
 
-    async def rebuild():
-        await runtime.request_projection_rebuild(ACCOUNT)
-
-    async def commit(*changes, rebuilds=True):
+    async def commit(*changes):
         for change in changes:
             s.sequence += 1
             result = await asyncio.to_thread(s.history.commit_delta, stream, deltas.delta(s.sequence, change))
             assert result.status == "accepted"
-        if rebuilds:
-            # The ingest handler requests this after each committed batch.
-            await rebuild()
-
-    async def observe(step, expected):
-        [state] = await readiness([ACCOUNT])
-        reply = await client.get("/api/v1/insights/full")
-        assert (state, reply.status_code == 200) == (expected, expected == "ready"), step
+        runtime.request_report_maintenance(ACCOUNT)
 
     async def settled():
-        while busy := [task for task in (s.scheduler._recovery_task, *s.scheduler._workers)
-                       if task is not None and not task.done()]:
-            await asyncio.gather(*busy)
-
-    async def rebuilt(step):
-        await settled()
-        await observe(f"{step}, rebuilt", "ready")
+        async with asyncio.timeout(TEST_WAIT_SECONDS):
+            while True:
+                reply = await client.get("/api/v1/insights/full")
+                if reply.status_code == 200:
+                    return reply.json()
+                assert reply.status_code == 503
+                await asyncio.sleep(.01)
 
     @asynccontextmanager
     async def held(gate, start):
@@ -1059,18 +675,18 @@ async def served(tmp_path, monkeypatch):
             gate.open.set()
         await started
 
-    s.rebuild, s.commit, s.observe, s.settled, s.rebuilt, s.held = rebuild, commit, observe, settled, rebuilt, held
+    s.commit, s.settled, s.held = commit, settled, held
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://served") as client:
+            s.client = client
             await commit(*({"type": "chat.upsert", "chat": deltas.chat(chat)} for chat in ("chat-a", "chat-b")),
                          *(message(*fields) for fields in (("a1", "chat-a", 20), ("a2", "chat-a", 2),
-                             ("a3", "chat-a", 2), ("b0", "chat-b", 15), ("b1", "chat-b", 2))), rebuilds=False)
+                             ("a3", "chat-a", 2), ("b0", "chat-b", 15), ("b1", "chat-b", 2))))
             await runtime.start_default_analytics_runtime()
             await settled()
             yield s
     finally:
-        for gate in (s.build, s.check, s.erasure):
-            gate.open.set()
+        s.erasure.open.set()
         assert await runtime.shutdown_default_analytics_runtime(timeout=TEST_WAIT_SECONDS)
         with runtime._RUNTIME_LOCK:
             runtime._DEFAULT_CONFIGURATION = previous
@@ -1084,7 +700,6 @@ def message(message_id, chat, days, **fields):
 
 def replace_store(s, tmp_path):
     current = s.projections.database
-    current.release_wal_anchor()
     replacement_path = tmp_path / "replacement.sqlite3"
     replacement = ProjectionsDatabase(replacement_path)
     for database in (current, replacement):
@@ -1097,119 +712,64 @@ def replace_store(s, tmp_path):
     os.replace(replacement_path, s.path)
 
 
-async def test_ready_means_the_summary_answers_through_every_change(tmp_path, monkeypatch):
+async def test_ready_summary_refuses_until_the_rows_match_the_commit(tmp_path, monkeypatch):
+    from app.analytics.message_analysis.follow import MessageAnalysisWorker
+
     async with served(tmp_path, monkeypatch) as s:
-        await s.observe("saved", "ready")
-        async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
-            await s.observe("append, rebuild held", "ready")
-            # An edit makes the read check every changed chat, and the saved analysis has no messages of a new one.
-            await s.commit({"type": "chat.upsert", "chat": deltas.chat("chat-d")}, message("d1", "chat-d", 1),
-                           message("a2", "chat-a", 2, event_kind={
-                               "context": {"conversation_id": "chat-a", "account_id": ACCOUNT}}))
-            await s.observe("new chat and edit, rebuild held", "starting")
-        await s.rebuilt("new chat and edit")
-        async with s.held(s.check, s.scheduler.reconcile_once):
-            await s.observe("periodic check held", "ready")
-        await s.observe("periodic check ended", "ready")
+        assert await readiness([ACCOUNT]) == ["ready"]
+        before = await s.settled()
+        assert before["creator_metrics"]["message_count"] == 5
+        started, release = Event(), Event()
+        step = MessageAnalysisWorker.step
 
-        async with s.held(s.build, lambda: s.commit(
-                {"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})):
-            await s.observe("message deleted on the platform, rebuild held", "starting")
-        await s.rebuilt("message deleted on the platform")
+        def held(worker):
+            started.set()
+            assert release.wait(2 * TEST_WAIT_SECONDS)
+            return step(worker)
 
-        async def removed(step, start):
-            s.build.hold()
-            async with s.held(s.erasure, start):
-                await s.observe(f"{step}, erasure held", "starting")
-            # The removal requests the rebuild itself.
-            await s.build.reached()
-            await s.observe(f"{step}, rebuild held", "starting")
-            s.build.open.set()
-            await s.rebuilt(step)
+        with monkeypatch.context() as held_step:
+            held_step.setattr(MessageAnalysisWorker, "step", held)
+            try:
+                await s.commit(message("a4", "chat-a", 1))
+                assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
+                await s.commit({"type": "chat.upsert", "chat": deltas.chat("chat-d")},
+                               message("d1", "chat-d", 1),
+                               {"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
+                assert await readiness([ACCOUNT]) == ["ready"]
+                assert (await s.client.get("/api/v1/insights/full")).status_code == 503
+            finally:
+                release.set()
+        after = await s.settled()
+        assert after["creator_metrics"]["message_count"] == 6 and after["source_revision"] > before["source_revision"]
+        s.clock.now += timedelta(days=76)
+        assert (await s.client.get("/api/v1/insights/full")).status_code == 503
+        await s.commit(message("a5", "chat-a", 1))
+        assert (await s.settled())["creator_metrics"]["message_count"] == 5
 
-        async def delete():
-            await asyncio.to_thread(s.retention.delete_message, ACCOUNT, "b1")
-            with monkeypatch.context() as busy:
-                # The response waits for no scheduler worker.
-                busy.setattr(s.scheduler, "canonical_revision", AsyncMock(side_effect=ProjectionBackpressure()))
-                await creator_vault._finish_deletion(ACCOUNT, None, ManagedDeletionOperations(s.database))
 
-        await removed("own deletion", delete)
-        monkeypatch.setattr(retention_maintenance, "utc_now", lambda: s.clock.now)
-        monkeypatch.setattr(retention_maintenance, "_default_recovery_roots", lambda: ())
-        monkeypatch.setattr(retention_maintenance, "DEFAULT_MAINTENANCE_INTERVAL_SECONDS", .05)
-        monkeypatch.setattr(bootstrap.bridge_store, "failed", True)
-        stopped = asyncio.Event()
-        # The message a1 passes the working limit of 30 days.
-        s.clock.now = NOW + timedelta(days=11)
+async def test_replaced_analysis_storage_recovers_on_the_worker_without_a_get(tmp_path, monkeypatch):
+    from app.analytics.message_analysis import thread
+
+    monkeypatch.setattr(thread, "IDLE_SECONDS", .05)
+    async with served(tmp_path, monkeypatch) as s:
+        before = await s.settled()
+        identity = s.projections.database
+        # Replace the file between passes, while the follower holds no SQLite handles.
+        check = Gate(s.projections.ensure_ready)
+        check.hold()
+        monkeypatch.setattr(s.projections, "ensure_ready", check)
         try:
-            await removed("expiry", lambda: retention_maintenance.start_default_retention_maintenance(
-                startup_cancel=stopped.is_set))
+            await check.reached()
+            await asyncio.to_thread(replace_store, s, tmp_path)
         finally:
-            stopped.set()
-            assert await retention_maintenance.shutdown_default_retention_maintenance()
-
-        transaction = s.database.transaction
-        with monkeypatch.context() as fault:
-            @contextmanager
-            def rolled_back():
-                with transaction() as connection:
-                    yield connection
-                    fault.setattr(s.database, "read_snapshot", Mock(side_effect=SQLiteConfigurationError("synthetic")))
-                    raise RuntimeError("synthetic rollback")
-
-            fault.setattr(s.database, "transaction", rolled_back)
-            with pytest.raises(RuntimeError, match="synthetic rollback"):
-                s.retention.delete_message(ACCOUNT, "a4")
-        await s.observe("deletion rolled back, outcome unread", "starting")
-        s.retention.enforce(ACCOUNT)
-        async with s.held(s.build, lambda: s.commit(message("a5", "chat-a", 1))):
-            await s.observe("fence cleared, append held", "ready")
-        await s.rebuilt("append after the rollback")
-
-        async with s.held(s.check, s.scheduler.reconcile_once):
-            s.projections._mark_failed(s.projections._store, None, quarantine=False)
-            await s.rebuild()
-            await s.settled()
-            await s.observe("storage reopened during an older check", "ready")
-        await s.observe("older check ended", "ready")
-        s.projections._mark_failed(s.projections._store, None, quarantine=False)
-        with s.projections.lifecycle_store():
-            pass
-        await s.rebuild()
-        await s.settled()
-        replace_store(s, tmp_path)
-        async with s.held(s.build, lambda: s.scheduler.request_recovery("other", 1)):
-            await s.observe("store replaced, other account's rebuild held", "starting")
-        await s.settled()
-        # The first rebuild can fail on the replaced file, and the periodic check requests another.
-        await s.rebuild()
-        await s.settled()
-        await s.rebuild()
-        await s.rebuilt("replaced store")
-
-        s.build.fail = RuntimeError("synthetic build failure")
-        await s.commit(message("a6", "chat-a", 1))
-        await s.settled()
-        await s.observe("append, build failed", "ready")
-        await s.commit({"type": "message.delete", "message_id": "a2", "chat_id": "chat-a"})
-        await s.settled()
-        await s.observe("message deleted, build failed", "unavailable")
-        s.build.fail = None
-        async with s.held(s.build, s.rebuild):
-            await s.observe("rebuild after the failure held", "starting")
-        await s.rebuilt("failure")
-
-        # The message b0 passes the analysis limit of 90 days.
-        s.clock.now = NOW + timedelta(days=76)
-        async with s.held(s.build, s.scheduler.reconcile_once):
-            await s.observe("analysis limit passed, rebuild held", "starting")
-        await s.rebuilt("analysis limit passed")
+            check.open.set()
+        await wait_for_test_state(lambda: s.projections.database is not None and s.projections.database is not identity)
+        assert (await s.settled()) == before
 
 
-async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(tmp_path, monkeypatch):
+async def test_the_saved_report_waits_for_its_removals_while_rows_can_answer(tmp_path, monkeypatch):
     async with served(tmp_path, monkeypatch) as s, connected(s.database, ACCOUNT) as connection:
-        away, back = ("starting", "starting", "starting", None), ("starting", "ready", "starting", "1")
+        away = ("starting", "starting", "ready", "1")
         ready = ("starting", "ready", "ready", "1")
         count, transaction = s.database._count_deletion, s.database.transaction
 
@@ -1241,7 +801,6 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
         monkeypatch.setattr(bootstrap.bridge_store, "readiness", lambda account: looked.set() or inbox(account))
         monkeypatch.setattr(s.database, "_count_deletion", counted)
         assert await connection.sent() == ready
-        s.build.hold()
         async with s.held(s.erasure, delete):
             assert await connection.sent() == away
             # Another removal in the same conversation is told too.
@@ -1249,19 +808,14 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
                 await remove(message_id)
                 assert await connection.sent() == away
         await finish()
-        assert await connection.sent() == back
+        assert await connection.sent() == ready
         assert connection.removed == [{}, {"chat-b": 1}, {"chat-b": 2}, {"chat-b": 2, "chat-a": 3}, {"chat-b": 2, "chat-a": 3}]
-        await s.build.reached()
-        s.build.open.set()
+        # A removal on the platform needs no report fence, and its conversation is known as well.
+        await s.commit(message("a4", "chat-a", 1))
+        target = "a3"
+        await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
         assert await connection.sent() == ready
-
-        # A removal on the platform needs no fence, and its conversation is known as well.
-        async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
-            target = "a3"
-            await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
-            assert await connection.sent() == back
-        assert await connection.sent() == ready
-        assert connection.removed[-2:] == [{"chat-a": 4}, {}]
+        assert connection.removed[-1] == {"chat-a": 4}
 
         with monkeypatch.context() as fault:
             @contextmanager
@@ -1278,71 +832,18 @@ async def test_the_saved_report_waits_for_its_removals_and_not_for_the_rebuild(t
         assert connection.removed[-1] is None and gone == [True] * 5
 
 
-async def test_an_edit_with_a_new_chat_ends_a_yes_that_stands(tmp_path, monkeypatch):
-    async with served(tmp_path, monkeypatch) as s:
-        clock, asked, answers = Clock(monkeypatch), 0, startup_state.summary_answers
-
-        def ask(*args):
-            nonlocal asked
-            answer = answers(*args)
-            asked, clock.now = asked + 1, clock.now + 1
-            return answer
-
-        monkeypatch.setattr(startup_state, "summary_answers", ask)
-        async with connected(s.database, ACCOUNT) as connection:
-            assert await connection.sent() == ("starting", "ready", "ready", "1")
-            async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
-                await wait_for_test_state(lambda: asked == 1 and clock.timers)
-                await s.commit({"type": "chat.upsert", "chat": deltas.chat("chat-d")}, message("d1", "chat-d", 1),
-                               message("a2", "chat-a", 2, event_kind={
-                                   "context": {"conversation_id": "chat-a", "account_id": ACCOUNT}}))
-                assert connection.frames.empty() and asked == 1
-                clock.advance(2)
-                assert await connection.sent() == ("starting", "ready", "starting", "1")
-                # The Summary said no. A question that failed would be asked again.
-                assert not clock.timers
-            assert await connection.sent() == ("starting", "ready", "ready", "1")
-
-
-@pytest.mark.parametrize("change", ["publication", "removal", "edit"])
-async def test_what_can_make_the_summary_answer_again_brings_the_next_question(tmp_path, monkeypatch, change):
-    """A no stands until something changes. The clock stands still here, and memory never says ready."""
-    async with served(tmp_path, monkeypatch) as s:
-        clock, asked, answer = Clock(monkeypatch), [], False
-        monkeypatch.setattr(startup_state, "summary_answers", lambda *_: asked.append(answer) or answer)
-        monkeypatch.setattr(s.scheduler, "startup_readiness", lambda account: "starting")
-        with followed(ACCOUNT) as page:
-            assert [(await page.heard()).analytics for _ in range(2)] == [None, "starting"]
-            async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
-                summary = main.app.state.startup_states._accounts[clock, ACCOUNT].summary
-                await wait_for_test_state(lambda: not (s.scheduler._recovery_task or summary.question or summary.due))
-                assert not (clock.timers or any(asked)) and page.now().analytics == "starting"
-                answer = True
-                if change == "publication":
-                    s.build.open.set()
-                elif change == "removal":
-                    await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"}, rebuilds=False)
-                else:
-                    await s.commit(message("a2", "chat-a", 2, event_kind={
-                        "context": {"conversation_id": "chat-a", "account_id": ACCOUNT}}))
-                async with asyncio.timeout(TEST_WAIT_SECONDS):
-                    while (await page.heard()).analytics != "ready":
-                        pass
-
-
 async def test_a_failed_inbox_replay_does_not_hold_the_analysis_state(tmp_path, monkeypatch):
     async with served(tmp_path, monkeypatch) as s, connected(s.database, ACCOUNT) as connection:
         inbox = InMemoryTransportManager(s.repositories)
         assert await connection.sent() == ("starting", "ready", "ready", "1")
-        async with s.held(s.build, lambda: s.commit(message("a4", "chat-a", 1))):
-            await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
-            assert await connection.sent() == ("starting", "ready", "starting", "1")
-            with monkeypatch.context() as fault:
-                fault.setattr(inbox.projection, "catch_up", Mock(side_effect=OSError("synthetic")))
-                with pytest.raises(OSError, match="synthetic"):
-                    await inbox.project_committed_state(ACCOUNT)
+        await s.commit(message("a4", "chat-a", 1))
+        await s.commit({"type": "message.delete", "message_id": "a3", "chat_id": "chat-a"})
+        with monkeypatch.context() as fault:
+            fault.setattr(inbox.projection, "catch_up", Mock(side_effect=OSError("synthetic")))
+            with pytest.raises(OSError, match="synthetic"):
+                await inbox.project_committed_state(ACCOUNT)
         assert await connection.sent() == ("starting", "ready", "ready", "1")
-        await s.rebuilt("message deleted, inbox replay failed")
+        await s.settled()
         # A retention pass that removes nothing is no deletion.
         s.retention.enforce(ACCOUNT)
         assert s.database.projection_deletion_fenced(ACCOUNT)
@@ -1354,61 +855,15 @@ async def test_a_failed_inbox_replay_does_not_hold_the_analysis_state(tmp_path, 
         assert [payload["startup"]["removals"] for payload in connection.payloads[-2:]] == [1, 2]
 
 
-async def test_closing_waits_for_a_question_that_was_given_up(tmp_path, monkeypatch):
+async def test_a_deletion_is_acknowledged_if_the_report_notification_fails(tmp_path, monkeypatch):
     async with served(tmp_path, monkeypatch) as s:
-        events, gate = [], Gate(startup_state.summary_answers)
-        close_storage = s.scheduler.pipeline.close_projection_storage
-
-        def ask(*args):
-            try:
-                return gate(*args)
-            finally:
-                events.append("question ended")
-
-        def closed():
-            events.append("storage closed")
-            close_storage()
-
-        monkeypatch.setattr(startup_state, "summary_answers", ask)
-        monkeypatch.setattr(s.scheduler.pipeline, "close_projection_storage", closed)
-        monkeypatch.setattr(s.scheduler, "_discovery_pending", True)
-        gate.hold()
-        question = asyncio.create_task(readiness([ACCOUNT]))
-        try:
-            await gate.reached()
-            # The question leaves every request slot free.
-            together = Barrier(s.scheduler.worker_count)
-            await asyncio.gather(*(s.scheduler.run_read(lambda: together.wait(TEST_WAIT_SECONDS))
-                                   for _ in range(s.scheduler.worker_count)))
-            closing = asyncio.create_task(s.scheduler.close(timeout=.2))
-            assert await asyncio.wait_for(question, TEST_WAIT_SECONDS) == ["unavailable"], (
-                "the state waited for the answer")
-            assert not await closing
-            assert events == []
-            with pytest.raises(ProjectionCoordinatorClosed):
-                s.scheduler.check_state(bool)
-        finally:
-            gate.open.set()
-        assert await s.scheduler.close()
-        assert events == ["question ended", "storage closed"]
-
-
-async def test_a_deletion_is_acknowledged_while_its_rebuild_request_stalls(tmp_path, monkeypatch):
-    async with served(tmp_path, monkeypatch) as s:
-        stalled = asyncio.Event()
-
-        async def stall(*args, **kwargs):
-            await stalled.wait()
-
-        monkeypatch.setattr(runtime, "request_projection_rebuild", stall)
+        refused = Mock(side_effect=RuntimeError("busy"))
+        monkeypatch.setattr(runtime, "request_report_maintenance", refused)
         await asyncio.to_thread(s.retention.delete_message, ACCOUNT, "b1")
         assert s.database.deletion_fenced(ACCOUNT)
-        try:
-            await asyncio.wait_for(creator_vault._finish_deletion(
-                ACCOUNT, None, ManagedDeletionOperations(s.database)), TEST_WAIT_SECONDS)
-            assert not s.database.deletion_fenced(ACCOUNT)
-        finally:
-            stalled.set()
+        await asyncio.wait_for(creator_vault._finish_deletion(
+            ACCOUNT, None, ManagedDeletionOperations(s.database)), TEST_WAIT_SECONDS)
+        assert refused.called and not s.database.deletion_fenced(ACCOUNT)
 
 
 async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):

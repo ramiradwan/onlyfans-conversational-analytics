@@ -11,9 +11,6 @@ from app.persistence.database import CanonicalSQLite, ProjectionsSQLite
 from app.persistence.contributions import ContributionRepository
 from app.persistence.history import HistoryRepository, ProjectionRepository
 from app.persistence.migrations import CanonicalMigrationRunner
-from app.persistence.projection_activation import (
-    SQLiteProjectionActivationRepository,
-)
 from app.persistence.repositories import (
     SQLiteAgentConfigRepository,
     SQLiteCommandRepository,
@@ -36,7 +33,6 @@ class CanonicalRepositories:
     commands: CommandRepository
     database: CanonicalSQLite
     projection_database: CanonicalSQLite
-    projection_activation: SQLiteProjectionActivationRepository
     contributions: ContributionRepository
     temporary_directory: TemporaryDirectory[str] | None = None
 
@@ -68,7 +64,6 @@ def open_bridge_repositories(
                   else SQLiteCommandRepository(database)),
         database=database,
         projection_database=projection.database,
-        projection_activation=SQLiteProjectionActivationRepository(database),
         contributions=ContributionRepository(database),
         temporary_directory=temporary_directory,
     )

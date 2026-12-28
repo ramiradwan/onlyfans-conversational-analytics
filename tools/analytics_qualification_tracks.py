@@ -5,7 +5,7 @@ from tools import analytics_qualification as q
 
 
 def split_protocol(manifest):
-    return manifest.get("protocol") == "analytics-closure.v2"
+    return manifest.get("protocol") == "analytics-closure.v3"
 
 
 def check_profile(manifest, profile, hardware):

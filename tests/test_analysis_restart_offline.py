@@ -5,8 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline, _auth_store
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.runtime import _admitted, _auth_store
 from app.core.config import settings
 from app.persistence.auth import (
     AuthorizedAccountBinding,
@@ -141,17 +140,6 @@ def _seed_durable_authority(path: Path) -> None:
     _authority(store).accept(token, context=context)
 
 
-class _UnusedSource:
-    def account_read_model(self, creator_account_id: str):
-        raise AssertionError("analytics source should be replaced in this admission test")
-
-    def account_exists(self, creator_account_id: str) -> bool:
-        return False
-
-    def account_revisions(self) -> list[tuple[str, int]]:
-        return []
-
-
 def test_restart_offline_reconstructs_analysis_policy_from_durable_authority(
     tmp_path: Path,
     monkeypatch,
@@ -179,19 +167,12 @@ def test_restart_offline_reconstructs_analysis_policy_from_durable_authority(
         policy.commercial_authority.reference_id
     )
 
-    # Exercise the production LicensedAnalyticsPipeline entry boundary. The
-    # analytics computation itself is replaced with a sentinel so this test
-    # stays focused on restart/offline commercial admission.
-    calls: list[str] = []
-
-    def _build_candidate(self, creator_account_id: str, **kwargs):
-        calls.append(creator_account_id)
-        return "candidate-built"
-
-    monkeypatch.setattr(AnalyticsPipeline, "build_candidate", _build_candidate)
-    pipeline = LicensedAnalyticsPipeline(_UnusedSource())
-    assert pipeline.build_candidate(ACCOUNT) == "candidate-built"
-    assert calls == [ACCOUNT]
+    # The worker must check the durable binding even before an agent reconnects.
+    monkeypatch.setattr(settings, "identity_binding_source", "verified_grants")
+    assert _admitted(ACCOUNT)
+    assert not _admitted("unbound-account")
+    SQLiteAuthenticationStore(auth_path).revoke_authorized_account_binding(ACCOUNT)
+    assert not _admitted(ACCOUNT)
 
 
 def test_unrelated_session_change_revalidates_existing_analysis_admission(tmp_path):

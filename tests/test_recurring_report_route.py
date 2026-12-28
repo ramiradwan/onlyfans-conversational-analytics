@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from app.analytics import licensed_pipeline
+from app.analytics import runtime
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_runtime import QuestionResources
 from app.api.endpoints.insights import router
@@ -46,9 +46,9 @@ def report_client(x, path, monkeypatch, *, organization=None, navigation=None, s
             identity = SimpleNamespace(auth=auth, session=session, policy=auth.read_bridge_session(session.session_value).policy)
         patch.setattr(settings, 'auth_database_path', identity.auth.database.path)
         patch.setitem(auth_persistence._session_stores, identity.auth.database.path, identity.auth)
-        patch.setattr(licensed_pipeline, '_auth_store', lambda _: identity.auth)
+        patch.setattr(runtime, '_auth_store', lambda _: identity.auth)
         scheduled = []
-        resources = QuestionResources(x.f.source, x.f.pipeline, clock=lambda: x.f.clock.now,
+        resources = QuestionResources(x.f.source, x.f.rows, clock=lambda: x.f.clock.now,
                                       findings_navigation=navigation)
         scheduler = SimpleNamespace(request_report_maintenance=scheduled.append, closed=False)
         patch.setattr(insights_service, 'analytics_runtime',
@@ -98,8 +98,8 @@ def test_readiness_is_bound_to_the_actual_cut_without_a_graph(env, tmp_path, mon
         assert client.get(PUBLICATION, params={'expected_generation': 1}).status_code == 422
         client.cookies.clear()
         assert client.get(PUBLICATION).status_code in (401, 403)
-    with x.f.stores.database.read() as db:
-        assert not db.execute("SELECT 1 FROM projection_generations").fetchone()
+    with x.f.stores.projections.database.read() as db:
+        assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
 
 
 def test_publication_refuses_unknown_scope_and_removed_view(env, tmp_path, monkeypatch):
@@ -125,7 +125,7 @@ def test_recheck_expiry_after_worker_and_reject_clock_rollback(env, tmp_path, mo
     x = env()
     maintained(x, x.cut)
     end = x.now + timedelta(seconds=5)
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         db.execute('UPDATE nlp_report_state SET earliest_expiry=?', (end.timestamp(),))
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
         fetch = insights_service.fetch_findings
@@ -591,22 +591,21 @@ def _account_admission(x, monkeypatch):
     monkeypatch.setattr(bootstrap.analytics_source, 'account_fenced', database.deletion_fenced)
 
 
-def _each_erasure(monkeypatch, observe, *, page):
+def _each_erasure(x, monkeypatch, observe, *, page):
     """Call a reader after every transaction of the erasure, which removes that many rows at a time."""
     from app.analytics import nlp_erasure
-    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore as Store
-
-    transaction = Store.proof_keeping_transaction
+    database = x.f.stores.projections.database
+    transaction = database.transaction
 
     @contextmanager
-    def committed(self):
-        with transaction(self) as db:
+    def committed(**kwargs):
+        with transaction(**kwargs) as db:
             yield db
         observe()
 
     monkeypatch.setattr(nlp_erasure, 'KEY_PAGE', page)
     monkeypatch.setattr(nlp_erasure, 'PAGE_SIZE', page)
-    monkeypatch.setattr(Store, 'proof_keeping_transaction', committed)
+    monkeypatch.setattr(database, 'transaction', committed)
 
 
 def _erase(x):
@@ -660,7 +659,7 @@ def test_fan_subjects_wait_only_for_removals_of_this_fan(env, tmp_path, monkeypa
             publications.append(client.get(PUBLICATION).status_code)
             quotes.append(client.post(EVIDENCE, json=evidence).status_code)
 
-        _each_erasure(monkeypatch, observe, page=1)
+        _each_erasure(x, monkeypatch, observe, page=1)
         _remove(x, kind, *(own if same_fan else other))
         with x.repository.database.read() as db:
             kept = {row[0] for row in db.execute(
@@ -798,7 +797,7 @@ def test_fan_subjects_answer_right_after_a_removal_from_a_long_conversation(env,
 
         assert counts('chat-a') == (['chat-a', 'chat-c'], (size + 3, size + 3))
         seen = []
-        _each_erasure(monkeypatch, lambda: seen.append(counts('chat-c')), page=64)
+        _each_erasure(x, monkeypatch, lambda: seen.append(counts('chat-c')), page=64)
         _remove(x, 'message', 'm1000')
         assert isinstance(counts('chat-a'), str)
         _erase(x)

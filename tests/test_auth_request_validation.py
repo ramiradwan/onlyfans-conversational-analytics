@@ -301,7 +301,7 @@ async def test_progress_checks_the_watch_again_after_a_cold_session_read(page, c
     from app.api.endpoints import paid_insights
 
     identity = page.session.policy.identity
-    socket = SimpleNamespace(state=SimpleNamespace(), cookies=page.cookies, headers={}, scope={},
+    socket = SimpleNamespace(app=page.client.app, state=SimpleNamespace(), cookies=page.cookies, headers={}, scope={},
                              url=SimpleNamespace(path="/ws/bridge"))
     binding = SimpleNamespace(websocket=socket, queued=asyncio.Event(), connection_id="page", report=object(),
         creator_account_id=identity.creator_account_id, principal_id=identity.principal_id,

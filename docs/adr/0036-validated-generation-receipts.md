@@ -1,6 +1,6 @@
 # ADR 0036: Bind activation to a verified content epoch
 
-- Status: accepted
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 - Amended: 2026-12-14 (separate report assurance from graph receipts).
 - Amended: 2026-12-23 (reuse the scheduler's check while the storage stamp matches).
 - Amended: 2026-12-23 (keep the proof of the active publication past an erasure).

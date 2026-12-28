@@ -27,8 +27,7 @@ from app.security.local_data_key import database_key
 from test_companion_pairing_proof import contract, grant_references
 from test_companion_pairing_service import _awaiting, local
 from tests.message_analysis_fixture import World, check_equal
-from tests.test_analysis_facts import pre_retirement_catalog, sealed_publications
-from tests.test_graph_logical_records import ACCOUNT, LONG, build_reference, source_rows
+from tests.retired_graph_fixture import seed_legacy_summary
 from tests.test_startup_maintenance import _owner, _retained_stores
 from tests.test_text_analysis_enrollment import apply, authority_basis, command, contribution_data, enrolled, execution
 
@@ -219,20 +218,28 @@ def test_saved_choice_is_adopted_before_its_migration(enrolled, tmp_path, monkey
         assert contents(desktop, store) == contents(owned, store)
 
 
-def test_summary_buckets_are_computed_for_existing_metrics(tmp_path, pre_retirement_catalog):
-    participant, messages = source_rows()[ACCOUNT][LONG]
+def test_summary_buckets_are_computed_for_existing_metrics(tmp_path, monkeypatch):
+    from app.analytics import summary_buckets
+
     source = tmp_path / "source"
     source.mkdir()
-    with contextmanager(build_reference)(source, rows={ACCOUNT: {LONG: (participant, messages[:24])}},
-                                         migrations_dir=pre_retirement_catalog(46)) as fixture:
-        fixture.stores.projections.close()
-        files = dict(canonical=source / "canonical.sqlite3", projections=source / "projections.sqlite3",
-                     analytics_projections=source / "analytics.sqlite3")
-        desktop, owned = install(tmp_path / "desktop", **files), install(tmp_path / "owned", **files)
-    admit(desktop)
+    seed_legacy_summary(source / ANALYTICS.filename, version=46)
+    files = dict(analytics_projections=source / ANALYTICS.filename)
+    desktop, owned = install(tmp_path / "desktop", **files), install(tmp_path / "owned", **files)
+    backfill, buckets = summary_buckets.backfill, []
+
+    def observe(*args):
+        raw = backfill(*args)
+        buckets.append(json.loads(raw))
+        return raw
+
+    with monkeypatch.context() as patch:
+        patch.setattr(summary_buckets, "backfill", observe)
+        admit(desktop)
+    assert len(buckets) == 1 and buckets[0]
     ProjectionsDatabase(owned / ANALYTICS.filename)
     with opened(desktop, ANALYTICS) as db:
-        assert db.execute("SELECT count(*) FROM analysis_metrics WHERE summary <> '[]'").fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='analysis_metrics'").fetchone()
     assert contents(desktop, ANALYTICS) == contents(owned, ANALYTICS)
 
 
@@ -251,7 +258,7 @@ def test_messages_keep_their_row_numbers_and_get_their_analysis(tmp_path):
     before = numbers()
     assert len(before) < before[-1][0]
     admit(root)
-    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (45, 53) and numbers() == before
+    assert (version(root, CANONICAL), version(root, ANALYTICS)) == (46, 54) and numbers() == before
     world.catalogs = None, None
     world.open(root)
     world.follow()
@@ -295,14 +302,13 @@ def release(monkeypatch, tmp_path, number):
 
 
 @pytest.mark.parametrize("installed", [False, True], ids=["source", "installed"])
-def test_next_start_completes_the_state_a_failed_update_left(sealed_publications, tmp_path, monkeypatch, installed):
+def test_next_start_completes_the_state_a_failed_update_left(tmp_path, monkeypatch, installed):
     from app.analytics import summary_buckets
 
-    fixture = sealed_publications
-    fixture.stores.projections.close()
     source = tmp_path / "source"
     seed(source, CANONICAL, 38, tmp_path)
-    files = dict(canonical=source / CANONICAL.filename, analytics_projections=fixture.directory / "analytics.sqlite3")
+    seed_legacy_summary(source / ANALYTICS.filename)
+    files = dict(canonical=source / CANONICAL.filename, analytics_projections=source / ANALYTICS.filename)
     desktop, owned = install(tmp_path / "desktop", **files), install(tmp_path / "owned", **files)
     before, failed = contents(desktop, ANALYTICS), []
 
@@ -319,18 +325,28 @@ def test_next_start_completes_the_state_a_failed_update_left(sealed_publications
     assert len(failed) == 1
     # Canonical storage is migrated, analytics storage is untouched and the intent is on disk.
     assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "intent"
-    assert version(desktop, CANONICAL) == 45 and contents(desktop, ANALYTICS) == before
+    assert version(desktop, CANONICAL) == 46 and contents(desktop, ANALYTICS) == before
     if installed:
         release(monkeypatch, tmp_path, "0.7.6")
-    admit(desktop)
+    backfill = summary_buckets.backfill_conversation_totals
+    totals = []
+
+    def observe(*args):
+        raw = backfill(*args)
+        totals.append(json.loads(raw)[9])
+        return raw
+
+    with monkeypatch.context() as retry:
+        retry.setattr(summary_buckets, "backfill_conversation_totals", observe)
+        admit(desktop)
+    assert len(totals) == 1 and totals[0]["samples"] == 1 and not totals[0]["all_model"]
     assert upgrade._read_protected(desktop / upgrade.JOURNAL_FILENAME)["phase"] == "complete"
     assert not (desktop / upgrade.CHECKPOINT_DIRECTORY).exists()
     for store in (CANONICAL, ANALYTICS):
         _owner(store)(owned / store.filename)
         assert contents(desktop, store) == contents(owned, store)
     with opened(desktop, ANALYTICS) as db:
-        totals = [json.loads(row[0]) for row in db.execute("SELECT window_totals FROM analysis_publications")]
-    assert sorted(total[9]["all_model"] for total in totals) == [False, True]
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='analysis_publications'").fetchone()
 
 
 @pytest.mark.parametrize("old_state,reason", [("complete", None), ("superseded", "new_conversation_discovered")])
@@ -338,7 +354,7 @@ def test_closed_reading_keeps_its_proof_and_finds_an_unlisted_chat_before_admiss
     from datetime import datetime, timezone
     from uuid import uuid4
 
-    from app.analytics.query_publication import reading
+    from app.analytics.query_canonical import reading
     from app.persistence.history import HistoryRepository
     from tests import test_history_v2 as frames
 
@@ -359,7 +375,7 @@ def test_closed_reading_keeps_its_proof_and_finds_an_unlisted_chat_before_admiss
     before = history.account_revision(account)[0]
     install(root)
     admit(root)
-    assert version(root, CANONICAL) == 45
+    assert version(root, CANONICAL) == 46
     with history.database.read() as db:
         assert not reading(db, account).complete
         applied_at, = db.execute("SELECT applied_at FROM schema_migrations WHERE version=42").fetchone()
@@ -420,7 +436,7 @@ def test_delete_all_upgrade_resets_lost_receipts_and_preserves_a_valid_first_upl
         dict(tombstone=False, message=newer)], stream_id=lost.agent_stream_id)).status == "accepted"
     install(root)
     admit(root)
-    assert version(root, CANONICAL) == 45
+    assert version(root, CANONICAL) == 46
     assert history.checkpoint(key) is None and history.pending_snapshot(key) is None
     assert history.pending_snapshot(lost) is None
     assert history.pending_snapshot(first) == (first_id, 1)

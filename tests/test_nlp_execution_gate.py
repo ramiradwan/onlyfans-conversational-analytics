@@ -140,10 +140,10 @@ def test_production_baseline_processing_needs_no_optional_worker(tmp_path, monke
     fixture = make_fixture(tmp_path, conversations=1, messages=1)
     try:
         monkeypatch.setattr(settings, 'environment', 'production')
-        result = fixture.pipeline.rebuild_account(ACCOUNT)
-        assert result.changed
-        assert '+nlp.snapshot.v1' not in result.artifact.projection.pipeline_revision
-        assert fixture.stores.database.active_generation(ACCOUNT) is not None
+        fixture.follow()
+        with fixture.stores.projections.database.read() as db:
+            assert db.execute("SELECT count(*) FROM message_analysis").fetchone()[0] == 1
+            assert not db.execute("SELECT 1 FROM nlp_jobs").fetchone()
     finally:
         cleanup(fixture)
 

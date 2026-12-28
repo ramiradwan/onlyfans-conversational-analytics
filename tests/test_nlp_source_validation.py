@@ -21,7 +21,7 @@ pytestmark = pytest.mark.ci_tier('integration')
 
 
 def selected(fixture):
-    store = FindingsStore(fixture.stores.database)
+    store = FindingsStore(fixture.stores.projections.database)
     store.select(ACCOUNT, read_profile((FIXTURES / 'joint-profile.json').read_bytes()))
     return store
 
@@ -41,7 +41,7 @@ def _append_queue_sources(database, state, start, stop, lane):
 @pytest.mark.parametrize('vacancy', [False, True])
 def test_queue_claim_and_refill_work_stays_bounded_as_one_lane_inventory_grows(fixture, monkeypatch, lane, vacancy):
     store = selected(fixture)
-    database = fixture.stores.database
+    database = fixture.stores.projections.database
     state = store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, lane)
     first = store.claim(ACCOUNT)
@@ -82,7 +82,7 @@ def test_queue_claim_and_refill_work_stays_bounded_as_one_lane_inventory_grows(f
 @pytest.mark.parametrize('lane', ['live', 'backfill'])
 def test_late_opposite_lane_enters_full_queue_and_preserves_claim_fairness(fixture, lane):
     store = selected(fixture)
-    database = fixture.stores.database
+    database = fixture.stores.projections.database
     state = store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, lane)
     claim = store.claim(ACCOUNT)
@@ -113,7 +113,7 @@ def test_late_opposite_lane_enters_full_queue_and_preserves_claim_fairness(fixtu
 
 def test_backfill_refills_after_terminal_work_with_a_sustained_live_backlog(fixture):
     store = selected(fixture)
-    database = fixture.stores.database
+    database = fixture.stores.projections.database
     state = store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'live')
     initial = store.claim(ACCOUNT)
@@ -173,7 +173,7 @@ def _references(first, count):
 def test_an_open_fan_is_read_newest_first_from_behind_a_full_queue(fixture, monkeypatch):
     monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 8)
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'backfill')
     _add_fan_messages(database, state, 'fan', _references(2000, 20))
     claimed = _claims(store, 40, 'chat-fan')
@@ -187,7 +187,7 @@ def test_an_open_fan_is_read_newest_first_from_behind_a_full_queue(fixture, monk
 
 def test_a_closed_chat_ends_the_priority_and_another_chat_takes_it(fixture):
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'live')
     _add_fan_messages(database, state, 'first', _references(2000, 40), lane='live')
     _add_fan_messages(database, state, 'second', _references(3000, 40), lane='live')
@@ -201,7 +201,7 @@ def test_a_closed_chat_ends_the_priority_and_another_chat_takes_it(fixture):
 @pytest.mark.parametrize('waiting', [0, 1])
 def test_a_new_message_in_another_chat_keeps_its_place_while_a_fan_is_open(fixture, waiting):
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'backfill')
     _add_fan_messages(database, state, 'fan', _references(2000, 100))
     _claims(store, 6 + waiting, 'chat-fan')
@@ -213,7 +213,7 @@ def test_a_new_message_in_another_chat_keeps_its_place_while_a_fan_is_open(fixtu
 @pytest.mark.parametrize('lane', ['live', 'backfill'])
 def test_the_only_backfill_message_of_another_chat_keeps_its_turn_while_a_fan_is_open(fixture, lane):
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'live')
     _add_fan_messages(database, state, 'other', [(f'{2000:064x}', 0)])
     _add_fan_messages(database, state, 'fan', _references(3000, 100), lane=lane)
@@ -224,7 +224,7 @@ def test_the_only_backfill_message_of_another_chat_keeps_its_turn_while_a_fan_is
 
 def test_two_open_fans_take_turns(fixture):
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'live')
     _add_fan_messages(database, state, 'first', _references(2000, 10), lane='live')
     _add_fan_messages(database, state, 'second', _references(3000, 2), lane='live')
@@ -248,7 +248,7 @@ def _add_report_rows(database, state, fan, times, *, coverage):
 def test_a_message_that_arrives_goes_before_the_older_ones_that_are_still_being_looked_for(fixture, monkeypatch):
     monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 8)
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'live')
     _add_report_rows(database, state, 'fan', range(100, 130), coverage='complete')
     _add_fan_messages(database, state, 'fan', _references(2000, 5), lane='live')
@@ -261,7 +261,7 @@ def test_a_message_that_arrives_goes_before_the_older_ones_that_are_still_being_
 def test_older_unread_messages_get_their_turn_while_others_keep_arriving(fixture, monkeypatch):
     monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 8)
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'live')
     _add_report_rows(database, state, 'fan', range(100, 130), coverage='complete')
     _add_fan_messages(database, state, 'fan', _references(2000, 5), lane='live')
@@ -276,7 +276,7 @@ def test_older_unread_messages_get_their_turn_while_others_keep_arriving(fixture
 @pytest.mark.parametrize('again', ['retry', 'expiry'])
 def test_a_message_that_is_unread_again_is_read_first_in_an_open_chat(fixture, again):
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     _append_queue_sources(database, state, 0, 1024, 'live')
     _add_fan_messages(database, state, 'fan', [(f'{2000:064x}', 5)], lane='live')
     if again == 'retry':
@@ -292,7 +292,7 @@ def test_a_message_that_is_unread_again_is_read_first_in_an_open_chat(fixture, a
 @pytest.mark.parametrize('changed', ['queue', 'report'])
 def test_an_open_chat_with_nothing_to_read_is_looked_through_again_after_a_change(fixture, monkeypatch, changed):
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     ref = state['account_ref']
     _append_queue_sources(database, state, 0, 1024, 'live')
     _add_report_rows(database, state, 'fan', range(100, 130), coverage='complete')
@@ -317,7 +317,7 @@ def test_an_open_chat_with_nothing_to_read_is_looked_through_again_after_a_chang
 def test_finding_the_next_message_of_an_open_fan_costs_the_same_with_very_many_unread_ones(fixture, monkeypatch, claimable):
     monkeypatch.setattr(nlp_findings_store, 'OPEN_CONVERSATION_PAGE', 400)
     store = selected(fixture)
-    database, state = fixture.stores.database, store.state(ACCOUNT)
+    database, state = fixture.stores.projections.database, store.state(ACCOUNT)
     transaction, steps, work, settled = database.transaction, [0], [], []
     _append_queue_sources(database, state, 0, 1024, 'live')
     store.release(store.claim(ACCOUNT))
@@ -363,7 +363,7 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     import shutil
     from pathlib import Path
     from app.analytics.database import ProjectionsDatabase
-    from app.analytics.validation_receipt import content_stamp
+    from app.analytics.database import checked_store_id
 
     profile = read_profile((FIXTURES / 'joint-profile.json').read_bytes())
     catalog = Path(__file__).parents[1] / 'app/analytics/sql'
@@ -406,7 +406,6 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     before = content(database)
     with database.read() as db:
         before_identity = tuple(db.execute('SELECT store_id,schema_identity FROM projection_store_identity').fetchone())
-        before_epoch = db.execute('SELECT value FROM generation_content_epoch').fetchone()[0]
     upgraded = ProjectionsDatabase(path)
     jobs = {row[:2] for row in before['nlp_jobs']}
     progress = dict(progress_epoch=0, progress_total=0, progress_assessed=0,
@@ -419,9 +418,8 @@ def test_source_lane_migration_preserves_populated_inventory_and_claims(fixture,
     with upgraded.read() as db:
         names = {row[1] for row in db.execute('PRAGMA table_info(nlp_accounts)')}
         assert names == set(before['nlp_accounts'][0]) | progress.keys()
-        after_stamp = content_stamp(db)
-    assert after_stamp is not None and after_stamp[:2] == before_identity
-    assert after_stamp[3] == before_epoch
+        assert checked_store_id(db) == before_identity[0]
+        assert tuple(db.execute('SELECT store_id,schema_identity FROM projection_store_identity').fetchone()) == before_identity
     with upgraded.read() as db:
         upgraded.verify_capacity_in(db)
         assert upgraded.scan_capacity(db)['source_rows'] == 512

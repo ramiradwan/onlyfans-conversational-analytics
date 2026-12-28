@@ -12,13 +12,6 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-from app.analytics.graph_store import GraphReferentialIntegrityError
-from app.analytics.identity import pipeline_identity_digest
-from app.analytics.sqlite_projection_store import (
-    ProjectionValidationError,
-    recompute_generation,
-)
-from app.models.analytics import GraphCentralityResult, GraphCommunityResult
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import (
     ANALYTICS_PROJECTION_KEY_SCOPE,
@@ -40,7 +33,7 @@ from app.persistence.private_files import (
     sync_directory,
     sync_file,
 )
-from app.persistence.projection_activation import _sqlite_identity
+from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.security.local_data_key import LocalDataKeyError, unprotect_local_secret
 
 
@@ -213,7 +206,6 @@ def create_online_backup(
             _require_exclusive(destination_path)
             with (database.fresh() if _pinned_source is None else nullcontext(_pinned_source.connection)) as source:
                 source_high_water = high_water_reader(source)
-                witnesses = _witnesses(source) if store_name == "canonical" else []
                 schema_version = int(source.execute("PRAGMA user_version").fetchone()[0])
                 target = database.open_detached(temporary)
                 try:
@@ -227,11 +219,8 @@ def create_online_backup(
             try:
                 _verify_database(verification, store_name)
                 copied_high_water = high_water_reader(verification)
-                copied_witnesses = (
-                    _witnesses(verification) if store_name == "canonical" else []
-                )
                 copied_schema = int(verification.execute("PRAGMA user_version").fetchone()[0])
-                if copied_high_water != source_high_water or copied_witnesses != witnesses:
+                if copied_high_water != source_high_water:
                     raise SQLiteBackupError("backup row identity verification failed")
                 if copied_schema != schema_version:
                     raise SQLiteBackupError("backup schema verification failed")
@@ -250,7 +239,7 @@ def create_online_backup(
                         ("store_name", store_name),
                         ("schema_version", str(schema_version)),
                         ("high_water_json", _json(source_high_water)),
-                        ("canonical_witnesses_json", _json(witnesses)),
+                        ("canonical_witnesses_json", "[]"),
                         ("created_at", created_at.isoformat()),
                     ),
                 )
@@ -269,7 +258,7 @@ def create_online_backup(
                 store_name=store_name,
                 schema_version=schema_version,
                 high_water=source_high_water,
-                canonical_witnesses=witnesses,
+                canonical_witnesses=[],
                 created_at=created_at,
                 file_sha256=digest,
             )
@@ -361,9 +350,6 @@ def verify_backup(
                 "created_at",
             }:
                 raise SQLiteBackupError("internal backup manifest is invalid")
-            recomputed_witnesses = (
-                _witnesses(connection) if manifest.store_name == "canonical" else []
-            )
             if (
                 metadata["store_name"] != manifest.store_name
                 or connection.execute("PRAGMA user_version").fetchone()[0] != manifest.schema_version
@@ -374,7 +360,7 @@ def verify_backup(
                 or datetime.fromisoformat(metadata["created_at"])
                 != manifest.created_at
                 or not _matches_high_water(connection, manifest)
-                or recomputed_witnesses != manifest.canonical_witnesses
+                or manifest.canonical_witnesses
             ):
                 raise SQLiteBackupError("backup manifest does not match rows")
             return manifest
@@ -507,8 +493,8 @@ def _stage_verified_file_unlocked(
             version = target.execute("PRAGMA user_version").fetchone()[0]
             if version != manifest.schema_version or not _matches_high_water(target, manifest):
                 raise SQLiteBackupError("restored_rows_differ")
-            if manifest.store_name == 'projections' and version in ANALYTICS_BACKUP_SCHEMA_VERSIONS:
-                _retire_staged_graph_storage(target)
+            if manifest.store_name == 'projections':
+                _prepare_staged_analysis(target)
                 _verify_database(target, manifest.store_name)
             elif manifest.store_name == 'canonical' and not _preserve_pair:
                 _replace_canonical_history(target)
@@ -603,78 +589,16 @@ def _verify_database(connection: sqlite3.Connection, store_name: str) -> None:
         if connection.execute("SELECT 1 FROM knowledge_uncommitted_receipts LIMIT 1").fetchone():
             raise SQLiteBackupError("backup uncommitted knowledge receipt")
     if store_name == "projections":
+        if schema_version not in ANALYTICS_BACKUP_SCHEMA_VERSIONS and connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name GLOB 'graph_*' OR name GLOB 'analysis_*' "
+            "OR name GLOB 'generation_*' OR name IN ('projection_generations','projection_publication_epochs',"
+            "'projection_query_metadata','analytics_projections') LIMIT 1"
+        ).fetchone():
+            raise SQLiteBackupError("backup still contains retired storage")
         try:
             ProjectionsSQLite.verify_capacity_in(connection, allow_legacy_backup=True)
         except (ValueError, sqlite3.Error) as error:
             raise SQLiteBackupError("backup capacity verification failed") from error
-        try:
-            discarded = _discarded_built_in_generations(connection)
-            for row in connection.execute(
-                "SELECT * FROM projection_generations ORDER BY generation_id"
-            ):
-                if row["generation_id"] in discarded:
-                    continue
-                values = recompute_generation(connection, row["generation_id"])
-                projection = values["projection"]
-                if (
-                    projection.account_ref != row["creator_account_id"]
-                    or projection.source_revision != int(row["canonical_revision"])
-                    or projection.pipeline_revision != row["pipeline_revision"]
-                    or projection.pipeline_config_digest
-                    != row["pipeline_config_digest"]
-                    or pipeline_identity_digest(projection)
-                    != row["pipeline_identity_digest"]
-                ):
-                    raise ProjectionValidationError(
-                        "backup generation identity metadata differs"
-                    )
-                if row["status"] != "building" and (
-                    values["projection_digest"] != row["projection_digest"]
-                    or values["graph_digest"] != row["graph_digest"]
-                    or values["node_count"] != int(row["node_count"])
-                    or values["edge_count"] != int(row["edge_count"])
-                ):
-                    raise ProjectionValidationError(
-                        "backup generation metadata differs from rows"
-                    )
-            for row in connection.execute(
-                """
-                SELECT m.*, g.activation_intent_id AS generation_intent_id,
-                       g.witness_sequence AS generation_witness_sequence,
-                       g.publication_epoch AS generation_publication_epoch
-                FROM graph_algorithm_metrics AS m
-                JOIN projection_generations AS g
-                  ON g.generation_id=m.generation_id
-                 AND g.creator_account_id=m.creator_account_id
-                ORDER BY m.generation_id, m.creator_account_id, m.metric_kind,
-                         m.algorithm, m.parameter_hash
-                """
-            ):
-                if row["generation_id"] in discarded:
-                    continue
-                model = (
-                    GraphCentralityResult
-                    if row["metric_kind"] == "centrality"
-                    else GraphCommunityResult
-                ).model_validate_json(row["result_json"])
-                if (
-                    model.algorithm != row["algorithm"]
-                    or model.parameter_hash != row["parameter_hash"]
-                    or row["activation_intent_id"] != row["generation_intent_id"]
-                    or row["witness_sequence"]
-                    != row["generation_witness_sequence"]
-                    or row["publication_epoch"]
-                    != row["generation_publication_epoch"]
-                ):
-                    raise ProjectionValidationError(
-                        "backup algorithm metric identity differs"
-                    )
-        except (
-            ProjectionValidationError,
-            GraphReferentialIntegrityError,
-            ValueError,
-        ) as error:
-            raise SQLiteBackupError("backup projection rows do not match digests") from error
 
 
 def _matches_high_water(connection, manifest):
@@ -698,7 +622,7 @@ def _canonical_high_water(connection: sqlite3.Connection, *, legacy_accounts=Non
         "SELECT creator_account_id, canonical_revision FROM account_heads ORDER BY creator_account_id"
     ):
         if legacy_accounts is None:
-            identity = _sqlite_identity(connection, account)
+            identity = HistoryAnalyticsSource._untracked_identity(connection, account)
             if identity is None:
                 raise SQLiteBackupError("canonical identity is missing")
             digest = identity.content_digest
@@ -727,58 +651,56 @@ def _canonical_high_water(connection: sqlite3.Connection, *, legacy_accounts=Non
     return result
 
 
-def _discarded_built_in_generations(connection: sqlite3.Connection) -> set[str]:
-    from app.persistence.database import BUILT_IN_GRAPH_RETIREMENT_VERSION
+def _prepare_staged_analysis(connection: sqlite3.Connection) -> None:
+    from app.analytics.database import apply_analytics_migration
+    from app.analytics.message_analysis.backup import retire_restored_rows
 
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version >= BUILT_IN_GRAPH_RETIREMENT_VERSION:
-        return set()
-    layout = "AND g.graph_layout='graph'" if version >= 40 else ""
-    # Match the ownership and storage dependencies in the retirement migration.
-    return {row[0] for row in connection.execute(
-        f"""SELECT g.generation_id FROM projection_generations AS g JOIN (
-            SELECT generation_id FROM generation_graph_segments
-            UNION
-            SELECT r.generation_id FROM conversation_enrichment_refs AS r
-            JOIN analytics_projections AS p USING(generation_id,creator_account_id)
-            WHERE json_array_length(p.document_json,'$.message_enrichments')=0
-              AND json_extract(p.document_json,'$.creator_metrics.message_count')>0
-        ) USING(generation_id)
-        WHERE NOT EXISTS (SELECT 1 FROM graph_owned_nodes WHERE generation_id=g.generation_id)
-          AND NOT EXISTS (SELECT 1 FROM graph_owned_edges WHERE generation_id=g.generation_id) {layout}"""
-    )}
-
-
-def _retire_staged_graph_storage(connection: sqlite3.Connection) -> None:
     connection.execute('PRAGMA foreign_keys=ON')
-    generations = "SELECT generation_id FROM projection_generations"
-    expected = {row[0] for row in connection.execute(generations)} - _discarded_built_in_generations(connection)
     catalog = resolve_migration_catalog(connection, Path(__file__).parents[1] / 'analytics' / 'sql')
     applied = MigrationRunner._validate_applied(connection, catalog)
+    # The oldest supported archive already ran the saved-choice import at 38.
     for migration in catalog:
         if migration.version not in applied:
-            from app.analytics.database import apply_analytics_migration
             apply_analytics_migration(connection, migration)
-    if {row[0] for row in connection.execute(generations)} != expected:
-        raise SQLiteBackupError('restored_generation_set_differs')
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            retire_restored_rows(connection)
+        except ValueError as error:
+            raise SQLiteBackupError("analysis restore validation failed") from error
 
 
 def _projections_high_water(connection: sqlite3.Connection) -> dict[str, Any]:
-    # The publication-epoch scheduler/capability bookkeeping is authoritative
-    # in the canonical database (see SQLiteProjectionActivationRepository,
-    # which is bound to the canonical plane). A projections-only backup
-    # connection cannot reach it and does not need to: each store is
-    # verified against its own embedded high-water manifest, and every
-    # field read here already lives on projection_generations itself.
+    if connection.execute("PRAGMA user_version").fetchone()[0] in ANALYTICS_BACKUP_SCHEMA_VERSIONS:
+        return _legacy_high_water(connection)
+
+    from app.analytics.message_analysis.backup import analysis_high_water
+
+    identity = connection.execute(
+        "SELECT store_id FROM projection_store_identity WHERE singleton=1"
+    ).fetchone()
+    if identity is None:
+        raise SQLiteBackupError("analysis store identity missing")
+    return {
+        "store_id": identity[0],
+        "positions": analysis_high_water(connection),
+        "reports": [list(row) for row in connection.execute(
+            "SELECT account_ref,canonical_store_id,publication_id,publication_revision,source_revision "
+            "FROM nlp_report_state ORDER BY account_ref"
+        )],
+    }
+
+
+def _legacy_high_water(connection: sqlite3.Connection) -> dict[str, Any]:
+    # Archives through 53 bind these headers in both manifests. No graph,
+    # publication or metric is ever admitted into the restored database.
     active: list[dict[str, Any]] = []
-    discarded = _discarded_built_in_generations(connection)
     for row in connection.execute(
         """
         SELECT * FROM projection_generations
         WHERE status='active' ORDER BY creator_account_id
         """
     ):
-        values = row if row["generation_id"] in discarded else recompute_generation(connection, row["generation_id"])
         active.append(
             {
                 "account_ref": row["creator_account_id"],
@@ -787,8 +709,8 @@ def _projections_high_water(connection: sqlite3.Connection) -> dict[str, Any]:
                 "generation_id": row["generation_id"],
                 "intent_id": row["activation_intent_id"],
                 "witness_sequence": row["witness_sequence"],
-                "projection_digest": values["projection_digest"],
-                "graph_digest": values["graph_digest"],
+                "projection_digest": row["projection_digest"],
+                "graph_digest": row["graph_digest"],
                 "pipeline_revision": row["pipeline_revision"],
                 "pipeline_config_digest": row["pipeline_config_digest"],
                 "pipeline_identity_digest": row["pipeline_identity_digest"],
@@ -839,142 +761,13 @@ def _algorithm_metrics_digest(connection: sqlite3.Connection) -> str:
     return "sha256:" + hashlib.sha256(_json(records).encode("utf-8")).hexdigest()
 
 
-def _witnesses(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    tables = {
-        row[0]
-        for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-    }
-    if "analytics_projection_activation_intents" not in tables:
-        return []
-    return [
-        {
-            "intent_id": row["intent_id"],
-            "creator_account_id": row["creator_account_id"],
-            "account_ref": row["account_ref"],
-            "generation_id": row["generation_id"],
-            "canonical_revision": int(row["canonical_revision"]),
-            "canonical_content_digest": row["canonical_content_digest"],
-            "projection_digest": row["projection_digest"],
-            "graph_digest": row["graph_digest"],
-            "pipeline_revision": row["pipeline_revision"],
-            "pipeline_config_digest": row["pipeline_config_digest"],
-            "pipeline_identity_digest": row["pipeline_identity_digest"],
-            "expected_previous_generation_id": row[
-                "expected_previous_generation_id"
-            ],
-            "expected_previous_revision": (
-                None
-                if row["expected_previous_revision"] is None
-                else int(row["expected_previous_revision"])
-            ),
-            "publication_epoch": row["publication_epoch"],
-            "publication_scheduler_owner_id": row[
-                "publication_scheduler_owner_id"
-            ],
-            "publication_epoch_state": row["publication_epoch_state"],
-            "writer_owner_id": row["writer_owner_id"],
-            "writer_owner_pid": int(row["writer_owner_pid"]),
-            "writer_process_started_at": row["writer_process_started_at"],
-            "writer_instance_nonce": row["writer_instance_nonce"],
-            "writer_capability_digest": row["writer_capability_digest"],
-            "publication_capability_digest": row[
-                "publication_capability_digest"
-            ],
-            "witness_sequence": int(row["witness_sequence"]),
-            "state": row["state"],
-        }
-        for row in connection.execute(
-            """
-            SELECT intent.*, epoch.scheduler_owner_id
-                AS publication_scheduler_owner_id,
-                   epoch.state AS publication_epoch_state
-            FROM analytics_projection_activation_intents AS intent
-            JOIN analytics_projection_publication_epochs AS epoch
-              ON epoch.publication_epoch=intent.publication_epoch
-             AND epoch.scheduler_capability_digest=
-                 intent.publication_capability_digest
-            WHERE intent.state='completed'
-            ORDER BY intent.creator_account_id, intent.witness_sequence
-            """
-        )
-    ]
+def _analysis_pair_matches(canonical, projections: BackupManifest) -> bool:
+    from app.analytics.message_analysis.backup import analysis_pair_matches
 
-
-def _paired_witnesses_match(
-    canonical: BackupManifest, projections: BackupManifest, connection: sqlite3.Connection
-) -> bool:
-    # The publication-epoch scheduler/capability identity is only readable
-    # from the canonical connection (see _projections_high_water); a paired
-    # match therefore compares every field a projections-only backup can
-    # see, which is every field below.
-    completed = {
-        (
-            item["account_ref"],
-            item["generation_id"],
-            item["intent_id"],
-            item["canonical_revision"],
-            item["canonical_content_digest"],
-            item["projection_digest"],
-            item["graph_digest"],
-            item["pipeline_revision"],
-            item["pipeline_config_digest"],
-            item["pipeline_identity_digest"],
-            item["expected_previous_generation_id"],
-            item["expected_previous_revision"],
-            item["publication_epoch"],
-            item["witness_sequence"],
-            item["writer_owner_id"],
-            item["writer_owner_pid"],
-            item["writer_process_started_at"],
-            item["writer_instance_nonce"],
-            item["writer_capability_digest"],
-        )
-        for item in canonical.canonical_witnesses
-        if item["state"] == "completed"
-    }
-    accounts = canonical.high_water.get("account_identities", {})
-    account_by_ref = {
-        item["account_ref"]: item["creator_account_id"]
-        for item in canonical.canonical_witnesses
-    }
-    for item in projections.high_water.get("active_generations", []):
-        account = account_by_ref.get(item["account_ref"], "")
-        identity = accounts.get(account)
-        if not identity or identity["revision"] != item["canonical_revision"]:
-            return False
-        if identity["content_digest"] != item["canonical_content_digest"]:
-            # The manifest covers all content. Token-bound generations additionally
-            # require a comparison with their selected rows on the detached copy.
-            from app.analytics.source_tokens import SourceTokens
-            token = SourceTokens().token(connection, account)
-            if token is None or token.identity.content_digest != item["canonical_content_digest"]:
-                return False
-        key = (
-            item["account_ref"],
-            item["generation_id"],
-            item["intent_id"],
-            item["canonical_revision"],
-            item["canonical_content_digest"],
-            item["projection_digest"],
-            item["graph_digest"],
-            item["pipeline_revision"],
-            item["pipeline_config_digest"],
-            item["pipeline_identity_digest"],
-            item["expected_previous_generation_id"],
-            item["expected_previous_revision"],
-            item["publication_epoch"],
-            item["witness_sequence"],
-            item["writer_owner_id"],
-            item["writer_owner_pid"],
-            item["writer_process_started_at"],
-            item["writer_instance_nonce"],
-            item["writer_capability_digest"],
-        )
-        if key not in completed:
-            return False
-    return True
+    if projections.schema_version in ANALYTICS_BACKUP_SCHEMA_VERSIONS:
+        # The current authoritative schema has no completed generation witnesses.
+        return not projections.high_water["active_generations"]
+    return analysis_pair_matches(canonical, projections.high_water["positions"])
 
 
 def _manifest_path(path: Path) -> Path:

@@ -25,7 +25,7 @@ from app.analytics.query_execution import (
     QuestionResultInvalid,
 )
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
-from app.analytics.query_publication import Reading
+from app.analytics.query_canonical import Reading
 from app.security.runtime_policy import (
     AuthContext,
     AuthorizationEpoch,
@@ -89,6 +89,7 @@ def row(
 
 class PreparedReader:
     reading = Reading()
+    expired_at = NOW - timedelta(days=180)
 
     def __init__(self, rows=(), *, account=ACCOUNT, now=NOW):
         self.rows = sorted(
@@ -97,11 +98,7 @@ class PreparedReader:
         self.snapshot = QuestionSnapshot(
             account_ref=account_ref(account),
             source_revision=7,
-            projection_generation=2,
-            generation_id="synthetic-generation",
-            canonical_content_digest=sha("canonical"),
-            projection_digest=sha("projection"),
-            derived_at=now - timedelta(minutes=1),
+            source_snapshot_digest=sha("source"),
             source_message_count=100,
             retention_due_at=now + timedelta(days=1),
         )
@@ -169,13 +166,12 @@ def service(
     )
 
 
-def test_initial_activation_must_precede_request_start():
+@pytest.mark.parametrize("value", [None, "bad"])
+def test_missing_or_invalid_source_snapshot_is_rejected_before_answering(value):
     reader = PreparedReader()
-    reader.snapshot = reader.snapshot.model_copy(update={"derived_at": NOW + timedelta(seconds=1)})
-    clock = iter([NOW, NOW + timedelta(seconds=2)])
-    executor = service(reader, clock=lambda: next(clock, NOW + timedelta(seconds=2)))
+    reader.snapshot = reader.snapshot.model_copy(update={"source_snapshot_digest": value})
     with pytest.raises(QuestionResultInvalid):
-        executor.execute(policy(), plan())
+        service(reader).execute(policy(), plan())
     assert reader.calls == 0
 
 
@@ -300,14 +296,13 @@ def test_cursor_cannot_select_another_account():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("projection_generation", 3),
+        ("source_snapshot_digest", sha("changed-source")),
         ("source_revision", 8),
-        ("generation_id", "synthetic-restored-generation"),
-        ("canonical_content_digest", sha("changed-canonical")),
-        ("projection_digest", sha("changed-projection")),
+        ("source_message_count", 101),
+        ("retention_due_at", NOW + timedelta(hours=12)),
     ],
 )
-def test_cursor_rejects_changed_generation_or_source(field, value):
+def test_cursor_rejects_changed_source(field, value):
     reader = PreparedReader([row("1"), row("2")])
     executor, cursor = first_cursor(reader)
     reader.snapshot = reader.snapshot.model_copy(update={field: value})
@@ -387,7 +382,7 @@ def test_projection_failures_keep_their_availability(status):
     assert error.value.availability == status
 
 
-def test_generation_change_during_read_returns_no_result():
+def test_source_change_during_read_returns_no_result():
     reader = PreparedReader([row("1")])
 
     def change(session, question, after, budget):
@@ -580,7 +575,6 @@ def test_prepared_fixture_answers_keep_scope_evidence_and_unknown_counts(case):
     reader.snapshot = reader.snapshot.model_copy(
         update={
             "source_revision": case["source_revision"],
-            "projection_generation": case["projection_generation"],
             "source_message_count": len(source_times),
             "retention_due_at": min(source_times) + timedelta(days=90)
             if source_times

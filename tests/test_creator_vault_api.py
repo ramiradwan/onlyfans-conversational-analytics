@@ -42,6 +42,14 @@ def reset_manager(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("app.services.retention_maintenance.utc_now", lambda: NOW)
     monkeypatch.delenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", raising=False)
     reset_test_state()
+    # Canonical deletion revisions start over in each test. Reset the matching
+    # receipts in this worker's disposable analysis file at the same boundary.
+    from app.main import configure_analytics_runtime
+
+    projections = configure_analytics_runtime().rows.projections
+    projections.ensure_ready()
+    with projections.database.transaction() as connection:
+        connection.execute("DELETE FROM nlp_erasure_state")
     app.dependency_overrides.clear()
     app.dependency_overrides[get_runtime_policy] = lambda: policy()
     yield
@@ -232,7 +240,7 @@ def test_history_settings_require_publication_before_writing(monkeypatch, method
 
 @pytest.mark.parametrize("failure", [
     "none", "canonical", "bridge", "analytics", "pending_lookup", "expired",
-    "manager", "binding", "operational", "retirement", "retirement_rebuild",
+    "manager", "binding", "operational", "retirement", "retirement_follow",
     "retirement_failure", "retirement_compaction_failure",
 ])
 def test_durable_history_startup_gates_allow_shell_before_checks(tmp_path, failure):
@@ -271,8 +279,7 @@ retirement = failure.startswith('retirement')
 migration_entered, migration_release = Event(), Event()
 compaction_entered, compaction_release = Event(), Event()
 retry_retirement = Event()
-scan_entered, scan_release = Event(), Event()
-build_entered, build_release = Event(), Event()
+follow_entered, follow_release = Event(), Event()
 if retirement:
     from dataclasses import replace
     from app.analytics.database import ProjectionsDatabase
@@ -285,7 +292,6 @@ if retirement:
         db.execute('INSERT INTO fixture_pages VALUES(zeroblob(131072))')
         db.execute('DROP TABLE fixture_pages')
         assert db.execute('PRAGMA freelist_count').fetchone()[0] > 0
-    previous.release_wal_anchor()
     apply = MigrationRunner._apply
     compact = MigrationRunner._compact_graph_retirement
 
@@ -299,7 +305,7 @@ if retirement:
         return apply(db, migration)
 
     def held_compaction(runner, db):
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 53
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
         compaction_entered.set()
         assert compaction_release.wait(15)
         if failure == 'retirement_compaction_failure':
@@ -311,29 +317,21 @@ if retirement:
 
 wall = datetime.now(timezone.utc)
 periodic = Event()
-if failure == 'retirement_rebuild':
-    import asyncio
-    from app.analytics.scheduling import InProcessProjectionScheduler
-    from tests.test_analytics_backend_rework import seed_canonical_snapshot, snapshot
+if failure == 'retirement_follow':
+    from app.analytics.message_analysis.thread import MessageAnalysisFollower
+    from tests.test_projection_v2 import commit_seed, raw_message
 
-    seed_canonical_snapshot(repositories.history, replace(
-        snapshot("creator-alpha"), creator_account_id=DEV_ACCOUNT_ID,
-    ))
-    check_current = InProcessProjectionScheduler._projection_is_current
-    build = InProcessProjectionScheduler._build_observed
+    message = raw_message("saved")
+    message["sent_at"] = wall.isoformat()
+    commit_seed(repositories, account_id=DEV_ACCOUNT_ID, messages=[message])
+    follow = MessageAnalysisFollower._work
 
-    async def held_scan(self, account, revision, **options):
-        scan_entered.set()
-        assert await asyncio.to_thread(scan_release.wait, 15)
-        return await check_current(self, account, revision, **options)
+    def held_follow(self, rows):
+        follow_entered.set()
+        assert follow_release.wait(15)
+        return follow(self, rows)
 
-    def held_build(self, account, *args):
-        build_entered.set()
-        assert build_release.wait(15)
-        return build(self, account, *args)
-
-    InProcessProjectionScheduler._projection_is_current = held_scan
-    InProcessProjectionScheduler._build_observed = held_build
+    MessageAnalysisFollower._work = held_follow
 
 if failure == 'expired':
     from tests.test_creator_vault_retention import seed_message
@@ -432,9 +430,6 @@ def readiness(client, inbox, analytics, findings=None):
     assert reply.status_code == 200, 'readiness did not answer during startup'
     assert reply.headers['Cache-Control'] == 'no-store'
     state = reply.json()
-    if failure == 'retirement_rebuild':
-        # The first sweep removes the message of this fixture while the app is open.
-        state['removals'] = 0
     assert state == {
         'inbox': inbox, 'findings': findings or analytics, 'analytics': analytics, 'removals': 0}, state
 
@@ -559,43 +554,30 @@ with TestClient(app) as client:
                         readiness(client, 'ready', 'starting')
                         assert client.get(analytics_url).json()['detail']['availability'] == 'building'
                         compaction_release.set()
-                if failure == 'retirement_rebuild':
-                    assert scan_entered.wait(5)
-                    wait_status(client, analytics_url, 200)
-                    # The saved report needs only the open store. The Summary waits for its rebuild.
-                    readiness(client, 'ready', 'starting', findings='ready')
-                    scan_release.set()
-                    assert build_entered.wait(5)
-                    readiness(client, 'ready', 'starting', findings='ready')
+                failed_retirement = failure in {'retirement_failure', 'retirement_compaction_failure'}
+                want = 'unavailable' if failure == 'analytics' or failed_retirement else 'ready'
+                wait_readiness(client, 'ready', want)
+                if failure == 'retirement_follow':
+                    # The inbox and findings need only their open stores. Saved metrics
+                    # must not answer until the follower has counted the message.
+                    assert follow_entered.wait(5)
+                    assert insights_service.saved_metrics(DEV_ACCOUNT_ID) is None
+                    assert client.get(analytics_url).json() == {'fixture': 'saved'}
                     saved_cookie = client.cookies.get(settings.bridge_session_cookie_name)
                     client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
                         DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
                     )))
-                    readiness(client, 'ready', 'starting', findings='ready')
-                    client.cookies.set(settings.bridge_session_cookie_name, saved_cookie)
-                    build_release.set()
-                failed_retirement = failure in {'retirement_failure', 'retirement_compaction_failure'}
-                want = 'unavailable' if failure == 'analytics' or failed_retirement else 'ready'
-                wait_readiness(client, 'ready', want)
-                if failure == 'retirement_rebuild':
-                    wait_status(client, '/api/v1/insights/full', 200)
-                    client.cookies.set(settings.bridge_session_cookie_name, local_session_token(AuthContext(
-                        DEV_PRINCIPAL_ID, 'empty-fixture', 'creator', 'synthetic-platform', 'synthetic-session',
-                    )))
                     readiness(client, 'ready', 'ready')
                     client.cookies.set(settings.bridge_session_cookie_name, saved_cookie)
-                    scan_entered.clear()
-                    scan_release.clear()
-                    scheduler = runtime.projection_scheduler()
-                    revision = client.portal.call(scheduler.canonical_revision, DEV_ACCOUNT_ID)
-                    client.portal.call(scheduler.request_recovery, DEV_ACCOUNT_ID, revision)
-                    assert scan_entered.wait(5)
+                    follow_release.set()
+                    deadline = monotonic() + 10
+                    while (metrics := insights_service.saved_metrics(DEV_ACCOUNT_ID)) is None and monotonic() < deadline:
+                        sleep(.05)
+                    assert metrics and metrics["creator_metrics"]["message_count"] == 1
                     readiness(client, 'ready', 'ready')
-                    scan_release.set()
-                    wait_readiness(client, 'ready', 'ready')
                 if failure == 'analytics':
                     LazySQLiteAnalyticsProjectionStore._open_checked_store = open_analytics
-                    store = runtime.analytics_runtime().pipeline.projections
+                    store = runtime.analytics_runtime().rows.projections
                     try:
                         store.ensure_ready()
                     except ProjectionStorageUnavailable:
@@ -614,7 +596,7 @@ with TestClient(app) as client:
                         'retryable': True,
                     }}
                     with previous.read() as db:
-                        expected_version = 42 if failure == 'retirement_failure' else 53
+                        expected_version = 42 if failure == 'retirement_failure' else 54
                         assert db.execute('PRAGMA user_version').fetchone()[0] == expected_version
                     if failure == 'retirement_failure':
                         retry_retirement.set()
@@ -634,8 +616,7 @@ with TestClient(app) as client:
         binding_release.set()
         migration_release.set()
         compaction_release.set()
-        scan_release.set()
-        build_release.set()
+        follow_release.set()
 """
     child = subprocess.run([sys.executable, "-c", script, failure], env=env,
                            capture_output=True, text=True, timeout=45)
@@ -780,7 +761,6 @@ def test_durable_deletion_keeps_analytics_fenced_without_waiting_in_startup(tmp_
 from threading import Event
 from time import monotonic, sleep
 
-from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from app.analytics.opaque_refs import account_ref
 from app.core.config import settings
@@ -798,7 +778,6 @@ retention.delete_message(DEV_ACCOUNT_ID, 'deleted-message')
 from app import main
 from app.analytics import runtime
 from app.bootstrap import analytics_source
-from app.services import insights_service
 started, release, expired, erased = Event(), Event(), Event(), Event()
 acknowledging, release_acknowledgement = Event(), Event()
 acknowledge = ManagedDeletionOperations.acknowledge
@@ -823,12 +802,8 @@ def erase(account, revision, *, account_wide, **kwargs):
             'deletion_evidence': ManagedDeletionOperations(repositories.database).evidence(account, revision),
             'store_identity': 'synthetic-retained-analysis', 'account_revision': account_wide}
 
-async def retained_read(*args, **kwargs):
-    return JSONResponse({'derived_messages': [] if erased.is_set() else ['deleted-message']})
-
 runtime.reconcile_findings_erasure = erase
 ManagedDeletionOperations.acknowledge = held_acknowledgement
-insights_service.build_analytics_update = retained_read
 with TestClient(main.app) as client:
     try:
         assert client.get('/').status_code == 200
@@ -838,28 +813,27 @@ with TestClient(main.app) as client:
         while analytics_source.storage_state() != 'ready' and monotonic() < deadline:
             sleep(.05)
         assert analytics_source.storage_state() == 'ready', 'analytics storage did not open'
-        response = client.get('/api/v1/insights/full')
+        response = client.get('/api/v1/insights/questions')
         assert response.status_code == 503, response.text
-        assert 'deleted-message' not in response.text
         reply = client.get('/api/v1/startup/readiness')
         assert reply.status_code == 200
-        assert reply.json() == {'inbox': 'ready', 'findings': 'starting', 'analytics': 'starting', 'removals': 0}
+        assert reply.json() == {'inbox': 'ready', 'findings': 'starting', 'analytics': 'ready', 'removals': 0}
         release.set()
         assert acknowledging.wait(5), 'startup erasure stopped at the routine step limit'
         assert erased.is_set()
-        assert client.get('/api/v1/insights/full').status_code == 503, 'analytics served before canonical acknowledgement'
-        assert client.get('/api/v1/startup/readiness').json()['analytics'] == 'starting', 'readiness opened before canonical acknowledgement'
+        assert client.get('/api/v1/insights/questions').status_code == 503, 'analytics served before canonical acknowledgement'
+        assert client.get('/api/v1/startup/readiness').json()['findings'] == 'starting', 'readiness opened before canonical acknowledgement'
     finally:
         release.set()
         release_acknowledgement.set()
     deadline = monotonic() + 5
     while monotonic() < deadline:
-        response = client.get('/api/v1/insights/full')
+        response = client.get('/api/v1/insights/questions')
         if response.status_code == 200:
             break
         sleep(.05)
     assert response.status_code == 200, 'startup erasure stopped at the routine step limit'
-    assert response.json() == {'derived_messages': []}
+    assert response.json()['questions']
     expected = {'inbox': 'ready', 'findings': 'ready', 'analytics': 'ready', 'removals': 0}
     deadline = monotonic() + 5
     while monotonic() < deadline:
@@ -875,8 +849,6 @@ with TestClient(main.app) as client:
 
 
 def test_readiness_follows_a_new_deletion_until_durable_acknowledgement(monkeypatch):
-    from fastapi.responses import JSONResponse
-
     from app.persistence.deletion_operations import ManagedDeletionOperations
     from app.persistence.retention import CreatorVaultRetention
 
@@ -884,31 +856,42 @@ def test_readiness_follows_a_new_deletion_until_durable_acknowledgement(monkeypa
     operations = ManagedDeletionOperations(database)
     retention = CreatorVaultRetention(database)
 
-    async def retained_read(*args, **kwargs):
-        return JSONResponse({"saved": True})
-
     # This test supplies both receipts. The worker can otherwise acknowledge
     # the latest deletion as soon as it sees that the findings store is absent.
     monkeypatch.setattr("app.analytics.runtime.reconcile_findings_erasure", lambda *args, **kwargs: None)
-    monkeypatch.setattr("app.services.insights_service.build_analytics_update", retained_read)
-    insights = "/api/v1/insights/full"
+    insights = "/api/v1/insights/questions"
+    seed_message(message_id="new-deletion")
+    seed_message(message_id="kept")
     with TestClient(app) as client:
+        from app.services.insights_service import saved_metrics
+
+        def counted(expected):
+            metrics = saved_metrics(DEV_ACCOUNT_ID)
+            return metrics is not None and metrics["creator_metrics"]["message_count"] == expected
+
+        client.portal.call(wait_for_test_state, lambda: counted(2))
         assert client.get(insights).status_code == 200
-        assert client.get(READINESS).json()["analytics"] == "ready"
+        assert client.get(READINESS).json()["findings"] == "ready"
         current = retention.delete_message(DEV_ACCOUNT_ID, "new-deletion")
         assert client.get(insights).status_code == 503
-        assert client.get(READINESS).json()["analytics"] == "starting", "readiness missed a new deletion"
+        status = client.get(READINESS).json()
+        assert status["findings"] == "starting", "readiness missed a new deletion"
+        # Summary can answer from current rows while other reports remain fenced.
+        assert status["analytics"] == "ready"
+        client.portal.call(wait_for_test_state, lambda: counted(1))
+        assert client.get("/api/v1/insights/full").status_code == 200
+        assert client.get(insights).status_code == 503
 
         newer = retention.delete_message(DEV_ACCOUNT_ID, "newer-deletion")
         receipt = {"target_revision": current, "account_revision": current, "store_identity": "synthetic-store"}
         assert operations.acknowledge(DEV_ACCOUNT_ID, current, "synthetic-store", json.dumps(receipt)) is False
         assert client.get(insights).status_code == 503
-        assert client.get(READINESS).json()["analytics"] == "starting"
+        assert client.get(READINESS).json()["findings"] == "starting"
         receipt.update(target_revision=newer, account_revision=newer,
                        deletion_evidence=operations.evidence(DEV_ACCOUNT_ID, newer))
         assert operations.acknowledge(DEV_ACCOUNT_ID, newer, "synthetic-store", json.dumps(receipt))
         assert client.get(insights).status_code == 200
-        assert client.get(READINESS).json()["analytics"] == "ready"
+        assert client.get(READINESS).json()["findings"] == "ready"
 
 
 def test_creator_vault_commands_are_creator_authorized_and_gate_indefinite() -> None:

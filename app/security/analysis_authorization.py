@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Literal
 
 from app.persistence import sqlite_api as sqlite3
@@ -21,14 +19,11 @@ from app.security.runtime_policy import (
     RuntimeAuthorizationDenied,
     RuntimePolicy,
     require_analysis_run,
-    require_identity,
-    require_role,
 )
 
 _ANALYSIS_CAPABILITY = "analysis-run"
 _ANALYSIS_ARTIFACT_FAMILY = "analysis-artifact"
 _ANALYSIS_MAJOR_VERSION = 3
-_CREATOR_REBUILD: ContextVar[RuntimePolicy | None] = ContextVar("creator_rebuild", default=None)
 
 CommercialReadiness = Literal["required", "active", "unavailable"]
 AnalysisAdmissionReadiness = Literal["blocked", "admitted"]
@@ -273,60 +268,9 @@ def build_current_analysis_policy(
         return _current_analysis_policy(store, connection, identity, licenses)
 
 
-def creator_rebuild_policy(store: SQLiteAuthenticationStore, session: RuntimePolicy) -> RuntimePolicy:
-    """Bind one explicit rebuild to the live creator session and its exact grants."""
-    require_role(session, "creator")
-    identity = require_identity(session)
-    if not session.signed_object_reference_ids:
-        raise _denied("Current creator session is required")
-
-    with store.database.read_snapshot() as connection:
-        try:
-            if store.desktop_lock_state(connection)[1]:
-                raise AuthenticationStateError("The desktop is locked")
-            identity_policy = store.build_runtime_policy_from_grants(
-                identity, session.signed_object_reference_ids, connection=connection)
-        except (AuthenticationStateError, ValueError) as error:
-            raise _denied("Current identity/account authority is required") from error
-        licenses = _bound_capability_licenses(connection, identity_policy)
-        admitted = _current_analysis_policy(store, connection, identity, licenses)
-        if (set(admitted.signed_object_reference_ids) != set(session.signed_object_reference_ids)
-                or session.expires_at is None or admitted.expires_at is None):
-            raise _denied("Creator rebuild authority has changed")
-        # A queued request may span an unrelated epoch change. Check the original
-        # session, expiry and revocation observations against the current epoch,
-        # and check them last because the session may expire meanwhile.
-        live = replace(session, authorization_epoch=admitted.authorization_epoch)
-        if not store.bridge_session_is_current(live, connection=connection):
-            raise _denied("Current creator session is required")
-    return replace(admitted, expires_at=min(session.expires_at, admitted.expires_at),
-                   revocations=tuple(dict.fromkeys((*admitted.revocations, *session.revocations))))
-
-
-@contextmanager
-def creator_rebuild_scope(store: SQLiteAuthenticationStore, session: RuntimePolicy):
-    """Make the creator's authority available only within this worker operation."""
-    creator_rebuild_policy(store, session)
-    token = _CREATOR_REBUILD.set(session)
-    try:
-        yield
-    finally:
-        _CREATOR_REBUILD.reset(token)
-
-
 def require_stored_analysis_run(
     store: SQLiteAuthenticationStore,
     creator_account_id: str,
 ) -> RuntimePolicy:
-    """Require the account's stored authority right before new analysis work.
-
-    A creator's rebuild rests on its own session. Other work rests on the
-    account's binding, grants and licence, and needs no connected Agent.
-    """
-
-    session = _CREATOR_REBUILD.get()
-    if session is None:
-        return build_current_analysis_policy(store, AuthContext("local-analysis", creator_account_id, "agent"))
-    if require_identity(session).creator_account_id != creator_account_id:
-        raise _denied("Creator rebuild authority has changed")
-    return creator_rebuild_policy(store, session)
+    """Require the account binding, grants and licence right before new analysis work."""
+    return build_current_analysis_policy(store, AuthContext("local-analysis", creator_account_id, "agent"))

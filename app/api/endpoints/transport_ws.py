@@ -338,7 +338,7 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
                     and message.payload.change.type == "coverage.observed"):
                 lease.refused_coverage_seq = message.payload.source_seq
                 transport_manager.schedule_projection(lease.creator_account_id)
-                await _schedule_analytics_rebuild(lease.creator_account_id, lease.principal_id)
+                _schedule_report_maintenance(lease.creator_account_id, lease.principal_id)
                 state = await transport_manager.resume_state_for(lease)
                 if state is None:
                     return False
@@ -397,7 +397,7 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
         )
         if outcome.canonical_revision is not None:
             transport_manager.schedule_projection(lease.creator_account_id)
-            await _schedule_analytics_rebuild(
+            _schedule_report_maintenance(
                 lease.creator_account_id,
                 lease.principal_id,
             )
@@ -430,13 +430,13 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
     return True
 
 
-async def _schedule_analytics_rebuild(
+def _schedule_report_maintenance(
     account_id: str,
     principal_id: str,
 ) -> None:
     """Queue new analytics work only under current local commercial authority."""
 
-    from app.analytics.runtime import request_projection_rebuild
+    from app.analytics.runtime import request_report_maintenance
 
     try:
         policy = build_runtime_policy(
@@ -449,7 +449,7 @@ async def _schedule_analytics_rebuild(
         require_current_analysis_run(policy)
     except RuntimeAuthorizationDenied:
         logger.warning(
-            "[ANALYTICS] post-commit projection rebuild denied: "
+            "[ANALYTICS] post-commit report maintenance denied: "
             "analysis_run_not_authorized"
         )
         return
@@ -460,10 +460,10 @@ async def _schedule_analytics_rebuild(
         return
 
     try:
-        await request_projection_rebuild(account_id)
+        request_report_maintenance(account_id)
     except Exception:
         logger.exception(
-            "[ANALYTICS] post-commit projection rebuild scheduling failed"
+            "[ANALYTICS] post-commit report maintenance scheduling failed"
         )
 
 
@@ -529,7 +529,7 @@ async def _agent_socket(websocket: WebSocket, *, authenticate=None) -> None:
         checkpoint, pending_snapshot = state
         if hello.payload.last_acknowledged_source_seq > (checkpoint or 0):
             transport_manager.schedule_projection(account_id)
-            await _schedule_analytics_rebuild(account_id, principal_id)
+            _schedule_report_maintenance(account_id, principal_id)
         resume_action = (
             "resume"
             if checkpoint is not None
@@ -669,8 +669,11 @@ def _guard_pairing_reader(websocket, binding):
 
                 def sample(account, deleting):
                     scheduler = getattr(websocket.app.state, "analytics_scheduler", None)
-                    database = scheduler and getattr(scheduler.pipeline.projections, "database", None)
-                    if database is None or (rows_only and scheduler.pipeline.message_analysis is None):
+                    if scheduler is None or scheduler.closed:
+                        return None
+                    rows = scheduler.rows
+                    database = rows.projections.database
+                    if database is None:
                         return None
                     if deleting and binding.report:
                         websocket.state.progress_stage = (True,)
@@ -678,11 +681,8 @@ def _guard_pairing_reader(websocket, binding):
                         now=websocket.app.state.report_clock().timestamp(),
                         stage=(lambda value: setattr(websocket.state, "progress_stage", value)) if binding.report else None,
                         schedule=lambda delay: setattr(websocket.state, "publication_delay", delay))
-                    rows = scheduler.pipeline.message_analysis
-                    if rows is None and rows_only:
+                    if heads is None:
                         return None
-                    if rows is None or heads is None:
-                        return heads
                     wait = websocket.state.rows_told + ROWS_SECONDS - monotonic() if known else 0
                     if wait > 0:
                         # The newest state is read and sent when the time is over.
@@ -800,7 +800,9 @@ def _guard_pairing_reader(websocket, binding):
             websocket.state.model_reader = lambda: read_report(True)
             websocket.state.progress_reader = read_report
             websocket.state.publication_reader = read_publications
-            websocket.state.publication_path = settings.analytics_projection_database_path
+            scheduler = getattr(websocket.app.state, "analytics_scheduler", None)
+            websocket.state.publication_path = (scheduler.rows.projections.path if scheduler is not None
+                                                else settings.analytics_projection_database_path)
 
 
 async def _await_inbox(websocket: WebSocket, account_id: str, marker: str | None, admitted) -> None:

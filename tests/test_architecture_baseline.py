@@ -338,13 +338,7 @@ def test_composition_census_fences_governance_and_ci_remain_closed() -> None:
         ROOT / "docs/adr/0012-brain-internal-boundaries.md"
     ).read_text(encoding="utf-8")
 
-    exception = _manifest()["exceptions"]
-    assert len(exception) == 1
-    assert exception[0]["status"] == "current_design"
-    assert exception[0]["expires"] is None
-    assert exception[0]["tracking_issue"] == "DESIGN-PROJECTION-ACTIVATION-IDENTITY"
-    assert exception[0]["source"] == "app/persistence/projection_activation.py"
-    assert exception[0]["target"] == "app.analytics"
+    assert _manifest()["exceptions"] == []
 
 
 def test_computed_baseline_counts_are_stable() -> None:
@@ -353,12 +347,12 @@ def test_computed_baseline_counts_are_stable() -> None:
         "semantic_invariants": 22,
         "qualified_semantic_invariants": 13,
         "permanent_semantic_oracle_falsifiers": 8,
-        "rules": 13,
+        "rules": 12,
         "enforced_rules": 11,
-        "documented_rules": 2,
+        "documented_rules": 1,
         "rule_scoped_permanent_architecture_negative_controls": 11,
         "temporary_exceptions": 0,
-        "current_design_exceptions": 1,
+        "current_design_exceptions": 0,
         "protected_impact_classifier_rules": 22,
         "python_prohibited_dependency_contracts": 5,
         "unclassified_tracked_production_paths": 0,

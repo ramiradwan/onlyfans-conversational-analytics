@@ -21,8 +21,7 @@ from app.analytics.message_analysis.follow import MessageAnalysisWorker
 from app.analytics.message_analysis.position import EXPIRY_MARGIN_US, RESULT_RETENTION
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, read_message_analysis
 from app.analytics.message_analysis.rows import DAY_US, MILLION, MessageAnalyzer, digest, microseconds, moment, read_rows
-from app.analytics.opaque_refs import REF_PREFIXES, account_ref, conversation_ref
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.opaque_refs import REF_PREFIXES, account_ref, conversation_ref, message_ref
 from app.analytics.query_facts import imported_history_kind
 from app.models.analytics import AnalyticsProjection
 from app.persistence.database import CanonicalSQLite
@@ -30,8 +29,9 @@ from app.persistence.history import HistoryRepository, StreamKey
 from app.persistence.migrations import MigrationRunner
 from app.persistence.retention import CreatorVaultRetention
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
-from app.services.insights_service import _analytics_update_from_projection
+from app.services.insights_service import _analytics_update
 from tests.kept_connections import connections_kept
+from tests.summary_oracle import summary_from_export
 
 NOW = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
 NAMESPACE = UUID("40000000-0000-4000-8000-000000000001")
@@ -344,16 +344,17 @@ def event_kind(chat: str, kind: str, number: int) -> dict:
 
 def published(world: World, account: Account) -> tuple[AnalyticsProjection, list[tuple[str, int]]]:
     """The full analysis of the messages that are to be shown, and the chat and time of each one whose analysis fails."""
-    pipeline = AnalyticsPipeline(HistoryAnalyticsSource(world.history), clock=lambda: world.now)
-    pipeline._build_cutoff = lambda: moment(world.cut())
-    model, failed = pipeline.source.account_read_model(account.name), []
+    from app.analytics.graph_export import export_account
+
+    model = HistoryAnalyticsSource(world.history).account_read_model(account.name)
+    failed = []
     for chat, conversation in model.conversations.items():
         answered = [message for message in conversation["messages"] if not world.analyzer.fails(message["text"])]
         failed += [(conversation_ref(account.name, chat), microseconds(datetime.fromisoformat(message["sent_at"])))
                    for message in conversation["messages"]
                    if message not in answered and imported_history_kind(message.get("event_kind"), chat) != "system"]
         conversation["messages"] = [message | dict(source_ordinal=number) for number, message in enumerate(answered)]
-    projection = pipeline._build(account.name, model, projection_generation=1).projection
+    projection = export_account(account.name, model, cutoff=moment(world.cut())).projection
     failed = [(chat, at) for chat, at in failed if at > world.cut()]
     return _with_failed(projection, failed), failed
 
@@ -392,7 +393,7 @@ def _metrics_with_failed(metrics, messages, lost: int):
 
 def expected_summary(projection: AnalyticsProjection, failed: list[tuple[str, int]], start, end) -> dict:
     """The Summary of the full analysis, with the failed messages of the period as eligible ones."""
-    found = _analytics_update_from_projection(projection, start, end).model_dump()
+    found = summary_from_export(projection, start, end).model_dump()
     slices, analyzed = found["slice_provenance"], found["slice_provenance"]["topics"]["sample_count"]
     lost = sum((start is None or at >= microseconds(start)) and (end is None or at <= microseconds(end)) for _, at in failed)
     for provenance in (found["sentiment_trend"]["provenance"], found["sentiment_trend"]["range_provenance"],
@@ -450,7 +451,7 @@ def windows(random: Random, now: datetime, days: float, moments):
 
 def summary(values, start, end) -> dict:
     """The Summary as the app hands it out, from the rows."""
-    return _analytics_update_from_projection(values, start, end, values.window_totals).model_dump()
+    return _analytics_update(values, start, end).model_dump()
 
 
 def stored_rows(world: World, account: Account | None = None) -> dict:
@@ -463,12 +464,13 @@ def stored_rows(world: World, account: Account | None = None) -> dict:
     return {place: row for place, (owner, row) in found.items() if owner == digest(account_ref(account.name))}
 
 
-def expected_rows(world: World, account: Account, projection: AnalyticsProjection) -> list:
+def expected_rows(projection: AnalyticsProjection) -> list:
     """Rows in the form of ``comparable``, from the full analysis."""
     found = []
     for message in projection.message_enrichments:
         subjects = message.topic_entities
-        found.append((message.conversation_ref, message.participant_ref, microseconds(message.sent_at), int(message.direction == "inbound"),
+        found.append((message.message_ref, message.conversation_ref, message.participant_ref,
+                      microseconds(message.sent_at), int(message.direction == "inbound"),
                       message.sentiment.label.value, *map(_millionths, (message.sentiment.score, message.sentiment.confidence)),
                       message.engagement.state.value, _millionths(message.engagement.confidence),
                       tuple((topic.topic_ref, topic.taxonomy_id, _millionths(topic.confidence)) for topic in subjects.topics)
@@ -476,16 +478,29 @@ def expected_rows(world: World, account: Account, projection: AnalyticsProjectio
     return sorted(found)
 
 
-def comparable(rows) -> list:
+def comparable(rows: dict, canonical, account: str) -> list:
+    """Bind each stored result to its own canonical message, even when timestamps tie."""
+    references = {}
+    for place, chat, message, epoch, sequence in canonical.execute(
+            "SELECT rowid,chat_id,message_id,winning_stream_epoch,winning_source_seq FROM account_messages "
+            "WHERE creator_account_id=? AND is_deleted=0", (account,)):
+        if place in rows:
+            row = rows[place]
+            if (row.message_id, row.stream_epoch, row.source_seq) != (message, epoch, sequence):
+                raise ValueError("analysis_message_changed")
+            references[place] = message_ref(account, chat, message)
+    if len(references) != len(rows):
+        raise ValueError("orphan_analysis_message")
     labels = {1: "positive", 0: "neutral", -1: "negative"}
 
     def reference(domain, value):
         return f"{REF_PREFIXES[domain]}:{value.hex()}"
     return sorted((
-        reference("conversation", row.conversation_ref), reference("participant", row.participant_ref), row.at, row.inbound,
+        references[place], reference("conversation", row.conversation_ref), reference("participant", row.participant_ref),
+        row.at, row.inbound,
         labels[row.sentiment], row.score, row.confidence, row.state, row.state_confidence,
         tuple((reference({1: "topic", 2: "entity"}[mention.kind], mention.subject_ref), mention.category, mention.confidence)
-              for mention in row.mentions)) for row in rows)
+              for mention in row.mentions)) for place, row in rows.items())
 
 
 def _millionths(value: float) -> int:
@@ -527,16 +542,20 @@ def sums_of(rows: dict) -> tuple[dict, dict]:
 
 def stored_sums(world: World) -> dict[bytes, tuple[dict, dict]]:
     with world.rows.read_snapshot() as db:
-        chats = dict(db.execute("SELECT chat_no,conversation_ref FROM message_analysis_chats").fetchall())
-        accounts = dict(db.execute("SELECT account_no,account_ref FROM message_analysis_accounts").fetchall())
+        return read_sums(db)
 
-        def key(scope, value):
-            return scope, {0: lambda: None, 1: lambda: chats[value], 2: lambda: value}[scope]()
-        found = {reference: ({}, {}) for reference in accounts.values()}
-        for row in db.execute(f"SELECT account_no,scope,key,{','.join(SUMS)} FROM message_analysis_sums"):
-            found[accounts[row[0]]][0][key(row[1], row[2])] = tuple(row)[3:]
-        for account, scope, value, kind, name, count in db.execute("SELECT * FROM message_analysis_label_sums"):
-            found[accounts[account]][1][(*key(scope, value), kind, name)] = count
+
+def read_sums(db) -> dict[bytes, tuple[dict, dict]]:
+    chats = dict(db.execute("SELECT chat_no,conversation_ref FROM message_analysis_chats").fetchall())
+    accounts = dict(db.execute("SELECT account_no,account_ref FROM message_analysis_accounts").fetchall())
+
+    def key(scope, value):
+        return scope, {0: lambda: None, 1: lambda: chats[value], 2: lambda: value}[scope]()
+    found = {reference: ({}, {}) for reference in accounts.values()}
+    for row in db.execute(f"SELECT account_no,scope,key,{','.join(SUMS)} FROM message_analysis_sums"):
+        found[accounts[row[0]]][0][key(row[1], row[2])] = tuple(row)[3:]
+    for account, scope, value, kind, name, count in db.execute("SELECT * FROM message_analysis_label_sums"):
+        found[accounts[account]][1][(*key(scope, value), kind, name)] = count
     return found
 
 
@@ -551,8 +570,9 @@ def _check_equal(world: World) -> None:
     for account in world.accounts:
         projection, failed = published(world, account)
         rows = stored_rows(world, account)
-        expected = expected_rows(world, account, projection)
-        assert comparable(rows.values()) == expected
+        expected = expected_rows(projection)
+        with world.messages.read_snapshot() as canonical:
+            assert comparable(rows, canonical, account.name) == expected
         assert stored[digest(account_ref(account.name))] == sums_of(rows)
         with world.read(account) as values:
             for start, end in windows(world.random, world.now, 95 if world.archive else 30, [row.at for row in rows.values()]):
@@ -587,3 +607,12 @@ def check_nothing_removed_is_shown(world: World) -> int:
             assert counted is None or sum(at > world.cut() for at in times) <= counted <= sum(at > oldest for at in times)
             shown += 1
     return shown
+
+
+def settle_rows(messages, rows, clock):
+    """Catch the real worker up with a small seeded inbox, without racing a thread."""
+    worker = MessageAnalysisWorker(messages, rows, MessageAnalyzer(), lambda _: True, clock)
+    for _ in range(1_000):
+        if worker.step() is None:
+            return
+    raise AssertionError("analysis worker did not come to rest")

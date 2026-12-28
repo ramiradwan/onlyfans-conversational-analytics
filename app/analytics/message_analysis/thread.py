@@ -13,16 +13,17 @@ from threading import Event, Thread
 from time import monotonic, perf_counter
 from typing import Any, TypeVar
 
-from app.analytics.graph_analysis_versions import remove_left_versions
 from app.analytics.message_analysis.follow import MessageAnalysisWorker
 from app.analytics.message_analysis.position import RESULT_RETENTION, read_heads
 from app.analytics.message_analysis.read import (
-    MessageAnalysis, MessageAnalysisUnavailable, message_analysis_follows, read_message_analysis, source_snapshot,
+    MessageAnalysis, MessageAnalysisUnavailable, message_analysis_follows, read_message_analysis,
 )
 from app.analytics.message_analysis.rows import MessageAnalyzer, message_day, microseconds
+from app.analytics.query_sql import source_snapshot
 from app.analytics.source_tokens import publication_cut
 from app.core.readiness import erasure_due
-from app.persistence.database import CanonicalSQLite, LocalSQLite
+from app.persistence import sqlite_api
+from app.persistence.database import CanonicalSQLite, LocalSQLite, SQLiteConfigurationError
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +56,11 @@ class Goal:
 
 
 class MessageAnalysisFollower:
-    """Follow the messages and answer from the rows while ``enabled``. Otherwise remove what an earlier run has left, and end."""
+    """Keep analysis in step with committed messages and open consistent snapshots."""
 
     def __init__(self, messages: CanonicalSQLite, projections: Any, admitted: Callable[[str], bool],
-                 clock: Callable[[], datetime], *, enabled: bool) -> None:
-        self._messages, self._projections, self._admitted, self._clock, self.enabled = messages, projections, admitted, clock, enabled
+                 clock: Callable[[], datetime]) -> None:
+        self._messages, self.projections, self._admitted, self._clock = messages, projections, admitted, clock
         self._wake, self._stopped, self._refused, self._analyze = Event(), Event(), False, False
         self._thread: Thread | None = None
         self._disk_full = False
@@ -92,7 +93,7 @@ class MessageAnalysisFollower:
             with self._messages.read_snapshot() as source:
                 head = read_heads(source, account).get(account)
             goal = self._goals[account] = Goal(removal, head.revision if head else 0)
-        while not self._reached(account, goal, self._projections.database, self._messages):
+        while not self._reached(account, goal, self.projections.database, self._messages):
             if monotonic() + FOLLOWS_SECONDS > until or self._stopped.wait(FOLLOWS_SECONDS):
                 return False
         return True
@@ -107,7 +108,7 @@ class MessageAnalysisFollower:
 
     @property
     def opened(self) -> bool:
-        return self._projections.database is not None
+        return self.projections.database is not None
 
     def read(self, account: str, consume: Callable[[MessageAnalysis], Answer], timeout: float = READ_SECONDS) -> Answer:
         """Answer from the rows at the committed state of the messages, without anything that was removed meanwhile.
@@ -129,15 +130,19 @@ class MessageAnalysisFollower:
     @contextmanager
     def snapshot(self, account: str, *, verify=None, budget=None):
         """Pin both files for one read and check the removal fence and expiry again on success."""
-        rows = self._projections.database
+        rows = self.projections.database
         if rows is None:
             raise MessageAnalysisUnavailable("opening")
-        with read_message_analysis(rows, self._messages, account, self._analyzer, expired_at=self._clock() - RESULT_RETENTION,
-                                   admitted=self._admitted, budget=budget) as state:
-            cut = publication_cut(state.messages, account)
-            yield state, cut
-        if not self._same_removals(account, cut, verify, budget):
-            raise MessageAnalysisUnavailable("behind")
+        try:
+            with read_message_analysis(rows, self._messages, account, self._analyzer, expired_at=self._clock() - RESULT_RETENTION,
+                                       admitted=self._admitted, budget=budget) as state:
+                cut = publication_cut(state.messages, account)
+                yield state, cut
+            if rows is not self.projections.database or not self._same_removals(account, cut, verify, budget):
+                raise MessageAnalysisUnavailable("behind")
+        except (SQLiteConfigurationError, sqlite_api.Error) as error:
+            # A replaced or damaged file must be reopened by its owner, never by a reader.
+            raise MessageAnalysisUnavailable("opening") from error
         if state.oldest <= microseconds(self._clock() - RESULT_RETENTION):
             raise MessageAnalysisUnavailable("expired")
 
@@ -186,14 +191,16 @@ class MessageAnalysisFollower:
     def _run(self) -> None:
         with self._messages.observe_commits(self._wake.set):
             while not self._stopped.is_set():
-                rows = self._projections.database
-                if rows is None:
-                    # The app opens and, if necessary, replaces the analytics file.
-                    self._stopped.wait(1.0)
-                    continue
+                rows = self.projections.database
                 try:
-                    if self._work(rows):
+                    if self.projections.initial_validation_failed:
                         return
+                    self.projections.ensure_ready()
+                    rows = self.projections.database
+                    if rows is None:
+                        self._stopped.wait(1.0)
+                        continue
+                    self._work(rows)
                 except Exception as error:
                     if self._stopped.is_set():
                         continue
@@ -207,28 +214,33 @@ class MessageAnalysisFollower:
                     self._stopped.wait(FAILED_SECONDS)
                     self._pause(pause - FAILED_SECONDS)
 
-    def _tell_disk_full(self, rows: LocalSQLite, full: bool) -> None:
+    def _tell_disk_full(self, rows: LocalSQLite | None, full: bool) -> None:
         if full != self._disk_full:
             self._disk_full = full
             # Whoever follows the file reads the heads again, and they say it.
-            rows.wake_observers()
+            if rows is not None:
+                rows.wake_observers()
 
-    def _work(self, rows: LocalSQLite) -> bool:
-        """Work on this file until it is replaced. Return True when nothing will be left to do."""
+    def _work(self, rows: LocalSQLite) -> None:
+        """Work on this file until it is replaced or shutdown begins."""
         # Closing doesn't wait for the end of a long statement.
         messages = self._messages.ending_with(self._stopped)
         file = rows.ending_with(self._stopped, busy_timeout_ms=BUSY_MILLISECONDS)
         worker = MessageAnalysisWorker(messages, file, self._analyzer, self._may_analyze, self._clock)
-        groups, left = 0, self.enabled
-        while not self._stopped.is_set() and self._projections.database is rows:
+        groups = 0
+        next_check = monotonic() + IDLE_SECONDS
+        while not self._stopped.is_set() and self.projections.database is rows:
+            if monotonic() >= next_check:
+                # Detect replacement even on a steady stream of changes.
+                self.projections.ensure_ready()
+                next_check = monotonic() + IDLE_SECONDS
+                if self.projections.database is not rows:
+                    return
             self._wake.clear()
             self._refused = False
             began = perf_counter()
             try:
-                group = worker.step() if self.enabled else worker.leave()
-                if group is None and left:
-                    left = remove_left_versions(file, stopped=self._stopped)
-                    groups += left
+                group = worker.step()
             except Exception as error:
                 if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
                     raise
@@ -245,12 +257,9 @@ class MessageAnalysisFollower:
                     db.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 groups = 0
             if group is None:
-                if not self.enabled:
-                    return True
-                self._pause(perf_counter() - began if left else UNADMITTED_SECONDS if self._refused else IDLE_SECONDS)
+                self._pause(UNADMITTED_SECONDS if self._refused else IDLE_SECONDS)
             elif group.can_rest:
                 self._pause(perf_counter() - began)
-        return False
 
     def _pause(self, seconds: float) -> None:
         """Wait for the next commit of the messages, but not longer than this."""

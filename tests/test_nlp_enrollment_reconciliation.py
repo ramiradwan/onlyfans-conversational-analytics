@@ -18,7 +18,7 @@ def selection(tmp_path):
     profile=read_profile((Path(__file__).resolve().parents[1]/'shared/nlp/v2/fixtures/joint-profile.json').read_bytes())
     current=CurrentEnrollment(installation_id='installation',creator_account_id=ACCOUNT,principal_id='principal',
         mode_version=1,enrollment_id=str(uuid4()),state='enabled',capsule_available=True)
-    yield f,FindingsStore(f.stores.database),profile,current
+    yield f,FindingsStore(f.stores.projections.database),profile,current
     cleanup(f)
 
 

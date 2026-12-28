@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -12,26 +12,22 @@ from types import SimpleNamespace
 from dotenv import dotenv_values
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.errors import CanonicalRevisionChanged
-from app.analytics.generation_reference import GenerationReference, check_reference
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
-from app.analytics.opaque_refs import account_ref
-from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.query_contracts import utc_instant
+from app.analytics.database import checked_store_id
+from app.analytics.message_analysis.position import RESULT_RETENTION, at_head, continues, read_heads, read_position
+from app.analytics.message_analysis.read import MessageAnalysisUnavailable, read_message_analysis
+from app.analytics.message_analysis.rows import MessageAnalyzer
+from app.analytics.query_contracts import QuestionSnapshot, utc_instant
+from app.analytics.query_reader import question_snapshot
 from app.analytics.rebuild import ReadOnlyCanonicalDatabase, _file_identity, _safe_absolute_path
-from app.analytics.sqlite_projection_store import (
-    SQLiteAnalyticsProjectionStore, recompute_generation, verify_generation_values,
-)
-from app.analytics.validation_receipt import content_stamp, generation_binding
+from app.analytics.source_tokens import SourceTokens, publication_cut
 from app.persistence.database import ProjectionsSQLite
-from app.persistence.history import HistoryRepository
 from app.persistence.migrations import load_migration_catalog, resolve_migration_catalog
-from app.persistence.projection_activation import SQLiteProjectionActivationRepository
 from app.security.local_data_key import MASTER_KEY_FILENAME
 from tools import analytics_qualification as q
+from tools.analytics_qualification_fixture import check_row_integrity, expected_digests, stored_digests
 
 
-_DIGESTS = ("projection_digest", "graph_digest", "canonical_content_digest")
+_DIGESTS = ("rows_digest", "summary_digest", "canonical_content_digest")
 _ACCOUNT = "synthetic-continuous-owner"
 
 
@@ -83,11 +79,6 @@ def _projection_snapshot(path):
         connection.close()
 
 
-@contextmanager
-def _read(connection):
-    yield connection
-
-
 def _validate_projection_schema(connection):
     catalog = load_migration_catalog(Path(__file__).resolve().parents[1]
                                      / "app" / "analytics" / "sql")
@@ -95,59 +86,11 @@ def _validate_projection_schema(connection):
         "SELECT version,name,checksum FROM schema_migrations ORDER BY version"
     ).fetchall()
     if ([tuple(row) for row in rows] != [(m.version, m.name, m.checksum) for m in catalog]
-            or connection.execute("PRAGMA user_version").fetchone()[0] != len(catalog)
-            or content_stamp(connection) is None):
+            or connection.execute("PRAGMA user_version").fetchone()[0] != len(catalog)):
         raise ValueError("oracle_projection_schema_invalid")
+    checked_store_id(connection)
     if connection.execute("PRAGMA quick_check").fetchall()[0][0] != "ok":
         raise ValueError("oracle_projection_integrity_invalid")
-
-
-def _integrity(connection):
-    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-        raise ValueError("oracle_foreign_key_failure")
-    if connection.execute(
-        'SELECT 1 FROM analysis_messages m WHERE NOT EXISTS ('
-        'SELECT 1 FROM selected_analysis_messages r WHERE r.row_id=m.row_id) LIMIT 1'
-    ).fetchone() is not None:
-        raise ValueError("oracle_orphan_content")
-
-
-def _stale_reference_rejected(connection, canonical, previous, current):
-    if previous is None:
-        return None
-    if previous == current:
-        raise ValueError("oracle_previous_generation_is_current")
-    row = connection.execute(
-        "SELECT g.*,q.projection_generation,q.first_source FROM projection_generations g "
-        "JOIN projection_query_metadata q USING(generation_id,creator_account_id) "
-        "WHERE g.generation_id=? AND g.creator_account_id=?", (previous, account_ref(_ACCOUNT))
-    ).fetchone()
-    if row is None:
-        return True
-    reference = GenerationReference(
-        previous, row["creator_account_id"], row["canonical_revision"],
-        row["projection_generation"], row["canonical_content_digest"], row["pipeline_revision"],
-        row["pipeline_config_digest"], row["pipeline_identity_digest"], row["projection_digest"],
-        row["graph_digest"], row["publication_epoch"],
-        utc_instant(row["first_source"]) + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
-        if row["first_source"] else None,
-    )
-    store = SimpleNamespace(
-        database=SimpleNamespace(read=lambda: _read(connection)),
-        activation=SQLiteProjectionActivationRepository(canonical),
-        _intent_matches=SQLiteAnalyticsProjectionStore._intent_matches,
-    )
-    try:
-        check_reference(store, _ACCOUNT, reference)
-    except CanonicalRevisionChanged:
-        return True
-    raise ValueError("oracle_stale_reference_readable")
-
-
-def _cold_projection(source, generation, now):
-    pipeline = AnalyticsPipeline(source, clock=lambda: now)
-    snapshot = source.account_read_model(_ACCOUNT)
-    return pipeline._build(_ACCOUNT, snapshot, projection_generation=generation).projection
 
 
 def message_digest(rows):
@@ -188,19 +131,9 @@ def _fixture_content(connection, expected_messages):
             "expected_messages_sha256": expected_digest, "actual_messages_sha256": actual_digest}
 
 
-def verify_package(inputs: dict, generation_id: str, source_revision: int,
-                   output_path: Path, previous_generation_id: str | None = None, *,
-                   expected_messages=None) -> dict:
-    """Read existing encrypted stores and write only the independent evidence record."""
-    if not isinstance(generation_id, str) or not generation_id or type(source_revision) is not int:
-        raise ValueError("oracle_generation_binding_invalid")
+@contextmanager
+def _stores(inputs):
     canonical_path, projection_path = _paths(inputs)
-    output = _safe_absolute_path(output_path)
-    if output.is_relative_to(_safe_absolute_path(inputs["data_directory"])):
-        raise ValueError("oracle_output_inside_data_directory")
-    if output.is_relative_to(_safe_absolute_path(inputs["runtime_directory"])):
-        raise ValueError("oracle_output_inside_runtime_directory")
-    now = datetime.now(timezone.utc)
     with ReadOnlyCanonicalDatabase(canonical_path) as canonical, _projection_snapshot(projection_path) as db:
         versions = (canonical.connection.execute("PRAGMA data_version").fetchone()[0],
                     db.execute("PRAGMA data_version").fetchone()[0])
@@ -212,33 +145,10 @@ def verify_package(inputs: dict, generation_id: str, source_revision: int,
             "SELECT 1 FROM account_heads WHERE creator_account_id<>? LIMIT 1", (_ACCOUNT,)
         ).fetchone() is not None:
             raise ValueError("oracle_dedicated_account_required")
-        fixture_content = _fixture_content(canonical.connection, expected_messages)
         _validate_projection_schema(db)
-        source = HistoryAnalyticsSource(HistoryRepository.__new__(HistoryRepository),
-                                        connection=canonical.connection)
-        generation = db.execute(
-            "SELECT * FROM projection_generations WHERE generation_id=? "
-            "AND creator_account_id=? AND status='active' AND activated_at IS NOT NULL",
-            (generation_id, account_ref(_ACCOUNT)),
-        ).fetchone()
-        if generation is None or generation["canonical_revision"] != source_revision:
-            raise ValueError("oracle_active_generation_mismatch")
-        witness = SQLiteProjectionActivationRepository(canonical).get(generation_id)
-        if (not SQLiteAnalyticsProjectionStore._intent_matches(
-                generation, witness, require_completed=True) or witness.creator_account_id != _ACCOUNT):
-            raise ValueError("oracle_canonical_witness_mismatch")
-        actual_values = recompute_generation(db, generation_id, materialize_projection=False)
-        verify_generation_values(generation, actual_values)
-        actual_projection = actual_values["projection"]
-        expected_projection = _cold_projection(source, actual_projection.projection_generation, now)
-        expected = {field: getattr(expected_projection, field) for field in _DIGESTS}
-        actual = {field: (actual_values[field] if field in actual_values
-                          else getattr(actual_projection, field)) for field in _DIGESTS}
-        if expected != actual or expected_projection.source_revision != source_revision:
-            raise ValueError("oracle_independent_rebuild_mismatch")
-        stale = _stale_reference_rejected(db, canonical, previous_generation_id, generation_id)
-        _integrity(db)
-        binding = generation_binding(generation)
+        if db.execute("SELECT count(*) FROM message_analysis_accounts").fetchone()[0] != 1:
+            raise ValueError("oracle_dedicated_account_required")
+        yield canonical.connection, db
         canonical.verify_identity()
         canonical.connection.rollback()
         db.rollback()
@@ -246,17 +156,118 @@ def verify_package(inputs: dict, generation_id: str, source_revision: int,
                 or versions != (canonical.connection.execute("PRAGMA data_version").fetchone()[0],
                                 db.execute("PRAGMA data_version").fetchone()[0])):
             raise ValueError("oracle_source_changed_during_verification")
+
+
+def _ready_position(messages, db, snapshot):
+    """Check all rows and deletion work, including work outside the question's date range."""
+    head = read_heads(messages, _ACCOUNT).get(_ACCOUNT)
+    position = read_position(db, _ACCOUNT)
+    if head is None or head.revision != snapshot.source_revision:
+        raise ValueError("oracle_snapshot_mismatch")
+    if position is None or not at_head(position, head) or position["filling"] is not None:
+        return None
+    if (messages.execute("SELECT 1 FROM canonical_change_record WHERE creator_account_id=? "
+                         "AND pending_from IS NOT NULL LIMIT 1", (_ACCOUNT,)).fetchone()
+            or db.execute("SELECT 1 FROM message_analysis_missing LIMIT 1").fetchone()
+            or db.execute("SELECT 1 FROM nlp_erasure_state WHERE phase!='complete' LIMIT 1").fetchone()):
+        return None
+    work = messages.execute("SELECT target_revision,completed_revision FROM derived_deletion_work "
+                            "WHERE creator_account_id=?", (_ACCOUNT,)).fetchone()
+    target, completed = work or (0, 0)
+    cut = publication_cut(messages, _ACCOUNT)
+    if cut is None or target != completed or completed != cut[-1]:
+        return None
+    return {"applied_revision": position["applied"], "completed_deletion_revision": completed}
+
+
+def ready_position(inputs, snapshot):
+    """Time an independent read of the progress markers before the full content replay."""
+    observed = QuestionSnapshot.model_validate(snapshot)
+    canonical, projection = _paths(inputs)
+    with ReadOnlyCanonicalDatabase(canonical) as source, _projection_snapshot(projection) as db:
+        position = _ready_position(source.connection, db, observed)
+        source.verify_identity()
+        return position
+
+
+def closed_progress(inputs):
+    """Observe the durable applied watermark after the process has joined."""
+    with _stores(inputs) as (messages, db):
+        head = read_heads(messages, _ACCOUNT).get(_ACCOUNT)
+        position = read_position(db, _ACCOUNT)
+        if (head is None or position is None or position["compared"] is not None
+                or not continues(messages, position, head) or position["applied"] >= head.revision):
+            raise ValueError("oracle_interrupted_catch_up_not_observed")
+        # A watermark can lag even after all rows are written. Count both stores before a restart.
+        check_row_integrity(db)
+        stored = db.execute("SELECT count(*) FROM message_analysis WHERE account_no=?",
+                            (position["account_no"],)).fetchone()[0]
+        count = messages.execute("SELECT count(*) FROM account_messages "
+                                 "WHERE creator_account_id=? AND is_deleted=0", (_ACCOUNT,)).fetchone()[0]
+        return {"source_revision": head.revision, "applied_revision": position["applied"],
+                "message_count": count, "stored_message_count": stored}
+
+
+def _pinned(connection):
+    # Reuse the read-only transaction whose identity and data version we check on exit.
+    return SimpleNamespace(read_snapshot=lambda: nullcontext(connection))
+
+
+def verify_package(inputs: dict, snapshot: dict, output_path: Path, previous_snapshot=None, *,
+                   expected_messages=None, expected_conflicts=()) -> dict:
+    """Compare the displayed snapshot and every persisted row against pinned source facts."""
+    output = _safe_absolute_path(output_path)
+    if output.is_relative_to(_safe_absolute_path(inputs["data_directory"])):
+        raise ValueError("oracle_output_inside_data_directory")
+    if output.is_relative_to(_safe_absolute_path(inputs["runtime_directory"])):
+        raise ValueError("oracle_output_inside_runtime_directory")
+    observed = QuestionSnapshot.model_validate(snapshot)
+    previous = QuestionSnapshot.model_validate(previous_snapshot) if previous_snapshot else None
+    now = datetime.now(timezone.utc)
+    with _stores(inputs) as (messages, db):
+        fixture_content = _fixture_content(messages, expected_messages)
+        conflicts = [row[0] for row in messages.execute(
+            "SELECT entity_id FROM entity_conflicts WHERE creator_account_id=? AND entity_kind='message' "
+            "AND reason='stored_version_kept' ORDER BY entity_id", (_ACCOUNT,))]
+        if conflicts != sorted(expected_conflicts):
+            raise ValueError("oracle_conflicting_observations_mismatch")
+        source = HistoryAnalyticsSource(connection=messages)
+        token = SourceTokens().token(messages, _ACCOUNT)
+        cut = publication_cut(messages, _ACCOUNT)
+        try:
+            with read_message_analysis(_pinned(db), _pinned(messages), _ACCOUNT, MessageAnalyzer(),
+                                       expired_at=now - RESULT_RETENTION, admitted=lambda _: False) as state:
+                if (token is None or token.revision != state.source_revision or cut is None
+                        or state.heads["counting"] is not None):
+                    raise ValueError("oracle_source_not_current")
+                current, _ = question_snapshot(state, token, cut, None)
+                if observed != current:
+                    raise ValueError("oracle_snapshot_mismatch")
+                position = _ready_position(messages, db, current)
+                if position is None:
+                    raise ValueError("oracle_source_not_current")
+                actual = stored_digests(source, _ACCOUNT, state)
+        except MessageAnalysisUnavailable as error:
+            raise ValueError("oracle_source_not_current") from error
+        expected = expected_digests(source, _ACCOUNT, now)
+        if expected != actual or set(actual) != set(_DIGESTS):
+            raise ValueError("oracle_independent_rebuild_mismatch")
+        stale = None
+        if previous is not None and previous != current:
+            if (previous.account_ref != current.account_ref or previous.source_revision >= current.source_revision
+                    or previous.source_snapshot_digest == current.source_snapshot_digest):
+                raise ValueError("oracle_invalid_predecessor")
+            stale = True
     result = {
-        "schema": "analytics-package-oracle.v1", "checked_at": now.isoformat(),
-        "generation_id": generation_id, "source_revision": source_revision,
-        "previous_generation_id": previous_generation_id,
+        "schema": "analytics-package-oracle.v2", "checked_at": now.isoformat(),
+        "source_snapshot_digest": current.source_snapshot_digest, "source_revision": current.source_revision,
+        "previous_source_snapshot_digest": previous.source_snapshot_digest if previous else None,
         "expected": expected, "actual": actual,
         "canonical_unchanged": True, "independent_rebuild_equal": True,
         "persisted_content_revalidated": True, "no_unpermitted_orphans": True,
         "stale_reference_rejected": stale,
-        **fixture_content,
-        "persisted_verifier_binding": {"generation_id": generation_id,
-            "canonical_revision": source_revision, "generation_binding": binding, **actual},
+        "confirmed_conflicts": len(conflicts), "position": position, **fixture_content,
+        "persisted_verifier_binding": {"snapshot": current.model_dump(mode="json"), **actual},
     }
     q.write_once(output, result)
     return result

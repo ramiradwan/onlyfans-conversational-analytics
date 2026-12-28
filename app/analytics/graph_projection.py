@@ -54,7 +54,6 @@ class RelationshipGraphProjector:
         metrics: list[ConversationMetrics],
         *,
         cancellation_check: CancellationCheck | None = None,
-        _sequence_start: int = 0,
     ):
         from app.core.lifecycle_receipts import startup_count
         startup_count('canonical_graph_batches')
@@ -106,8 +105,7 @@ class RelationshipGraphProjector:
             for local_position, enrichment in enumerate(ordered_enrichments):
                 check_cancelled(cancellation_check)
                 raw_message = message_inputs[enrichment.message_ref]
-                position = _sequence_start + local_position
-                row = _OrderedAnalysisInput(enrichment, len(raw_message.text), position)
+                row = _OrderedAnalysisInput(enrichment, len(raw_message.text), local_position)
                 message_nodes, message_edges = message_records(
                     partition_ref, row, header.node_id, creator.node_id, counterpart.node_id,
                 )
@@ -144,30 +142,6 @@ class RelationshipGraphProjector:
         check_cancelled(cancellation_check)
         summary = graph_summary(partition_ref, source_revision, ordered_nodes, ordered_edges)
         return ordered_nodes, ordered_edges, summary
-
-    def compose(self, account_id, source_revision, fragments, metrics, *, cancellation_check=None):
-        """Union conversation-local graphs and rebuild participant timelines."""
-
-        partition = account_ref(account_id)
-        creator = creator_node(partition)
-        nodes = {creator.node_id: creator}
-        edges = {}
-        for fragment in fragments:
-            check_cancelled(cancellation_check)
-            for index, node in enumerate(fragment.nodes):
-                if index % 256 == 0:
-                    check_cancelled(cancellation_check)
-                if node.node_id in nodes and nodes[node.node_id] != node:
-                    raise ValueError("graph_node_identity_collision")
-                nodes[node.node_id] = node
-            for index, edge in enumerate(fragment.edges):
-                if index % 256 == 0:
-                    check_cancelled(cancellation_check)
-                if edge.edge_id in edges and edges[edge.edge_id] != edge:
-                    raise ValueError("graph_edge_identity_collision")
-                edges[edge.edge_id] = edge
-        self._conversation_edges(edges, partition, metrics, cancellation_check)
-        return self._summarize(partition, source_revision, nodes, edges, cancellation_check)
 
     @staticmethod
     def _add_edge(edges: dict[str, GraphEdge], edge: GraphEdge) -> None:

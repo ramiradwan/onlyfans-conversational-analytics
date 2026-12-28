@@ -33,7 +33,7 @@ def mode(m, action):
 
 
 def maintenance(m):
-    return ReportMaintenance(m.x.repository.database,m.owned.pipeline.projections,
+    return ReportMaintenance(m.x.repository.database,m.owned.rows.projections,
                              clock=lambda:m.x.f.clock.now.timestamp())
 
 
@@ -53,7 +53,7 @@ def manual_reports(m):
 
 
 def inventory(m):
-    with m.owned.pipeline.projections.lifecycle_store() as store, store.database.read_snapshot() as db:
+    with m.owned.rows.projections.lifecycle_store() as store, store.read_snapshot() as db:
         analytics_equal(db)
         return {name: db.execute(f'SELECT count(*) FROM {name} WHERE account_ref=?', (REF,)).fetchone()[0]
                 for name in PAYLOAD}
@@ -70,7 +70,7 @@ def calls(m):
 
 
 def assert_coordinates_forgotten(store, coordinates):
-    with store.database.read_snapshot() as db:
+    with store.read_snapshot() as db:
         names = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         needles = {value.encode() for value in coordinates}
         hits = []
@@ -131,7 +131,7 @@ async def test_retired_account_retracts_both_populations_without_processing(tmp_
         await m.turn()
         assert not any(inventory(m).values())
         assert_acknowledged(m)
-        with m.owned.pipeline.projections.lifecycle_store() as store:
+        with m.owned.rows.projections.lifecycle_store() as store:
             erasure = FindingsErasure(m.x.source,store,clock=lambda:m.x.f.clock.now)
             for _ in range(100):
                 if erasure.step(ACCOUNT,1,account_wide=0) is not None:
@@ -211,7 +211,7 @@ async def test_account_without_selection_does_not_run_a_worker(tmp_path, monkeyp
         manual_reports(m)
         await m.turn()
         assert maintenance(m).run(ACCOUNT).outcome in ('applied','idle')
-        with m.owned.pipeline.projections.lifecycle_store() as store, store.database.read() as db:
+        with m.owned.rows.projections.lifecycle_store() as store, store.read() as db:
             assert db.execute('SELECT availability FROM nlp_report_state WHERE account_ref=?', (REF,)).fetchone()[0] == 'unavailable'
         await m.turn()
         assert_acknowledged(m)
@@ -327,7 +327,7 @@ async def test_retirement_during_first_page_survives_arrival(tmp_path, monkeypat
         assert not any(current[name] for name in QUEUE)
         # Retirement keeps the selection. All three messages are still unassessed.
         assert current['nlp_report_sources'] == 3 and not current['nlp_report_findings']
-        with m.owned.pipeline.projections.lifecycle_store() as store, store.database.read() as db:
+        with m.owned.rows.projections.lifecycle_store() as store, store.read() as db:
             assert db.execute("SELECT count(*) FROM nlp_report_sources WHERE status='pending' "
                               "AND record_sha256 IS NULL AND account_ref=?", (REF,)).fetchone()[0] == 3
         assert calls(m) == 0
@@ -339,7 +339,7 @@ async def test_retirement_during_first_page_survives_arrival(tmp_path, monkeypat
 def seed_inactive(m, account):
     with m.x.repository.database.transaction() as db:
         db.execute('INSERT INTO analytics_change_heads(creator_account_id,queue_retirement_pending) VALUES(?,1)',(account,))
-    with m.owned.pipeline.projections.lifecycle_store() as store, store.database.transaction() as db:
+    with m.owned.rows.projections.lifecycle_store() as store, store.transaction() as db:
         ref = account_ref(account)
         db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,'{}',1,'paused')",(ref,))
         db.execute("INSERT INTO nlp_sources(account_ref,source_ref,source_version,speaker_ref,conversation_id,message_id,lane,queue_valid_until) "
@@ -370,7 +370,7 @@ async def test_blocked_retirement_allows_processing_and_other_removals(tmp_path,
         else:
             seed_inactive(m,first)
         if blocked == 'erasure':
-            with m.owned.pipeline.projections.lifecycle_store() as store, store.database.transaction() as db:
+            with m.owned.rows.projections.lifecycle_store() as store, store.transaction() as db:
                 db.execute("INSERT INTO nlp_erasure_state(account_ref,target_revision,account_wide,phase) VALUES(?,1,1,'erase')",
                            (account_ref(first),))
         run = ReportMaintenance.run
@@ -392,7 +392,7 @@ async def test_blocked_retirement_allows_processing_and_other_removals(tmp_path,
             assert calls(m) > 0
         await m.turn()
         assert not marked(m.x.repository.database,second)
-        with m.owned.pipeline.projections.lifecycle_store() as store, store.database.read_snapshot() as db:
+        with m.owned.rows.projections.lifecycle_store() as store, store.read_snapshot() as db:
             assert not db.execute('SELECT 1 FROM nlp_sources WHERE account_ref=?',(account_ref(second),)).fetchone()
         if blocked not in ('active_hint','paused_hint'):
             assert marked(m.x.repository.database,first)

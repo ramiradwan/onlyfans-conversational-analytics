@@ -32,7 +32,7 @@ def descriptor(profile, revision='1'):
 
 @contextmanager
 def resources(ready, registry):
-    value = QuestionResources(ready.fixture.source,ready.fixture.pipeline,
+    value = QuestionResources(ready.fixture.source,ready.fixture.rows,
         clock=lambda:ready.fixture.clock.now,findings_navigation=registry)
     try:
         yield value
@@ -191,7 +191,7 @@ def test_grouping_preserves_independently_declared_tasks(subset):
             NavigationGroup(group_id=binding.task, display_label='Declared categories',
                             task=binding.task, member_ids=binding.enabled_ids)
             for binding in bindings))
-    owner = QuestionResources(fixture.source, fixture.pipeline, clock=lambda:fixture.clock.now,
+    owner = QuestionResources(fixture.source, fixture.rows, clock=lambda:fixture.clock.now,
                               findings_navigation=NavigationRegistry((declaration,)))
     try:
         grouped = owner.findings(policy, GroupedFindingsRequest.model_validate(

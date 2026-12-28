@@ -17,7 +17,7 @@ from app.api.endpoints.webauthn import (
     LoginFinishRequest, _validated_finish_body, authentication_store, webauthn_service,
 )
 from app.api.security import verify_same_origin
-from app.bootstrap import canonical_store, transport_manager
+from app.bootstrap import analytics_source, canonical_store, transport_manager
 from app.core.config import settings
 from app.onboarding.admission import AdmissionRefused
 from app.onboarding.admission_routes import GENERATION, authorize_desktop_passkey
@@ -78,16 +78,26 @@ def _account_passkey(request: Request):
 
 def _archive_head(db, account):
     row = db.execute("""SELECT h.canonical_revision, p.policy_revision, a.contribution_revision,
-            w.last_witness_sequence, i.state, a.safety_revision,
+            a.safety_revision,
             (SELECT operation_id FROM managed_deletion_operations WHERE creator_account_id=h.creator_account_id
              AND status!='complete' ORDER BY requested_at DESC LIMIT 1)
         FROM account_heads h LEFT JOIN archive_policies p USING(creator_account_id)
         LEFT JOIN analytics_change_heads a USING(creator_account_id)
-        LEFT JOIN analytics_projection_witness_sequences w USING(creator_account_id)
-        LEFT JOIN analytics_projection_activation_intents i ON i.creator_account_id=h.creator_account_id
-            AND i.witness_sequence=w.last_witness_sequence
         WHERE h.creator_account_id=?""", (account,)).fetchone()
     return tuple(row or ())
+
+
+def _metrics_marker(state, account):
+    from app.analytics.message_analysis.read import MessageAnalysisUnavailable
+
+    scheduler = getattr(state, "analytics_scheduler", None)
+    if scheduler is None or scheduler.closed or analytics_source.readiness(account) != "ready":
+        return None
+    try:
+        # Saved metrics require a complete answer. Never wait here for the follower.
+        return scheduler.rows.read(account, lambda rows: None if rows.counted_from else rows.heads["metrics"], timeout=0)
+    except MessageAnalysisUnavailable:
+        return None
 
 
 @router.get("/session/events")
@@ -108,12 +118,21 @@ def saved_session_events(request: Request, store: SQLiteAuthenticationStore = De
             owner = _access_owner(request, store, connection)
             if owner is None or not _sessions.is_open(token, owner):
                 return ("locked",)
-            if canonical_store.readiness() != "ready":
-                return "available", ()
-            with transport_manager.canonical_database.read_snapshot() as db:
-                return "available", _archive_head(db, owner.creator_account_id)
+        if canonical_store.readiness() != "ready":
+            return "available", ()
+        with transport_manager.canonical_database.read_snapshot() as db:
+            head = _archive_head(db, owner.creator_account_id)
+        marker = _metrics_marker(request.app.state, owner.creator_account_id)
+        return ("available", (*head, marker)) if _sessions.is_open(token, owner) else ("locked",)
 
-    observed = SimpleNamespace(observe_commits=partial(LocalSQLite.observe_path, path))
+    @contextmanager
+    def observe(wake):
+        scheduler = getattr(request.app.state, "analytics_scheduler", None)
+        analytics = scheduler.rows.projections.path if scheduler else settings.analytics_projection_database_path
+        with LocalSQLite.observe_path(path, wake), LocalSQLite.observe_path(analytics, wake):
+            yield
+
+    observed = SimpleNamespace(observe_commits=observe)
     return AccessEventResponse(access_streams(request.app), read, observed, lambda: None,
         stores=partial(request.app.state.startup_states.listen, watched and watched.creator_account_id))
 
@@ -312,8 +331,6 @@ def results(request: Request, after: UUID | None = None, store: SQLiteAuthentica
 @router.post("/metrics")
 def metrics(request: Request, store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
     from app.analytics.errors import AnalyticsError
-    from app.analytics.graph_store import GraphStoreError
-    from app.analytics.sqlite_projection_store import ProjectionValidationError
     from app.services.insights_service import saved_metrics
 
     with _opened(request, store) as (owner, _):
@@ -321,7 +338,7 @@ def metrics(request: Request, store: SQLiteAuthenticationStore = Depends(authent
         require_analytics_account(owner.creator_account_id)
         try:
             document = saved_metrics(owner.creator_account_id)
-        except (AnalyticsError, GraphStoreError, ProjectionValidationError, ValueError):
+        except (AnalyticsError, ValueError):
             raise HTTPException(409, "Saved metrics could not be verified") from None
         if document is None:
             raise HTTPException(404, "No saved metrics are available")

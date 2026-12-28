@@ -7,7 +7,8 @@
 - Amended: 2026-12-28 (retire unused generation data by family).
 - Amended: 2026-12-28 (read bounded questions from the rows).
 - Amended: 2026-12-28 (use revision marks to retire old message locations).
-- Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), section "Analytics projection activation", once the last step below is done
+- Amended: 2026-12-28 (retire analytics generations).
+- Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), analytics reads and storage
 
 ## Decision
 
@@ -21,17 +22,17 @@ The messages file keeps a random mark for each revision within the last 20,000 r
 
 A row is found by the row number of its message. SQLite can give the number of a removed message to a new one, so whatever a number has is removed before its present message is stored. The messages file is therefore never rebuilt with `VACUUM`.
 
-`read_message_analysis` is the only way to these rows. It opens a snapshot of each file and compares the positions. It refuses if the rows are behind, being retired or past their time, and it refuses a period in which rows are missing or of another analyzer version. It never answers from an earlier state and never adds up rows of two analyzer versions. Other modules don't name the tables.
+The Summary and questions open one snapshot of each file and compare positions. A reader refuses stale, expired or unverified rows. It never combines two analyzer versions. Only the message analysis package reads these tables, including during backup and restore.
 
 A row leaves with its message, and at the latest 90 days after the message was sent. The entry of a message without a row leaves in the same way. A deletion is acknowledged only when the rows have reached its revision.
 
 How long a message is kept is decided in the messages file alone. A message that is due keeps its row until the removal has reached it. After a start the follower only removes rows until the first complete removal of expired messages, so it never analyzes a message that fell due while the app was closed. A pending deletion doesn't wait for that.
 
-Averages are rounded once, from exact sums. A generation averages over an account by adding up the rounded averages of its chats, so its last decimal can differ.
+Averages are rounded once, from exact sums. The last decimal can differ from earlier results that combined rounded chat averages.
 
 ## Why
 
-The present storage writes and verifies a generation for each published revision. The work for one message then grows with the account. With rows it follows the change.
+Building and checking a whole account for each revision made one save cost more as the account grew. Updating the affected rows keeps the work local to the change.
 
 The rows have a file of their own, not a place next to the messages, because a damaged or deleted analysis file must not stop capture or removal. ADRs 0009 and 0019 stay as they are. The price is a second commit and a position to compare.
 
@@ -41,14 +42,14 @@ The code opens each file on its own connection instead of attaching one to the o
 
 - A reader has to handle a refusal. A short one ends when the follower has caught up. A longer one can last while the follower retires old analysis and counts messages again.
 - After a file replacement, the follower fills a new account from the newest message on. The newest periods can answer first.
-- A message whose analysis fails has no row. It counts as eligible, so the coverage of the values is below 1 until the analysis works or the message leaves. It is tried again after a start and then once a day. A generation isn't built at all when one message fails.
+- A message whose analysis fails has no row. It counts as eligible, so the coverage of the values is below 1 until the analysis works or the message leaves. It is tried again after a start and then once a day.
 - Once a day, and for the first time the day after an account was added, the follower analyzes every message again and compares rows and sums. It repairs and counts a difference and logs nothing but the number. Without this a wrong sum would stay unnoticed.
-- The rows are filled only while `MESSAGE_ANALYSIS_ENABLED` is on. Otherwise the thread removes the rows of an earlier run and ends.
-- Generations stay in force until their last reader has moved to the rows. The step that removes them also replaces the "Analytics projection activation" section of ADR 0020: nothing is activated then, and the comparison of positions decides what a reader sees. ADRs 0027 to 0042 stay until their code is removed.
+- The same follower serves both persistent and temporary stores. Analysis requires permission. Erasure continues even when analysis is unavailable.
+- The offline export builds a document directly from one canonical snapshot. Its generation number belongs to the file format and does not identify a stored result.
 
 ### 2026-12-25 The Summary reads the rows
 
-While `MESSAGE_ANALYSIS_ENABLED` is on, the rows answer the Summary and the saved data. When they refuse, nothing else answers in their place. No generation is built. Those of an earlier run are retired when the analytics file opens, and their records leave one family at a time. The findings report and the subjects of a fan never used a generation and stay as they are. While the setting is off, generations answer as before.
+The Summary and saved data read the rows. If the rows cannot answer, no other reader takes their place. Findings retain their own selection and publication rules.
 
 An answer is put together from one state of the messages. After that the removal barrier of the account is read again, and an answer that a removal has overtaken is made again. A reader waits at most one second for rows that are behind.
 
@@ -60,27 +61,21 @@ The follower counts from the newest message on, so a period can be answered as s
 
 Only the Summary and its change marker may use the rows before cleanup finishes. A removal that is still committing holds the answer, since both snapshots can still show the previous revision. Once the removal commits, matching the epoch, revision and mark proves that the rows include it. The closing check still rejects an answer overtaken by a removal.
 
-The active reader determines which check applies. A follower can still be removing old rows while generations answer. In that case the Summary waits for cleanup as before.
+Questions still wait for cleanup. The exception for Summary does not let a deletion acknowledgement precede erasure.
 
 ### 2026-12-28 Bounded questions
 
-When the rows answer, both enabled questions use their time and conversation indexes to locate chats, including chats whose messages all failed analysis. The canonical snapshot supplies facts the rows do not store, including the sender match, event kind, history gaps and exact evidence. The follower checks removals and expiry at the end of the read. The question also verifies the source token and acquisition proof before registering evidence.
+Both enabled questions use their time and conversation indexes to locate chats, including chats whose messages all failed analysis. The canonical snapshot supplies facts the rows do not store, including the sender match, event kind, history gaps and exact evidence. The follower checks removals and expiry at the end of the read. The question also verifies the source token and acquisition proof before registering evidence.
 
 A cursor identifies the read using the revision mark, source change token, store and removal state, retained count, first expiry and coverage at the requested cutoff. These facts identify the selection without a persisted result or a publication. The [question contract](../analytics/questions.md) keeps the same definitions, limits and evidence requirements.
 
-## Related
+### 2026-12-28 Retiring analytics generations
 
-- [ADR 0009](0009-local-first-topology-and-persistence.md), [ADR 0019](0019-encrypted-local-persistence.md), [ADR 0020](0020-projection-store-topology-and-activation.md)
-- `app/analytics/message_analysis/`, `app/analytics/sql/0053_message_analysis.sql`, `app/persistence/sql/0040_canonical_revision_marks.sql`
-- `app/persistence/sql/0045_change_location_history.sql`
+Analytics migration 0054 removes the version tables, their indexes, triggers and views after the earlier upgrades have run. It preserves the store identity, findings and existing message rows. Free pages can serve later writes. An upgrade need not shrink the file.
 
-### 2026-12-28 Retiring unused generation data
+Canonical migration 0046 removes the analytics publication epochs, activation intents and witness sequences. The inbox still uses its own activation records. The checks on revision marks below replace the analytics witness.
 
-After the last generation is retired, no publication can use its version tables. The follower checks this again inside each write transaction. It clears one family of tables and restores its exact definitions, including indexes and triggers, before committing. An unexpected definition or an outside foreign key stops the clear. The store keeps its identity, findings and per-message rows.
-
-Clearing whole trees avoids rewriting the same index pages for each group of messages. A large tree can still hold the writer longer than a small batch. The follower checks for shutdown between trees and resumes from the remaining tables. If generations are enabled again, a new publication still discards that account’s remaining versions before writing its own.
-
-A tree clear skips row triggers. Each transaction that clears a family therefore advances the [generation content epoch](0036-validated-generation-receipts.md) once. A rollback restores the old data, schema and epoch together.
+The encrypted analysis row keeps the message ID for exact ordering after UTC time, stream epoch and source sequence. Physical row numbers can be reused and need not follow message order. Account, conversation and participant references remain opaque. The ID used for ordering stays out of responses, logs and graph exports.
 
 ### 2026-12-28 Retiring old message locations
 
@@ -89,3 +84,9 @@ A publication used to remove old message locations. An account using rows has no
 When a writer commits changes, it retires locations older than the oldest retained mark in that account. The work is bounded by the number of stamps the transaction publishes, with a minimum budget of 64 so small writes can clear a backlog. A large import can take several commits to clear. The same transaction keeps the latest change to each conversation, including one that has lost its last message. Readers of conversation changes still see the same set. A write in progress keeps its location until it receives its final revision.
 
 The last applied revision can lie between marks when a writer skips revision numbers. The follower checks whether history covers that revision. If it does not, row numbers and stream positions alone cannot prove that the messages have the same content. The follower retires the old rows and missing entries in bounded groups, keeping reads closed through restarts and further file changes. Registration then starts the account at the current mark. The Summary marker also includes that mark so a different history at the same revision and message count triggers a new read.
+
+## Related
+
+- [ADR 0009](0009-local-first-topology-and-persistence.md), [ADR 0019](0019-encrypted-local-persistence.md), [ADR 0020](0020-projection-store-topology-and-activation.md)
+- `app/analytics/message_analysis/`, `app/analytics/sql/0053_message_analysis.sql`, `app/persistence/sql/0040_canonical_revision_marks.sql`
+- `app/persistence/sql/0045_change_location_history.sql`

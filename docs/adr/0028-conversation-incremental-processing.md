@@ -1,6 +1,6 @@
 # ADR 0028: Recompute changed conversations within full analytics generations
 
-- Status: accepted
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 - Amended: 2026-12-14 (separate graph and findings maintenance).
 
 ## Decision

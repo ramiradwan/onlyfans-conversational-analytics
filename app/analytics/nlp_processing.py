@@ -99,7 +99,7 @@ class FindingsRunner:
     the exact profile; it cannot confer authorization or release qualification.
     The adapter honors request deadlines and polls the cancellation callback.
     """
-    def __init__(self, source, projections, *, authorize, clock, dependencies, canonical_execution,
+    def __init__(self, source, database, *, authorize, clock, dependencies, canonical_execution,
                  lease_clock=time.time, cancellation_check=None, execution_service=None, execution_binding=None):
         from app.analytics.nlp_canonical_execution import CanonicalFindingsExecution
         if type(canonical_execution) is not CanonicalFindingsExecution or dependencies is None:
@@ -120,7 +120,7 @@ class FindingsRunner:
         self.source_committed = None
         # Returns the conversations of the account that are open now. Their fans are read first.
         self.open_conversations = lambda account: ()
-        self.findings = FindingsStore(projections.database, clock=lease_clock, source=source)
+        self.findings = FindingsStore(database, clock=lease_clock, source=source)
         self._queue_changes = None
 
     def _processing_authorize(self, account, connections):

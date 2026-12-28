@@ -242,7 +242,8 @@ async def test_a_page_hears_of_a_saved_preview_and_of_its_end(tmp_path, monkeypa
     async def connect():
         identity = x.http_policy().identity
         cookies = {settings.bridge_session_cookie_name: webauthn_session_token(identity, x.identity.session.session_value)}
-        socket = SimpleNamespace(state=SimpleNamespace(), cookies=cookies, headers={}, scope={}, url=SimpleNamespace(path="/ws/bridge"))
+        socket = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()), state=SimpleNamespace(),
+                                 cookies=cookies, headers={}, scope={}, url=SimpleNamespace(path="/ws/bridge"))
         page = SimpleNamespace(websocket=socket, marker=bridge_binding(identity), creator_account_id=ACCOUNT,
             principal_id=identity.principal_id, connection_id='page', model=None, report=None, listed=0,
             capabilities=['analytics.heads', 'storage.heads', 'text_analysis.heads'])

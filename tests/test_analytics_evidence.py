@@ -223,14 +223,12 @@ def test_differing_text_preserves_saved_quote_and_marks_fresh_resolution(deliver
 ])
 def test_changed_source_never_displays_replacement_text(stored_after_init, column, value):
     stored = stored_after_init
-    refreshes = []
-    resolver, ref, _ = prepared(stored, request_refresh=refreshes.append)
+    resolver, ref, _ = prepared(stored)
     with stored.database.transaction() as db:
         db.execute(f"UPDATE account_messages SET {column}=? WHERE creator_account_id=? AND message_id=?",
                    (value, ACCOUNT, LOCATION.message_id))
     with pytest.raises(EvidenceUnavailable):
         resolver.resolve(policy(), ref)
-    assert refreshes == [ACCOUNT]
     assert not resolver._entries
 
 
@@ -416,10 +414,10 @@ def test_cancelled_resolution_does_not_read_storage(stored, monkeypatch):
         resolver.resolve(policy(), ref, cancellation_check=lambda: True)
 
 
-def test_adapter_exception_and_refresh_failure_do_not_disclose_content(stored, monkeypatch):
+def test_adapter_exception_does_not_disclose_content(stored, monkeypatch):
     def fails(*args):
         raise RuntimeError("synthetic-secret-error-payload")
-    resolver, ref, source = prepared(stored, request_refresh=fails)
+    resolver, ref, source = prepared(stored)
     monkeypatch.setattr(source, "read_evidence_message", fails)
     with pytest.raises(EvidenceUnavailable) as error:
         resolver.resolve(policy(), ref)
@@ -466,47 +464,75 @@ def test_cache_capacity_is_bounded(capacity):
         EvidenceResolver(None, max_entries=capacity)
 
 
-def test_resolver_uses_two_indexed_live_reads_not_account_materialization(stored, monkeypatch):
-    resolver, ref, source = prepared(stored)
-    original_read = stored.database.read
-    selects, plans, progress_handlers = [], [], []
+@pytest.mark.parametrize("check_store", [False, True])
+def test_resolver_uses_two_indexed_live_reads_not_account_materialization(stored, monkeypatch, check_store):
+    tick = 0.0
+    resolver, ref, source = prepared(stored, monotonic=lambda: tick)
+    if check_store:
+        from app.analytics.source_tokens import publication_cut
+
+        with stored.database.read_snapshot() as db:
+            cut = publication_cut(db, ACCOUNT)
+        assert cut is not None
+        resolver.bind_report(policy(), [(ref, LOCATION, NOW + timedelta(days=1))], NOW, budget(),
+                             resolver.binding_epoch(), source_cut=cut)
+    original_read = stored.database.read_snapshot
+    timeouts, observations, plans, progress_handlers = [], [], [], []
 
     class CheckedConnection:
         def __init__(self, connection):
             self.connection = connection
+
         def execute(self, sql, parameters=()):
-            if sql.lstrip().startswith("SELECT h.canonical_revision"):
-                selects.append(sql)
-                plans.extend(str(row[3]) for row in self.connection.execute("EXPLAIN QUERY PLAN " + sql, parameters))
+            if sql.lstrip().startswith("SELECT h.canonical_revision,m.text"):
+                observations.append("message")
+                assert self.connection.in_transaction
+                assert "LIMIT 1" in sql
+                plans.append([str(row[3]) for row in self.connection.execute("EXPLAIN QUERY PLAN " + sql, parameters)])
+            elif "FROM canonical_change_epochs" in sql:
+                assert self.connection.in_transaction
+                observations.append("store")
             return self.connection.execute(sql, parameters)
+
         def set_progress_handler(self, callback, frequency):
             progress_handlers.append((callback is not None, frequency))
             return self.connection.set_progress_handler(callback, frequency)
 
     @contextmanager
-    def checked_read():
-        with original_read() as connection:
+    def checked_read(**options):
+        nonlocal tick
+        timeouts.append(options["busy_timeout_ms"])
+        with original_read(**options) as connection:
             yield CheckedConnection(connection)
+        tick += 0.25
 
     def forbidden(*args):
         pytest.fail("evidence lookup materialized canonical account")
-    monkeypatch.setattr(stored.database, "read", checked_read)
+
+    monkeypatch.setattr(stored.database, "read_snapshot", checked_read)
     monkeypatch.setattr(source, "account_read_model", forbidden)
     assert resolver.resolve(policy(), ref).text == TEXT
-    assert len(selects) == 2
-    assert all("LIMIT 1" in sql for sql in selects)
-    assert any("SEARCH m USING INDEX" in plan for plan in plans)
-    assert not any("SCAN m" in plan for plan in plans)
-    assert progress_handlers == [(True, 100), (False, 0), (True, 100), (False, 0)]
+    if check_store:
+        assert observations == ["store", "message", "message", "store"]
+        assert timeouts == [5000, 4750, 4500, 4250]
+    else:
+        assert observations == ["message", "message"]
+        assert timeouts == [5000, 4750]
+    assert len(plans) == 2
+    for steps in plans:
+        assert any("SEARCH m USING INDEX" in step for step in steps)
+        assert not any("SCAN m" in step for step in steps)
+    assert progress_handlers == [(True, 100), (False, 0)] * len(observations)
 
 
 @pytest.mark.parametrize("fault", ["limit", "cancel"])
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
 @pytest.mark.windows_compat
-def test_scoped_binding_sql_interrupt_preserves_request_failure(stored, monkeypatch, fault):
-    source = HistoryAnalyticsSource(stored.history)
-    source.prepare_question_identity(ACCOUNT)
-    original_read = stored.database.read
+def test_transaction_evidence_sql_interrupt_preserves_request_failure(stored, monkeypatch, fault):
+    from app.analytics.canonical_source import read_transaction_evidence
+    from app.analytics.query_sql import source_snapshot
+
+    original_read = stored.database.read_snapshot
     connections, callbacks, refusals = [], [], []
     evidence_reads = [0]
     tick, cancelled = [0.0], [False]
@@ -530,7 +556,7 @@ def test_scoped_binding_sql_interrupt_preserves_request_failure(stored, monkeypa
             if sql.lstrip().startswith("SELECT h.canonical_revision,m.text"):
                 evidence_reads[0] += 1
                 if evidence_reads[0] == 2:
-                    # The first lookup succeeds. Interrupt the bind's recheck
+                    # The first lookup succeeds. Interrupt the next evidence read
                     # inside SQLite, after its ordinary pre-read budget check.
                     if fault == "limit":
                         tick[0] = 1.0
@@ -546,64 +572,68 @@ def test_scoped_binding_sql_interrupt_preserves_request_failure(stored, monkeypa
             self.connection.set_progress_handler(callback, frequency)
 
     @contextmanager
-    def observed_read():
-        with original_read() as connection:
+    def observed_read(**options):
+        with original_read(**options) as connection:
             connections.append(connection)
             yield InterruptedConnection(connection)
 
-    monkeypatch.setattr(stored.database, "read", observed_read)
+    monkeypatch.setattr(stored.database, "read_snapshot", observed_read)
     request_budget = ObservedBudget(QuestionLimits(), monotonic=lambda: tick[0],
                                     cancellation_check=lambda: cancelled[0])
-    refreshes = []
-    resolver = EvidenceResolver(source, clock=lambda: NOW, monotonic=lambda: 0.0,
-                                request_refresh=refreshes.append)
     expected = QuestionLimitExceeded if fault == "limit" else QuestionCancelled
     with pytest.raises(expected) as caught:
-        with source.open_question_scope(ACCOUNT, request_budget):
-            record = source.read_evidence_message(ACCOUNT, LOCATION, request_budget)
-            assert record is not None
-            resolver.bind(policy(), record.reference(), LOCATION,
-                          valid_until=NOW + timedelta(days=1),
-                          cancellation_check=lambda: request_budget.check() or False)
+        with source_snapshot(stored.database, request_budget) as connection:
+            assert read_transaction_evidence(connection, ACCOUNT, LOCATION, request_budget) is not None
+            read_transaction_evidence(connection, ACCOUNT, LOCATION, request_budget)
     assert caught.value is refusals[0]
     assert evidence_reads[0] == 2 and len(connections) == 1
     assert callbacks == [True, False]
-    assert vars(source._question_scope_local) == {}
-    assert not resolver._entries and refreshes == []
     assert request_budget.limits == QuestionLimits()
-    # Leaving a failed question must restore ordinary fresh-connection reads.
-    assert source.read_evidence_message(ACCOUNT, LOCATION, budget()).text == TEXT
+    with source_snapshot(stored.database, budget()) as connection:
+        assert read_transaction_evidence(connection, ACCOUNT, LOCATION, budget()).text == TEXT
     assert len(connections) == 2 and callbacks == [True, False, True, False]
 
 
 def test_gateway_cancellation_restores_the_progress_handler(stored, monkeypatch):
     source = HistoryAnalyticsSource(stored.history)
-    original_read = stored.database.read
+    original_read = stored.database.read_snapshot
     callbacks = []
+    cancelled = False
+
     class CancelledConnection:
         def __init__(self, connection):
             self.connection = connection
+            self.progress = None
+
+        def cancel_on_step(self):
+            nonlocal cancelled
+            cancelled = True
+            return self.progress()
+
         def execute(self, sql, parameters=()):
+            if sql.lstrip().startswith("SELECT h.canonical_revision,m.text"):
+                # Interrupt the indexed statement itself, even if it runs in fewer than 100 VM steps.
+                assert self.progress is not None and self.connection.in_transaction
+                self.connection.set_progress_handler(self.cancel_on_step, 1)
             return self.connection.execute(sql, parameters)
+
         def set_progress_handler(self, callback, frequency):
-            callbacks.append(callback is not None)
-            if callback is not None:
-                def cancelled():
-                    cancelled_flag[0] = True
-                    return callback()
-                self.connection.set_progress_handler(cancelled, frequency)
-            else:
-                self.connection.set_progress_handler(None, 0)
+            self.progress = callback
+            callbacks.append((callback is not None, frequency))
+            self.connection.set_progress_handler(callback, frequency)
+
     @contextmanager
-    def cancelled_read():
-        with original_read() as connection:
+    def cancelled_read(**options):
+        with original_read(**options) as connection:
             yield CancelledConnection(connection)
-    cancelled_flag = [False]
-    monkeypatch.setattr(stored.database, "read", cancelled_read)
-    limit = QuestionBudget(QuestionLimits(), cancellation_check=lambda: cancelled_flag[0])
-    with pytest.raises(QuestionCancelled):
-        source.read_evidence_message(ACCOUNT, LOCATION, limit)
-    assert callbacks == [True, False]
+
+    limit = QuestionBudget(QuestionLimits(), cancellation_check=lambda: cancelled)
+    with monkeypatch.context() as patch:
+        patch.setattr(stored.database, "read_snapshot", cancelled_read)
+        with pytest.raises(QuestionCancelled):
+            source.read_evidence_message(ACCOUNT, LOCATION, limit)
+    assert callbacks == [(True, 100), (False, 0)]
+    assert source.read_evidence_message(ACCOUNT, LOCATION, budget()).text == TEXT
 
 
 def test_sparse_attachment_text_can_be_resolved_without_a_model(stored):
