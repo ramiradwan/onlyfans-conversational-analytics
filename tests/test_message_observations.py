@@ -225,35 +225,36 @@ def test_same_account_different_chat_cannot_supply_a_target(history):
 
 
 @pytest.mark.parametrize("ingest", [send, snapshot])
-def test_reimport_cannot_inherit_a_reply(history, ingest):
-    send(history, 11, message_id="target")
-    ingest(history, 12, observation=observation())
-    assert resolve(history) is not None
-    before = stored(history)
-    now = NOW
-    retention = CreatorVaultRetention(history[0].database, clock=lambda: now)
-    retention.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="enable")
-    retention.delete_message(ACCOUNT, "target")
+def test_independent_import_cannot_inherit_a_reply(history, ingest):
+    ingest(history, 11, observation=observation())
     assert resolve(history) is None
-    now += timedelta(seconds=1)
-    replacement = document(13, message_id="target", text="different synthetic text")["change"]["message"]
+    before = stored(history)
+    retention = CreatorVaultRetention(history[0].database, clock=lambda: NOW)
+    retention.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="enable")
+    replacement = document(12, message_id="target", text="different synthetic text")["change"]["message"]
     retention.import_message(ACCOUNT, action_ref="import", message=replacement,
                              conversation={"chat_id": "chat-1", "platform_user_id": "fan-1"})
+    with history[0].database.read() as db:
+        assert db.execute("SELECT text FROM account_messages WHERE message_id='target'").fetchone()[0] == replacement["text"]
     assert stored(history) == before
-    assert resolve(history, now=now) is None
+    assert resolve(history) is None
 
 
 def test_redacted_replay_cannot_enrich_a_new_lifecycle(history):
     send(history, 11, observation=observation())
-    retention = CreatorVaultRetention(history[0].database, clock=lambda: NOW)
+    now = NOW
+    retention = CreatorVaultRetention(history[0].database, clock=lambda: now)
     retention.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="enable")
-    retention.delete_message(ACCOUNT, "message-1")
-    retention.import_message(ACCOUNT, action_ref="import", message=document(12)["change"]["message"],
+    retention.delete_conversation(ACCOUNT, "chat-1")
+    now += timedelta(seconds=1)
+    retention.import_message(ACCOUNT, action_ref="import", message=document(12, sent_at=now.isoformat())["change"]["message"],
                              conversation={"chat_id": "chat-1", "platform_user_id": "fan-1"})
     assert stored(history) is None
     send(history, 12, observation=observation())
     snapshot(history, 13, observation=observation())
     assert stored(history) is None
+    with history[0].database.read() as db:
+        assert db.execute("SELECT lifecycle_origin FROM account_messages WHERE message_id='message-1'").fetchone()[0] == "creator_import"
 
 
 @pytest.mark.parametrize("scope", ["source", "target", "conversation", "participant", "account", "expiry"])

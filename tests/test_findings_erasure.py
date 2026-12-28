@@ -22,7 +22,7 @@ from app.analytics.opaque_refs import account_ref
 from app.persistence import sqlite_api
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.factory import open_bridge_repositories
-from app.persistence.retention import CreatorVaultRetention
+from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
 from app.services.derived_deletion import DerivedDeletionService
 from app.services.retention_maintenance import RetentionMaintenance
 from tests.analytics_coverage_fixture import seed_coverage
@@ -640,8 +640,9 @@ def test_evidence_import_admission_keeps_ordinary_and_newer_deletion_barriers(fi
     with fixture.repositories.database.transaction() as db:
         db.execute("DELETE FROM account_messages WHERE message_id='import-message'")
     fixture.clock.now += timedelta(seconds=1)
-    import_message("second")
-    assert read() is not None
+    with pytest.raises(RetentionPolicyError, match="message was deleted"):
+        import_message("second")
+    assert read() is None
 
 
 @pytest.mark.asyncio
@@ -1208,7 +1209,7 @@ def test_conversation_created_again_holds_no_removed_message(tmp_path, analytics
         retention.import_message(
             ACCOUNT, action_ref='import', conversation={'chat_id': 'chat-0', 'platform_user_id': 'synthetic-fan'},
             message={'message_id': 'imported', 'chat_id': 'chat-0', 'sender_platform_user_id': 'synthetic-fan',
-                     'text': 'Thanks pricing', 'sent_at': NOW.isoformat(), 'direction': 'inbound'})
+                     'text': 'Thanks pricing', 'sent_at': f.clock.now.isoformat(), 'direction': 'inbound'})
         f.follow()
         kept = {"imported"}
         if scope == "conversation":

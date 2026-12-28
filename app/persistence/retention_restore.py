@@ -39,10 +39,6 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _import_bound(cutoff: str) -> str:
-    return _utc(datetime.fromisoformat(cutoff)).isoformat()
-
-
 _Removal = tuple[str, str, int, str | None]
 _Mapping = tuple[str, str, str, int, str]
 
@@ -98,6 +94,13 @@ def _require_removal(connection: sqlite3.Connection, decision: _Removal) -> None
 
 def _require_deletions(connection: sqlite3.Connection, authority: _Authority) -> None:
     """A journaled stage must cover every current deletion before either store is published."""
+    for row in authority.tombstones:
+        if not connection.execute(
+            """SELECT 1 FROM entity_tombstones WHERE creator_account_id=:creator_account_id
+               AND entity_kind=:entity_kind AND entity_id=:entity_id AND chat_id IS :chat_id
+               AND retention_utc_us(deleted_at)>=retention_utc_us(:deleted_at)""", dict(row),
+        ).fetchone():
+            raise SQLiteBackupError("restore_deletion_conflict")
     for row in authority.barriers:
         if not connection.execute(
             """SELECT 1 FROM deletion_barriers WHERE creator_account_id=:creator_account_id
@@ -247,25 +250,28 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
             removed = True
             if row["scope_kind"] == "account":
                 retire_restored_account(connection, row["creator_account_id"])
-    # A newer message can have a parent with older list metadata.
-    # Match the UTC ISO format of indexed import starts. Convert only the
-    # cutoff so a participant mark can skip every newer import by that sender.
-    connection.create_function("restore_import_bound", 1, _import_bound, deterministic=True)
+    # Reconcile both existing and incoming cutoffs. Seek the affected messages
+    # by scope, then apply the same send and import rules to every candidate.
+    # The sender index orders both kinds of messages by their first applicable
+    # instant. Seek missing times separately, since they are always covered.
+    first = """CASE WHEN m.lifecycle_origin='creator_import'
+        THEN min(retention_utc_us_or_null(m.sent_at),retention_utc_us_or_null(m.lifecycle_started_at))
+        ELSE retention_utc_us_or_null(m.sent_at) END"""
+    sender = "b.scope_kind='participant' AND m.sender_platform_user_id=b.scope_key"
     for source, match in (
         ("deletion_barriers", "b.scope_kind='account' AND b.scope_key='*'"),
         ("deletion_barriers", "b.scope_kind='conversation' AND m.chat_id=b.scope_key"),
         ("deletion_barriers", "b.scope_kind='message' AND m.message_id=b.scope_key"),
-        ("deletion_barriers", "b.scope_kind='participant' AND m.sender_platform_user_id=b.scope_key"),
+        ("deletion_barriers", f"{sender} AND {first} IS NULL"),
+        ("deletion_barriers", f"{sender} AND {first}<=retention_utc_us(b.deleted_at)"),
         ("participant_deletion_chat_scopes", "m.chat_id=b.chat_id"),
     ):
-        for lifecycle in ("m.lifecycle_origin='ordinary'",
-                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at IS NULL",
-                          "m.lifecycle_origin='creator_import' AND m.lifecycle_started_at<=restore_import_bound(b.deleted_at)"):
-            deleted = connection.execute(f"""DELETE FROM account_messages WHERE rowid IN (
-                SELECT m.rowid FROM {source} b CROSS JOIN account_messages m
-                WHERE m.creator_account_id=b.creator_account_id AND {match} AND {lifecycle}
-                  AND {covered("m", message=True)})""")
-            removed |= deleted.rowcount > 0
+        deleted = connection.execute(f"""DELETE FROM account_messages WHERE rowid IN (
+            SELECT m.rowid FROM {source} b CROSS JOIN account_messages m
+            WHERE m.creator_account_id=b.creator_account_id AND {match}
+              AND {covered("m", message=True)})""")
+        removed |= deleted.rowcount > 0
+    # A newer message can have a parent with older list metadata.
     deleted = connection.execute(f"""DELETE FROM account_chats AS c WHERE {covered('c', message=False)}
         AND NOT EXISTS (SELECT 1 FROM account_messages m
                         WHERE m.creator_account_id=c.creator_account_id AND m.chat_id=c.chat_id)""")

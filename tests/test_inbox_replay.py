@@ -17,7 +17,7 @@ from app.persistence.database import PROJECTION_KEY_SCOPE, ProjectionsSQLite, _T
 from app.persistence.factory import create_canonical_repositories, open_bridge_repositories, open_canonical_history
 from app.persistence.history import _due_time
 from app.persistence.migrations import CANONICAL_MIGRATIONS_DIR, MigrationRunner
-from app.persistence.retention import CreatorVaultRetention, due_until
+from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError, due_until
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
 from tests.test_projection_v2 import (
     ACCOUNT, INSTALLATION, STREAM, StreamKey, catch_up_window, chat, commit_message_delta, commit_seed, envelope, identity, observe_message_batches, raw_message,
@@ -760,7 +760,7 @@ def test_legacy_replay_removes_moved_message_before_rebuild(tmp_path, monkeypatc
     times = iter(NOW + timedelta(seconds=i) for i in range(10))
     vault = CreatorVaultRetention(repo.database, clock=lambda: next(times))
     vault.set_policy(ACCOUNT, "finite", creator_action_ref="import", finite_horizon_days=30)
-    vault.delete_message(ACCOUNT, "moving")
+    vault.delete_conversation(ACCOUNT, "chat-2")
     vault.import_message(ACCOUNT, action_ref="move", conversation=chat("chat-1"), message=raw_message("moving"))
     monkeypatch.setattr("app.persistence.history.CONVERSATION_BATCH_SIZE", 1)
     result = catch_up_window(repo.projection)
@@ -768,7 +768,8 @@ def test_legacy_replay_removes_moved_message_before_rebuild(tmp_path, monkeypatc
     _check(repo, {result["projection"]["projected_revision"]: _reference(repo, tmp_path, 0)})
 
 
-def test_recreated_conversation_counts_import_once(tmp_path):
+def test_recreated_conversation_counts_import_once(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.persistence.history.utc_now", lambda: NOW)
     repo = _open(tmp_path)
     key = commit_seed(repo, chats=[chat("chat-1"), chat("chat-2")],
                       messages=[raw_message("first"), raw_message("keep", "chat-2")])
@@ -784,7 +785,7 @@ def test_recreated_conversation_counts_import_once(tmp_path):
     vault.delete_conversation(ACCOUNT, "chat-1")
     for count in (2, 3, 4):
         vault.import_message(ACCOUNT, action_ref=str(count), conversation=chat("chat-1"),
-                             message=raw_message(f"new-{count}"))
+                             message=dict(raw_message(f"new-{count}"), sent_at=next(times).isoformat()))
         snapshot = catch_up_window(repo.projection)
         assert snapshot["analytics"]["total_messages"]["value"] == count
         assert snapshot["analytics"]["inbound_messages"]["value"] == count
@@ -943,15 +944,20 @@ def test_import_and_interrupted_erasure_use_changed_keys(tmp_path, monkeypatch):
     assert catch_up_window(repo.projection)["analytics"]["total_messages"]["value"] == 2
     assert not seen
     _check(repo, {3: _reference(repo, tmp_path, 0)})
-    # Reusing a removed identifier in a later import can change its parent.
+    # Even changing the parent cannot bring the deleted message back.
+    current = "other"
     for index, (old, new) in enumerate((("chat-1", "chat-2"), ("chat-2", "chat-1")), 1):
         times = iter(NOW + timedelta(seconds=index * 10 + i) for i in range(4))
         vault = CreatorVaultRetention(repo.database, clock=lambda: next(times))
-        vault.delete_message(ACCOUNT, "other")
+        vault.delete_message(ACCOUNT, current)
+        with pytest.raises(RetentionPolicyError, match="message was deleted"):
+            vault.import_message(ACCOUNT, action_ref="retry", conversation=chat(new), message=raw_message(current, new))
+        replacement = f"replacement-{index}"
         vault.import_message(ACCOUNT, action_ref=f"new-{index}", conversation=chat(new),
-                             message=raw_message("other", new))
+                             message=raw_message(replacement, new))
         result = catch_up_window(repo.projection)
-        assert not any(row[:2] == (old, "other") for row in _rows(repo, 0)[0]["projection_messages"])
+        assert not any(row[:2] == (old, current) for row in _rows(repo, 0)[0]["projection_messages"])
+        current = replacement
         _check(repo, {result["projection"]["projected_revision"]: _reference(repo, tmp_path, index)})
 
 
@@ -1073,7 +1079,7 @@ def test_snapshot_tombstone_fences_previous_page(tmp_path, replay_seed, kind):
 @pytest.mark.ci_tier("scale")
 @pytest.mark.parametrize("kind", ["chat", "message"])
 @pytest.mark.parametrize("phase", [
-    "commit-INSERT INTO entity_tombstones", "commit-UPDATE account_messages SET is_deleted",
+    "commit-INSERT INTO entity_tombstones", "commit-DELETE FROM account_messages",
     "commit-INSERT INTO projection_work", "commit-INSERT INTO committed_snapshots",
     "commit-UPDATE snapshot_uploads SET state='committed'", "commit-before", "commit-after",
     "before-1", "after-1", "material", "before-2", "after-2", "before-3", "after-3", "snapshot",
@@ -1190,16 +1196,18 @@ def _reimport(tmp_path, monkeypatch, kind, hidden=False):
     times = iter(NOW + timedelta(seconds=i) for i in range(100))
     monkeypatch.setattr("app.persistence.history.utc_now", lambda: next(times))
     repo = _open(tmp_path)
-    key = commit_seed(repo, messages=[raw_message("initial")])
+    key = commit_seed(repo, messages=[raw_message("first")])
     vault = CreatorVaultRetention(repo.database, clock=lambda: next(times))
     vault.set_policy(ACCOUNT, "finite", creator_action_ref="import", finite_horizon_days=30)
-    _delete_upstream(repo, key, kind, 1)
     if kind == "message":
-        vault.delete_message(ACCOUNT, "initial")
-    elif not hidden:
-        vault.delete_conversation(ACCOUNT, "chat-1")
+        _append(repo, key, 1, raw_message("first"))
+        vault.delete_message(ACCOUNT, "first")
+    else:
+        _delete_upstream(repo, key, kind, 1)
+        if not hidden:
+            vault.delete_conversation(ACCOUNT, "chat-1")
     vault.import_message(ACCOUNT, action_ref="again", conversation=chat("chat-1"),
-                         message=raw_message("hidden" if hidden else "initial"))
+                         message=dict(raw_message("hidden" if hidden else "initial"), sent_at=next(times).isoformat()))
     repo.projection.catch_up(ACCOUNT)
     return repo, key
 
@@ -1235,7 +1243,8 @@ def test_restore_applies_latest_upstream_deletion(tmp_path, monkeypatch, kind, s
         _copy_stores(tmp_path, branch)
         saved = _open(branch)
         later = CreatorVaultRetention(saved.database, clock=lambda: NOW + timedelta(hours=1))
-        later.import_message(ACCOUNT, action_ref="later", conversation=chat("chat-1"), message=raw_message("later"))
+        later.import_message(ACCOUNT, action_ref="later", conversation=chat("chat-1"),
+                             message=dict(raw_message("later"), sent_at=(NOW + timedelta(hours=1)).isoformat()))
     backup_canonical_database(saved.database, backup)
     if source == "delta":
         _delete_upstream(repo, key, kind, 2)

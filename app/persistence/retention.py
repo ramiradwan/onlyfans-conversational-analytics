@@ -14,6 +14,7 @@ from typing import Any, Callable, Literal
 
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import EXPIRY_WORK, CanonicalSQLite, canonical_validation_cache, retention_utc_us
+from app.persistence.deletion_scope import was_deleted
 
 WORKING_RAW_MAX_DAYS = 30
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
@@ -382,6 +383,11 @@ class CreatorVaultRetention:
             if enabled is None or not bool(enabled[0]):
                 raise RetentionPolicyError("creator import requires an enabled archive policy")
             chat_id = str(conversation["chat_id"])
+            # Import is another delivery of the original message. Its timestamp
+            # cannot move forward just because it arrived through another path.
+            if was_deleted(connection, creator_account_id, chat_id, message=message["message_id"],
+                           participant=message["sender_platform_user_id"], at=message["sent_at"], imported_at=now):
+                raise RetentionPolicyError("message was deleted")
             chat = {
                 "chat_id": chat_id,
                 "record_kind": conversation.get("record_kind", "full"),
@@ -529,14 +535,15 @@ class CreatorVaultRetention:
             # In a mixed chat, other people's sends must not extend this cutoff.
             where += " AND (sender_platform_user_id=? OR chat_id IN (SELECT value FROM json_each(?)))"
             parameters.extend([scope_key, json.dumps(owned)])
-        newest = connection.execute(
-            f"""SELECT max(retention_utc_us_or_null(CASE WHEN lifecycle_origin='creator_import'
-                       THEN lifecycle_started_at ELSE sent_at END)) FROM account_messages WHERE {where}""", parameters,
-        ).fetchone()[0]
+        sent, imported = connection.execute(
+            f"""SELECT max(retention_utc_us_or_null(sent_at)),
+                       max(CASE WHEN lifecycle_origin='creator_import' THEN retention_utc_us_or_null(lifecycle_started_at) END)
+                FROM account_messages WHERE {where}""", parameters,
+        ).fetchone()
         raw = None
         if current and scope_kind != "message":
             raw = CreatorVaultRetention._purge_raw_scope(connection, creator_account_id, scope_kind, scope_key, owned)
-        for instant in (newest, raw):
+        for instant in (sent, imported, raw):
             if instant is not None:
                 now = max(now, datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=instant))
         if scope_kind == "participant":

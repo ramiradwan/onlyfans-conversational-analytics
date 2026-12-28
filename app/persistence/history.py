@@ -71,7 +71,9 @@ def _iso(value: datetime | str) -> str:
 _REFRESH_TOMBSTONE = """
     ON CONFLICT(creator_account_id,entity_kind,entity_id) DO UPDATE SET
         stream_epoch=excluded.stream_epoch,source_seq=excluded.source_seq,
-        event_id=excluded.event_id,deleted_at=excluded.deleted_at"""
+        event_id=excluded.event_id,
+        deleted_at=CASE WHEN retention_utc_us(excluded.deleted_at)>retention_utc_us(deleted_at)
+                        THEN excluded.deleted_at ELSE deleted_at END"""
 
 
 def _staged_chat(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -781,9 +783,7 @@ class HistoryRepository:
         epoch: int, source_seq: int, event_id: str | None, now: str,
         check_id: str | None = None,
     ) -> tuple[bool, bool]:
-        """Return whether the view changed and whether to discard the incoming body."""
-        if self._tombstoned(connection, account_id, "message", message["message_id"]):
-            return False, True
+        """Return whether the view changed and whether to disregard the observation."""
         if was_deleted(connection, account_id, message["chat_id"], participant=message["sender_platform_user_id"],
                        at=message["sent_at"], message=message["message_id"]):
             return False, True
@@ -902,36 +902,49 @@ class HistoryRepository:
             if restoring and (existing[1:] == (now, epoch, source_seq, event_id)
                               or datetime.fromisoformat(existing[1]) > datetime.fromisoformat(now)):
                 return False
-        cutoff = """ AND (lifecycle_origin!='creator_import' OR lifecycle_started_at IS NULL
-                          OR retention_utc_us(lifecycle_started_at)<=retention_utc_us(?))""" if restoring else ""
-        times = (now,) if restoring else ()
-        if kind == "message":
+        # A message ID is permanent. A chat can also contain a genuinely
+        # later import in another copy of the store.
+        if kind == "message" and not restoring:
             canonical_message = connection.execute(
                 """SELECT chat_id FROM account_messages
-                   WHERE creator_account_id=? AND message_id=?""" + cutoff,
-                (account_id, entity_id, *times),
+                   WHERE creator_account_id=? AND message_id=?""",
+                (account_id, entity_id),
             ).fetchone()
             if canonical_message is not None and canonical_message[0] != chat_id:
                 raise InvariantViolation("message tombstone conflicts with canonical conversation")
         removed = 0
+        parameters = (account_id, entity_id)
         if kind == "chat":
+            where = "creator_account_id=? AND chat_id=?"
             removed = connection.execute(
                 """UPDATE account_chats SET is_deleted=1,updated_at=?
-                   WHERE creator_account_id=? AND chat_id=? AND is_deleted=0""" + cutoff,
-                (now, account_id, entity_id, *times),
+                   WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
+                     AND (?=0 OR lifecycle_origin!='creator_import' OR sent_before_deletion(lifecycle_started_at,?))""",
+                (now, *parameters, restoring, now),
             ).rowcount
-        key = "chat_id" if kind == "chat" else "message_id"
+            if restoring:
+                where += """ AND (lifecycle_origin!='creator_import' OR sent_before_deletion(sent_at,?)
+                                  OR sent_before_deletion(lifecycle_started_at,?))"""
+                parameters += (now, now)
+            # Each erased ID must stay suppressed even if its next delivery
+            # or a pending snapshot places it in a different chat.
+            connection.execute(
+                f"""INSERT INTO entity_tombstones(
+                       creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,source_seq,event_id,deleted_at)
+                    SELECT creator_account_id,'message',message_id,chat_id,?,?,?,?
+                    FROM account_messages WHERE {where}
+                    ON CONFLICT(creator_account_id,entity_kind,entity_id) DO NOTHING""",
+                (epoch, source_seq, event_id, now, *parameters),
+            )
+        else:
+            where = "creator_account_id=? AND message_id=?"
+        purge_message_conflicts(connection, account_id, f"SELECT message_id FROM account_messages WHERE {where}",
+                                *parameters)
         removed += connection.execute(
-            f"""UPDATE account_messages SET is_deleted=1,updated_at=?
-                WHERE creator_account_id=? AND {key}=? AND is_deleted=0""" + cutoff,
-            (now, account_id, entity_id, *times),
+            f"DELETE FROM account_messages WHERE {where}", parameters,
         ).rowcount
         if existing is not None and not removed and not restoring:
             return False
-        if removed and not restoring:
-            purge_message_conflicts(connection, account_id,
-                f"SELECT message_id FROM account_messages WHERE creator_account_id=? AND {key}=?",
-                account_id, entity_id)
         connection.execute(
             """INSERT INTO entity_tombstones(
                    creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,source_seq,event_id,deleted_at
@@ -1043,22 +1056,8 @@ class HistoryRepository:
                        AND chat_id=s.chat_id AND is_deleted=0
                   ))""", scope,
         )
-        connection.execute(
-            """INSERT INTO entity_tombstones(
-                   creator_account_id,entity_kind,entity_id,chat_id,stream_epoch,
-                   source_seq,event_id,deleted_at
-               )
-               SELECT ?, 'chat', chat_id, chat_id, ?, ?, NULL, ?
-                 FROM snapshot_changed_chats WHERE erase=1""" + _REFRESH_TOMBSTONE,
-            (account_id, epoch, source_seq, now),
-        )
-        for table in ("account_chats", "account_messages"):
-            connection.execute(
-                f"""UPDATE {table} SET is_deleted=1,updated_at=?
-                    WHERE creator_account_id=? AND is_deleted=0 AND chat_id IN (
-                        SELECT chat_id FROM snapshot_changed_chats WHERE erase=1
-                    )""", (now, account_id),
-            )
+        for (chat_id,) in connection.execute("SELECT chat_id FROM snapshot_changed_chats WHERE erase=1"):
+            self._delete_entity(connection, account_id, "chat", chat_id, chat_id, epoch, source_seq, None, now)
         connection.execute(
             """INSERT INTO account_chats(
                    creator_account_id,chat_id,record_kind,platform_user_id,display_name,
@@ -1231,16 +1230,13 @@ class HistoryRepository:
             (account_id, epoch, source_seq, now),
         )
         connection.execute(
-            """UPDATE account_messages SET is_deleted=1,updated_at=?
+            """DELETE FROM account_messages
                 WHERE creator_account_id=? AND message_id IN (
                     SELECT message_id FROM snapshot_changed_messages WHERE erase=1
-                )""", (now, account_id),
+                )""", (account_id,),
         )
         purge_message_conflicts(connection, account_id,
-            """SELECT message_id FROM snapshot_changed_messages WHERE erase=1
-               UNION ALL SELECT m.message_id FROM snapshot_changed_chats x
-               CROSS JOIN account_messages m ON m.creator_account_id=? AND m.chat_id=x.chat_id
-               WHERE x.erase=1""", account_id)
+            "SELECT message_id FROM snapshot_changed_messages WHERE erase=1")
         observe_snapshot(connection, scope, now)
         return bool(connection.execute(
             "SELECT EXISTS(SELECT 1 FROM snapshot_changed_chats) OR EXISTS(SELECT 1 FROM snapshot_changed_messages)"
@@ -1796,7 +1792,7 @@ class HistoryRepository:
             if stale:
                 document.pop("check_id", None)
             changed = False
-            discard_body = False
+            ignore_observation = False
             conversation_id: str | None = None
             if kind == "delivery.gap":
                 changed = self._record_delivery_gap(connection, key, payload.source_seq, change, recovery, now)
@@ -1815,15 +1811,15 @@ class HistoryRepository:
                                               str(payload.event_id), now)
             elif kind == "message.upsert":
                 conversation_id = change["message"]["chat_id"]
-                changed, discard_body = self._merge_message(
+                changed, ignore_observation = self._merge_message(
                     connection, key.creator_account_id, change["message"], epoch,
                     payload.source_seq, str(payload.event_id), now, document.get("check_id"),
                 )
-                if discard_body:
-                    # The deletion triggers use the original scope and time, including on restore.
-                    scope = {name: change["message"][name] for name in
-                             ("message_id", "chat_id", "sender_platform_user_id", "sent_at")}
-                    document = {"body_discarded": True, "change": {"type": kind, "message": scope}}
+                # The fingerprint identifies a retry. Only scope and original time are
+                # needed for erasure. Never keep a second copy of the message here.
+                scope = {name: change["message"][name] for name in
+                         ("message_id", "chat_id", "sender_platform_user_id", "sent_at")}
+                document = {"body_discarded": True, "change": {"type": kind, "message": scope}}
             elif kind == "message.delete":
                 conversation_id = change["chat_id"]
                 changed = self._delete_entity(connection, key.creator_account_id, "message",
@@ -1851,7 +1847,7 @@ class HistoryRepository:
                 (*key.sql(), str(payload.event_id), payload.source_seq, payload.acquisition_origin,
                  now, fingerprint, _json(document), now),
             )
-            if kind == "message.upsert" and not discard_body:
+            if kind == "message.upsert" and not ignore_observation:
                 observe_message(connection, key, str(payload.event_id), change["message"], now)
             revision = None
             if changed:

@@ -517,7 +517,7 @@ def test_restore_keeps_both_the_message_and_its_later_event(history, tmp_path, k
 
 
 @pytest.mark.parametrize("kind", ["account", "conversation", "participant", "message"])
-def test_explicit_import_has_its_own_time_and_single_message_marks_do_not_expire(history, kind):
+def test_explicit_import_cannot_bypass_original_cutoff_or_message_deletion(history, kind):
     from app.persistence.deletion_scope import covered
 
     frames.commit_base_snapshot(history)
@@ -528,12 +528,12 @@ def test_explicit_import_has_its_own_time_and_single_message_marks_do_not_expire
     with history.database.read() as db:
         predicate = covered("m", message=True)
         for when, removed in [(None, True), (BEFORE, True), (CUT.isoformat(), True), (AFTER, False)]:
-            for origin in ("ordinary", "creator_import"):
-                times = (when, AFTER) if origin == "ordinary" else (AFTER, when)
+            for origin, times in (("ordinary", (when, AFTER)), ("creator_import", (AFTER, when)),
+                                  ("creator_import", (when, AFTER))):
                 result = db.execute(f"""SELECT {predicate} FROM (SELECT ? creator_account_id,? chat_id,
                     ? sender_platform_user_id,'message-1' message_id,? lifecycle_origin,
                     ? sent_at,? lifecycle_started_at) m""", (ACCOUNT, CHAT, FAN, origin, *times)).fetchone()
-                assert bool(result[0]) is (removed or kind == "message" and origin == "ordinary")
+                assert bool(result[0]) is (removed or kind == "message")
 
 
 def test_raw_scrub_is_scoped_and_fails_closed_for_unusable_times_or_other_removed_references(history):

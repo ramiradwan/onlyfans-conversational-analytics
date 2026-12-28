@@ -195,19 +195,19 @@ def test_committed_account_deletion_keeps_old_report_sources_erased(env):
 def test_scoped_erasure_preserves_an_eligible_reimport(env):
     from datetime import timedelta
     from app.persistence.retention import CreatorVaultRetention
-    from tests.test_report_maintenance import MESSAGES, oracle, report_rows, sent_at
+    from tests.test_report_maintenance import MESSAGES, oracle, report_rows
 
     x = env()
     drain(x)
     maintained(x, x.cut)
     retention = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
-    retention.delete_message(ACCOUNT, 'a1')
+    retention.delete_conversation(ACCOUNT, 'chat-a')
     retention.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='enable-import')
     x.f.clock.now += timedelta(seconds=1)
     retention.import_message(ACCOUNT, action_ref='reimport',
         conversation={'chat_id': 'chat-a', 'platform_user_id': 'fan-1'},
         message={'message_id': 'a1', 'chat_id': 'chat-a', 'sender_platform_user_id': 'fan-1',
-                 'text': MESSAGES[0][3], 'sent_at': sent_at(x, 'a1').isoformat(), 'direction': 'inbound'})
+                 'text': MESSAGES[0][3], 'sent_at': x.f.clock.now.isoformat(), 'direction': 'inbound'})
     cut = x.f.clock.now.timestamp()
     assert maintained(x, cut) == oracle(x, cut)
     rows = report_rows(x)

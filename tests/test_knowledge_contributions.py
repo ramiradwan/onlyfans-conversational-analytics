@@ -1671,14 +1671,19 @@ def later_import(tmp_path, request):
         key = {'message': 'm-0-0', 'conversation': 'chat-0', 'participant': 'synthetic-fan'}[kind]
         return getattr(retention, 'delete_' + kind)(ACCOUNT, key)
 
-    erase()
+    # A single-message barrier is permanent. Exercise it on the later
+    # import after the original conversation has been removed.
+    if kind == 'message':
+        retention.delete_conversation(ACCOUNT, 'chat-0')
+    else:
+        erase()
     f.clock.now += timedelta(seconds=1)
-    for index in range(1 if kind == 'message' else 2):
+    for index in range(2):
         retention.import_message(
             ACCOUNT, action_ref=f'import-{index}',
             conversation={'chat_id': 'chat-0', 'platform_user_id': 'synthetic-fan'},
             message={'message_id': f'm-0-{index}', 'chat_id': 'chat-0', 'sender_platform_user_id': 'synthetic-fan',
-                     'text': 'New import', 'sent_at': (f.clock.now - timedelta(days=1)).isoformat(),
+                     'text': 'New import', 'sent_at': f.clock.now.isoformat(),
                      'direction': 'inbound'},
         )
     for data in make_data(tmp_path, fixture=f):
@@ -2293,3 +2298,32 @@ def test_saved_marker_follows_sealed_result_and_message_revision(data, monkeypat
     monkeypatch.setattr(saved_data._sessions, "is_open", lambda *_: False)
     monkeypatch.setattr(fixture.rows, "read", lambda *_a, **_kw: pytest.fail("locked archive read"))
     assert watch.read() == ("locked",)
+
+
+def test_received_deletion_retires_sealed_results_and_analysis_rows(data):
+    from tests.test_projection_v2 import STREAM, commit_seed, envelope, identity
+
+    f, repo, spec, *_ = data
+    key = commit_seed(f.repositories, account_id=ACCOUNT, chats=[])
+    seal(data)
+    f.follow()
+    with repo.database.read() as db:
+        places = dict(db.execute('SELECT message_id,rowid FROM account_messages'))
+        assert db.execute('SELECT 1 FROM knowledge_results').fetchone()
+    with f.stores.projections.database.read_snapshot() as db:
+        assert {r[0] for r in db.execute('SELECT place FROM message_analysis')} == set(places.values())
+
+    deletion = envelope('ingest.delta', {
+        **identity(STREAM, account_id=ACCOUNT), 'event_id': str(uuid4()), 'source_seq': 1,
+        'acquisition_origin': 'passive',
+        'change': {'type': 'message.delete', 'message_id': 'm-0-0', 'chat_id': 'chat-0'},
+    })
+    assert f.repositories.history.commit_delta(key, deletion).status == 'accepted'
+    with repo.database.read() as db:
+        assert not db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_results').fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_seals').fetchone()
+        assert db.execute('SELECT request_id FROM knowledge_retired_intents').fetchone()[0] == spec.request_id
+    f.follow()
+    with f.stores.projections.database.read_snapshot() as db:
+        assert [r[0] for r in db.execute('SELECT place FROM message_analysis')] == [places['m-0-1']]

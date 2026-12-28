@@ -372,7 +372,7 @@ def test_published_context_resolves_one_original_without_granting_independent_ac
 
 
 def test_published_reimport(env, tmp_path, monkeypatch):
-    from app.persistence.retention import CreatorVaultRetention
+    from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
     from tests.test_report_maintenance import ACCOUNT as owner, CHATS
 
     x = env()
@@ -393,10 +393,11 @@ def test_published_reimport(env, tmp_path, monkeypatch):
     retention.set_policy(owner, 'finite', finite_horizon_days=365, creator_action_ref='enable')
     retention.delete_message(owner, target)
     now += timedelta(seconds=1)
-    retention.import_message(owner, action_ref='replacement',
-        message=dict(message_id=target, chat_id=chat, sender_platform_user_id=CHATS[chat],
-                     text='different synthetic text', sent_at=(x.now-timedelta(days=12)).isoformat(), direction='inbound'),
-        conversation=dict(chat_id=chat, platform_user_id=CHATS[chat]))
+    with pytest.raises(RetentionPolicyError, match='message was deleted'):
+        retention.import_message(owner, action_ref='replacement',
+            message=dict(message_id=target, chat_id=chat, sender_platform_user_id=CHATS[chat],
+                         text='different synthetic text', sent_at=(x.now-timedelta(days=12)).isoformat(), direction='inbound'),
+            conversation=dict(chat_id=chat, platform_user_id=CHATS[chat]))
     drain(x)
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session2', monkeypatch) as (client, _, _):

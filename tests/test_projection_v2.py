@@ -22,7 +22,7 @@ from app.persistence.history import (
     StreamKey,
 )
 from app.persistence.database import _TrackedConnection
-from app.persistence.retention import CreatorVaultRetention, due_until
+from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError, due_until
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
 from app.transport.manager import InMemoryTransportManager
 
@@ -344,7 +344,8 @@ def test_scoped_updates_keep_totals_equal_to_an_independent_reseed(tmp_path, mon
     assert not account_totals_reads
 
 
-def test_scoped_totals_preserve_imports_under_tombstoned_chats():
+def test_scoped_totals_preserve_imports_under_tombstoned_chats(monkeypatch):
+    monkeypatch.setattr("app.persistence.history.utc_now", lambda: datetime.fromisoformat("2026-07-19T10:01:00+00:00"))
     repositories = create_canonical_repositories("memory")
     key = commit_seed(repositories, chats=[chat("chat-1"), chat("chat-2")])
     delete_chat = envelope("ingest.delta", {
@@ -458,7 +459,10 @@ def test_interrupted_deletion_then_import_and_redelete_clears_the_original_copy(
         fault.setattr(projection, "_process_conversation_ids", stop)
         with pytest.raises(RuntimeError, match="replay interrupted"):
             projection.catch_up(ACCOUNT)
-    retention.import_message(ACCOUNT, action_ref="import", conversation=chat("chat-2"), message=raw_message("erased", "chat-2"))
+    with pytest.raises(RetentionPolicyError, match="message was deleted"):
+        retention.import_message(ACCOUNT, action_ref="import", conversation=chat("chat-2"), message=raw_message("erased", "chat-2"))
+    retention.import_message(ACCOUNT, action_ref="fresh", conversation=chat("chat-2"), message=raw_message("fresh", "chat-2"))
+    retention.delete_message(ACCOUNT, "fresh")
     retention.delete_message(ACCOUNT, "erased")
     reopened = ProjectionRepository.create(projection.database.path, repositories.history)
     reopened.catch_up(ACCOUNT)

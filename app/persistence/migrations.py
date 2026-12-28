@@ -768,7 +768,7 @@ class MigrationRunner:
             connection.execute(f"PRAGMA user_version = {migration.version}")
             if migration.name == "canonical_change_record":
                 MigrationRunner._validate_change_record(connection, migration)
-            elif migration.name in ("deletion_scope", "reading_progress"):
+            elif migration.name in ("deletion_scope", "reading_progress", "erase_deleted_messages"):
                 from app.persistence.database import finish_canonical_change_record
                 finish_canonical_change_record(connection)
             elif migration.name in ("knowledge_capacity_accounting", "analytics_change_tracking"):

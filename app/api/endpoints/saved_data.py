@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.api.dependencies import require_analytics_account
@@ -265,23 +265,27 @@ def _enforce_retention(account: str) -> None:
 
 
 @router.post("/view")
-def view(request: Request, after: str = Query("", max_length=2048),
+def view(request: Request, after: str = Body("", embed=True),
          store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
     with _opened(request, store) as (owner, _):
         account = owner.creator_account_id
         with _stored_policy() as retention, retention.database.transaction(immediate=False) as db:
             # A sweep can take a while, so leave out what it has yet to remove.
             due = due_until(account_kept_days(db, account), retention.now())
+            # Every retained message is a deletion target. Only readable archive rows
+            # have text here, including an empty string for a message without words.
             rows = db.execute("""
-                SELECT m.message_id AS id, m.text, m.sent_at FROM account_messages m
-                JOIN archive_membership a USING(creator_account_id, message_id)
-                JOIN archive_policies p USING(creator_account_id)
-                WHERE m.creator_account_id=? AND m.is_deleted=0 AND a.vault_purpose=1
-                  AND p.vault_enabled=1 AND m.message_id>? AND retention_utc_us(m.sent_at)>?
+                SELECT m.message_id AS id, m.sent_at,
+                    CASE WHEN m.is_deleted=0 AND a.vault_purpose=1 AND p.vault_enabled=1
+                         THEN m.text END AS text
+                FROM account_messages m
+                LEFT JOIN archive_membership a USING(creator_account_id, message_id)
+                LEFT JOIN archive_policies p USING(creator_account_id)
+                WHERE m.creator_account_id=? AND m.message_id>? AND retention_utc_us(m.sent_at)>?
                 ORDER BY m.message_id LIMIT 51
             """, (account, after, due)).fetchall()
             messages = [dict(row) for row in rows[:50]]
-            mark_stored_versions(db, account, messages, key="id")
+            mark_stored_versions(db, account, [m for m in messages if m["text"] is not None], key="id")
             head = _archive_head(db, account)
         from hashlib import sha256
         return {"revision": sha256(repr(head).encode()).hexdigest(), "messages": messages,
@@ -363,8 +367,8 @@ def _delete_saved_message(request: Request, message_id: str, store: SQLiteAuthen
     with _opened(request, store) as (owner, _):
         account = owner.creator_account_id
         with transport_manager.canonical_database.read() as db:
-            exists = db.execute("""SELECT 1 FROM archive_membership WHERE creator_account_id=?
-                                   AND message_id=? AND vault_purpose=1""", (account, message_id)).fetchone()
+            exists = db.execute("""SELECT 1 FROM account_messages WHERE creator_account_id=?
+                                   AND message_id=?""", (account, message_id)).fetchone()
         if not exists:
             raise HTTPException(404, "This saved message is unavailable")
         creator_vault._retention().delete_message(account, message_id)
@@ -374,7 +378,7 @@ def _delete_saved_message(request: Request, message_id: str, store: SQLiteAuthen
 
 
 @router.post("/messages/delete")
-async def delete_message(request: Request, message_id: str = Query(min_length=1, max_length=2048),
+async def delete_message(request: Request, message_id: str = Body(embed=True, min_length=1),
                          store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict[str, bool]:
     account = await transport_manager.canonical_database.writer.run(_delete_saved_message, request, message_id, store)
     await creator_vault._finish_deletion(account, None, creator_vault._deletions())

@@ -122,7 +122,8 @@
         "0043_ingest_recovery.sql": "252f9d55a310a70184c6f36603b7ef614eda967de8004e5e569b9053ada974e1",
         "0044_delivery_gaps.sql": "e4c00c43134ad150eace1931aaf5c5a83e917809407e52833bfe790c7850452a",
         "0045_change_location_history.sql": "9072196a1ac64785e4baaa5ee55ce1a2c9cfd81dbe6a7b8bce9928e7cf44c44c",
-        "0046_retire_analytics_activation.sql": "0f5242c1ef30538e082e44512de54e63b9ab0583d23c8fabe0374f42db3a380d"
+        "0046_retire_analytics_activation.sql": "0f5242c1ef30538e082e44512de54e63b9ab0583d23c8fabe0374f42db3a380d",
+        "0047_erase_deleted_messages.sql": "daf53ed9b170aadc1ad919e42a00313f298999694a041f4d54a7af2a796b2d53"
       }
     },
     {

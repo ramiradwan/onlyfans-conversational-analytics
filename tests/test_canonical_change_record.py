@@ -1211,9 +1211,9 @@ def test_shared_fan_snapshot_rename_is_linear():
     assert all(large_value < small_value * 2.2 for small_value, large_value in zip(small, large)), (small, large)
 
 
-def _participant_replay_cost(size, *, version=30):
+def _participant_replay_cost(size):
     with closing(open_encrypted_sqlite(":memory:", bytes(32))) as connection:
-        database = _MeasuredStore(connection, version)
+        database = _MeasuredStore(connection, len(load_migration_catalog()))
         retention = CreatorVaultRetention(database, clock=lambda: CLOCK)
         retention.set_policy(ACCOUNT, "finite", finite_horizon_days=90, creator_action_ref="enable")
         retention.delete_participant(ACCOUNT, "fan")
@@ -1229,6 +1229,13 @@ def _participant_replay_cost(size, *, version=30):
                  ((ACCOUNT, str(index), at, at, at) for index in range(size)))
             HistoryRepository._canonical_revision(connection, ACCOUNT, at)
         authority = retention_restore._read_authority(connection)
+        # A first restore also clears one change stamp per inserted message
+        # on current schemas. Measure the unchanged replay separately.
+        stamps = connection.execute("SELECT count(*) FROM canonical_change_record").fetchone()[0]
+        with database.transaction():
+            _, changes = _measure(connection, lambda: retention_restore._merge_authority(connection, authority))
+        assert changes <= stamps + 5
+        assert connection.execute("SELECT count(*) FROM account_messages").fetchone()[0] == size
         with database.transaction():
             cost = _measure(connection, lambda: retention_restore._merge_authority(connection, authority))
         assert connection.execute("SELECT count(*) FROM account_messages").fetchone()[0] == size

@@ -122,7 +122,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "message.upsert"`, `source_seq == checkpoint + 1`.
 - **Precondition:** Parent `chat_id` exists in `account_chats` with `is_deleted=0`; `message_id` not in `entity_tombstones`.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Row inserted in `account_messages` (`is_deleted=0`, `content_hash`, text, timestamps); `raw_ingest_events` appended; checkpoint advanced; canonical revision incremented; `projection_work` queued.
+- **Expected state mutation:** Row inserted in `account_messages` (`is_deleted=0`, `content_hash`, text, timestamps). Append a receipt without message text to `raw_ingest_events`, advance the checkpoint and canonical revision, and queue `projection_work`.
 - **Expected non-mutation:** No modification of other messages or parent chat identity.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Message durably stored and queryable via `HistoryAnalyticsSource`.
@@ -133,10 +133,10 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "chat.delete"`, `source_seq == checkpoint + 1`.
 - **Precondition:** Valid stream checkpoint.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='chat'`); `account_chats.is_deleted=1`; all messages under `chat_id` in `account_messages` set to `is_deleted=1`; checkpoint advanced; canonical revision incremented.
-- **Expected non-mutation:** Physical rows retained for audit/tombstone tracking; tombstone is permanent.
+- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='chat'`); `account_chats.is_deleted=1`; message rows under `chat_id` removed from `account_messages` with a tombstone for each removed ID. Advance the checkpoint and canonical revision.
+- **Expected non-mutation:** Other conversations remain intact. The chat tombstone persists.
 - **Retryability:** `False`.
-- **Persistent/restart expectation:** Tombstone and deleted flags persist across restart.
+- **Persistent/restart expectation:** Restart preserves the chat tombstone and the removal of its messages.
 - **Protected invariant:** Deletion barrier; complete referential cascade of deletion.
 
 #### Entry D08: Message delete individual tombstone
@@ -144,7 +144,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "message.delete"`, `source_seq == checkpoint + 1`.
 - **Precondition:** If message exists canonically, `chat_id` matches canonical parent; parent chat exists.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='message'`); `account_messages.is_deleted=1` for `message_id`; checkpoint advanced; canonical revision incremented.
+- **Expected state mutation:** Row inserted in `entity_tombstones` (`entity_kind='message'`); the message and its staged copies removed, dependent results invalidated; checkpoint advanced; canonical revision incremented.
 - **Expected non-mutation:** Sibling messages and parent chat remain active (`is_deleted=0`).
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Tombstone persists.
@@ -265,7 +265,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 #### Entry A10: Message referencing unknown or deleted parent chat
 - **Classification:** `normative behavior`
 - **Stimulus:** `ingest.delta` with `message.upsert` whose `chat_id` is missing from `account_chats` or has `is_deleted == 1`.
-- **Precondition:** Parent chat absent or deleted.
+- **Precondition:** The parent chat is missing or marked deleted, and no existing deletion record covers this delivery. Covered deliveries follow A14.
 - **Expected disposition:** Exception `InvariantViolation("message references an unknown or deleted chat")`.
 - **Expected state mutation:** Transaction rollback; checkpoint not advanced.
 - **Expected non-mutation:** Orphan message is never inserted into `account_messages`.
@@ -308,11 +308,11 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 
 #### Entry A14: Resurrection attempt of deleted message via delta
 - **Classification:** `normative behavior`
-- **Stimulus:** `ingest.delta` with `message.upsert` for a `message_id` present in `entity_tombstones`.
-- **Precondition:** `message_id` recorded in `entity_tombstones`.
-- **Expected disposition:** `accepted` (sequence consumed), but merge returns False (`_tombstoned()` returns True).
+- **Stimulus:** `ingest.delta` with `message.upsert` for a message or chat with an upstream tombstone.
+- **Precondition:** The message ID or its parent chat is recorded in `entity_tombstones`.
+- **Expected disposition:** `accepted` (sequence consumed), without merging the message (`was_deleted()` returns true).
 - **Expected state mutation:** `raw_ingest_events` appended; checkpoint advances.
-- **Expected non-mutation:** `account_messages.is_deleted` remains `1`; message text not revived; canonical revision does not increment.
+- **Expected non-mutation:** The message remains absent. Neither the message store nor the delivery receipt contains its text. The canonical revision does not increment.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Entity remains deleted after reopen.
 - **Protected invariant:** Message deletion barrier.
@@ -577,7 +577,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** Snapshot chunk contains chat or message records for entities present in `entity_tombstones`.
 - **Precondition:** Entities tombstoned in `entity_tombstones`.
 - **Expected disposition:** Snapshot commit succeeds, but staged records matching `entity_tombstones` are filtered out during merge via `LEFT JOIN entity_tombstones ... WHERE t.entity_id IS NULL`.
-- **Expected state mutation:** Active canonical entities merged; tombstoned entities remain tombstoned (`is_deleted=1`).
+- **Expected state mutation:** Active canonical entities merged; chat tombstones persist and deleted messages remain absent.
 - **Expected non-mutation:** Deleted entities NOT revived.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Tombstone barrier persists across restart.

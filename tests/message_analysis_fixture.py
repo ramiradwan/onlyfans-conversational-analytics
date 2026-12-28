@@ -276,7 +276,7 @@ class Changes:
             message_id=row["message_id"], kind="non_message_event" if self.random.random() < 0.4 else "human_message")
 
     def _remember(self, row):
-        self.removed.append((row["creator_account_id"], row["message_id"], row["chat_id"], row["sent_at"], row["direction"]))
+        self.removed.append((row["creator_account_id"], row["chat_id"], row["direction"]))
         return row
 
     def platform_delete(self, account):
@@ -319,19 +319,19 @@ class Changes:
         self.world.age_changes(account, keep=self.random.randrange(3))
 
     def bring_back(self, account):
-        """The creator imports a removed message again, under its id and with another text."""
+        """The creator imports a new message in a chat that lost one."""
         found = [entry for entry in self.removed if entry[0] == account.name]
         if not self.world.archive or not found:
             return False
-        name, message_id, chat, sent_at, direction = self.random.choice(found)
+        name, chat, direction = self.random.choice(found)
         with self.world.messages.read() as db:
-            if db.execute("""SELECT 1 FROM account_chats WHERE creator_account_id=?1 AND chat_id=?2 AND is_deleted
-                    UNION ALL SELECT 1 FROM account_messages WHERE creator_account_id=?1 AND message_id=?3""", (name, chat, message_id)).fetchone():
+            if db.execute("SELECT 1 FROM account_chats WHERE creator_account_id=? AND chat_id=? AND is_deleted", (name, chat)).fetchone():
                 return False
+        self.world.now += timedelta(seconds=1)
         self.world.retention.import_message(
             name, action_ref=str(uuid4()), conversation=dict(chat_id=chat, platform_user_id="person-back"),
-            message=dict(message_id=message_id, chat_id=chat, sender_platform_user_id="person", text=self.world.text(),
-                         sent_at=sent_at, direction=direction))
+            message=dict(message_id=f"import-{self.made['bring_back']}", chat_id=chat, sender_platform_user_id="person",
+                         text=self.world.text(), sent_at=stamp(self.world.now), direction=direction))
 
 
 def event_kind(chat: str, kind: str, number: int) -> dict:
