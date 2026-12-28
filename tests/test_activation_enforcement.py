@@ -267,16 +267,32 @@ def test_the_guard_reports_an_ungated_router() -> None:
 def test_an_unactivated_runtime_refuses_an_insights_route() -> None:
     """The gate answers before the analytics surface reads any projection."""
 
-    client = TestClient(main_module.app)
+    from unittest.mock import patch
 
-    record_activation(_refused())
-    refused = client.get("/api/v1/insights/full")
-    record_activation(_activated())
-    admitted = client.get("/api/v1/insights/full")
+    from app.api.security import AuthContext, local_session_token
+    from app.core.config import settings
+    from app.services import insights_service
 
-    assert refused.status_code == 503
-    assert refused.json()["detail"] == REFUSAL
-    assert admitted.status_code != 503
+    # An account with no history gets the reader's own response once storage opens.
+    account = f"synthetic-{uuid4()}"
+    with TestClient(main_module.app) as client:
+        client.cookies.set(settings.bridge_session_cookie_name, local_session_token(
+            AuthContext(PRINCIPAL, account, "creator", "synthetic-platform", "synthetic-session")
+        ))
+        with patch.object(
+            insights_service, "build_analytics_update", wraps=insights_service.build_analytics_update
+        ) as read:
+            record_activation(_refused())
+            refused = client.get("/api/v1/insights/full")
+            assert refused.status_code == 503
+            assert refused.json()["detail"] == REFUSAL
+            read.assert_not_called()
+
+            record_activation(_activated())
+            admitted = client.get("/api/v1/insights/full")
+            read.assert_awaited_once_with(account, None, None)
+            assert admitted.status_code == 404
+            assert admitted.json()["detail"]["code"] == "analytics_account_not_found"
 
 
 # --------------------------------------------------------------------------

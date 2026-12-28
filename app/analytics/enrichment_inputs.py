@@ -24,7 +24,7 @@ def analyzer_policy(analyzer):
     return policy
 
 
-def analyze_messages(account_id, conversation, ordered, analyzers, descriptors, cancellation, *, reuse=None):
+def analyze_messages(account_id, conversation, ordered, analyzers, descriptors, cancellation):
     policies = tuple(analyzer_policy(analyzer) for analyzer in analyzers)
     check_cancelled(cancellation)
     preceding = max((policy.preceding_messages for policy in policies if policy), default=0)
@@ -41,25 +41,18 @@ def analyze_messages(account_id, conversation, ordered, analyzers, descriptors, 
     for offset in range(0, len(ordered), ANALYZER_BATCH_SIZE):
         check_cancelled(cancellation)
         end = min(offset + ANALYZER_BATCH_SIZE, len(ordered))
-        reusable = [reuse(index) for index in range(offset, end)] if reuse else [(None,) * 3] * (end - offset)
-        if all(all(outputs) for outputs in reusable):
-            yield from zip(ordered[offset:end], reusable, strict=True)
-            continue
         messages = {}
         for index in range(max(0, offset - preceding), min(len(ordered), end + following)):
             check_cancelled(cancellation)
             messages[index] = input_at(index)
-        for index, previous in enumerate(reusable, offset):
+        for index in range(offset, end):
             check_cancelled(cancellation)
             message = messages[index]
             results = []
-            for analyzer, descriptor, policy, result_type, reused in zip(
-                analyzers, descriptors, policies, RESULT_TYPES, previous, strict=True,
+            for analyzer, descriptor, policy, result_type in zip(
+                analyzers, descriptors, policies, RESULT_TYPES, strict=True,
             ):
                 check_cancelled(cancellation)
-                if reused is not None:
-                    results.append(reused)
-                    continue
                 value = message.model_copy(deep=True)
                 if policy and (policy.preceding_messages or policy.following_messages):
                     context = tuple(messages[other].model_copy(deep=True)

@@ -27,7 +27,6 @@ forbidden_modules =
     app.persistence.history
 ignore_imports =
     app.analytics.canonical_source -> app.persistence.history
-    app.analytics.rebuild -> app.persistence.history
 allow_indirect_imports = True
 
 # ------------------------------------------------------------------------------

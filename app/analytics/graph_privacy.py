@@ -1,4 +1,4 @@
-"""Data-minimizing allowlist for persisted relationship-graph properties."""
+"""Validate the complete graph before encoding the export."""
 
 from __future__ import annotations
 
@@ -24,25 +24,6 @@ def safe_graph_edge(edge: GraphEdge) -> GraphEdge:
     return GraphEdge.model_validate(edge.model_dump())
 
 
-def safe_graph_records(
-    nodes: list[GraphNode],
-    edges: list[GraphEdge],
-    *,
-    check: Callable[[], None] | None = None,
-) -> tuple[list[GraphNode], list[GraphEdge]]:
-    safe_nodes: list[GraphNode] = []
-    safe_edges: list[GraphEdge] = []
-    for item in nodes:
-        if check is not None:
-            check()
-        safe_nodes.append(safe_graph_node(item))
-    for item in edges:
-        if check is not None:
-            check()
-        safe_edges.append(safe_graph_edge(item))
-    return safe_nodes, safe_edges
-
-
 def graph_content_digest(
     nodes: list[GraphNode],
     edges: list[GraphEdge],
@@ -51,19 +32,6 @@ def graph_content_digest(
 ) -> str:
     """Digest the exact validated property graph independently of row metadata."""
 
-    return _record_graph_digest(nodes, edges, check=check, revalidate=True)
-
-
-def _validated_graph_digest(
-    nodes: list[GraphNode], edges: list[GraphEdge], *,
-    check: Callable[[], None] | None = None,
-) -> str:
-    """Encode privately owned, already validated records in canonical order."""
-
-    return _record_graph_digest(nodes, edges, check=check, revalidate=False)
-
-
-def _record_graph_digest(nodes, edges, *, check=None, revalidate):
     digest = hashlib.sha256(b'{"edges":[')
     for name, records, key in (
         ("edges", edges, lambda item: item.edge_id),
@@ -78,8 +46,7 @@ def _record_graph_digest(nodes, edges, *, check=None, revalidate):
                 check()
             if index:
                 digest.update(b',')
-            if revalidate:
-                item = safe_graph_edge(item) if name == "edges" else safe_graph_node(item)
+            item = safe_graph_edge(item) if name == "edges" else safe_graph_node(item)
             digest.update(json.dumps(item.model_dump(mode="json"), ensure_ascii=False,
                                      sort_keys=True, separators=(",", ":")).encode("utf-8"))
     digest.update(b']}')

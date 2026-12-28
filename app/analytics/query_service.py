@@ -9,8 +9,6 @@ from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Callable, Iterable
 
-from pydantic import TypeAdapter
-
 from app.analytics.cancellation import CancellationCheck
 from app.analytics.errors import (
     AnalyticsError,
@@ -31,7 +29,6 @@ from app.analytics.query_contracts import (
     QuestionPlan,
     QuestionResult,
     QuestionSnapshot,
-    QuestionSource,
     ResolvedQuestion,
     utc_instant,
 )
@@ -50,8 +47,6 @@ from app.analytics.query_execution import (
     QuestionResultInvalid,
 )
 from app.security.runtime_policy import RuntimePolicy, authorized_account
-
-_snapshot = TypeAdapter(QuestionSource)
 
 REASONS = MappingProxyType(
     {
@@ -122,7 +117,6 @@ class AnalyticsQuestionService:
         request: object,
         *,
         cancellation_check: CancellationCheck | None = None,
-        retry_advanced: bool = False,
     ) -> QuestionResult:
         account = account_ref(authorized_account(policy, None))
         try:
@@ -138,28 +132,17 @@ class AnalyticsQuestionService:
         )
         budget.check()
         now = utc_instant(self._clock())
-        from app.analytics.query_publication import PublicationAdvanced
 
-        last = now
+        last_time = now
 
         def checked_time():
-            nonlocal last
+            nonlocal last_time
             current = utc_instant(self._clock())
-            if current < last:
+            if current < last_time:
                 raise QuestionResultInvalid()
-            last = current
+            last_time = current
             return current
 
-        try:
-            return self._answer(account, plan, budget, now, checked_time)
-        except PublicationAdvanced:
-            if not retry_advanced or plan.cursor:
-                raise
-        # A first page may start again. Keep its deadline, cost and cutoff.
-        budget.check()
-        return self._answer(account, plan, budget, now, checked_time, retry=True)
-
-    def _answer(self, account, plan, budget, now, checked_time, *, retry=False):
         cursor = self._cursors.decode(plan.cursor) if plan.cursor else None
         cutoff = plan.cutoff or (cursor.cutoff if cursor else now)
         if plan.end > cutoff or cutoff > now:
@@ -181,19 +164,13 @@ class AnalyticsQuestionService:
         try:
             with self._reader.open(account, budget) as session:
                 budget.check()
-                snapshot = _snapshot.validate_python(session.snapshot)
-                # Only a replacement selected on retry may postdate the request.
+                snapshot = QuestionSnapshot.model_validate(session.snapshot)
                 acquired = checked_time()
-                if isinstance(snapshot, QuestionSnapshot) and not retry and snapshot.derived_at > now:
-                    raise QuestionResultInvalid()
                 self._check_snapshot(snapshot, account, acquired)
-                # The same publication can gain or lose proof at this cutoff.
+                # Unchanged messages can gain or lose proof at this cutoff.
                 # A later confirmation beyond it still gives the same answer.
                 through = session.reading.confirmed_through
-                retention_cutoff = historical_retention_cutoff(acquired)
-                projection_cutoff = getattr(session, "projection_cutoff", None)
-                if projection_cutoff is not None:
-                    retention_cutoff = max(retention_cutoff, projection_cutoff)
+                retention_cutoff = max(historical_retention_cutoff(acquired), session.expired_at)
                 snapshot_digest = digest({
                     "clipped": plan.start <= retention_cutoff,
                     "snapshot": snapshot.model_dump(mode="json"),
@@ -259,9 +236,9 @@ class AnalyticsQuestionService:
 
     @staticmethod
     def _check_snapshot(
-        snapshot: QuestionSource, account: str, now: datetime
+        snapshot: QuestionSnapshot, account: str, now: datetime
     ) -> None:
-        if snapshot.account_ref != account or (isinstance(snapshot, QuestionSnapshot) and snapshot.derived_at > now):
+        if snapshot.account_ref != account:
             raise QuestionResultInvalid()
         if snapshot.retention_due_at is not None and snapshot.retention_due_at <= now:
             raise ProjectionUnavailable(reason_code="analytics_question_source_expired")
@@ -280,7 +257,7 @@ class AnalyticsQuestionService:
         ):
             raise QuestionResultInvalid()
         if snapshot.source_message_count == 0:
-            # Attributable message erasures can survive an empty publication.
+            # Attributable message erasures can survive the last current message.
             erasure_only = (plan.question == "participant_activity_decline.v1"
                             and page.coverage.history != "complete"
                             and page.evaluated_conversation_count == page.undetermined_conversation_count)

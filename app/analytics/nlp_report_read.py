@@ -101,30 +101,10 @@ def _check_scope(authority, canonical):
         raise ReportReadUnavailable('report_policy_scope_changed')
 
 
-def _report_database(resources, account, budget):
-    projections = resources.pipeline.projections
-    lifecycle = getattr(projections, 'lifecycle_store', None)
-    if lifecycle is None:
-        return projections.question_connection_database(account, budget)
-    with lifecycle(budget=budget) as store:
-        if store is None:
-            raise ReportReadUnavailable('report_store_unavailable', maintain=True)
-        return store.database
-
-
 @contextmanager
-def _report_snapshot(resources, account, budget):
-    projections = resources.pipeline.projections
-    snapshot = getattr(projections, 'report_read_snapshot', None)
-    if callable(snapshot):
-        with snapshot() as db, bounded_sql(db, budget):
-            yield db
-        return
-    database = _report_database(resources, account, budget)
-    with database.read_snapshot() as db, bounded_sql(db, budget):
+def _report_snapshot(resources, budget):
+    with resources.rows.projections.report_read_snapshot() as db, bounded_sql(db, budget):
         yield db
-    if database is not _report_database(resources, account, budget):
-        raise ReportReadUnavailable('report_store_changed', maintain=True)
 
 
 def report_cut(state):
@@ -267,7 +247,7 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
     refuse it, so it also works while the messages of other conversations are being erased. A removal is
     committed before its messages are erased, so the last check for removals comes after the last look at the report.
     """
-    from app.analytics.licensed_pipeline import _auth_store
+    from app.analytics.runtime import _auth_store
     from app.core.config import settings
 
     account = authorized_account(policy, None)
@@ -280,10 +260,10 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
         check_registration = resources.evidence.report_registration_check(evidence_reference)
     try:
         budget.check()
-        authentication = _auth_store(str(settings.auth_database_path.resolve()))
+        authentication = _auth_store(settings.auth_database_path.resolve())
         with authentication.database.read_snapshot() as auth, bounded_sql(auth, budget):
             authority = _authority(authentication, auth, policy, resources.report_clock())
-        with _report_snapshot(resources, account, budget) as db:
+        with _report_snapshot(resources, budget) as db:
             with canonical.read_snapshot() as c, bounded_sql(c, budget):
                 before = _canonical(c, account, profiles)
                 _check_scope(authority, before)
@@ -296,7 +276,7 @@ def read_report(resources, policy, budget, query, *, prepare=None, verify=None, 
                 _check_removals(db, c, account, state, conversation, budget, opening=True,
                                 exact_evidence=evidence_reference is not None)
             result = query(db, state, before)
-            with (_report_snapshot(resources, account, budget) as closing,
+            with (_report_snapshot(resources, budget) as closing,
                   canonical.read_snapshot() as c, bounded_sql(c, budget)):
                 current = closing.execute("""SELECT r.* FROM nlp_report_state r, projection_store_identity
                         WHERE account_ref=? AND complete=1 AND singleton=1 AND store_id=?""",

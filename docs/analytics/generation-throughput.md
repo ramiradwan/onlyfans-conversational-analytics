@@ -2,6 +2,8 @@
 
 # Validate and publish analytics generations
 
+> Historical design. [Message analysis rows](../adr/0061-analysis-rows-that-follow-the-messages.md) replaced this storage path. See [continuous processing](continuous-processing.md) for current behavior and tests.
+
 Publication checks the candidate's complete persisted graph and projection. It does not run a whole-database scan of unrelated generations on every read or activation.
 
 ## Validation boundaries

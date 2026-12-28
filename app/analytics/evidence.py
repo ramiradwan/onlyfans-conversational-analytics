@@ -17,7 +17,6 @@ from app.analytics.evidence_contracts import (
     EvidenceLocation, EvidenceMessage, EvidenceSource,
     ResolvedEvidence,
 )
-from app.analytics.identity import CanonicalIdentity
 from app.analytics.historical_derivation import (
     PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff,
 )
@@ -27,6 +26,7 @@ from app.analytics.query_cursor import digest
 from app.analytics.query_execution import (
     REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits,
 )
+from app.analytics.query_sql import source_snapshot
 from app.models.question_evidence import ReportEvidenceReference
 from app.security.runtime_policy import RuntimePolicy, authorized_account
 
@@ -45,8 +45,6 @@ class _Locator:
     deadline: float
     source_state_token: str | None
     source_cut: tuple | None = None
-    generation_id: str | None = None
-    identity: CanonicalIdentity | None = None
 
 
 @contextmanager
@@ -67,15 +65,11 @@ class EvidenceResolver:
         self, source: EvidenceSource, *, max_entries: int = 4096,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         monotonic: Callable[[], float] = time.monotonic,
-        projections=None,
-        request_refresh: Callable[[str], None] | None = None,
     ) -> None:
         if type(max_entries) is not int or not 1 <= max_entries <= 32_768:
             raise ValueError("evidence_capacity_invalid")
         self._source, self._capacity = source, max_entries
         self._clock, self._monotonic = clock, monotonic
-        self._request_refresh = request_refresh
-        self._projections = projections
         self._entries: OrderedDict[str, _Locator] = OrderedDict()
         self._lock = RLock()
         self._epoch = 0
@@ -125,17 +119,6 @@ class EvidenceResolver:
             budget.check()
             return message
 
-    def _invalidate(self, account, reference, entry=None):
-        key = digest(reference.model_dump(mode="json"))
-        with self._lock:
-            if entry is not None and self._entries.get(key) is entry:
-                del self._entries[key]
-        if self._request_refresh is not None:
-            try:
-                self._request_refresh(account)
-            except Exception:
-                pass
-
     def bind(
         self, policy: RuntimePolicy, reference: object, location: object, *,
         valid_until: datetime, cancellation_check: CancellationCheck | None = None,
@@ -150,11 +133,7 @@ class EvidenceResolver:
             budget = self._budget(cancellation_check)
             with self._lock:
                 epoch = self._epoch
-            try:
-                message = self._read_exact(account, ref, target, budget)
-            except EvidenceUnavailable:
-                self._invalidate(account, ref)
-                raise
+            message = self._read_exact(account, ref, target, budget)
             now = utc_instant(self._clock())
             expiry = min(utc_instant(valid_until), now + timedelta(minutes=15),
                          ref.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
@@ -196,8 +175,7 @@ class EvidenceResolver:
                 previous = self._entries.get(key)
                 if (previous is None or previous.location != entry.location
                         or previous.source_state_token != entry.source_state_token
-                        or previous.source_cut != entry.source_cut
-                        or previous.generation_id != entry.generation_id):
+                        or previous.source_cut != entry.source_cut):
                     self._entries[key] = entry
                 self._entries.move_to_end(key)
             while len(self._entries) > self._capacity:
@@ -222,7 +200,7 @@ class EvidenceResolver:
 
         return check
 
-    def bind_report(self, policy, bindings, now, budget, epoch, *, source_cut=None, snapshot=None):
+    def bind_report(self, policy, bindings, now, budget, epoch, *, source_cut):
         # The whole page was verified on the same canonical snapshot.
         account = authorized_account(policy, None)
         entries = []
@@ -234,10 +212,7 @@ class EvidenceResolver:
             if expiry <= now or ref.account_ref != account_ref(account):
                 raise EvidenceUnavailable()
             entries.append((ref, _Locator(ref.account_ref, location, now, expiry,
-                                          tick + (expiry - now).total_seconds(), None, source_cut,
-                                          snapshot.generation_id if snapshot else None,
-                                          CanonicalIdentity(snapshot.source_revision,
-                                              snapshot.canonical_content_digest) if snapshot else None)))
+                                          tick + (expiry - now).total_seconds(), None, source_cut)))
         self._register(entries, now, budget, epoch)
 
     def _check_store(self, entry, account, budget):
@@ -246,11 +221,7 @@ class EvidenceResolver:
         from app.analytics.source_tokens import publication_cut
 
         budget.check()
-        if entry.generation_id is not None:
-            snapshot, _, _ = self._projections.question_snapshot(account, entry.identity, budget)
-            if snapshot.generation_id != entry.generation_id:
-                raise EvidenceUnavailable()
-        with self._source.history.database.read_snapshot() as db:
+        with source_snapshot(self._source.history.database, budget) as db:
             current = publication_cut(db, account)
             if current is None or current[:8] != entry.source_cut[:8]:
                 raise EvidenceUnavailable()
@@ -293,7 +264,9 @@ class EvidenceResolver:
                         raise EvidenceUnavailable()
             except EvidenceUnavailable:
                 if report_read is None:
-                    self._invalidate(account, ref, entry)
+                    with self._lock:
+                        if self._entries.get(key) is entry:
+                            del self._entries[key]
                 raise
             checked_at = utc_instant(self._clock())
             with self._lock:

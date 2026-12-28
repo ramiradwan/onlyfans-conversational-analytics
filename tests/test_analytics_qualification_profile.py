@@ -15,15 +15,14 @@ def test_profile_preserves_results_and_errors(tmp_path, failure):
         if failure:
             raise ValueError("test failure")
         return 42
-    work = SimpleNamespace(f=SimpleNamespace(pipeline=SimpleNamespace(
-        build_candidate=action, publish_candidate=action)))
+    work = SimpleNamespace(f=SimpleNamespace(rows=SimpleNamespace(_work=action)))
     install(work, tmp_path)
     work.profile_phase = "ordinary/small"
     if failure:
         with pytest.raises(ValueError, match="test failure"):
-            work.f.pipeline.build_candidate()
+            work.f.rows._work()
     else:
-        assert work.f.pipeline.build_candidate() == 42
+        assert work.f.rows._work() == 42
     record = q.read_json(next((tmp_path / "profiles").glob("*.json")))
     assert record["qualifies_latency"] is False and record["functions"]
     assert q.check_payload({}, {}, "visibility/test/0", {"profiling": True})
@@ -35,25 +34,24 @@ def test_attribution_does_not_mix_other_threads(tmp_path):
     def action():
         started.set()
         assert release.wait(5)
-    work = SimpleNamespace(f=SimpleNamespace(pipeline=SimpleNamespace(
-        build_candidate=action, publish_candidate=action)))
+    work = SimpleNamespace(f=SimpleNamespace(rows=SimpleNamespace(_work=action)))
     install(work, tmp_path)
     work.profile_phase = 'ordinary/small'
-    worker = Thread(target=work.f.pipeline.build_candidate)
+    worker = Thread(target=work.f.rows._work)
     worker.start()
     try:
         assert started.wait(5)
         # Deliberately matches a tracked runtime function name, on another thread.
-        def scan_identity():
+        def read_messages():
             return 42
-        assert scan_identity() == 42
+        assert read_messages() == 42
     finally:
         release.set()
         worker.join(timeout=5)
     assert not worker.is_alive()
     record = q.read_json(next((tmp_path / 'profiles').glob('*.json')))
     assert record['thread_id'] != get_ident()
-    assert all(row['function'] != 'scan_identity' for row in record['functions'])
+    assert all(row['function'] != 'read_messages' for row in record['functions'])
 
 
 @pytest.mark.parametrize('claim', [False, True, 0, 'false'])

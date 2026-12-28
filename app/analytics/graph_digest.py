@@ -13,25 +13,11 @@ GRAPH_SEGMENT_ROOT_PIPELINE_REVISION = "graph.segment-root.v1"
 _GRAPH_SEGMENT_ROOT_DOMAIN = b"analytics-graph.segment-root.v1\0"
 
 
-def _segment_fields(item):
-    if isinstance(item, tuple):
-        if len(item) != 4:
-            raise ValueError("graph_segment_root_item_invalid")
-        return item
-    count = getattr(item, "count", None)
-    if count is None:
-        keys = getattr(item, "keys", None)
-        if keys is None:
-            raise ValueError("graph_segment_root_count_missing")
-        count = len(keys)
-    return item.kind, item.bucket, item.digest, int(count)
-
-
 def segment_root_digest(segments, *, check=lambda: None) -> str:
     """Compose a graph identity from exact deterministic segment identities."""
 
     values = sorted(
-        (_segment_fields(item) for item in segments),
+        segments,
         key=lambda item: (item[0] != "edge", item[1]),
     )
     seen = set()
@@ -91,13 +77,10 @@ def materialized_segment_root(nodes, edges, *, check=lambda: None) -> str:
     return segment_root_digest(parts, check=check)
 
 
-def projection_graph_digest(pipeline_revision: str, graph, edges=None, *, check=lambda: None) -> str:
+def projection_graph_digest(pipeline_revision: str, nodes, edges, *, check=lambda: None) -> str:
     """Apply the graph digest format bound to the pipeline revision."""
 
     if GRAPH_SEGMENT_ROOT_PIPELINE_REVISION in pipeline_revision:
-        segments = getattr(graph, "segments", None)
-        if segments is not None:
-            return segment_root_digest(segments, check=check)
-        return materialized_segment_root(graph, edges or (), check=check)
+        return materialized_segment_root(nodes, edges, check=check)
     from app.analytics.graph_privacy import graph_content_digest
-    return graph_content_digest(graph, edges or (), check=check)
+    return graph_content_digest(nodes, edges, check=check)

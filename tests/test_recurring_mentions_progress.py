@@ -79,7 +79,7 @@ def scope(tmp_path, monkeypatch, analytics_schema):
 def runner(x):
     x.service.command(x.http_policy(), command(x))
     owner = x.service.bind_current(x.service.current_locators()[0]).execution
-    return FindingsRunner(x.source, x.f.stores.projections, authorize=lambda _account: None,
+    return FindingsRunner(x.source, x.f.stores.projections.database, authorize=lambda _account: None,
         dependencies=FixtureDependencies(ConformanceAdapter(x.profile)),
         clock=lambda: x.f.clock.now, lease_clock=lambda: x.f.clock.now.timestamp(), canonical_execution=owner)
 
@@ -97,17 +97,17 @@ def bound_runtime(x):
 
     assert x.dependencies.close()
     x.f.stores.projections.close()
-    stores = create_analytics_stores("sqlite", projections_path=x.f.stores.database.path,
-        canonical_database=x.repository.database, activation=x.f.repositories.projection_activation,
-        canonical_identity_reader=x.source.read_identity, lazy=True, retention_clock=lambda: x.f.clock.now)
+    stores = create_analytics_stores(projections_path=x.f.stores.projections.path,
+        canonical_database=x.repository.database,
+        retention_clock=lambda: x.f.clock.now)
     configuration = FindingsConfiguration(dependencies=x.construct_dependencies, authorize=lambda _account: None,
         execution=x.configuration, clock=lambda: x.f.clock.now)
-    owner = FindingsRuntime(x.source, SimpleNamespace(projections=stores.projections, enrichment=None),
+    owner = FindingsRuntime(x.source, stores.projections,
                             configuration, lambda _account: None)
     try:
         assert owner._bind()
         binding = owner._dependencies.binding
-        assert binding.findings.database is binding.projections.database
+        assert binding.findings.database.processing_owner is binding.store
         yield SimpleNamespace(runtime=owner, binding=binding, store=stores.projections, service=execution_service())
     finally:
         assert owner._retire() and owner.abort()
@@ -186,7 +186,7 @@ def test_bound_progress_waits_for_the_store_lock_and_never_for_the_gate(scope, m
     monkeypatch.setattr(recurring_mentions_progress, "observe", observe)
     app = sample_app()
     with bound_runtime(x) as bound, execution_http_client(x, service=bound.service, app=app) as client:
-        database = bound.binding.store.database
+        database = bound.binding.store
         original = database.read_snapshot
 
         @contextmanager
@@ -237,7 +237,8 @@ def test_bound_progress_is_unavailable_when_the_store_changes_during_the_read(sc
         if change == "close":
             owner.close()
         else:
-            owner._mark_failed(store, None, quarantine=True)
+            with store.transaction() as db:
+                db.execute("UPDATE projection_store_identity SET store_id=lower(hex(randomblob(16)))")
             try:
                 owner.ensure_ready()
             except ProjectionStorageUnavailable:
@@ -296,7 +297,8 @@ def test_http_progress_through_the_bound_runtime(scope, monkeypatch, failure):
         if failure == "closed":
             owner.close()
         elif failure in ("recovering", "replaced"):
-            owner._mark_failed(store, None, quarantine=True)
+            with store.transaction() as db:
+                db.execute("UPDATE projection_store_identity SET store_id=lower(hex(randomblob(16)))")
             if failure == "replaced":
                 owner.ensure_ready()
         elif failure == "erasing":
@@ -308,7 +310,7 @@ def test_http_progress_through_the_bound_runtime(scope, monkeypatch, failure):
             def refused():
                 raise injected[failure]
 
-            monkeypatch.setattr(store.database, "read_snapshot", refused)
+            monkeypatch.setattr(store, "read_snapshot", refused)
             raised = type(injected[failure])
         # An exception the endpoint does not answer would leave the client call here, as a server error.
         result = client.get(PATH)
@@ -336,7 +338,8 @@ def test_progress_observes_only_eligible_inbound_messages_without_publication(sc
     with ThreadPoolExecutor(max_workers=1) as pool:
         with x.dependencies.gate:
             assert pool.submit(read, x).result(timeout=8) == current
-    assert x.f.stores.projections.get(ACCOUNT) is None
+    with x.f.stores.projections.database.read() as db:
+        assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
 
 
 def test_progress_assessed_and_abandoned_partition(scope):
@@ -360,12 +363,11 @@ def test_progress_assessed_and_abandoned_partition(scope):
 
 def test_progress_offers_only_the_current_acknowledged_report(scope, monkeypatch):
     from app.analytics.nlp_report_maintenance import ReportMaintenance
-    from tests.test_report_maintenance import Lifecycle
 
     x = scope
     work = runner(x)
     work.reconcile(ACCOUNT)
-    owner = ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections),
+    owner = ReportMaintenance(x.repository.database, x.f.stores.projections,
                               clock=lambda: x.f.clock.now.timestamp())
     assert owner.run(ACCOUNT).outcome == 'applied'
     first = read(x).current_publication_id
@@ -379,7 +381,7 @@ def test_progress_offers_only_the_current_acknowledged_report(scope, monkeypatch
     assert owner.run(ACCOUNT).outcome == 'applied'
     second = read(x).current_publication_id
     assert second and second != first
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert db.execute('SELECT publication_id FROM nlp_report_state').fetchone()[0] == second
 
 
@@ -414,7 +416,8 @@ def test_partly_read_messages_can_still_support_a_saved_phrase(scope):
     work.reconcile(ACCOUNT)
     recovered = read(x)
     assert recovered.partly_read == 3 and recovered.scan_complete
-    assert x.f.stores.projections.get(ACCOUNT) is None
+    with x.f.stores.projections.database.read() as db:
+        assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
 
 
 def test_http_progress_access_and_changed_scan_refusal(scope):
@@ -504,7 +507,7 @@ def test_future_saved_mention_matches_progress_and_report_for_automatic_opening(
     from app.analytics.nlp_report_maintenance import ReportMaintenance
     from app.analytics.nlp_report_read import _coverage, _read_pages
     from app.analytics.opaque_refs import account_ref
-    from tests.test_report_maintenance import Lifecycle, _insert_chat, _subject_page_request
+    from tests.test_report_maintenance import _insert_chat, _subject_page_request
 
     x = scope
     now = x.f.clock.now
@@ -532,7 +535,7 @@ def test_future_saved_mention_matches_progress_and_report_for_automatic_opening(
     work.dependencies.adapter = mentions
     while work.process_batch(ACCOUNT, maximum=1):
         pass
-    owner = ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections), clock=lambda: now.timestamp())
+    owner = ReportMaintenance(x.repository.database, x.f.stores.projections, clock=lambda: now.timestamp())
     status = owner.run(ACCOUNT)
     assert (status.outcome, status.sources, status.findings) == ('applied', 2, 2)
     app = sample_app()
@@ -541,7 +544,7 @@ def test_future_saved_mention_matches_progress_and_report_for_automatic_opening(
         assert observed.status_code == 200
         progress = observed.json()
     ref = account_ref(ACCOUNT)
-    with x.f.stores.database.read_snapshot() as db:
+    with x.f.stores.projections.database.read_snapshot() as db:
         state = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
         coverage, window = _coverage(db, ref, state)
         ranking, evidence = _read_pages(db, ref, _subject_page_request(subject_id=None))
@@ -609,7 +612,7 @@ def test_progress_totals_match_verified_prefix_completion_and_rollback(scope, mo
     expected = scanned(x, monkeypatch)
     assert expected.discovered == expected.pending == 3
     assert read(x) == expected
-    db = x.f.stores.database
+    db = x.f.stores.projections.database
     with pytest.raises(RuntimeError):
         with db.transaction() as writer:
             writer.execute("UPDATE nlp_jobs SET state='abandoned',terminal_reason='unsupported_input'")
@@ -650,7 +653,7 @@ def test_progress_totals_lease_boundary_repair_and_erasure(scope, monkeypatch):
         advance(db)
     work = runner(x)
     work.reconcile(ACCOUNT)
-    db = x.f.stores.database
+    db = x.f.stores.projections.database
     with db.transaction() as writer:
         writer.execute("UPDATE nlp_jobs SET state='running',expires_at=? WHERE source_ref="
                        "(SELECT source_ref FROM nlp_sources WHERE message_id='a-customer')",
@@ -683,12 +686,11 @@ def test_progress_totals_lease_boundary_repair_and_erasure(scope, monkeypatch):
 
 def test_progress_totals_follow_real_worker_and_report(scope, monkeypatch):
     from app.analytics.nlp_report_maintenance import ReportMaintenance
-    from tests.test_report_maintenance import Lifecycle
 
     x = scope
     work = runner(x)
     work.reconcile(ACCOUNT)
-    maintenance = ReportMaintenance(x.repository.database, Lifecycle(x.f.stores.projections),
+    maintenance = ReportMaintenance(x.repository.database, x.f.stores.projections,
                                     clock=lambda: x.f.clock.now.timestamp())
     assert maintenance.run(ACCOUNT).outcome == 'applied'
     assert read(x) == scanned(x, monkeypatch)
@@ -698,7 +700,7 @@ def test_progress_totals_follow_real_worker_and_report(scope, monkeypatch):
     result = read(x)
     assert result == scanned(x, monkeypatch)
     assert result.assessed == result.discovered and result.current_publication_id
-    with x.f.stores.database.transaction() as writer:
+    with x.f.stores.projections.database.transaction() as writer:
         writer.execute("UPDATE nlp_accounts SET selection_epoch=selection_epoch+1")
     with pytest.raises(ValueError, match="scan_unavailable"):
         read(x)
@@ -723,7 +725,7 @@ def test_production_progress_uses_no_per_message_reader(scope, monkeypatch):
 
     monkeypatch.setattr(progress, "progress_counts", measured)
     for lower, upper in ((1, 1000), (1001, 100000)):
-        with scope.f.stores.database.transaction() as db:
+        with scope.f.stores.projections.database.transaction() as db:
             db.execute("""WITH RECURSIVE seq(i) AS (SELECT ? UNION ALL SELECT i+1 FROM seq WHERE i<?)
                 INSERT INTO nlp_sources(account_ref, source_ref, source_version, speaker_ref,
                                         conversation_id, message_id, seen_epoch, lane)
@@ -747,7 +749,7 @@ def test_bound_progress_reader_matches_http_and_refuses_revocation(scope, monkey
         actor = x.http_policy().identity
         binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id=ACCOUNT,
             principal_id=actor.principal_id, capabilities=["analytics.heads", "report.progress"], report=object())
-        socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+        socket = SimpleNamespace(state=SimpleNamespace(), app=app, cookies={}, headers={})
         monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: x.http_policy())
         transport_ws._guard_pairing_reader(socket, binding)
         expected = client.get(PATH)
@@ -780,14 +782,13 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
     from app.api.security import bridge_binding
     from app.persistence.retention import CreatorVaultRetention
     from app.startup_state import StartupStates
-    from tests.test_report_maintenance import Lifecycle
 
     x = scope
     owner = runner(x)
     owner.reconcile(ACCOUNT)
     projections = x.f.stores.projections
     canonical = x.repository.database
-    maintenance = ReportMaintenance(canonical, Lifecycle(projections), clock=lambda: x.f.clock.now.timestamp())
+    maintenance = ReportMaintenance(canonical, projections, clock=lambda: x.f.clock.now.timestamp())
     maintenance.run(ACCOUNT)
     while owner.process_batch(ACCOUNT, maximum=1):
         pass
@@ -797,7 +798,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
         binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id=ACCOUNT,
             principal_id=actor.principal_id, capabilities=["analytics.heads", "report.progress"], report=object(),
             connection_id="page")
-        scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=projections, message_analysis=None))
+        scheduler = SimpleNamespace(rows=x.f.rows, closed=False)
         socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={},
             app=SimpleNamespace(state=SimpleNamespace(analytics_scheduler=scheduler,
                 report_clock=lambda: x.f.clock.now)))
@@ -813,7 +814,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
             transport_ws._guard_pairing_reader(socket, binding)
 
         startup()
-        assert projections.database is x.f.stores.database
+        assert projections.database is x.f.stores.projections.database
         with projections.database.transaction() as writer:
             writer.execute("UPDATE nlp_report_state SET earliest_expiry=?", (x.f.clock.now.timestamp() + 60,))
         before = socket.state.publication_reader()
@@ -866,7 +867,7 @@ async def test_deletion_invalidates_bound_report_before_maintenance(scope, monke
             await stop()
         for started in (False, True):
             if started:
-                FindingsErasure(x.source, projections, clock=lambda: x.f.clock.now).step(ACCOUNT, revision, account_wide=False)
+                FindingsErasure(x.source, projections.database, clock=lambda: x.f.clock.now).step(ACCOUNT, revision, account_wide=False)
             after = socket.state.publication_reader()
             assert before["findings"] != after["findings"]
             assert not prior()

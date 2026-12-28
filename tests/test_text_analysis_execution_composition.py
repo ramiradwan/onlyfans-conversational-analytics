@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 import hashlib
 import json
+from unittest.mock import Mock
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -13,11 +14,10 @@ from app.api.endpoints import insights, text_analysis_execution
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.factory import create_analytics_stores
-from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline
 from app.analytics.nlp_erasure import FindingsErasure
 from app.analytics.nlp_literals import POLICY, _POLICY_BYTES
 from app.analytics.nlp_recovery import RecoveryCoordinator
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.message_analysis.thread import MessageAnalysisFollower
 from app.analytics.query_runtime import QuestionResources
 from app.core.config import settings
 from app.models.insights import FindingsRequest
@@ -87,14 +87,14 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
                                   'knowledge_seals', 'knowledge_results', 'knowledge_result_profiles', 'text_analysis_intents')}
 
     def reopen():
-        return create_analytics_stores('sqlite', projections_path=path,
-            canonical_database=x.repository.database, activation=x.f.repositories.projection_activation,
-            canonical_identity_reader=x.source.read_identity, retention_clock=lambda: x.f.clock.now)
+        return create_analytics_stores(projections_path=path,
+            canonical_database=x.repository.database,
+            retention_clock=lambda: x.f.clock.now)
 
     monkeypatch.setattr(x.environment.engine, 'open', with_findings)
     try:
         async with configured_execution_runtime(x, path) as (owned, service):
-            runtime_projections = owned.pipeline.projections
+            runtime_projections = owned.rows.projections
             with execution_http_client(x, service=service) as client:
                 response = await asyncio.to_thread(client.post, PATH, json=command(x).model_dump(mode='json'))
                 assert response.status_code == 200, response.text
@@ -133,7 +133,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
         monkeypatch.setattr(x.environment.engine, 'open', unavailable)
         monkeypatch.setattr(x.environment.engine, 'present', False)
         x.f.stores = reopen()
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert db.execute('SELECT store_id FROM projection_store_identity').fetchone()[0] != old_store
             assert not db.execute('SELECT 1 FROM nlp_report_sources').fetchone()
         coordinator = RecoveryCoordinator(x.repository, DependencyPersistence(x.auth), x.source,
@@ -143,7 +143,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
         recovered = coordinator.finish(complete(coordinator, ticket))
         assert coordinator.findings.state(ACCOUNT)['mode'] == 'paused'
         assert recovered['literal_availability'] == 'current'
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert _records(db) == digests
             assert db.execute('SELECT count(DISTINCT contribution_id) FROM nlp_report_sources').fetchone()[0] == 2
             assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
@@ -154,8 +154,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
         publication = recovered['publication']
         pins = _pin(publication.publication_id)
         reader = x.http_policy()
-        resources = QuestionResources(x.source, AnalyticsPipeline(x.source, projections=x.f.stores.projections,
-            clock=lambda: x.f.clock.now), clock=lambda: x.f.clock.now)
+        resources = QuestionResources(x.source, MessageAnalysisFollower(x.repository.database, x.f.stores.projections, lambda _: True, lambda: x.f.clock.now), clock=lambda: x.f.clock.now)
         request = FindingsRequest(**pins,
             start_date=NOW-timedelta(days=9), end_date=x.f.clock.now)
         saved = resources.findings(reader, request)
@@ -198,7 +197,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
                                 if link.source.source_ref == retired_source)
         survivor = contributions[1][1]
         target = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now).delete_message(ACCOUNT, 'm-0-0')
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert _records(db) == digests
         for selected in requests.values():
             with pytest.raises(ProjectionUnavailable):
@@ -207,7 +206,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
             resources.findings(reader, request)
         with pytest.raises(EvidenceUnavailable):
             resources.resolve(reader, retired_evidence)
-        erasure = FindingsErasure(x.source, x.f.stores.projections, clock=lambda: x.f.clock.now)
+        erasure = FindingsErasure(x.source, x.f.stores.projections.database, clock=lambda: x.f.clock.now)
         for _ in range(80):
             if erasure.step(ACCOUNT, target, account_wide=0):
                 break
@@ -219,7 +218,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
         resources = None
         x.f.stores.projections.close()
         x.f.stores = reopen()
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert _records(db) == [hashlib.sha256(bytes(contributions[1][2])).hexdigest()]
             assert db.execute('SELECT contribution_id FROM nlp_report_sources').fetchone()[0] == survivor
             for table in ('nlp_report_sources', 'nlp_report_findings'):
@@ -228,8 +227,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
             x.f.stores.projections, policy=policy, clock=lambda: x.f.clock.now)
         with pytest.raises(ValueError, match='knowledge_contribution_unavailable'):
             coordinator.begin(ACCOUNT, x.profile, references, intent=str(uuid4()), normalization=_POLICY_BYTES)
-        resources = QuestionResources(x.source, AnalyticsPipeline(x.source, projections=x.f.stores.projections,
-            clock=lambda: x.f.clock.now), clock=lambda: x.f.clock.now)
+        resources = QuestionResources(x.source, MessageAnalysisFollower(x.repository.database, x.f.stores.projections, lambda _: True, lambda: x.f.clock.now), clock=lambda: x.f.clock.now)
         for selected in requests.values():
             with pytest.raises(ProjectionUnavailable):
                 resources.findings(reader, selected)
@@ -299,11 +297,11 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
     monkeypatch.setattr(x.environment.engine, 'open', with_findings)
     try:
         async with configured_execution_runtime(x, tmp_path/'runtime.sqlite3') as (owned, service):
-            assert isinstance(owned.pipeline, LicensedAnalyticsPipeline)
             with x.repository.database.read() as db:
                 assert db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0] == 0
             assert not analyzed
-            reads = x.source.full_reads
+            full_read = Mock(wraps=x.source.account_read_model)
+            monkeypatch.setattr(x.source, 'account_read_model', full_read)
             cmd = command(x)
             with execution_http_client(x, service=service) as client:
                 response = await asyncio.to_thread(client.post, PATH, json=cmd.model_dump(mode='json'))
@@ -324,8 +322,9 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
                 assert _records(db) == sorted(hashlib.sha256(raw).hexdigest() for raw in originals)
                 assert db.execute('SELECT count(DISTINCT contribution_id) FROM nlp_report_sources').fetchone()[0] == 2
 
-            assert x.source.full_reads == reads
-            assert owned.pipeline.projections.get(ACCOUNT) is None
+            full_read.assert_not_called()
+            with owned.rows.projections.database.read() as db:
+                assert db.execute('SELECT 1 FROM message_analysis LIMIT 1').fetchone() is None
             with pytest.raises(RuntimeAuthorizationDenied):
                 require_stored_analysis_run(x.auth, ACCOUNT)
             app = FastAPI()
@@ -337,26 +336,26 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
                 response = await asyncio.to_thread(client.get, '/api/v1/insights/findings', params=pins)
                 assert response.status_code == 200, response.text
                 assert {task['task'] for task in response.json()['tasks']} == {'message_topics', 'concept_mentions'}
-                assert owned.pipeline.projections.get(ACCOUNT) is None
+                with owned.rows.projections.database.read() as db:
+                    assert db.execute('SELECT 1 FROM message_analysis LIMIT 1').fetchone() is None
 
-                # Admit one independent graph build. Enrollment never grants this capability.
+                # Enrollment alone never admits analysis of saved messages.
                 with monkeypatch.context() as allowed:
-                    allowed.setattr('app.analytics.licensed_pipeline.require_stored_analysis_run', lambda *_: None)
-                    await owned.scheduler.schedule(ACCOUNT, x.source.read_identity(ACCOUNT).revision,
-                                                   retry_failed=True, force=True)
-                    await owned.scheduler.wait(ACCOUNT)
-                projection = owned.pipeline.projections.get(ACCOUNT)
-                assert projection is not None
+                    allowed.setattr('app.security.analysis_authorization.require_stored_analysis_run', lambda *_: None)
+                    owned.rows.start()
+                    await eventually(lambda: insights_service.saved_metrics(ACCOUNT) is not None)
+                retained = await asyncio.to_thread(insights_service.saved_metrics, ACCOUNT)
+                assert retained is not None
                 full = await asyncio.to_thread(client.get, '/api/v1/insights/full')
                 assert full.status_code == 200, full.text
-                assert full.json()['source_revision'] == projection.source_revision
-                assert full.json()['creator_metrics'] == projection.creator_metrics.model_dump(mode='json')
+                assert full.json()['source_revision'] == retained['source_revision']
+                assert full.json()['creator_metrics'] == retained['creator_metrics']
             baseline = x.http_policy()
             assert baseline.text_analysis_authority is None
-            saved_reads = x.source.full_reads
+            full_read.reset_mock()
             saved = await asyncio.to_thread(owned.questions.findings, baseline, FindingsRequest(**pins,
                 start_date=NOW-timedelta(days=9), end_date=x.f.clock.now))
-            assert x.source.full_reads == saved_reads
+            full_read.assert_not_called()
             assert {task.task for task in saved.tasks} == {'message_topics', 'concept_mentions'}
             assert all(task.rows and task.complete_messages == 2 and task.pending_messages == 0
                        for task in saved.tasks)
@@ -370,8 +369,7 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
             request = FindingsRequest(**pins)
             paused = await asyncio.to_thread(owned.questions.findings, x.http_policy(), request)
             assert paused.processing_mode == 'paused' and paused.publication == saved.publication
-            retained = await asyncio.to_thread(owned.pipeline.projections.get, ACCOUNT)
-            assert retained == projection
+            assert await asyncio.to_thread(insights_service.saved_metrics, ACCOUNT) == retained
             stale = x.http_policy()
             assert await owned.findings.close(15)
             x.authority.revoke(x.reference.reference_id)
@@ -380,22 +378,14 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
             def unavailable(*args, **kwargs):
                 pytest.fail('Saved publication attempted execution or reconstruction')
             monkeypatch.setattr(x.environment.engine, 'open', unavailable)
-            monkeypatch.setattr(owned.pipeline, 'build_candidate', unavailable)
-            assert await insights_service.active_projection(ACCOUNT) == retained
-            assert (await insights_service.build_analytics_update(ACCOUNT, None, None)).source_revision == retained.source_revision
+            assert await asyncio.to_thread(insights_service.saved_metrics, ACCOUNT) == retained
+            assert (await insights_service.build_analytics_update(ACCOUNT, None, None)).source_revision == retained['source_revision']
             with pytest.raises(ProjectionUnavailable):
                 await insights_service.fetch_findings(stale, request)
             assert (await insights_service.fetch_findings(x.http_policy(), request)).processing_mode == 'paused'
-            for field, value in (('_base_revision', 'analytics.pipeline.invalid'),
-                                 ('pipeline_config_digest', 'sha256:'+'f'*64)):
-                with monkeypatch.context() as changed:
-                    changed.setattr(owned.pipeline, field, value)
-                    with pytest.raises(ProjectionUnavailable):
-                        await insights_service.active_projection(ACCOUNT)
             with monkeypatch.context() as changed:
-                changed.setattr(owned.pipeline, '_retention_clock', lambda: x.f.clock.now+timedelta(days=91))
-                with pytest.raises(ProjectionUnavailable):
-                    await insights_service.active_projection(ACCOUNT)
+                changed.setattr(owned.rows, '_clock', lambda: x.f.clock.now+timedelta(days=91))
+                assert await asyncio.to_thread(insights_service.saved_metrics, ACCOUNT) is None
             if kind == 'joint':
                 with x.repository.database.transaction() as db:
                     db.execute('INSERT INTO knowledge_retiring SELECT job_id FROM knowledge_seals LIMIT 1')
@@ -404,7 +394,7 @@ async def test_http_enrollment_seals_and_publishes_both_tasks_without_a_graph(tm
                     db.execute('UPDATE nlp_report_state SET complete=0')
             with pytest.raises(ProjectionUnavailable):
                 await insights_service.fetch_findings(x.http_policy(), request)
-            assert await insights_service.active_projection(ACCOUNT) == retained
+            assert await asyncio.to_thread(insights_service.saved_metrics, ACCOUNT) == retained
     finally:
         close_execution_fixture(x)
 

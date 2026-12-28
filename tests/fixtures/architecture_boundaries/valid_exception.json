@@ -1,0 +1,11 @@
+{
+  "source": "app/persistence/factory.py",
+  "target": "app.analytics",
+  "rule": "rule-persistence-factory-no-analytics",
+  "reason": "Synthetic exception for testing the ledger.",
+  "status": "temporary_exception",
+  "introduced_by": "test fixture",
+  "tracking_issue": "TEST-LEDGER",
+  "expires": "2099-12-31",
+  "removal_task": "TEST-LEDGER"
+}

@@ -162,19 +162,15 @@ def required_jobs(manifest: dict) -> dict[str, str]:
 
 
 def timestamps(item: dict, *, mutation: bool) -> list[str]:
-    names = ["operation_started", "activation", "first_valid_visible_result",
-             "required_cleanup_complete", "backlog_drained", "operation_finished"]
+    names = ["operation_started", "rows_current", "first_valid_visible_result", "operation_finished"]
     if mutation:
         names.append("durable_canonical_commit")
     marks = item.get("clocks", {})
     if any(not finite(marks.get(name)) for name in names):
         return ["missing_or_invalid_operation_clock"]
     start = marks["durable_canonical_commit"] if mutation else marks["operation_started"]
-    finish = max(marks[name] for name in ("first_valid_visible_result", "required_cleanup_complete", "backlog_drained"))
-    if not (marks["operation_started"] <= start <= marks["activation"] <= marks["first_valid_visible_result"]
-            and marks["activation"] <= marks["required_cleanup_complete"]
-            and marks["required_cleanup_complete"] <= marks["backlog_drained"]
-            and finish <= marks["operation_finished"]):
+    if not all(marks["operation_started"] <= start <= marks[event] <= marks["operation_finished"]
+               for event in ("rows_current", "first_valid_visible_result")):
         return ["operation_clock_order_invalid"]
     return []
 
@@ -196,10 +192,11 @@ def check_matrix(manifest: dict, job: str, data: dict) -> list[str]:
     errors = []
     size = int(job.split("/")[-1])
     phases = data.get("phases", [])
-    if [x.get("phase") for x in phases] != manifest["phases"]:
+    packaged = data.get("execution") == "packaged"
+    expected = ["100_conflicting_observations" if packaged and name == "100_edits" else name
+                for name in manifest["phases"]]
+    if [x.get("phase") for x in phases] != expected:
         return ["missing_duplicate_or_reordered_matrix_phase"]
-    packaged = (manifest.get("protocol") == "analytics-closure.v2"
-                and data.get("execution") == "packaged")
     count = size
     revision = phases[0].get("source_before", {}).get("revision")
     if type(revision) is not int or revision < 1:
@@ -228,7 +225,7 @@ def check_matrix(manifest: dict, job: str, data: dict) -> list[str]:
                 errors.append(check + ":" + phase["phase"])
         if any(type(value) is not int for record in (phase.get("source_before", {}), phase.get("source_after", {})) for value in record.values()):
             errors.append("invalid_matrix_count_type:" + phase["phase"])
-        if revisions and phase.get("stale_reference_rejected") is not True:
+        if phase.get("source_before", {}).get("revision") != revision and phase.get("stale_reference_rejected") is not True:
             errors.append("stale_reference_not_rejected:" + phase["phase"])
     if (type(data.get("backlog")) is not int or data["backlog"] != 0
             or type(data.get("detached_workers")) is not int or data["detached_workers"] != 0
@@ -237,29 +234,33 @@ def check_matrix(manifest: dict, job: str, data: dict) -> list[str]:
     return errors
 
 
+def verified_analysis(record: dict) -> bool:
+    """The stored rows, summaries and source must each match their independent reference."""
+    if not isinstance(record, dict):
+        return False
+    expected = record.get("expected")
+    return (record.get("independent_rebuild_equal") is True
+            and record.get("persisted_content_revalidated") is True
+            and isinstance(expected, dict) and record.get("actual") == expected
+            and set(expected) == {"rows_digest", "summary_digest", "canonical_content_digest"}
+            and all(isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
+                    for value in expected.values()))
+
+
 def check_visibility_probe(manifest: dict, profile: str, probe: dict) -> list[str]:
     """One gate definition shared by early stopping and final verification."""
     errors = []
     clock_errors = timestamps(probe, mutation=True)
     errors.extend(clock_errors)
-    if (type(probe.get("backlog_before")) is not int or probe["backlog_before"] != 0
-            or type(probe.get("backlog_after")) is not int or probe["backlog_after"] != 0
-            or probe.get("valid_current_result") is not True or probe.get("cleanup_complete") is not True):
-        errors.append("visibility_not_valid_current_and_drained")
+    if probe.get("valid_current_result") is not True:
+        errors.append("visibility_not_valid_current")
     if probe.get("stale_reference_rejected") is not True:
         errors.append("visibility_stale_reference_not_rejected:" + str(probe.get("case")))
-    expected_digests = probe.get("expected")
-    if (probe.get("independent_rebuild_equal") is not True
-            or probe.get("persisted_content_revalidated") is not True
-            or not isinstance(expected_digests, dict)
-            or set(expected_digests) != {"projection_digest", "graph_digest", "canonical_content_digest"}
-            or expected_digests != probe.get("actual")
-            or any(not isinstance(v, str) or re.fullmatch(r'sha256:[0-9a-f]{64}', v) is None
-                   for v in expected_digests.values())):
+    if not verified_analysis(probe):
         errors.append("visibility_independent_verification_missing_or_invalid:" + str(probe.get("case")))
     marks = probe.get("clocks", {})
     if not clock_errors and manifest["profiles"][profile]["numeric_latency_gates"]:
-        elapsed = max(marks[k] for k in ("first_valid_visible_result", "required_cleanup_complete", "backlog_drained")) - marks["durable_canonical_commit"]
+        elapsed = max(marks["first_valid_visible_result"], marks["rows_current"]) - marks["durable_canonical_commit"]
         if elapsed > manifest["limits"]["visibility_seconds"]:
             errors.append("visibility_over_ten_seconds:" + probe["case"])
     return errors
@@ -307,6 +308,11 @@ def question_statistics(calls: list[dict], warmups: int) -> dict:
             "truncated_calls": sum(c.get("truncated") is True for c in warm), "percentile": "nearest_rank"}
 
 
+def _live_query_time(call: dict) -> bool:
+    return (all(finite(call.get(key)) for key in ("started_utc", "checked_utc", "finished_utc"))
+            and call["started_utc"] <= call["checked_utc"] <= call["finished_utc"])
+
+
 def check_questions(manifest: dict, job: str, data: dict) -> list[str]:
     _, profile, case, state = job.split("/")
     rules, calls = manifest["questions"], data.get("calls", [])
@@ -334,7 +340,7 @@ def check_questions(manifest: dict, job: str, data: dict) -> list[str]:
         errors.append("restarted_process_used_as_warm_evidence")
     for index, call in enumerate(calls):
         if (call.get("index") != index or call.get("phase") != ("warmup" if index < rules["warmups"] else "measured")
-                or call.get("error") is not None or call.get("correct") is not True
+                or call.get("error") is not None or call.get("correct") is not True or not _live_query_time(call)
                 or not finite(call.get("seconds")) or not count(call.get("records_examined"))
                 or call["records_examined"] > manifest["limits"]["request_max_records"]
                 or call.get("truncated") is not False or call.get("actual") != expected[:50]
@@ -344,7 +350,7 @@ def check_questions(manifest: dict, job: str, data: dict) -> list[str]:
             errors.append("invalid_question_call:" + str(index))
     first = data.get("first_query", {})
     if (not finite(data.get("cold_readiness_seconds")) or not isinstance(first, dict)
-            or first.get("error") is not None or first.get("correct") is not True
+            or first.get("error") is not None or first.get("correct") is not True or not _live_query_time(first)
             or not finite(first.get("seconds")) or first.get("actual") != expected[:50]
             or first.get("process_instance") != data.get("process_instance")
             or not count(first.get("records_examined"))
@@ -368,7 +374,7 @@ def check_questions(manifest: dict, job: str, data: dict) -> list[str]:
         errors.append("empty_answer_not_empty")
     if case != "empty" and any(not finite(c.get("rows")) or c["rows"] == 0 for c in calls):
         errors.append("populated_answer_missing")
-    if case == "generation_bound_pagination" and (data.get("stale_cursor_rejected") is not True
+    if case == "snapshot_bound_pagination" and (data.get("stale_cursor_rejected") is not True
             or data.get("pagination_complete") is not True or data.get("second_page") != expected[50:]):
         errors.append("stale_cursor_not_rejected")
     if not errors and manifest["profiles"][profile]["numeric_latency_gates"]:
@@ -434,7 +440,7 @@ def check_payload(manifest: dict, context: dict, job: str, data: dict) -> list[s
         return check_visibility(manifest, job, data)
     if job.startswith("questions/"):
         errors = check_questions(manifest, job, data)
-        if manifest["questions"].get("preparation", {}).get("protocol") == "verified-question-inputs.v1":
+        if manifest["questions"].get("preparation", {}).get("protocol") == "verified-question-inputs.v2":
             from tools.analytics_qualification_baselines import check_input_receipt
             errors += check_input_receipt(data, manifest, job.split("/")[1], job.split("/")[2])
         return errors
@@ -445,6 +451,11 @@ def check_payload(manifest: dict, context: dict, job: str, data: dict) -> list[s
 
 def verdict(status: str, *reasons: str) -> dict:
     return {"status": status, "reasons": list(reasons)}
+
+
+def source_manifest(manifest: dict, context: dict) -> dict:
+    """Date one campaign's synthetic history once. The application keeps its live clock."""
+    return dict(manifest, fixture=dict(manifest["fixture"], evaluation_clock=context["created"]["utc"]))
 
 
 def inspect_attempt(path: Path, manifest: dict, context: dict) -> tuple[str, dict, dict]:
@@ -488,7 +499,9 @@ def inspect_attempt(path: Path, manifest: dict, context: dict) -> tuple[str, dic
         if (file.resolve().parent != (path / "blobs").resolve()
                 or file_digest(file) != reference["sha256"] or file.stat().st_size != reference["bytes"]):
             return job, verdict("FAIL", "evidence_hash_mismatch"), result
-    errors = check_payload(manifest, context, job, payload)
+    measurement = (manifest if job in {"source-ci", "regression"} or payload.get("execution") == "packaged"
+                   else source_manifest(manifest, context))
+    errors = check_payload(measurement, context, job, payload)
     from tools.analytics_qualification_hardware_evidence import check_evidence as check_hardware_evidence
     errors.extend(check_hardware_evidence(path, result, manifest, context))
     if job == "source-ci":
@@ -496,11 +509,11 @@ def inspect_attempt(path: Path, manifest: dict, context: dict) -> tuple[str, dic
     elif job == "regression":
         errors.extend(check_regression_evidence(path, result, context))
     elif job != "source-ci":
-        if manifest.get("protocol") == "analytics-closure.v2" and payload.get("execution") == "packaged":
+        if manifest.get("protocol") == "analytics-closure.v3" and payload.get("execution") == "packaged":
             from tools.analytics_qualification_packaged import check_evidence
             errors.extend(check_evidence(path, result, manifest, context))
         else:
-            errors.extend(check_collector_evidence(path, result, manifest))
+            errors.extend(check_collector_evidence(path, result, measurement))
     if errors:
         return job, verdict("FAIL", *errors), result
     from tools.analytics_qualification_tracks import check_track
@@ -529,6 +542,8 @@ def verify(directory: Path, frozen_manifest: dict, *, current_source: dict | Non
     try:
         context = read_json(directory / "context.json")
         manifest = read_json(directory / "manifest.json")
+        if manifest.get("protocol") != "analytics-closure.v3":
+            raise ValueError("unsupported_qualification_protocol")
         if digest(manifest) != digest(frozen_manifest) or context.get("manifest_sha256") != digest(manifest):
             raise ValueError("frozen_manifest_mismatch")
         if current_source is not None and digest(current_source) != digest(context["source"]):
@@ -609,7 +624,7 @@ def check_collector_evidence(attempt: Path, result: dict, manifest: dict) -> lis
     def read(name):
         return read_json(attempt / names[name]["path"])
     config, payload = read("worker-input.json"), result["payload"]
-    if manifest.get("protocol") == "analytics-closure.v2" and payload.get("evidence_track") == "semantic_questions":
+    if manifest.get("protocol") == "analytics-closure.v3" and payload.get("evidence_track") == "semantic_questions":
         if (config.get("mode") != "questions" or config.get("known_kinds") is not True
                 or config.get("semantic_questions") is not True
                 or config.get("profile") != payload.get("profile")
@@ -651,9 +666,7 @@ def check_collector_evidence(attempt: Path, result: dict, manifest: dict) -> lis
     for phase in payload.get("phases", []):
         if sum(digest(value) == digest(phase) for value in phase_values) != 1:
             errors.append("durable_phase_record_missing_or_duplicate")
-        expected, actual = phase.get("expected"), phase.get("actual")
-        if (not isinstance(expected, dict) or set(expected) != {"projection_digest", "graph_digest", "canonical_content_digest"}
-                or expected != actual or any(not isinstance(v, str) or not v.startswith("sha256:") or len(v) != 71 for v in expected.values())):
+        if not verified_analysis(phase):
             errors.append("independent_phase_digests_missing_or_different")
     for probe in payload.get("probes", []):
         if probe.get("process_instance") not in instances:
@@ -684,7 +697,7 @@ def check_collector_evidence(attempt: Path, result: dict, manifest: dict) -> lis
         first = [read(name)["value"] for name in names if name.endswith("-first-query.json")]
         if len(first) != 1 or first[0] != payload.get("first_query"):
             errors.append("durable_first_query_missing_or_changed")
-        if payload.get("verification", {}).get("independent_rebuild_equal") is not True:
+        if not verified_analysis(payload.get("verification")):
             errors.append("question_independent_verification_missing")
     return errors
 

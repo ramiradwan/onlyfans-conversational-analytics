@@ -2,7 +2,7 @@
 
 A run applies the dirty canonical scopes of one account to the report tables: one canonical read
 snapshot, bounded derivation, one analytics write transaction and one canonical
-acknowledgement. Ordinary work takes no dependency gate, authority reservation, graph lock or publication epoch.
+acknowledgement. Ordinary work takes no dependency gate or authority reservation.
 It holds the analytics store lifecycle lease around its analytics reads and writes only.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from app.analytics import nlp_findings_store as storage, nlp_literals
 from app.analytics.canonical_source import REPORT_EVIDENCE_RECORD_COST, read_report_evidence
-from app.analytics.database import generation_retirement_cache
+from app.analytics.database import report_write_cache
 from app.analytics.errors import ProjectionStorageUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
@@ -290,12 +290,6 @@ class ReportMaintenance:
         self._profiles = {}
         self.cancelled = lambda: False
 
-    def _store(self):
-        from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
-        if isinstance(self.projections, SQLiteAnalyticsProjectionStore):
-            return nullcontext(self.projections)
-        return self.projections.lifecycle_store()
-
     def _check_cancelled(self):
         if self.cancelled():
             raise ReportMaintenanceRefused('report_cancelled')
@@ -367,10 +361,10 @@ class ReportMaintenance:
         if not heads:
             return DiscoveryPage([], cursor)
         work, erased = [], []
-        with self._store() as store:
+        with self.projections.lifecycle_store() as store:
             if store is None:
                 return DiscoveryPage([row[0] for row in heads if row[1]], cursor)
-            with store.database.read_snapshot() as db:
+            with store.read_snapshot() as db:
                 store_id = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
                 refs = [account_ref(row[0]) for row in heads]
                 params = ','.join('?' for _ in refs)
@@ -407,10 +401,10 @@ class ReportMaintenance:
                 return DiscoveryPage([], None)
             self._check_tracking(c, pair)
             stamp = self._membership(c)
-        with self._store() as store:
+        with self.projections.lifecycle_store() as store:
             if store is None:
                 return DiscoveryPage([], None)
-            with store.database.read_snapshot() as db:
+            with store.read_snapshot() as db:
                 owner = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
                 states = {row[0]: row for row in db.execute(
                     'SELECT account_ref,canonical_store_id,pair_incarnation,publication_id,publication_revision,'
@@ -458,10 +452,10 @@ class ReportMaintenance:
             except ReportMaintenanceRefused:
                 return False
         ref = check.ref
-        with self._store() as store:
+        with self.projections.lifecycle_store() as store:
             if store is None:
                 return False
-            with store.database.transaction() as db:
+            with store.transaction() as db:
                 try:
                     if self._store_and_erasure(db, ref)[0] != store_id:
                         return False
@@ -481,10 +475,10 @@ class ReportMaintenance:
                 return False
 
     def _report_state(self, ref):
-        with self._store() as store:
+        with self.projections.lifecycle_store() as store:
             if store is None:
                 raise ReportMaintenanceRefused('report_store_unavailable')
-            with store.database.read_snapshot() as db:
+            with store.read_snapshot() as db:
                 store_id, erasure = self._store_and_erasure(db, ref)
                 state = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
         return store_id, None if state is None else dict(state), erasure
@@ -862,10 +856,10 @@ class ReportMaintenance:
                        state['applied_contribution_revision'])
         else:
             applied = (0, 0, 0)
-        with self._store() as store:
+        with self.projections.lifecycle_store() as store:
             if store is None:
                 raise ReportMaintenanceRefused('report_store_unavailable')
-            with store.database.transaction() as f, generation_retirement_cache(f):
+            with store.transaction() as f, report_write_cache(f):
                 if self._store_and_erasure(f, ref) != (store_id, erasure):
                     raise ReportMaintenanceRefused('report_state_changed')
                 current = f.execute('SELECT publication_id,publication_revision FROM nlp_report_state '

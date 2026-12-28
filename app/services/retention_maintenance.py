@@ -211,10 +211,10 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
 
         return moved_forward(before, after)
 
-    def request_rebuild(account_id):
-        from app.analytics.runtime import request_rebuild_from_worker
+    def maintain_reports(account_id):
+        from app.analytics.runtime import request_report_maintenance
 
-        request_rebuild_from_worker(account_id, loop)
+        request_report_maintenance(account_id, loop=loop)
 
     stopping = Event()
     maintenance = RetentionMaintenance(
@@ -233,7 +233,7 @@ async def start_default_retention_maintenance(*, startup_cancel: Callable[[], bo
         operations,
         project_committed=project_committed,
         reconcile_findings=reconcile_findings,
-        request_rebuild=request_rebuild,
+        maintain_reports=maintain_reports,
     )
 
     if startup_cancel is None:

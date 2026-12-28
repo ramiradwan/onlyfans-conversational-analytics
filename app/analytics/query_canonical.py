@@ -1,34 +1,44 @@
 """Bounded source selection within a gateway-owned canonical connection."""
 
+from dataclasses import dataclass
 from datetime import timedelta
-import json
 from functools import cached_property
-from itertools import groupby, islice
-from operator import itemgetter
 
-from app.analytics.errors import CanonicalAccountNotFound, ProjectionUnavailable
+from app.analytics.errors import ProjectionUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.query_contracts import utc_instant
-from app.analytics.query_execution import QuestionLimitExceeded
-from app.analytics.query_facts import QuestionConversation, QuestionMessage
-from app.analytics.query_publication import reading
+from app.analytics.query_facts import QuestionConversation, QuestionMessage, imported_history_kind
 from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
-from app.analytics.query_facts import imported_history_kind
 from app.persistence.deletion_scope import covered
 
 
+@dataclass(frozen=True)
+class Reading:
+    """Account progress is independent of the stored per-conversation evidence."""
+
+    complete: bool = False
+    confirmed_through: str | None = None
+
+
+def reading(connection, account):
+    # Detached restores can still read a catalog from before catch-up proof.
+    if connection.execute("PRAGMA user_version").fetchone()[0] < 42:
+        return Reading()
+    row = connection.execute("""SELECT
+            g.closed_at IS NOT NULL AND g.inventory_ended_at IS NOT NULL AND g.total=g.complete,
+            c.confirmed_through
+        FROM account_coverage_heads h JOIN reading_progress g
+          ON g.creator_account_id=h.creator_account_id AND g.generation_id=h.active_generation_id
+        LEFT JOIN message_catchup c ON c.creator_account_id=g.creator_account_id
+        WHERE h.creator_account_id=?""", (account,)).fetchone()
+    return Reading(bool(row[0]), row[1]) if row is not None else Reading()
+
+
 class CanonicalQuestionScope:
-    def __init__(self, connection, account, budget, *, published=False):
-        self.published = published
-        self.cut = None
+    def __init__(self, connection, account, budget):
         self.connection, self.account, self.budget = connection, account, budget
         self.token = connection.execute("PRAGMA data_version").fetchone()[0]
-        row = connection.execute("SELECT canonical_revision FROM account_heads WHERE creator_account_id=?",
-                                 (account,)).fetchone()
-        if row is None:
-            raise CanonicalAccountNotFound()
-        self.revision = int(row[0])
         self.locations = {}
         self.check(budget)
 
@@ -39,8 +49,7 @@ class CanonicalQuestionScope:
     @cached_property
     def reading(self):
         self.budget.consume()
-        return reading(self.connection, self.account, publication=getattr(self, "pinned", None),
-                       recorded=getattr(self, "recorded_reading", None))
+        return reading(self.connection, self.account)
 
     def conversation_coverage(self, chat, question):
         through = self.reading.confirmed_through
@@ -48,56 +57,10 @@ class CanonicalQuestionScope:
 
     def check(self, budget):
         budget.check()
-        if not self.published and self.connection.execute("PRAGMA data_version").fetchone()[0] != self.token:
+        if self.connection.execute("PRAGMA data_version").fetchone()[0] != self.token:
             raise ProjectionUnavailable(availability="building")
 
-    def require_non_system_sources(self, locations, budget):
-        """Check saved evidence membership without fetching message bodies."""
-        locations = iter(locations)
-        remaining = budget.limits.max_records
-        while page := tuple(islice(locations, 64)):
-            budget.check()
-            remaining -= len(page)
-            if remaining < 0:
-                raise QuestionLimitExceeded()
-            expected = {location.message_id: location.conversation_id for location in page}
-            slots = ','.join('?' for _ in expected)
-            rows = self.connection.execute(
-                f'SELECT message_id,chat_id,event_kind_json FROM account_messages '
-                f'WHERE creator_account_id=? AND message_id IN ({slots})',
-                (self.account, *expected))
-            for message, chat, kind in rows:
-                if expected.pop(message) != chat or imported_history_kind(kind, chat) == 'system':
-                    raise ProjectionUnavailable(availability='building')
-            if expected:
-                raise ProjectionUnavailable(availability='building')
-
-    def reply_candidates(self, question, budget):
-        rows = self.connection.execute("""SELECT chat_id FROM account_chats
-            WHERE creator_account_id=? AND is_deleted=0 ORDER BY chat_id LIMIT ?""",
-            (self.account, budget.limits.max_records - budget.records_examined + 1))
-        for row in rows:
-            budget.consume()
-            yield row[0], None
-
-    def activity_chats(self, question, budget):
-        db, account = self.connection, self.account
-        candidates = db.execute("""SELECT DISTINCT m.chat_id
-            FROM account_messages AS m JOIN account_chats AS c
-              ON c.creator_account_id=m.creator_account_id AND c.chat_id=m.chat_id
-            WHERE m.creator_account_id=? AND m.is_deleted=0 AND c.is_deleted=0
-              AND julianday(m.sent_at)>=julianday(?)-0.00002
-              AND julianday(m.sent_at)<=julianday(?)+0.00002
-            ORDER BY m.chat_id LIMIT ?""",
-            (account, question.plan.start.isoformat(), question.plan.end.isoformat(),
-             budget.limits.max_records - budget.records_examined + 1)).fetchall()
-        budget.consume(len(candidates))
-        yield from (row[0] for row in candidates)
-
     def conversations(self, question, budget):
-        if getattr(self, 'analytics', None) is not None:
-            yield from published_conversations(self, question, budget)
-            return
         if question.plan.question == "no_later_creator_reply.v1":
             from app.analytics.query_reply_source import reply_conversations
             yield from reply_conversations(self, question, budget)
@@ -214,155 +177,3 @@ def _removed_rows(db, account, start, end, limit):
           LIMIT :limit
         """, {"account": account, "start": start, "end": end,
               "limit": limit})
-
-
-def capture_removals(db, account):
-    from app.analytics.query_execution import QuestionLimits
-
-    limit = QuestionLimits().max_records + 1
-    rows = _removed_rows(db, account, "0001-01-01", "9999-12-31", limit)
-    return [(conversation_ref(account, chat) if chat else None, sent, removed)
-            for chat, sent, removed in rows]
-
-
-def removals_match(db, account, watermark):
-    """Compare activity evidence including duplicate rows, independent of SQL order."""
-    from collections import Counter
-
-    recorded = watermark.get("removals", [])
-    return (isinstance(recorded, list)
-            and all(isinstance(row, list) and len(row) == 3 for row in recorded)
-            and Counter(map(tuple, recorded)) == Counter(capture_removals(db, account)))
-
-
-def retained_membership(analytics, generation, account, budget=None):
-    """Check only the pinned conversation's source locators after a safety change."""
-    from app.analytics.graph_analysis_facts import binary
-    from app.analytics.opaque_refs import message_ref
-
-    def present(db, key, ref):
-        rows = analytics.execute("""SELECT question,message_ref FROM selected_analysis_messages
-            WHERE generation_id=? AND conversation_ref=?""", (generation, binary(ref)))
-        # A graph without analysis rows cannot prove that its messages survived.
-        found = False
-        while group := rows.fetchmany(128):
-            found = True
-            if budget:
-                budget.check()
-                budget.consume(len(group))
-            if any(not question for question, _ in group):
-                return False
-            slots = {json.loads(question)[2]: reference for question, reference in group}
-            if len(slots) != len(group):
-                return False
-            ids = ','.join('?' for _ in slots)
-            for loc, message in db.execute(f"""SELECT m.rowid,m.message_id FROM account_messages m
-                    JOIN account_chats c USING(creator_account_id,chat_id)
-                    WHERE m.creator_account_id=? AND m.chat_id=? AND m.rowid IN ({ids})
-                    AND m.is_deleted=0 AND c.is_deleted=0""" + LIVE_MESSAGE, (account, key, *slots)):
-                if slots.pop(loc) != binary(message_ref(account, key, message)):
-                    return False
-            if slots:
-                return False
-        return found
-    return present
-
-
-def _published_chats(db, generation, only, start, cutoff):
-    """Fetch the newest row and its tie check in the same statement as coverage."""
-    bounds = (generation, start, cutoff)
-    if isinstance(only, tuple):
-        restriction = " AND c.conversation_ref IN (" + ",".join("?" for _ in only) + ")"
-        keys = only
-    else:
-        restriction = " AND c.conversation_ref=?4" if only else ""
-        keys = (only,) if only else ()
-    chats = db.execute("""
-        SELECT c.row_id,c.conversation_ref,c.coverage,m.question,m.message_ref,m.sent_at
-        FROM selected_analysis_metrics c
-        LEFT JOIN analysis_messages m ON m.row_id IN (
-            SELECT row_id FROM selected_analysis_messages
-            WHERE generation_id=?1 AND conversation_ref=c.conversation_ref
-                AND sent_at>=?2 AND sent_at<=?3
-            ORDER BY sent_at DESC,stream_epoch DESC,source_seq DESC,message_id DESC LIMIT 2)
-        WHERE c.generation_id=?1""" + restriction + """
-        ORDER BY c.conversation_ref,c.row_id,m.sent_at DESC,m.stream_epoch DESC,m.source_seq DESC,m.message_id DESC
-        """, (*bounds, *keys))
-    # groupby can request another row after the lease closes its exhausted cursor.
-    for _, group in groupby((row for row in chats), itemgetter(0)):
-        first = next(group)
-        yield first[1], first[2], _published_rows(db, bounds, first, group)
-
-
-def _published_rows(db, bounds, first, group):
-    if first[4] is None:
-        return
-    yield first[3:]
-    second = next(group, None)
-    if second is None:
-        return
-    yield second[3:]
-    # Ties, system rows, later replies and activity can require more of the same pinned range.
-    yield from db.execute("""
-        SELECT question,message_ref,sent_at FROM selected_analysis_messages
-        WHERE generation_id=?1 AND conversation_ref=?4 AND sent_at>=?2 AND sent_at<=?3
-        ORDER BY sent_at DESC,stream_epoch DESC,source_seq DESC,message_id DESC LIMIT -1 OFFSET 2
-        """, (*bounds, first[1]))
-
-
-def published_conversations(scope, question, budget):
-    from app.analytics.graph_analysis_facts import binary, opaque, timestamp
-    from app.analytics.query_sql import bounded_sql
-
-    db, snapshot = scope.analytics, question.snapshot
-    activity = question.plan.question == "participant_activity_decline.v1"
-    only = question.plan.filters.conversation_ref
-    start = max(question.plan.start, question.retention_cutoff_exclusive)
-    end = question.plan.end
-    gaps = set()
-    if activity:
-        for ref, sent, at in scope.removals:
-            budget.consume()
-            if (start <= utc_instant(sent) <= end if sent else utc_instant(at) >= start):
-                gaps.add(ref)
-    removed = gaps - {None}
-    pending = set(removed)
-    with bounded_sql(db, budget):
-        keys = binary(only) if only else getattr(scope, 'reply_refs', None)
-        chats = _published_chats(db, snapshot.generation_id, keys,
-                                 timestamp(start), timestamp(question.cutoff))
-        for chat, data, rows in chats:
-            budget.consume()
-            ref = opaque('c1', chat)
-            pending.discard(ref)
-            messages, selected, latest = [], False, None
-            if not data:
-                raise ProjectionUnavailable(availability='building')
-            coverage = json.loads(data)
-            for binding, key, sent in rows:
-                budget.consume()
-                at = utc_instant(sent)
-                if at <= question.retention_cutoff_exclusive:
-                    continue
-                if question.plan.question == 'no_later_creator_reply.v1' and selected and latest != at:
-                    break
-                if not binding:
-                    raise ProjectionUnavailable(availability='building')
-                kind, role, rowid, version = json.loads(binding)
-                if kind == 'system':
-                    continue
-                latest = latest or at
-                if at < end or activity and at == end:
-                    selected = True
-                elif question.plan.question == 'no_later_creator_reply.v1' and latest != at:
-                    continue
-                reference = opaque("m1", key)
-                scope.locations[reference] = (ref, rowid, version)
-                messages.append(QuestionMessage(reference, at, role, kind))
-            status = question_coverage(coverage, question, scope.reading.confirmed_through)
-            if status == "complete" and (ref in removed or None in gaps):
-                status = "partial"
-            yield QuestionConversation(ref, tuple(reversed(messages)), status, ref in removed)
-        for ref in pending:
-            if only is None or only == ref:
-                yield QuestionConversation(ref, (), "partial", True)

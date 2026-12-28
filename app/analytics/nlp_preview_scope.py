@@ -35,7 +35,7 @@ def freeze_preview_scope(repository, source, account, cutoff, budget, *, selecti
         if head is None:
             raise ValueError('preview_account_unavailable')
         revision = int(head[0])
-        identity, _, _ = scan_identity(db, account, revision, check=budget.check, consume=budget.consume)
+        identity = scan_identity(db, account, revision, check=budget.check, consume=budget.consume)
         scoped = HistoryAnalyticsSource(source.history, connection=db)
         after = ('', '')
         while True:

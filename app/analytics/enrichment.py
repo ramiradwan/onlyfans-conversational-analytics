@@ -54,20 +54,13 @@ class EnrichmentStage:
 
     @property
     def revision(self) -> str:
-        return self.revision_for(self._descriptors)
-
-    @staticmethod
-    def revision_for(descriptors) -> str:
-        return "+".join(f"{item.analyzer_name}@{item.revision}" for item in descriptors)
+        return "+".join(f"{item.analyzer_name}@{item.revision}" for item in self._descriptors)
 
     @property
     def config_digest(self) -> str:
-        return self.config_digest_for(self._descriptors)
-
-    def config_digest_for(self, descriptors) -> str:
         return stable_config_digest(
             name="analytics_enrichment_stage",
-            revision=self.revision_for(descriptors),
+            revision=self.revision,
             config=[
                 {
                     "name": item.analyzer_name,
@@ -77,8 +70,7 @@ class EnrichmentStage:
                     "calibration_status": item.calibration_status.value,
                     "input_policy": (policy.model_dump(mode="json") if policy else None),
                 }
-                for item, policy in zip(descriptors,
-                    self._input_policies, strict=True)
+                for item, policy in zip(self._descriptors, self._input_policies, strict=True)
             ],
         )
 
@@ -100,9 +92,6 @@ class EnrichmentStage:
     ) -> list[AnalyzerProvenance]:
         """Attach deterministic coverage and meaningful confidence summaries."""
 
-        aggregate = getattr(enrichments, "provenance", None)
-        if callable(aggregate):
-            return aggregate(tuple(self._descriptors))
         eligible = len(enrichments)
         confidence_sets = (
             [item.sentiment.confidence for item in enrichments],

@@ -7,7 +7,6 @@ import json
 import pytest
 
 from app.analytics import runtime
-from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline
 from app.analytics.nlp_runtime import FindingsConfiguration
 from app.core.config import settings
 from app.nlp.profiles import canonical_bytes
@@ -32,7 +31,6 @@ async def configured_preview_runtime(x, path):
     with runtime._RUNTIME_LOCK:
         previous_configuration = runtime._DEFAULT_CONFIGURATION
         owned = runtime.configure_default_analytics_runtime(x.source, backend='sqlite', projections_path=path,
-            canonical_database=x.repository.database, activation=x.f.repositories.projection_activation,
             findings=configuration)
         owned_configuration = runtime._DEFAULT_CONFIGURATION
     try:
@@ -44,7 +42,7 @@ async def configured_preview_runtime(x, path):
     finally:
         with runtime._RUNTIME_LOCK:
             assert runtime._DEFAULT_CONFIGURATION is owned_configuration, 'Preview fixture configuration owner changed'
-            assert runtime._RUNTIMES.get(id(x.source)) is owned, 'Preview fixture runtime owner changed'
+            assert runtime._RUNTIME is owned, 'Preview fixture runtime owner changed'
         assert await runtime.shutdown_default_analytics_runtime(timeout=15)
         with runtime._RUNTIME_LOCK:
             assert runtime._DEFAULT_CONFIGURATION is owned_configuration, 'Preview fixture configuration owner changed'
@@ -66,7 +64,7 @@ async def test_http_preview_shared_runtime_commits_only_shown_output_and_baselin
     body = request(x)
     try:
         async with configured_preview_runtime(x, tmp_path/'preview-runtime.sqlite3') as (owned, service):
-            assert isinstance(owned.pipeline, LicensedAnalyticsPipeline)
+            assert not owned.rows._admitted(ACCOUNT)
             with preview_http_client(x, service=service) as client:
                 response = await asyncio.to_thread(client.post, PATH, json=body.model_dump(mode='json'))
                 assert response.status_code == 200, response.text

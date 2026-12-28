@@ -112,7 +112,7 @@ class BaselineTests(unittest.TestCase):
         for name in b.DATABASES:
             (directory / name).write_bytes((name + str(self.builds)).encode())
         expected = {key: "sha256:" + "a"*64 for key in
-                    ("canonical_content_digest", "projection_digest", "graph_digest")}
+                    ("canonical_content_digest", "rows_digest", "summary_digest")}
         return {"independent_rebuild_equal": True, "persisted_content_revalidated": True,
                 "expected": expected, "actual": expected}, {"messages": 200, "revision": 1}
 
@@ -122,7 +122,7 @@ class BaselineTests(unittest.TestCase):
     def test_only_two_variants_total_for_twenty_four_jobs(self):
         keys = set()
         for profile in ("constrained-windows-8g", "reference-windows-16g"):
-            for case in ("populated", "empty", "generation_bound_pagination", "tied_time"):
+            for case in ("populated", "empty", "snapshot_bound_pagination", "tied_time"):
                 for state in ("fresh", "idle", "mutated"):
                     key = b.binding(dict(self.config, profile=profile, case=case, state=state), self.runtime)
                     keys.add(q.digest(key)); self.prepare(key)
@@ -135,6 +135,12 @@ class BaselineTests(unittest.TestCase):
                                                 lambda _: self.fail("unnecessary rebuild"))
         self.assertTrue(created); self.assertFalse(reused_created)
         self.assertEqual(first, second); self.assertEqual(record, again)
+
+    def test_a_matching_old_input_protocol_cannot_supply_a_new_baseline(self):
+        _, record, _ = self.prepare()
+        record["binding"]["protocol"] = "verified-question-inputs.v1"
+        with self.assertRaisesRegex(ValueError, "binding_mismatch"):
+            b.validate_record(record, record["binding"])
 
     def test_subject_runtime_manifest_size_and_kind_are_bound(self):
         self.assertEqual(self.key["inbox_schema"], 4)

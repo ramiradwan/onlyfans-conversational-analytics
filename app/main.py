@@ -179,26 +179,13 @@ def configure_analytics_runtime(*, findings=_UNSET_FINDINGS):
     global _findings_configuration
     requested_findings = _findings_configuration if findings is _UNSET_FINDINGS else findings
     source = checked_history_source()
-    from app.persistence.projection_activation import SQLiteProjectionActivationRepository
-    activation = (
-        transport_manager.projection_activation if settings.canonical_persistence_backend == "memory"
-        else SQLiteProjectionActivationRepository(source.history.database)
-    )
-
     configured = _analytics_runtime().configure_default_analytics_runtime(
         source,
         backend=settings.canonical_persistence_backend,
         projections_path=settings.analytics_projection_database_path,
-        canonical_path=settings.canonical_database_path,
-        canonical_database=source.history.database,
-        activation=activation,
         findings=requested_findings,
         dependencies=_dependency_configuration,
-        require_startup_validation=settings.canonical_persistence_backend == "sqlite",
         open_conversations=_open_conversations,
-        post_commit_rebuild_enabled=(
-            settings.canonical_persistence_backend == "sqlite"
-        ),
     )
     _findings_configuration = requested_findings
     return configured
@@ -398,7 +385,7 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, 
         await asyncio.to_thread(prepare_optional_analytics)
         await start_optional_dependencies()
         runtime = configure_analytics_runtime()
-        projections = runtime.pipeline.projections
+        projections = runtime.rows.projections
 
         def storage_state():
             state = projections.startup_readiness()
@@ -414,21 +401,20 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, 
 
         analytics_source.storage_state = storage_state
         analytics_source.needs_restart = lambda: projections.initial_validation_failed or services_failed()
-        app.state.report_clock = lambda: runtime.questions.report_clock()
+        app.state.report_clock = runtime.questions.report_clock
         app.state.analytics_scheduler = runtime.scheduler
         while not cancel.is_set():
             try:
                 await asyncio.to_thread(projections.ensure_ready)
                 storage_ready.set()
-                if runtime.message_analysis is not None:
-                    # A pending deletion waits for the removal of its rows, not for the sweep.
-                    runtime.message_analysis.start(analyze=False)
+                # A pending deletion waits for the removal of its rows, not for the sweep.
+                runtime.rows.start(analyze=False)
                 # Analytics reads every message, so what was due at the start is removed first.
                 while first_sweep.state != "ready":
                     if cancel.is_set():
                         return
                     await asyncio.sleep(.05)
-                await owner.start_default_analytics_runtime(defer_rebuild=True)
+                await owner.start_default_analytics_runtime()
                 break
             except ProjectionStorageUnavailable:
                 if projections.initial_validation_failed:
@@ -574,14 +560,15 @@ async def startup_event():
     saved_data.start_account_passkey_withdrawals(app)
     if not disposable:
         return
-    # Use resources created for this application lifecycle.
-    configure_analytics_runtime()
     from app.services.retention_maintenance import start_default_retention_maintenance
 
+    runtime = configure_analytics_runtime()
+    await asyncio.to_thread(runtime.rows.projections.ensure_ready)
+    app.state.analytics_scheduler = runtime.scheduler
+    app.state.report_clock = runtime.questions.report_clock
+    runtime.rows.start(analyze=False)
     await start_default_retention_maintenance()
-    # Recover every canonical account's analytics projection in the
-    # background; readiness must not wait on this potentially slow replay.
-    _analytics_runtime().launch_default_analytics_runtime()
+    await _analytics_runtime().start_default_analytics_runtime()
 
 
 @asynccontextmanager
@@ -696,7 +683,7 @@ async def startup_readiness(
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     response.headers["X-Bridge-Binding"] = bridge_binding(policy.identity)
     response.headers["Cache-Control"] = "no-store"
-    states = (await app.state.startup_states.read(account, opening=opening)).fields
+    states = (await app.state.startup_states.read(account)).fields
     return {name: states[name] for name in ("inbox", "findings", "analytics", "removals", "steps") if name in states}
 
 

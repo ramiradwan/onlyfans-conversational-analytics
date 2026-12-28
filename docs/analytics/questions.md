@@ -56,13 +56,13 @@ The result envelope identifies the question/version, counting unit, resolved int
 
 Each row contains an account-scoped conversation reference, relevant source references, reason code, and coverage. Sort by latest relevant evidence time descending, then opaque conversation reference ascending. Default page size is 50; maximum is 200. Bind a cursor to account, normalized filters, cutoff, question/version, source snapshot and effective coverage. If any change affects that selection, start a new result.
 
-The snapshot includes the account, source revision, retained source message count and earliest retention deadline. An answer from the analysis rows identifies the source with `source_snapshot_digest`. This binds the canonical revision mark, source change token and store, restore and removal state. It contains no query time. A published answer instead carries the generation and publication metadata. For the upper time bound use the question cutoff, capped at the publication time when a publication supplied the answer.
+The snapshot includes the account, source revision, retained source message count and earliest retention deadline. The `source_snapshot_digest` binds the revision mark, source change token and store, restore and removal state. It contains no query time. The question cutoff sets the upper time bound.
 
 Use existing availability meanings: `available`, `building`, `unavailable`, and `error`. A complete empty result is `available`. Partial history is coverage, not a new availability value. A timed-out or truncated computation must not claim an exact total or complete answer.
 
 An evidence reference identifies the account, conversation, message, source revision, and digest of the source version actually analyzed. The digest covers relevant text and metadata, not only the message ID. Optional text spans use Unicode code-point offsets `[start, end)` into that exact text version; adapters must convert to browser string offsets explicitly.
 
-Resolve text through authenticated local canonical reads, not graph properties. Recheck account, deletion, retention, and source version. Changed or unavailable evidence cannot display replacement text as support for an old finding. Source edits invalidate dependent findings; deletion and expiry also invalidate caches, pagination, and retained generations that would expose them.
+Resolve text through authenticated local canonical reads, not graph properties. Recheck account, deletion, retention, and source version. Changed or unavailable evidence cannot display replacement text as support for an old finding. Source edits invalidate dependent findings; deletion and expiry also invalidate caches, pagination and any stored results that would expose them.
 
 An observation records a source event. A finding records an interpretation, its input references, method/model/configuration/taxonomy versions, and uncertainty. An outcome records an independently defined event or measurement and observation window. A shared topic is distinct from its occurrence in a particular message.
 
@@ -72,9 +72,9 @@ For multi-message findings, record all dependencies. Stop serving the finding wh
 
 `app/api/endpoints/insights.py` owns authenticated analytics HTTP access. `app/services/insights_service.py` consumes the configured analytics runtime. Read handlers must not build projections inline or bypass analysis admission.
 
-`HistoryAnalyticsSource` is the approved canonical gateway. Its account read model sorts by timestamp, winning stream epoch, winning source sequence, and message ID. Those fields do not prove authoritative event ordering or event kind. The gateway retains active acquisition evidence and derives [coverage at the question cutoff](question-endpoints.md#available-source-information). Missing evidence stays unknown or partial. The separate [evidence reader](evidence.md) exposes bounded source-version reads. This contract does not authorize capture redesign.
+`HistoryAnalyticsSource` is the approved canonical gateway. Timestamps and message IDs alone cannot prove authoritative event order or kind. The gateway retains active acquisition evidence and derives [coverage at the question cutoff](question-endpoints.md#available-source-information). Missing evidence stays unknown or partial. The separate [evidence reader](evidence.md) exposes bounded source-version reads. This contract does not authorize capture redesign.
 
-`EnrichmentStage` and the analyzer interfaces own classifications. `GraphReader` and the projection stores own bounded reads and publication. Extend indexed lookup only for demonstrated question needs. Use the existing generation and canonical witnesses for publications and the [paired snapshot checks](../adr/0061-analysis-rows-that-follow-the-messages.md) for analysis rows.
+The message analyzer owns classifications. The question reader uses [paired snapshot checks](../adr/0061-analysis-rows-that-follow-the-messages.md) to read the saved messages and analysis rows at the same revision.
 
 Local SQL and reviewed Gremlin templates must obey the same question semantics. Keep portable IDs, scalar properties, explicit missing values, UTC time, and relationship endpoints separate from engine encodings. A later Cosmos conformance run must compare the fixed expected cases; a local mock is not compatibility evidence.
 

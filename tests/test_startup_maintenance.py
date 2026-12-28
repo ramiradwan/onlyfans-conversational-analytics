@@ -410,7 +410,7 @@ def _owner(store):
         "auth": SQLiteAuthenticationStore,
         "canonical": open_canonical_history,
         "projection": ProjectionRepository.open_database,
-        "analytics-projection": lambda path: ProjectionsDatabase.open_with_validated_read(path, lambda c: None),
+        "analytics-projection": ProjectionsDatabase.open_verified,
     }[store.key_scope]
 
 
@@ -778,7 +778,6 @@ def test_desktop_auth_damage_requests_recovery(tmp_path, monkeypatch):
 
 def _observe_restored_open(monkeypatch, database, events, *, fault):
     from contextlib import closing
-    from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
     from app.persistence.database import CanonicalSQLite, LocalSQLite
     from app.persistence.deletion_operations import ManagedDeletionOperations
 
@@ -809,13 +808,20 @@ def _observe_restored_open(monkeypatch, database, events, *, fault):
 
         monkeypatch.setattr(ManagedDeletionOperations, "fenced_accounts", accounts)
     else:
-        read = SQLiteAnalyticsProjectionStore._read_startup_generations
+        _observe_identity(monkeypatch, path, events)
 
-        def generations(connection):
+
+def _observe_identity(monkeypatch, path, events):
+    from app.persistence.database import _TrackedConnection
+
+    execute = _TrackedConnection.execute
+
+    def observe(connection, sql, *args, **kwargs):
+        if connection._tracked_path == path and "SELECT (SELECT max(version) FROM schema_migrations), schema_identity" in sql:
             events.append((path, "reader"))
-            return read(connection)
+        return execute(connection, sql, *args, **kwargs)
 
-        monkeypatch.setattr(SQLiteAnalyticsProjectionStore, "_read_startup_generations", staticmethod(generations))
+    monkeypatch.setattr(_TrackedConnection, "execute", observe)
 
 
 @pytest.mark.asyncio
@@ -831,7 +837,7 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
     from app.bootstrap import StoreUnavailable
     from app.persistence.backup import backup_canonical_database, backup_projections_database, restore_backup
-    from app.persistence.projection_activation import SQLiteProjectionActivationRepository
+    from app.persistence.contributions import ContributionRepository
     from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
     from app.persistence.upgrade_lifecycle import maintain_existing_stores
     from app.services import retention_maintenance
@@ -884,12 +890,9 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
     policy = SimpleNamespace(identity=AuthContext("reader", "fixture", "creator"))
     monkeypatch.setattr(main, "account_bound_to_session", lambda *args: "fixture")
     owner = SimpleNamespace(start_default_analytics_runtime=AsyncMock(), startup_services_bound=lambda runtime: True)
-    projections = LazySQLiteAnalyticsProjectionStore(
-        analytics.path, activation=SQLiteProjectionActivationRepository(canonical),
-        canonical_identity_reader=lambda account: None,
-    )
-    projections.require_startup_validation()
-    runtime = SimpleNamespace(pipeline=SimpleNamespace(projections=projections), scheduler=None, message_analysis=None)
+    projections = LazySQLiteAnalyticsProjectionStore(analytics.path, contributions=ContributionRepository(canonical))
+    runtime = SimpleNamespace(rows=SimpleNamespace(projections=projections, start=lambda **_: None),
+                              scheduler=None, questions=SimpleNamespace(report_clock=None))
     monkeypatch.setattr(main, "_analytics_runtime", lambda: owner)
     monkeypatch.setattr(main, "configure_analytics_runtime", lambda: runtime)
     events = _trace_checks(monkeypatch)
@@ -922,7 +925,7 @@ async def test_retained_startup_readiness(tmp_path, monkeypatch, case):
         main.bridge_store.require("fixture").projection.window_snapshot("fixture")
         if expected == "ready":
             main.analytics_source.require("fixture")
-            assert projections.database.store_identity()
+            assert projections.database.store_identity
         else:
             with pytest.raises(StoreUnavailable):
                 main.analytics_source.require("fixture")
@@ -941,9 +944,10 @@ def test_retained_admission_is_consumed_once(tmp_path, monkeypatch):
     events = _trace_checks(monkeypatch)
     with startup_migration_supervision(lambda: False, retained_history=(path,)):
         _gate(tmp_path, store)
-        ProjectionsDatabase.open_with_validated_read(path, lambda c: c.execute("SELECT 1").fetchone())
+        ProjectionsDatabase.open_verified(path)
         events.clear()
-        ProjectionsDatabase.open_with_validated_read(path, lambda c: events.append((path, "reader")))
+        _observe_identity(monkeypatch, path, events)
+        ProjectionsDatabase.open_verified(path)
     assert events == _pair(path) + [(path, "reader")]
 
 
@@ -1140,8 +1144,7 @@ def test_observed_damage_leaves_no_record(tmp_path, monkeypatch, damage):
         from app.analytics.resilient_projection_store import (LazySQLiteAnalyticsProjectionStore,
                                                               ProjectionStorageUnavailable)
 
-        store = LazySQLiteAnalyticsProjectionStore(paths[3], activation=None, canonical_identity_reader=lambda _: None)
-        store._startup_validation_required = False
+        store = LazySQLiteAnalyticsProjectionStore(paths[3], contributions=None)
 
         def replaced():
             raise SQLiteFileChangedError("synthetic")
@@ -1186,86 +1189,40 @@ def _damage(path):
         journal.write_bytes(journal.read_bytes()[:32] + bytes(journal.stat().st_size - 32))
 
 
-@pytest.mark.parametrize("reader", ["catch_up", "search", "fence", "fence_revoke", "question", "graph_session",
-                                    "graph_transaction", "graph_refresh", "graph_heartbeat"])
+@pytest.mark.parametrize("reader", ["catch_up", "search", "question"])
 def test_damage_on_a_directly_opened_connection_is_observed(tmp_path, reader):
     from functools import partial
     from app.persistence import database, sqlite_api
     from app.persistence.database import CanonicalSQLite, ProjectionsSQLite
 
     path = tmp_path / "store.sqlite3"
-    if reader.startswith("graph"):
-        from app.analytics.sqlite_graph_store import GraphStoreError, SQLiteGraphGenerationWriter
-        from tests.test_sqlite_graph_store import SQLiteGraphHarness
+    store = (ProjectionsSQLite if reader in ("question", "search") else CanonicalSQLite)(
+        path, encryption_key=b"k" * 32)
+    with store.fresh(create=True) as connection:
+        connection.execute("CREATE TABLE records(value INTEGER)")
+    if reader == "catch_up":
+        from app.persistence.history import ProjectionRepository
 
-        harness = SQLiteGraphHarness(path)
-        writer = SQLiteGraphGenerationWriter(harness.database, generation_id=harness.begin_build(),
-                                             partition_key=harness.account_ref, owner=harness.owner, lease_seconds=30)
+        repository = ProjectionRepository.__new__(ProjectionRepository)
+        repository.canonical = SimpleNamespace(database=store)
+        read = partial(repository.catch_up, "account")
+    elif reader == "search":
+        from app.persistence.history import InboxSearch
 
-        def transaction():
-            with writer._owned_transaction():
-                pass
-
-        def session():
-            with writer.lease_session():
-                pass
-
-        def heartbeat():
-            import threading
-            writer._heartbeat_worker(threading.Event(), threading.Event())
-            raise writer._heartbeat_error
-
-        read = {"graph_session": session, "graph_transaction": transaction, "graph_refresh": writer.refresh,
-                "graph_heartbeat": heartbeat}[reader]
-        expected = (sqlite_api.DatabaseError, GraphStoreError)
+        owner = SimpleNamespace(database=store, _projection_authority=lambda *_, **__: (None, {}))
+        search = InboxSearch(owner, "account")
+        read = partial(search.page, "query", False, None, None)
     else:
-        store = (ProjectionsSQLite if reader in ("question", "search") else CanonicalSQLite)(
-            path, encryption_key=b"k" * 32)
-        with store.fresh(create=True) as connection:
-            connection.execute("CREATE TABLE records(value INTEGER)")
-        expected = sqlite_api.DatabaseError
-        if reader == "catch_up":
-            from app.persistence.history import ProjectionRepository
+        from app.analytics.query_sql import source_snapshot
+        from app.analytics.query_execution import QuestionBudget, QuestionLimits
 
-            repository = ProjectionRepository.__new__(ProjectionRepository)
-            repository.canonical = SimpleNamespace(database=store)
-            read = partial(repository.catch_up, "account")
-        elif reader == "search":
-            from app.persistence.history import InboxSearch
+        def read():
+            with source_snapshot(store, QuestionBudget(QuestionLimits())) as db:
+                db.execute("SELECT value FROM records").fetchall()
 
-            owner = SimpleNamespace(database=store, _projection_authority=lambda *_, **__: (None, {}))
-            search = InboxSearch(owner, "account")
-            read = partial(search.page, "query", False, None, None)
-        elif reader == "question":
-            from app.analytics.question_connections import QuestionReadLease
-            from app.analytics.query_execution import QuestionBudget, QuestionLimits
-
-            pair = SimpleNamespace(analytics=None, analytics_database=store, poisoned=False, revoked=False)
-            lease = QuestionReadLease(pair, "analytics", QuestionBudget(QuestionLimits()))
-
-            def read():
-                with lease.read():
-                    pass
-        else:
-            from app.persistence.projection_activation import SQLiteProjectionActivationRepository
-
-            repository = SQLiteProjectionActivationRepository(store)
-            if reader == "fence":
-                read = partial(repository.prepare_publication_epoch_fence, "epoch", "owner", "digest")
-            else:
-                # The kept connection reports the damage, as a page it reads after the fence opened would.
-                def execute(*_):
-                    error = sqlite_api.DatabaseError("synthetic")
-                    error.sqlite_errorcode = 11
-                    raise error
-
-                repository._publication_fences["epoch"] = SimpleNamespace(
-                    scheduler_owner_id="owner", capability_digest="digest", revoked=False, lock=nullcontext(),
-                    connection=SimpleNamespace(execute=execute, rollback=lambda: None))
-                read = partial(repository.revoke_publication_epoch, "epoch", "owner", "digest")
     database.mark_sound(path)
     _damage(path)
-    with pytest.raises(expected):
+    with pytest.raises(sqlite_api.DatabaseError):
         read()
     assert path not in database._SOUND
 

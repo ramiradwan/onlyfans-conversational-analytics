@@ -1,9 +1,10 @@
 # ADR 0041: Compose graph identity from verified segment digests
 
 - Status: accepted
+- Amended: 2026-12-28 (offline graph exports only).
 - Amended: 2026-12-17 (selected analysis blocks and logical verification).
 
-See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
+The digest definition still applies to offline exports. [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) retires the stored segments, their reuse and their verification receipts. The sections after the digest definition describe the earlier store.
 
 ## Decision
 

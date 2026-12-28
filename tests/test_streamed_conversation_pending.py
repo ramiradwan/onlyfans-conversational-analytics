@@ -1,83 +1,57 @@
-"""Work regressions for verified appends and owned pending reads."""
-import asyncio
-from threading import Event
-from datetime import datetime, timezone
-import time_machine
+"""A committed append changes only one analysis input and fences previous answers."""
+
+from datetime import timedelta
+
 import pytest
-from tests.continuous_analytics_fixture import ACCOUNT,NOW,advance,cleanup,cold_equal,insert_message
-from tests.test_dominant_append_reuse import dominant_fixture
+
+from app.analytics.errors import ProjectionUnavailable
+from app.analytics.message_analysis import follow
+from app.analytics.query_runtime import QuestionResources
+from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, check_summary, cleanup, dominant_fixture, insert_message
+from tests.test_analytics_evidence import policy
 
 pytestmark = [pytest.mark.ci_tier("integration")]
 
 
-def test_eligible_append_does_not_materialize_full_canonical_prefix(tmp_path,monkeypatch,record_property):
-    from app.analytics import graph_analysis_facts
-    f=dominant_fixture(tmp_path)
+def test_eligible_append_does_not_materialize_full_canonical_prefix(tmp_path, monkeypatch):
+    f = dominant_fixture(tmp_path)
     try:
-        f.pipeline.project_account(ACCOUNT)
-        original = graph_analysis_facts.canonical_conversations
-        sizes = []
+        f.follow()
+        original = follow.read_messages
+        seen = []
 
-        def observe(account, cutoff, **kwargs):
-            sizes.extend(len(v["messages"]) for v in account.conversations.values())
-            return original(account, cutoff, **kwargs)
+        def observe(*args, **kwargs):
+            found = original(*args, **kwargs)
+            seen.extend(m["message_id"] for m in found.values())
+            return found
 
-        monkeypatch.setattr(graph_analysis_facts, "canonical_conversations", observe)
+        monkeypatch.setattr(follow, "read_messages", observe)
         with f.repositories.database.transaction() as db:
-            insert_message(db,'chat-0','stream-new-tail',NOW,2);advance(db)
-        candidate=f.pipeline.build_candidate(ACCOUNT)
-        f.pipeline.publish_candidate(candidate)
-        record_property('canonical_message_models_requested',sum(sizes))
-        assert max(sizes,default=0)<=2,sizes
-        cold_equal(f,candidate.artifact())
-    finally:cleanup(f)
-
-
-@pytest.mark.asyncio
-@time_machine.travel(NOW, tick=True)
-async def test_pending_questions_keep_the_last_publication(tmp_path,monkeypatch,record_property):
-    from app.analytics.query_runtime import QuestionResources
-    from app.analytics.scheduling import InProcessProjectionScheduler
-    from tools.analytics_qualification_workloads import policy
-    from tools.analytics_qualification_fixture import question_plan
-    from tools import analytics_qualification as q
-    from app.persistence.database import LocalSQLite
-    f=dominant_fixture(tmp_path)
-    ready,release=Event(),Event();scheduler=None;resources=None
-    try:
-        f.pipeline.project_account(ACCOUNT)
-        original=f.pipeline.build_candidate
-        def blocked(*args,**kwargs):
-            ready.set()
-            assert release.wait(10)
-            return original(*args,**kwargs)
-        f.pipeline.build_candidate=blocked
-        scheduler=InProcessProjectionScheduler(f.pipeline,worker_count=1)
-        await scheduler.start(recover=False)
-        with f.repositories.database.transaction() as db:
-            insert_message(db,'chat-1','pending-tail',NOW,2);advance(db)
-        await scheduler.schedule(ACCOUNT,2)
-        assert await asyncio.to_thread(ready.wait,10)
-        resources=QuestionResources(f.source,f.pipeline,clock=lambda:datetime.now(timezone.utc))
-        manifest=q.read_json(__import__('pathlib').Path(__file__).parents[1]/'docs/analytics/acceptance-manifest.json')
-        request=question_plan(manifest,'empty')
-        request.update(start=NOW.isoformat(),end=NOW.isoformat(),cutoff=NOW.isoformat())
-        from datetime import timedelta
-        request['start']=(NOW-timedelta(days=1)).isoformat()
-        # Preserve descriptor binding while counting only the blocked interval.
-        original_connect=LocalSQLite.connect
-        seen=[]
-        def connect(self, **kwargs):seen.append(1);return original_connect(self, **kwargs)
-        with monkeypatch.context() as patch:
-            patch.setattr(LocalSQLite,'connect',connect)
-            for _ in range(10):
-                assert resources.execute(policy(ACCOUNT),request).question.snapshot.source_revision == 1
-        record_property('pending_query_database_opens',len(seen))
-        assert len(seen) <= 2
+            insert_message(db, "chat-0", "stream-new-tail", NOW, 2)
+            advance(db)
+        check_summary(f)
+        assert seen == ["stream-new-tail"]
     finally:
-        release.set()
-        if scheduler is not None:
-            await scheduler.wait(ACCOUNT)
-            assert await scheduler.close(timeout=10)
-        if resources is not None:resources.close()
+        cleanup(f)
+
+
+def test_questions_refuse_previous_answer_until_append_is_analyzed(tmp_path):
+    f = dominant_fixture(tmp_path)
+    resources = QuestionResources(f.source, f.rows, clock=lambda: NOW)
+    plan = dict(timezone="UTC", start=NOW - timedelta(days=1), end=NOW, cutoff=NOW,
+                question="no_later_creator_reply.v1")
+    try:
+        f.follow()
+        before = resources.execute(policy(ACCOUNT), plan).question.snapshot
+        with f.repositories.database.transaction() as db:
+            insert_message(db, "chat-1", "pending-tail", NOW, 2)
+            advance(db)
+        with pytest.raises(ProjectionUnavailable):
+            resources.execute(policy(ACCOUNT), plan)
+        f.follow()
+        after = resources.execute(policy(ACCOUNT), plan).question.snapshot
+        assert after.source_revision > before.source_revision
+        assert after.source_message_count == before.source_message_count + 1
+    finally:
+        resources.close()
         cleanup(f)

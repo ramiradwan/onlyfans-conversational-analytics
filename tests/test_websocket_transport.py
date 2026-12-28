@@ -63,7 +63,7 @@ def unchanging(**stores):
     from app.startup_state import StartupState
 
     @contextmanager
-    def listen(account, wake, *, summary):
+    def listen(account, wake):
         states = iter([StartupState(**stores, retrying=None, steps=None)])
         yield lambda: next(states, None)
 
@@ -807,44 +807,42 @@ def test_the_first_state_goes_out_before_the_list():
 
 
 @pytest.fixture
-def summary_question(monkeypatch):
-    """Pending analysis work and an open question about the saved Summary, answered by the test."""
-    from concurrent.futures import Future
-    from threading import Timer
+def opening_analytics(monkeypatch):
+    """The inbox has opened while the row storage is still starting."""
     from types import SimpleNamespace
+    from app.core.readiness import look_again
 
-    answer = Future()
-    # A step that waits for the answer goes on after this and fails.
-    watchdog = Timer(TEST_WAIT_SECONDS, answer.set_result, (False,))
-    monkeypatch.setattr(app.state, "analytics_scheduler", SimpleNamespace(
-        pipeline=SimpleNamespace(message_analysis=None), closed=False, startup_readiness=lambda account: "starting",
-        check_state=lambda ask: asyncio.wrap_future(answer)), raising=False)
-    watchdog.start()
-    yield answer
-    watchdog.cancel()
-    watchdog.join()
+    with TestClient(app) as client, monkeypatch.context() as patch:
+        scheduler = app.state.analytics_scheduler
+        patch.setattr(scheduler, "rows", SimpleNamespace(opened=False, projections=scheduler.rows.projections))
 
+        def ready():
+            patch.undo()
+            look_again()
 
-def test_an_opening_page_hears_of_the_inbox_before_the_summary_is_answered(summary_question):
-    with TestClient(app) as client:
-        states = client.get("/api/v1/startup/readiness", params={"opening": "true"}).json()
-        states.pop("removals")
-        assert not summary_question.done(), "the inbox waited for the analysis"
-        # Only the answer tells the state of the analysis, so the connection brings it.
-        assert states == dict(inbox="ready", findings="ready")
+        yield client, ready
 
 
-def test_a_new_connection_gets_its_list_before_the_summary_is_answered(summary_question):
-    with TestClient(app) as client, client.websocket_connect("/ws/bridge") as socket:
+def test_an_opening_page_hears_of_the_inbox_while_analytics_is_starting(opening_analytics):
+    client, _ = opening_analytics
+    states = client.get("/api/v1/startup/readiness", params={"opening": "true"}).json()
+    states.pop("removals")
+    assert states == dict(inbox="ready", findings="ready", analytics="starting")
+
+
+def test_a_new_connection_gets_its_list_while_analytics_is_starting(opening_analytics):
+    client, ready = opening_analytics
+    with client.websocket_connect("/ws/bridge") as socket:
         hello = fixture("bridge.hello")
         hello["payload"]["capabilities"].extend(
             ["bridge.lifetime", "companion.checkpoint", "startup.ready", "inbox.window"])
         socket.send_json(hello)
-        session, *frames = [socket.receive_json() for _ in range(6)]
-        assert not summary_question.done(), "the list waited for the analysis"
-        assert [frame["type"] for frame in frames] == [
-            "system.state", "state.snapshot", "presence.state", "agent.state", "companion.state"]
-        assert "analytics" not in frames[0]["payload"]["startup"], "a state was told that only the question knows"
+        session, *frames = [socket.receive_json() for _ in range(7)]
+        assert [frame["type"] for frame in frames[:2]] == ["system.state", "state.snapshot"]
+        assert sorted(frame["type"] for frame in frames[2:]) == [
+            "agent.state", "companion.state", "presence.state", "system.state"]
+        assert [frame["payload"]["startup"]["analytics"] for frame in frames
+                if frame["type"] == "system.state"] == ["starting", "starting"]
         resync = fixture("state.resync")
         resync["payload"].update(
             connection_id=session["payload"]["connection_id"], creator_account_id=DEV_ACCOUNT_ID,
@@ -854,8 +852,7 @@ def test_a_new_connection_gets_its_list_before_the_summary_is_answered(summary_q
         # Turning a page of the list does not wait either.
         window = socket.receive_json()
         assert (window["type"], window["correlation_id"]) == ("state.snapshot", resync["message_id"])
-        assert not summary_question.done(), "the next page of the list waited for the analysis"
-        summary_question.set_result(True)
+        ready()
         startup = socket.receive_json()["payload"]["startup"]
         assert (startup["inbox"], startup["analytics"]) == ("ready", "ready")
 
@@ -1041,6 +1038,8 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
     from app import main
 
     repositories = create_canonical_repositories("memory")
+    # This isolated manager runs outside the application lifespan.
+    monkeypatch.setattr(main.app.state, "analytics_scheduler", None, raising=False)
     # Another test's removals count in the shared store.
     monkeypatch.setattr(main.canonical_store, "value", repositories.history)
     manager = InMemoryTransportManager(repositories)
@@ -1064,7 +1063,7 @@ async def test_startup_transitions_push_before_checkpoint_and_recover_missing_sn
         await manager.watch_startup(binding, main.app.state.startup_states)
         async def expect(inbox, analytics):
             state = await next_frame("system.state")
-            # Without a rebuild, the report and the Summary share one state.
+            # With no account removals the report and the Summary share one state.
             assert state["startup"] == dict(binding=binding.marker, inbox=inbox, findings=analytics,
                                             analytics=analytics, removals=0, removed_since=0, removed={})
         await expect("starting", "ready")
@@ -1522,7 +1521,7 @@ async def test_a_connection_that_ends_for_another_attempt_logs_the_reason(tmp_pa
     if place == "startup state":
         await manager.watch_startup(binding, unchanging(inbox="ready", findings="ready", analytics="ready"))
     elif place == "list":
-        binding.startup = {"inbox": "ready"}
+        binding.startup = {"inbox": "ready", "removals": manager.canonical_database.deletion_count(DEV_ACCOUNT_ID)}
         monkeypatch.setattr(manager, "send_snapshot", fail)
         await manager.schedule_projection(DEV_ACCOUNT_ID)
     else:
@@ -1648,7 +1647,7 @@ def test_publication_reader_refuses_a_replaced_actor(monkeypatch):
     from app.security.runtime_policy import AuthContext
     actor = AuthContext("reader", "creator", "creator", session_id="original")
     replacement = AuthContext("reader", "creator", "operator", session_id="other")
-    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=app)
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
         principal_id="reader", capabilities=["analytics.heads"])
     monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=replacement))
@@ -1696,7 +1695,7 @@ def test_progress_socket_rechecks_creator_before_reading(monkeypatch):
     from app.security.runtime_policy import AuthContext
 
     actor = AuthContext("reader", "creator", "creator", session_id="original")
-    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=app)
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
         principal_id="reader", capabilities=["analytics.heads", "report.progress"])
     other = AuthContext("reader", "creator", "operator", session_id="replacement")
@@ -1712,7 +1711,7 @@ def test_model_socket_rechecks_creator_before_reading(monkeypatch):
     from app.security.runtime_policy import AuthContext
 
     actor = AuthContext("reader", "creator", "creator", session_id="original")
-    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=app)
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
         principal_id="reader", capabilities=["analytics.heads", "model.progress"])
     other = AuthContext("reader", "creator", "operator", session_id="replacement")
@@ -1967,7 +1966,7 @@ def test_storage_samples_one_policy_before_reading_and_rechecks_after(monkeypatc
 
     actor = AuthContext("reader", "creator", "creator", session_id="original")
     other = AuthContext("reader", "creator", "creator", session_id="replacement")
-    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=app)
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator",
         principal_id="reader", capabilities=["analytics.heads", "storage.heads"])
     calls = []
@@ -1988,7 +1987,7 @@ def test_storage_samples_one_policy_before_reading_and_rechecks_after(monkeypatc
     ("storage_reader", "app.persistence.retention.storage_heads"),
     ("publication_reader", "app.analytics.publication_events.publication_heads"),
 ])
-def test_page_samples_each_head_once_between_session_checks(monkeypatch, reader, source):
+def test_page_samples_each_head_once_between_session_checks(tmp_path, monkeypatch, reader, source):
     from types import SimpleNamespace
     from fastapi import HTTPException
     from app.api import activation
@@ -1997,12 +1996,17 @@ def test_page_samples_each_head_once_between_session_checks(monkeypatch, reader,
     from app.security.runtime_policy import AuthContext
 
     actor = AuthContext("reader", "creator", "creator", session_id="original")
-    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=SimpleNamespace(database=object()), message_analysis=None))
+    projections = SimpleNamespace(database=object(), path=tmp_path / "analytics.sqlite3")
+    rows = SimpleNamespace(projections=projections, heads=lambda account, known: dict(heads))
+    scheduler = SimpleNamespace(rows=rows, closed=False)
+    monkeypatch.setattr(transport_ws, "ROWS_SECONDS", 0)
     socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=SimpleNamespace(
         state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator", principal_id="reader",
         capabilities=["analytics.heads", "storage.heads"], report=None)
     calls, heads, opened = [], {"first": "1", "vault": "1"}, []
+    if reader == "publication_reader":
+        heads["findings"] = "1"
     replaced = AuthContext("reader", "creator", "creator", session_id="replacement")
     replace_during_read = False
 
@@ -2079,7 +2083,9 @@ def test_publication_sees_a_deletion_committed_after_the_account_check(tmp_path,
     monkeypatch.setattr(canonical_store, "value", repositories.history)
     monkeypatch.setattr(transport_manager, "canonical_database", repositories.database)
     projections = SimpleNamespace(database=ProjectionsDatabase(tmp_path / "analytics.sqlite3"))
-    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=projections, message_analysis=None))
+    projections.path = projections.database.path
+    rows = SimpleNamespace(projections=projections, heads=lambda account, known: {})
+    scheduler = SimpleNamespace(rows=rows, closed=False)
     actor = AuthContext("reader", "creator", "creator", session_id="original")
     socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=SimpleNamespace(
         state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
@@ -2105,7 +2111,7 @@ def test_publication_sees_a_deletion_committed_after_the_account_check(tmp_path,
 
 
 @pytest.fixture
-def rows(monkeypatch):
+def rows(tmp_path, monkeypatch):
     """What a page is told of the analysis rows. A test sets the clock, the rows and the removals."""
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -2118,7 +2124,8 @@ def rows(monkeypatch):
 
     actor = AuthContext("reader", "creator", "creator", session_id="original")
     world = SimpleNamespace(clock=100.0, waits=[], findings="1", removals=0, answering=True, counting=lambda: None)
-    rows = MessageAnalysisFollower(SimpleNamespace(deletion_count=lambda _: world.removals), None, None, None, enabled=True)
+    world.projections = SimpleNamespace(database=object(), path=tmp_path / "analytics.sqlite3")
+    rows = MessageAnalysisFollower(SimpleNamespace(deletion_count=lambda _: world.removals), world.projections, None, None)
 
     def answer_from_the_rows(account, consume, timeout):
         world.waits.append(timeout)
@@ -2127,7 +2134,7 @@ def rows(monkeypatch):
         return consume(SimpleNamespace(heads=dict(metrics=str(int(world.clock * 100)), counting=world.counting())))
 
     monkeypatch.setattr(rows, "read", answer_from_the_rows)
-    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=SimpleNamespace(database=object()), message_analysis=rows))
+    scheduler = SimpleNamespace(rows=rows, closed=False)
     socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=SimpleNamespace(
         state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator", principal_id="reader",
@@ -2139,9 +2146,9 @@ def rows(monkeypatch):
     monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
     monkeypatch.setattr(dependencies, "require_analytics_account", lambda _, **options: None)
     monkeypatch.setattr("app.analytics.publication_events.publication_heads",
-        lambda *args, **options: dict(metrics="of a projection", findings=world.findings))
+        lambda *args, **options: dict(findings=world.findings))
     transport_ws._guard_pairing_reader(socket, binding)
-    world.read, world.state, world.pipeline = socket.state.publication_reader, socket.state, scheduler.pipeline
+    world.read, world.state = socket.state.publication_reader, socket.state
     return world
 
 
@@ -2244,12 +2251,8 @@ async def test_summary_catch_up_reaches_a_waiting_page_during_report_cleanup(row
         rows.clock += 1
         assert rows.read(known) is None
         assert rows.read(known, rows_only=True)["metrics"] == "10200"
-        # A change of reader must not expose a generation under the row-only check.
-        def switched(*args, **options):
-            rows.pipeline.message_analysis = None
-            return dict(metrics="of a projection", findings="1")
-
-        monkeypatch.setattr("app.analytics.publication_events.publication_heads", switched)
+        # A known marker cannot stand in for storage during recovery.
+        rows.projections.database = None
         assert rows.read(known, rows_only=True) is None
         assert rows.read(rows_only=True) is None
     finally:
@@ -2299,7 +2302,7 @@ async def test_a_projected_record_reaches_the_page_as_one_snapshot(monkeypatch):
         return call
 
     outcomes = [IngestResult("accepted", 1, canonical_revision=4), IngestResult("accepted", 2)]
-    monkeypatch.setattr(transport_ws, "_schedule_analytics_rebuild", record("analytics"))
+    monkeypatch.setattr(transport_ws, "_schedule_report_maintenance", lambda *_: calls.append("analytics"))
     monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(
         is_current_fence=lambda _: True, ingest_delta=lambda *_: outcomes.pop(0), send_agent=record("ack"),
         schedule_projection=lambda _: calls.append("projection"), broadcast_catchup=record("freshness"),

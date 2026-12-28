@@ -23,7 +23,7 @@ def test_a_residence_prepares_commits_and_replays_children_without_an_account_sc
     with x.repository.database.read() as db:
         reader = ResultReader(db)
         assert all(type(reader.locate(seal['job_id'], by_job=True).spec) is SourceScopedJobSpec for seal in seals)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert db.execute("SELECT count(*) FROM nlp_jobs WHERE state='done'").fetchone()[0] == 2
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('nlp_records','nlp_record_origins')").fetchone()
     after = x.runner.findings.state(ACCOUNT)

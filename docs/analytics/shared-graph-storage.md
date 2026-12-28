@@ -1,5 +1,7 @@
 # Selected analysis storage
 
+> Historical design. [Message analysis rows](../adr/0061-analysis-rows-that-follow-the-messages.md) replaced this storage path. See [continuous processing](continuous-processing.md) for current behavior and tests.
+
 Built-in SQLite generations store typed analysis facts. Selected blocks bind the account, conversation, participant, source inputs, and order. The logical graph reader reconstructs public nodes and edges from those facts. The owned graph tables serve caller-provided artifacts.
 
 The full verifier checks block bytes, selection coverage, lookup routes, endpoint closure, metrics, and projection and graph digests. Both SQLite startup checks run before reconciliation. Summary and question preparation can share the verified startup binding while the canonical identity, completed publication witness, file and content stamp, and retention window agree.

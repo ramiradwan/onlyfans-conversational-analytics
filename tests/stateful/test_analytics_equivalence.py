@@ -18,9 +18,14 @@ from hypothesis import HealthCheck, Phase, given, settings, strategies as st
 from app.analytics.analyzers import RuleBasedSentimentAnalyzer
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.enrichment import EnrichmentStage
-from app.analytics.errors import CanonicalRevisionChanged
-from app.analytics.pipeline import AnalyticsPipeline
-from app.models.analytics import RebuildArtifact
+from app.analytics.database import ProjectionsDatabase
+from app.analytics.graph_export import account_graph, base_revision, configuration_digest, export_account
+from app.analytics.graph_projection import RelationshipGraphProjector
+from app.analytics.historical_derivation import historical_retention_cutoff, projection_boundary
+from app.analytics.message_analysis.position import read_position
+from app.analytics.message_analysis.read import MessageAnalysisUnavailable, read_message_analysis
+from app.analytics.message_analysis.rows import MessageAnalyzer, digest
+from app.analytics.opaque_refs import account_ref
 from app.persistence.database import CanonicalSQLite
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
 from app.persistence.history import HistoryRepository, IngestResult, StreamKey
@@ -48,10 +53,13 @@ from tests.hardening.falsifiers.analytics_falsifiers import (
     BrokenMetricAdapter,
     BrokenProvenanceAdapter,
 )
+from tests.message_analysis_fixture import (
+    Account, comparable, expected_rows, settle_rows, stored_rows, stored_sums, sums_of,
+)
 from tests.state_models.analytics_oracle import (
     AnalyticsOracleMismatch,
     ReproducibilityContext,
-    assert_active_publication_witness,
+    assert_artifact_matches_canonical_semantics,
     assert_deleted_material_absent,
     assert_incremental_rebuild_convergence,
     context_for,
@@ -65,6 +73,8 @@ pytestmark = [pytest.mark.ci_tier('integration')]
 
 EVALUATION_CLOCK = datetime(2026, 9, 1, 12, tzinfo=timezone.utc)
 CREATOR_ID = "analytics_convergence-synthetic-creator"
+EXPORT_CUTOFF = historical_retention_cutoff(projection_boundary(EVALUATION_CLOCK))
+LIVE_CUTOFF = EVALUATION_CLOCK - timedelta(days=90)
 CONNECTION_ID = UUID("71000000-0000-4000-8000-000000000001")
 INSTALLATION_ID = UUID("72000000-0000-4000-8000-000000000001")
 STREAM_ID = UUID("73000000-0000-4000-8000-000000000001")
@@ -355,78 +365,60 @@ def _initialize_canonical_stream(
     )
 
 
-def _analyzer_context(pipeline: AnalyticsPipeline) -> tuple[tuple[str, str, str], ...]:
-    return tuple(
-        sorted(
-            (item.analyzer_name, item.revision, item.config_digest)
-            for item in pipeline.enrichment.provenance([])
+class Analysis:
+    """The persisted worker state for one generated history."""
+
+    def __init__(self, source: HistoryAnalyticsSource, name: str = "analysis.sqlite3") -> None:
+        self.source = source
+        self.messages = source.history.database
+        self.rows = ProjectionsDatabase(self.messages.path.with_name(name))
+
+    def revision(self):
+        with self.rows.read_snapshot() as db:
+            position = read_position(db, CREATOR_ID)
+            return None if position is None else position["revision"]
+
+    def read(self):
+        return read_message_analysis(
+            self.rows, self.messages, CREATOR_ID, MessageAnalyzer(),
+            expired_at=LIVE_CUTOFF, admitted=lambda _: True,
         )
-    )
+
+    def verify(self, account):
+        """Check committed results and sums independently of the worker's progress marker."""
+        with self.read() as current:
+            assert current.source_revision == account.view_revision
+        rows = stored_rows(self, Account(CREATOR_ID))
+        with self.messages.read_snapshot() as db:
+            observed = comparable(rows, db, CREATOR_ID)
+        # The worker clears the first minute early to keep each read within its lifetime.
+        expected = export_account(CREATOR_ID, account, cutoff=LIVE_CUTOFF + timedelta(minutes=1))
+        assert observed == expected_rows(expected.projection)
+        assert stored_sums(self) == {digest(account_ref(CREATOR_ID)): sums_of(rows)}, "analysis totals differ"
+        return observed
+
+    def advance(self):
+        settle_rows(self.messages, self.rows, lambda: EVALUATION_CLOCK)
+        account = self.source.account_read_model(CREATOR_ID)
+        self.verify(account)
+        return export_account(CREATOR_ID, account, cutoff=EXPORT_CUTOFF)
 
 
-def _context(pipeline: AnalyticsPipeline, *, seed: int) -> ReproducibilityContext:
-    account = pipeline.source.account_read_model(CREATOR_ID)
+def _context(analysis: Analysis, *, seed: int) -> ReproducibilityContext:
+    account = analysis.source.account_read_model(CREATOR_ID)
+    enrichment = EnrichmentStage()
+    revision = base_revision(enrichment.revision)
     return context_for(
         CREATOR_ID,
         account,
-        pipeline_revision=pipeline.pipeline_revision,
-        pipeline_config_digest=pipeline.pipeline_config_digest,
-        analyzer_provenance=_analyzer_context(pipeline),
+        pipeline_revision=f"{revision}+cut.{EXPORT_CUTOFF.date().isoformat()}",
+        pipeline_config_digest=configuration_digest(revision, enrichment.config_digest),
+        analyzer_provenance=tuple(sorted(
+            (item.analyzer_name, item.revision, item.config_digest)
+            for item in enrichment.provenance([])
+        )),
         evaluation_clock=EVALUATION_CLOCK,
         deterministic_seed=seed,
-    )
-
-
-def _publication_witness(
-    pipeline: AnalyticsPipeline, context: ReproducibilityContext
-) -> dict[str, Any]:
-    account = pipeline.source.account_read_model(CREATOR_ID)
-    active = pipeline.active_projection(CREATOR_ID, account)
-    return {
-        "canonical_revision": account.view_revision,
-        "canonical_content_digest": context.canonical_content_digest,
-        "active_source_revision": None if active is None else active.source_revision,
-        "active_content_digest": (
-            None if active is None else active.canonical_content_digest
-        ),
-        "active_graph_revision": (
-            None
-            if active is None
-            else pipeline.graph.partition_revision(active.account_ref)
-        ),
-    }
-
-
-def _read_active_publication(
-    pipeline: AnalyticsPipeline, account: Any
-) -> tuple[Any | None, list[Any], list[Any], int | None]:
-    """Read complete active projection and graph material from live stores."""
-
-    active = pipeline.active_projection(CREATOR_ID, account)
-    if active is None:
-        return None, [], [], None
-    return (
-        active,
-        pipeline.graph.nodes(active.account_ref),
-        pipeline.graph.edges(active.account_ref),
-        pipeline.graph.partition_revision(active.account_ref),
-    )
-
-
-def _assert_current_publication(
-    pipeline: AnalyticsPipeline,
-    context: ReproducibilityContext,
-    expected_semantics: dict[str, Any],
-) -> None:
-    account = pipeline.source.account_read_model(CREATOR_ID)
-    active, nodes, edges, graph_revision = _read_active_publication(pipeline, account)
-    assert_active_publication_witness(
-        active_projection=active,
-        active_nodes=nodes,
-        active_edges=edges,
-        active_graph_revision=graph_revision,
-        context=context,
-        expected_semantics=expected_semantics,
     )
 
 
@@ -436,7 +428,7 @@ def _reproduction(
     context: ReproducibilityContext,
     expected: Any,
     actual: Any,
-    incremental: AnalyticsPipeline,
+    incremental: Analysis,
 ) -> str:
     """Return complete JSON-safe failure material instead of an opaque example."""
 
@@ -450,7 +442,7 @@ def _reproduction(
         "actual_normalized_semantic_provenance_shape": normalize_convergence_artifact(
             actual
         ),
-        "final_publication_witness": _publication_witness(incremental, context),
+        "final_analysis_revision": incremental.revision(),
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
@@ -461,24 +453,23 @@ def _generated_failure_reproduction(
     """Preserve a complete replay record for failures outside a clean compare."""
 
     trace = state.get("trace", [])
-    pipeline = state.get("pipeline")
+    analysis = state.get("analysis")
     repositories = state.get("repositories")
     actual = state.get("artifact")
     context: ReproducibilityContext | None = None
     rebuilt: Any | None = None
-    if pipeline is not None:
+    if analysis is not None:
         try:
-            context = _context(pipeline, seed=int(history["seed"]))
+            context = _context(analysis, seed=int(history["seed"]))
             if repositories is not None:
-                rebuilt = AnalyticsPipeline(
-                    history_source_for(repositories), clock=lambda: EVALUATION_CLOCK
-                ).rebuild_account(CREATOR_ID).artifact
+                account = history_source_for(repositories).account_read_model(CREATOR_ID)
+                rebuilt = export_account(CREATOR_ID, account, cutoff=EXPORT_CUTOFF)
         except Exception as capture_error:
             capture_error_text = repr(capture_error)
         else:
             capture_error_text = None
     else:
-        capture_error_text = "live incremental pipeline was not initialized"
+        capture_error_text = "live incremental analysis was not initialized"
     payload = {
         "creator_account_id": CREATOR_ID,
         "history_parameters": history,
@@ -490,11 +481,7 @@ def _generated_failure_reproduction(
         "actual_normalized_semantic_provenance_shape": (
             None if actual is None else normalize_convergence_artifact(actual)
         ),
-        "final_publication_witness": (
-            None
-            if pipeline is None or context is None
-            else _publication_witness(pipeline, context)
-        ),
+        "final_analysis_revision": None if analysis is None or context is None else analysis.revision(),
         "failure": repr(error),
         "reproduction_capture_error": capture_error_text,
     }
@@ -526,7 +513,7 @@ def _run_generated_history(
 
 def _clean_compare(
     repositories: CanonicalRepositories,
-    incremental: AnalyticsPipeline,
+    incremental: Analysis,
     incremental_artifact: Any,
     *,
     seed: int,
@@ -537,8 +524,11 @@ def _clean_compare(
     context = _context(incremental, seed=seed)
     history_source = history_source_for(repositories)
     account = history_source.account_read_model(CREATOR_ID)
-    clean = AnalyticsPipeline(history_source, clock=lambda: EVALUATION_CLOCK)
-    rebuilt = clean.rebuild_account(CREATOR_ID).artifact
+    clean = Analysis(history_source, f"clean-{len(trace)}.sqlite3")
+    assert clean.revision() is None
+    settle_rows(clean.messages, clean.rows, lambda: EVALUATION_CLOCK)
+    assert incremental.verify(account) == clean.verify(account)
+    rebuilt = export_account(CREATOR_ID, account, cutoff=EXPORT_CUTOFF)
     expected_semantics = expected_semantic_from_canonical(
         CREATOR_ID, account, context
     )
@@ -550,10 +540,6 @@ def _clean_compare(
             expected_refs=expected_active_refs(CREATOR_ID, account, context),
             expected_semantics=expected_semantics,
         )
-        _assert_current_publication(
-            incremental, context, expected_semantics
-        )
-        _assert_current_publication(clean, context, expected_semantics)
     except AnalyticsOracleMismatch as error:
         raise AssertionError(
             _reproduction(
@@ -569,36 +555,36 @@ def _clean_compare(
 
 def _apply(
     repositories: CanonicalRepositories,
-    pipeline: AnalyticsPipeline,
+    analysis: Analysis,
     payload: IngestDeltaPayload,
     *,
     operation: str,
     trace: list[dict[str, Any]],
 ) -> tuple[IngestResult, Any]:
-    """Commit through canonical authority, then advance the live pipeline once."""
+    """Commit through canonical authority, then advance the live analysis once."""
 
     outcome = repositories.history.commit_delta(STREAM, payload)
     assert outcome.status in {"accepted", "duplicate"}
-    run = pipeline.project_account(CREATOR_ID)
-    account = pipeline.source.account_read_model(CREATOR_ID)
-    assert run.artifact.projection.source_revision == account.view_revision
+    before = analysis.revision()
+    artifact = analysis.advance()
+    assert artifact.projection.source_revision == analysis.revision()
     trace.append(
         {
             "operation": operation,
             "outcome": outcome.status,
             "canonical_revision": outcome.canonical_revision,
-            "pipeline_changed": run.changed,
+            "analysis_changed": before != analysis.revision(),
             "frame": payload.model_dump(mode="json"),
         }
     )
-    return outcome, run.artifact
+    return outcome, artifact
 
 
-def _restart_incremental_pipeline(
+def _restart_analysis(
     repositories: CanonicalRepositories,
     *,
     trace: list[dict[str, Any]],
-) -> tuple[AnalyticsPipeline, Any]:
+) -> tuple[Analysis, Any]:
     """Reconstruct canonical access over the same temporary SQLCipher database."""
 
     # A restart claim must reconstruct the authority boundary, rather than
@@ -615,10 +601,10 @@ def _restart_incremental_pipeline(
     assert restarted_database._encryption_key == repositories.database._encryption_key
     restarted_history = HistoryRepository(restarted_database)
     restarted_source = HistoryAnalyticsSource(restarted_history)
-    restarted = AnalyticsPipeline(restarted_source, clock=lambda: EVALUATION_CLOCK)
-    run = restarted.project_account(CREATOR_ID)
-    account = restarted_source.account_read_model(CREATOR_ID)
-    assert run.artifact.projection.source_revision == account.view_revision
+    restarted = Analysis(restarted_source)
+    before = restarted.revision()
+    artifact = restarted.advance()
+    assert before == restarted.revision() == artifact.projection.source_revision
     # CanonicalSQLite owns no persistent handle; HistoryAnalyticsSource uses a
     # fresh ``database.read()`` connection for each operation and closes it.
     assert CanonicalSQLite.open_connection_count(restarted_database.path) == 0
@@ -626,14 +612,14 @@ def _restart_incremental_pipeline(
         {
             "operation": "canonical_repository_restart",
             "outcome": "reconstructed",
-            "canonical_revision": account.view_revision,
-            "pipeline_changed": run.changed,
+            "canonical_revision": artifact.projection.source_revision,
+            "analysis_changed": before != restarted.revision(),
             "canonical_storage": "same_temporary_file_backed_sqlcipher_database",
             "canonical_database_wrapper": "distinct_same_path_key_scope_and_timeout",
             "per_operation_connections_closed": True,
         }
     )
-    return restarted, run.artifact
+    return restarted, artifact
 
 
 @st.composite
@@ -668,14 +654,14 @@ def _run_general(
     history: dict[str, Any], *, state: dict[str, Any] | None = None
 ) -> tuple[Any, Any, ReproducibilityContext, list[dict[str, Any]]]:
     repositories = create_canonical_repositories("memory")
-    incremental = AnalyticsPipeline(history_source_for(repositories), clock=lambda: EVALUATION_CLOCK)
+    incremental = Analysis(history_source_for(repositories))
     trace: list[dict[str, Any]] = []
     _initialize_canonical_stream(repositories, trace)
     if state is not None:
         state.update(
             {
                 "repositories": repositories,
-                "pipeline": incremental,
+                "analysis": incremental,
                 "trace": trace,
                 "clean_rebuild_count": 0,
                 "repository_restart_count": 0,
@@ -748,11 +734,11 @@ def _run_general(
             )
             if state is not None:
                 state["clean_rebuild_count"] += 1
-            incremental, artifact = _restart_incremental_pipeline(
+            incremental, artifact = _restart_analysis(
                 repositories, trace=trace
             )
             if state is not None:
-                state["pipeline"] = incremental
+                state["analysis"] = incremental
                 state["artifact"] = artifact
                 state["repository_restart_count"] += 1
 
@@ -765,7 +751,7 @@ def _run_general(
         trace=trace,
     )
     assert outcome.status == "duplicate"
-    assert trace[-1]["pipeline_changed"] is False
+    assert trace[-1]["analysis_changed"] is False
     if state is not None:
         state["artifact"] = incremental_artifact
     rebuilt, context = _clean_compare(
@@ -803,14 +789,14 @@ def _run_deletion(
     history: dict[str, Any], *, state: dict[str, Any] | None = None
 ) -> tuple[Any, Any, ReproducibilityContext, list[dict[str, Any]], Any, CanonicalRepositories]:
     repositories = create_canonical_repositories("memory")
-    incremental = AnalyticsPipeline(history_source_for(repositories), clock=lambda: EVALUATION_CLOCK)
+    incremental = Analysis(history_source_for(repositories))
     trace: list[dict[str, Any]] = []
     _initialize_canonical_stream(repositories, trace)
     if state is not None:
         state.update(
             {
                 "repositories": repositories,
-                "pipeline": incremental,
+                "analysis": incremental,
                 "trace": trace,
                 "clean_rebuild_count": 0,
                 "repository_restart_count": 0,
@@ -906,11 +892,11 @@ def _run_deletion(
                     removed_conversations=("delete-conversation",),
                     removed_participants=("fan-message", "fan-last"),
                 )
-            incremental, latest = _restart_incremental_pipeline(
+            incremental, latest = _restart_analysis(
                 repositories, trace=trace
             )
             if state is not None:
-                state["pipeline"] = incremental
+                state["analysis"] = incremental
                 state["artifact"] = latest
                 state["repository_restart_count"] += 1
 
@@ -924,7 +910,7 @@ def _run_deletion(
         trace=trace,
     )
     assert outcome.status == "duplicate"
-    assert trace[-1]["pipeline_changed"] is False
+    assert trace[-1]["analysis_changed"] is False
     if state is not None:
         state["artifact"] = latest
     reappearance = _message_change(
@@ -943,7 +929,7 @@ def _run_deletion(
         trace=trace,
     )
     assert outcome.status == "accepted" and outcome.canonical_revision is None
-    assert trace[-1]["pipeline_changed"] is False
+    assert trace[-1]["analysis_changed"] is False
     if state is not None:
         state["artifact"] = latest
     rebuilt, context = _clean_compare(
@@ -1126,7 +1112,7 @@ def test_shared_oracle_rejects_same_stale_deleted_message_metric_in_both_artifac
 @pytest.mark.ci_tier('stateful')
 @pytest.mark.stateful_tier_a
 def test_active_publication_oracle_rejects_stale_deleted_material_with_current_witness() -> None:
-    """Current metadata cannot hide stale active projection or graph material."""
+    """Current metadata cannot hide a stale account total or exported graph."""
 
     state: dict[str, Any] = {}
     _run_deletion(
@@ -1144,41 +1130,25 @@ def test_active_publication_oracle_rejects_stale_deleted_material_with_current_w
         },
         state=state,
     )
-    pipeline = state["pipeline"]
-    account = pipeline.source.account_read_model(CREATOR_ID)
-    context = _context(pipeline, seed=90213)
+    analysis = state["analysis"]
+    account = analysis.source.account_read_model(CREATOR_ID)
+    context = _context(analysis, seed=90213)
     expected_semantics = expected_semantic_from_canonical(
         CREATOR_ID, account, context
     )
-    active, nodes, edges, graph_revision = _read_active_publication(pipeline, account)
-    assert active is not None
-    active_artifact = RebuildArtifact(projection=active, nodes=nodes, edges=edges)
+    # Damage a live aggregate without moving its progress marker.
+    with analysis.rows.transaction() as db:
+        damaged = db.execute("UPDATE message_analysis_sums SET messages=messages+1 WHERE scope=0")
+        assert damaged.rowcount == 1
+    assert analysis.revision() == account.view_revision
+    with pytest.raises(AssertionError, match="analysis totals differ"):
+        analysis.verify(account)
 
-    # The adversarial projection keeps its current witness while retaining a
-    # deleted-message metric contribution.
-    stale_metric = BrokenDerivedDeletionAdapter.apply(active_artifact)
-    with pytest.raises(AnalyticsOracleMismatch, match="canonical semantic mismatch"):
-        assert_active_publication_witness(
-            active_projection=stale_metric.projection,
-            active_nodes=nodes,
-            active_edges=edges,
-            active_graph_revision=graph_revision,
-            context=context,
-            expected_semantics=expected_semantics,
-        )
-
-    # The graph variant remains referentially valid and has a recomputed graph
-    # digest, so it verifies complete active node/edge material is also checked.
-    stale_graph = ForgedTopicEntityIdentityAdapter.apply(active_artifact)
-    with pytest.raises(AnalyticsOracleMismatch, match="active publication witness mismatch"):
-        assert_active_publication_witness(
-            active_projection=stale_graph.projection,
-            active_nodes=stale_graph.nodes,
-            active_edges=stale_graph.edges,
-            active_graph_revision=graph_revision,
-            context=context,
-            expected_semantics=expected_semantics,
-        )
+    # A stale metric or referentially valid forged graph can also occur in a fresh export.
+    for adapter in (BrokenDerivedDeletionAdapter, ForgedTopicEntityIdentityAdapter):
+        forged = adapter.apply(state["artifact"])
+        with pytest.raises(AnalyticsOracleMismatch, match="canonical semantic mismatch"):
+            assert_artifact_matches_canonical_semantics(forged, expected_semantics)
 
 
 @pytest.mark.ci_tier('stateful')
@@ -1235,48 +1205,36 @@ def test_deliberate_falsifier_failure_configures_hypothesis_shrink_phase() -> No
     )
 
 
-def test_stale_candidate_is_rejected_and_active_publication_stays_current() -> None:
-    """A real stale publication candidate cannot become active after a mutation."""
+def test_stale_results_are_refused_until_the_worker_catches_up() -> None:
+    """The read boundary must detect a canonical change before the worker sees it."""
 
     repositories = create_canonical_repositories("memory")
-    pipeline = AnalyticsPipeline(history_source_for(repositories), clock=lambda: EVALUATION_CLOCK)
+    analysis = Analysis(history_source_for(repositories))
     trace: list[dict[str, Any]] = []
     _initialize_canonical_stream(repositories, trace)
     _, _ = _apply(
         repositories,
-        pipeline,
+        analysis,
         _payload(1, "publication-chat", _chat_change("publication", "fan-publication", display_name="Initial", update_offset=-2)),
         operation="canonical_delta",
         trace=trace,
     )
-    candidate = pipeline.build_candidate(CREATOR_ID)
-    _, _ = _apply(
-        repositories,
-        pipeline,
-        _payload(2, "publication-update", _chat_change("publication", "fan-publication", display_name="Changed", update_offset=-1)),
-        operation="canonical_delta",
-        trace=trace,
-    )
-    with pytest.raises(CanonicalRevisionChanged):
-        pipeline.publish_candidate(candidate)
-    pipeline.project_account(CREATOR_ID)
-    context = _context(pipeline, seed=7)
-    _assert_current_publication(
-        pipeline,
-        context,
-        expected_semantic_from_canonical(
-            CREATOR_ID,
-            history_source_for(repositories).account_read_model(CREATOR_ID),
-            context,
-        ),
-    )
+    before = analysis.revision()
+    change = _chat_change("publication", "fan-publication", display_name="Changed", update_offset=-1)
+    result = repositories.history.commit_delta(STREAM, _payload(2, "publication-update", change))
+    assert result.status == "accepted"
+    assert result.canonical_revision > before
+    with pytest.raises(MessageAnalysisUnavailable, match="behind"), analysis.read():
+        pytest.fail("stale rows admitted")
+    analysis.advance()
+    assert analysis.revision() == result.canonical_revision
 
 
 def test_changed_analyzer_context_is_not_treated_as_equivalent() -> None:
-    """A pipeline configuration change must produce distinct provenance."""
+    """A analysis configuration change must produce distinct provenance."""
 
     repositories = create_canonical_repositories("memory")
-    baseline = AnalyticsPipeline(history_source_for(repositories), clock=lambda: EVALUATION_CLOCK)
+    baseline = Analysis(history_source_for(repositories))
     trace: list[dict[str, Any]] = []
     _initialize_canonical_stream(repositories, trace)
     _apply(
@@ -1297,15 +1255,16 @@ def test_changed_analyzer_context_is_not_treated_as_equivalent() -> None:
     class AlternateSentiment(RuleBasedSentimentAnalyzer):
         revision = "sentiment.rules.analytics_convergence-config.v1"
 
-    changed = AnalyticsPipeline(
-        history_source_for(repositories),
-        enrichment=EnrichmentStage(sentiment=AlternateSentiment()),
-        clock=lambda: EVALUATION_CLOCK,
+    changed = EnrichmentStage(sentiment=AlternateSentiment())
+    revision = base_revision(changed.revision)
+    changed_artifact = account_graph(
+        CREATOR_ID, baseline.source.account_read_model(CREATOR_ID),
+        cutoff=EXPORT_CUTOFF, enrichment=changed, graph_projector=RelationshipGraphProjector(),
+        revision=f"{revision}+cut.{EXPORT_CUTOFF.date().isoformat()}",
+        config_digest=configuration_digest(revision, changed.config_digest), generation=1,
     )
-    changed_artifact = changed.rebuild_account(CREATOR_ID).artifact
     baseline_context = _context(baseline, seed=8)
-    changed_context = _context(changed, seed=8)
-    assert changed_context.pipeline_config_digest != baseline_context.pipeline_config_digest
+    assert changed_artifact.projection.pipeline_config_digest != baseline_context.pipeline_config_digest
     with pytest.raises(AnalyticsOracleMismatch, match="reproducibility context mismatch"):
         assert_incremental_rebuild_convergence(
             baseline_artifact, changed_artifact, baseline_context
@@ -1332,7 +1291,7 @@ def test_profile_calibration_and_oracle_independence_are_explicit() -> None:
         "app.analytics.graph_identity",
         "app.analytics.graph_privacy",
         "app.analytics.metrics",
-        "app.analytics.pipeline",
+        "app.analytics.graph_export",
         "app.analytics.projection_store",
         "app.analytics.provenance",
     }

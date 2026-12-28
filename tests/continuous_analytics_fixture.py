@@ -4,21 +4,15 @@ from datetime import datetime, timedelta, timezone
 from shutil import copyfile
 from types import SimpleNamespace
 
-import pytest
-
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.enrichment import EnrichmentStage
 from app.analytics.factory import create_analytics_stores
-from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.graph_projection import RelationshipGraphProjector
+from app.analytics.message_analysis.thread import MessageAnalysisFollower
 from app.persistence.factory import create_canonical_repositories
-from tests.kept_connections import install
-from tests.test_enrichment_reuse import counters
+from tests.message_analysis_fixture import settle_rows
+from tests.wait_support import TEST_WAIT_SECONDS
 
 NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
 ACCOUNT = 'synthetic-continuous-owner'
-
-install()  # The measuring tools use these conversations outside pytest.
 
 
 def content_identity(source):
@@ -38,43 +32,14 @@ def legacy_model(source):
     return model
 
 
-def match_fixture_token(original, replica, account):
-    """Match random source tokens only for identical synthetic histories."""
-    with original.history.database.read_snapshot() as db:
-        expected = original._untracked_identity(db, account)
-        token = original._tokens.token(db, account)
-    with replica.history.database.transaction() as db:
-        assert replica._untracked_identity(db, account) == expected
-        assert db.execute("UPDATE analytics_source_tokens SET token=? WHERE creator_account_id=?",
-                          (token.value, account)).rowcount == 1
-
-
-class RecordingSource(HistoryAnalyticsSource):
-    def __init__(self, history):
-        super().__init__(history)
-        self.loaded = []
-        self.full_reads = 0
-
-    def conversation_read_model(self, account_id, conversation_id, **kwargs):
-        self.loaded.append(conversation_id)
-        return super().conversation_read_model(account_id, conversation_id, **kwargs)
-
-    def account_read_model(self, account_id):
-        self.full_reads += 1
-        return super().account_read_model(account_id)
-
-
-class OwnedGraphProjector(RelationshipGraphProjector):
-    """Use the caller-supplied graph route in storage tests."""
-
-
-def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now=NOW, owned=False,
+def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now=NOW,
                  initial_revision=1, schema=()):
     if schema:
         tmp_path.mkdir(parents=True, exist_ok=True)
         for path in schema:
             copyfile(path, tmp_path / path.name)
-    repositories = create_canonical_repositories('sqlite', canonical_path=tmp_path/'canonical.sqlite3')
+    paths = {"canonical_path": tmp_path / "canonical.sqlite3"} if backend == "sqlite" else {}
+    repositories = create_canonical_repositories(backend, **paths)
     with repositories.database.transaction() as db:
         db.execute('INSERT INTO account_heads(creator_account_id,canonical_revision,updated_at) VALUES (?,?,?)',
                    (ACCOUNT, initial_revision, now.isoformat()))
@@ -86,17 +51,40 @@ def make_fixture(tmp_path, backend='sqlite', *, conversations=3, messages=3, now
             for message in range(messages):
                 insert_message(db, f'chat-{chat}', f'm-{chat}-{message}',
                     now-timedelta(days=8)+timedelta(hours=chat, minutes=message), message, updated_at=now)
-    source = RecordingSource(repositories.history)
+    return _open_analysis(tmp_path, repositories, now)
+
+
+def reopen_fixture(directory, now):
+    repositories = create_canonical_repositories("sqlite", canonical_path=directory / "canonical.sqlite3")
+    return _open_analysis(directory, repositories, now)
+
+
+def _open_analysis(tmp_path, repositories, now):
+    source = HistoryAnalyticsSource(repositories.history)
     clock = SimpleNamespace(now=now)
-    stores = create_analytics_stores(backend, projections_path=tmp_path/'analytics.sqlite3',
-        activation=repositories.projection_activation, canonical_identity_reader=source.read_identity,
-        retention_clock=lambda: clock.now)
-    analyzers = counters()
-    stage = EnrichmentStage(sentiment=analyzers[0], topics_entities=analyzers[1], engagement=analyzers[2])
-    pipeline = AnalyticsPipeline(source, projections=stores.projections, enrichment=stage,
-        graph_projector=OwnedGraphProjector() if owned else None, clock=lambda: clock.now)
+
+    def time():
+        return clock.now
+
+    stores = create_analytics_stores(projections_path=tmp_path / "analytics.sqlite3",
+                                     canonical_database=repositories.database, retention_clock=time)
+    rows = MessageAnalysisFollower(repositories.database, stores.projections, lambda _: True, time)
+
+    def follow():
+        settle_rows(repositories.database, stores.projections.database, time)
+
     return SimpleNamespace(repositories=repositories, source=source, clock=clock, stores=stores,
-        pipeline=pipeline, analyzers=analyzers)
+                           rows=rows, follow=follow)
+
+
+def dominant_fixture(path, schema=(), *, size=1024):
+    f = make_fixture(path, conversations=3, messages=0, initial_revision=0, schema=schema)
+    with f.repositories.database.transaction() as db:
+        for i in range(size):
+            insert_message(db, 'chat-0', f'dominant-{i}', NOW - timedelta(hours=2) + timedelta(seconds=i), i)
+        for chat in (1, 2):
+            insert_message(db, f'chat-{chat}', f'small-{chat}', NOW - timedelta(hours=3), 0)
+    return f
 
 
 def insert_message(db, chat, message_id, sent_at, sequence=0, *, text='Thanks pricing', updated_at=NOW):
@@ -112,20 +100,33 @@ def advance(db):
 
 
 def cleanup(fixture):
-    closer = getattr(fixture.stores.projections, 'close_retention_scheduler', None)
-    if closer:
-        closer()
+    assert fixture.rows.close(TEST_WAIT_SECONDS)
+    fixture.stores.projections.close()
+    if fixture.repositories.temporary_directory is not None:
+        fixture.repositories.temporary_directory.cleanup()
 
 
-def cold_equal(fixture, artifact):
-    cold = AnalyticsPipeline(fixture.source, clock=lambda: fixture.clock.now)
-    raw = HistoryAnalyticsSource(fixture.repositories.history).account_read_model(ACCOUNT)
-    expected = cold._build(ACCOUNT, raw, projection_generation=artifact.projection.projection_generation)
-    assert artifact == expected
+def stored_ids(fixture):
+    """The message ordering keys still present in the analysis file."""
+    with fixture.stores.projections.database.read_snapshot() as db:
+        return {row[0] for row in db.execute("SELECT message_id FROM message_analysis")}
 
 
-@pytest.fixture
-def graph_fixture(tmp_path):
-    value = make_fixture(tmp_path, conversations=3, messages=30)
-    yield value
-    cleanup(value)
+def check_summary(fixture, *windows):
+    """Compare settled rows and their rendered periods with a fresh whole-account calculation."""
+    from app.analytics.graph_export import export_account
+    from tests.message_analysis_fixture import _with_failed, differences, expected_summary, summary
+
+    fixture.follow()
+    model = fixture.source.account_read_model(ACCOUNT)
+    artifact = export_account(ACCOUNT, model, cutoff=fixture.clock.now - timedelta(days=90))
+    # The live reader rounds once per account. The export averages rounded chat values.
+    expected = _with_failed(artifact.projection, [])
+    with fixture.rows.snapshot(ACCOUNT) as (state, _):
+        for start, end in ((None, None), *windows):
+            wrong = list(differences(summary(state, start, end), expected_summary(expected, [], start, end)))
+            assert not wrong, wrong[:3]
+        assert {m.conversation_ref: m for m in state.conversation_metrics} == {
+            m.conversation_ref: m for m in expected.conversation_metrics
+        }
+    return artifact

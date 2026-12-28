@@ -259,7 +259,7 @@ def test_canonical_runner_without_adapter_override_and_replay_no_open(retained,e
         assert x.runner.process_batch(ACCOUNT, maximum=1)
         assert rows(x,'text_analysis_intents')[0]['state']=='committed'
         binding = saved_records(x)[0].source
-        with x.f.stores.database.read() as db:
+        with x.f.stores.projections.database.read() as db:
             assert tuple(db.execute("SELECT source_ref,source_version FROM nlp_jobs WHERE state='done'").fetchone()) == (
                 binding.source_ref, binding.source_version)
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('nlp_records','nlp_record_origins')").fetchone()
@@ -406,7 +406,7 @@ def test_turn_reuses_boundary_component_and_commits_before_second_claim(turn_sou
     assert all([task.result.payload.task for task in record.tasks]==[b.task for b in x.profile.bindings] for record in records)
     assert not rows(x,'knowledge_jobs')
     assert all(row['ordinal']==0 for row in rows(x,'knowledge_results'))
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert dict(db.execute("SELECT source_ref,source_version FROM nlp_jobs WHERE state='done'")) == {
             r.source.source_ref: r.source.source_version for r in records}
 
@@ -431,7 +431,7 @@ def test_turn_transport_failure_preserves_only_complete_source(turn_sources,monk
     assert len(claims)==(1 if failure_at==2 else 2)
     assert len(calls)==failure_at and names(e).count('open')==1 and names(e)[-1]=='close'
     assert len(rows(x,'knowledge_seals'))==len(records)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     if records:
         assert records[0].source.source_ref==claims[0].source_ref
@@ -474,7 +474,7 @@ def test_turn_source_edit_before_dispatch_stops_without_reclaim_or_worker(turn_s
     with pytest.raises(ValueError):
         x.runner.process_batch(ACCOUNT)
     assert len(claims)==1 and not saved_records(x) and 'analyze' not in names(e)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
 
 
@@ -509,7 +509,7 @@ def test_turn_refusal_during_first_source_never_seals_partial_or_claims_second(t
     assert not saved_records(x) and len(calls)==1 and len(claims)==1
     assert names(e)[-1]=='close'
     # The claim is released. An expired claim stays until the next claim sweeps it.
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         running = [row[0] for row in db.execute("SELECT expires_at FROM nlp_jobs WHERE state='running'")]
     assert [at <= x.runner.findings.clock() for at in running] == ([True] if refusal=='expiry' else [])
 
@@ -545,7 +545,7 @@ def test_fact_lost_during_record_encoding_stops_the_seal(turn_sources, monkeypat
     # The guard follows the encoding, so nothing is sealed after the fact was lost.
     assert not rows(x, 'knowledge_seals')
     assert outcome is False and encoded == [True] and not saved_records(x)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
 
 
@@ -563,7 +563,7 @@ def test_fact_lost_during_record_encoding_stops_the_record_limit_outcome(turn_so
     # Neither store records the limit after the fact was lost.
     assert not any(row['state'] == 'failed' for row in rows(x, 'knowledge_jobs'))
     assert not any(row['terminal_reason'] for row in rows(x, 'text_analysis_intents'))
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state IN ('abandoned','running')").fetchone()
     assert outcome is False and encoded == [True]
 
@@ -611,7 +611,7 @@ def test_fact_lost_during_the_guards_claim_read_stops_the_seal(turn_sources, mon
     assert lost == [fact] and encoded == [True]
     assert not rows(x, 'knowledge_seals')
     assert outcome is False and not saved_records(x)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
 
 
@@ -624,7 +624,7 @@ def test_fact_lost_during_the_guards_claim_read_stops_the_record_limit_outcome(t
     assert lost == [fact] and encoded == [True]
     assert not any(row['state'] == 'failed' for row in rows(x, 'knowledge_jobs'))
     assert not any(row['terminal_reason'] for row in rows(x, 'text_analysis_intents'))
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state IN ('abandoned','running')").fetchone()
     assert outcome is False
 
@@ -716,7 +716,7 @@ def test_turn_staged_replay_needs_no_worker(turn_sources,monkeypatch):
 def test_turn_uses_existing_per_claim_fairness_and_database_barrier(turn_sources,monkeypatch):
     e,x = turn_sources
     store = x.runner.findings
-    with x.f.stores.database.transaction() as db:
+    with x.f.stores.projections.database.transaction() as db:
         refs = [row[0] for row in db.execute('SELECT source_ref FROM nlp_jobs ORDER BY source_ref')]
         db.execute("UPDATE nlp_jobs SET lane='live' WHERE source_ref=?",(refs[0],))
         db.execute("UPDATE nlp_jobs SET lane='backfill' WHERE source_ref=?",(refs[1],))
@@ -725,7 +725,7 @@ def test_turn_uses_existing_per_claim_fairness_and_database_barrier(turn_sources
     def claim(*args,**kwargs):
         value = original(*args,**kwargs)
         if value:
-            with x.f.stores.database.read() as db:
+            with x.f.stores.projections.database.read() as db:
                 assert db.execute("SELECT count(*) FROM nlp_jobs WHERE state='running'").fetchone()[0]==1
                 lanes.append(db.execute('SELECT lane FROM nlp_jobs WHERE source_ref=?',(value.source_ref,)).fetchone()[0])
         return value
@@ -763,7 +763,7 @@ def test_turn_rechecks_authority_before_dispatching_second_source(turn_sources,m
         x.runner.process_batch(ACCOUNT)
     # The first source's requests and commit only. A second claim, if taken, is released.
     assert names(e).count('analyze')==len(x.profile.components) and len(saved_records(x))==1
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
 
 
@@ -791,7 +791,7 @@ def test_stale_next_source_after_authority_loss_keeps_its_inventory(turn_sources
     # No full run comes due, so the next source reads memory before its claim.
     monkeypatch.setattr(e.service, 'monotonic', lambda: 0.0)
     claim_calls, claims = count_claims(x, monkeypatch)
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         sources = {row[0]: row[1] for row in db.execute('SELECT source_ref,message_id FROM nlp_sources')}
     finish, refused = x.runner._finish_source, []
 
@@ -815,7 +815,7 @@ def test_stale_next_source_after_authority_loss_keeps_its_inventory(turn_sources
         outcome = x.runner.process_batch(ACCOUNT)
     except ValueError as error:
         outcome = f'raised {error}'
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         kept = {row[0]: row[1] for row in db.execute('SELECT source_ref,message_id FROM nlp_sources')}
         running = db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     # The edited source keeps its inventory row. Its claim is taken and released, and nothing else is written.
@@ -926,7 +926,7 @@ def test_admission_callback_cannot_extend_claim_window(turn_sources, monkeypatch
         assert claims[0].expires_at - claims[1].expires_at == age
     members = rows(x, 'knowledge_results')
     assert len(members) == len(rows(x, 'knowledge_seals')) == expected
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         done = dict(db.execute("SELECT source_ref,source_version FROM nlp_jobs WHERE state='done'"))
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert len(done) == expected
@@ -1045,7 +1045,7 @@ def test_mention_residence_ends_before_next_claim(turn_sources, monkeypatch, con
 
     def change():
         if condition == 'erasure':
-            FindingsErasure(x.f.source, x.f.stores.projections, clock=lambda: x.f.clock.now).step(
+            FindingsErasure(x.f.source, x.f.stores.projections.database, clock=lambda: x.f.clock.now).step(
                 ACCOUNT, x.f.source.read_identity(ACCOUNT).revision, account_wide=1)
         elif condition == 'paused':
             x.runner.findings.mode(ACCOUNT, 'paused')
@@ -1085,7 +1085,7 @@ def test_mention_residence_ends_before_next_claim(turn_sources, monkeypatch, con
     assert changed and len(calls) in (3, 4)
     assert names(e).count('analyze') == len(saved_records(x)) == 3
     assert len(rows(x, 'knowledge_seals')) == 3
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert names(e).count('open') == 1 and names(e)[-1] == 'close'
 
@@ -1123,7 +1123,7 @@ def test_failed_later_source_leaves_earlier_sources_sealed(turn_sources, monkeyp
     assert len(rows(x, 'knowledge_seals')) == 3
     assert len(rows(x, 'knowledge_results')) == 3
     assert not rows(x, 'knowledge_members')
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
     assert names(e).count('open') == 1 and names(e)[-1] == 'close'
 
@@ -1518,7 +1518,7 @@ def test_reply_after_withdrawal_during_wait_is_refused_and_nothing_sealed(channe
     assert (held.cancelled_at is not None) is (withdrawal == 'readiness')
     assert not saved_records(x)
     assert not rows(x, 'knowledge_seals')
-    with x.f.stores.database.read() as db:
+    with x.f.stores.projections.database.read() as db:
         assert not db.execute("SELECT 1 FROM nlp_jobs WHERE state='running'").fetchone()
 
 

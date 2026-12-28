@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import time
 
 from tools.analytics_qualification_fixture import question_plan
 from tools.analytics_qualification_idle import async_wait_at_least
-from tools.analytics_qualification_workloads import policy
+from tools.analytics_qualification_workloads import finish_runtime, policy
 
 
 def expected_rows(work, case):
@@ -36,9 +36,8 @@ async def questions(work, journal, process, case, state, configured_at):
     from app.analytics.errors import AnalyticsError
     from app.analytics.query_runtime import QuestionResources, PricingNotQualified
     from app.analytics.scheduling import InProcessProjectionScheduler
-    from app.models.analytics import AvailabilityStatus
-    resources = QuestionResources(work.f.source, work.f.pipeline)
-    scheduler = InProcessProjectionScheduler(work.f.pipeline, reconciliation_interval=30)
+    resources = QuestionResources(work.f.source, work.f.rows)
+    scheduler = InProcessProjectionScheduler(work.f.rows)
     plan = question_plan(work.manifest, case)
     expected = expected_rows(work, case)
     budget_type, budgets = query_service.QuestionBudget, []
@@ -49,20 +48,24 @@ async def questions(work, journal, process, case, state, configured_at):
     query_service.QuestionBudget = observe_budget
     last = [None]
     def call(label, index):
+        before = datetime.now(timezone.utc)
         count, started, answer, error = len(budgets), time.monotonic(), None, None
         try:
             answer = resources.execute(policy(work.account), plan)
         except AnalyticsError as failure:
             error = failure.code
         seconds = time.monotonic() - started
+        after = datetime.now(timezone.utc)
         actual = answer_rows(answer) if answer is not None else None
-        correct = (answer is not None and actual == expected[:50]
+        correct = (answer is not None and before <= answer.checked_at <= after and actual == expected[:50]
                    and answer.page.undetermined_conversation_count == (1 if case == "tied_time" else 0)
                    and answer.page.has_more == (len(expected) > 50))
         if answer is not None:
             last[0] = answer
         return {"index": index, "phase": label, "process_instance": process,
                 "seconds": seconds, "error": error, "correct": correct,
+                "started_utc": before.timestamp(), "finished_utc": after.timestamp(),
+                "checked_utc": answer.checked_at.timestamp() if answer else None,
                 "records_examined": budgets[-1].records_examined if len(budgets) > count else None,
                 "rows": len(answer.page.rows) if answer is not None else None,
                 "truncated": answer.page.truncated if answer is not None else None,
@@ -76,12 +79,11 @@ async def questions(work, journal, process, case, state, configured_at):
         progress = getattr(work, "qualification_progress", None)
         with progress.phase("question.cold_readiness") if progress else nullcontext():
             resources.start()
-            await scheduler.start(recover=True)
-            status = await scheduler.wait(work.account)
+            await scheduler.start()
+            work.f.rows.start()
+            await asyncio.to_thread(work.wait_current)
         report["cold_readiness_seconds"] = time.monotonic() - configured_at
-        report["scheduler_availability"] = status.availability.value
-        if status.availability != AvailabilityStatus.AVAILABLE:
-            raise ValueError("question_runtime_not_ready")
+        report["scheduler_availability"] = "available"
         trace = getattr(work, "startup_trace", None)
         if trace is not None:
             try:
@@ -94,10 +96,7 @@ async def questions(work, journal, process, case, state, configured_at):
         elif state == "mutated":
             report["mutation"] = {"before": work.counts()}
             work.edit()
-            await scheduler.schedule(work.account, work.counts()["revision"])
-            status = await scheduler.wait(work.account)
-            if status.availability != AvailabilityStatus.AVAILABLE:
-                raise ValueError("mutated_question_not_ready")
+            await asyncio.to_thread(work.wait_current)
             report["mutation"].update(after=work.counts(), ready=True)
             journal.save("mutation", report["mutation"])
         report["first_query"] = await asyncio.to_thread(call, "first_query", -1)
@@ -109,7 +108,7 @@ async def questions(work, journal, process, case, state, configured_at):
             journal.save("question", item)
         from tools.analytics_qualification import question_statistics
         report["statistics"] = question_statistics(report["calls"], work.manifest["questions"]["warmups"])
-        if case == "generation_bound_pagination" and last[0] is not None:
+        if case == "snapshot_bound_pagination" and last[0] is not None:
             cursor = last[0].next_cursor
             if cursor is None:
                 raise ValueError("pagination_fixture_has_no_second_page")
@@ -117,8 +116,7 @@ async def questions(work, journal, process, case, state, configured_at):
             report["second_page"] = answer_rows(second)
             report["pagination_complete"] = report["second_page"] == expected[50:] and second.next_cursor is None
             work.edit()
-            await scheduler.schedule(work.account, work.counts()["revision"])
-            await scheduler.wait(work.account)
+            await asyncio.to_thread(work.wait_current)
             try:
                 await asyncio.to_thread(resources.execute, policy(work.account), dict(plan, cursor=cursor))
             except AnalyticsError as failure:
@@ -133,17 +131,13 @@ async def questions(work, journal, process, case, state, configured_at):
         else:
             report["pricing_disabled"] = False
         baseline = getattr(work, "prepared_question_baseline", None)
-        if baseline is not None and state != "mutated" and case != "generation_bound_pagination":
-            report["verification"] = await asyncio.to_thread(work.verify_prepared_reference, baseline)
+        if baseline is not None and state != "mutated" and case != "snapshot_bound_pagination":
+            report["verification"] = await asyncio.to_thread(work.verify, baseline)
         else:
             report["verification"] = await asyncio.to_thread(work.verify)
+        report["backlog"] = work.pending_rows()
         report["complete"] = True
     finally:
         query_service.QuestionBudget = budget_type
-        resources.close()
-        report["scheduler_closed"] = await scheduler.close(timeout=10)
-        report["detached_workers"] = scheduler.detached_worker_count
-        report["backlog"] = scheduler.retained_account_count
-        journal.save("questions", report)
-        work.close()
+        await finish_runtime(work, resources, scheduler, report, journal, "questions")
     return report

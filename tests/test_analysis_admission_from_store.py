@@ -8,14 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.persistence.auth import RevocationKey, RevocationScopeType, SQLiteAuthenticationStore
+from app.persistence.auth import (
+    BridgeSessionIssue, RevocationKey, RevocationScopeType, SQLiteAuthenticationStore, WebAuthnCredential,
+)
 from app.security.analysis_authorization import (
-    creator_rebuild_policy, current_analysis_readiness, require_stored_analysis_run,
+    current_analysis_readiness, require_stored_analysis_run,
 )
 from app.security.runtime_policy import AuthContext, RuntimeAuthorizationDenied
 from tests.kept_connections import connections_kept
 from tests.test_analysis_restart_offline import ACCOUNT, NOW, PRINCIPAL, _seed_durable_authority
-from tests.test_analytics_rebuild_admission import creator_session
 
 pytestmark = pytest.mark.ci_tier("integration")
 
@@ -47,13 +48,13 @@ def revoke_grant(store):
     store.revoke(RevocationKey(RevocationScopeType.VERIFIED_GRANT, reference))
 
 
-def admitted(ask, store, session):
-    """Whether one of the three ways in admits analysis now."""
+def admitted(ask, store):
+    """Whether the account may run analysis now."""
     if ask == "readiness":
         answer = current_analysis_readiness(store, AuthContext(PRINCIPAL, ACCOUNT, "agent"))
         return answer.analysis_admission == "admitted"
     try:
-        policy = creator_rebuild_policy(store, session) if ask == "rebuild" else require_stored_analysis_run(store, ACCOUNT)
+        policy = require_stored_analysis_run(store, ACCOUNT)
     except RuntimeAuthorizationDenied:
         return False
     return policy.commercial_authority is not None
@@ -90,12 +91,12 @@ def before_statement(store, number, change):
 def moments(ask, seeded):
     """The number of each statement of an undisturbed answer."""
     with before_statement(seeded.store, 0, None) as seen:
-        assert admitted(ask, seeded.store, seeded.session)
+        assert admitted(ask, seeded.store)
     assert seen[0] > 10
     return range(1, seen[0] + 1)
 
 
-EVERY_WAY_IN = pytest.mark.parametrize("ask", ["analysis", "readiness", "rebuild"])
+EVERY_WAY_IN = pytest.mark.parametrize("ask", ["analysis", "readiness"])
 
 
 @EVERY_WAY_IN
@@ -104,7 +105,7 @@ def test_another_session_closing_at_any_moment_of_an_answer_refuses_nothing(seed
     for number in moments(ask, seeded):
         before = seeded.store.read_epoch()
         with before_statement(seeded.store, number, lambda: other.close_companion_session("another-session")):
-            assert admitted(ask, seeded.store, seeded.session), number
+            assert admitted(ask, seeded.store), number
         assert seeded.store.read_epoch() != before
 
 
@@ -117,10 +118,10 @@ def test_a_lock_during_an_answer_refuses_the_next_one(seeded, ask, reuse):
             with before_statement(seeded.store, number, lambda: lock(other)):
                 # SQLite pins this snapshot on its first read. A lock before that read
                 # is visible now. A later one is visible from the next answer.
-                assert admitted(ask, seeded.store, seeded.session) == (number > 1), number
-            assert not admitted(ask, seeded.store, seeded.session), number
+                assert admitted(ask, seeded.store) == (number > 1), number
+            assert not admitted(ask, seeded.store), number
             unlock(other)
-            assert admitted(ask, seeded.store, seeded.session)
+            assert admitted(ask, seeded.store)
 
 
 @EVERY_WAY_IN
@@ -136,7 +137,7 @@ def test_an_answer_never_mixes_the_state_before_and_after_a_change(seeded, ask):
 
     for number in moments(ask, seeded):
         with before_statement(seeded.store, number, lambda: move(number)):
-            assert admitted(ask, seeded.store, seeded.session), number
+            assert admitted(ask, seeded.store), number
 
 
 @EVERY_WAY_IN
@@ -150,31 +151,10 @@ def test_an_answer_waits_for_no_writer(seeded, ask):
 
     try:
         with before_statement(seeded.store, moments(ask, seeded)[-1], change_and_keep_writing):
-            assert admitted(ask, seeded.store, seeded.session)
+            assert admitted(ask, seeded.store)
         assert writer.in_transaction
     finally:
         writer.close()
-
-
-def test_a_creator_session_that_expires_during_the_answer_is_refused(seeded):
-    """The grants stay valid. Whichever look at the clock comes after the expiry, it refuses."""
-    store, start, looks = seeded.store, seeded.store._now(), []
-
-    def clock_passing_expiry_at(look):
-        looks.clear()
-
-        def clock():
-            looks.append(True)
-            return start + timedelta(minutes=6 if len(looks) >= look else 0)
-        return clock
-
-    store._clock = clock_passing_expiry_at(1000)
-    assert admitted("rebuild", store, seeded.session)
-    for look in range(1, len(looks) + 1):
-        store._clock = clock_passing_expiry_at(look)
-        assert not admitted("rebuild", store, seeded.session), look
-    store._clock = clock_passing_expiry_at(1)
-    assert admitted("analysis", store, None)
 
 
 @pytest.mark.parametrize("change", [
@@ -185,18 +165,34 @@ def test_a_creator_session_that_expires_during_the_answer_is_refused(seeded):
     write("UPDATE capability_license_references SET licensed_major_version=4, fallback_major_versions='[]'"),
 ], ids=["binding", "grant", "licence", *SCOPE, "version"])
 def test_each_missing_part_refuses_every_way_in(seeded, change):
-    ways = ("analysis", "readiness", "rebuild")
-    assert all(admitted(ask, seeded.store, seeded.session) for ask in ways)
+    ways = ("analysis", "readiness")
+    assert all(admitted(ask, seeded.store) for ask in ways)
     change(seeded.store)
-    assert not any(admitted(ask, seeded.store, seeded.session) for ask in ways)
+    assert not any(admitted(ask, seeded.store) for ask in ways)
 
 
 def test_expired_grants_and_another_account_are_refused(seeded):
-    assert admitted("analysis", seeded.store, None)
+    assert admitted("analysis", seeded.store)
     later = SQLiteAuthenticationStore(seeded.path, clock=lambda: NOW + timedelta(days=366))
-    assert not admitted("analysis", later, None) and not admitted("readiness", later, None)
+    assert not admitted("analysis", later) and not admitted("readiness", later)
     with pytest.raises(RuntimeAuthorizationDenied):
         require_stored_analysis_run(seeded.store, "another-account")
+
+
+def creator_session(store):
+    binding, = store.authorized_account_bindings()
+    now = store._now()
+    store.register_webauthn_credential(WebAuthnCredential(
+        credential_id="creator-lock", principal_id=PRINCIPAL,
+        external_issuer="urn:bridge-clean:commercial-control-plane", external_subject=PRINCIPAL,
+        installation_id=binding.installation_id, public_key=b"test-public-key",
+        signature_count=0, enrolled_at=now,
+    ))
+    issued = store.issue_bridge_session(BridgeSessionIssue(
+        credential_id="creator-lock", principal_id=PRINCIPAL, creator_account_id=ACCOUNT,
+        role="creator", expires_at=now + timedelta(minutes=5), grant_reference_ids=binding.grant_reference_ids,
+    ))
+    return store.read_bridge_session(issued.session_value).policy
 
 
 def test_a_locked_desktop_refuses_every_way_in_until_it_is_unlocked(seeded):
@@ -205,20 +201,20 @@ def test_a_locked_desktop_refuses_every_way_in_until_it_is_unlocked(seeded):
              SELECT installation_id, 'localhost', ?, 'subject', installation_key_id, installation_key_jkt, ?, ?,
                     'issuer', organization_id, ?, 1, 'record', NULL, NULL, NULL
              FROM capability_license_references""",
-          "creator-rebuild", ACCOUNT, PRINCIPAL, "a" * 64)(store)
-    assert all(admitted(ask, store, session) for ask in ("analysis", "readiness", "rebuild"))
+          "creator-lock", ACCOUNT, PRINCIPAL, "a" * 64)(store)
+    assert all(admitted(ask, store) for ask in ("analysis", "readiness"))
     # A creator session that outlived the lock would still be refused.
     with store.database.read() as db:
         open_session = tuple(db.execute("SELECT session_id, revoked_at FROM bridge_sessions").fetchone())
     store.lock_desktop(replace(session, authorization_epoch=store.read_epoch()), lambda: None)
-    assert not any(admitted(ask, store, session) for ask in ("analysis", "readiness", "rebuild"))
+    assert not any(admitted(ask, store) for ask in ("analysis", "readiness"))
     write("UPDATE bridge_sessions SET revoked_at=? WHERE session_id=?", *reversed(open_session))(store)
-    assert not admitted("rebuild", store, session)
+    assert not any(admitted(ask, store) for ask in ("analysis", "readiness"))
 
     with store.database.transaction() as db:
         store.unlock_desktop_after_assertion(db, store.desktop_lock_state(db)[0])
     # No message has arrived since.
-    assert all(admitted(ask, store, session) for ask in ("analysis", "readiness", "rebuild"))
+    assert all(admitted(ask, store) for ask in ("analysis", "readiness"))
 
 
 @pytest.mark.parametrize("field", SCOPE)

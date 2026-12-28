@@ -1,8 +1,6 @@
 # ADR 0038: Reuse verified immutable graph segments
 
-- Status: accepted
-
-See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 
 ## Decision
 

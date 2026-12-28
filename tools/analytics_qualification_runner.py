@@ -72,7 +72,7 @@ def run_source(root, directory, context, session, manifest, args):
     subject = q.source_context(subject_root)
     config = {"subject_directory": str(subject_root), "subject_files": subject["files"],
         "subject_sha256": q.digest(subject), "subject": subject,
-        "manifest": manifest, "mode": kind, "messages": args.messages,
+        "manifest": q.source_manifest(manifest, context), "mode": kind, "messages": args.messages,
         "case": args.case, "state": args.state, "repeat": args.repeat,
         "continue_after_visibility_failure": getattr(args, "continue_after_visibility_failure", False),
         "known_kinds": args.known_synthetic_kinds, "profile_updates": getattr(args, "profile_updates", False), "output": str(attempt / "collector"),
@@ -80,7 +80,7 @@ def run_source(root, directory, context, session, manifest, args):
         "job": job, "profile": profile, "hardware": hardware,
         "semantic_questions": getattr(args, "run_questions", False)}
     prepared_protocol = manifest["questions"].get("preparation", {}).get("protocol")
-    if kind == "questions" and prepared_protocol == "verified-question-inputs.v1":
+    if kind == "questions" and prepared_protocol == "verified-question-inputs.v2":
         config["question_baselines"] = str(directory / "question-baselines")
     if config["semantic_questions"]:
         from tools.analytics_qualification_hardware_evidence import HardwareEvidence, workload_paths
@@ -131,7 +131,7 @@ def run_source(root, directory, context, session, manifest, args):
             result["attachments"] = attachments
             if not result["complete"]:
                 result["status"] = "FAIL"
-            result["diagnostic_errors"] = q.check_payload(manifest, context, job, payload)
+            result["diagnostic_errors"] = q.check_payload(config["manifest"], context, job, payload)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         result.update(status="FAIL", complete=False, reporting_error=type(error).__name__,
                       reason=result.get("reason") or type(error).__name__)
@@ -197,7 +197,7 @@ def main(root: Path) -> int:
     parser.add_argument("--profile", choices=("reference-windows-16g", "constrained-windows-8g"), default="reference-windows-16g")
     parser.add_argument("--subject-root", type=Path)
     parser.add_argument("--messages", type=int, choices=(10000, 100000), default=100000)
-    parser.add_argument("--case", choices=("populated", "empty", "tied_time", "generation_bound_pagination"), default="empty")
+    parser.add_argument("--case", choices=("populated", "empty", "tied_time", "snapshot_bound_pagination"), default="empty")
     parser.add_argument("--state", choices=("fresh", "idle", "mutated"), default="fresh")
     parser.add_argument("--repeat", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--known-synthetic-kinds", action="store_true")

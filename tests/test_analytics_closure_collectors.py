@@ -18,17 +18,16 @@ ROOT = Path(__file__).resolve().parents[1]
 def configuration(tmp_path, mode, case="empty"):
     manifest = q.read_json(ROOT / "docs/analytics/acceptance-manifest.json")
     # Deliberately different, test-only inputs. The frozen manifest verifier rejects them.
-    # Keep the synthetic history inside retention when the collector checks live availability.
-    manifest["fixture"]["evaluation_clock"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    manifest = q.source_manifest(manifest, {"created": {"utc": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()}})
     for profile in manifest["profiles"].values():
         profile["numeric_latency_gates"] = False  # Unit tests are not reference-profile measurements.
     manifest["history"].update(batches=2, messages_per_batch=10)
     manifest["questions"].update(messages=1000, idle_seconds=0.01)
     manifest["visibility"].update(messages=1000, idle_seconds=0.01)
-    subject = {"revision": "unit-test", "files": {"app/analytics/pipeline.py": q.file_digest(ROOT / "app/analytics/pipeline.py")}}
+    subject = {"revision": "unit-test", "files": {"app/analytics/message_analysis/thread.py": q.file_digest(ROOT / "app/analytics/message_analysis/thread.py")}}
     return {"subject": subject, "mode": mode, "output": str(tmp_path / "collector"),
             "data": str(tmp_path / "collector/data"), "manifest": manifest,
-            "subject_directory": str(ROOT), "subject_files": {"app/analytics/pipeline.py": q.file_digest(ROOT / "app/analytics/pipeline.py")},
+            "subject_directory": str(ROOT), "subject_files": {"app/analytics/message_analysis/thread.py": q.file_digest(ROOT / "app/analytics/message_analysis/thread.py")},
             "subject_sha256": q.digest(subject), "messages": 1000, "case": case,
             "state": "fresh", "repeat": 0, "known_kinds": True,
             "entry_point": str(ROOT / "tools/qualify_analytics_baseline.py")}
@@ -49,12 +48,9 @@ def visibility_failure(manifest, job, report):
             "case": probe.get("case"),
             "reasons": q.check_visibility_probe(manifest, job.split("/")[1], probe),
             "clocks": {name: since(value, started) for name, value in clocks.items()},
-            "activations": [since(event.get("at"), started) for event in probe.get("publication_events", [])
-                            if event.get("stage") == "activated"],
             "observations": sorted({str((item.get("error"), item.get("current")))
                                     for item in probe.get("availability_observations", [])}),
-            **{name: probe.get(name) for name in ("backlog_before", "backlog_after", "valid_current_result",
-                                                  "cleanup_complete", "stale_reference_rejected")}})
+            **{name: probe.get(name) for name in ("valid_current_result", "stale_reference_rejected")}})
     return json.dumps({"collector": {key: report[key] for key in keys if key in report},
                        "probes": probes}, sort_keys=True, default=str)
 
@@ -73,7 +69,7 @@ def raw_result(tmp_path, config, report):
                      "subject_after_sha256": config["subject_sha256"], "process_instance": "test-owner"}
 
 
-@pytest.mark.parametrize("case", ["empty", "populated", "tied_time", "generation_bound_pagination"])
+@pytest.mark.parametrize("case", ["empty", "populated", "tied_time", "snapshot_bound_pagination"])
 def test_question_collector_records_fresh_answers_and_failures(tmp_path, monkeypatch, case):
     monkeypatch.setenv("OFCA_QUALIFICATION_PROCESS", "test-owner")
     config = configuration(tmp_path, "questions", case)
@@ -103,6 +99,20 @@ def test_question_collector_records_fresh_answers_and_failures(tmp_path, monkeyp
     assert not q.check_collector_evidence(attempt, raw, config["manifest"])
     raw["attachments"] = [x for x in raw["attachments"] if not x["name"].endswith("-first-query.json")]
     assert q.check_collector_evidence(attempt, raw, config["manifest"])
+
+
+def test_local_diagnostic_measures_the_same_snapshot_through_an_unchanged_read(tmp_path, monkeypatch):
+    from tools import qualify_continuous_analytics as diagnostic
+    output = tmp_path / "local"
+    monkeypatch.setattr(diagnostic.sys, "argv", ["qualify", "--output", str(output), "--messages", "400",
+                                                "--query-samples", "2"])
+    exit_code = diagnostic.main()
+    report = q.read_json(output / "report.json")
+    assert report["complete"] and report["cleanup_complete"] and report["clean_rebuild_equal"]
+    cold, repeat, added = report["phases"]
+    assert cold["source_snapshot_digest"] == repeat["source_snapshot_digest"] != added["source_snapshot_digest"]
+    assert report["verification"]["expected"] == report["verification"]["actual"]
+    assert exit_code == int(bool(report["query"]["failures"] or report["query"]["warmup_failures"]))
 
 
 def test_six_phase_collector_has_independent_results_and_cleanup(tmp_path, monkeypatch):
@@ -149,7 +159,7 @@ def test_visibility_restarts_the_interpreter_not_only_backend_objects(tmp_path, 
 
 def test_source_change_fails_before_fixture_creation(tmp_path):
     config = configuration(tmp_path, "matrix")
-    config["subject_files"]["app/analytics/pipeline.py"] = "0" * 64
+    config["subject_files"]["app/analytics/message_analysis/thread.py"] = "0" * 64
     with pytest.raises(ValueError, match="subject_source_mismatch"):
         collect(config)
     assert not Path(config["data"]).exists()
@@ -167,12 +177,11 @@ def assert_matrix_recording(manifest, report):
         assert observation.get("current") is False, phase
         # Only the missing successful observation is expected. Other clocks,
         # canonical equality, cleanup, source counts and backlog must still pass.
-        names = ["operation_started", "activation", "required_cleanup_complete",
-                 "backlog_drained", "operation_finished"]
+        names = ["operation_started", "rows_current", "operation_finished"]
         values = [clocks.get(name) for name in names]
         assert all(q.finite(value) for value in values), phase
         assert values == sorted(values), phase
-        if phase["phase"] not in ("cold", "unchanged_rebuild"):
+        if phase["phase"] not in ("cold", "unchanged_read"):
             committed = clocks.get("durable_canonical_commit")
             assert q.finite(committed) and values[0] <= committed <= values[1], phase
         failed_queries.append(phase["phase"])
@@ -198,8 +207,7 @@ def test_recorded_query_failure_still_fails_matrix_qualification():
     assert q.check_matrix(MANIFEST, "mutation/reference-windows-16g/1000", report)
 
 
-@pytest.mark.parametrize("fault", ["activation", "required_cleanup_complete",
-                                    "backlog_drained", "operation_finished", "unexplained_query"])
+@pytest.mark.parametrize("fault", ["rows_current", "operation_finished", "unexplained_query"])
 def test_query_failure_cannot_hide_a_recording_defect(fault):
     from tests.test_analytics_closure_qualification import MANIFEST, matrix
     report = matrix(1000)
@@ -234,9 +242,9 @@ def test_verified_latency_failure_skips_restart_but_never_passes(tmp_path, monke
     assert not (Path(config["output"]) / "restarted-process").exists()
     phase = report["probes"][0]
     assert phase["independent_rebuild_equal"] and phase["persisted_content_revalidated"]
-    assert phase["cleanup_complete"] and phase["stale_reference_rejected"]
+    assert phase["no_unpermitted_orphans"] and phase["stale_reference_rejected"]
     timing = phase["verification_timings"]
-    assert set(timing["components_seconds"]) == {"resolve_generation", "canonical_reference", "persisted_generation", "compare"}
+    assert set(timing["components_seconds"]) == {"resolve_source", "canonical_reference", "persisted_rows", "compare"}
     assert sum(timing["components_seconds"].values()) <= timing["total_seconds"]
     assert timing["started"] >= phase["clocks"]["operation_finished"]
     assert list((Path(config["output"]) / "events").glob("*-visibility-stop.json"))

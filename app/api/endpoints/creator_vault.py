@@ -172,7 +172,7 @@ async def _finish_deletion(
     operations: ManagedDeletionOperations,
 ) -> ManagedDeletionOperation | None:
     from app.services.derived_deletion import DerivedDeletionService
-    from app.analytics.runtime import reconcile_findings_erasure, request_rebuild_from_worker
+    from app.analytics.runtime import reconcile_findings_erasure, request_report_maintenance
 
     loop = asyncio.get_running_loop()
 
@@ -183,7 +183,7 @@ async def _finish_deletion(
         operations,
         project_committed=project_committed,
         reconcile_findings=reconcile_findings_erasure,
-        request_rebuild=lambda account: request_rebuild_from_worker(account, loop),
+        maintain_reports=lambda account: request_report_maintenance(account, loop=loop),
     )
     operation = (await service.finish(account_id, operation_id)).operation
     if operation is None and operation_id is not None:

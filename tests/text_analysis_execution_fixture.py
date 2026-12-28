@@ -27,6 +27,20 @@ from tests.test_text_analysis_execution_authority import CASES
 from tests.test_text_analysis_identity import make_identity_fixture
 
 
+@contextmanager
+def without_account_read(source):
+    """Observe the real whole-account reader across the service and HTTP worker threads."""
+    from unittest.mock import patch
+
+    owner = type(source)
+    with patch.object(owner, 'account_read_model', autospec=True, side_effect=owner.account_read_model) as read:
+        yield
+        read.assert_not_called()
+        # Positive control on the same seeded store and reader.
+        assert source.account_read_model(ACCOUNT).conversations
+        read.assert_called_once_with(source, ACCOUNT)
+
+
 def make_execution_fixture(path, kind='joint', *, profile_factory=None):
     # Request sessions are read on the wall clock, so the sources are dated from it too.
     now = datetime.now(timezone.utc)

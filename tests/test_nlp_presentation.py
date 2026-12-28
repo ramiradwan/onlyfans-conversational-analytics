@@ -153,7 +153,8 @@ def test_declared_corrupt_catalogue_refuses_publication_without_id_fallback(tmp_
             member.path.write_bytes(b"x" * member.artifact.size_bytes)
         with pytest.raises((ValueError, OSError, PrivateFileSecurityError)):
             value.service.presentation(value.profile)
-        assert value.fixture.stores.database.active_generation(ACCOUNT) is None
+        with value.fixture.stores.projections.database.read() as db:
+            assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
 
 
 def test_authenticated_incomplete_catalogue_refuses_publication(tmp_path):
@@ -161,7 +162,8 @@ def test_authenticated_incomplete_catalogue_refuses_publication(tmp_path):
         value.selected()
         with pytest.raises(ValueError, match="nlp_presentation_membership"):
             value.service.presentation(value.profile)
-        assert value.fixture.stores.database.active_generation(ACCOUNT) is None
+        with value.fixture.stores.projections.database.read() as db:
+            assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
 
 
 def test_v1_without_catalogue_retains_truthful_id_only_without_reading_data(tmp_path):

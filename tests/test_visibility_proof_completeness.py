@@ -22,33 +22,43 @@ def test_every_visibility_probe_requires_complete_safety_evidence(fault):
     elif fault == 'missing':
         del probe['expected']
     elif fault == 'different':
-        probe['actual']['graph_digest'] = 'sha256:' + 'b' * 64
+        probe['actual']['rows_digest'] = 'sha256:' + 'b' * 64
     else:
-        probe['actual']['graph_digest'] = 'sha256:' + 'z' * 64
+        probe['actual']['rows_digest'] = 'sha256:' + 'z' * 64
         probe['expected'] = deepcopy(probe['actual'])
     assert q.check_visibility(MANIFEST, 'visibility/reference-windows-16g/0', data)
 
 
 def test_restarted_reference_is_valid_before_and_rejected_after_mutation(tmp_path):
+    from app.analytics.message_analysis.read import MessageAnalysisUnavailable
     from tools.analytics_qualification_fixture import Workload
-    from app.analytics.errors import CanonicalRevisionChanged
-    from tests.continuous_analytics_fixture import ACCOUNT, make_fixture, cleanup
-    f = make_fixture(tmp_path)
-    work = Workload.__new__(Workload)
-    work.f, work.account, work.last = f, ACCOUNT, None
+
+    initial = Workload(tmp_path, MANIFEST, 10)
     try:
-        f.pipeline.project_account(ACCOUNT)
-        captured = work.capture_current_reference()
-        assert captured['checked_current'] and captured['source_revision'] == 1
-        assert f.stores.projections.read_generation_artifact(ACCOUNT, work.last)
-        with f.repositories.database.transaction() as db:
-            db.execute("UPDATE account_messages SET text='Synthetic change after restart'")
-        with pytest.raises(CanonicalRevisionChanged):
-            f.stores.projections.read_generation_artifact(ACCOUNT, work.last)
-        with pytest.raises(ValueError, match='not_current'):
-            work.capture_current_reference()
-        work.account = 'other-account'
-        with pytest.raises(ValueError, match='missing'):
-            work.capture_current_reference()
+        initial.f.follow()
+        captured = initial.wait_current()
+        baseline = {"source_counts": initial.counts(), "verification": initial.verify()}
+        assert captured["checked_current"] and captured["source_revision"] == baseline["source_counts"]["revision"]
     finally:
-        cleanup(f)
+        initial.close()
+
+    work = Workload(tmp_path, MANIFEST, 10, reopen=True)
+    try:
+        assert work.wait_current()["source_snapshot_digest"] == captured["source_snapshot_digest"]
+        assert work.verify(baseline)["persisted_content_revalidated"]
+        with work.f.repositories.database.transaction() as db:
+            db.execute("UPDATE account_messages SET text='Synthetic change after restart'")
+        with pytest.raises(MessageAnalysisUnavailable, match="behind"):
+            work.pending_rows()
+        with pytest.raises(ValueError, match="prepared_reference_source_changed"):
+            work.verify(baseline)
+        work.f.follow()
+        current = work.wait_current()
+        assert current["source_revision"] > captured["source_revision"]
+        assert current["source_snapshot_digest"] != captured["source_snapshot_digest"]
+        assert work.verify()["independent_rebuild_equal"]
+        work.account = "other-account"
+        with pytest.raises(MessageAnalysisUnavailable, match="absent"):
+            work.pending_rows()
+    finally:
+        work.close()

@@ -1,6 +1,5 @@
 """Check exact identity reuse without treating account revision as content identity."""
 
-from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -44,143 +43,34 @@ def test_unchanged_identity_is_reused_but_not_source_records(fixture):
     "UPDATE account_chats SET is_deleted=1 WHERE chat_id='chat-1'",
     "UPDATE account_heads SET canonical_revision=canonical_revision+1",
 ])
-def test_source_mutations_invalidate_even_without_a_revision_change(fixture, sql):
+def test_source_mutations_change_the_token_in_the_writing_transaction(fixture, sql):
     before = fixture.source.read_identity(ACCOUNT)
     with fixture.repositories.database.transaction() as db:
+        token = fixture.source.observed_token_in(db, ACCOUNT)
         db.execute(sql)
+        assert fixture.source.observed_token_in(db, ACCOUNT).value != token.value
     actual = fixture.source.read_identity(ACCOUNT)
     assert fixture.scan.call_count == 0
     assert actual != before
     assert actual == canonical_identity(fixture.source.account_read_model(ACCOUNT))
 
 
-def test_publication_bookkeeping_does_not_invalidate_source_content(fixture):
-    identity = fixture.source.read_identity(ACCOUNT)
-    fixture.pipeline.open_publication_epoch('synthetic-writer')
-    assert fixture.source.read_identity(ACCOUNT) == identity
-    assert fixture.scan.call_count == 0
-
-
-def test_process_proof_survives_trigger_recheck_without_rescanning(fixture):
+def test_trigger_recheck_does_not_reload_messages(fixture):
     now = [0.0]
     fixture.source._tokens._clock = lambda: now[0]
-    snapshot = fixture.source.analytics_snapshot(ACCOUNT)
-    assert snapshot.identity_proof is not None and fixture.scan.call_count == 0
+    first = fixture.source.read_identity(ACCOUNT)
     now[0] = 61.0
-    assert fixture.source.verify_identity_proof(
-        ACCOUNT, snapshot.identity, snapshot.identity_proof
-    )
-    assert fixture.source.read_identity(ACCOUNT) == snapshot.identity
-    assert fixture.scan.call_count == 0
-
-
-def test_process_proof_detects_committed_source_change_without_rescanning(fixture):
-    snapshot = fixture.source.analytics_snapshot(ACCOUNT)
-    with fixture.repositories.database.transaction() as db:
-        db.execute("UPDATE account_messages SET text='Changed after proof' WHERE message_id='m-1-1'")
-    assert fixture.source.verify_identity_proof(
-        ACCOUNT, snapshot.identity, snapshot.identity_proof
-    ) is False
-    assert fixture.scan.call_count == 0
-    assert fixture.source.read_identity(ACCOUNT) != snapshot.identity
-    assert fixture.scan.call_count == 0
-
-
-def test_forged_process_proof_falls_back_to_normal_identity_path(fixture):
-    now = [0.0]
-    fixture.source._tokens._clock = lambda: now[0]
-    snapshot = fixture.source.analytics_snapshot(ACCOUNT)
-    forged = replace(snapshot.identity_proof, signature='0' * 64)
-    now[0] = 61.0
-    assert fixture.source.verify_identity_proof(ACCOUNT, snapshot.identity, forged) is None
-    assert fixture.source.read_identity(ACCOUNT) == snapshot.identity
-    assert fixture.scan.call_count == 0
-
-
-def test_pipeline_process_proof_survives_trigger_recheck_through_publication(
-    fixture, monkeypatch
-):
-    now = [0.0]
-    fixture.source._tokens._clock = lambda: now[0]
-    fixture.repositories.projection_activation._verified_sources._clock = lambda: now[0]
-    original_build = fixture.pipeline._build
-
-    def delayed_build(*args, **kwargs):
-        artifact = original_build(*args, **kwargs)
-        now[0] = 61.0
-        return artifact
-
-    monkeypatch.setattr(fixture.pipeline, '_build', delayed_build)
-    candidate = fixture.pipeline.build_candidate(ACCOUNT)
-    assert fixture.scan.call_count == 0
-
-    now[0] = 122.0
-    result = fixture.pipeline.publish_candidate(candidate)
-    assert result.changed
-    assert fixture.scan.call_count == 0
-
-
-def test_pipeline_process_proof_detects_change_before_publication(fixture):
-    candidate = fixture.pipeline.build_candidate(ACCOUNT)
-    assert fixture.scan.call_count == 0
-    with fixture.repositories.database.transaction() as db:
-        db.execute("UPDATE account_messages SET text='Changed after build' WHERE message_id='m-1-1'")
-    from app.analytics.errors import CanonicalRevisionChanged
-    with pytest.raises(CanonicalRevisionChanged):
-        fixture.pipeline.publish_candidate(candidate)
-    assert fixture.scan.call_count == 0
-
-
-def test_pipeline_proof_survives_trigger_recheck_during_build(
-    fixture, monkeypatch
-):
-    now = [0.0]
-    fixture.source._tokens._clock = lambda: now[0]
-    original = fixture.pipeline._build
-
-    def delayed(*args, **kwargs):
-        artifact = original(*args, **kwargs)
-        now[0] = 61.0
-        return artifact
-
-    monkeypatch.setattr(fixture.pipeline, '_build', delayed)
-    result = fixture.pipeline.project_account(ACCOUNT)
-    assert result.changed
-    assert fixture.scan.call_count == 0
-
-
-def test_pipeline_proof_retries_when_source_token_changes_during_build(
-    fixture, monkeypatch
-):
-    original = fixture.pipeline._build
-    changed = [False]
-
-    def mutate(*args, **kwargs):
-        artifact = original(*args, **kwargs)
-        if not changed[0]:
-            changed[0] = True
-            with fixture.repositories.database.transaction() as db:
-                db.execute(
-                    "UPDATE account_messages SET text='Changed during build' "
-                    "WHERE message_id='m-1-1'"
-                )
-        return artifact
-
-    monkeypatch.setattr(fixture.pipeline, '_build', mutate)
-    result = fixture.pipeline.project_account(ACCOUNT)
-    assert result.changed and changed[0]
-    assert fixture.scan.call_count == 0
-    assert result.artifact.projection.canonical_content_digest == (
-        canonical_identity(fixture.source.account_read_model(ACCOUNT)).content_digest
-    )
+    assert fixture.source.read_identity(ACCOUNT) == first
+    fixture.scan.assert_not_called()
 
 
 @pytest.mark.parametrize('kind,target', [('message','m-1-1'), ('conversation','chat-1'), ('participant','synthetic-fan'), ('all',None)])
 def test_creator_deletion_invalidates_identity(fixture, kind, target):
-    fixture.source.read_identity(ACCOUNT)
+    before = fixture.source.read_identity(ACCOUNT)
     retention = CreatorVaultRetention(fixture.repositories.database, clock=lambda: NOW)
     method = getattr(retention, 'delete_' + kind)
     method(ACCOUNT, target) if target else method(ACCOUNT)
+    assert fixture.source.read_identity(ACCOUNT) != before
     assert fixture.source.read_identity(ACCOUNT) == canonical_identity(fixture.source.account_read_model(ACCOUNT))
     assert fixture.scan.call_count == 0
 
@@ -203,32 +93,35 @@ def test_missing_tracking_trigger_disables_reuse(fixture):
     with fixture.repositories.database.transaction() as db:
         db.execute('DROP TRIGGER analytics_source_token_account_messages_update')
         db.execute("UPDATE account_messages SET text='Changed without trigger'")
-    from app.analytics.errors import CanonicalRevisionChanged, ProjectionUnavailable
-    from app.analytics.query_identity import canonical_question_identity
-    from app.analytics.query_execution import QuestionBudget, QuestionLimits
-
+    from app.analytics.errors import ProjectionUnavailable
     assert fixture.source.read_identity(ACCOUNT) is None
     with pytest.raises(ProjectionUnavailable):
         fixture.source.account_read_model(ACCOUNT)
-    with fixture.repositories.database.read() as db, pytest.raises(CanonicalRevisionChanged):
-        canonical_question_identity(db, ACCOUNT, 1, QuestionBudget(QuestionLimits()))
+    with fixture.repositories.database.read_snapshot() as db:
+        assert fixture.source.observed_token_in(db, ACCOUNT) is None
     fixture.scan.assert_not_called()
 
 
-def test_change_during_question_verification_is_rejected(fixture, monkeypatch):
+@pytest.mark.parametrize("during", ["read", "between"])
+def test_processing_scope_rejects_changes_to_the_source(fixture, during):
     from app.analytics.errors import ProjectionUnavailable
     from app.analytics.query_execution import QuestionBudget, QuestionLimits
-    fixture.source.read_identity(ACCOUNT)
-    original = fixture.source._tokens.token
-    def changed(connection, account):
-        result = original(connection, account)
+
+    def change():
         with fixture.repositories.database.transaction() as db:
             db.execute("UPDATE account_messages SET text='Concurrent edit' WHERE message_id='m-1-1'")
-        return result
-    monkeypatch.setattr(fixture.source._tokens, 'token', changed)
+
+    budget = QuestionBudget(QuestionLimits())
     with pytest.raises(ProjectionUnavailable):
-        with fixture.source.open_question_scope(ACCOUNT, QuestionBudget(QuestionLimits())):
-            pytest.fail('a changed source reached execution')
+        with fixture.source.open_processing_scope(ACCOUNT, budget) as scope:
+            with scope.read():
+                if during == "read":
+                    change()
+            if during == "between":
+                change()
+            else:
+                pytest.fail("a stale read reached processing")
+    assert fixture.repositories.database.open_connection_count(fixture.repositories.database.path) == 0
 
 
 def test_same_account_recreation_gets_a_new_token(fixture):

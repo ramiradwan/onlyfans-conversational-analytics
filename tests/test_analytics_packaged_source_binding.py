@@ -100,7 +100,7 @@ def test_preflight_binds_the_packaged_manifest_bytes(candidate, bom):
     assert result["runtime_source"]["manifest_sha256"] == result["runtime_files"]["release-manifest.json"]
 
 
-@pytest.mark.parametrize("fault", ["older_archive", "missing_observation", "changed_observation"])
+@pytest.mark.parametrize("fault", ["older_archive", "missing_observation", "changed_observation", "fixture_clock"])
 def test_evidence_verifier_rechecks_the_archived_source(candidate, tmp_path, fault):
     raw = json.dumps(release_manifest(source_commit="b" * 40 if fault == "older_archive" else REVISION)).encode()
     inputs, source = candidate(raw)
@@ -109,7 +109,12 @@ def test_evidence_verifier_rechecks_the_archived_source(candidate, tmp_path, fau
     observed = {"hardware": {}}
     if fault != "missing_observation":
         observed["runtime_source"] = {"source_revision": REVISION, "manifest_sha256": "0" * 64}
-    config = {"manifest": MANIFEST, "subject": source, "observed": observed}
+    context["created"] = {"utc": "2026-12-27T12:00:00+00:00"}
+    config = {"manifest": MANIFEST, "subject": source, "observed": observed,
+              "evaluation_clock": context["created"]["utc"]}
+    if fault == "fixture_clock":
+        observed["runtime_source"] = packaged.runtime_source(inputs["artifacts"]["runtime"]["path"], REVISION)
+        config["evaluation_clock"] = "2026-12-28T12:00:00+00:00"
     documents = {"worker-input.json": config, "payload.json": payload,
         "hardware.json": {}, "artifact-check.json": {}, "process.json": {},
         "network-isolation-before.json": {}, "network-isolation-after.json": {}}
@@ -120,4 +125,5 @@ def test_evidence_verifier_rechecks_the_archived_source(candidate, tmp_path, fau
         references.append({"name": name, "path": name})
     result = {"payload": payload, "process_instance": "synthetic", "attachments": references}
     assert packaged.check_evidence(attempt, result, MANIFEST, context) == [
-        "packaged_source_binding_invalid" if fault == "older_archive" else "packaged_source_binding_mismatch"]
+        {"older_archive": "packaged_source_binding_invalid", "fixture_clock": "packaged_fixture_clock_mismatch"}
+        .get(fault, "packaged_source_binding_mismatch")]

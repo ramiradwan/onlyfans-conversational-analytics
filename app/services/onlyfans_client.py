@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from app.analytics.pipeline import CanonicalReadModelSource
+from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.models.core import ChatThread, Message, UserRef
 
 
 class OnlyFansClient:
     """Expose legacy chat models without maintaining a second data cache."""
 
-    def __init__(self, repository: CanonicalReadModelSource) -> None:
+    def __init__(self, repository: HistoryAnalyticsSource) -> None:
         self.repository = repository
 
     async def get_chats(

@@ -177,8 +177,6 @@ async function command(request) {
     const status = await readExtensionStatus();
     return { mode: status?.consent?.mode, pending_entries: status?.delivery?.pending_entries };
   }
-  if (action === 'rebuild') return bridge.evaluate(csrfRequest,
-    { route: '/api/v1/insights/rebuild', body: {} });
   if (action === 'ui') {
     await bridge.getByRole('tab', { name: 'Conversation questions', exact: true }).click();
     const end = new Date(input.evaluation_clock);

@@ -13,7 +13,9 @@ from typing import Any
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.enrichment import EnrichmentStage
+from app.analytics.graph_export import base_revision, configuration_digest, export_account
+from app.analytics.historical_derivation import historical_retention_cutoff, projection_boundary
 from app.canonical.read_models import AccountReadModel
 from tests.state_models.analytics_oracle import (
     AnalyticsOracleMismatch,
@@ -48,24 +50,6 @@ for profile, examples in (
         suppress_health_check=[HealthCheck.too_slow],
     )
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "analytics_determinism_dev"))
-
-
-class StaticCanonicalSource:
-    """Fresh-source stand-in that exposes one immutable canonical snapshot."""
-
-    def __init__(self, creator_account_id: str, account: AccountReadModel) -> None:
-        self.creator_account_id = creator_account_id
-        self._account = deepcopy(account)
-
-    def account_exists(self, creator_account_id: str) -> bool:
-        return creator_account_id == self.creator_account_id
-
-    def account_read_model(self, creator_account_id: str) -> AccountReadModel:
-        assert creator_account_id == self.creator_account_id
-        return deepcopy(self._account)
-
-    def account_revisions(self) -> list[tuple[str, int]]:
-        return [(self.creator_account_id, self._account.view_revision)]
 
 
 @st.composite
@@ -110,28 +94,25 @@ def canonical_accounts(draw: st.DrawFn) -> AccountReadModel:
 
 
 def _fresh_builds(account: AccountReadModel, *, seed: int | None = 0):
-    first_pipeline = AnalyticsPipeline(
-        StaticCanonicalSource(CREATOR_ID, account), clock=lambda: EVALUATION_CLOCK
-    )
-    second_pipeline = AnalyticsPipeline(
-        StaticCanonicalSource(CREATOR_ID, account), clock=lambda: EVALUATION_CLOCK
-    )
+    cutoff = historical_retention_cutoff(projection_boundary(EVALUATION_CLOCK))
+    enrichment = EnrichmentStage()
+    revision = base_revision(enrichment.revision)
     context = context_for(
         CREATOR_ID,
         account,
-        pipeline_revision=first_pipeline.pipeline_revision,
-        pipeline_config_digest=first_pipeline.pipeline_config_digest,
+        pipeline_revision=f"{revision}+cut.{cutoff.date().isoformat()}",
+        pipeline_config_digest=configuration_digest(revision, enrichment.config_digest),
         analyzer_provenance=tuple(
             sorted(
                 (item.analyzer_name, item.revision, item.config_digest)
-                for item in first_pipeline.enrichment.provenance([])
+                for item in enrichment.provenance([])
             )
         ),
         evaluation_clock=EVALUATION_CLOCK,
         deterministic_seed=seed,
     )
-    first = first_pipeline.rebuild_account(CREATOR_ID).artifact
-    second = second_pipeline.rebuild_account(CREATOR_ID).artifact
+    first = export_account(CREATOR_ID, deepcopy(account), cutoff=cutoff)
+    second = export_account(CREATOR_ID, deepcopy(account), cutoff=cutoff)
     return first, second, context
 
 

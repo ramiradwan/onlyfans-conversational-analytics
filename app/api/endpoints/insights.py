@@ -1,4 +1,4 @@
-"""Session-bound HTTP access to active canonical analytics projections."""
+"""Session-bound HTTP access to conversation analysis."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from fastapi.responses import JSONResponse
 
 from app.analytics.evidence_contracts import EvidenceContextRequest, ResolvedEvidence, ResolvedEvidenceContext
 from app.analytics.query_contracts import QuestionEvidence, QuestionPlan, QuestionResult
@@ -25,7 +24,6 @@ from app.api.dependencies import (
     account_bound_to_session,
     get_analytics_account_session,
     get_scoped_analytics_session,
-    require_analytics_account,
 )
 from app.security.runtime_policy import RuntimePolicy
 from app.models.insights import (
@@ -110,18 +108,6 @@ def _request_context(
     return account_id, _timestamp(start_date), _timestamp(end_date)
 
 
-def _summary_session(policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
-    # Use the same runtime for the deletion check and the read. A follower can still be
-    # cleaning up old rows when the active reader uses generations.
-    try:
-        runtime = insights_service.analytics_runtime()
-    except AnalyticsError as error:
-        raise _analytics_http_error(error) from error
-    if runtime.pipeline.message_analysis is None:
-        require_analytics_account(account_bound_to_session(policy, None))
-    return policy, runtime
-
-
 @router.get(
     "/full",
     response_model=AnalyticsUpdate,
@@ -132,14 +118,13 @@ async def get_full_analytics(
     start_date: str | None = Query(None),
     end_date: str | None = Query(None),
     creator_account_id: str | None = Query(None),
-    session=Depends(_summary_session, scope="function"),
+    policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function"),
 ) -> AnalyticsUpdate:
-    policy, runtime = session
     try:
         account_id, start, end = _request_context(
             policy, creator_account_id, start_date, end_date
         )
-        return await insights_service.build_analytics_update(account_id, start, end, runtime)
+        return await insights_service.build_analytics_update(account_id, start, end)
     except AnalyticsError as error:
         raise _analytics_http_error(error) from error
 
@@ -475,29 +460,6 @@ async def answer_question(request: Request, response: Response,
         verify_csrf_token(policy, request.headers.get("x-csrf-token"))
         _question_parameters(request)
         return await insights_service.answer_question(policy, await _question_body(request))
-    except (AnalyticsError, HTTPException) as error:
-        raise _question_failure(error) from None
-
-
-@router.post("/rebuild", status_code=202, operation_id="rebuildAnalytics",
-             responses=PROTECTED_ERROR_RESPONSES)
-async def rebuild_projection(request: Request, response: Response,
-                             policy: RuntimePolicy = Depends(get_analytics_account_session, scope="function")):
-    from app.api.security import require_creator
-    from app.security.runtime_policy import RuntimeAuthorizationDenied
-
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        require_creator(policy)
-        verify_same_origin(request)
-        verify_csrf_token(policy, request.headers.get("x-csrf-token"))
-        if request.query_params or await _question_body(request) != {}:
-            raise HTTPException(422, detail="The rebuild request must be empty.")
-        await insights_service.rebuild_projection(policy)
-        return {"availability": "building"}
-    except RuntimeAuthorizationDenied:
-        raise HTTPException(403, detail="Analysis is not available for this session.",
-                            headers={"Cache-Control": "no-store"}) from None
     except (AnalyticsError, HTTPException) as error:
         raise _question_failure(error) from None
 

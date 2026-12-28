@@ -17,7 +17,7 @@ from app.nlp.profiles import canonical_bytes
 from app.persistence.auth import RevocationKey, RevocationScopeType
 from app.security.runtime_policy import RuntimeAuthorizationDenied
 from tests.continuous_analytics_fixture import ACCOUNT
-from tests.text_analysis_execution_fixture import make_execution_fixture, close_execution_fixture, command
+from tests.text_analysis_execution_fixture import make_execution_fixture, close_execution_fixture, command, without_account_read
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat]
 
@@ -38,9 +38,9 @@ def test_new_enrollment_freezes_server_recipe_and_background_lineage(tmp_path, k
     x = make_execution_fixture(tmp_path, kind)
     try:
         before = x.environment.engine.prepares
-        result = x.service.command(x.http_policy(), command(x))
+        with without_account_read(x.source):
+            result = x.service.command(x.http_policy(), command(x))
         assert x.environment.engine.prepares == before
-        assert x.source.full_reads == 0
         with x.repository.database.read() as db:
             assert db.execute('SELECT count(*) FROM knowledge_jobs').fetchone()[0] == 0
             capsule = x.enrollments.read_capsule_in(db, result.current.enrollment_id,
@@ -114,11 +114,12 @@ def test_restart_can_enroll_cached_profile_without_reusing_warmup(execution):
     try:
         restarted.start()
         assert not restarted.ready(x.profile) and not restarted.available
-        before = (x.environment.engine.prepares, list(x.environment.requests), x.source.full_reads)
-        enabled = service.command(x.http_policy(), command(x))
+        before = (x.environment.engine.prepares, list(x.environment.requests))
+        with without_account_read(x.source):
+            enabled = service.command(x.http_policy(), command(x))
         assert enabled.current.state == 'enabled'
         assert not restarted.ready(x.profile) and not restarted.available
-        assert before == (x.environment.engine.prepares, x.environment.requests, x.source.full_reads)
+        assert before == (x.environment.engine.prepares, x.environment.requests)
         assert service.current_locators()[0].enrollment_id == enabled.current.enrollment_id
     finally:
         assert restarted.close()

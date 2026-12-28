@@ -1,16 +1,13 @@
-"""Verify the tracking schema and bind a publication to its source token."""
+"""Track account changes and verify removal boundaries for saved results."""
 
 from dataclasses import dataclass
 import hashlib
-import hmac
 import json
 import re
-import secrets
 from threading import RLock
 import time
 
-from app.analytics.identity import CanonicalIdentity, token_identity
-from app.analytics.opaque_refs import account_ref
+from app.analytics.identity import token_identity
 
 TOKEN_SCHEMA_DIGEST = '98dbe712bc3c6e4858d17166358b8162dbd4d9bdebf572430842d9c5d7ab0cab'
 TRIGGER_CHECK_SECONDS = 60.0
@@ -25,67 +22,6 @@ class SourceToken:
     @property
     def identity(self):
         return token_identity(self.revision, self.value)
-
-
-@dataclass(frozen=True, slots=True)
-class SourceIdentityProof:
-    """Authenticate an independently observed source snapshot and its safety cut."""
-
-    account_ref: str
-    token: SourceToken
-    identity: CanonicalIdentity
-    signature: str
-    cut: tuple | None = None
-
-
-_PROOF_SECRET = secrets.token_bytes(32)
-
-
-def _graph_build_evidence(source: str, projection_digest: str) -> tuple[str, str]:
-    """Bind the full graph's verified content to its source for this process."""
-    payload = json.dumps([source, projection_digest], separators=(",", ":")).encode()
-    return source, hmac.new(_PROOF_SECRET, b"graph-build\0" + payload, hashlib.sha256).hexdigest()
-
-
-def _proof_payload(account: str, token: SourceToken, identity: CanonicalIdentity, cut=None) -> bytes:
-    return json.dumps(
-        [account, token.schema, token.value, token.revision,
-         identity.revision, identity.content_digest, cut],
-        ensure_ascii=True, separators=(",", ":"),
-    ).encode("utf-8")
-
-
-def source_identity_proof(
-    account_id: str, token: SourceToken | None, identity: CanonicalIdentity, *, cut=None
-) -> SourceIdentityProof | None:
-    if token is None or token.identity != identity:
-        return None
-    account = account_ref(account_id)
-    signature = hmac.new(
-        _PROOF_SECRET, _proof_payload(account, token, identity, cut), hashlib.sha256
-    ).hexdigest()
-    return SourceIdentityProof(account, token, identity, signature, cut)
-
-
-def verify_source_identity_proof(
-    account_id: str,
-    identity: CanonicalIdentity,
-    proof: object,
-    current_token: SourceToken | None,
-) -> bool | None:
-    """Return None when the proof cannot establish the source identity."""
-
-    if not isinstance(proof, SourceIdentityProof) or current_token is None:
-        return None
-    account = account_ref(account_id)
-    if proof.account_ref != account or proof.identity != identity:
-        return None
-    expected = hmac.new(
-        _PROOF_SECRET, _proof_payload(account, proof.token, identity, proof.cut), hashlib.sha256
-    ).hexdigest()
-    if not hmac.compare_digest(proof.signature, expected):
-        return None
-    return current_token == proof.token
 
 
 class SourceTokens:
@@ -143,15 +79,6 @@ def _publication_state(db, account, *, check_head):
     if row is None or row[7] == 0 or row[3] not in (None, row[1]):
         return None
     return tuple(row)
-
-
-def allows_publication(db, account, identity, proof, current):
-    """Only a signed build snapshot can survive an intervening append."""
-    return (isinstance(proof, SourceIdentityProof) and proof.cut is not None
-            and current is not None and current.revision > identity.revision
-            and current.schema == proof.token.schema
-            and verify_source_identity_proof(account, identity, proof, proof.token) is True
-            and publication_cut(db, account) == proof.cut)
 
 
 def check_published_cut(db, account, revision, cut, *, conversation=None, budget=None, membership=None,

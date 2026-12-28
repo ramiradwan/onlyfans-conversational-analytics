@@ -47,19 +47,11 @@ def projection_chunks(
         if name in _ARRAY_FIELDS:
             yield "["
             values = getattr(projection, name)
-            raw_records = getattr(values, "iter_canonical_records", None)
-            if name == "message_enrichments" and callable(raw_records):
-                for ordinal, raw in enumerate(raw_records(check=check)):
-                    check()
-                    if ordinal:
-                        yield ","
-                    yield raw
-            else:
-                for ordinal, item in enumerate(values):
-                    check()
-                    if ordinal:
-                        yield ","
-                    yield encode(item.model_dump(mode="json"))
+            for ordinal, item in enumerate(values):
+                check()
+                if ordinal:
+                    yield ","
+                yield encode(item.model_dump(mode="json"))
             yield "]"
         else:
             yield encode(header[name])
@@ -76,10 +68,6 @@ def projection_document(projection: AnalyticsProjection, *, check=lambda: None) 
 
 def enrichment_digest_components(values, *, check=lambda: None):
     """Return ordered conversation message digests without retaining full arrays."""
-
-    components = getattr(values, "digest_components", None)
-    if callable(components):
-        return tuple(components())
 
     order = []
     groups = {}
@@ -162,20 +150,3 @@ def projection_digest(projection: AnalyticsProjection, *, check=lambda: None) ->
     ):
         digest.update(chunk.encode("utf-8"))
     return "sha256:" + digest.hexdigest()
-
-
-def projection_storage_document(
-    projection: AnalyticsProjection,
-    *,
-    compact_enrichments: bool = False,
-    check=lambda: None,
-) -> str:
-    """Store a compact v3 document when schema-17 units cover every message."""
-
-    if (
-        ENRICHMENT_UNIT_PIPELINE_REVISION in projection.pipeline_revision
-        and compact_enrichments
-    ):
-        compact = projection.model_copy(update={"message_enrichments": []})
-        return projection_document(compact, check=check)
-    return projection_document(projection, check=check)

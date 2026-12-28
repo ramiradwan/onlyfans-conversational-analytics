@@ -173,7 +173,7 @@ def test_direction_conversation_and_exact_date_window_select_original_support(re
 def test_expected_unavailability_retains_canonical_findings_and_cannot_replace_a_pin(ready, monkeypatch):
     original = ready.resources.findings(ready.policy, ready.request)
     current = ready.resources.findings(ready.policy, plan(ready))
-    with ready.fixture.stores.database.transaction() as db:
+    with ready.fixture.stores.projections.database.transaction() as db:
         row = dict(db.execute('SELECT * FROM nlp_report_findings WHERE literal_key IS NOT NULL LIMIT 1').fetchone())
         db.execute('DELETE FROM nlp_report_findings WHERE account_ref=? AND message_id=? AND span_start=? '
                    'AND span_end=? AND category_id=?',

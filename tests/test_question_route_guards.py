@@ -25,4 +25,3 @@ def test_question_route_rejects_bad_csrf_before_parameters_or_storage(ready, mon
                                     json={'unexpected': 'synthetic'})
     assert response.status_code == 403
     assert response.headers['cache-control'] == 'no-store'
-    ready.scheduler.request_recovery.assert_not_called()

@@ -17,16 +17,14 @@ import pytest
 from app.analytics import runtime as analytics_runtime
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.evidence import EvidenceUnavailable
-from app.analytics.graph_analysis_versions import remove_left_versions
 from app.analytics.message_analysis import follow, thread as thread_module
 from app.analytics.message_analysis.read import NEVER, MessageAnalysisUnavailable
 from app.analytics.message_analysis.position import RESULT_RETENTION
 from app.analytics.message_analysis.rows import DAY_US, MILLION, microseconds, moment
-from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
+from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.query_cursor import StaleQuestionCursor
 from app.analytics.query_execution import QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits
 from app.analytics.query_runtime import PricingNotQualified, QuestionResources
-from app.analytics.pipeline import AnalyticsPipeline
 from app.api import activation
 from app.api.dependencies import get_authenticated_account_session
 from app.api.endpoints import insights
@@ -34,7 +32,6 @@ from app.api.security import csrf_token
 from app.models.insights import AnalyticsUpdate
 from app.persistence import database as database_module
 from app.protocol.payloads import PublicationHeads
-from app.security import analysis_authorization
 from app.services import insights_service
 from tests.analytics_coverage_fixture import seed_coverage
 from tests.message_analysis_fixture import (
@@ -45,10 +42,6 @@ from tests.test_message_analysis import UNLUCKY, change_rows, follower, reason, 
 from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
-
-VERSIONS = "messages", "metrics", "relationships", "ranks", "minutes"
-RETIREMENT_STEPS = ("lookup", "mentions", *VERSIONS)
-
 
 @pytest.fixture(scope="module")
 def template(tmp_path_factory):
@@ -62,11 +55,7 @@ def template(tmp_path_factory):
 
 
 @pytest.fixture
-def world(template, tmp_path, request, monkeypatch):
-    if getattr(request, "param", None) == "durable":
-        # Publication leases require the app's normal FULL synchronous mode.
-        from tests import message_analysis_fixture
-        monkeypatch.setattr(message_analysis_fixture, "without_flushing", lambda _: None)
+def world(template, tmp_path):
     return template.copy(tmp_path / "world")
 
 
@@ -252,9 +241,9 @@ def client(world, runtime, monkeypatch):  # noqa: F811
         yield client
 
 
-def composed(runtime, enabled):  # noqa: F811
-    configured = runtime(enabled)
-    configured.pipeline.projections.ensure_ready()
+def composed(runtime):  # noqa: F811
+    configured = runtime()
+    configured.rows.projections.ensure_ready()
     return configured
 
 
@@ -264,7 +253,7 @@ def full(client, **period):
 
 
 def test_the_routes_answer_from_the_rows_and_wait_for_the_newest_change(world, runtime, client, monkeypatch):  # noqa: F811
-    first, rows, refused = world.accounts[0], composed(runtime, True).message_analysis, []
+    first, rows, refused = world.accounts[0], composed(runtime).rows, []
     read = rows._read
 
     def follow_after_a_refusal(*args):
@@ -309,7 +298,7 @@ def test_the_routes_answer_from_the_rows_and_wait_for_the_newest_change(world, r
 def test_what_a_refusal_tells(world, runtime, client, monkeypatch):  # noqa: F811
     """Which days have messages, also before any is counted, and whether the answer is on its way."""
     monkeypatch.setattr(thread_module, "READ_SECONDS", 0)
-    first, configured = world.accounts[0], composed(runtime, True)
+    first, configured = world.accounts[0], composed(runtime)
     with world.messages.read() as db:
         sent = [datetime.fromisoformat(row[0]) for row in db.execute(
             "SELECT sent_at FROM account_messages WHERE creator_account_id='first' AND is_deleted=0")]
@@ -334,14 +323,14 @@ def test_what_a_refusal_tells(world, runtime, client, monkeypatch):  # noqa: F81
 
     # A row that may no longer be shown hasn't left yet.
     with monkeypatch.context() as later:
-        later.setattr(configured.message_analysis, "_clock", lambda: world.now + timedelta(days=30))
+        later.setattr(configured.rows, "_clock", lambda: world.now + timedelta(days=30))
         status, answer = full(client)
     assert told(status, answer)[0] == "unavailable" and answer["detail"]["code"] == "analytics_projection_unavailable"
 
     # A new version of the analyzers counts every message again, and nothing older is shown.
     change_rows(world, "UPDATE message_analysis_analyzers SET config_digest='sha256:" + "1" * 64 + "'")
     assert told(*full(client, start_date=world.now - timedelta(days=1)))[0] == "building"
-    monkeypatch.setattr(configured.message_analysis, "_admitted", lambda account: False)
+    monkeypatch.setattr(configured.rows, "_admitted", lambda account: False)
     status, answer = full(client)
     assert told(status, answer) == ("error", days()) and answer["detail"]["code"] == "analytics_projection_not_admitted"
     with world.messages.transaction() as db:
@@ -349,218 +338,8 @@ def test_what_a_refusal_tells(world, runtime, client, monkeypatch):  # noqa: F81
     assert full(client)[0] == 404
 
 
-@pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
-def test_no_way_in_builds_a_generation_while_the_rows_answer(world, runtime, monkeypatch, enabled):  # noqa: F811
-    """Nor does one look for a generation to build. With the setting off each of these ways builds one."""
-    first, built, build = world.accounts[0], [], AnalyticsPipeline._build
-    monkeypatch.setattr(AnalyticsPipeline, "_build", lambda self, *args, **options: built.append(args[0]) or build(self, *args, **options))
-    for name in ("creator_rebuild_policy", "require_stored_analysis_run"):
-        monkeypatch.setattr(analysis_authorization, name, lambda *_: None)
-    configured = runtime(enabled)
-    scheduler, source = configured.scheduler, configured.source
-    if enabled:
-        monkeypatch.setattr(scheduler, "_projection_is_current", lambda *args: built.append(args))
-    monkeypatch.setattr(insights_service, "analytics_runtime", lambda *_: configured)
-
-    async def rebuild():
-        with pytest.raises(insights_service.ProjectionUnavailable) if enabled else nullcontext():
-            await insights_service.rebuild_projection(policy("first"))
-
-    async def read():
-        assert await asyncio.to_thread(configured.message_analysis.follows, "first", 1, TEST_WAIT_SECONDS)
-        result = await insights_service.answer_question(policy("first"), dict(
-            question="no_later_creator_reply.v1", timezone="UTC", start=(world.now - timedelta(days=1)).isoformat(),
-            end=world.now.isoformat(), cutoff=world.now.isoformat()))
-        assert result.question.snapshot.source_revision == source.account_revision("first")
-        await insights_service.build_analytics_update("first", None, None)
-        await asyncio.to_thread(insights_service.saved_metrics, "first")
-
-    async def run():
-        loop = asyncio.get_running_loop()
-        await analytics_runtime.start_default_analytics_runtime(defer_rebuild=True)
-        ways = dict(
-            start=lambda: asyncio.sleep(0),
-            regular_check=scheduler.reconcile_once,
-            commit=lambda: analytics_runtime.request_projection_rebuild("first", source=source),
-            worker=lambda: asyncio.to_thread(analytics_runtime.request_rebuild_from_worker, "first", loop),
-            recovery=lambda: scheduler.request_recovery("first", source.account_revision("first")),
-            schedule=lambda: scheduler.schedule("first", source.account_revision("first"), retry_failed=True, force=True),
-            creator=rebuild, **dict(reads=read) if enabled else {})
-        try:
-            for name, way in ways.items():
-                await way()
-                if not enabled:
-                    await asyncio.to_thread(wait_until, lambda: built)
-                if not enabled or name == "start":
-                    await asyncio.to_thread(wait_until, lambda: scheduler.startup_readiness("first") == "ready")
-                assert bool(built) is not enabled and scheduler.startup_readiness("first") == "ready", name
-                built.clear()
-                world.add_message(first, world.pick(first)["chat_id"], world.now)
-        finally:
-            assert await analytics_runtime.shutdown_default_analytics_runtime(timeout=TEST_WAIT_SECONDS)
-
-    asyncio.run(run())
-    assert not built
-    assert bool(value(world, "SELECT count(*) FROM projection_generations")) is not enabled
-
-
-def left(world) -> int:
-    with world.rows.read() as db:
-        return sum(db.execute(f"SELECT count(*) FROM analysis_{table}").fetchone()[0] for table in RETIREMENT_STEPS)
-
-
-def version_schema(world):
-    with world.rows.read() as db:
-        return sorted(tuple(row) for row in db.execute("SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL"))
-
-
-def leave_versions(world, runtime):
-    # At least one conversation also has separately stored minute buckets.
-    world.fill(world.accounts[0], 65, 1, days=1)
-    world.follow()
-    for account in world.accounts:
-        composed(runtime, False).pipeline.project_account(account.name)
-    analytics_runtime.reset_analytics_runtimes()
-    composed(runtime, True)
-    analytics_runtime.reset_analytics_runtimes()
-
-
-def test_version_cleanup_releases_a_whole_family_and_resumes_after_shutdown(world, runtime, monkeypatch):  # noqa: F811
-    leave_versions(world, runtime)
-    tables, before = version_schema(world), left(world)
-    epoch = "SELECT value FROM generation_content_epoch WHERE singleton=1"
-    start = value(world, epoch)
-    stopped = Event()
-
-    class StopAfterDrop(database_module._TrackedConnection):
-        def execute(self, sql, parameters=(), /):
-            result = super().execute(sql, parameters)
-            if sql.startswith("DROP TABLE"):
-                stopped.set()
-            return result
-
-    with monkeypatch.context() as fault:
-        fault.setattr(database_module, "_TrackedConnection", StopAfterDrop)
-        with pytest.raises(InterruptedError):
-            remove_left_versions(world.rows.ending_with(stopped), stopped=stopped)
-    assert left(world) == before and version_schema(world) == tables and value(world, epoch) == start
-
-    # A new worker finds the next family from the database, without a separate progress record.
-    for index, family in enumerate(RETIREMENT_STEPS, 1):
-        assert value(world, f"SELECT count(*) FROM analysis_{family}")
-        assert remove_left_versions(world.rows)
-        assert not value(world, f"SELECT count(*) FROM analysis_{family}")
-        assert version_schema(world) == tables and value(world, epoch) == start + index
-        with world.rows.read() as db:
-            assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    assert not remove_left_versions(world.rows)
-    # A worker with nothing to retire must succeed while a different writer holds the file.
-    with world.rows.transaction():
-        assert not remove_left_versions(world.rows.ending_with(Event(), busy_timeout_ms=0))
-    for table in ("lookup", "mentions", "concepts"):
-        assert not value(world, f"SELECT count(*) FROM analysis_{table}")
-    check_equal(world)
-
-
-def test_version_cleanup_keeps_new_dependencies_and_untouched_rules(world, runtime):  # noqa: F811
-    leave_versions(world, runtime)
-    before = left(world)
-    with world.rows.transaction() as db:
-        db.execute("""CREATE TABLE dependent(fact INTEGER REFERENCES analysis_messages(row_id) ON DELETE CASCADE)""")
-        db.execute("INSERT INTO dependent SELECT row_id FROM analysis_messages LIMIT 1")
-    with pytest.raises(ValueError, match="analysis_versions_referenced"):
-        remove_left_versions(world.rows)
-    assert left(world) == before and value(world, "SELECT count(*) FROM dependent") == 1
-    with world.rows.transaction() as db:
-        db.execute("DROP TABLE dependent")
-        db.execute("CREATE TRIGGER new_rule AFTER DELETE ON analysis_lookup BEGIN SELECT 1; END")
-    with pytest.raises(ValueError, match="analysis_version_schema_changed"):
-        remove_left_versions(world.rows)
-    assert left(world) == before
-
-
-# Switch back after each change in message dependencies, and after the last family.
-@pytest.mark.parametrize("families", [1, 2, 3, len(RETIREMENT_STEPS)])
-def test_switch_back_between_version_families(world, runtime, families):  # noqa: F811
-    from app.analytics.graph_analysis_facts import binary
-    from app.analytics.opaque_refs import message_ref
-
-    leave_versions(world, runtime)
-    first, second = world.accounts
-    # Delete a recent message that actually contributed to the retired generation.
-    with world.messages.read() as db:
-        message, chat = db.execute("""SELECT message_id,chat_id FROM account_messages
-            WHERE creator_account_id=? AND is_deleted=0 ORDER BY sent_at DESC LIMIT 1""", (first.name,)).fetchone()
-    removed = binary(message_ref(first.name, chat, message))
-    assert value(world, """SELECT count(*) FROM analysis_messages
-        WHERE creator_account_id=? AND message_ref=? AND valid_to IS NULL""", account_ref(first.name), removed) == 1
-    for _ in range(families):
-        assert remove_left_versions(world.rows)
-    world.retention.delete_message(first.name, message)
-    off = composed(runtime, False)
-    for account in (first, second):
-        off.pipeline.project_account(account.name)
-        assert not remove_left_versions(world.rows)
-        assert not [table for table in VERSIONS if value(world, f"""SELECT count(*) FROM analysis_{table} v
-            JOIN analysis_publications p USING (creator_account_id) WHERE v.valid_from<p.seq""")]
-        projection, _ = published(world, account)
-        assert projection.creator_metrics.message_count == value(world, """SELECT count(*) FROM selected_analysis_messages
-            WHERE creator_account_id=?""", account_ref(account.name))
-        with world.rows.read() as db:
-            rebuilt = {row[0] for row in db.execute("""SELECT message_ref FROM selected_analysis_messages
-                WHERE creator_account_id=?""", (account_ref(account.name),))}
-        assert removed not in rebuilt
-        assert rebuilt == {binary(item.message_ref) for item in projection.message_enrichments}
-
-
-def test_the_generations_leave_when_the_rows_take_over(world, runtime, client, monkeypatch):  # noqa: F811
-    """They go at once, and their versions by family. What is still there then isn't part of a later generation."""
-    first, generations = world.accounts[0], "SELECT count(*) FROM projection_generations"
-    message = world.pick(first)
-    for account in world.accounts:
-        composed(runtime, False).pipeline.project_account(account.name)
-    before, tables = left(world), version_schema(world)
-    assert full(client)[0] == 200 and value(world, generations) == 2 and before > 200
-    analytics_runtime.reset_analytics_runtimes()
-
-    composed(runtime, True)
-    assert value(world, generations) == 0 and left(world) == before and version_schema(world) == tables
-    analytics_runtime.reset_analytics_runtimes()
-
-    # The setting is taken back before the versions are gone.
-    world.retention.delete_message("first", message["message_id"])
-    off = composed(runtime, False)
-    snapshot = world.rows.read_snapshot
-
-    @contextmanager
-    def publish_after_read():
-        with snapshot() as db:
-            yield db
-        off.pipeline.project_account("first")
-
-    # The new publication arrives after the worker sees leftovers but before it gets the writer.
-    with monkeypatch.context() as race:
-        race.setattr(world.rows, "read_snapshot", publish_after_read)
-        assert not remove_left_versions(world.rows)
-    assert value(world, generations) == 1
-    assert not [table for table in VERSIONS if value(world, f"""SELECT count(*) FROM analysis_{table} v
-        JOIN analysis_publications p USING (creator_account_id) WHERE v.valid_from<p.seq""")]
-    status, answer = full(client)
-    projection, failed = published(world, first)
-    assert status == 200 and answer["creator_metrics"]["message_count"] == projection.creator_metrics.message_count
-    assert answer["topics"] == expected_summary(projection, failed, None, None)["topics"]
-    analytics_runtime.reset_analytics_runtimes()
-
-    rows = composed(runtime, True).message_analysis
-    assert value(world, generations) == 0 and left(world) > 0
-    rows.start()
-    try:
-        wait_until(lambda: left(world) == 0)
-        assert full(client)[0] == 200
-    finally:
-        assert rows.close(20)
-    assert version_schema(world) == tables
-    check_equal(world)
+def test_analysis_follows_without_a_manual_rebuild_endpoint(client):
+    assert "/api/v1/insights/rebuild" not in client.app.openapi()["paths"]
 
 
 def test_a_full_disk_is_told_until_there_is_space_again(world, monkeypatch):
@@ -604,10 +383,10 @@ def test_a_full_disk_is_told_until_there_is_space_again(world, monkeypatch):
 
 @pytest.fixture
 def questions(tmp_path):
-    """No publication, a real follower and the app's question and evidence owners."""
+    """A real follower and the app's question and evidence owners."""
     world = World(tmp_path, archive=True, unlucky=UNLUCKY)
     with world.opened():
-        runtime = QuestionResources(HistoryAnalyticsSource(world.history), SimpleNamespace(message_analysis=follower(world)),
+        runtime = QuestionResources(HistoryAnalyticsSource(world.history), follower(world),
                                     clock=lambda: world.now)
         try:
             yield world, runtime
@@ -671,7 +450,6 @@ def test_row_reply_uses_exact_sources_and_keeps_failed_analysis_and_cursor_order
         assert scoped.question.snapshot.retention_due_at == result.question.snapshot.retention_due_at
     with pytest.raises(EvidenceUnavailable):
         resources.resolve(policy("other"), reference)
-    assert value(world, "SELECT count(*) FROM projection_generations") == 0
     send(world, first, timedelta(), inbound=False)
     with pytest.raises(insights_service.ProjectionUnavailable):
         ask(world, resources)
@@ -702,7 +480,7 @@ def test_row_activity_requires_complete_history_including_removals_and_counts_th
     assert page.undetermined_conversation_count == 1 and not page.rows and page.coverage.history == "partial"
 
 
-@pytest.mark.parametrize("change", ["delete", "append", "expire", "restore", "proof"])
+@pytest.mark.parametrize("change", ["delete", "append", "expire", "restore", "proof", "confirmation"])
 def test_row_question_rechecks_the_source_before_registering_evidence(questions, monkeypatch, change):
     from app.analytics import canonical_source
 
@@ -726,6 +504,14 @@ def test_row_question_rechecks_the_source_before_registering_evidence(questions,
         elif change == "proof":
             with world.messages.transaction() as db:
                 db.execute("UPDATE coverage_members SET head_reconciled_through=NULL")
+        elif change == "confirmation":
+            with world.messages.transaction() as db:
+                head = "SELECT canonical_revision FROM account_heads WHERE creator_account_id='first'"
+                revision = db.execute(head).fetchone()[0]
+                db.execute("""INSERT INTO message_catchup(creator_account_id,confirmed_through) VALUES ('first',?)
+                              ON CONFLICT(creator_account_id) DO UPDATE SET confirmed_through=excluded.confirmed_through""",
+                           (world.now.isoformat(),))
+                assert db.execute(head).fetchone()[0] == revision
         else:
             with world.messages.transaction() as db:
                 db.execute("UPDATE knowledge_store_identity SET restore_incarnation=lower(hex(randomblob(16)))")
@@ -807,7 +593,7 @@ def test_row_candidates_spend_the_budget_and_filter_before_charging_unrelated_ch
         chat = world.add_chat(world.accounts[0])
         send(world, chat, timedelta(days=1))
     world.follow()
-    with resources.pipeline.message_analysis.snapshot("first") as (state, _):
+    with resources.rows.snapshot("first") as (state, _):
         for only in (None, conversation_ref("first", chat)):
             budget = QuestionBudget(QuestionLimits(max_records=2))
             with pytest.raises(QuestionLimitExceeded) if only is None else nullcontext():
@@ -816,8 +602,7 @@ def test_row_candidates_spend_the_budget_and_filter_before_charging_unrelated_ch
             assert budget.records_examined == (3 if only is None else 1)
 
 
-@pytest.mark.parametrize("world", ["durable"], indirect=True)
-def test_both_readers_charge_activity_for_each_message_and_keep_the_same_answer(world, runtime, monkeypatch):  # noqa: F811
+def test_activity_charges_each_message_and_preserves_both_weeks(world, runtime, monkeypatch):  # noqa: F811
     from functools import partial
     from app.analytics import query_runtime
 
@@ -830,29 +615,25 @@ def test_both_readers_charge_activity_for_each_message_and_keep_the_same_answer(
         with world.messages.transaction() as db:
             seed_coverage(db, "first", [chat], world.now)
         world.follow()
-        for enabled in (True, False):
-            configured = composed(runtime, enabled)
-            if not enabled:
-                configured.pipeline.project_account("first")
-            resources = configured.questions
-            answer = ask(world, resources, activity=True, chat=chat)
-            row, = answer.page.rows
-            assert (row.earlier_messages, row.recent_messages) == (72, 2)
-            assert (answer.page.evaluated_conversation_count, answer.page.total_matching_conversations) == (1, 1)
-            assert len(row.evidence) == 2
-            # A small budget makes the same boundary observable without a ten-thousand-message fixture.
-            with monkeypatch.context() as limited:
-                limited.setattr(query_runtime, "AnalyticsQuestionService",
-                                partial(query_runtime.AnalyticsQuestionService, limits=QuestionLimits(max_records=64)))
-                for only in (None, chat):
-                    with pytest.raises(QuestionLimitExceeded):
-                        ask(world, resources, activity=True, chat=only)
-                assert ask(world, resources, chat=chat).page.total_matching_conversations == 1
+        resources = composed(runtime).questions
+        answer = ask(world, resources, activity=True, chat=chat)
+        row, = answer.page.rows
+        assert (row.earlier_messages, row.recent_messages) == (72, 2)
+        assert (answer.page.evaluated_conversation_count, answer.page.total_matching_conversations) == (1, 1)
+        assert len(row.evidence) == 2
+        # A small budget makes the same boundary observable without a ten-thousand-message fixture.
+        with monkeypatch.context() as limited:
+            limited.setattr(query_runtime, "AnalyticsQuestionService",
+                            partial(query_runtime.AnalyticsQuestionService, limits=QuestionLimits(max_records=64)))
+            for only in (None, chat):
+                with pytest.raises(QuestionLimitExceeded):
+                    ask(world, resources, activity=True, chat=only)
+            assert ask(world, resources, chat=chat).page.total_matching_conversations == 1
 
 
 def test_shutdown_waits_for_a_cancelled_question_to_release_both_snapshots(world, runtime, monkeypatch):  # noqa: F811
-    configured = composed(runtime, True)
-    resources, rows = configured.questions, configured.pipeline.message_analysis
+    configured = composed(runtime)
+    resources, rows = configured.questions, configured.rows
     opened, release, waiting = Event(), Event(), Event()
     drained = []
     snapshot, wait_closed = rows.snapshot, resources.wait_closed

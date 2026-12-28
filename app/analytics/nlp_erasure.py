@@ -15,7 +15,7 @@ from app.analytics.nlp_findings_store import (
 )
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionBudget, QuestionLimitExceeded, QuestionLimits
-from app.analytics.validation_receipt import content_stamp
+from app.analytics.database import checked_store_id
 from app.persistence.committed_results import ResultReader
 from app.persistence.deletion_operations import ManagedDeletionOperations
 
@@ -155,11 +155,9 @@ class _SafetyChanged(ValueError):
 
 
 class FindingsErasure:
-    def __init__(self, source, projections, *, clock):
+    def __init__(self, source, database, *, clock):
         self.source = source
-        self.database = projections.database
-        # Every write of the erasure uses this transaction. None may touch a row of a publication.
-        self.transaction = projections.proof_keeping_transaction
+        self.database = database
         self.deletions = ManagedDeletionOperations(source.history.database)
 
         def utc_clock():
@@ -172,13 +170,12 @@ class FindingsErasure:
 
     @contextmanager
     def _write(self, state):
-        with self.transaction() as db:
+        with self.database.transaction() as db:
             row = db.execute(
                 "SELECT * FROM nlp_erasure_state WHERE account_ref=?",
                 (state["account_ref"],),
             ).fetchone()
-            if content_stamp(db) is None:
-                raise ValueError("nlp_erasure_guards_invalid")
+            checked_store_id(db)
             if row is None or dict(row) != state:
                 raise ValueError("nlp_erasure_retry")
             yield db
@@ -189,9 +186,7 @@ class FindingsErasure:
         check_deadline(deadline)
         ref = account_ref(account_id)
         with self.database.read_snapshot() as db:
-            stamp = content_stamp(db)
-            if stamp is None:
-                raise ValueError("nlp_erasure_guards_invalid")
+            store_id = checked_store_id(db)
             row = db.execute("SELECT * FROM nlp_erasure_state WHERE account_ref=?", (ref,)).fetchone()
             state = dict(row) if row else None
         if state and state["target_revision"] > target_revision:
@@ -203,12 +198,11 @@ class FindingsErasure:
         if state is None or (state["target_revision"] < target_revision
                              and (state["phase"] == "complete" or account_wide or not state["identity"])):
             # Serialize even an empty account with writers before issuing its receipt.
-            with self.transaction() as db:
+            with self.database.transaction() as db:
                 current = db.execute("SELECT * FROM nlp_erasure_state WHERE account_ref=?", (ref,)).fetchone()
                 if (dict(current) if current else None) != state:
                     return None
-                if content_stamp(db) is None:
-                    raise ValueError("nlp_erasure_guards_invalid")
+                checked_store_id(db)
                 check_deadline(deadline)
                 empty = not _has_payload(db, ref)
                 phase = "complete" if empty else ("erase" if account_wide else "scan")
@@ -218,7 +212,7 @@ class FindingsErasure:
                     page, evidence, earlier, start = self.deletions.message_barriers(
                         account_id, target_revision, limit=1, recorded=state["target_revision"] if state else None)
                     # The erasure by key starts only where this store's own record proves the earlier part.
-                    if page is not None and self._proves(state, stamp[0], earlier, start):
+                    if page is not None and self._proves(state, store_id, earlier, start):
                         identity, cursor = evidence, encoded(dict(after=start)).decode()
                 if empty:
                     covered = max(covered, int(account_wide))
@@ -273,7 +267,7 @@ class FindingsErasure:
         if state["phase"] == "complete":
             receipt = json.loads(state["receipt"])
             identity = self.deletions.evidence(account_id, target_revision)
-            if (receipt.get("store_identity") == stamp[0]
+            if (receipt.get("store_identity") == store_id
                     and receipt.get("deletion_evidence") == identity):
                 return receipt
             # A different history can also invalidate earlier message coverage.
@@ -461,7 +455,7 @@ class FindingsErasure:
                         return safety, rows or None
                     budget = QuestionBudget(QuestionLimits(max_records=3, wall_clock_ms=read_ms))
                     try:
-                        message = self.source.read_evidence_message(account_id, location, budget, exclude_system=True)
+                        message = self.source.read_erasure_message(account_id, location, budget, connection=history)
                     except QuestionLimitExceeded:
                         return safety, rows or None
                     row = _PageRow([location.conversation_id, location.message_id])

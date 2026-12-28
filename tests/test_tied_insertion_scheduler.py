@@ -1,9 +1,8 @@
 """Run the unchanged tied-time input through normal scheduler/query lifecycles."""
 import asyncio
-from datetime import datetime,timedelta,timezone
 import json
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 import pytest
 from tools import analytics_qualification as q
 from tools.analytics_qualification_fixture import Workload,Journal
@@ -16,23 +15,23 @@ pytestmark = [pytest.mark.ci_tier("integration")]
 @pytest.mark.windows_compat
 async def test_scheduler_idle_insertion_keeps_queries_cleanup_and_rebuild_equality(tmp_path,monkeypatch,record_property):
     from app.analytics.query_runtime import QuestionResources
+    from app.analytics.runtime import AnalyticsRuntime, shutdown_analytics_runtime
     from app.analytics.scheduling import InProcessProjectionScheduler
     manifest=q.read_json(Path(__file__).parents[1]/'docs/analytics/acceptance-manifest.json')
-    # Questions read the system clock, so the fixture history is dated inside the retention window.
-    manifest['fixture']['evaluation_clock']=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+    manifest = q.source_manifest(manifest, {'created': q.stamp()})
     work=Workload(tmp_path/'fixture',manifest,1000,known_kinds=True)
-    resources=QuestionResources(work.f.source,work.f.pipeline)
-    scheduler=InProcessProjectionScheduler(work.f.pipeline,worker_count=1,queue_capacity=64,reconciliation_interval=30)
+    resources=QuestionResources(work.f.source,work.f.rows)
+    scheduler=InProcessProjectionScheduler(work.f.rows,worker_count=1)
     journal=Journal(tmp_path/'events','scheduler-regression')
     try:
         await direct(work,journal,resources,'cold')
         resources.start()
-        await scheduler.start(recover=True)
-        await scheduled(work,journal,resources,scheduler,'one_committed_message',
+        await scheduler.start()
+        await scheduled(work,journal,resources,'one_committed_message',
             lambda:work.add(1,'visibility-ordinary-small'),case='ordinary/small')
-        await direct(work,journal,resources,'unchanged_rebuild')
-        await scheduled(work,journal,resources,scheduler,'one_committed_message',
-            lambda:work.add(0,'visibility-rebuilt-dominant'),case='rebuilt/dominant')
+        await direct(work,journal,resources,'unchanged_read')
+        await scheduled(work,journal,resources,'one_committed_message',
+            lambda:work.add(0,'visibility-rechecked-dominant'),case='rechecked/dominant')
         started=perf_counter()
         minimum_idle=manifest['visibility']['idle_seconds']
         idle=0.0
@@ -41,17 +40,17 @@ async def test_scheduler_idle_insertion_keeps_queries_cleanup_and_rebuild_equali
         while idle<minimum_idle:
             await asyncio.sleep(minimum_idle-idle)
             idle=perf_counter()-started
-        result=await scheduled(work,journal,resources,scheduler,'one_committed_message',
+        result=await scheduled(work,journal,resources,'one_committed_message',
             lambda:work.add(1,'visibility-idle-small'),case='idle/small')
         assert idle>=manifest['visibility']['idle_seconds']
         assert result['independent_rebuild_equal'] and result['persisted_content_revalidated']
-        assert result['stale_reference_rejected'] and result['valid_current_result'] and result['cleanup_complete']
-        assert result['backlog_before']==result['backlog_after']==0
+        assert result['stale_reference_rejected'] and result['valid_current_result'] and result['no_unpermitted_orphans']
+        assert work.pending_rows() == 0
         record_property('actual_idle_seconds',idle)
         record_property('result',json.dumps(result,sort_keys=True))
         record_property('scope','1000-message real-lifecycle regression, not 100k latency qualification')
     finally:
-        resources.close()
-        assert await scheduler.close(timeout=10)
+        runtime = AnalyticsRuntime(work.f.source, work.f.rows, scheduler, resources)
+        assert await shutdown_analytics_runtime(runtime, monotonic() + 10)
         assert scheduler.detached_worker_count==0
         work.close()

@@ -20,12 +20,11 @@ from app.analytics.message_analysis.rows import (
 from app.analytics.metrics import conversation_totals, creator_metrics, sample_coverage
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionLimitExceeded
-from app.analytics.query_sql import bounded_sql
+from app.analytics.query_sql import source_snapshot
 from app.analytics.summary_buckets import ConversationTotals, Responses, WindowTotals, rounded
 from app.models.analytics import (
     AnalyticsWindow, AnalyzerProvenance, ConversationMetrics, CreatorMetrics, GraphProjectionSummary, WindowScope,
 )
-from app.persistence import sqlite_api
 from app.persistence.database import LocalSQLite
 
 # Later than any message.
@@ -57,23 +56,6 @@ class MessageAnalysisUnavailable(RuntimeError):
         if self.reason == "expired":
             return ProjectionUnavailable(reason_code="analytics_projection_expired")
         return ProjectionUnavailable(availability="building")
-
-
-@contextmanager
-def source_snapshot(database, budget=None):
-    """Give every query on a pinned file the same deadline, including opening and closing witnesses."""
-    if budget is None:
-        with database.read_snapshot() as db:
-            yield db
-        return
-    timeout = max(1, int(budget.remaining_seconds() * 1000))
-    try:
-        with database.read_snapshot(busy_timeout_ms=timeout) as db, bounded_sql(db, budget):
-            yield db
-    except sqlite_api.OperationalError:
-        # A cold open can exhaust the deadline before the SQL progress handler exists.
-        budget.check()
-        raise
 
 
 @contextmanager
@@ -307,8 +289,9 @@ class MessageAnalysis:
             WHERE account_no=? AND kind=?"""
         topics, topic_uses = self._db.execute(subjects, (self._account_no, TOPIC)).fetchone()
         entities, entity_uses = self._db.execute(subjects, (self._account_no, ENTITY)).fetchone()
+        # The account itself is a participant even when no conversations remain.
         nodes = dict(affect_state=messages, conversation=chats, engagement_state=messages, entity=entities,
-                     message=messages, participant=people + 1 if messages else 0, topic=topics)
+                     message=messages, participant=people + 1, topic=topics)
         edges = dict(contains=messages, expresses_affect=messages, has_engagement_state=messages, mentions_entity=entity_uses,
                      mentions_topic=topic_uses, participates_in=2 * chats, precedes=messages - people, received_by=messages, sent=messages)
         nodes, edges = ({key: count for key, count in values.items() if count} for values in (nodes, edges))

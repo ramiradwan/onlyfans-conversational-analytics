@@ -21,7 +21,7 @@ class _BoundDatabase:
 
     @property
     def processing_owner(self):
-        return self.store.database
+        return self.store
 
     @contextmanager
     def lease(self, *, connections=None):
@@ -32,7 +32,7 @@ class _BoundDatabase:
 
     @contextmanager
     def read(self, *, connections=None):
-        with self.lease(connections=connections) as current, current.database.read(connections=connections) as connection:
+        with self.lease(connections=connections) as current, current.read(connections=connections) as connection:
             yield connection
 
     @contextmanager
@@ -43,7 +43,7 @@ class _BoundDatabase:
             with self.owner.lifecycle_store() as current:
                 if current is not self.store:
                     raise ProjectionStorageUnavailable()
-                connection = stack.enter_context(current.database.read_snapshot())
+                connection = stack.enter_context(current.read_snapshot())
             yield connection
         self._require_current()
 
@@ -54,56 +54,8 @@ class _BoundDatabase:
 
     @contextmanager
     def transaction(self, **kwargs):
-        with self.lease(connections=kwargs.get('connections')) as current, current.database.transaction(**kwargs) as connection:
+        with self.lease(connections=kwargs.get('connections')) as current, current.transaction(**kwargs) as connection:
             yield connection
-
-
-class _BoundProjections:
-    def __init__(self, owner, store):
-        self.database = _BoundDatabase(owner, store)
-        self._graph = _BoundGraph(self.database)
-
-    def __getattr__(self, name):
-        with self.database.lease() as store:
-            value = getattr(store, name)
-        if not callable(value):
-            return value
-
-        def call(*args, **kwargs):
-            with self.database.lease() as store:
-                return getattr(store, name)(*args, **kwargs)
-        return call
-
-    @property
-    def graph(self):
-        return self._graph
-
-    def _call(self, name, *args, **kwargs):
-        return self.__getattr__(name)(*args, **kwargs)
-
-    def get(self, *a, **k): return self._call('get', *a, **k)
-    def replace(self, *a, **k): return self._call('replace', *a, **k)
-    def clear(self, *a, **k): return self._call('clear', *a, **k)
-    def get_artifact(self, *a, **k): return self._call('get_artifact', *a, **k)
-    def replace_artifact(self, *a, **k): return self._call('replace_artifact', *a, **k)
-    def stage_artifact(self, *a, **k): return self._call('stage_artifact', *a, **k)
-    def publish_generation(self, *a, **k): return self._call('publish_generation', *a, **k)
-    def discard_generation(self, *a, **k): return self._call('discard_generation', *a, **k)
-    def next_projection_generation(self, *a, **k): return self._call('next_projection_generation', *a, **k)
-    def open_publication_epoch(self, *a, **k): return self._call('open_publication_epoch', *a, **k)
-    def revoke_publication_epoch(self, *a, **k): return self._call('revoke_publication_epoch', *a, **k)
-    def fence_publication_epoch(self, *a, **k): return self._call('fence_publication_epoch', *a, **k)
-
-
-class _BoundGraph:
-    def __init__(self, database):
-        self.database = database
-
-    def __getattr__(self, name):
-        def call(*args, **kwargs):
-            with self.database.lease() as store:
-                return getattr(store.graph, name)(*args, **kwargs)
-        return call
 
 
 @dataclass(frozen=True)
@@ -114,7 +66,6 @@ class DependencyConfiguration:
 @dataclass(frozen=True)
 class DependencyBinding:
     store: object
-    projections: object
     findings: FindingsStore
     service: object
 
@@ -231,17 +182,17 @@ class DependencyRuntime:
                 return None
             if dependency_service() is not None:
                 raise ValueError('findings_dependency_owner_conflict')
-            bound = _BoundProjections(self.projections, store)
-            findings = FindingsStore(bound.database, source=self.source)
+            bound = _BoundDatabase(self.projections, store)
+            findings = FindingsStore(bound, source=self.source)
             self._store, self._failed = store, True
             service = self.factory(self.source, findings)
             self._service = service
-            self._binding = DependencyBinding(store, bound, findings, service)
+            self._binding = DependencyBinding(store, findings, service)
             if self._stopping:
                 return None
             if service.source is not self.source or service.findings is not findings:
                 raise ValueError('findings_dependency_binding_invalid')
-            bound.database.gate = service.gate
+            bound.gate = service.gate
             if self.gate is not None and service.gate is not self.gate:
                 raise ValueError('findings_execution_gate_mismatch')
             if before_start is not None:

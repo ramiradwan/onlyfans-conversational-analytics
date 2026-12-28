@@ -1,4 +1,4 @@
-"""Lazy catalog reads must follow the captured token."""
+"""Verify canonical encoding and the source token of a supplied transaction."""
 
 import json
 from unittest.mock import Mock
@@ -48,51 +48,26 @@ def fixture(tmp_path, monkeypatch):
     cleanup(value)
 
 
-@pytest.mark.parametrize('sql', [
-    "UPDATE account_messages SET text='Changed' WHERE message_id='m-1-1'",
-    "DELETE FROM account_messages WHERE message_id='m-1-1'",
-    "UPDATE account_chats SET platform_user_id='different' WHERE chat_id='chat-1'",
-    "UPDATE account_heads SET canonical_revision=canonical_revision+1",
-])
-def test_canonical_mutations_invalidate_lazy_catalog(fixture, sql):
-    from app.analytics.errors import CanonicalRevisionChanged
-    saved = fixture.source.analytics_snapshot(ACCOUNT)
-    with fixture.repositories.database.transaction() as db:
-        db.execute(sql)
-    with pytest.raises(CanonicalRevisionChanged):
-        saved.chat_ids()
-    with pytest.raises(CanonicalRevisionChanged):
-        saved.conversation("chat-1")
-    current = fixture.source.analytics_snapshot(ACCOUNT)
-    assert fixture.scan.call_count == 0
-    assert current.identity == canonical_identity(fixture.source.account_read_model(ACCOUNT))
-
-
-def test_supplied_transactions_never_reuse_a_committed_catalog(fixture):
-    fixture.source.analytics_snapshot(ACCOUNT)
+def test_supplied_transaction_reads_its_own_changes(fixture):
     with fixture.repositories.database.read() as db:
         db.execute('BEGIN')
         db.execute("UPDATE account_messages SET text='Uncommitted'")
         source = HistoryAnalyticsSource(fixture.repositories.history, connection=db)
-        current = source.analytics_snapshot(ACCOUNT)
-        assert current.identity != fixture.source.read_identity(ACCOUNT)
+        current = source.account_read_model(ACCOUNT)
+        assert canonical_identity(current) != fixture.source.read_identity(ACCOUNT)
+        assert current.conversations["chat-0"]["messages"][0]["text"] == "Uncommitted"
         assert db.in_transaction
         db.rollback()
     assert fixture.scan.call_count == 0
 
 
-@pytest.mark.parametrize("pinned", [False, True])
-def test_catalog_requires_tracking_even_in_supplied_transaction(fixture, pinned):
-    from contextlib import nullcontext
+def test_tracking_is_required_even_in_a_supplied_transaction(fixture):
     from app.analytics.errors import ProjectionUnavailable
 
     with fixture.repositories.database.transaction() as db:
         db.execute("DROP TRIGGER analytics_source_token_account_messages_update")
         source = HistoryAnalyticsSource(fixture.repositories.history, connection=db)
-        with source.build_snapshot() if pinned else nullcontext():
-            with pytest.raises(ProjectionUnavailable):
-                catalog = source.analytics_snapshot(ACCOUNT)
-                db.execute("UPDATE account_messages SET text=text||'x'")
-                catalog.conversation("chat-0")
+        with pytest.raises(ProjectionUnavailable):
+            source.account_read_model(ACCOUNT)
         assert db.in_transaction
     fixture.scan.assert_not_called()

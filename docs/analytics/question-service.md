@@ -26,9 +26,9 @@ The service fixes the cutoff on the first page and preserves it across later pag
 
 ## Implement the read adapter
 
-`QuestionReader.open(account_ref, budget)` returns a context-managed `QuestionReadSession`. Every snapshot identifies the account, source revision, retained source count and earliest required-input expiry. A row snapshot includes a digest of the source mark, token and store state. A published snapshot carries the canonical digest, projection generation, identity, digest and derivation time.
+`QuestionReader.open(account_ref, budget)` returns a context-managed `QuestionReadSession`. Every snapshot identifies the account, source revision, retained source count and earliest required-input expiry. The source digest covers the revision mark, change token and store state.
 
-The reader checks the snapshot before yielding the session and again before exiting, including for empty results. The publication reader verifies the active generation and its canonical witness. The row reader pins both files at the same revision and rechecks source identity, acquisition proof, removals and expiry. A failed check ends the read before the caller receives an answer.
+The reader checks the snapshot before yielding the session and again before exiting, including for empty results. It pins both files at the same revision and rechecks source identity, acquisition proof, removals and expiry. A failed check ends the read before the caller receives an answer.
 
 The snapshot's retention deadline covers all required inputs, not only the source references displayed on the current page. The service checks expiry before execution and before returning data. It also verifies displayed reference times and revisions. Source-version digests identify evidence; resolving or verifying its text belongs to the [canonical evidence reader](evidence.md).
 

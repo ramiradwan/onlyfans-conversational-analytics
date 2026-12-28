@@ -9,7 +9,8 @@ import pytest
 from app.analytics.exchange_codec import (
     ExchangeInvalid, canonical_bytes, decode_exchange, encode_exchange, source_binding,
 )
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.graph_export import export_account
+from app.analytics.historical_derivation import historical_retention_cutoff
 from tools.analytics_exchange_fixtures import SyntheticSource, load_cases
 from tools.analytics_exchange_local import bundle_from_artifact
 
@@ -18,7 +19,8 @@ pytestmark = [pytest.mark.ci_tier("fast")]
 
 def make_bundle(case=None):
     source = SyntheticSource(case or load_cases("no-later-reply")[0])
-    artifact = AnalyticsPipeline(source, clock=lambda: source.now).rebuild_account(source.account).artifact
+    artifact = export_account(source.account, source.account_read_model(source.account),
+                              cutoff=historical_retention_cutoff(source.now))
     return source, bundle_from_artifact(source, artifact)
 
 

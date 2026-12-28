@@ -9,7 +9,7 @@ pytestmark = [pytest.mark.ci_tier('fast')]
 
 
 def make_budget(tmp_path):
-    policy = {'directory': str(tmp_path), 'states': ['cold', 'ordinary', 'rebuilt'],
+    policy = {'directory': str(tmp_path), 'states': ['cold', 'ordinary', 'rechecked'],
               'maximum_state_seconds': 10}
     return StateBudget(policy, started=100, token='owner')
 
@@ -25,7 +25,7 @@ def test_all_states_are_bounded_without_restarting_the_runtime(tmp_path):
     budget = make_budget(tmp_path)
     state(tmp_path, 0, 'cold', 101); budget.poll(102)
     state(tmp_path, 1, 'ordinary', 108); budget.poll(109)
-    state(tmp_path, 2, 'rebuilt', 117); budget.poll(126, finished=True)
+    state(tmp_path, 2, 'rechecked', 117); budget.poll(126, finished=True)
     report = budget.report(126)
     assert report['complete'] and report['intervals'][0]['started'] == 100
     assert all(v['ended'] - v['started'] <= 10 for v in report['intervals'])
@@ -40,7 +40,7 @@ def test_invalid_transition_cannot_reset_the_deadline(tmp_path, fault):
               {'index': 0} if fault == 'index' else {}))
     at = {'late': 111, 'future': 109, 'backdated': 99}.get(fault, 105)
     if fault == 'skip':
-        state(tmp_path, 2, 'rebuilt', at)
+        state(tmp_path, 2, 'rechecked', at)
     else:
         state(tmp_path, 1, 'ordinary', at, **changes)
     with pytest.raises((ValueError, TimeoutError)):
@@ -115,7 +115,7 @@ def test_expired_state_kills_and_joins_the_owned_worker(tmp_path):
 
 def test_visibility_payload_cannot_avoid_budgets_by_claiming_another_mode():
     from tools.analytics_qualification_execution import check_evidence
-    manifest = {'visibility_execution': {'states': ['cold', 'ordinary', 'rebuilt', 'idle', 'restarted'],
+    manifest = {'visibility_execution': {'states': ['cold', 'ordinary', 'rechecked', 'idle', 'restarted'],
                 'maximum_state_seconds': 1800, 'maximum_worker_seconds': 9000}}
     errors = check_evidence(manifest, {'mode': 'matrix'}, {'payload': {'probes': []}},
                             {}, lambda name: None, [])

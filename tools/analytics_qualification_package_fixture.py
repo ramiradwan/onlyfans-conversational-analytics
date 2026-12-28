@@ -9,6 +9,7 @@ class Fixture:
         self.size, self.account = size, account
         self.clock_ms = int(datetime.fromisoformat(clock).timestamp() * 1000)
         self.messages = {}
+        self.conflicts = {}
         half = size // 2
         for index in range(size):
             chat = 0 if index < half else 1 + (index - half) % 100
@@ -27,9 +28,9 @@ class Fixture:
     def append(self, identity, chat):
         self._put(identity, chat, False, "Synthetic current message", self.clock_ms - 1)
 
-    def edit(self):
-        for index in range(100):
-            self.messages[f"matrix-input-{index}"][3] = f"Synthetic changed support {index}"
+    def offer_conflicts(self):
+        # The canonical message keeps the first wording. Each differing offer leaves one conflict.
+        self.conflicts = {f"matrix-input-{index}": f"Synthetic changed support {index}" for index in range(100)}
 
     def delete(self):
         for index in range(100, 200):

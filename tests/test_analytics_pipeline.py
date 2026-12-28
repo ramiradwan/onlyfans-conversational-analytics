@@ -9,7 +9,8 @@ from uuid import UUID
 import pytest
 import time_machine
 
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.graph_export import export_account
+from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics import rebuild as rebuild_module
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.opaque_refs import account_ref
@@ -24,9 +25,7 @@ from app.protocol.payloads import (
     IngestSnapshotCommitPayload,
     SnapshotRecordCounts,
 )
-from app.services.data_ingest import CanonicalAnalyticsConsumer
 from app.services.onlyfans_client import OnlyFansClient
-from app.canonical.read_models import AccountReadModel
 from tests.analytics_fixture_clock import fixture_clock
 
 pytestmark = [pytest.mark.ci_tier('integration')]
@@ -169,20 +168,17 @@ def repositories(request, tmp_path: Path) -> CanonicalRepositories:
     )
 
 
+def export(repositories, account):
+    return export_account(account, history_source_for(repositories).account_read_model(account),
+                          cutoff=historical_retention_cutoff(fixture_clock()))
+
+
 @pytest.mark.asyncio
-async def test_pipeline_consumes_both_canonical_backends_idempotently(
-    repositories: CanonicalRepositories,
-) -> None:
+async def test_export_consumes_both_canonical_backends_idempotently(repositories: CanonicalRepositories):
     payload = await seed(repositories, "creator-alpha")
-    pipeline = AnalyticsPipeline(history_source_for(repositories), clock=fixture_clock)
-
-    first = pipeline.project_account(payload.creator_account_id)
-    second = pipeline.project_account(payload.creator_account_id)
-    projection = first.artifact.projection
-
-    assert first.changed is True
-    assert second.changed is False
-    assert second.artifact == first.artifact
+    first = export(repositories, payload.creator_account_id)
+    assert export(repositories, payload.creator_account_id) == first
+    projection = first.projection
     assert projection.source_revision == 1
     assert projection.creator_metrics.conversation_count == 3
     assert projection.creator_metrics.participant_count == 2
@@ -197,12 +193,11 @@ async def test_pipeline_consumes_both_canonical_backends_idempotently(
 
 
 @pytest.mark.asyncio
-async def test_pipeline_is_revision_aware_and_forced_rebuild_is_equivalent(
+async def test_export_is_revision_aware_and_repeatable(
     repositories: CanonicalRepositories,
 ) -> None:
     payload = await seed(repositories, "creator-alpha")
-    pipeline = AnalyticsPipeline(history_source_for(repositories), clock=fixture_clock)
-    initial = pipeline.project_account(payload.creator_account_id)
+    initial = export(repositories, payload.creator_account_id)
     delta_document = {
         "connection_id": str(payload.connection_id),
         "fencing_token": payload.fencing_token,
@@ -227,16 +222,12 @@ async def test_pipeline_is_revision_aware_and_forced_rebuild_is_equivalent(
     delta = IngestDeltaPayload.model_validate_json(json.dumps(delta_document))
     outcome = repositories.history.commit_delta(stream_key(payload), delta)
 
-    refreshed = pipeline.project_account(payload.creator_account_id)
-    rebuilt = pipeline.rebuild_account(payload.creator_account_id)
-
+    refreshed = export(repositories, payload.creator_account_id)
     assert outcome.status == "accepted"
-    assert initial.artifact.projection.source_revision == 1
-    assert refreshed.changed is True
-    assert refreshed.artifact.projection.source_revision == 2
-    assert refreshed.artifact.projection.creator_metrics.message_count == 8
-    assert rebuilt.changed is True
-    assert rebuilt.artifact == refreshed.artifact
+    assert initial.projection.source_revision == 1
+    assert refreshed.projection.source_revision == 2
+    assert refreshed.projection.creator_metrics.message_count == 8
+    assert refreshed == export(repositories, payload.creator_account_id)
 
 
 @pytest.mark.asyncio
@@ -244,10 +235,8 @@ async def test_synthetic_accounts_remain_isolated_in_metrics_and_graph() -> None
     repositories = create_canonical_repositories("memory")
     alpha = await seed(repositories, "creator-alpha")
     beta = await seed(repositories, "creator-beta")
-    pipeline = AnalyticsPipeline(history_source_for(repositories), clock=fixture_clock)
-
-    alpha_artifact = pipeline.project_account(alpha.creator_account_id).artifact
-    beta_artifact = pipeline.project_account(beta.creator_account_id).artifact
+    alpha_artifact = export(repositories, alpha.creator_account_id)
+    beta_artifact = export(repositories, beta.creator_account_id)
 
     assert alpha_artifact.projection.creator_metrics.message_count == 7
     assert beta_artifact.projection.creator_metrics.message_count == 3
@@ -263,27 +252,23 @@ async def test_synthetic_accounts_remain_isolated_in_metrics_and_graph() -> None
 
 
 @pytest.mark.asyncio
-async def test_legacy_service_names_are_read_only_canonical_adapters() -> None:
+async def test_legacy_client_is_a_read_only_canonical_adapter() -> None:
     repositories = create_canonical_repositories("memory")
     payload = await seed(repositories, "creator-alpha")
     history_source = history_source_for(repositories)
-    consumer = CanonicalAnalyticsConsumer(history_source)
     client = OnlyFansClient(history_source)
 
-    run = consumer.refresh(payload.creator_account_id)
     chats = await client.get_chats(payload.creator_account_id, limit=10)
     messages = await client.get_messages(
         payload.creator_account_id, "alpha-conversation-1", limit=10
     )
 
-    assert run.artifact.projection.source_revision == 1
     assert len(chats) == 3
     assert [str(message.id) for message in messages] == [
         "alpha-message-1",
         "alpha-message-2",
         "alpha-message-3",
     ]
-    assert not hasattr(consumer, "_delta_queues")
     assert not hasattr(client, "_cache")
 
 
@@ -291,12 +276,7 @@ async def test_legacy_service_names_are_read_only_canonical_adapters() -> None:
 @time_machine.travel(fixture_clock(), tick=False)
 async def test_rebuild_entry_point_is_stable_across_fresh_sqlite_connections(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def no_online_pipeline(*args, **kwargs):
-        pytest.fail("A read-only export must not construct an online pipeline")
-
-    monkeypatch.setattr(AnalyticsPipeline, "__init__", no_online_pipeline)
     database_path = tmp_path / "canonical.sqlite3"
     repositories = create_canonical_repositories(
         "sqlite", canonical_path=database_path
@@ -349,26 +329,3 @@ async def test_rebuild_refuses_an_invalid_export(tmp_path, monkeypatch, change):
     with pytest.raises(rebuild_module.RebuildFailure) as failure:
         rebuild_from_args(argparse.Namespace(canonical_path=path, account_id=payload.creator_account_id))
     assert failure.value.code == ("analytics_rebuild_failed" if change == "graph" else "analytics_rebuild_unavailable")
-
-
-def test_pipeline_retries_if_canonical_revision_changes_during_projection() -> None:
-    class ChangingSource:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def account_read_model(self, creator_account_id: str) -> AccountReadModel:
-            assert creator_account_id == "synthetic-creator"
-            self.calls += 1
-            revision = 1 if self.calls == 1 else 2
-            return AccountReadModel(view_revision=revision)
-
-        def account_exists(self, creator_account_id: str) -> bool:
-            return creator_account_id == "synthetic-creator"
-
-        def account_revisions(self) -> list[tuple[str, int]]:
-            return [("synthetic-creator", 2)]
-
-    run = AnalyticsPipeline(ChangingSource()).project_account("synthetic-creator")
-
-    assert run.attempts == 2
-    assert run.artifact.projection.source_revision == 2

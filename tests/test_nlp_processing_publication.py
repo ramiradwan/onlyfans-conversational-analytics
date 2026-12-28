@@ -112,7 +112,7 @@ def test_expired_stolen_claim_cannot_complete_and_recovery_is_bounded(fixture):
     assert not r.findings.finish_claim(first, 'assessed')
     now[0] += 121
     assert r.findings.claim(ACCOUNT) is not None
-    with fixture.stores.database.read() as db:
+    with fixture.stores.projections.database.read() as db:
         assert db.execute("SELECT count(*) FROM nlp_jobs WHERE state='abandoned'").fetchone()[0] == 1
 
 

@@ -153,7 +153,8 @@ def test_analytics_runtime_does_not_load_the_graph_library():
     program = """
 import sys
 import app.analytics.runtime
-assert 'app.analytics.networkx_adapter' in sys.modules
+assert 'app.analytics.graph_export' not in sys.modules
+assert 'app.analytics.graph_projection' not in sys.modules
 assert 'networkx' not in sys.modules
 """
     result = subprocess.run(

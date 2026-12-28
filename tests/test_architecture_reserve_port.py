@@ -39,6 +39,8 @@ _CARRIED_COST_MODULES = (
 )
 _BACKGROUND_PLANE_MARKERS = (
     "background",
+    "message_analysis",
+    "graph_export",
     "pipeline",
     "projection",
     "rebuild",
@@ -50,13 +52,12 @@ _BINDING_ACQUISITION_MODULE = "app.provisioning.binding_acquisition"
 _BINDING_ACQUISITION_ACTION = "acquire_creator_account_binding"
 _EXPECTED_BACKGROUND_MODULES = frozenset(
     {
-        "analytics/pipeline.py",
-        "analytics/projection_store.py",
+        "analytics/graph_export.py",
+        "analytics/message_analysis/follow.py",
+        "analytics/message_analysis/thread.py",
         "analytics/rebuild.py",
         "analytics/resilient_projection_store.py",
         "analytics/scheduling.py",
-        "analytics/sqlite_projection_store.py",
-        "persistence/projection_activation.py",
     }
 )
 _ORDERED_COMPARISONS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)

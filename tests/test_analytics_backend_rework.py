@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import concurrent.futures
 import json
 import logging
 import os
@@ -11,10 +10,9 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -27,20 +25,7 @@ from pydantic import ValidationError
 
 import app.main as main_module
 from app.analytics import runtime as analytics_runtime
-from app.analytics.analyzers import RuleBasedSentimentAnalyzer
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.enrichment import EnrichmentStage
-from app.analytics.errors import (
-    CanonicalRevisionChanged,
-    CanonicalStateInvalid,
-    ProjectionBackpressure,
-    ProjectionBuildCancelled,
-    ProjectionCoordinatorClosed,
-    ProjectionStorageUnavailable,
-    ProjectionUnavailable,
-)
-from app.analytics.factory import create_analytics_stores
-from app.analytics.identity import canonical_identity
 from app.analytics.opaque_refs import (
     account_ref,
     conversation_ref,
@@ -50,13 +35,8 @@ from app.analytics.opaque_refs import (
     participant_ref,
     topic_ref,
 )
-from app.analytics.graph_store import InMemoryGraphRepository
-from app.analytics.pipeline import AnalyticsPipeline
-from app.analytics.projection_store import InMemoryAnalyticsProjectionStore
-from app.analytics.resilient_projection_store import (
-    LazySQLiteAnalyticsProjectionStore,
-)
-from app.analytics.provenance import stable_config_digest
+from app.analytics.graph_export import export_account
+from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics import rebuild as rebuild_module
 from app.bootstrap import transport_manager
 from app.analytics.rebuild import (
@@ -67,21 +47,11 @@ from app.analytics.rebuild import (
     main as rebuild_main,
     rebuild_from_args,
 )
-from app.analytics.scheduling import InProcessProjectionScheduler
 from app.api.dependencies import get_authenticated_account_session
 from app.api.security import AuthContext, local_session_token
 from app.core.config import settings
 from app.main import app
-from app.models.analytics import (
-    AnalysisMode,
-    AnalyticsWindow,
-    AvailabilityStatus,
-    CalibrationStatus,
-    CanonicalMessage,
-    GraphAlgorithmBounds,
-    MessageDirection,
-    WindowScope,
-)
+from app.models.analytics import CanonicalMessage, MessageDirection
 from app.persistence.database import CanonicalSQLite
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories
 from app.persistence.history import HistoryRepository, StreamKey
@@ -94,9 +64,8 @@ from app.protocol.payloads import (
 )
 from app.security.runtime_policy import AuthorizationEpoch, RuntimePolicy
 from app.services import insights_service, retention_maintenance
-from app.transport.manager import DEV_AGENT_AUTH_TICKET
-from app.canonical.read_models import AccountReadModel
 from tests.analytics_fixture_clock import fixture_clock
+from tests.analytics_runtime_fixture import follow
 
 from tests.wait_support import TEST_WAIT_SECONDS
 
@@ -173,40 +142,6 @@ def _json_schema_accepts(value, schema: dict, root: dict) -> bool:
     if expected_type == "boolean":
         return isinstance(value, bool)
     return True
-
-
-class MutableCanonicalSource:
-    """Small explicit canonical source used by coordinator lifecycle tests."""
-
-    def __init__(self, revisions: dict[str, int]) -> None:
-        self.revisions = dict(revisions)
-
-    def account_read_model(self, creator_account_id: str) -> AccountReadModel:
-        return AccountReadModel(view_revision=self.revisions[creator_account_id])
-
-    def account_exists(self, creator_account_id: str) -> bool:
-        return creator_account_id in self.revisions
-
-    def account_revisions(self) -> list[tuple[str, int]]:
-        return sorted(self.revisions.items())
-
-
-class HeldCanonicalSource(MutableCanonicalSource):
-    def __init__(self, revisions: dict[str, int]) -> None:
-        super().__init__(revisions)
-        self.read_started = threading.Event()
-        self.release_read = threading.Event()
-        self.release_read.set()
-        self.read_finished = threading.Event()
-
-    def account_read_model(self, creator_account_id: str) -> AccountReadModel:
-        if not self.release_read.is_set():
-            self.read_started.set()
-            try:
-                assert self.release_read.wait(TEST_WAIT_SECONDS)
-            finally:
-                self.read_finished.set()
-        return super().account_read_model(creator_account_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,17 +265,10 @@ async def seed(
 
 
 async def seed_default(name: str) -> FixtureSnapshot:
-    """Seed canonical history and build the default analytics projection."""
+    """Seed synthetic history and settle its analysis rows."""
     payload = snapshot(name)
     seed_canonical_snapshot(transport_manager.history, payload)
-    account = HistoryAnalyticsSource(transport_manager.history).account_read_model(
-        payload.creator_account_id
-    )
-    # This runtime belongs to isolated_default_runtime and is disposed per test.
-    analytics_runtime.analytics_pipeline()._retention_clock = fixture_clock
-    scheduler = analytics_runtime.projection_scheduler()
-    await scheduler.schedule(payload.creator_account_id, account.view_revision)
-    await scheduler.wait(payload.creator_account_id)
+    follow(analytics_runtime.analytics_runtime())
     return payload
 
 
@@ -430,6 +358,7 @@ def test_protected_analytics_openapi_requires_auth_and_structured_errors() -> No
 @pytest.fixture(autouse=True)
 def isolated_default_runtime(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(retention_maintenance, "utc_now", fixture_clock)
+    monkeypatch.setattr(analytics_runtime, "_utc_now", fixture_clock)
     transport_manager.reset()
     analytics_runtime.reset_analytics_runtimes()
     app.dependency_overrides.clear()
@@ -485,166 +414,23 @@ async def test_http_analytics_are_bound_to_one_session_account() -> None:
         assert not [name for name in schema["properties"] if name.endswith(("_digest", "_generation"))]
 
 
-def test_pipeline_rejects_a_graph_reader_outside_atomic_projection_store() -> None:
-    source = MutableCanonicalSource({"account-a": 0})
-    projection_store = InMemoryAnalyticsProjectionStore()
-    unrelated_reader = InMemoryGraphRepository().reader
-
-    with pytest.raises(ValueError, match="^projection_graph_mismatch$"):
-        AnalyticsPipeline(
-            source,
-            projections=projection_store,
-            graph=unrelated_reader,
-        )
-
-
 @pytest.mark.asyncio
 @pytest.mark.windows_compat
-@pytest.mark.parametrize("failure_mode", ["deleted", "graph_tamper"])
-async def test_http_projection_failure_is_sanitized_and_recovery_is_coalesced(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure_mode: str,
-) -> None:
-    canonical_path = tmp_path / "canonical.sqlite3"
-    # The canonical repository owns projections.sqlite3 for its read model.
-    # Analytics uses a separate schema and encryption key scope.
-    projection_path = tmp_path / "analytics-projections.sqlite3"
-    repositories = create_canonical_repositories(
-        "sqlite", canonical_path=canonical_path
-    )
-    history_source = history_source_for(repositories)
-    payload = await seed(repositories, "creator-beta")
-
-    def read_identity(account_id: str):
-        if not history_source.account_exists(account_id):
-            return None
-        return canonical_identity(history_source.account_read_model(account_id))
-
-    stores = create_analytics_stores(
-        "sqlite",
-        projections_path=projection_path,
-        canonical_path=canonical_path,
-        activation=repositories.projection_activation,
-        canonical_identity_reader=read_identity,
-        lazy=True,
-        retention_clock=fixture_clock,
-    )
-    assert isinstance(stores.projections, LazySQLiteAnalyticsProjectionStore)
-    pipeline = AnalyticsPipeline(
-        history_source,
-        projections=stores.projections,
-        graph=stores.graph,
-        clock=fixture_clock,
-    )
-    pipeline._uses_analysis_facts = False
-    scheduler = InProcessProjectionScheduler(
-        pipeline, worker_count=2, queue_capacity=4
-    )
-    runtime = analytics_runtime.AnalyticsRuntime(
-        source=history_source,
-        pipeline=pipeline,
-        scheduler=scheduler,
-    )
-    release_recovery = threading.Event()
-    try:
-        await scheduler.start(recover=True)
-        initial = await scheduler.wait(payload.creator_account_id)
-        assert initial.availability is AvailabilityStatus.AVAILABLE
-
-        build_count = 0
-        original_build = pipeline._build
-
-        def counted_build(*args, **kwargs):
-            nonlocal build_count
-            build_count += 1
-            return original_build(*args, **kwargs)
-
-        monkeypatch.setattr(pipeline, "_build", counted_build)
-        if failure_mode == "deleted":
-            database = stores.projections.database
-            assert database is not None
-            # Release only the idle WAL anchor so Windows permits deliberate
-            # file loss; keep the scheduler/store identity for HTTP recovery.
-            database.release_wal_anchor()
-            assert database.open_connection_count(projection_path) == 0
-            projection_path.unlink()
-        else:
-            database = stores.projections.database
-            assert database is not None
-            with database.transaction() as connection:
-                connection.execute("DROP TRIGGER graph_node_building_update")
-                connection.execute(
-                    """
-                    UPDATE graph_nodes SET properties_json='{"character_count":999}'
-                    WHERE node_id=(SELECT MIN(node_id) FROM graph_nodes)
-                    """
-                )
-
-        recovery_entered = threading.Event()
-        recovery_timeout_seconds = 15
-        original_ensure_ready = stores.projections.ensure_ready
-
-        def paused_recovery() -> None:
-            recovery_entered.set()
-            # The coroutine's finally block owns this release. A worker-side
-            # deadline would turn host scheduling delay into a recovery failure.
-            release_recovery.wait()
-            original_ensure_ready()
-
-        monkeypatch.setattr(stores.projections, "ensure_ready", paused_recovery)
-        monkeypatch.setattr(insights_service, "analytics_runtime", lambda source=None: runtime)
-        bind_session(payload.creator_account_id)
-        responses = []
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
-            responses.append(await client.get("/api/v1/insights/full"))
-            entered = await asyncio.to_thread(
-                recovery_entered.wait, recovery_timeout_seconds
-            )
-            assert entered
-            responses.append(await client.get("/api/v1/insights/full"))
-            responses.append(await client.get("/api/v1/insights/full"))
-        recovery_task = scheduler._recovery_task
-        assert recovery_task is not None
-        release_recovery.set()
-        # Observe the one coalesced recovery and its scheduled rebuild
-        # directly instead of creating competing reads in a polling loop.
-        await asyncio.wait_for(
-            asyncio.shield(recovery_task), timeout=recovery_timeout_seconds
-        )
-        assert {response.status_code for response in responses} == {503}
-        assert all(
-            response.json()["detail"]
-            == {
-                "code": "analytics_projection_storage_unavailable",
-                "message": "Analytics could not be prepared.",
-                "availability": "error",
-                "retryable": True,
-            }
-            for response in responses
-        )
-        assert all(str(projection_path) not in response.text for response in responses)
-
-        account = history_source.account_read_model(
-            payload.creator_account_id
-        )
-        recovery_state = await asyncio.wait_for(
-            scheduler.wait(payload.creator_account_id),
-            timeout=recovery_timeout_seconds,
-        )
-        assert recovery_state.availability is AvailabilityStatus.AVAILABLE
-        recovered = await scheduler.active_projection(
-            payload.creator_account_id, account
-        )
-        assert recovered is not None
-        assert recovered.source_revision == account.view_revision
-        assert build_count == 1
-        assert stores.projections.recovery_count == 2
-    finally:
-        release_recovery.set()
-        assert await scheduler.close(timeout=3)
+async def test_summary_waits_for_current_rows_without_starting_analysis(monkeypatch):
+    payload = await seed_default("creator-alpha")
+    account = payload.creator_account_id
+    runtime = analytics_runtime.analytics_runtime()
+    with runtime.rows.projections.database.transaction() as connection:
+        connection.execute("UPDATE message_analysis_accounts SET revision=revision-1")
+    bind_session(account)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.get("/api/v1/insights/full")
+        assert response.status_code == 503
+        assert account not in response.text
+        assert runtime.rows._thread is None
+        follow(runtime)
+        recovered = await client.get("/api/v1/insights/full")
+        assert recovered.status_code == 200 and recovered.json()["source_revision"] == 1
 
 
 @pytest.mark.asyncio
@@ -690,95 +476,6 @@ def test_development_authenticator_is_the_http_account_authority(
     assert missing_session.status_code == invalid_session.status_code == 401
     assert cross_account.status_code == 403
     assert requested_account not in cross_account.text
-
-
-@pytest.mark.asyncio
-async def test_get_is_read_only_and_preserves_revision_tagged_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "synthetic-read-only-account"
-    source = MutableCanonicalSource({account_id: 1})
-    runtime = analytics_runtime.analytics_runtime(source)
-    calls = 0
-
-    def fail_projection(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        raise CanonicalStateInvalid()
-
-    monkeypatch.setattr(runtime.pipeline, "build_candidate", fail_projection)
-    with pytest.raises(ProjectionUnavailable) as initial:
-        await insights_service.active_projection(account_id, source=source)
-    assert initial.value.availability == "unavailable"
-    assert calls == 0
-
-    await runtime.scheduler.schedule(account_id, 1)
-    state = await runtime.scheduler.wait(account_id)
-    assert state.availability is AvailabilityStatus.ERROR
-    assert state.attempted_revision == state.requested_revision == 1
-    assert state.reason_code == "canonical_state_invalid"
-
-    for _ in range(2):
-        with pytest.raises(ProjectionUnavailable) as failed:
-            await insights_service.active_projection(account_id, source=source)
-        assert failed.value.availability == "error"
-        assert failed.value.code == "canonical_state_invalid"
-    assert calls == 1
-    assert await runtime.scheduler.close(timeout=1)
-
-
-# Post-commit rebuild requests target the committed revision and are disabled
-# for the in-memory backend.
-
-
-@pytest.mark.asyncio
-async def test_request_projection_rebuild_schedules_recovery_for_committed_revision(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "post-commit-rebuild-account"
-    source = MutableCanonicalSource({account_id: 7})
-    runtime = analytics_runtime.analytics_runtime(source)
-    recorded: list[tuple[str, int]] = []
-
-    async def spy_request_recovery(
-        creator_account_id: str, canonical_revision: int
-    ) -> None:
-        recorded.append((creator_account_id, canonical_revision))
-
-    monkeypatch.setattr(
-        runtime.scheduler, "request_recovery", spy_request_recovery
-    )
-
-    requested = await analytics_runtime.request_projection_rebuild(
-        account_id, source=source
-    )
-    assert requested is True
-    # The rebuild targets the committed canonical view revision, not a stale one.
-    assert recorded == [(account_id, 7)]
-    assert await runtime.scheduler.close(timeout=1)
-
-
-@pytest.mark.asyncio
-async def test_request_projection_rebuild_is_noop_for_non_sqlite_default_backend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    previous_backend = main_module.settings.canonical_persistence_backend
-    monkeypatch.setattr(
-        main_module.settings, "canonical_persistence_backend", "memory"
-    )
-    try:
-        main_module.configure_analytics_runtime()
-        # No explicit source => bootstrap's explicit backend configuration skips
-        # the request so the coordinator is never touched on memory deployments.
-        requested = await analytics_runtime.request_projection_rebuild("any-account")
-        assert requested is False
-    finally:
-        monkeypatch.setattr(
-            main_module.settings,
-            "canonical_persistence_backend",
-            previous_backend,
-        )
-        main_module.configure_analytics_runtime()
 
 
 @pytest.mark.asyncio
@@ -836,51 +533,23 @@ async def test_app_shutdown_awaits_scheduler_and_logs_fixed_timeout(
 
 
 @pytest.mark.asyncio
-async def test_app_readiness_does_not_wait_for_projection_recovery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[str] = []
-    recovery_release = asyncio.Event()
-    recovery_task: asyncio.Task[None] | None = None
+async def test_app_readiness_does_not_wait_for_analysis(monkeypatch):
+    from app.analytics.message_analysis.follow import MessageAnalysisWorker
 
-    async def connect_broadcast() -> None:
-        calls.append("broadcast")
+    started, release = threading.Event(), threading.Event()
 
-    async def start_transport() -> None:
-        calls.append("transport")
+    def hold(worker):
+        started.set()
+        assert release.wait(TEST_WAIT_SECONDS)
 
-    async def blocked_recovery() -> None:
-        await recovery_release.wait()
-
-    def launch_recovery() -> asyncio.Task[None]:
-        nonlocal recovery_task
-        calls.append("projection-background")
-        recovery_task = asyncio.create_task(blocked_recovery())
-        return recovery_task
-
-    async def disconnect_broadcast() -> None:
-        pass
-
-    monkeypatch.setattr(main_module.broadcast, "connect", connect_broadcast)
-    monkeypatch.setattr(main_module.broadcast, "disconnect", disconnect_broadcast)
-    monkeypatch.setattr(main_module.transport_manager, "start", start_transport)
-    monkeypatch.setattr(
-        main_module.analytics_runtime,
-        "launch_default_analytics_runtime",
-        launch_recovery,
-    )
-
+    monkeypatch.setattr(MessageAnalysisWorker, "step", hold)
     try:
         await asyncio.wait_for(main_module.startup_event(), timeout=TEST_WAIT_SECONDS)
-        assert calls == ["broadcast", "transport", "projection-background"]
-        assert recovery_task is not None and not recovery_task.done()
+        assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
+        assert (await main_module.health_check())["status"] == "ok"
     finally:
-        try:
-            recovery_release.set()
-            if recovery_task is not None:
-                await recovery_task
-        finally:
-            await main_module.shutdown_event()
+        release.set()
+        await main_module.shutdown_event()
     assert retention_maintenance._DEFAULT_TASK is None
     assert not retention_maintenance._DEFAULT_INFLIGHT
 
@@ -1044,554 +713,6 @@ asyncio.run(run())
 
 
 @pytest.mark.asyncio
-async def test_projection_failure_drains_a_newer_revision(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "synthetic-failure-drain-account"
-    source = MutableCanonicalSource({account_id: 1})
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(pipeline, worker_count=1, queue_capacity=1)
-    original = pipeline.build_candidate
-    started = threading.Event()
-    release = threading.Event()
-    calls = 0
-
-    def controlled_candidate(target_account_id: str, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            started.set()
-            assert release.wait(timeout=TEST_WAIT_SECONDS)
-            raise CanonicalStateInvalid()
-        return original(target_account_id, **kwargs)
-
-    monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
-    await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-    source.revisions[account_id] = 2
-    await scheduler.schedule(account_id, 2)
-    release.set()
-
-    state = await scheduler.wait(account_id)
-    projection = pipeline.projections.get(account_id)
-    assert calls == 2
-    assert state.availability is AvailabilityStatus.AVAILABLE
-    assert projection is not None and projection.source_revision == 2
-    assert scheduler.retained_account_count == 0
-    assert await scheduler.close(timeout=1)
-
-
-@pytest.mark.asyncio
-async def test_projection_queue_is_bounded_and_backpressures(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_ids = [f"synthetic-queue-account-{index}" for index in range(202)]
-    source = MutableCanonicalSource({account_id: 1 for account_id in account_ids})
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(pipeline, worker_count=1, queue_capacity=1)
-    original = pipeline.build_candidate
-    started = threading.Event()
-    release = threading.Event()
-    counter_lock = threading.Lock()
-    active = 0
-    maximum_active = 0
-
-    def controlled_candidate(target_account_id: str, **kwargs):
-        nonlocal active, maximum_active
-        with counter_lock:
-            active += 1
-            maximum_active = max(maximum_active, active)
-        try:
-            if target_account_id == account_ids[0]:
-                started.set()
-                assert release.wait(timeout=TEST_WAIT_SECONDS)
-            return original(target_account_id, **kwargs)
-        finally:
-            with counter_lock:
-                active -= 1
-
-    monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
-
-    async def rejected(account_id: str) -> str:
-        with pytest.raises(ProjectionBackpressure) as backpressure:
-            await scheduler.schedule(account_id, 1)
-        return backpressure.value.code
-
-    try:
-        try:
-            async with asyncio.timeout(TEST_WAIT_SECONDS):
-                await scheduler.schedule(account_ids[0], 1)
-                assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-                await scheduler.schedule(account_ids[1], 1)
-                reason_codes = await asyncio.gather(
-                    *(rejected(account_id) for account_id in account_ids[2:])
-                )
-                assert reason_codes == ["analytics_projection_backpressure"] * 200
-                assert scheduler.retained_account_count == 2
-                source.revisions[account_ids[0]] = 3
-                await scheduler.schedule(account_ids[0], 3)
-        finally:
-            release.set()
-
-        states = await asyncio.wait_for(
-            asyncio.gather(*(scheduler.wait(item) for item in account_ids[:2])),
-            TEST_WAIT_SECONDS,
-        )
-        assert {state.availability for state in states} == {AvailabilityStatus.AVAILABLE}
-        assert pipeline.projections.get(account_ids[0]).source_revision == 3  # type: ignore[union-attr]
-        assert maximum_active == 1
-        assert scheduler.retained_account_count == 0
-    finally:
-        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
-
-
-@pytest.mark.asyncio
-async def test_200_schedule_callers_never_wait_for_lazy_store_preflight(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    accounts = {f"lazy-admission-{index}": 1 for index in range(201)}
-    pipeline = AnalyticsPipeline(MutableCanonicalSource(accounts))
-    entered = threading.Event()
-    release = threading.Event()
-
-    def blocked_preflight() -> None:
-        entered.set()
-        assert release.wait(timeout=TEST_WAIT_SECONDS)
-
-    monkeypatch.setattr(
-        pipeline, "projection_storage_requires_recovery", lambda: True
-    )
-    monkeypatch.setattr(pipeline, "ensure_projection_storage", blocked_preflight)
-    scheduler = InProcessProjectionScheduler(
-        pipeline, worker_count=1, queue_capacity=8
-    )
-
-    async def admit(index: int) -> str:
-        try:
-            await scheduler.schedule(f"lazy-admission-{index}", 1)
-        except ProjectionBackpressure:
-            return "backpressure"
-        return "admitted"
-
-    try:
-        async with asyncio.timeout(TEST_WAIT_SECONDS):
-            await scheduler.schedule("lazy-admission-0", 1)
-            assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
-            results = await asyncio.gather(*(admit(index) for index in range(1, 201)))
-            assert len(results) == 200
-            assert set(results) == {"admitted", "backpressure"}
-    finally:
-        release.set()
-        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
-
-
-@pytest.mark.asyncio
-async def test_projection_revisions_coalesce_to_one_latest_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "synthetic-coalesced-account"
-    source = MutableCanonicalSource({account_id: 1})
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(pipeline, worker_count=1, queue_capacity=1)
-    original = pipeline.build_candidate
-    started = threading.Event()
-    release = threading.Event()
-    calls = 0
-
-    def controlled_candidate(target_account_id: str, **kwargs):
-        nonlocal calls
-        calls += 1
-        started.set()
-        assert release.wait(timeout=TEST_WAIT_SECONDS)
-        return original(target_account_id, **kwargs)
-
-    monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
-    await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-    source.revisions[account_id] = 3
-    await scheduler.schedule(account_id, 2)
-    await scheduler.schedule(account_id, 3)
-    assert scheduler.state(account_id).requested_revision == 3
-    release.set()
-
-    state = await scheduler.wait(account_id)
-    assert calls == 1
-    assert state.availability is AvailabilityStatus.AVAILABLE
-    assert pipeline.projections.get(account_id).source_revision == 3  # type: ignore[union-attr]
-    assert await scheduler.close(timeout=1)
-
-
-@pytest.mark.windows_compat
-@pytest.mark.asyncio
-async def test_projection_shutdown_is_awaited_and_fail_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "synthetic-shutdown-account"
-    source = MutableCanonicalSource({account_id: 1})
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(pipeline, worker_count=1, queue_capacity=1)
-    original = pipeline.build_candidate
-    started = threading.Event()
-    release = threading.Event()
-    finished = threading.Event()
-
-    def controlled_candidate(target_account_id: str, **kwargs):
-        started.set()
-        assert release.wait(timeout=TEST_WAIT_SECONDS)
-        try:
-            return original(target_account_id, **kwargs)
-        finally:
-            finished.set()
-
-    monkeypatch.setattr(pipeline, "build_candidate", controlled_candidate)
-    try:
-        try:
-            async with asyncio.timeout(TEST_WAIT_SECONDS):
-                await scheduler.schedule(account_id, 1)
-                assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-                assert await scheduler.close(timeout=0.02) is False
-                assert scheduler.detached_worker_count == 1
-                with pytest.raises(ProjectionCoordinatorClosed):
-                    await scheduler.schedule(account_id, 2)
-        finally:
-            release.set()
-
-        assert await asyncio.to_thread(finished.wait, TEST_WAIT_SECONDS)
-        assert pipeline.projections.get(account_id) is None
-        assert pipeline.graph.partition_revision(account_ref(account_id)) is None
-    finally:
-        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
-
-
-@pytest.mark.windows_compat
-@pytest.mark.asyncio
-async def test_projection_shutdown_joins_cooperative_owned_worker(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_id = "synthetic-cooperative-shutdown-account"
-    source = MutableCanonicalSource({account_id: 1})
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(
-        pipeline,
-        worker_count=1,
-        queue_capacity=1,
-    )
-    started = threading.Event()
-    stop = threading.Event()
-
-    def cooperative_candidate(
-        target_account_id: str,
-        *,
-        cancellation_check,
-        **kwargs,
-    ):
-        assert target_account_id == account_id
-        started.set()
-        while not cancellation_check() and not stop.wait(0.001):
-            pass
-        raise ProjectionBuildCancelled()
-
-    monkeypatch.setattr(pipeline, "build_candidate", cooperative_candidate)
-    try:
-        async with asyncio.timeout(TEST_WAIT_SECONDS):
-            await scheduler.schedule(account_id, 1)
-            assert await asyncio.to_thread(started.wait, TEST_WAIT_SECONDS)
-            assert await scheduler.close(timeout=TEST_WAIT_SECONDS) is True
-            assert scheduler.detached_worker_count == 0
-            assert scheduler.executor_thread_count == 0
-            assert pipeline.projections.get(account_id) is None
-            assert pipeline.graph.partition_revision(account_ref(account_id)) is None
-    finally:
-        stop.set()
-
-
-@pytest.mark.windows_compat
-@pytest.mark.asyncio
-async def test_projection_startup_recovers_unscheduled_canonical_accounts() -> None:
-    source = MutableCanonicalSource(
-        {
-            "synthetic-startup-account-a": 2,
-            "synthetic-startup-account-b": 4,
-        }
-    )
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(pipeline, worker_count=1, queue_capacity=1)
-
-    await scheduler.start(recover=True)
-    states = await asyncio.gather(
-        *(scheduler.wait(account_id) for account_id in source.revisions)
-    )
-
-    assert {state.availability for state in states} == {AvailabilityStatus.AVAILABLE}
-    assert {
-        account_id: pipeline.projections.get(account_id).source_revision  # type: ignore[union-attr]
-        for account_id in source.revisions
-    } == source.revisions
-    assert scheduler.retained_account_count == 0
-    assert await scheduler.close(timeout=1)
-
-
-@pytest.mark.windows_compat
-@pytest.mark.asyncio
-async def test_projection_get_keeps_event_loop_responsive_during_canonical_read() -> None:
-    account_id = "synthetic-responsive-get-account"
-    source = HeldCanonicalSource({account_id: 1})
-    runtime = analytics_runtime.analytics_runtime(source)
-    runtime.pipeline.project_account(account_id)
-    source.release_read.clear()
-
-    request = asyncio.create_task(insights_service.active_projection(account_id, source=source))
-    try:
-        assert await asyncio.to_thread(source.read_started.wait, TEST_WAIT_SECONDS)
-        for _ in range(10):
-            await asyncio.sleep(0)
-        assert not source.read_finished.is_set()
-        assert not request.done()
-    finally:
-        source.release_read.set()
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(request, return_exceptions=True), TEST_WAIT_SECONDS
-            )
-        finally:
-            assert await runtime.scheduler.close(timeout=TEST_WAIT_SECONDS)
-
-    assert request.result().source_revision == 1
-
-
-@pytest.mark.serial
-@pytest.mark.windows_compat
-@pytest.mark.asyncio
-async def test_scheduler_canonical_io_does_not_hold_state_lock_or_event_loop(
-) -> None:
-    account_id = "synthetic-responsive-scheduler-account"
-    source = HeldCanonicalSource({account_id: 1})
-    source.release_read.clear()
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(
-        pipeline,
-        worker_count=1,
-        queue_capacity=1,
-    )
-    try:
-        try:
-            async with asyncio.timeout(TEST_WAIT_SECONDS):
-                await scheduler.schedule(account_id, 1)
-                assert await asyncio.to_thread(source.read_started.wait, TEST_WAIT_SECONDS)
-                assert scheduler.state(account_id).availability is AvailabilityStatus.BUILDING
-                source.revisions[account_id] = 2
-                await scheduler.schedule(account_id, 2)
-                for _ in range(20):
-                    await asyncio.sleep(0)
-                assert not source.read_finished.is_set()
-        finally:
-            source.release_read.set()
-
-        state = await asyncio.wait_for(scheduler.wait(account_id), TEST_WAIT_SECONDS)
-        assert state.availability is AvailabilityStatus.AVAILABLE
-        assert pipeline.projections.get(account_id).source_revision == 2  # type: ignore[union-attr]
-    finally:
-        assert await scheduler.close(timeout=TEST_WAIT_SECONDS)
-
-
-@pytest.mark.asyncio
-async def test_projection_build_coordination_is_per_account(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repositories = create_canonical_repositories("memory")
-    alpha = await seed(repositories, "creator-alpha")
-    beta = await seed(repositories, "creator-beta")
-    pipeline = AnalyticsPipeline(history_source_for(repositories), clock=fixture_clock)
-    original_build = pipeline._build
-    concurrent_builds = threading.Barrier(2)
-
-    def coordinated_build(
-        creator_account_id,
-        account,
-        *,
-        projection_generation,
-    ):
-        concurrent_builds.wait(timeout=TEST_WAIT_SECONDS)
-        return original_build(
-            creator_account_id,
-            account,
-            projection_generation=projection_generation,
-        )
-
-    monkeypatch.setattr(pipeline, "_build", coordinated_build)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        runs = list(
-            executor.map(
-                pipeline.project_account,
-                (alpha.creator_account_id, beta.creator_account_id),
-            )
-        )
-
-    assert {run.artifact.projection.account_ref for run in runs} == {
-        account_ref(alpha.creator_account_id),
-        account_ref(beta.creator_account_id),
-    }
-
-
-@pytest.mark.windows_compat
-@pytest.mark.asyncio
-async def test_scheduler_builds_different_accounts_concurrently(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    account_ids = (
-        "synthetic-concurrent-account-a",
-        "synthetic-concurrent-account-b",
-    )
-    source = MutableCanonicalSource({account_id: 1 for account_id in account_ids})
-    pipeline = AnalyticsPipeline(source)
-    scheduler = InProcessProjectionScheduler(
-        pipeline,
-        worker_count=2,
-        queue_capacity=2,
-    )
-    original_build = pipeline._build
-    barrier = threading.Barrier(2)
-    first_started = threading.Event()
-    counter_lock = threading.Lock()
-    active = 0
-    maximum_active = 0
-
-    def coordinated_build(
-        creator_account_id,
-        account,
-        *,
-        projection_generation,
-        cancellation_check=None,
-    ):
-        nonlocal active, maximum_active
-        with counter_lock:
-            active += 1
-            maximum_active = max(maximum_active, active)
-        try:
-            if creator_account_id == account_ids[0]:
-                first_started.set()
-            barrier.wait(timeout=TEST_WAIT_SECONDS)
-            return original_build(
-                creator_account_id,
-                account,
-                projection_generation=projection_generation,
-                cancellation_check=cancellation_check,
-            )
-        finally:
-            with counter_lock:
-                active -= 1
-
-    monkeypatch.setattr(pipeline, "_build", coordinated_build)
-    await scheduler.schedule(account_ids[0], 1)
-    assert await asyncio.to_thread(first_started.wait, TEST_WAIT_SECONDS)
-    await scheduler.schedule(account_ids[1], 1)
-    states = await asyncio.gather(
-        *(scheduler.wait(account_id) for account_id in account_ids)
-    )
-
-    assert {state.availability for state in states} == {AvailabilityStatus.AVAILABLE}
-    assert maximum_active == 2
-    assert await scheduler.close(timeout=1)
-
-
-@pytest.mark.windows_compat
-@pytest.mark.asyncio
-async def test_different_accounts_publish_concurrently_without_global_io_lock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    accounts = {
-        "publication-concurrency-a": 1,
-        "publication-concurrency-b": 1,
-    }
-    pipeline = AnalyticsPipeline(MutableCanonicalSource(accounts))
-    scheduler = InProcessProjectionScheduler(
-        pipeline, worker_count=2, queue_capacity=2
-    )
-    entered: set[str] = set()
-    entered_lock = threading.Lock()
-    both_entered = threading.Event()
-    release = threading.Event()
-    original = pipeline.publish_candidate
-
-    def paused_publication(candidate):
-        with entered_lock:
-            entered.add(candidate.creator_account_id)
-            if entered == set(accounts):
-                both_entered.set()
-        assert release.wait(timeout=TEST_WAIT_SECONDS)
-        return original(candidate)
-
-    monkeypatch.setattr(pipeline, "publish_candidate", paused_publication)
-    for account_id in accounts:
-        await scheduler.schedule(account_id, 1)
-    assert await asyncio.to_thread(both_entered.wait, TEST_WAIT_SECONDS)
-    release.set()
-    states = await asyncio.gather(*(scheduler.wait(item) for item in accounts))
-    assert all(state.availability is AvailabilityStatus.AVAILABLE for state in states)
-    assert await scheduler.close(timeout=2)
-
-
-def test_delayed_stale_candidate_cannot_replace_newer_publication() -> None:
-    account_id = "synthetic-serialized-publication-account"
-    source = MutableCanonicalSource({account_id: 1})
-    pipeline = AnalyticsPipeline(source)
-    first = pipeline.build_candidate(account_id)
-    source.revisions[account_id] = 2
-    second = pipeline.build_candidate(account_id)
-    assert pipeline.publish_candidate(second).changed
-    with pytest.raises(CanonicalRevisionChanged):
-        pipeline.publish_candidate(first)
-    assert pipeline.projections.get(account_id).source_revision == 2  # type: ignore[union-attr]
-
-
-@pytest.mark.asyncio
-async def test_analyzer_config_digest_invalidates_same_revision_projection() -> None:
-    repositories = create_canonical_repositories("memory")
-    payload = await seed(repositories, "creator-alpha")
-    graph_repository = InMemoryGraphRepository()
-    projections = InMemoryAnalyticsProjectionStore(
-        graph_repository=graph_repository
-    )
-    graph = projections.graph
-    first_pipeline = AnalyticsPipeline(
-        history_source_for(repositories),
-        projections=projections,
-        graph=graph,
-        clock=fixture_clock,
-    )
-    first = first_pipeline.project_account(payload.creator_account_id)
-
-    class ChangedSentimentConfig(RuleBasedSentimentAnalyzer):
-        config_digest = stable_config_digest(
-            name=RuleBasedSentimentAnalyzer.name,
-            revision=RuleBasedSentimentAnalyzer.revision,
-            config={"synthetic_threshold": 0.2},
-        )
-
-    changed_pipeline = AnalyticsPipeline(
-        history_source_for(repositories),
-        projections=projections,
-        graph=graph,
-        enrichment=EnrichmentStage(sentiment=ChangedSentimentConfig()),
-        clock=fixture_clock,
-    )
-    changed = changed_pipeline.project_account(payload.creator_account_id)
-
-    before = first.artifact.projection
-    after = changed.artifact.projection
-    assert before.source_revision == after.source_revision == 1
-    assert after.projection_generation == before.projection_generation + 1
-    assert after.pipeline_config_digest != before.pipeline_config_digest
-    assert after.projection_digest != before.projection_digest
-    assert changed.changed is True
-    assert all(item.config_digest.startswith("sha256:") for item in after.analyzers)
-    assert {item.mode for item in after.analyzers} == {AnalysisMode.BASELINE}
-    assert {item.calibration_status for item in after.analyzers} == {
-        CalibrationStatus.NOT_CALIBRATED
-    }
-
-
-@pytest.mark.asyncio
 async def test_naive_protocol_timestamp_is_sanitized_at_analytics_boundary() -> None:
     private_naive = datetime(2042, 3, 4, 5, 6, 7, 890123)
     private_value = private_naive.isoformat()
@@ -1677,12 +798,10 @@ async def test_aware_timestamps_and_equal_time_source_order_survive_sqlite(
         "sqlite", canonical_path=database_path
     )
     seed_canonical_snapshot(repositories.history, ordered_payload)
-    run = AnalyticsPipeline(
-        history_source_for(repositories), clock=fixture_clock
-    ).project_account(
-        ordered_payload.creator_account_id
-    )
-    projection = run.artifact.projection
+    artifact = export_account(ordered_payload.creator_account_id,
+                              history_source_for(repositories).account_read_model(ordered_payload.creator_account_id),
+                              cutoff=historical_retention_cutoff(fixture_clock()))
+    projection = artifact.projection
     assert all(
         item.sent_at.tzinfo is not None and item.sent_at.utcoffset() is not None
         for item in projection.message_enrichments
@@ -1706,11 +825,11 @@ async def test_aware_timestamps_and_equal_time_source_order_survive_sqlite(
     assert metrics.response_opportunity_count == metrics.responded_count == 1
     ids = [stable_node_id(projection.account_ref, GraphNodeKind.MESSAGE, m.message_ref)
            for m in projection.message_enrichments]
-    messages = [node for node in run.artifact.nodes if node.kind == GraphNodeKind.MESSAGE]
+    messages = [node for node in artifact.nodes if node.kind == GraphNodeKind.MESSAGE]
     assert all("source_ordinal" not in node.properties for node in messages)
     assert {node.node_id for node in messages} == set(ids)
-    assert {edge.target_id for edge in run.artifact.edges if edge.relation.value == "contains"} == set(ids)
-    assert [(edge.source_id, edge.target_id, edge.sequence) for edge in run.artifact.edges
+    assert {edge.target_id for edge in artifact.edges if edge.relation.value == "contains"} == set(ids)
+    assert [(edge.source_id, edge.target_id, edge.sequence) for edge in artifact.edges
             if edge.relation.value == "precedes"] == [(*ids, None)]
 
     restarted = create_canonical_repositories(
@@ -1721,11 +840,8 @@ async def test_aware_timestamps_and_equal_time_source_order_survive_sqlite(
     )
     restarted_messages = restarted_account.conversations[chat["chat_id"]]["messages"]
     assert [item["source_ordinal"] for item in restarted_messages] == [0, 1]
-    restarted_projection = AnalyticsPipeline(
-        history_source_for(restarted), clock=fixture_clock
-    ).project_account(
-        ordered_payload.creator_account_id
-    ).artifact.projection
+    restarted_projection = export_account(ordered_payload.creator_account_id, restarted_account,
+                                          cutoff=historical_retention_cutoff(fixture_clock())).projection
     assert [
         item.message_ref for item in restarted_projection.message_enrichments
     ] == [
@@ -1743,11 +859,35 @@ async def test_aware_timestamps_and_equal_time_source_order_survive_sqlite(
     assert restarted_projection.conversation_metrics[0].responded_count == 1
 
 
+def test_exact_order_tie_uses_message_id_even_when_the_opposite_message_was_stored_first():
+    payload = snapshot("creator-beta")
+    chat = payload.chats[0]
+    sent = "2026-07-19T10:00:00Z"
+    first, second = [dict(item, message_id=key, chat_id=chat["chat_id"], sent_at=sent, direction=direction)
+                     for item, key, direction in zip(payload.messages, ("a-first", "z-second"), ("inbound", "outbound"))]
+    account = payload.creator_account_id
+    seed_canonical_snapshot(transport_manager.history, replace(payload, chats=[chat], messages=[second, first]))
+    runtime = analytics_runtime.analytics_runtime()
+    with runtime.source.history.database.transaction() as db:
+        # Assign synthetic places explicitly so this remains a tie even if ingestion changes its write order.
+        db.execute("""UPDATE account_messages SET rowid=CASE message_id WHEN 'a-first' THEN 100002 ELSE 100001 END,
+                      winning_source_seq=1, winning_stream_epoch=1 WHERE creator_account_id=?""", (account,))
+    follow(runtime)
+    with runtime.rows.projections.database.read() as db:
+        rows = list(db.execute("SELECT place,at,stream_epoch,source_seq,message_id FROM message_analysis ORDER BY place"))
+        assert [row["message_id"] for row in rows] == ["z-second", "a-first"]
+        assert rows[0][1:4] == rows[1][1:4]
+    metrics = insights_service.saved_metrics(account)["creator_metrics"]
+    assert metrics["response_opportunity_count"] == metrics["responded_count"] == 1
+    assert metrics["average_response_seconds"] == 0
+
+
 @pytest.mark.asyncio
-async def test_analytics_surfaces_store_only_domain_separated_opaque_references(
+async def test_message_id_only_occurs_in_the_encrypted_ordering_column_never_in_analytics_outputs(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO)
     account_marker = "SYNTHETIC-ACCOUNT-PRIVATE-41"
     platform_marker = "SYNTHETIC-PLATFORM-PRIVATE-42"
     conversation_marker = "SYNTHETIC-CONVERSATION-PRIVATE-43"
@@ -1775,84 +915,35 @@ async def test_analytics_surfaces_store_only_domain_separated_opaque_references(
         messages=[message],
     )
     canonical_path = tmp_path / "canonical.sqlite3"
-    # This must not collide with create_canonical_repositories' own
-    # auto-derived read-model projection file (canonical_path with
-    # "projections.sqlite3"); the analytics projection store and the
-    # protocol-v2 read-model projection are different schemas in different
-    # files (see app.core.config.Settings.analytics_projection_database_path).
-    projection_path = tmp_path / "analytics-projections.sqlite3"
     repositories = create_canonical_repositories(
         "sqlite", canonical_path=canonical_path
     )
     seed_canonical_snapshot(repositories.history, private_payload)
-    stores = create_analytics_stores(
-        "sqlite",
-        projections_path=projection_path,
-        canonical_path=canonical_path,
-        activation=repositories.projection_activation,
-        canonical_identity_reader=lambda account_id: (
-            canonical_identity(history_source_for(repositories).account_read_model(account_id))
-            if history_source_for(repositories).account_exists(account_id)
-            else None
-        ),
-        retention_clock=fixture_clock,
-    )
-    pipeline = AnalyticsPipeline(
-        history_source_for(repositories),
-        projections=stores.projections,
-        graph=stores.graph,
-        clock=fixture_clock,
-    )
-    artifact = pipeline.project_account(account_marker).artifact
-    partition_ref = account_ref(account_marker)
-    stores.graph.compute_centrality(
-        partition_ref,
-        algorithm="degree",
-        bounds=GraphAlgorithmBounds(
-            creator_account_id=partition_ref,
-            start_time=datetime(2020, 1, 1, tzinfo=timezone.utc),
-            end_time=datetime(2035, 1, 1, tzinfo=timezone.utc),
-            max_hops=8,
-            max_nodes=1_000,
-            max_edges=2_000,
-        ),
-        seed=701,
-    )
-
-    projection_database = stores.database
-    assert projection_database is not None
-    with projection_database.read() as connection:
-        derived_rows = {
-            table: [tuple(row) for row in connection.execute(f"SELECT * FROM {table}")]
-            for table in (
-                "projection_generations",
-                "analytics_projections",
-                "graph_nodes",
-                "graph_edges",
-                "graph_partition_stats",
-                "graph_algorithm_metrics",
-            )
-        }
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    derived_surface = json.dumps(
-        {
-            "artifact": artifact.model_dump(mode="json"),
-            "rows": derived_rows,
-        },
-        sort_keys=True,
-        default=str,
-    )
-
+    artifact = export_account(account_marker, history_source_for(repositories).account_read_model(account_marker),
+                              cutoff=historical_retention_cutoff(fixture_clock()))
     seed_canonical_snapshot(transport_manager.history, private_payload)
-    default_account = HistoryAnalyticsSource(transport_manager.history).account_read_model(account_marker)
-    analytics_runtime.analytics_pipeline()._retention_clock = fixture_clock
-    default_scheduler = analytics_runtime.projection_scheduler()
-    await default_scheduler.schedule(account_marker, default_account.view_revision)
-    await default_scheduler.wait(account_marker)
+    runtime = analytics_runtime.analytics_runtime()
+    follow(runtime)
+    projection_path = runtime.rows.projections.path
+    markers = (account_marker, platform_marker, conversation_marker, message_marker, display_marker, content_marker)
+    # ADR 0020 requires the message ID as the last ordering key. No other column needs a raw ID.
+    occurrences = []
+    with runtime.rows.projections.database.read() as connection:
+        for table, in connection.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            for row in connection.execute('SELECT * FROM "' + table.replace('"', '""') + '"'):
+                for column, value in zip(row.keys(), row):
+                    encoded = value if isinstance(value, bytes) else str(value).encode()
+                    for marker in markers:
+                        if marker.encode() in encoded:
+                            occurrences.append((table, column, value))
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert occurrences == [("message_analysis", "message_id", message_marker)]
+    derived_surface = artifact.model_dump_json()
     bind_session(account_marker)
-    caplog.set_level(logging.INFO)
     with TestClient(app) as client:
         full_response = client.get("/api/v1/insights/full")
+        saved = insights_service.saved_metrics(account_marker)
+        assert saved is not None
         error_response = client.get(
             "/api/v1/insights/full",
             params={"start_date": content_marker},
@@ -1861,7 +952,7 @@ async def test_analytics_surfaces_store_only_domain_separated_opaque_references(
     assert error_response.status_code == 422
 
     rest_analytics_surfaces = (
-        json.dumps(insights_service.saved_metrics(account_marker)),
+        json.dumps(saved),
         full_response.text,
         error_response.text,
     )
@@ -1870,14 +961,7 @@ async def test_analytics_surfaces_store_only_domain_separated_opaque_references(
         for record in caplog.records
         if record.name.startswith("app.")
     )
-    for marker in (
-        account_marker,
-        platform_marker,
-        conversation_marker,
-        message_marker,
-        display_marker,
-        content_marker,
-    ):
+    for marker in markers:
         assert marker not in derived_surface
         assert all(marker not in surface for surface in rest_analytics_surfaces)
         assert marker not in application_logs
@@ -1891,14 +975,7 @@ async def test_analytics_surfaces_store_only_domain_separated_opaque_references(
         )
         if candidate.exists()
     )
-    for marker in (
-        account_marker,
-        platform_marker,
-        conversation_marker,
-        message_marker,
-        display_marker,
-        content_marker,
-    ):
+    for marker in markers:
         assert marker.encode() not in projection_bytes
 
     same_source_refs = {
@@ -2032,28 +1109,11 @@ async def test_range_and_baseline_provenance_are_explicit_on_every_full_slice() 
 
 @pytest.mark.asyncio
 async def test_zero_denominators_are_unavailable_instead_of_fabricated() -> None:
-    repositories = create_canonical_repositories("memory")
-    payload = await seed(repositories, "creator-alpha")
-    projection = AnalyticsPipeline(
-        history_source_for(repositories), clock=fixture_clock
-    ).project_account(
-        payload.creator_account_id
-    ).artifact.projection
-    outbound = next(
-        item
-        for item in projection.message_enrichments
-        if item.direction is MessageDirection.OUTBOUND
-    )
-    response_window = AnalyticsWindow(
-        scope=WindowScope.REQUESTED,
-        start=outbound.sent_at,
-        end=outbound.sent_at,
-    )
-    response = insights_service._response_metrics(
-        projection,
-        [outbound],
-        response_window,
-    )
+    payload = await seed_default("creator-alpha")
+    outbound = next(item for item in payload.messages if item["direction"] == "outbound")
+    when = datetime.fromisoformat(outbound["sent_at"])
+    response = (await insights_service.build_analytics_update(
+        payload.creator_account_id, when, when)).response_time_metrics
     assert response.response_coverage is None
     assert response.silence_percentage is None
     assert response.average_handling_time_minutes is None
@@ -2061,17 +1121,9 @@ async def test_zero_denominators_are_unavailable_instead_of_fabricated() -> None
     assert response.provenance.sample_coverage is None
     assert response.provenance.unavailable_reason == "no_response_opportunities"
 
-    topic_message = next(
-        item
-        for item in projection.message_enrichments
-        if item.topic_entities.topics
-    )
-    topic_window = AnalyticsWindow(
-        scope=WindowScope.REQUESTED,
-        start=topic_message.sent_at - timedelta(hours=2),
-        end=topic_message.sent_at,
-    )
-    topic_metrics = insights_service._topic_metrics([topic_message], topic_window)
+    when = min(datetime.fromisoformat(item["sent_at"]) for item in payload.messages)
+    topic_metrics = (await insights_service.build_analytics_update(
+        payload.creator_account_id, when - timedelta(hours=2), when)).topics
     assert topic_metrics
     assert all(item.trend is None for item in topic_metrics)
     assert {item.trend_unavailable_reason for item in topic_metrics} == {
@@ -2292,15 +1344,7 @@ async def test_rebuild_pins_one_source_transaction_across_path_swap(
     database = ReadOnlyCanonicalDatabase(alpha_path)
     with database:
         database.validate_schema()
-        # Mirrors app.analytics.rebuild._open_source's own construction: the
-        # pinned read-only connection is bound directly and HistoryRepository
-        # itself is never touched (see HistoryAnalyticsSource._read), so an
-        # uninitialized instance is safe here. rebuild.py no longer defines a
-        # standalone SQLiteIngestionRepository class.
-        source = HistoryAnalyticsSource(
-            HistoryRepository.__new__(HistoryRepository),
-            connection=database.connection,
-        )
+        source = HistoryAnalyticsSource(connection=database.connection)
         with database.read() as first, database.read() as second:
             assert first is second
         assert source.account_exists(alpha.creator_account_id)

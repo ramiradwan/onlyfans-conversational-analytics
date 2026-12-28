@@ -203,7 +203,7 @@ def test_dense_time_bucket_refuses_within_record_budget(stored):
     resolver, ref, source = prepared(stored)
     with pytest.raises(QuestionLimitExceeded):
         resolve(stored, resolver, ref, source)
-    assert not hasattr(source._question_scope_local, 'connection')
+    assert stored.database.open_connection_count(stored.database.path) == 0
 
 
 def test_old_tail_is_skipped_by_utc_index_and_selection_never_materializes_thread(stored, monkeypatch):
@@ -218,7 +218,7 @@ def test_old_tail_is_skipped_by_utc_index_and_selection_never_materializes_threa
         description = ' '.join(str(row[-1]) for row in plan)
         assert 'SEARCH' in description and 'account_messages_context' in description and 'TEMP B-TREE' not in description
     resolver, ref, source = prepared(stored)
-    monkeypatch.setattr(source, 'conversation_read_model', lambda *a, **k: pytest.fail('whole conversation read'))
+    monkeypatch.setattr(source, 'account_read_model', lambda *a, **k: pytest.fail('whole account read'))
     response = resolve(stored, resolver, ref, source)
     assert len(response.items) == 2 and response.anchor_index == 0
     assert not response.has_earlier_stored_items
@@ -401,7 +401,7 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
 
         def race(db, source, account, location, plan, now, budget, **kwargs):
             page = original(db, source, account, location, plan, now, budget, **kwargs)
-            selected.append(True)
+            selected.append(db)
             if fault == 'cancel':
                 raise QuestionCancelled()
             if fault == 'deadline':
@@ -409,7 +409,7 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
             elif fault == 'expiry':
                 x.f.clock.now += timedelta(days=31)
             elif fault == 'publication':
-                with x.f.stores.database.transaction() as writer:
+                with x.f.stores.projections.database.transaction() as writer:
                     writer.execute('UPDATE nlp_report_state SET publication_id=?,cut_at=cut_at-1', (uuid4().hex,))
             else:
                 neighbor = next(item for item in page[0] if item.location != location)
@@ -422,9 +422,8 @@ def test_context_final_checks_after_selection(env, tmp_path, monkeypatch, fault)
         monkeypatch.setattr(evidence_context, 'neighbors', race)
         status = client.post(CONTEXT, json=request).status_code
         assert status in (404, 503)
-        assert selected == [True]
-        assert not hasattr(x.f.source._question_scope_local, 'connection')
-        assert not hasattr(x.f.source._question_scope_local, 'lease')
+        assert len(selected) == 1
+        assert not x.repository.database.owns_connection(selected[0])
         from app.services.insights_service import analytics_runtime
         resources = analytics_runtime().questions
         assert resources._slots.acquire(blocking=False) and resources._slots.acquire(blocking=False)
@@ -536,9 +535,8 @@ def subject_pair(env, *, incoming=-15, oldest=False):
 
 @pytest.fixture
 def subject_case(env, tmp_path, tmp_path_factory, monkeypatch):
-    from tests.continuous_analytics_fixture import cleanup
+    from tests.continuous_analytics_fixture import cleanup, reopen_fixture
     from tests.test_analytics_evidence import _assert_no_journal
-    from tests.test_append_materialization_work import _reopen
 
     # Expiry applies to the whole publication, so each timeline needs its own cut.
     reports = {}
@@ -547,7 +545,7 @@ def subject_case(env, tmp_path, tmp_path_factory, monkeypatch):
         with report_client(x, tmp_path / variant, monkeypatch) as (client, _, identity):
             pin = _pin(client)
         paths = (x.repository.database.path, x.f.repositories.projection_database.path,
-                 x.f.stores.database.path, identity.auth.database.path)
+                 x.f.stores.projections.database.path, identity.auth.database.path)
         for path in paths:
             _assert_no_journal(path)
         reports[variant] = x.now, identity.session, pin, paths
@@ -558,7 +556,7 @@ def subject_case(env, tmp_path, tmp_path_factory, monkeypatch):
         directory = tmp_path_factory.mktemp('subject')
         for path in paths:
             copyfile(path, directory / path.name)
-        f = _reopen(directory, now)
+        f = reopen_fixture(directory, now)
         try:
             f.clock.now += timedelta(seconds=advance)
             case = SimpleNamespace(f=f, now=now, repository=f.repositories)
@@ -676,7 +674,7 @@ def _refuse_after_selection(x, anchor, fault):
         page = original(*args, **kwargs)
         selected.append(len(page[0]))
         if fault == 'publication':
-            with x.f.stores.database.transaction() as db:
+            with x.f.stores.projections.database.transaction() as db:
                 db.execute('UPDATE nlp_report_state SET publication_id=?,cut_at=cut_at-1', (uuid4().hex,))
         elif fault == 'access':
             with x.identity.auth.database.transaction() as db:

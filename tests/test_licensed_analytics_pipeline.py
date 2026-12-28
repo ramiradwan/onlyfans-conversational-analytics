@@ -1,45 +1,44 @@
-from __future__ import annotations
+"""New analysis needs the account's stored authority, including during initial fill."""
 
 import pytest
 
-from app.analytics.licensed_pipeline import LicensedAnalyticsPipeline
+from app.analytics import runtime
+from app.analytics.canonical_source import HistoryAnalyticsSource
+from app.analytics.message_analysis.rows import MessageAnalyzer
+from app.core.config import settings
+from app.persistence.factory import create_canonical_repositories
+from app.security import analysis_authorization
 from app.security.runtime_policy import RuntimeAuthorizationDenied
+from tests.analytics_fixture_clock import fixture_clock
+from tests.analytics_runtime_fixture import follow
+from tests.test_analytics_backend_rework import seed_canonical_snapshot, snapshot
 
-pytestmark = [pytest.mark.ci_tier('integration')]
-
-
-class _UnusedSource:
-    def __init__(self) -> None:
-        self.touched = False
-
-    def account_exists(self, creator_account_id: str) -> bool:
-        self.touched = True
-        raise AssertionError("canonical state must not be read before authorization")
-
-    def account_read_model(self, creator_account_id: str):
-        self.touched = True
-        raise AssertionError("canonical state must not be read before authorization")
-
-    def account_revisions(self):
-        self.touched = True
-        raise AssertionError("canonical state must not be read before authorization")
+pytestmark = [pytest.mark.ci_tier("integration")]
 
 
-def test_candidate_build_denies_before_canonical_analysis_work(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _UnusedSource()
-    pipeline = LicensedAnalyticsPipeline(source)  # type: ignore[arg-type]
+def test_refusal_prevents_the_first_message_from_reaching_the_analyzer(monkeypatch, tmp_path):
+    payload = snapshot("creator-beta")
+    repositories = create_canonical_repositories("sqlite", canonical_path=tmp_path / "history.sqlite3")
+    seed_canonical_snapshot(repositories.history, payload)
+    checked = []
 
-    def deny(store, creator_account_id: str):
+    def deny(store, account):
+        checked.append(account)
         raise RuntimeAuthorizationDenied("Current analysis admission is required")
 
-    monkeypatch.setattr(
-        "app.analytics.licensed_pipeline.require_stored_analysis_run",
-        deny,
-    )
-
-    with pytest.raises(RuntimeAuthorizationDenied, match="analysis admission"):
-        pipeline.build_candidate("creator-1")
-
-    assert source.touched is False
+    monkeypatch.setattr(settings, "identity_binding_source", "verified_grants")
+    monkeypatch.setattr(analysis_authorization, "require_stored_analysis_run", deny)
+    monkeypatch.setattr(runtime, "_auth_store", lambda _: object())
+    monkeypatch.setattr(runtime, "_utc_now", fixture_clock)
+    monkeypatch.setattr(MessageAnalyzer, "__call__", lambda *_: pytest.fail("unlicensed analysis"))
+    previous = runtime._DEFAULT_CONFIGURATION
+    owned = runtime.configure_default_analytics_runtime(HistoryAnalyticsSource(repositories.history),
+        backend="sqlite", projections_path=tmp_path / "rows.sqlite3")
+    try:
+        follow(owned)
+        assert set(checked) == {payload.creator_account_id}
+        with owned.rows.projections.database.read() as db:
+            assert not db.execute("SELECT 1 FROM message_analysis").fetchone()
+    finally:
+        runtime.reset_analytics_runtimes()
+        runtime._DEFAULT_CONFIGURATION = previous

@@ -11,7 +11,7 @@ import zipfile
 import pytest
 
 from tools import analytics_qualification as q
-from tools.analytics_qualification_packaged import artifact_context, extracted_files, check_cancellation
+from tools.analytics_qualification_packaged import artifact_context, extracted_files, check_interruption
 from tools.analytics_qualification_package_process import (
     PackagedProcess, ReceiptStream, receipt_account, settings_environment_names,
 )
@@ -59,8 +59,9 @@ def test_semantic_hardware_is_measured_and_source_is_exact():
     assert check_track(MANIFEST, context, f"questions/{PROFILE}/empty/fresh", payload, context["source"])
 
 
-def test_older_protocol_records_do_not_gain_the_source_exception():
-    previous = dict(MANIFEST, protocol="a07-closure.v1")
+@pytest.mark.parametrize("protocol", ["a07-closure.v1", "analytics-closure.v2"])
+def test_older_protocol_records_do_not_gain_the_source_exception(protocol):
+    previous = dict(MANIFEST, protocol=protocol)
     assert check_track(previous, {"source": {}}, f"questions/{PROFILE}/empty/fresh", semantic(), {}) is None
     assert len(q.required_jobs(MANIFEST)) == 38
     assert MANIFEST["limits"]["visibility_seconds"] == 10
@@ -68,7 +69,7 @@ def test_older_protocol_records_do_not_gain_the_source_exception():
 
 
 def mutation():
-    return {"phase": "100_edits", "source_before": {"messages": 100000, "revision": 101},
+    return {"phase": "100_conflicting_observations", "source_before": {"messages": 100000, "revision": 101},
         "source_after": {"messages": 100000, "revision": 301},
         "clocks": {"durable_canonical_commit": 1.0},
         "admitted_commits": [{"receipt_id": str(index), "origin": "authorized_agent",
@@ -109,8 +110,8 @@ def test_creator_deletions_require_the_authenticated_vault_origin():
     assert check_admitted_mutation(MANIFEST, phase) == []
 
 
-def test_unchanged_build_cannot_hide_a_revision_change():
-    phase = {"phase": "unchanged_rebuild", "admitted_commits": [],
+def test_unchanged_read_cannot_hide_a_revision_change():
+    phase = {"phase": "unchanged_read", "admitted_commits": [],
              "source_before": {"revision": 1}, "source_after": {"revision": 2}}
     assert check_admitted_mutation(MANIFEST, phase)
 
@@ -213,6 +214,26 @@ def test_production_unknown_is_not_a_positive_match_and_coverage_is_independent(
     assert not check_unknown_question(changed)
 
 
+def test_api_read_and_visible_result_must_agree_in_one_process_lifetime():
+    from tools.analytics_qualification_packaged import _observed_read
+    body = {"page": {"rows": [], "total_matching_conversations": 0,
+        "evaluated_conversation_count": 1, "undetermined_conversation_count": 1,
+        "coverage": {"history": "unknown", "ordering": "inferred"}},
+        "question": {"snapshot": {"source_revision": 9, "source_message_count": 100}}}
+    events = [event(1, "startup"), event(5, "shutdown"), event(6, "footer")]
+    observation = {"read_ns": 102, "received_ns": 104, "api": deepcopy(body), "result": body,
+        "rows_current_ns": 105, "position": {"applied_revision": 9, "completed_deletion_revision": 0},
+        "ui": {"body": body, "status": 200, "visible": True, "source_links": 0, "positive_rows": 0,
+               "uncertainty_visible": True, "uncertainty_guidance_present": True}}
+    assert _observed_read(observation, events)
+    assert not _observed_read(dict(observation, read_ns=105), events)
+    assert not _observed_read(dict(observation, received_ns=106), events)
+    assert not _observed_read(dict(observation, rows_current_ns=103), events)
+    assert not _observed_read(dict(observation, position={"applied_revision": 8}), events)
+    observation["api"]["question"]["snapshot"]["source_revision"] -= 1
+    assert not _observed_read(observation, events)
+
+
 @pytest.mark.parametrize("value", [None, [], {}, {"page": None}, {"question": None}, {"page": {"coverage": []}}])
 def test_malformed_question_evidence_is_rejected(value):
     assert not check_unknown_question(value)
@@ -228,11 +249,13 @@ def test_independent_fixture_preserves_capture_fields_and_mutation_sets():
     assert rows["matrix-input-500"][1:3] == ["chat-1", "chat-1"]
     assert rows["matrix-input-600"][-1] == "outbound"
     fixture.append("matrix-current", 1)
-    fixture.edit()
+    fixture.offer_conflicts()
     fixture.delete()
     fixture.history_batch(0)
     assert len(fixture.rows()) == 1002
-    assert fixture.messages["matrix-input-0"][3] == "Synthetic changed support 0"
+    assert fixture.messages["matrix-input-0"][3] == "Synthetic support message 0"
+    assert fixture.conflicts["matrix-input-0"] == "Synthetic changed support 0"
+    assert len(fixture.conflicts) == 100
     assert "matrix-input-100" not in fixture.messages
     assert fixture.messages["matrix-history-0"][4] == "2026-08-28T08:00:00.000Z"
 
@@ -300,30 +323,67 @@ process.stdout.write(JSON.stringify([...canonical.values()]));
     ])
     expected = Fixture(config["size"], config["evaluation_clock"])
     expected.append("matrix-current", 1)
-    expected.edit()
+    expected.offer_conflicts()
+    # Check what was offered before canonical storage keeps the original wording.
+    for identity, text in expected.conflicts.items():
+        expected.messages[identity][3] = text
     for batch in (0, 99):
         expected.history_batch(batch)
     assert actual == expected.rows()
 
 
-@pytest.mark.parametrize("fault", [None, "completed", "different_attempt", "before_request", "not_full", "missing"])
-def test_cancellation_requires_the_same_running_full_build(fault):
-    record = {"process_instance": "42:synthetic", "attempt_id": "build-1", "request_ns": 100,
-              "started_sequence": 2, "cancelled_sequence": 3}
-    start = event(2, "build_started", attempt_id="build-1", full_rebuild=True,
-                  account_ref="a" * 64, canonical_revision=42)
-    cancel = event(3, "build_cancelled", attempt_id="build-1", full_rebuild=True,
-                   account_ref="a" * 64, canonical_revision=42)
+@pytest.mark.parametrize("kind", ["build_started", "activation_commit", "scheduler_drained"])
+def test_retired_events_do_not_qualify(tmp_path, kind):
+    with pytest.raises(ValueError, match="lifecycle_identity_sequence_or_clock_invalid"):
+        stream(tmp_path).append(json.dumps(event(2, kind)).encode(), 200)
+
+
+@pytest.mark.parametrize("fault", [None, "completed", "never_started", "different_account", "before_request",
+                                    "wrong_process", "missing", "foreign_origin", "missing_commit",
+                                    "unjoined", "stale_head", "unearned_progress", "incomplete", "all_rows", "no_rows"])
+def test_interruption_requires_applied_and_pending_commits_from_this_burst(fault):
+    account = "synthetic-continuous-owner"
+    identity = "42:" + "a" * 64
+    before = {"process_instance": identity, "source_after": {"messages": 3, "revision": 41},
+              "verified_at_ns": 101}
+    record = {"process_instance": identity, "request_ns": 102, "applied_revision": 42, "stored_message_count": 4,
+              "source_revision": 44, "message_count": 5}
+
+    def commit(sequence, revision, count):
+        return event(sequence, "canonical_commit", account_ref=receipt_account("a" * 64, account),
+                     canonical_revision=revision, admitted_events=1, origin="authorized_agent",
+                     before_message_count=count - 1, after_message_count=count)
+
+    events = [event(1, "startup"), commit(2, 42, 4), commit(3, 44, 5),
+              event(4, "shutdown", workers_joined=True), event(5, "footer", complete=True)]
     if fault == "completed":
-        cancel["event_type"] = "build_completed"
-    elif fault == "different_attempt":
-        cancel["attempt_id"] = "build-2"
+        record["applied_revision"] = 44
+    elif fault == "never_started":
+        record["applied_revision"] = 41
+    elif fault == "different_account":
+        events[2]["account_ref"] = "0" * 64
     elif fault == "before_request":
-        record["request_ns"] = 200
-    elif fault == "not_full":
-        start["full_rebuild"] = False
-    streams = {} if fault == "missing" else {record["process_instance"]: [start, cancel]}
-    assert bool(check_cancellation(record, streams)) is (fault is not None)
+        record["request_ns"] = 103
+    elif fault == "wrong_process":
+        before["process_instance"] = "other"
+    elif fault == "foreign_origin":
+        events[1]["origin"] = "creator_vault"
+    elif fault == "missing_commit":
+        events.pop(1)
+    elif fault == "unjoined":
+        events[-2]["workers_joined"] = False
+    elif fault == "stale_head":
+        record["source_revision"] = 46
+    elif fault == "unearned_progress":
+        record["applied_revision"] = 40
+    elif fault == "incomplete":
+        events[-1]["complete"] = False
+    elif fault == "all_rows":
+        record["stored_message_count"] = 5
+    elif fault == "no_rows":
+        record["stored_message_count"] = 3
+    streams = {} if fault == "missing" else {identity: events}
+    assert bool(check_interruption(record, streams, before, account, 5)) is (fault is not None)
 
 
 def test_launch_failure_closes_both_private_pipes(tmp_path, monkeypatch):

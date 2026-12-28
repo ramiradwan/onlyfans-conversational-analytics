@@ -12,19 +12,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.factory import create_analytics_stores
 from app.persistence import retention as module
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.retention import CreatorVaultRetention, _iso
 from app.services.retention_maintenance import SWEEP_TRANSACTION_SECONDS, RetentionMaintenance
 from tests import test_creator_vault_retention as vault
-from tests.continuous_analytics_fixture import ACCOUNT, advance
+from tests.continuous_analytics_fixture import ACCOUNT, advance, reopen_fixture
 from tests.test_findings_erasure import finish, resources
 from tests.test_report_maintenance import _insert_chat, _insert_message, authority_basis, drain, env, maintained
 
 pytestmark = pytest.mark.ci_tier("integration")
-STORES = ("canonical.sqlite3", "projections.sqlite3", "analytics.sqlite3")
 CHATS = ("kept", "lost", "mixed", "shared")
 ARCHIVES = {"none": ("disabled", None), "finite": ("finite", 40), "unlimited": ("indefinite_until_delete", None)}
 LATER = timedelta(days=22)
@@ -32,6 +29,7 @@ LATER = timedelta(days=22)
 CHANCE = {
     "account_heads": {"updated_at"},
     "canonical_revision_marks": {"mark"},
+    "message_analysis_accounts": {"mark"},
     "analytics_source_tokens": {"token"},
     "analytics_change_heads": {"safety_identity"},
     # All of these changes belong to one commit. Only their order within it differs.
@@ -47,7 +45,6 @@ SEVERAL = {
     "account_heads": {"view_revision"},
     "canonical_change_record": {"revision"},
     "projection_accounts": {"read_revision"},
-    "generation_content_epoch": {"value"},
     "nlp_accounts": {"admission_epoch", "queue_epoch"},
     "nlp_report_state": {"publication_revision"},
 }
@@ -102,24 +99,22 @@ def history(x, rng, archive):
     x.f.repositories.projection.catch_up(ACCOUNT)
     drain(x)
     maintained(x, x.cut)
+    x.f.follow()
     return {row[1]: row[0] for row in rows
             if row[4] + LATER.days >= (30 if row[1] in unarchived else horizon or 10 ** 6)}
 
 
 def opened(folder, clock):
     """Open the stores as a new process does."""
-    repositories = create_canonical_repositories("sqlite", canonical_path=folder / STORES[0])
-    source = HistoryAnalyticsSource(repositories.history)
-    stores = create_analytics_stores("sqlite", projections_path=folder / STORES[2], activation=repositories.projection_activation,
-                                     canonical_identity_reader=source.read_identity, retention_clock=lambda: clock.now)
-    return SimpleNamespace(repositories=repositories, source=source, stores=stores, clock=clock,
-        retention=CreatorVaultRetention(repositories.database, clock=lambda: clock.now, indefinite_gate=lambda: True))
+    f = reopen_fixture(folder, clock.now)
+    f.retention = CreatorVaultRetention(f.repositories.database, clock=lambda: f.clock.now, indefinite_gate=lambda: True)
+    return f
 
 
 def contents(f, *, several=False):
     """Every table of the three stores, without the columns of CHANCE."""
     result = {}
-    for database in (f.repositories.database, f.repositories.projection_database, f.stores.database):
+    for database in (f.repositories.database, f.repositories.projection_database, f.stores.projections.database):
         with database.read() as db:
             for table, in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
                 if table in QUEUES or several and table in ("projection_change_log", "projection_activation_intents"):
@@ -137,7 +132,10 @@ def contents(f, *, several=False):
 
 def replay(f):
     f.repositories.projection.catch_up(ACCOUNT)
+    f.follow()
     finish(resources(f)[2])
+    # Its random mark is omitted from contents. Verify the match in each copy.
+    assert f.rows.read(ACCOUNT, lambda rows: rows.creator_metrics is not None, timeout=0)
 
 
 def replay_rows(f):
@@ -174,6 +172,7 @@ def test_messages_expiring_together_leave_what_one_at_a_time_leaves(env, tmp_pat
     before = contents(f)
     saved = {row["message_id"] for row in before["analytics.sqlite3", "nlp_report_sources"]}
     assert saved >= set(due) and before["analytics.sqlite3", "nlp_report_findings"]
+    assert {row["message_id"] for row in before["analytics.sqlite3", "message_analysis"]} == saved
     for slot in (0, 1):
         assert {row["message_id"] for row in before["projections.sqlite3", "projection_messages"]
                 if row["projection_slot"] == slot} == saved, "the replay changes two filled inbox slots"
@@ -192,7 +191,7 @@ def test_messages_expiring_together_leave_what_one_at_a_time_leaves(env, tmp_pat
     replay(single)
     assert contents(f) == contents(single)
     for (_, table), records in contents(f).items():
-        if table in ("account_messages", "projection_messages", "nlp_sources", "nlp_report_sources", "nlp_report_findings"):
+        if table in ("account_messages", "projection_messages", "message_analysis", "nlp_sources", "nlp_report_sources", "nlp_report_findings"):
             assert not {row["message_id"] for row in records} & set(due), table
 
     removed, finished = [], False

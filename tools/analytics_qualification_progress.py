@@ -11,8 +11,8 @@ import time
 
 from tools import analytics_qualification as q
 
-VERIFICATION_SCHEMA = "analytics-verification-timing.v1"
-COMPONENTS = ("resolve_generation", "canonical_reference", "persisted_generation", "compare")
+VERIFICATION_SCHEMA = "analytics-verification-timing.v2"
+COMPONENTS = ("resolve_source", "canonical_reference", "persisted_rows", "compare")
 
 
 class CollectorProgress:

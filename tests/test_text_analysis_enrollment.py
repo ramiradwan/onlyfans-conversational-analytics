@@ -449,6 +449,63 @@ def saved_selection(x):
         return tuple(row) if row else None
 
 
+@pytest.mark.parametrize('case', ('enabled', 'paired', 'paused', 'retired', 'foreign', 'future', 'conflicting',
+                                  'other_installation'))
+def test_restore_checks_the_enrollment_before_the_first_result(enrolled, tmp_path, case):
+    from app.analytics.database import ProjectionsDatabase
+    from app.analytics.nlp_findings_store import FindingsStore
+    from app.persistence.backup import backup_canonical_database, backup_projections_database
+    from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+
+    x = enrolled
+    current = apply(x, command(x)).current
+    account = current.creator_account_id
+    projections = x.f.stores.projections.database
+    findings = FindingsStore(projections)
+    with x.repo.database.transaction() as db:
+        store = db.execute('SELECT store_id FROM knowledge_store_identity').fetchone()[0]
+        if case in ('paired', 'other_installation'):
+            installation = current.installation_id if case == 'paired' else 'other'
+            db.execute('INSERT INTO authoritative_pair VALUES(1,?,?,?,?,1)',
+                       (uuid4().hex, store, installation, uuid4().hex))
+    assert findings.reconcile_enrollment(account, canonical_store_id=store, current=current, profile=x.profile)
+    if case in ('paused', 'retired'):
+        current = apply(x, command(x, 'pause' if case == 'paused' else 'retire'), fenced=False).current
+        assert findings.reconcile_enrollment(account, canonical_store_id=store, current=current,
+                                             profile=x.profile if current.enrollment_id else None)
+    with projections.transaction() as db:
+        if case == 'foreign':
+            db.execute('UPDATE nlp_enrollment_reconciliation SET canonical_store_id=?', (uuid4().hex,))
+        if case == 'future':
+            db.execute('UPDATE nlp_enrollment_reconciliation SET mode_version=mode_version+1')
+        if case == 'conflicting':
+            db.execute('UPDATE nlp_enrollment_reconciliation SET binding_sha256=?', ('0' * 64,))
+
+    choice = saved_selection(x)
+    assert choice is not None
+    canonical, analysis = tmp_path / 'canonical.backup', tmp_path / 'analysis.backup'
+    backup_canonical_database(x.repo.database, canonical)
+    manifest = backup_projections_database(projections, analysis)
+    assert not manifest.high_water['positions'] and not manifest.high_water['reports']
+    target = tmp_path / 'restored' / 'canonical.sqlite3'
+    derived = target.with_name('analytics.sqlite3')
+    _, restored = restore_backup_pair_with_deletion_barriers(
+        canonical, target, projections_backup=analysis, projections_destination=derived, now=x.f.clock.now,
+    )
+    keep = case in ('enabled', 'paired', 'paused', 'retired')
+    assert target.exists() and derived.exists() == keep
+    assert restored == (manifest if keep else None)
+    with CanonicalSQLite(target).read() as db:
+        assert tuple(db.execute(
+            'SELECT selection_version,state,enrollment_id,profile_sha256 FROM findings_selections '
+            'WHERE installation_id=? AND creator_account_id=?', (current.installation_id, account),
+        ).fetchone()) == choice
+    # A rejected mirror can be reconstructed. A retained one must already agree.
+    mirror = FindingsStore(ProjectionsDatabase(derived))
+    assert mirror.reconcile_enrollment(account, canonical_store_id=store, current=current,
+                                       profile=x.profile if current.enrollment_id else None) is (not keep)
+
+
 @pytest.mark.parametrize('case', ('enabled', 'paused', 'retired', 'missing', 'removed', 'withdrawn',
                                    'different_store', 'different_version', 'different_profile', 'bad_receipt',
                                    'explicit_recovery', 'erased_after_upgrade', 'interrupted', 'over_budget',
@@ -529,9 +586,7 @@ def test_previous_mirror_requires_exact_matching_selection(enrolled, tmp_path, c
             from app.analytics.errors import ProjectionStorageUnavailable
             from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
             owner = None if case == 'missing_owner' else x.repo
-            lazy = LazySQLiteAnalyticsProjectionStore(
-                prior.path, activation=x.f.repositories.projection_activation,
-                canonical_identity_reader=x.f.source.read_identity, contributions=owner)
+            lazy = LazySQLiteAnalyticsProjectionStore(prior.path, contributions=owner)
             patch.setattr(lazy, '_quarantine_unlocked', lambda: pytest.fail('must preserve the old projection'))
             try:
                 with pytest.raises(ProjectionStorageUnavailable):
@@ -553,7 +608,7 @@ def test_previous_mirror_requires_exact_matching_selection(enrolled, tmp_path, c
             assert saved_selection(x) is None
     upgraded = ProjectionsDatabase(prior.path, contributions=x.repo)
     with upgraded.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 53
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
         assert not db.execute('SELECT 1 FROM nlp_subjects').fetchone()
         assert not db.execute('SELECT 1 FROM nlp_subject_senders').fetchone()
         assert not db.execute('SELECT 1 FROM nlp_report_state').fetchone()
@@ -567,14 +622,15 @@ def test_previous_mirror_requires_exact_matching_selection(enrolled, tmp_path, c
     ProjectionsDatabase(prior.path, contributions=x.repo)
     assert saved_selection(x) == choice
     if previous_result:
-        from types import SimpleNamespace
         from app.analytics.nlp_report_maintenance import ReportMaintenance
-        from tests.test_report_maintenance import Lifecycle
-        reports = ReportMaintenance(x.repo.database, Lifecycle(SimpleNamespace(database=upgraded)),
-                                    clock=lambda: x.f.clock.now.timestamp())
+        from app.analytics.resilient_projection_store import LazySQLiteAnalyticsProjectionStore
+        owner = LazySQLiteAnalyticsProjectionStore(prior.path, contributions=x.repo)
+        owner.ensure_ready()
+        reports = ReportMaintenance(x.repo.database, owner, clock=lambda: x.f.clock.now.timestamp())
         account = current.creator_account_id
         assert reports.run(account).outcome == 'applied'
         assert reports.run(account).outcome == 'idle'
+        owner.close()
         with upgraded.read() as db:
             records = [tuple(row) for row in db.execute(
                 "SELECT record_sha256,contribution_id FROM nlp_report_sources WHERE status='record'")]

@@ -38,7 +38,7 @@ def working(prepared, tmp_path):
     b.clone(baseline, record, destination)
     work = Workload(destination, manifest, 400, reopen=True, question_case="populated", known_kinds=True)
     try:
-        work.f.pipeline.ensure_projection_storage()  # Normal startup storage recovery, not a rebuild.
+        work.f.stores.projections.ensure_ready()  # Normal startup storage recovery, not a rebuild.
         yield work, record, destination
     finally:
         work.close()
@@ -55,8 +55,8 @@ def test_sealed_pair_has_no_live_journal_and_copies_match(prepared, working):
 
 def test_unchanged_verification_does_not_rebuild_oracle(working):
     work, baseline, _ = working
-    with patch("tools.qualify_continuous_analytics.reference_artifact", side_effect=AssertionError("unnecessary oracle rebuild")):
-        result = work.verify_prepared_reference(baseline)
+    with patch("tools.analytics_qualification_fixture.expected_digests", side_effect=AssertionError("unnecessary oracle rebuild")):
+        result = work.verify(baseline)
     assert result["canonical_rescanned"]
     assert result["expected"] == result["actual"] == baseline["verification"]["expected"]
     assert result["reference_mode"] == "verified_baseline"
@@ -67,27 +67,15 @@ def test_source_tampering_without_revision_change_is_rejected(working):
     with work.f.repositories.database.transaction() as db:
         db.execute("UPDATE account_messages SET text='tampered' WHERE message_id='matrix-input-0'")
     with pytest.raises(ValueError, match="prepared_reference_source_changed"):
-        work.verify_prepared_reference(baseline)
+        work.verify(baseline)
 
 
 def test_stored_output_tampering_is_rejected(working):
     work, baseline, _ = working
-    store = getattr(work.f.stores.projections, "_store", None) or work.f.stores.projections
-    from app.persistence.database import sqlite3
-    with pytest.raises(sqlite3.IntegrityError, match="projection_generation_identity_immutable"):
-        with store.database.transaction() as db:
-            db.execute("UPDATE projection_generations SET projection_digest=? WHERE status='active'", ("sha256:"+"0"*64,))
-    # Deliberately corrupt ONLY this disposable test copy past the normal write
-    # guard, so the independent prepared-reference validation is also exercised.
-    with store.database.transaction() as db:
-        triggers = db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='projection_generations' AND sql LIKE '%projection_generation_identity_immutable%'").fetchall()
-        assert triggers
-        for row in triggers:
-            assert all(c.isalnum() or c == '_' for c in row["name"])
-            db.execute('DROP TRIGGER "' + row["name"] + '"')
-        db.execute("UPDATE projection_generations SET projection_digest=? WHERE status='active'", ("sha256:"+"0"*64,))
-    with pytest.raises(Exception):
-        work.verify_prepared_reference(baseline)
+    with work.f.stores.projections.database.transaction() as db:
+        db.execute("UPDATE message_analysis SET score=score+1 WHERE place=(SELECT min(place) FROM message_analysis)")
+    with pytest.raises(ValueError, match="analysis_sums_mismatch|prepared_reference_persisted_mismatch"):
+        work.verify(baseline)
 
 
 def test_actual_mutation_requires_new_oracle_and_does_not_change_template(prepared, working):
@@ -95,9 +83,8 @@ def test_actual_mutation_requires_new_oracle_and_does_not_change_template(prepar
     work, _, _ = working
     work.edit()
     with pytest.raises(ValueError, match="prepared_reference_source_changed"):
-        work.verify_prepared_reference(baseline)
-    candidate = work.f.pipeline.build_candidate(work.account, force=False)
-    work.f.pipeline.publish_candidate(candidate)
+        work.verify(baseline)
+    work.f.follow()
     result = work.verify()
     assert result["reference_mode"] == "independent_rebuild"
     assert result["expected"] == result["actual"]
@@ -115,8 +102,8 @@ def test_snapshot_refuses_open_connection(working):
 
 def test_adoption_revalidates_real_database_without_building_and_retains_donor(prepared,tmp_path,monkeypatch):
     import shutil
-    from app.analytics.pipeline import AnalyticsPipeline
-    from tools import qualify_continuous_analytics as reference
+    from app.analytics.message_analysis.follow import MessageAnalysisWorker
+    from tools import analytics_qualification_fixture as reference
     root,original,record,manifest=prepared
     # Source witnesses are test doubles; no synthetic witness is ever written to
     # a real campaign. The copied SQLCipher data and independent oracle are real.
@@ -134,10 +121,10 @@ def test_adoption_revalidates_real_database_without_building_and_retains_donor(p
     before={name:b.file_record(donor/name) for name in b.DATABASES}
     target=dict(config,subject_sha256=q.digest(new),subject_directory=str(new_root),question_baselines=str(tmp_path/'target'/'question-baselines'))
     monkeypatch.setattr(q,'source_context',lambda root:old if Path(root)==old_root else new)
-    monkeypatch.setattr(AnalyticsPipeline,'build_candidate',lambda *a,**k:(_ for _ in ()).throw(AssertionError('input adoption must not build product analytics')))
-    real=reference.reference_artifact;calls=[]
+    monkeypatch.setattr(MessageAnalysisWorker,'step',lambda *a,**k:(_ for _ in ()).throw(AssertionError('input adoption must not build product analytics')))
+    real=reference.expected_digests;calls=[]
     def counted(*args,**kwargs):calls.append(True);return real(*args,**kwargs)
-    monkeypatch.setattr(reference,'reference_artifact',counted)
+    monkeypatch.setattr(reference,'expected_digests',counted)
     (tmp_path/'trace').mkdir()
     progress=CollectorProgress(tmp_path/'trace','input-adoption-test')
     path,adopted,result=b.adopt_verified_input(target,dict(donor_producer,instance='new-verifier',subject_sha256=q.digest(new)),donor,old_root,progress)

@@ -1,4 +1,4 @@
-"""Small real-process comparison of legacy and prepared question inputs.
+"""Small real-process comparison of fresh and prepared question inputs.
 
 This is a development diagnostic, not a Windows-profile qualification result.
 It uses small synthetic input and fewer samples; never add its results to a closure.
@@ -17,12 +17,12 @@ from tools.analytics_qualification_process import supervise
 
 
 CASES = (
-    ("legacy-populated-fresh", "populated", "fresh", False),
+    ("unprepared-populated-fresh", "populated", "fresh", False),
     ("prepared-populated-fresh", "populated", "fresh", True),
     ("prepared-empty-fresh", "empty", "fresh", True),
     ("prepared-populated-idle", "populated", "idle", True),
     ("prepared-populated-mutated", "populated", "mutated", True),
-    ("prepared-pagination-fresh", "generation_bound_pagination", "fresh", True),
+    ("prepared-pagination-fresh", "snapshot_bound_pagination", "fresh", True),
     ("prepared-tied-fresh", "tied_time", "fresh", True),
     ("prepared-tied-idle", "tied_time", "idle", True),
 )
@@ -37,7 +37,7 @@ def main():
         parser.error("Use a multiple of 200 between 400 and 10000 for this diagnostic.")
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=False)
-    manifest = q.read_json(root / "docs/analytics/acceptance-manifest.json")
+    manifest = q.source_manifest(q.read_json(root / "docs/analytics/acceptance-manifest.json"), {"created": q.stamp()})
     manifest["questions"].update(messages=args.messages, samples=3, warmups=1, idle_seconds=0.02)
     source = q.source_context(root)
     results = []

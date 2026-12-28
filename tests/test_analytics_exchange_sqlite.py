@@ -1,4 +1,4 @@
-"""Exercise active SQLite publication with transported synthetic question facts."""
+"""Exercise independent SQLite exchange with transported synthetic question facts."""
 
 from datetime import timedelta
 import sqlite3
@@ -32,34 +32,31 @@ def test_fresh_sqlite_roundtrip_matches_literal_answers(tmp_path, case):
         second.source.assert_expected(after.page)
         assert after.page == before.page
         assert imported.generation_id != original.generation_id
-        first.sidecar.execute("DELETE FROM exchanges")
-        first.sidecar.commit()
+        first.database.execute("DELETE FROM exchanges")
+        first.database.commit()
         assert execute_question(second, second.source).page == after.page
     finally:
         first.close()
         second.close()
 
 
-@pytest.mark.parametrize("checkpoint", ["staged", "projection_published"])
 @pytest.mark.parametrize("reopen", [False, True])
-def test_interrupted_import_has_no_published_sidecar(tmp_path, checkpoint, reopen):
+def test_interrupted_import_rolls_back_the_entire_document(tmp_path, reopen):
     case = load_cases("no-later-reply")[0]
     first = SQLiteExchangeTarget(tmp_path / "first", SyntheticSource(case))
     second = SQLiteExchangeTarget(tmp_path / "second", SyntheticSource(case))
     try:
         raw = first.export(first.build())
         def fault(stage):
-            if stage == checkpoint:
+            if stage == "stored":
                 raise RuntimeError("synthetic interruption")
         with pytest.raises(RuntimeError, match="synthetic interruption"):
             second.import_bytes(raw, fault=fault)
-        assert second.sidecar.execute("SELECT count(*) FROM exchanges WHERE state='ready'").fetchone()[0] == 0
+        assert second.database.execute("SELECT count(*) FROM exchanges").fetchone()[0] == 0
         if reopen:
             second.close()
             second = SQLiteExchangeTarget(tmp_path / "second", SyntheticSource(case))
         receipt = second.import_bytes(raw)
-        restored = second.stores.projections.get(second.source.account)
-        assert restored.projection_generation == decode_exchange(raw).snapshot.projection_generation
         assert second.export(receipt) == raw
     finally:
         first.close()
@@ -101,11 +98,11 @@ def test_import_cannot_resurrect_deleted_or_expired_source(tmp_path):
 
 @pytest.mark.parametrize("external", [False, True])
 @pytest.mark.parametrize("change", ["document", "reinsert"])
-def test_prepared_facts_reject_sidecar_mutations(tmp_path, external, change):
+def test_prepared_facts_reject_storage_mutations(tmp_path, external, change):
     target = SQLiteExchangeTarget(tmp_path, SyntheticSource(load_cases("no-later-reply")[0]))
     try:
         receipt = target.build()
-        connection = sqlite3.connect(target.sidecar_path) if external else target.sidecar
+        connection = sqlite3.connect(target.path) if external else target.database
         try:
             with connection:
                 if change == "document":
@@ -123,27 +120,24 @@ def test_prepared_facts_reject_sidecar_mutations(tmp_path, external, change):
         target.close()
 
 
-def test_question_reuses_both_stores_but_rechecks_the_publication(tmp_path, monkeypatch):
+def test_question_rechecks_the_source_before_returning(tmp_path, monkeypatch):
     case = next(item for item in load_cases("pricing-discussions") if item["id"] == "pricing-system-event")
     target = SQLiteExchangeTarget(tmp_path, SyntheticSource(case))
     try:
         target.build()
-        opens, witnesses = [], []
-        for database in (target.repositories.database, target.stores.projections.database):
-            def counted(*args, original=database.connect, owner=database, **kwargs):
-                opens.append(owner.store_name)
-                return original(*args, **kwargs)
-            monkeypatch.setattr(database, "connect", counted)
-        lookup = target.activation.get
+        original = target.source.binding
+        checks = []
 
-        def observe(generation):
-            witnesses.append(generation)
-            return lookup(generation)
+        def observe():
+            checks.append(True)
+            if len(checks) == 2:
+                with target.repositories.database.transaction() as db:
+                    db.execute("UPDATE account_messages SET text='Changed during a read'")
+            return original()
 
-        monkeypatch.setattr(target.activation, "get", observe)
-        answer = execute_question(target, target.source)
-        target.source.assert_expected(answer.page)
-        assert len(witnesses) >= 2 and len(set(witnesses)) == 1
-        assert len(opens) == len(set(opens)) == 2, (opens, len(witnesses))
+        monkeypatch.setattr(target.source, "binding", observe)
+        with pytest.raises(QuestionResultInvalid):
+            execute_question(target, target.source)
+        assert len(checks) == 2
     finally:
         target.close()

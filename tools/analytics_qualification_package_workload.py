@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -146,8 +147,8 @@ class Workload:
         self.processes, self.current, self.browser = [], None, None
         self.phase_index, self.last, self.all_clean = 0, None, True
         self.observation_index, self.refusals = 0, set()
-        self.plan = question_plan(self.manifest, "populated")
-        self.browser_inputs = dict(self.inputs, evaluation_clock=self.manifest["fixture"]["evaluation_clock"])
+        self.plan = question_plan(self.manifest, "populated", clock=datetime.fromisoformat(config["evaluation_clock"]))
+        self.browser_inputs = dict(self.inputs, evaluation_clock=config["evaluation_clock"])
         q.write_once(self.directory / "process.json", {"pid": os.getpid(), "instance": self.instance,
             "supervisor_instance": os.environ["OFCA_QUALIFICATION_PROCESS"]})
         q.write_once(self.directory / "hardware.json", config["observed"]["hardware"])
@@ -198,7 +199,8 @@ class Workload:
             return self.last["source_after"].copy()
         raise ValueError("canonical_source_not_observed")
 
-    def current_result(self, messages, *, after_ns=0, generation=None):
+    def current_result(self, messages, *, operations=0, after_sequence=0, restart_source=None):
+        from tools.analytics_qualification_package_oracle import ready_position
         while True:
             value, received = self.browser.call("question", plan=self.plan)
             if value.get("status") not in {200, 503, 409}:
@@ -214,18 +216,12 @@ class Workload:
                         {"status": refusal[0], "code": refusal[1], "received_ns": received})
             if value.get("status") == 200 and check_unknown_question(body):
                 snapshot = body["question"]["snapshot"]
-                events = self.events()
-                latest = [e for e in events if e["event_type"] == "canonical_commit"]
-                revision = latest[-1]["canonical_revision"] if latest else snapshot["source_revision"]
-                related = [e for e in events if e.get("generation_id") == snapshot["generation_id"]
-                           and e.get("canonical_revision") == revision and e["monotonic_ns"] >= after_ns]
-                lifecycle = {event["event_type"]: event for event in related}
-                drained = lifecycle.get("scheduler_drained", {})
-                if (snapshot["source_message_count"] == messages and snapshot["source_revision"] == revision
-                        and (generation is None or snapshot["generation_id"] != generation)
-                        and {"activation_commit", "cleanup_complete", "scheduler_drained"} <= lifecycle.keys()
-                        and all(drained.get(key) == 0 for key in
-                                ("pending_accounts", "recovery_requests", "active_publications"))):
+                commits = [e for e in self.events() if e["event_type"] == "canonical_commit"
+                           and e["sequence"] > after_sequence]
+                target = self.source() if commits else restart_source
+                if (target == {"messages": messages, "revision": snapshot["source_revision"]}
+                        and snapshot["source_message_count"] == messages
+                        and sum(e["admitted_events"] for e in commits) >= operations):
                     visible, visible_ns = self.browser.call("ui")
                     shown = visible.get("body", {})
                     if (visible.get("status") == 200 and visible.get("visible") is True
@@ -234,81 +230,77 @@ class Workload:
                             and visible.get("source_links") == visible.get("positive_rows") == 0
                             and check_unknown_question(shown)
                             and shown["question"]["snapshot"] == snapshot):
-                        observation = {"result": shown, "received_ns": visible_ns, "ui": visible}
+                        while (position := ready_position(self.inputs, snapshot)) is None:
+                            time.sleep(self.manifest["measurement"]["visibility_poll_seconds"])
+                        observation = {"result": shown, "received_ns": visible_ns, "ui": visible,
+                            "position": position, "rows_current_ns": time.monotonic_ns(),
+                            "api": body, "read_ns": received,
+                            "process_instance": f"{self.current.process.pid}:{self.current.run_id}"}
                         self.observation_index += 1
                         q.write_once(self.directory / "observations" / f"current-{self.observation_index:03}.json", observation)
-                        return observation, lifecycle
+                        return observation
             time.sleep(self.manifest["measurement"]["visibility_poll_seconds"])
 
     def seed(self, size):
-        self.fixture = Fixture(size, self.manifest["fixture"]["evaluation_clock"])
+        self.fixture = Fixture(size, self.config["evaluation_clock"])
         for offset in range(0, size, 1000):
             self.browser.call("seed", offset=offset, count=min(1000, size - offset), size=size)
-        result, lifecycle = self.current_result(size)
+        result = self.current_result(size)
         commits = [event for event in self.events() if event["event_type"] == "canonical_commit"]
         if not commits or commits[0]["before_message_count"] != 0:
             raise ValueError("dedicated_empty_synthetic_account_required")
-        self.last = {"source_after": self.source(), "generation_id": result["result"]["question"]["snapshot"]["generation_id"]}
-        return result, lifecycle
+        self.last = {"source_after": self.source(), "observation": result}
+        return result
 
     def append(self, message_id, chat):
         self.browser.call("append", message_id=message_id, chat=chat)
         self.fixture.append(message_id, chat)
 
-    def edit(self):
+    def offer_conflicts(self):
         self.browser.call("edit")
-        self.fixture.edit()
+        self.fixture.offer_conflicts()
 
     def delete(self):
         self.browser.call("delete")
         self.fixture.delete()
 
-    def phase(self, name, operation, *, messages, case=None, start_ns=None):
+    def phase(self, name, operation=None, *, messages, case=None, start_ns=None):
         from tools.analytics_qualification_package_oracle import verify_package
         self.phase_index += 1
         previous = self.last
         before = self.source()
         start_ns = start_ns or time.monotonic_ns()
         sequence = len(self.current.receipts.snapshot())
-        request_started_ns = time.monotonic_ns()
-        operation()
-        observation, lifecycle = self.current_result(messages, after_ns=request_started_ns,
-            generation=previous["generation_id"] if previous else None)
+        if operation:
+            operation()
+        operations = self.manifest["packaged_mutations"]["operations"].get(name, 0)
+        observation = self.current_result(messages, operations=operations, after_sequence=sequence,
+                                          restart_source=before if not operations else None)
         after = self.source()
         commits = [dict(event, receipt_id=f"{self.current.run_id}:{event['sequence']}",
                         operation_count=event["admitted_events"])
                    for event in self.events() if event["event_type"] == "canonical_commit"
                    and event["sequence"] > sequence]
-        generation = observation["result"]["question"]["snapshot"]["generation_id"]
+        snapshot = observation["result"]["question"]["snapshot"]
         clocks = {"operation_started": start_ns / 1_000_000_000,
-            "activation": lifecycle["activation_commit"]["monotonic_ns"] / 1_000_000_000,
-            "required_cleanup_complete": lifecycle["cleanup_complete"]["monotonic_ns"] / 1_000_000_000,
-            "backlog_drained": lifecycle["scheduler_drained"]["monotonic_ns"] / 1_000_000_000,
+            "rows_current": observation["rows_current_ns"] / 1_000_000_000,
             "first_valid_visible_result": observation["received_ns"] / 1_000_000_000,
             "operation_finished": time.monotonic()}
         if commits:
             clocks["durable_canonical_commit"] = commits[0]["monotonic_ns"] / 1_000_000_000
         path = f"verification-{self.phase_index:03}.json"
-        verified = verify_package(self.inputs, generation, after["revision"], self.directory / path,
-            previous_generation_id=previous["generation_id"] if previous else None,
-            expected_messages=self.fixture.rows())
+        verified = verify_package(self.inputs, snapshot, self.directory / path,
+            previous_snapshot=previous["observation"]["result"]["question"]["snapshot"],
+            expected_messages=self.fixture.rows(), expected_conflicts=self.fixture.conflicts)
         value = dict(verified, phase=name, source_before=before, source_after=after,
-            generation_id=generation, admitted_commits=commits, clocks=clocks, observation=observation,
-            process_instance=f"{self.current.process.pid}:{self.current.run_id}",
-            lifecycle_sequences={key: lifecycle[key]["sequence"] for key in
-                ("activation_commit", "cleanup_complete", "scheduler_drained")}, verification_record=path)
+            admitted_commits=commits, clocks=clocks, observation=observation,
+            process_instance=observation["process_instance"], verification_record=path)
         value["verified_at_ns"] = time.monotonic_ns()
         if case:
-            value.update(case=case, backlog_before=0, backlog_after=0,
-                         valid_current_result=True, cleanup_complete=True)
+            value.update(case=case, valid_current_result=True)
         q.write_once(self.directory / f"{self.phase_index:03}-phase.json", value)
         self.last = value
         return value
-
-    def rebuild(self):
-        result, _ = self.browser.call("rebuild")
-        if result != {"status": 202, "body": {"availability": "building"}}:
-            raise ValueError("authenticated_full_rebuild_not_admitted")
 
     def matrix(self):
         size = self.config["messages"]
@@ -316,10 +308,10 @@ class Workload:
         self.stop()
         started = time.monotonic_ns()
         self.start()
-        phases = [self.phase("cold", self.rebuild, messages=size, start_ns=started),
-                  self.phase("unchanged_rebuild", self.rebuild, messages=size)]
+        phases = [self.phase("cold", messages=size, start_ns=started),
+                  self.phase("unchanged_read", messages=size)]
         phases.append(self.phase("one_committed_message", lambda: self.append("matrix-current", 1), messages=size + 1))
-        phases.append(self.phase("100_edits", self.edit, messages=size + 1))
+        phases.append(self.phase("100_conflicting_observations", self.offer_conflicts, messages=size + 1))
         phases.append(self.phase("100_creator_deletions", self.delete, messages=size - 99))
         def history():
             for batch in range(self.manifest["history"]["batches"]):
@@ -336,7 +328,7 @@ class Workload:
         size = self.manifest["visibility"]["messages"]
         mark_state(self.config, "cold", self.instance)
         self.seed(size)
-        verify_package(self.inputs, self.last["generation_id"], self.last["source_after"]["revision"],
+        verify_package(self.inputs, self.last["observation"]["result"]["question"]["snapshot"],
                        self.directory / "cold-verification.json", expected_messages=self.fixture.rows())
         cases = self.manifest["visibility"]["process_cases"][self.config["repeat"]]
         probes, process_ids = [], []
@@ -345,15 +337,15 @@ class Workload:
             if state == "restarted":
                 self.stop()
             mark_state(self.config, state, self.instance)
-            if state == "rebuilt":
-                self.phase("unchanged_rebuild", self.rebuild, messages=size + index)
+            if state == "rechecked":
+                self.phase("unchanged_read", messages=size + index)
             elif state == "idle":
                 wait_at_least(self.manifest["visibility"]["idle_seconds"])
             elif state == "restarted":
                 self.start()
                 current, _ = self.browser.call("question", plan=self.plan)
                 if (current.get("status") != 200 or not check_unknown_question(current.get("body"))
-                        or current["body"]["question"]["snapshot"]["source_revision"] != self.last["source_after"]["revision"]):
+                        or current["body"]["question"]["snapshot"] != self.last["observation"]["result"]["question"]["snapshot"]):
                     raise ValueError("restart_current_reference_not_observed")
                 q.write_once(self.directory / "restart-reference.json", {"result": current["body"],
                     "process_instance": f"{self.current.process.pid}:{self.current.run_id}"})
@@ -372,12 +364,34 @@ class Workload:
                 "backlog": 0, "restart_backlog": 0, "restart_detached_workers": 0,
                 "restart_scheduler_closed": True, "cold_verification_record": "cold-verification.json"}
 
+    def interrupt_catch_up(self):
+        from tools.analytics_qualification_package_oracle import closed_progress
+        from tools.analytics_qualification_packaged import check_interruption
+        process = self.current
+        identity = f"{process.process.pid}:{process.run_id}"
+        request_ns = time.monotonic_ns()
+        for batch in range(self.manifest["history"]["batches"]):
+            self.browser.call("history_batch", batch=batch)
+            self.fixture.history_batch(batch)
+        while self.source()["messages"] < len(self.fixture.messages):
+            time.sleep(.01)
+        process.stop(self.manifest["limits"]["shutdown_seconds"])
+        self.browser.close()
+        self.current, self.browser = None, None
+        progress = closed_progress(self.inputs)
+        record = dict(progress, request_ns=request_ns, process_instance=identity)
+        q.write_once(self.directory / "interruption.json", record)
+        if check_interruption(record, {identity: process.receipts.snapshot()}, self.last,
+                              self.inputs["synthetic_account_id"], len(self.fixture.messages)):
+            raise ValueError("packaged_interrupted_catch_up_not_observed")
+        self.last = {"source_after": {"messages": progress["message_count"], "revision": progress["source_revision"]}}
+
     def package(self, startup_ns):
         from tools.analytics_qualification_package_oracle import verify_package
         resources = Resources((self.inputs["data_directory"], self.inputs["browser_profile"], self.directory))
         resources.start()
         try:
-            observation, _ = self.seed(self.manifest["fixture"]["sizes"][-1])
+            observation = self.seed(self.manifest["fixture"]["sizes"][-1])
             q.write_once(self.directory / "production-question.json", observation["result"])
             q.write_once(self.directory / "production-ui.json", observation)
             admitted = any(e["event_type"] == "canonical_commit" and e.get("origin") == "authorized_agent"
@@ -395,35 +409,13 @@ class Workload:
                 time.sleep(.1)
             recovery_phase = self.phase("one_committed_message", lambda: self.append(
                 "package-resumed-current", 1), messages=self.manifest["fixture"]["sizes"][-1] + 1)
-            request_ns = time.monotonic_ns()
-            self.rebuild()
-            while True:
-                builds = [event for event in self.events() if event["event_type"] == "build_started"
-                          and event.get("full_rebuild") is True and event["monotonic_ns"] >= request_ns]
-                if builds:
-                    break
-                time.sleep(.01)
-            build = builds[-1]
-            cancelling = self.current
-            cancelling.stop(self.manifest["limits"]["shutdown_seconds"])
-            self.browser.close()
-            self.current, self.browser = None, None
-            cancelled = [event for event in cancelling.receipts.snapshot()
-                         if event["event_type"] == "build_cancelled"
-                         and event.get("attempt_id") == build.get("attempt_id")]
-            cancellation = {"process_instance": f"{cancelling.process.pid}:{cancelling.run_id}",
-                "request_ns": request_ns, "attempt_id": build["attempt_id"],
-                "started_sequence": build["sequence"],
-                "cancelled_sequence": cancelled[-1]["sequence"] if cancelled else None}
-            q.write_once(self.directory / "cancellation.json", cancellation)
+            self.interrupt_catch_up()
             self.start()
-            recovered, _ = self.browser.call("ui")
-            recovery = recovered.get("status") == 200 and check_unknown_question(recovered.get("body"))
-            if not recovery:
-                raise ValueError("packaged_recovery_question_unavailable")
-            snapshot = recovered["body"]["question"]["snapshot"]
-            verify_package(self.inputs, snapshot["generation_id"], snapshot["source_revision"],
-                self.directory / "recovery-verification.json", expected_messages=self.fixture.rows())
+            recovered = self.current_result(len(self.fixture.messages), restart_source=self.last["source_after"])
+            snapshot = recovered["result"]["question"]["snapshot"]
+            verify_package(self.inputs, snapshot, self.directory / "recovery-verification.json",
+                previous_snapshot=recovery_phase["observation"]["result"]["question"]["snapshot"],
+                expected_messages=self.fixture.rows())
             q.write_once(self.directory / "recovery-ui.json", recovered)
         finally:
             measurements = resources.finish()
@@ -433,8 +425,8 @@ class Workload:
             unpacked_bytes=sum(p.stat().st_size for p in Path(self.inputs["runtime_directory"]).rglob("*") if p.is_file()),
             startup_seconds=(startup_ns - self.processes[0].started_ns) / 1_000_000_000,
             ui=observation["ui"]["visible"], authorized_ingestion=admitted,
-            cancellation=bool(cancelled),
-            recovery=recovery, offline=self.config["observed"]["network_isolation"] == {"active_adapters": 0, "default_routes": 0},
+            interrupted_catch_up=True,
+            recovery=True, offline=self.config["observed"]["network_isolation"] == {"active_adapters": 0, "default_routes": 0},
             phases=[recovery_phase], production_unknown_questions=check_unknown_question(observation["result"]),
             dependencies=sorted(self.config["observed"]["runtime_files"]), memory_scope="process_tree",
             artifact_hashes_verified=True)

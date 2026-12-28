@@ -291,7 +291,6 @@ class InMemoryTransportManager:
         })
         self._catchup_states: dict[str, str] = {}
         self.projection = repositories.projection
-        self.projection_activation = repositories.projection_activation
         self.config_authority = AgentConfigurationAuthority(
             repositories.configuration, authorized_accounts=authorized_account_ids
         )
@@ -1080,7 +1079,7 @@ class InMemoryTransportManager:
             changed = bool(activation or indexed)
             latest = activation or latest
             for binding in tuple(self.bridges.values()):
-                if binding.creator_account_id != account_id or not (changed or self._behind(binding)):
+                if binding.creator_account_id != account_id or not self._needs_list(binding, changed):
                     continue
                 try:
                     await self.send_snapshot(binding, again=indexed)
@@ -1093,13 +1092,20 @@ class InMemoryTransportManager:
             if activation is None and account_id not in self._projection_pending_accounts:
                 return latest
 
-    def _behind(self, binding):
-        """Say whether a page with an open inbox has no list from after the last removal.
+    def _needs_list(self, binding, changed):
+        """Keep convergence behind the state that opens the inbox or announces a removal.
 
-        A page that hears no startup states is only served while the inbox is open.
+        The watcher can still be reading its first state after binding. It asks for
+        any missing list as soon as it reports a ready inbox. A page that already
+        received its first list can take ordinary changes while the watcher starts.
         """
-        return ((not binding.startup or binding.startup.get("inbox") == "ready")
-                and binding.listed != self.canonical_database.deletion_count(binding.creator_account_id))
+        count = self.canonical_database.deletion_count(binding.creator_account_id)
+        if binding.startup is not None:
+            if binding.startup["inbox"] != "ready" or binding.startup["removals"] != count:
+                return False
+        elif binding.marker and "startup.ready" in binding.capabilities and binding.listed != count:
+            return False
+        return changed or binding.listed != count
 
     async def send_snapshot(self, binding, correlation_id=None, *, again=True):
         """Send the list with the removals before its read. Without `again`, a page does not get the same list twice.
@@ -2030,7 +2036,7 @@ class InMemoryTransportManager:
         async def watch():
             committed, state, wait = partial(loop.call_soon_threadsafe, changed.set), None, None
             try:
-                with (states.listen(account, changed.set, summary=True) as next_state,
+                with (states.listen(account, changed.set) as next_state,
                       model_changes.listen(lambda: binding.model and changed.set()),
                       LocalSQLite.observe_path(page.publication_path, committed) if reader else nullcontext(),
                       self.canonical_database.observe_commits(committed) if storage else nullcontext(),
@@ -2043,8 +2049,7 @@ class InMemoryTransportManager:
                         changed.clear()
                         new, wait = next_state(), None
                         state = new or state
-                        if state and (state.analytics or state.inbox != "ready" or binding.listed is None):
-                            # Only a page without a list hears of an open inbox before the analysis is known.
+                        if state:
                             wait = await publish(state, new)
             except Exception as error:
                 await self.disconnect_bridge(binding.connection_id, "startup state", error)

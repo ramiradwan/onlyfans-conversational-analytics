@@ -1,6 +1,6 @@
 {
   "schema": "analytics-acceptance.v1",
-  "protocol": "analytics-closure.v2",
+  "protocol": "analytics-closure.v3",
   "baseline_revision": "511efd1bb6917ce9b6b5d1723b0eb949ba43466a",
   "scope_decision": {
     "hardware_target": "Virtualized Windows profiles with static memory and four virtual processors. Results do not qualify physical-laptop performance or advertised minimum requirements.",
@@ -73,7 +73,7 @@
   },
   "phases": [
     "cold",
-    "unchanged_rebuild",
+    "unchanged_read",
     "one_committed_message",
     "100_edits",
     "100_creator_deletions",
@@ -86,19 +86,19 @@
     "process_cases": [
       [
         "ordinary/small",
-        "rebuilt/dominant",
+        "rechecked/dominant",
         "idle/small",
         "restarted/dominant"
       ],
       [
         "ordinary/dominant",
-        "rebuilt/small",
+        "rechecked/small",
         "idle/dominant",
         "restarted/small"
       ],
       [
         "ordinary/small",
-        "rebuilt/dominant",
+        "rechecked/dominant",
         "idle/small",
         "restarted/dominant"
       ]
@@ -124,7 +124,7 @@
       "populated",
       "empty",
       "tied_time",
-      "generation_bound_pagination"
+      "snapshot_bound_pagination"
     ],
     "states": [
       "fresh",
@@ -147,10 +147,10 @@
       "empty_filter": "chat-0",
       "tied_time": "chat-1 last creator and participant messages share the latest timestamp; chat-1 is undetermined",
       "expected_tied_conversations": 99,
-      "pagination": "50 plus 50; old cursor must fail after a committed edit and new publication"
+      "pagination": "50 plus 50. The old cursor must fail after a committed edit reaches the rows."
     },
     "preparation": {
-      "protocol": "verified-question-inputs.v1",
+      "protocol": "verified-question-inputs.v2",
       "baseline_scope": "exact source, runtime, manifest, message count and input variant; hardware profile is independently measured per job",
       "variants": [
         "ordinary",
@@ -159,7 +159,7 @@
       "ordinary_cases": [
         "populated",
         "empty",
-        "generation_bound_pagination"
+        "snapshot_bound_pagination"
       ],
       "per_job": "hash-verified independent database copy and a fresh application process",
       "unmodified_verification": "rescan canonical content and revalidate persisted output against independently built baseline expectations",
@@ -221,7 +221,7 @@
   "package_behaviors": [
     "ui",
     "authorized_ingestion",
-    "cancellation",
+    "interrupted_catch_up",
     "recovery",
     "offline",
     "production_unknown_questions"
@@ -239,15 +239,15 @@
   },
   "status": "frozen",
   "measurement": {
-    "version": "analytics-observable-scheduler.v9",
+    "version": "analytics-row-visibility.v1",
     "visibility_poll_seconds": 0.1,
-    "query_clock": "System UTC establishes query validity and expiry. Fixture selection uses the fixed evaluation clock.",
+    "query_clock": "System UTC establishes query validity and expiry. Campaigns date synthetic messages from the recorded campaign start. Standalone fixtures use the explicit evaluation clock.",
     "visibility": "Durable canonical commit through the latest current visible result, synchronous cleanup and drained backlog.",
     "execution": "All preparation, independent verification and cleanup remain within the owned worker budgets.",
     "receipts": "Ordered content-free lifecycle receipts bind monotonic clocks to the actual packaged process. Missing or lost receipts fail verification.",
-    "cold_package": "Seed through admitted Agent capture, close the process, launch the same package in a fresh process and request a full rebuild. Timing starts at process launch and requires the post-request publication and drained scheduler. A persisted predecessor remains present. This does not establish an empty-store or cold-disk measurement.",
+    "cold_package": "Seed through admitted capture, close the process, launch the same package in a fresh process and time until a current result is visible. Verify the persisted rows independently. This measures a process restart with an existing store.",
     "observations": "The first distinct query refusals and each first visible current result are durable before independent verification.",
-    "cancellation": "A full rebuild starts in the packaged executor and reports cancellation during ordinary shutdown. A completed build cannot satisfy cancellation. Recovery uses a fresh process and the same persisted installation."
+    "interrupted_catch_up": "Ordinary shutdown interrupts catch-up after an admitted history burst. The closed store must prove partial progress. A completed or never-started update cannot qualify. Recovery uses a fresh process and verifies the entire offered fixture."
   },
   "history": {
     "batches": 100,
@@ -259,17 +259,14 @@
   "scheduler": {
     "matrix": {
       "workers": 1,
-      "queue_capacity": 64,
-      "reconciliation_seconds": 0
+      "reconciliation_seconds": 30
     },
     "visibility": {
       "workers": 1,
-      "queue_capacity": 64,
       "reconciliation_seconds": 30
     },
     "questions": {
       "workers": 2,
-      "queue_capacity": 64,
       "reconciliation_seconds": 30
     }
   },
@@ -277,7 +274,7 @@
     "states": [
       "cold",
       "ordinary",
-      "rebuilt",
+      "rechecked",
       "idle",
       "restarted"
     ],
@@ -318,13 +315,13 @@
     "revision_binding": "admitted_commits",
     "origins": {
       "one_committed_message": "authorized_agent",
-      "100_edits": "authorized_agent",
+      "100_conflicting_observations": "authorized_agent",
       "100_creator_deletions": "creator_vault",
       "10000_historical_interleaved_with_100_live": "authorized_agent"
     },
     "operations": {
       "one_committed_message": 1,
-      "100_edits": 100,
+      "100_conflicting_observations": 100,
       "100_creator_deletions": 100,
       "10000_historical_interleaved_with_100_live": 10100
     }

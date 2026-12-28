@@ -1,4 +1,4 @@
-"""Stable identities that bind canonical snapshots to derived generations."""
+"""Stable identities for canonical snapshots and exported analytics."""
 
 from __future__ import annotations
 
@@ -87,20 +87,3 @@ def pipeline_identity_digest(projection: AnalyticsProjection) -> str:
             "analyzers": analyzers,
         },
     )
-
-
-def source_identity(source, account_id: str) -> CanonicalIdentity | None:
-    """Use the gateway binding when available."""
-
-    read = getattr(source, "read_identity", None)
-    if callable(read):
-        return read(account_id)
-    if not source.account_exists(account_id):
-        return None
-    return canonical_identity(source.account_read_model(account_id))
-
-
-def snapshot_identity(snapshot) -> CanonicalIdentity:
-    from app.analytics.source_snapshot import SourceCatalog
-
-    return snapshot.identity if isinstance(snapshot, SourceCatalog) else canonical_identity(snapshot)

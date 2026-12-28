@@ -140,12 +140,16 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         "app/transport/manager.py",
         "app/persistence/history.py",
         "app/persistence/database.py",
-        "app/persistence/projection_activation.py",
         "extension/transport/read-only-durable-outbox.mts",
         "extension/transport/entity-merge.mts",
         "extension/transport/read-only-indexeddb-ingestion-storage.mts",
         "extension/transport/read-only-agent-websocket.mts",
-        "app/analytics/pipeline.py",
+        "app/analytics/graph_export.py",
+        "app/analytics/message_analysis/follow.py",
+        "app/analytics/message_analysis/position.py",
+        "app/analytics/message_analysis/read.py",
+        "app/analytics/message_analysis/rows.py",
+        "app/analytics/message_analysis/thread.py",
         "app/analytics/canonical_source.py",
         "app/analytics/historical_derivation.py",
         "app/analytics/metrics.py",
@@ -156,11 +160,12 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         "app/analytics/opaque_refs.py",
         "app/models/analytics.py",
         "app/models/insights.py",
-        "app/analytics/sqlite_projection_store.py",
+        "app/analytics/database.py",
         "app/analytics/nlp_report_maintenance.py",
         "app/analytics/nlp_report_read.py",
         "tests/report_oracle.py",
-        "app/analytics/sqlite_graph_store.py",
+        "app/analytics/sql/0053_message_analysis.sql",
+        "app/analytics/sql/0054_retire_analysis_generations.sql",
     ]
     for rel_path in referenced_files:
         checks.append(check_file_exists(rel_path))
@@ -228,21 +233,21 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
     for sym in database_symbols:
         checks.append(check_ast_symbol("app/persistence/database.py", sym))
 
-    activation_symbols = [
-        "ProjectionActivationRepository",
-        "ProjectionActivationIntent",
-        "ProjectionActivationConflict",
-    ]
-    for sym in activation_symbols:
-        checks.append(check_ast_symbol("app/persistence/projection_activation.py", sym))
-
-    # 6. Analytics pipeline and derivation symbols
-    pipeline_symbols = [
-        ("app/analytics/pipeline.py", "AnalyticsPipeline"),
-        ("app/analytics/pipeline.py", "ProjectionCandidate"),
-        ("app/analytics/pipeline.py", "PipelineRun"),
-        ("app/analytics/pipeline.py", "rebuild_projection"),
-        ("app/analytics/pipeline.py", "_RETENTION_CUTOFF"),
+    # 6. Live analysis and independent export
+    analytics_symbols = [
+        ("app/analytics/message_analysis/thread.py", "MessageAnalysisFollower"),
+        ("app/analytics/message_analysis/follow.py", "MessageAnalysisWorker"),
+        ("app/analytics/message_analysis/rows.py", "MessageAnalyzer"),
+        ("app/analytics/message_analysis/rows.py", "Row"),
+        ("app/analytics/message_analysis/position.py", "read_heads"),
+        ("app/analytics/message_analysis/position.py", "read_position"),
+        ("app/analytics/message_analysis/position.py", "at_head"),
+        ("app/analytics/message_analysis/position.py", "continues"),
+        ("app/analytics/message_analysis/read.py", "read_message_analysis"),
+        ("app/analytics/message_analysis/read.py", "MessageAnalysisUnavailable"),
+        ("app/analytics/graph_export.py", "export_account"),
+        ("app/analytics/graph_export.py", "configuration_digest"),
+        ("app/analytics/graph_export.py", "graph_matches_projection"),
         ("app/analytics/canonical_source.py", "HistoryAnalyticsSource"),
         ("app/analytics/historical_derivation.py", "HistoricalDerivationProvenance"),
         ("app/analytics/historical_derivation.py", "historical_retention_cutoff"),
@@ -260,7 +265,7 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         ("app/analytics/graph_identity.py", "graph_id"),
         ("app/analytics/graph_identity.py", "require_graph_id"),
     ]
-    for rel_path, sym in pipeline_symbols:
+    for rel_path, sym in analytics_symbols:
         checks.append(check_ast_symbol(rel_path, sym))
 
     # 6. Opaque reference symbols
@@ -315,12 +320,9 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         ("app/analytics/nlp_report_read.py", "read_page"),
         ("app/persistence/findings_selection.py", "select_in"),
         ("app/persistence/findings_selection.py", "remove_in"),
-        ("app/analytics/sqlite_projection_store.py", "SQLiteAnalyticsProjectionStore"),
-        ("app/analytics/sqlite_projection_store.py", "ProjectionValidationError"),
-        ("app/analytics/database.py", "ProjectionGeneration"),
-        ("app/analytics/sqlite_graph_store.py", "SQLiteGraphGenerationWriter"),
-        ("app/analytics/sqlite_graph_store.py", "SQLiteGraphReader"),
-        ("app/analytics/sqlite_graph_store.py", "GraphReferentialIntegrityError"),
+        ("app/analytics/database.py", "ProjectionsDatabase"),
+        ("app/analytics/database.py", "apply_analytics_migration"),
+        ("app/analytics/database.py", "ProjectionUpgradeError"),
         ("app/analytics/errors.py", "CanonicalAccountNotFound"),
         ("app/analytics/errors.py", "ProjectionUnavailable"),
         ("app/analytics/errors.py", "CanonicalRevisionChanged"),
@@ -622,10 +624,10 @@ def verify_rebuild_contract_structure() -> list[tuple[bool, str]]:
         else:
             checks.append((False, f"Section 5 matrix numbering incorrect: {row_numbers}"))
 
-    # 3. ReproducibilityContext distinguishes existing vs proposed fields
+    # 3. ReproducibilityContext distinguishes production and harness fields
     checks.append(
-        ("Existing production" in text and "Proposed" in text and "ReproducibilityContext" in text,
-         "Section 3.1 explicitly distinguishes existing vs proposed ReproducibilityContext fields")
+        ("Production" in text and "Test harness" in text and "ReproducibilityContext" in text,
+         "Section 3.1 distinguishes production and test harness fields")
     )
 
     # 4. Graph projection requires stable semantic identity (not immutable graph_id)
@@ -639,27 +641,27 @@ def verify_rebuild_contract_structure() -> list[tuple[bool, str]]:
          "Invariant 19 requires explicit revision and configuration provenance for config sensitivity")
     )
 
-    # 6. Actual publication and activation protocol
-    checks.append(
-        ("projection_generations" in text, "Section 8.2 documents projection_generations store table")
-    )
-    checks.append(
-        ("ProjectionActivationRepository" in text and "ProjectionActivationIntent" in text and "ProjectionActivationConflict" in text,
-         "Section 8.2 documents ProjectionActivationRepository CAS protocol and types")
-    )
-    checks.append(
-        ("reserve" in text and "complete" in text and "witness_sequence" in text,
-         "Section 8.2 documents reserve, complete, witness_sequence workflow")
-    )
+    # 6. The read boundary must account for both snapshots and incomplete work.
+    position = text.partition("### 8.2 ")[2].partition("### 8.3 ")[0]
+    for term in (
+        "message_analysis_accounts", "canonical_revision_marks", "continues",
+        "read_message_analysis", "at_head", "epoch", "revision", "mark",
+        "applied", "compared", "MessageAnalysisUnavailable",
+    ):
+        checks.append((f"`{term}`" in position, f"Section 8.2 covers {term}"))
 
     # 7. Permanent oracle falsifiers
     rebuild_falsifiers = [
-        "BrokenAnalyticsAdapter",
+        "BrokenMetricAdapter",
+        "BrokenGraphAdapter",
+        "BrokenDeletionClosureAdapter",
+        "ForgedTopicEntityIdentityAdapter",
         "BrokenProvenanceAdapter",
         "BrokenIdentityAdapter",
         "BrokenDerivedDeletionAdapter",
     ]
     for falsifier in rebuild_falsifiers:
+        checks.append(check_ast_symbol("tests/hardening/falsifiers/analytics_falsifiers.py", falsifier))
         checks.append(
             (f"`{falsifier}`" in text, f"Rebuild falsifier '{falsifier}' defined")
         )

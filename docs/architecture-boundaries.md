@@ -40,7 +40,7 @@ Zones indicate the risk of a change. A zone alone does not require architecture 
 |---|---|---|
 | **Green** | Low | Pure presentation components, styling, themes, layout components, visual test harnesses (`bridge-presentation`). Defects are visible immediately in the UI and do not corrupt durable data. |
 | **Yellow** | Moderate | Client-side stores, API client adapters, non-authoritative presentation endpoints (`bridge-orchestration`, `brain-api-presentation`). Changes coordinate stable interfaces but must not redefine canonical semantics. |
-| **Orange** | High | Semantic foundation, metric calculations, knowledge graph schema, projections, service workflows, and projection coordination (`analytics-semantic-foundation`, `analytics-analyzers-metrics`, `application-services`, `persistence-projection-coordination`). A defect can produce structurally valid but semantically wrong analytics across multiple features. |
+| **Orange** | High | Semantic foundation, metric calculations, knowledge graph schema, projections, service workflows, and the Bridge inbox read model (`analytics-semantic-foundation`, `analytics-analyzers-metrics`, `application-services`, `persistence-inbox-projections`). A defect can produce structurally valid but semantically wrong analytics across multiple features. |
 | **Red** | Critical | Canonical persistence, persistence coordination, Agent capture and durable delivery, runtime security, provisioning, wire protocol, vault APIs, WebAuthn endpoints, runtime bootstrap, packaging, release tools, and architecture governance (`architecture-governance`, `packaging-release`, `attestation-verification`, `ci-workflows`, `shared-legal-evidence`, `agent-capture`, `protocol-core`, `agent-runtime`, `brain-transport`, `persistence-factory`, `canonical-persistence`, `persistence-coordination`, `security-trust`, `provisioning-surface`, `brain-vault-api`, `brain-auth-api`, `brain-runtime-bootstrap`). Defects risk data loss, authorization bypass, or corrupted distribution. |
 
 ## Protected-impact pull-request review
@@ -66,7 +66,7 @@ The following modules partition the repository's production namespaces:
 | `canonical-read-models` | Orange | Authoritative | Neutral canonical read-model type ownership shared by canonical persistence, analytics, and transport without assigning ingestion behavior to the type namespace (`app/canonical/**`). |
 | `brain-transport` | Red | Authoritative | Brain network admission, WebSocket connection lifecycle, protocol framing, and session dispatch to canonical persistence (`app/transport/**`, `app/api/endpoints/transport_ws.py`, `app/api/endpoints/companion_pairing.py`, `app/api/endpoints/companion_session.py`). |
 | `persistence-factory` | Red | Composition | Persistence assembly module that constructs and returns persistence-owned repositories only (`app/persistence/factory.py`). |
-| `persistence-projection-coordination` | Orange | Composition | Coordination between canonical revisions and projection publication activation (`app/persistence/projection_activation.py`). |
+| `persistence-inbox-projections` | Orange | Derived | Schema migrations for the rebuildable Bridge inbox read model (`app/persistence/projection_sql/**`). |
 | `canonical-persistence` | Red | Authoritative | Core authoritative canonical conversation storage, SQLite database lifecycle and SQLCipher runtime qualification, schema migrations, and irreversible deletion closure (`app/persistence/history.py`, `app/persistence/database.py`, `app/persistence/migrations/**`, `app/persistence/deletion_operations.py`, `app/persistence/auth.py`, `app/persistence/companion_pairing.py`, `app/persistence/private_files.py`, `app/persistence/sqlite_api.py`, `app/persistence/sqlcipher_runtime.py`). |
 | `persistence-coordination` | Red | Authoritative | Repository aggregation, backup coordination, and retention restore operations bridging persistence with service and analytics concerns (`app/persistence/repositories.py`, `app/persistence/backup.py`, `app/persistence/retention_restore.py`). |
 | `security-trust` | Red | Authoritative | Side authority governing local authentication, device-bound keys, activation gate, grant verification, and capability permits (`app/security/**`, `app/api/security.py`, `native/companion-snow/**`). |
@@ -79,7 +79,7 @@ The following modules partition the repository's production namespaces:
 | `nlp-dependency-lifecycle` | Red | Authoritative | Explicit authenticated profile acquisition, durable withdrawal and account selection coordination; availability grants no release approval (`app/services/nlp_dependencies.py`, `app/services/nlp_distribution.py`). |
 | `nlp-execution-lifetime` | Red | Composition | Explicit optional-worker channels, retained data handles and physical shutdown drain (`app/nlp/child_client.py`, `app/nlp/engine_provider.py`, `app/nlp/retained_artifacts.py`, `app/nlp/windows_host.py`); no analysis or release authority. |
 | `signing-parameter-authority` | Red | Authoritative | Independent public publication verification, bounded background delivery and one worker-owned publication source, separate from account signing proof and commercial authority (`app/services/signing_parameters.py`, `extension/runtime/signing-parameters.mts`, `extension/runtime/signing-publication-trust.mts`, `extension/protocol/signing-parameters.mts`). |
-| `analytics-semantic-foundation` | Orange | Derived | Derived semantic foundation: canonical-read gateway, graph identity and schema, deterministic pipeline, projection stores, and explicitly configured process-local analytics runtime (`app/analytics/canonical_source.py`, `app/analytics/pipeline.py`, `app/analytics/runtime.py`). |
+| `analytics-semantic-foundation` | Orange | Derived | Canonical reads, message analysis, report storage, deterministic graph export and analytics runtime (`app/analytics/canonical_source.py`, `app/analytics/message_analysis/**`, `app/analytics/graph_export.py`, `app/analytics/runtime.py`). |
 | `analytics-analyzers-metrics` | Orange | Derived | Derived feature analytics, metrics calculations, and enrichment analyzers consuming canonical read models or graph projections (`app/analytics/analyzers/**`, `app/analytics/metrics/**`). |
 | `bridge-presentation` | Green | Presentation | User-facing React presentation components, views, layouts, design system elements, and visual harnesses (`frontend/src/components/**`, `frontend/src/views/**`). |
 | `optional-nlp-worker` | Orange | Derived | Optional native computation only, with bounded private-pipe inputs and outputs (`native/nlp-worker/**`); no writer or publication authority. |
@@ -116,12 +116,12 @@ The machine manifest defines twenty-two protected architectural invariants that 
 | `persistence-analytics-separation` | Brain persistence and analytics | Medium | Documented | Canonical persistence does not construct analytics-facing adapters or depend on analytics modules. (Architecture composition model) |
 | `persistence-transport-separation` | Brain persistence and transport | Medium | Documented | Persistence modules do not import transport or WebSocket connection management. (Section 3) |
 | `graph-identity` | Brain analytics and knowledge graph | High | Qualified | Graph entities and participant/message IDs are deterministically derived from canonical IDs without ambiguous collision. (Section 5, app/analytics/identity.py) |
-| `derived-state-determinism` | Brain analytics pipeline | High | Qualified | Clean rebuilds of analytics metrics and graph from identical canonical state produce identical semantic outputs within ReproducibilityContext. (Rebuild equivalence contract) |
+| `derived-state-determinism` | Brain analytics | High | Qualified | Clean rebuilds of analytics metrics and graph from identical canonical state produce identical semantic outputs within ReproducibilityContext. (Rebuild equivalence contract) |
 | `graph-semantic-reproducibility` | Brain analytics knowledge graph | High | Qualified | Knowledge graph structure and semantic edges are reproducible across rebuilds within ReproducibilityContext. (Rebuild equivalence contract) |
 | `projection-reproducibility` | Brain analytics and projection store | High | Qualified | Incremental projection computation achieves semantic and provenance equivalence with a clean rebuild from canonical head under identical ReproducibilityContext, excluding explicitly documented transient fields. (Rebuild equivalence contract) |
-| `projection-publication-revision` | Brain analytics publication | Critical | Qualified | Projections refuse publication if their source revision does not match the authoritative canonical revision; active projection and graph material matches canonical head under ReproducibilityContext. (ADR 0020, rebuild equivalence contract) |
+| `projection-publication-revision` | Brain analytics | Critical | Qualified | Analysis reads require a complete match with the committed message snapshot. Graph exports must match their canonical input. (ADR 0020, ADR 0061, rebuild equivalence contract) |
 | `derived-referential-closure` | Brain analytics and projection store | High | Qualified | Every referenced entity in derived projections resolves to an allowed extant derived entity or canonical entity. (Rebuild equivalence contract) |
-| `provenance-integrity` | Brain analytics pipeline | Medium | Qualified | Published analytics generations carry canonical revision, content digests, and pipeline identity witnesses. (ADR 0020, Section 5) |
+| `provenance-integrity` | Brain analytics | Medium | Qualified | Analysis records the account history, revision mark and analyzer identity. Exports carry the canonical revision, content digest and analyzer configuration. (ADR 0020, ADR 0061, rebuild equivalence contract) |
 | `consent-authorization` | Agent consent and Brain security | Critical | Documented | Full capture and telemetry operate only under valid creator consent; revocation immediately ceases capture. (ADR 0021, ADR 0022) |
 | `provisioning-trust` | Brain provisioning and security | Critical | Documented | First-run provisioning validates signed claim packages and creator association before local runtime activation. (ADR 0008, ADR 0019) |
 | `release-integrity` | Packaging and attestation | Critical | Documented | Release artifacts are bound to immutable source coordinates and requalified before signing and attestation. (packaging policy, attestation specifications) |
@@ -132,12 +132,11 @@ The repository specifies thirteen architectural boundary rules governing cross-m
 
 | Rule ID | Type | Enforcement | Source modules | Target modules | Description |
 |---|---|---|---|---|---|
-| `rule-canonical-read-model-ownership` | Protected | Enforced | `analytics-semantic-foundation`, `persistence-coordination`, `persistence-projection-coordination`, `brain-transport` | `canonical-read-models` | AccountReadModel is defined only in app.canonical.read_models; analytics, persistence coordination, and transport import it directly from that owner and must not import or re-export it through app.transport.ingestion. |
+| `rule-canonical-read-model-ownership` | Protected | Enforced | `analytics-semantic-foundation`, `persistence-coordination`, `brain-transport` | `canonical-read-models` | AccountReadModel is defined only in app.canonical.read_models; analytics, persistence coordination, and transport import it directly from that owner and must not import or re-export it through app.transport.ingestion. |
 | `rule-canonical-persistence-no-upward` | Forbidden | Enforced | `canonical-persistence` | `analytics-semantic-foundation`, `analytics-analyzers-metrics`, `application-services`, `brain-api-presentation`, `provisioning-surface`, `brain-transport` | Core canonical persistence modules (history, database, migrations, deletion_operations) must not import feature, API, provisioning, transport, or analytics orchestration modules. |
 | `rule-canonical-history-gateway` | Protected | Enforced | `analytics-analyzers-metrics` | `canonical-persistence` | Only approved gateway modules may depend directly on app.persistence.history; ordinary analytics must use canonical read source. |
 | `rule-agent-capture-isolation` | Forbidden | Enforced | `agent-capture` | `agent-runtime` | Agent capture modules must produce observations only and not import transport, outbox publication, or command execution. |
 | `rule-persistence-factory-no-analytics` | Forbidden | Enforced | `persistence-factory` | `analytics-semantic-foundation` | Persistence factory must not construct or depend on analytics-facing adapters. |
-| `rule-projection-coordination-boundary` | Boundary | Documented | `persistence-projection-coordination` | `analytics-semantic-foundation` | Projection activation coordination between canonical revisions and analytics projection publication is an entangled composition seam recorded under current design. |
 | `rule-no-service-to-transport` | Forbidden | Enforced | `application-services` | `brain-transport` | app.services.insights_service must not directly import or discover app.transport; bootstrap injects the canonical read source into app.analytics.runtime, and canonical read types have their own owner. |
 | `rule-transport-analytics-separation` | Forbidden | Enforced | `brain-transport` | `analytics-semantic-foundation` | Transport layer must not construct analytics-facing adapters or directly invoke analytics pipelines. |
 | `rule-bridge-no-canonical-writes` | Forbidden | Documented | `bridge-presentation`, `bridge-orchestration` | `canonical-persistence` | Bridge frontend components and stores consume Brain state and must not act as an ingestion or canonical write proxy. |
@@ -165,7 +164,7 @@ Composition must occur above the components being composed:
 - Persistence modules must not construct analytics-facing adapters.
 - Transport modules must not construct analytics-facing adapters.
 - Analytics services must not discover transport infrastructure.
-- Explicit bootstrap code (`app/main.py` or dedicated composition wiring) registers the canonical read source, analytics storage configuration, and projection activation with the analytics runtime.
+- Explicit bootstrap code (`app/main.py` or dedicated composition wiring) registers the canonical read source and analytics storage configuration with the analytics runtime.
 
 ## Paths requiring escalation
 
@@ -179,11 +178,10 @@ Changes that touch any of the following require explicit architectural rationale
 
 ## Declared architectural exceptions
 
-The repository acknowledges one current-design composition seam tracked in `docs/architecture-boundaries.json`:
+There are no current-design or temporary exceptions.
 
 | Source | Target | Rule | Status | Expires | Tracking Issue |
 |---|---|---|---|---|---|
-| `app/persistence/projection_activation.py` | `app.analytics` | `rule-projection-coordination-boundary` | `current_design` | None | `DESIGN-PROJECTION-ACTIVATION-IDENTITY` |
 
 ## Enforcement mechanisms
 
@@ -234,12 +232,10 @@ None of the four protected modules import `app.analytics`, `app.services`, `app.
 
 | Importing module | Imported symbols | Classification | Status under Contract B |
 |---|---|---|---|
-| `app.analytics.canonical_source` | `HistoryRepository` | Implementation | Approved gateway module. Wraps canonical history into the read-only `CanonicalReadModelSource` interface. |
-| `app.analytics.rebuild` | `HistoryRepository` | Composition/runtime | Approved gateway/integration module. Iterates canonical history to rebuild projections. |
+| `app.analytics.canonical_source` | `HistoryRepository` | Implementation | Approved gateway module. Reads committed canonical history for analytics. |
 | `app.transport.manager` | `IngestResult`, `InvariantViolation`, `StreamKey` | Contract/value type | Transport ingestion dispatch admitting Agent frames to `HistoryRepository`. Outside analytics. |
 | `app.api.endpoints.history` | `ProjectionCursorStale` | Contract/value type | Exception type handling stale cursor responses. Outside analytics. |
 | `app.api.endpoints.transport_ws` | `InvariantViolation` | Contract/value type | Exception type handling WebSocket error frames. Outside analytics. |
 | `app.persistence.factory` | `HistoryRepository`, `ProjectionRepository` | Composition/runtime | Persistence-owned repository assembly. It returns canonical resources only; bootstrap composes the analytics read adapter. |
-| `app.persistence.projection_activation` | `HistoryRepository` | Composition/runtime | Projection publication coordination seam. Outside protected core; tracked under current design exception. |
 
 Ordinary analytics modules (metrics, analyzers, feature modules, and graph projections) are excluded from importing `app.persistence.history` directly and must consume canonical data through `app.analytics.canonical_source`.

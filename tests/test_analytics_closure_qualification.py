@@ -27,8 +27,7 @@ def evidence(tmp_path):
 
 def clocks(elapsed=1.0):
     return {"operation_started": 0.0, "durable_canonical_commit": 0.1,
-            "activation": 0.2, "first_valid_visible_result": elapsed + 0.1,
-            "required_cleanup_complete": elapsed + 0.1, "backlog_drained": elapsed + 0.1,
+            "rows_current": 0.2, "first_valid_visible_result": elapsed + 0.1,
             "operation_finished": elapsed + 0.1}
 
 
@@ -38,6 +37,24 @@ def test_missing_jobs_cannot_pass(evidence):
     assert result["status"] == "BLOCKED"
     assert len(result["jobs"]) == 38
     assert all(x["status"] != "PASS" for x in result["jobs"].values())
+
+
+def test_synthetic_history_uses_the_recorded_campaign_start_without_changing_the_manifest(evidence):
+    _, context, _ = evidence
+    frozen = deepcopy(MANIFEST)
+    first = q.source_manifest(MANIFEST, context)
+    assert first["fixture"]["evaluation_clock"] == context["created"]["utc"]
+    assert q.source_manifest(MANIFEST, context) == first
+    assert MANIFEST == frozen
+
+
+def test_old_protocol_cannot_qualify_even_with_its_own_manifest(tmp_path):
+    old = dict(MANIFEST, protocol="analytics-closure.v2")
+    directory = tmp_path / "old"
+    q.initialize(directory, old, source(), {"python": "test fixture"})
+    result = q.verify(directory, old)
+    assert result["status"] == "FAIL"
+    assert "invalid_run:unsupported_qualification_protocol" in result["gates"]["evidence_validity"]["reasons"]
 
 
 def test_interrupted_attempt_remains_failed_after_resume(evidence):
@@ -63,22 +80,31 @@ def test_records_cannot_be_overwritten(tmp_path):
 
 def visibility(profile="reference-windows-16g"):
     digests = {key: "sha256:" + "a" * 64 for key in
-               ("projection_digest", "graph_digest", "canonical_content_digest")}
+               ("rows_digest", "summary_digest", "canonical_content_digest")}
     return {"initial_messages": 100000, "scheduler_closed": True, "restart_scheduler_closed": True,
-            "detached_workers": 0, "restart_detached_workers": 0, "backlog": 0, "restart_backlog": 0, "probes": [{"case": case, "clocks": clocks(), "backlog_before": 0,
-             "backlog_after": 0, "valid_current_result": True, "cleanup_complete": True,
+            "detached_workers": 0, "restart_detached_workers": 0, "backlog": 0, "restart_backlog": 0, "probes": [{"case": case, "clocks": clocks(),
+             "valid_current_result": True,
              "stale_reference_rejected": True, "independent_rebuild_equal": True,
              "persisted_content_revalidated": True, "expected": dict(digests), "actual": dict(digests)}
              for case in MANIFEST["visibility"]["process_cases"][0]]}
 
 
-def test_every_visibility_probe_includes_cleanup():
+@pytest.mark.parametrize("digest", ["sha256:" + "g" * 64, None, "sha256:"])
+def test_matching_invalid_hashes_cannot_prove_row_equality(digest):
+    probe = visibility()["probes"][0]
+    assert q.verified_analysis(probe)
+    for side in ("expected", "actual"):
+        probe[side]["rows_digest"] = digest
+    assert not q.verified_analysis(probe)
+
+
+def test_every_visibility_probe_requires_both_the_visible_result_and_current_rows():
     data = visibility()
     job = "visibility/reference-windows-16g/0"
     assert not q.check_visibility(MANIFEST, job, data)
     data["probes"][2]["clocks"] = clocks(16.8896784)
     assert q.check_visibility(MANIFEST, job, data)
-    data["probes"][2]["clocks"]["first_valid_visible_result"] = 0.5
+    data["probes"][2]["clocks"].update(rows_current=16.95, first_valid_visible_result=0.5)
     assert q.check_visibility(MANIFEST, job, data)
 
 
@@ -88,7 +114,7 @@ def test_constrained_profile_does_not_inherit_reference_latency():
     assert not q.check_visibility(MANIFEST, "visibility/constrained-windows-8g/0", data)
 
 
-@pytest.mark.parametrize("field", ["activation", "durable_canonical_commit", "required_cleanup_complete", "backlog_drained"])
+@pytest.mark.parametrize("field", ["rows_current", "durable_canonical_commit", "first_valid_visible_result", "operation_finished"])
 def test_missing_clocks_fail(field):
     data = {"clocks": clocks()}
     del data["clocks"][field]
@@ -108,11 +134,13 @@ def questions():
                        "process_instance": identity, "seconds": 0.1, "error": None,
                        "correct": True, "records_examined": 407, "truncated": False,
                        "rows": 0, "actual": [], "has_more": False, "undetermined_conversations": 0} for index in range(105)]}
+    for call in [data["first_query"], *data["calls"]]:
+        call.update(started_utc=1.0, checked_utc=1.05, finished_utc=1.1)
     data["statistics"] = q.question_statistics(data["calls"], 5)
     return data
 
 
-@pytest.mark.parametrize("fault", ["errors", "restart", "missing", "nan", "work_limit", "p95"])
+@pytest.mark.parametrize("fault", ["errors", "restart", "missing", "nan", "work_limit", "p95", "frozen_clock"])
 def test_warm_samples_fail_closed(fault):
     data = questions()
     job = "questions/reference-windows-16g/empty/fresh"
@@ -120,6 +148,8 @@ def test_warm_samples_fail_closed(fault):
     if fault == "errors":
         for call in data["calls"][5:]:
             call["error"] = "analytics_question_limit_exceeded"
+    elif fault == "frozen_clock":
+        data["calls"][-1]["checked_utc"] = 0.1
     elif fault == "restart":
         data["calls"][-1]["process_instance"] = uuid4().hex
     elif fault == "missing":

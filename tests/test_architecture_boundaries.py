@@ -187,30 +187,28 @@ def test_markdown_consistency_detects_extra_rule_row(tmp_path: Path) -> None:
     assert any("extra undeclared rule id: rule-phantom" in err for err in errors), errors
 
 
-def test_markdown_consistency_detects_altered_exception(tmp_path: Path) -> None:
-    """Markdown consistency check must fail if an exception attribute is altered."""
+def _valid_exception() -> dict:
+    return json.loads((FIXTURES_DIR / "valid_exception.json").read_text(encoding="utf-8"))
+
+
+def test_markdown_consistency_detects_exception_drift(tmp_path: Path) -> None:
+    """Exercise a populated ledger even when production has no exceptions."""
     manifest = load_manifest(DEFAULT_MANIFEST_PATH)
-    original_md = DEFAULT_MARKDOWN_PATH.read_text(encoding="utf-8")
-    mutated_md = original_md.replace(
-        "| `app/persistence/projection_activation.py` | `app.analytics` | `rule-projection-coordination-boundary` | `current_design` | None | `DESIGN-PROJECTION-ACTIVATION-IDENTITY` |",
-        "| `app/persistence/projection_activation.py` | `app.analytics` | `rule-projection-coordination-boundary` | `temporary_exception` | None | `DESIGN-PROJECTION-ACTIVATION-IDENTITY` |",
-    )
-    temp_md = tmp_path / "architecture-boundaries.md"
-    temp_md.write_text(mutated_md, encoding="utf-8")
+    original = DEFAULT_MARKDOWN_PATH.read_text(encoding="utf-8")
+    header = "| Source | Target | Rule | Status | Expires | Tracking Issue |\n|---|---|---|---|---|---|"
+    row = "| `app/persistence/factory.py` | `app.analytics` | `rule-persistence-factory-no-analytics` | `temporary_exception` | 2099-12-31 | `TEST-LEDGER` |"
+    markdown = tmp_path / "architecture-boundaries.md"
+    markdown.write_text(original.replace(header, f"{header}\n{row}"), encoding="utf-8")
+    errors = check_manifest_markdown_consistency(manifest, markdown)
+    assert any("extra undeclared exception" in error for error in errors), errors
 
-    errors = check_manifest_markdown_consistency(manifest, temp_md)
-    assert len(errors) > 0, "Expected error when exception status was mutated"
-    assert any("app/persistence/projection_activation.py" in err for err in errors), errors
-
-
-def test_markdown_consistency_detects_empty_exceptions_discrepancy() -> None:
-    """Markdown consistency check must fail if JSON has no exceptions while Markdown defines them."""
-    manifest = copy.deepcopy(load_manifest(DEFAULT_MANIFEST_PATH))
-    manifest["exceptions"] = []
-
-    errors = check_manifest_markdown_consistency(manifest, DEFAULT_MARKDOWN_PATH)
-    assert len(errors) > 0
-    assert any("extra undeclared exception" in err for err in errors), errors
+    entry = _valid_exception()
+    manifest["exceptions"].append(entry)
+    assert not validate_manifest_schema(manifest, repo_root=ROOT)
+    assert not check_manifest_markdown_consistency(manifest, markdown)
+    entry["status"] = "current_design"
+    errors = check_manifest_markdown_consistency(manifest, markdown)
+    assert any(entry["source"] in error and "status" in error for error in errors), errors
 
 
 def test_markdown_consistency_detects_altered_invariant_owner(tmp_path: Path) -> None:
@@ -414,7 +412,9 @@ def test_canonical_persistence_and_coordination_split() -> None:
     assert "canonical-persistence" in mod_map
     assert "persistence-coordination" in mod_map
     assert "persistence-factory" in mod_map
-    assert "persistence-projection-coordination" in mod_map
+    inbox = mod_map["persistence-inbox-projections"]
+    assert inbox["path_patterns"] == ["app/persistence/projection_sql/**"]
+    assert inbox["authority"] == "derived"
 
     canonical_patterns = set(mod_map["canonical-persistence"]["path_patterns"])
     # Canonical persistence core must NOT include repositories, backup, or retention_restore
@@ -435,12 +435,11 @@ def test_canonical_persistence_and_coordination_split() -> None:
     assert "app/persistence/backup.py" in coordination_patterns
     assert "app/persistence/retention_restore.py" in coordination_patterns
 
-    # Separate rules exist for factory and projection coordination
+    # Inbox schema migrations are not a Python composition point.
     rules_map = {r["id"]: r for r in manifest["rules"]}
     assert "rule-persistence-factory-no-analytics" in rules_map
     assert rules_map["rule-persistence-factory-no-analytics"]["source_modules"] == ["persistence-factory"]
-    assert "rule-projection-coordination-boundary" in rules_map
-    assert rules_map["rule-projection-coordination-boundary"]["source_modules"] == ["persistence-projection-coordination"]
+    assert rules_map["rule-persistence-factory-no-analytics"]["enforcement"]["status"] == "enforced"
 
 
 def test_exception_source_must_classify_to_rule_source_modules() -> None:
@@ -631,6 +630,8 @@ def load_negative_fixture(fixture_name: str, base_manifest: dict[str, Any]) -> t
     spec = json.loads(fixture_path.read_text(encoding="utf-8"))
     scenario = spec.get("scenario", fixture_name)
     mutation = spec["mutation"]
+    if mutation["target"] == "exceptions" and "index" in mutation:
+        base_manifest = dict(base_manifest, exceptions=[_valid_exception()])
     mutated_manifest = apply_fixture_mutation(base_manifest, mutation, scenario_name=scenario)
     expected_diagnostic = spec.get("expected_diagnostic", "")
     return mutated_manifest, expected_diagnostic

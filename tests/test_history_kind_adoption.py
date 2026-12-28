@@ -8,12 +8,13 @@ from uuid import uuid4
 
 import pytest
 
-from app.analytics.query_canonical import CanonicalQuestionScope
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from app.analytics.query_handlers import no_later_creator_reply
-from app.analytics.source_snapshot import conversation_digest, read_conversation, scan_identity
+from app.analytics.canonical_source import HistoryAnalyticsSource
+from app.analytics.identity import model_content_identity
+from app.analytics.source_snapshot import scan_identity
 from app.persistence.factory import create_canonical_repositories
-from tests.continuous_analytics_fixture import ACCOUNT, NOW, cleanup, insert_message, make_fixture
+from tests.question_scope import ACCOUNT, NOW, FullScanQuestionScope, chat_database, insert_message
 from tests.test_durable_ingestion import ACCOUNT as INGEST_ACCOUNT, commit_seed, delta, identity, payload
 from tests.test_reply_source_selection import resolved
 
@@ -36,16 +37,16 @@ def synthetic_kind(kind='human_message', conversation='chat-0'):
 
 
 def add_record(db, record, age, sequence, kind):
-    insert_message(db, 'chat-0', record, NOW-age, sequence, text='')
+    insert_message(db, record, NOW-age, sequence, text='')
     if kind is not None:
         db.execute('UPDATE account_messages SET event_kind_json=? WHERE creator_account_id=? AND message_id=?',
             (json.dumps(kind), ACCOUNT, record))
 
 
-def facts(f, question):
+def facts(database, question):
     budget = QuestionBudget(QuestionLimits())
-    with f.repositories.database.read() as db:
-        return list(CanonicalQuestionScope(db, ACCOUNT, budget).conversations(question, budget))
+    with database.read() as db:
+        return list(FullScanQuestionScope(db, ACCOUNT, budget).conversations(question, budget))
 
 
 def answer(values, question):
@@ -55,74 +56,62 @@ def answer(values, question):
 
 
 def test_system_before_latest_preserves_intervening_creator_reply(tmp_path):
-    f = make_fixture(tmp_path, conversations=1, messages=0)
-    try:
-        with f.repositories.database.transaction() as db:
-            add_record(db, 'synthetic-request', timedelta(hours=3), 0, synthetic_kind())
-            add_record(db, 'synthetic-reply', timedelta(hours=2), 1, synthetic_kind())
-            add_record(db, 'synthetic-system', timedelta(hours=1), 2, synthetic_kind('non_message_event'))
-        question = resolved(end=NOW-timedelta(hours=2, minutes=30))
-        values = facts(f, question)
-        assert {m.role for m in values[0].messages} == {'creator', 'participant'}
-        page = answer(values, question)
-        assert page.total_matching_conversations == 0
-        assert page.undetermined_conversation_count == 0
-    finally:
-        cleanup(f)
+    database = chat_database(tmp_path)
+    with database.transaction() as db:
+        add_record(db, 'synthetic-request', timedelta(hours=3), 0, synthetic_kind())
+        add_record(db, 'synthetic-reply', timedelta(hours=2), 1, synthetic_kind())
+        add_record(db, 'synthetic-system', timedelta(hours=1), 2, synthetic_kind('non_message_event'))
+    question = resolved(end=NOW-timedelta(hours=2, minutes=30))
+    values = facts(database, question)
+    assert {m.role for m in values[0].messages} == {'creator', 'participant'}
+    page = answer(values, question)
+    assert page.total_matching_conversations == 0
+    assert page.undetermined_conversation_count == 0
 
 
 @pytest.mark.parametrize('age', [timedelta(hours=1), timedelta(hours=2)])
 def test_unknown_latest_or_tied_remains_contender(tmp_path, age):
-    f = make_fixture(tmp_path, conversations=1, messages=0)
-    try:
-        with f.repositories.database.transaction() as db:
-            add_record(db, 'synthetic-known', timedelta(hours=2), 0, synthetic_kind())
-            add_record(db, 'synthetic-unknown', age, 1, None)
-        question = resolved(end=NOW-timedelta(hours=1, minutes=30))
-        page = answer(facts(f, question), question)
-        assert page.total_matching_conversations == 0
-        assert page.undetermined_conversation_count == 1
-    finally:
-        cleanup(f)
+    database = chat_database(tmp_path)
+    with database.transaction() as db:
+        add_record(db, 'synthetic-known', timedelta(hours=2), 0, synthetic_kind())
+        add_record(db, 'synthetic-unknown', age, 1, None)
+    question = resolved(end=NOW-timedelta(hours=1, minutes=30))
+    page = answer(facts(database, question), question)
+    assert page.total_matching_conversations == 0
+    assert page.undetermined_conversation_count == 1
 
 
 def test_unknown_kind_with_system_role_remains_contender(tmp_path):
-    f = make_fixture(tmp_path, conversations=1, messages=0)
-    try:
-        with f.repositories.database.transaction() as db:
-            add_record(db, 'synthetic-known', timedelta(hours=2), 0, synthetic_kind())
-            add_record(db, 'synthetic-unknown', timedelta(hours=1), 1, None)
-        question = resolved()
-        values = facts(f, question)
-        values = [replace(value, messages=tuple(replace(message, role='system')
-            if message.kind == 'unknown' else message for message in value.messages)) for value in values]
-        page = answer(values, question)
-        assert page.total_matching_conversations == 0
-        assert page.undetermined_conversation_count == 1
-    finally:
-        cleanup(f)
+    database = chat_database(tmp_path)
+    with database.transaction() as db:
+        add_record(db, 'synthetic-known', timedelta(hours=2), 0, synthetic_kind())
+        add_record(db, 'synthetic-unknown', timedelta(hours=1), 1, None)
+    question = resolved()
+    values = facts(database, question)
+    values = [replace(value, messages=tuple(replace(message, role='system')
+        if message.kind == 'unknown' else message for message in value.messages)) for value in values]
+    page = answer(values, question)
+    assert page.total_matching_conversations == 0
+    assert page.undetermined_conversation_count == 1
 
 
 @pytest.mark.parametrize('case', ['systems_only', 'earlier_unknown', 'known_tie'])
 def test_empty_classification_and_ordering_safeguards(tmp_path, case):
-    f = make_fixture(tmp_path, conversations=1, messages=0)
-    try:
-        with f.repositories.database.transaction() as db:
-            add_record(db, 'synthetic-first', timedelta(hours=2), 0,
-                synthetic_kind('non_message_event') if case == 'systems_only' else synthetic_kind())
-            add_record(db, 'synthetic-second', timedelta(hours=3) if case == 'earlier_unknown' else timedelta(hours=2),
-                0, None if case == 'earlier_unknown' else synthetic_kind(
-                    'non_message_event' if case == 'systems_only' else 'human_message'))
-        values = facts(f, resolved())
-        if case == 'earlier_unknown':
-            from app.analytics.query_handlers import _last
-            assert [m.kind for m in _last(values[0].messages)] == ['message']
-        else:
-            page = answer(values, resolved())
-            assert page.total_matching_conversations == 0
-            assert page.undetermined_conversation_count == (1 if case == 'known_tie' else 0)
-    finally:
-        cleanup(f)
+    database = chat_database(tmp_path)
+    with database.transaction() as db:
+        add_record(db, 'synthetic-first', timedelta(hours=2), 0,
+            synthetic_kind('non_message_event') if case == 'systems_only' else synthetic_kind())
+        add_record(db, 'synthetic-second', timedelta(hours=3) if case == 'earlier_unknown' else timedelta(hours=2),
+            0, None if case == 'earlier_unknown' else synthetic_kind(
+                'non_message_event' if case == 'systems_only' else 'human_message'))
+    values = facts(database, resolved())
+    if case == 'earlier_unknown':
+        from app.analytics.query_handlers import _last
+        assert [m.kind for m in _last(values[0].messages)] == ['message']
+    else:
+        page = answer(values, resolved())
+        assert page.total_matching_conversations == 0
+        assert page.undetermined_conversation_count == (1 if case == 'known_tie' else 0)
 
 
 def test_question_definition_revision_invalidates_old_answer_definitions(monkeypatch):
@@ -138,10 +127,9 @@ def test_question_definition_revision_invalidates_old_answer_definitions(monkeyp
     monkeypatch.setattr(module, 'AnalyticsQuestionService', Service)
     resources = module.QuestionResources.__new__(module.QuestionResources)
     resources._remember = lambda policy: 'synthetic-partition'
-    resources.source = SimpleNamespace(open_question_scope=lambda *args: None)
-    resources.pipeline = SimpleNamespace(message_analysis=None, projections=None,
-        pipeline_revision='synthetic-revision', pipeline_config_digest='synthetic-digest')
-    resources.evidence, resources._pending_questions = None, None
+    resources.source = SimpleNamespace(observed_token_in=lambda *args: None)
+    resources.rows = object()
+    resources.evidence = None
     resources.secret, resources.clock = b'synthetic-secret', lambda: NOW
     assert resources._execute(None, resolved().plan.model_dump(), cancellation_check=None) == 'canonical.client-parity.v1'
 
@@ -155,39 +143,41 @@ def test_question_definition_revision_invalidates_old_answer_definitions(monkeyp
     ('pins_object', 'unknown'), ('method', 'unknown'), ('endpoint', 'unknown'),
     ('surface', 'unknown'), ('generation', 'unknown')])
 def test_both_import_adapters_require_versioned_per_record_kind(tmp_path, question_id, mutation, expected):
-    f = make_fixture(tmp_path, conversations=1, messages=0)
-    try:
-        kind = synthetic_kind()
-        if mutation == 'system':
-            kind = synthetic_kind('non_message_event')
-        elif mutation == 'missing':
-            kind = None
-        elif mutation == 'mapping_only':
-            kind = dict(mapping_version=kind['mapping_version'], kind='human_message')
-        elif mutation == 'legacy':
-            kind['schema'] = 'connector-event-kind/v2'
-        elif mutation == 'binding':
-            kind['context']['conversation_id'] = 'synthetic-foreign'
-        elif mutation == 'kind_object':
-            kind['kind'] = {}
-        elif mutation == 'pins_object':
-            kind['client_pin_set_version'] = {}
-        elif mutation in {'method', 'endpoint', 'surface', 'generation'}:
-            key = 'generation_id' if mutation == 'generation' else mutation
-            kind['context'][key] = None if mutation == 'generation' else 'synthetic-unsupported'
-        elif mutation in {'schema', 'mapping', 'standard', 'state', 'kind'}:
-            key = dict(schema='schema', mapping='mapping_version', standard='evidence_standard',
-                state='evidence_state', kind='kind')[mutation]
-            kind[key] = 'synthetic-unsupported'
-        with f.repositories.database.transaction() as db:
-            add_record(db, 'synthetic-media-only', timedelta(hours=1), 0, kind)
-        question = resolved()
-        question.plan = question.plan.model_copy(update={'question': question_id})
-        values = facts(f, question)
-        kinds = [m.kind for c in values for m in c.messages]
-        assert kinds == ([] if question_id == 'no_later_creator_reply.v1' and expected == 'system' else [expected])
-    finally:
-        cleanup(f)
+    database = chat_database(tmp_path)
+    kind = synthetic_kind()
+    if mutation == 'system':
+        kind = synthetic_kind('non_message_event')
+    elif mutation == 'missing':
+        kind = None
+    elif mutation == 'mapping_only':
+        kind = dict(mapping_version=kind['mapping_version'], kind='human_message')
+    elif mutation == 'legacy':
+        kind['schema'] = 'connector-event-kind/v2'
+    elif mutation == 'binding':
+        kind['context']['conversation_id'] = 'synthetic-foreign'
+    elif mutation == 'kind_object':
+        kind['kind'] = {}
+    elif mutation == 'pins_object':
+        kind['client_pin_set_version'] = {}
+    elif mutation in {'method', 'endpoint', 'surface', 'generation'}:
+        key = 'generation_id' if mutation == 'generation' else mutation
+        kind['context'][key] = None if mutation == 'generation' else 'synthetic-unsupported'
+    elif mutation in {'schema', 'mapping', 'standard', 'state', 'kind'}:
+        key = dict(schema='schema', mapping='mapping_version', standard='evidence_standard',
+            state='evidence_state', kind='kind')[mutation]
+        kind[key] = 'synthetic-unsupported'
+    with database.transaction() as db:
+        add_record(db, 'synthetic-media-only', timedelta(hours=1), 0, kind)
+    question = resolved()
+    question.plan = question.plan.model_copy(update={'question': question_id})
+    values = facts(database, question)
+    kinds = [m.kind for c in values for m in c.messages]
+    assert kinds == ([] if question_id == 'no_later_creator_reply.v1' and expected == 'system' else [expected])
+
+
+def _stored_account(db):
+    source = HistoryAnalyticsSource(connection=db)
+    return source.account_read_model(INGEST_ACCOUNT)
 
 
 def test_kind_delta_is_atomic_replayable_and_invalidates_identity(tmp_path):
@@ -199,17 +189,18 @@ def test_kind_delta_is_atomic_replayable_and_invalidates_identity(tmp_path):
         first = payload('ingest.delta', document)
         assert repositories.history.commit_delta(key, first).status == 'accepted'
         with repositories.database.read() as db:
-            before = scan_identity(db, INGEST_ACCOUNT, 1)[0]
-            stored = read_conversation(db, INGEST_ACCOUNT, 'chat-1')
+            account = _stored_account(db)
+            before = scan_identity(db, INGEST_ACCOUNT, account.view_revision)
+            stored = account.conversations["chat-1"]
             assert stored['messages'][0]['event_kind'] == document['change']['message']['event_kind']
-            assert conversation_digest(stored) == scan_identity(db, INGEST_ACCOUNT, 1)[1]['chat-1']
+            assert model_content_identity(account) == before
         assert repositories.history.commit_delta(key, first).status == 'duplicate'
         document.update(event_id=str(uuid4()), source_seq=12)
         document['change']['message']['event_kind'] = synthetic_kind('non_message_event', 'chat-1')
         assert repositories.history.commit_delta(key, payload('ingest.delta', document)).status == 'accepted'
         with repositories.database.read() as db:
-            assert scan_identity(db, INGEST_ACCOUNT, 1)[0] != before
-            assert read_conversation(db, INGEST_ACCOUNT, 'chat-1')['messages'][0]['event_kind']['kind'] == 'non_message_event'
+            assert scan_identity(db, INGEST_ACCOUNT, before.revision) != before
+            assert _stored_account(db).conversations["chat-1"]['messages'][0]['event_kind']['kind'] == 'non_message_event'
         document.update(event_id=str(uuid4()), source_seq=13)
         document['change']['message']['event_kind']['context']['conversation_id'] = 'synthetic-foreign'
         with pytest.raises(ValueError):
@@ -237,7 +228,7 @@ def test_kind_snapshot_preserves_metadata_and_allows_metadata_only_replacement(t
             assert repositories.history.add_snapshot_chunk(key, chunk).status == 'accepted'
             assert repositories.history.commit_snapshot(key, commit).status == 'accepted'
             with repositories.database.read() as db:
-                assert read_conversation(db, INGEST_ACCOUNT, 'chat-1')['messages'][0]['event_kind'] == message['event_kind']
+                assert _stored_account(db).conversations["chat-1"]['messages'][0]['event_kind'] == message['event_kind']
     finally:
         if repositories.temporary_directory is not None:
             repositories.temporary_directory.cleanup()

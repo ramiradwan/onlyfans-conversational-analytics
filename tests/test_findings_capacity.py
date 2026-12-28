@@ -400,7 +400,7 @@ def test_subject_migration_rejects_a_bad_counter_before_committing(tmp_path):
         assert db.execute("SELECT value FROM analytics_capacity WHERE name='account_rows'").fetchone()[0] == 1
         db.execute("UPDATE analytics_capacity SET value=0 WHERE name='account_rows'")
     with ProjectionsDatabase(legacy.path).read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 53
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
         plan = db.execute("""EXPLAIN QUERY PLAN SELECT coverage,unrepresentable FROM nlp_report_sources
             INDEXED BY nlp_report_sources_fan_coverage WHERE account_ref=? AND speaker_ref=? AND participant=1
             ORDER BY coverage DESC,unrepresentable DESC LIMIT 1""", ('fixture', 'fan')).fetchone()[-1]
@@ -410,7 +410,7 @@ def test_subject_migration_rejects_a_bad_counter_before_committing(tmp_path):
 
 @pytest.mark.parametrize('restore', [False, True])
 def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, restore):
-    from app.analytics.validation_receipt import content_stamp, publication_receipt
+    from app.analytics.database import checked_store_id
     from app.persistence.backup import restore_backup, verify_backup
     from tests.retired_graph_fixture import earlier_catalog
 
@@ -431,9 +431,8 @@ def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, re
         assert verify_backup(backup, expected_store='projections') == manifest
         path = tmp_path / 'restored.sqlite3'
         assert restore_backup(backup, path, expected_store='projections') == manifest
-    prior.release_wal_anchor()
     with ProjectionsDatabase(path).transaction() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 53
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
         assert 'read_metadata' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_sources)')}
         assert 'record_digest' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_jobs)')}
         indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
@@ -444,19 +443,19 @@ def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, re
             "FROM nlp_sources JOIN nlp_jobs USING(account_ref,source_ref) ORDER BY account_ref"
         )] == [(1, 42, 7, 'running', 'worker', 99, None), (1, 42, 7, 'done', None, None, 'assessed')]
         assert equal(db) == totals
-        stamp = content_stamp(db)
-        assert stamp and publication_receipt(db, stamp, 'binding')
+        assert checked_store_id(db)
         db.execute("DELETE FROM nlp_jobs WHERE account_ref='a'")
         assert db.execute("SELECT has_job FROM nlp_sources WHERE account_ref='a'").fetchone()[0] == 0
         db.execute("DELETE FROM nlp_accounts WHERE account_ref='b'")
         assert equal(db)['source_rows'] == 1
         db.execute('DROP TRIGGER nlp_jobs_attach_source')
-        assert content_stamp(db) is None
+        with pytest.raises(ValueError, match="nlp_erasure_guards_invalid"):
+            checked_store_id(db)
 
 @pytest.mark.parametrize("size", [1000, 100000])
 def test_progress_sample_cost_is_independent_of_queue_size(tmp_path, size):
     from app.analytics.recurring_mentions_progress import progress_counts
-    from app.analytics.validation_receipt import content_stamp
+    from app.analytics.database import checked_store_id
 
     database = ProjectionsDatabase(tmp_path / 'progress.sqlite3')
     with database.transaction() as db:
@@ -476,6 +475,7 @@ def test_progress_sample_cost_is_independent_of_queue_size(tmp_path, size):
             db.set_trace_callback(None)
             db.set_progress_handler(None, 0)
         assert len(calls) == 2 and len(visits) < 3
-        assert content_stamp(db)
+        assert checked_store_id(db)
         db.execute('DROP TRIGGER nlp_progress_job_insert')
-        assert content_stamp(db) is None
+        with pytest.raises(ValueError, match="nlp_erasure_guards_invalid"):
+            checked_store_id(db)

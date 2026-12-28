@@ -1,12 +1,12 @@
 # Prepared question inputs
 
-The `verified-question-inputs.v1` collector separates synthetic input preparation from question execution. It does not change the 38 required jobs, hardware profiles, sample counts, 61-second idle wait, latency gates, or worker/resource limits.
+The `verified-question-inputs.v2` collector separates synthetic input preparation from question execution. It does not change the 38 required jobs, hardware profiles, sample counts, 61-second idle wait, latency gates, or worker/resource limits.
 
 ## Build only the distinct starting inputs
 
-For each exact source/runtime/manifest/message-count combination, prepare an `ordinary` baseline for populated, empty and pagination cases, plus a `tied_time` baseline. Fresh, idle and mutated jobs receive isolated copies. The 24 question jobs therefore need at most two initial baseline builds shared across both profiles, not 24. Missing inputs are built; corrupt existing inputs are rejected rather than silently rebuilt.
+For each exact source/runtime/manifest/message-count combination, prepare an `ordinary` baseline for populated, empty and pagination cases, plus a `tied_time` baseline. Fresh, idle and mutated jobs receive isolated copies. The 24 question jobs share two initial baseline builds across both profiles. The collector builds missing inputs and rejects corrupt ones.
 
-The source hash covers application, collector and fixture code. Runtime, complete manifest (including fixture seed and evaluation clock), message count, variant and synthetic-kind mode are part of the baseline identity. Each new baseline is independently reconstructed from canonical data and checked against stored analytics. Before sealing, the fixture closes its work, confirms zero open connections and checkpoints the encrypted database set. A busy checkpoint or remaining journal data prevents publication. Initial migration backups and logs are retained once as preparation evidence, not copied into every job. The baseline contains the canonical and analytics databases, the repository’s small legacy-projection database, and its preparation manifest, never a running-process/VM-memory snapshot.
+The source hash covers application, collector and fixture code. The baseline also binds the runtime, manifest, seed, campaign start time, message count, variant and synthetic event kinds. Each new baseline is independently reconstructed from canonical data and checked against stored analytics. Before sealing, the fixture closes its work, confirms zero open connections and checkpoints the encrypted database set. A busy checkpoint or remaining journal data prevents sealing. Keep initial migration backups and logs once as preparation evidence. Each copy contains the canonical database, the analytics database, the separate inbox database and the preparation manifest.
 
 The hardware profile does not alter these deterministic input databases. Their originating profile is recorded, but it is not part of the input cache key. Each job must still independently establish and measure its actual execution hardware.
 
@@ -14,13 +14,13 @@ The hardware profile does not alter these deterministic input databases. Their o
 
 Every job hashes and copies the baseline into a new private directory and starts a fresh application process. No hardlinks, shared writable databases or process caches are reused. Normal storage recovery/readiness, real idle waits, committed edits, pagination invalidation, query samples, correctness checks and joined cleanup remain.
 
-Unmodified fresh/idle cases rescan canonical content and validate stored analytics against the independently verified baseline expectations. They do not calculate the same expected analytics again. Mutated and pagination cases independently reconstruct expected analytics after their actual edits. Changed canonical or stored-content digests fail.
+Unmodified fresh and idle cases rescan the canonical messages. They check stored rows, sums and summaries against the independently verified baseline. They do not calculate the same expected analytics again. Mutated and pagination cases independently reconstruct expected analytics after their actual edits. Changed canonical or stored-content digests fail.
 
-Cold build/rebuild, mutation, visibility, ingestion and packaged-setup tests still perform the actions they qualify. The new baseline path applies only to synthetic question jobs. It cannot substitute for authorized packaged ingestion or consent.
+The startup, mutation, visibility, ingestion and packaged setup tests still perform the actions they qualify. The new baseline path applies only to synthetic question jobs. It cannot substitute for authorized packaged ingestion or consent.
 
 ## Working data and evidence
 
-Shared baselines live under `<closure>/question-baselines/<baseline-id>/`. Per-job copies live in that job's own `attempts/<attempt-id>/collector/data/` directory, on the storage observed by the hardware evidence. Before the result is sealed, successful copies are removed only after correct answers, verification and joined cleanup; their ownership marker must match the job receipt. Failed/incomplete data stays with the attempt and is included in its evidence export. No data from an earlier completed attempt is deleted.
+Shared baselines live under `<closure>/question-baselines/<baseline-id>/`. Per-job copies live in that job's own `attempts/<attempt-id>/collector/data/` directory, on the storage observed by the hardware evidence. Remove a successful copy only after checking answers, verifying the results and joining workers. Its ownership marker must match the job receipt. Failed/incomplete data stays with the attempt and is included in its evidence export. No data from an earlier completed attempt is deleted.
 
 Each job records its exact baseline manifest, whether it built or reused input, preparation/copy times, fresh process identity, readiness time, query samples, verification mode and cleanup result. The original build time remains distinct from the current job's preparation time. Reusing data does not reuse a PASS.
 
@@ -38,6 +38,6 @@ Keep the object store outside the closure and retain every referenced object. Ru
 
 ## Diagnostic and rollout
 
-`python -m tools.diagnose_question_preparation --output <fresh-directory>` compares the legacy ordinary result with prepared-input results in actual owned child processes. It exercises ordinary/empty/idle/mutated/pagination/tied cases and expects two initial preparations for seven prepared jobs. It uses 400 messages, three measured calls and a short idle wait; it carries zero qualification credit.
+`python -m tools.diagnose_question_preparation --output <fresh-directory>` compares a new fixture with prepared inputs in actual owned child processes. It exercises ordinary/empty/idle/mutated/pagination/tied cases and expects two initial preparations for seven prepared jobs. This diagnostic uses 400 messages, three measured calls and a short idle wait. It gives no qualification credit.
 
 Roll out as a new candidate with newly bound source/runtime/manifest inputs. Do not hot-patch an active worker, reinterpret old-protocol results, or mix changed source identities into the old campaign. Preserve the original frozen checkout and accepted evidence. Stage the revised collector and transport in the real adapters before claiming deployment. An unchanged private cumulative-ZIP wrapper will still duplicate transfers; use the bundle transport or preserve the same closure between jobs.

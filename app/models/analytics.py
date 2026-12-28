@@ -13,7 +13,6 @@ from pydantic import (
     ConfigDict,
     Field,
     FiniteFloat,
-    PrivateAttr,
     StrictBool,
     StrictInt,
     StrictStr,
@@ -364,143 +363,6 @@ class GraphEdge(AnalyticsModel):
         return self.account_ref
 
 
-class GraphNeighborhood(AnalyticsModel):
-    root_node_id: str
-    nodes: list[GraphNode]
-    edges: list[GraphEdge]
-    truncated: bool = False
-    visited_count: int = Field(default=0, ge=0)
-
-
-class GraphTraversalBounds(AnalyticsModel):
-    """Complete account, type, time, queue, and wall-clock traversal envelope."""
-
-    account_ref: AccountRef = Field(
-        validation_alias=AliasChoices("account_ref", "creator_account_id")
-    )
-    start_time: datetime
-    end_time: datetime
-    max_hops: int = Field(ge=0, le=16)
-    max_results: int = Field(gt=0, le=10_000)
-    max_visited: int = Field(gt=0, le=100_000)
-    max_queue: int = Field(default=10_000, gt=0, le=100_000)
-    max_edges_examined: int = Field(default=200_000, gt=0, le=1_000_000)
-    wall_clock_ms: int = Field(default=1_000, gt=0, le=30_000)
-    node_kinds: set[GraphNodeKind] = Field(
-        default_factory=lambda: set(GraphNodeKind)
-    )
-    edge_kinds: set[GraphRelation] = Field(
-        default_factory=lambda: set(GraphRelation)
-    )
-    include_timeless: bool = False
-    root_policy: Literal["require_in_scope", "include_only"] = "require_in_scope"
-
-    @field_validator("account_ref", mode="before")
-    @classmethod
-    def normalize_partition(cls, value: Any) -> str:
-        return validated_account_ref(value)
-
-    @model_validator(mode="after")
-    def validate_window(self) -> "GraphTraversalBounds":
-        require_opaque_ref(self.account_ref, "account")
-        self.start_time = _utc_datetime(self.start_time)
-        self.end_time = _utc_datetime(self.end_time)
-        if self.start_time > self.end_time:
-            raise ValueError("graph_time_window_invalid")
-        return self
-
-    @property
-    def creator_account_id(self) -> str:
-        return self.account_ref
-
-
-class GraphAlgorithmBounds(AnalyticsModel):
-    """Complete account/type/time/work envelope for NetworkX materialization."""
-
-    account_ref: AccountRef = Field(
-        validation_alias=AliasChoices("account_ref", "creator_account_id")
-    )
-    start_time: datetime
-    end_time: datetime
-    max_hops: int = Field(ge=0, le=16)
-    max_nodes: int = Field(gt=0, le=50_000)
-    max_edges: int = Field(gt=0, le=200_000)
-    max_queue: int = Field(default=50_000, gt=0, le=100_000)
-    wall_clock_ms: int = Field(default=5_000, gt=0, le=30_000)
-    node_kinds: set[GraphNodeKind] = Field(
-        default_factory=lambda: set(GraphNodeKind)
-    )
-    edge_kinds: set[GraphRelation] = Field(
-        default_factory=lambda: set(GraphRelation)
-    )
-    include_timeless: bool = False
-    root_node_id: str | None = None
-    root_policy: Literal["require_in_scope", "include_only"] = "require_in_scope"
-
-    @field_validator("account_ref", mode="before")
-    @classmethod
-    def normalize_partition(cls, value: Any) -> str:
-        return validated_account_ref(value)
-
-    @model_validator(mode="after")
-    def validate_window(self) -> "GraphAlgorithmBounds":
-        require_opaque_ref(self.account_ref, "account")
-        self.start_time = _utc_datetime(self.start_time)
-        self.end_time = _utc_datetime(self.end_time)
-        if self.start_time > self.end_time:
-            raise ValueError("graph_time_window_invalid")
-        if self.max_queue < min(self.max_nodes, 1):
-            raise ValueError("graph_bounds_invalid")
-        return self
-
-    @property
-    def creator_account_id(self) -> str:
-        return self.account_ref
-
-
-class GraphPath(AnalyticsModel):
-    node_ids: list[str] = Field(min_length=1)
-    edge_ids: list[str]
-
-
-class GraphPathResult(AnalyticsModel):
-    paths: list[GraphPath]
-    truncated: bool = False
-    visited_count: int = Field(default=0, ge=0)
-
-
-class GraphDegreeResult(AnalyticsModel):
-    degree: int = Field(ge=0)
-    truncated: bool = False
-
-
-class GraphCommunity(AnalyticsModel):
-    community_id: str
-    node_ids: list[str]
-
-
-class GraphCentralityResult(AnalyticsModel):
-    algorithm: str
-    parameter_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    values: dict[str, float]
-    node_count: int = Field(ge=0)
-    edge_count: int = Field(ge=0)
-    source_edge_count: int = Field(ge=0)
-    algorithm_edge_count: int = Field(ge=0)
-    truncated: bool = False
-
-
-class GraphCommunityResult(AnalyticsModel):
-    algorithm: str
-    parameter_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    communities: list[GraphCommunity]
-    node_count: int = Field(ge=0)
-    edge_count: int = Field(ge=0)
-    source_edge_count: int = Field(ge=0)
-    algorithm_edge_count: int = Field(ge=0)
-    truncated: bool = False
-
-
 class GraphProjectionSummary(AnalyticsModel):
     account_ref: AccountRef
     source_revision: int = Field(ge=0)
@@ -548,13 +410,6 @@ class RebuildArtifact(AnalyticsModel):
     projection: AnalyticsProjection
     nodes: list[GraphNode]
     edges: list[GraphEdge]
-    # Build evidence is local to the handoff and outside the serialized graph.
-    _build_evidence: tuple[str, str] | None = PrivateAttr(default=None)
-
-    def __eq__(self, other):
-        if not isinstance(other, RebuildArtifact):
-            return NotImplemented
-        return (self.projection, self.nodes, self.edges) == (other.projection, other.nodes, other.edges)
 
 
 class CanonicalMessage(AnalyticsModel):

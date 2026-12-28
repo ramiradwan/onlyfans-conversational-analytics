@@ -23,7 +23,8 @@ def test_analytics_convergence_evidence_is_from_runtime_instrumentation() -> Non
     assert evidence["schema_version"] == "analytics-convergence-local-evidence.v2"
     assert evidence["evidence_origin"] == "tools/qualify_analytics_convergence.py"
     assert "file-backed SQLCipher" in evidence["scope"]["canonical_authority"]
-    assert "InMemoryAnalyticsProjectionStore" in evidence["scope"]["derived_stores"]
+    assert "file-backed SQLCipher ProjectionsDatabase" in evidence["scope"]["derived_stores"]
+    assert "in-memory graph exports" in evidence["scope"]["derived_stores"]
     assert all(evidence["runtime"].values())
 
     general = evidence["profiles"]["analytics_convergence_fast"]["measured"]

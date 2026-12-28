@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Callable, ContextManager, Protocol
 
 from app.analytics.cancellation import CancellationCheck
@@ -11,13 +12,13 @@ from app.analytics.errors import AnalyticsError
 from app.analytics.query_contracts import (
     PagePosition,
     QuestionPage,
-    QuestionSource,
+    QuestionSnapshot,
     ResolvedQuestion,
 )
 
 
 if TYPE_CHECKING:
-    from app.analytics.query_publication import Reading
+    from app.analytics.query_canonical import Reading
 
 
 # Reads that open several fresh snapshots: the report bracket and evidence resolution.
@@ -108,7 +109,10 @@ class QuestionReadSession(Protocol):
     def reading(self) -> Reading: ...
 
     @property
-    def snapshot(self) -> QuestionSource: ...
+    def expired_at(self) -> datetime: ...
+
+    @property
+    def snapshot(self) -> QuestionSnapshot: ...
 
 
 class QuestionReader(Protocol):

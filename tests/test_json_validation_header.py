@@ -11,9 +11,8 @@ from app.persistence.migrations import load_migration_catalog
 from app.persistence.json_header import json_object_header, json_validation_scope
 from app.persistence import sqlite_api
 from app.analytics.database import ProjectionsDatabase
-from app.analytics.sqlite_projection_store import SQLiteAnalyticsProjectionStore
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup
-from tests.retired_graph_fixture import seed_owned_projection
+from tests.retired_graph_fixture import seed_retired_graph
 
 CURRENT_SCHEMA_VERSION = load_migration_catalog(
     Path(__file__).resolve().parents[1] / 'app/analytics/sql'
@@ -88,7 +87,7 @@ def test_cancellation_inside_sql_function_propagates_without_input_text(tmp_path
         if calls == 5:
             raise Cancelled("synthetic_cancelled")
     try:
-        with f.stores.database.read() as db, pytest.raises(Cancelled, match="synthetic_cancelled"):
+        with f.stores.projections.database.read() as db, pytest.raises(Cancelled, match="synthetic_cancelled"):
             with json_validation_scope(check):
                 db.execute('SELECT ofca_json_header_v1(?,?)', ('{"message_enrichments":[1,2,3,4,5]}', FIELDS)).fetchone()
         assert calls == 5
@@ -96,30 +95,10 @@ def test_cancellation_inside_sql_function_propagates_without_input_text(tmp_path
         cleanup(f)
 
 
-def test_stored_header_is_derived_from_the_compact_document(tmp_path):
-    f = make_fixture(tmp_path)
-    try:
-        result = f.pipeline.project_account(ACCOUNT).artifact
-        with f.stores.database.read() as db:
-            row = db.execute('SELECT document_json,validation_header FROM analytics_projections').fetchone()
-            document, header = map(json.loads, row)
-            assert result.projection.message_enrichments
-            assert document['message_enrichments'] == []
-            assert header['message_enrichments'] == header['conversation_metrics'] == []
-            assert header['creator_metrics'] == document['creator_metrics']
-            assert header['projection_digest'] == result.projection.projection_digest
-        with pytest.raises(sqlite_api.DatabaseError):
-            with f.stores.database.transaction() as db:
-                db.execute("UPDATE analytics_projections SET validation_header='{}'")
-        assert f.stores.projections.get_artifact(ACCOUNT) == result
-    finally:
-        cleanup(f)
-
-
 def test_missing_json_function_cannot_validate_a_document(tmp_path):
     f = make_fixture(tmp_path)
     try:
-        with f.stores.database.read() as db:
+        with f.stores.projections.database.read() as db:
             db.create_function('ofca_json_header_v1', 2, None)
             with pytest.raises(sqlite_api.DatabaseError):
                 db.execute('SELECT ofca_json_header_v1(?,?)', ('{}', FIELDS)).fetchone()
@@ -127,27 +106,46 @@ def test_missing_json_function_cannot_validate_a_document(tmp_path):
         cleanup(f)
 
 
-def test_populated_header_upgrade_keeps_bytes_backups_and_foreign_keys(tmp_path):
+@pytest.mark.parametrize("version", [6, 7, 8, 9])
+def test_populated_projection_upgrade_preserves_backup_and_retires_table(tmp_path, version):
+    """Exercise the historical metadata and header migrations with a real export."""
+    from datetime import timedelta
+    from app.analytics.graph_export import export_account
+    from app.analytics.projection_encoding import projection_document
+
     f = make_fixture(tmp_path / 'canonical')
     try:
-        legacy, original = seed_owned_projection(tmp_path / 'projection.sqlite3', version=8, account=ACCOUNT,
-            source=f.source, activation=f.repositories.projection_activation, now=NOW)
-        with legacy.read() as db:
-            before = db.execute('SELECT document_json FROM analytics_projections').fetchone()[0]
-        updated = ProjectionsDatabase(legacy.path)
-        with updated.open_detached(updated.migration_runner.last_backup_path) as db:
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 8
-            assert db.execute('SELECT document_json FROM analytics_projections').fetchone()[0] == before
-        with updated.read() as db:
-            assert db.execute('PRAGMA user_version').fetchone()[0] == CURRENT_SCHEMA_VERSION
-            assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-            assert not db.execute('PRAGMA foreign_key_check').fetchall()
-            assert db.execute('SELECT document_json FROM analytics_projections').fetchone()[0] == before
-        reopened = SQLiteAnalyticsProjectionStore(updated, activation=f.repositories.projection_activation,
-            canonical_identity_reader=f.source.read_identity)
-        try:
-            assert reopened.get_artifact(ACCOUNT) == original
-        finally:
-            reopened.close()
+        model = f.source.account_read_model(ACCOUNT)
+        artifact = export_account(ACCOUNT, model, cutoff=NOW - timedelta(days=90))
+        projection = artifact.projection
+        identity = f.source.read_identity(ACCOUNT)
     finally:
         cleanup(f)
+    path = tmp_path / 'legacy.sqlite3'
+    source = seed_retired_graph(path, version=version, account=ACCOUNT, identity=identity, now=NOW, artifact=artifact)
+    document = projection_document(projection)
+    with source.transaction() as db:
+        assert db.execute('SELECT document_json FROM analytics_projections').fetchone()[0] == document
+        if version >= 7:
+            metadata = tuple(db.execute('SELECT * FROM projection_query_metadata').fetchone())
+            assert metadata[3] == projection.creator_metrics.message_count == 9
+            assert metadata[-1] == projection.projection_digest
+        if version >= 9:
+            header = json.loads(db.execute('SELECT validation_header FROM analytics_projections').fetchone()[0])
+            assert header['message_enrichments'] == header['conversation_metrics'] == []
+            assert header['creator_metrics'] == json.loads(document)['creator_metrics']
+            assert header['projection_digest'] == projection.projection_digest
+            with pytest.raises(sqlite_api.DatabaseError):
+                db.execute("UPDATE analytics_projections SET validation_header='{}'")
+    updated = ProjectionsDatabase(path)
+    with updated.open_detached(updated.migration_runner.last_backup_path, read_only=True) as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == version
+        assert db.execute('SELECT document_json FROM analytics_projections').fetchone()[0] == document
+        if version >= 7:
+            assert tuple(db.execute('SELECT * FROM projection_query_metadata').fetchone()) == metadata
+    with updated.read() as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == CURRENT_SCHEMA_VERSION
+        assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+        assert not db.execute('PRAGMA foreign_key_check').fetchall()
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN "
+                              "('analytics_projections','projection_query_metadata','projection_generations')").fetchone()

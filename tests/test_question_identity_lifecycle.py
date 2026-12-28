@@ -66,7 +66,7 @@ def record_failure(config, report, errors, output_directory):
 @pytest.mark.slow
 @pytest.mark.parametrize("case,state", [
     ("populated", "idle"),
-    ("generation_bound_pagination", "mutated"),
+    ("snapshot_bound_pagination", "mutated"),
 ])
 def test_owned_questions_after_real_idle_and_mutation(tmp_path, monkeypatch, request, case, state):
     monkeypatch.setenv("OFCA_QUALIFICATION_PROCESS", "lifecycle-test-owner")

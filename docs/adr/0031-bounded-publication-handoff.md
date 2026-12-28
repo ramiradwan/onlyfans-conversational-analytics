@@ -1,6 +1,6 @@
 # ADR 0031: Use stored references for analytics publication
 
-- Status: accepted
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 
 ## Decision
 

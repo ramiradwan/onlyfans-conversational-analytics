@@ -142,7 +142,9 @@ def test_delete_all_fences_a_page_already_read_and_last_reader_clears_the_log(tm
         assert [item["message_id"] for item in items] == ["new"]
 
 
-def test_rebuild_after_return_and_single_message_removal(tmp_path):
+@pytest.mark.parametrize("kind", ["conversation", "participant"])
+def test_rebuild_after_return_and_single_message_removal(tmp_path, kind):
+    from app.analytics.message_analysis.read import MessageAnalysisUnavailable
     from tests.message_analysis_fixture import World, check_equal
 
     world = World(tmp_path)
@@ -150,7 +152,13 @@ def test_rebuild_after_return_and_single_message_removal(tmp_path):
     chat = world.add_chat(account)
     old = world.add_message(account, chat, world.now)
     world.follow()
-    world.retention.delete_conversation(account.name, chat)
+    if kind == "conversation":
+        world.retention.delete_conversation(account.name, chat)
+    else:
+        participant = world.pick(account, "account_chats")["platform_user_id"]
+        world.retention.delete_participant(account.name, participant)
+    with pytest.raises(MessageAnalysisUnavailable, match="behind"), world.read(account):
+        pytest.fail("Rows from before the deletion were still available")
     world.now += timedelta(seconds=1)
     world.add_message(account, chat, world.now - timedelta(seconds=1), message_id=old)
     new = world.add_message(account, chat, world.now)
@@ -160,7 +168,7 @@ def test_rebuild_after_return_and_single_message_removal(tmp_path):
         assert [row[0] for row in db.execute("SELECT message_id FROM account_messages")] == [new]
         location = db.execute("SELECT rowid FROM account_messages").fetchone()[0]
     with world.rows.read() as db:
-        assert db.execute("SELECT count(*) FROM message_analysis").fetchone()[0] == 1
+        assert [row[0] for row in db.execute("SELECT message_id FROM message_analysis")] == [new]
     # Keep one message after the removal so the rebuild also compares the remaining counts.
     world.add_message(account, chat, world.now)
     world.retention.delete_message(account.name, new)
@@ -330,7 +338,6 @@ def test_every_deletion_authority_reader_is_reviewed(history):
                 owner = max((s for s in spans if s[0] <= line <= s[1]), default=(0, 0, "<module>"))[2]
                 functions.setdefault(path.relative_to(root).as_posix(), set()).add(owner)
     assert functions == {
-        "analytics/graph_analysis_inputs.py": {"point_changes"},
         "analytics/message_analysis/follow.py": {"_chats"},
         "analytics/query_canonical.py": {"_removed_rows"},
         "analytics/source_tokens.py": {"_publication_state", "check_published_cut"},

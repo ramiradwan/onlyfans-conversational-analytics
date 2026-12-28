@@ -5,14 +5,11 @@ from app.persistence import sqlite_api
 
 
 @contextmanager
-def bounded_sql(connection, budget, *, interrupted=None):
+def bounded_sql(connection, budget):
     budget.check()
     connection.execute(f"PRAGMA busy_timeout={max(1, int(budget.remaining_seconds() * 1000))}")
     connection.execute("PRAGMA query_only=ON")
-    # Scoped evidence adapters may need to restore this same exception before
-    # an inner error boundary converts SQLite's generic interruption error.
-    if interrupted is None:
-        interrupted = []
+    interrupted = []
 
     def progress():
         try:
@@ -33,3 +30,20 @@ def bounded_sql(connection, budget, *, interrupted=None):
         raise
     finally:
         connection.set_progress_handler(None, 0)
+
+
+@contextmanager
+def source_snapshot(database, budget=None):
+    """Give every query on a pinned file the same deadline, including opening and closing witnesses."""
+    if budget is None:
+        with database.read_snapshot() as db:
+            yield db
+        return
+    timeout = max(1, int(budget.remaining_seconds() * 1000))
+    try:
+        with database.read_snapshot(busy_timeout_ms=timeout) as db, bounded_sql(db, budget):
+            yield db
+    except sqlite_api.OperationalError:
+        # A cold open can exhaust the deadline before the SQL progress handler exists.
+        budget.check()
+        raise

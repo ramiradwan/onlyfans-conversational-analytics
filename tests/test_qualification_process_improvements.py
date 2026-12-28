@@ -22,14 +22,13 @@ MANIFEST = q.read_json(Path(__file__).resolve().parents[1] / "docs/analytics/acc
 
 def probe(case, elapsed=1.0):
     values = {key: "sha256:" + "a" * 64 for key in
-              ("canonical_content_digest", "projection_digest", "graph_digest")}
-    return dict(case=case, phase="one_committed_message", backlog_before=0, backlog_after=0,
-                valid_current_result=True, cleanup_complete=True, stale_reference_rejected=True,
+              ("canonical_content_digest", "rows_digest", "summary_digest")}
+    return dict(case=case, phase="one_committed_message",
+                valid_current_result=True, stale_reference_rejected=True,
                 independent_rebuild_equal=True, persisted_content_revalidated=True,
                 expected=values, actual=dict(values), clocks=dict(operation_started=1.0,
-                durable_canonical_commit=2.0, activation=2.1,
-                first_valid_visible_result=2.0+elapsed, required_cleanup_complete=2.0+elapsed,
-                backlog_drained=2.0+elapsed, operation_finished=2.1+elapsed))
+                durable_canonical_commit=2.0, rows_current=2.1,
+                first_valid_visible_result=2.0+elapsed, operation_finished=2.1+elapsed))
 
 
 class Scenario:
@@ -37,9 +36,11 @@ class Scenario:
         self.calls = []
         self.miss, self.elapsed, self.verify_error = miss, elapsed, None
         self.close_ok, self.detached, self.close_error = True, 0, False
+        self.rows_ok = self.readers_ok = True
         self.work = SimpleNamespace(size=100000, manifest=deepcopy(MANIFEST), account="account",
-            f=SimpleNamespace(source=None, pipeline=None), add=lambda *args: self.calls.append(("mutate", args)),
-            close=lambda: self.calls.append("work-close"), capture_current_reference=lambda: {"checked_current": True})
+            f=SimpleNamespace(source=None, rows=SimpleNamespace(start=lambda: None, close=self.close_rows)),
+            add=lambda *args: self.calls.append(("mutate", args)),
+            close=lambda: self.calls.append("work-close"), pending_rows=lambda: 0, wait_current=lambda: {"checked_current": True})
         self.config = dict(repeat=repeat, job=f"visibility/{profile}/{repeat}", output="not-created",
                            continue_after_visibility_failure=continuation)
         self.journal = SimpleNamespace(save=self.save)
@@ -49,12 +50,12 @@ class Scenario:
 
     async def direct(self, work, journal, resources, name):
         self.calls.append(name)
-        self.calls.append("cold-or-rebuild-verified")
+        self.calls.append("cold-or-unchanged-verified")
 
-    async def scheduled(self, work, journal, resources, scheduler, name, mutation, *, case):
+    async def scheduled(self, work, journal, resources, name, mutation, *, case):
         self.calls.append(("scheduled", case))
         mutation()
-        self.calls.append("required-cleanup-complete")
+        self.calls.append("rows-current")
         if self.verify_error == case:
             raise ValueError("independent_rebuild_mismatch")
         value = probe(case, self.elapsed if self.miss == case else 1.0)
@@ -62,31 +63,37 @@ class Scenario:
         self.save("phase", value)
         return value
 
-    def resources(self, *args):
+    def close_rows(self, timeout):
+        self.calls.append("rows-close")
+        return self.rows_ok
+
+    def close_readers(self, timeout):
+        self.calls.append("readers-joined")
+        return self.readers_ok
+
+    def resources(self, *args, **kwargs):
         def close():
             self.calls.append("resources-close")
             if self.close_error:
                 raise RuntimeError("close failed")
-        return SimpleNamespace(start=lambda: self.calls.append("resources-start"), close=close)
+        return SimpleNamespace(start=lambda: self.calls.append("resources-start"), close=close, wait_closed=self.close_readers)
 
     def scheduler(self, *args, **kwargs):
         async def start(**kwargs): self.calls.append("scheduler-start")
-        async def wait(*args): return SimpleNamespace(availability="available")
         async def close(**kwargs):
             self.calls.append("scheduler-joined")
             return self.close_ok
-        return SimpleNamespace(start=start, wait=wait, close=close,
-                               detached_worker_count=self.detached, retained_account_count=0)
+        return SimpleNamespace(start=start, stop=lambda: self.calls.append("scheduler-stop"), close=close,
+                               detached_worker_count=self.detached)
 
     @contextmanager
     def installed(self):
-        modules = {"app.analytics.query_runtime": SimpleNamespace(QuestionResources=self.resources),
-                   "app.analytics.scheduling": SimpleNamespace(InProcessProjectionScheduler=self.scheduler),
-                   "app.models.analytics": SimpleNamespace(AvailabilityStatus=SimpleNamespace(AVAILABLE="available"))}
         def child(config, directory, mode):
             self.calls.append("restart-child")
             return asyncio.run(worker.visibility(self.work, self.journal, config, "child", restarted=True))
-        with patch.dict("sys.modules", modules), patch.object(worker, "direct", self.direct), \
+        with patch("app.analytics.query_runtime.QuestionResources", self.resources), \
+             patch("app.analytics.scheduling.InProcessProjectionScheduler", self.scheduler), \
+             patch.object(worker, "direct", self.direct), \
              patch.object(worker, "scheduled", self.scheduled), patch.object(worker, "child", child), \
              patch.object(worker, "mark_state", lambda *args: self.calls.append(("state", args[1]))), \
              patch.object(worker, "async_wait_at_least", AsyncMock(return_value=61.015)) as idle_wait:
@@ -114,11 +121,11 @@ class FailFastTests(unittest.TestCase):
         self.assertIn("visibility_over_ten_seconds:idle/dominant", errors)
         self.assertIn("visibility_case_set_mismatch", errors)
 
-    def test_ordinary_failure_does_not_run_rebuild_idle_or_restart(self):
+    def test_ordinary_failure_does_not_run_unchanged_read_idle_or_restart(self):
         case = Scenario(miss="ordinary/dominant")
         result = case.run()
         self.assertEqual(result["unexecuted_cases"], MANIFEST["visibility"]["process_cases"][1][1:])
-        self.assertNotIn("unchanged_rebuild", case.calls)
+        self.assertNotIn("unchanged_read", case.calls)
         self.assertEqual(len(result["probes"]), 1)
         self.assertNotIn("restart-child", case.calls)
 
@@ -189,12 +196,26 @@ class FailFastTests(unittest.TestCase):
         self.assertFalse(result["scheduler_closed"])
         self.assertNotIn("restart-child", case.calls)
 
-    def test_resource_close_exception_still_joins_scheduler_and_closes_work(self):
-        case = Scenario(miss="ordinary/dominant"); case.close_error = True
-        with self.assertRaisesRegex(RuntimeError, "close failed"):
-            case.run()
-        self.assertIn("scheduler-joined", case.calls)
-        self.assertIn("work-close", case.calls)
+    def test_storage_is_released_only_after_readers_and_follower_join(self):
+        case = Scenario(miss="ordinary/dominant")
+        result = case.run()
+        self.assertTrue(result["scheduler_closed"])
+        self.assertGreaterEqual(result["shutdown_seconds"], 0)
+        order = ["scheduler-stop", "rows-close", "resources-close", "readers-joined", "scheduler-joined", "work-close"]
+        self.assertEqual([name for name in case.calls if name in order], order)
+
+    def test_incomplete_shutdown_retains_storage_and_blocks_restart(self):
+        for field in ("rows_ok", "readers_ok", "close_error", "close_ok"):
+            with self.subTest(field=field):
+                case = Scenario()
+                setattr(case, field, field == "close_error")
+                result = case.run()
+                self.assertFalse(result["complete"])
+                self.assertFalse(result["scheduler_closed"])
+                self.assertNotIn("work-close", case.calls)
+                self.assertNotIn("restart-child", case.calls)
+                if field != "close_ok":
+                    self.assertNotIn("scheduler-joined", case.calls)
 
     def test_forged_complete_cannot_clear_stop(self):
         case = Scenario(miss="restarted/small")
@@ -203,7 +224,7 @@ class FailFastTests(unittest.TestCase):
         self.assertTrue(q.check_visibility(MANIFEST, case.config["job"], result))
 
     def test_safety_errors_are_shared_with_final_verifier(self):
-        for key in ["cleanup_complete", "valid_current_result", "stale_reference_rejected", "persisted_content_revalidated", "independent_rebuild_equal"]:
+        for key in ["valid_current_result", "stale_reference_rejected", "persisted_content_revalidated", "independent_rebuild_equal"]:
             value = probe("ordinary/dominant"); value[key] = False
             self.assertTrue(q.check_visibility_probe(MANIFEST, "reference-windows-16g", value))
 
@@ -222,37 +243,30 @@ class VerificationTests(unittest.TestCase):
         timer = VerificationTimer()
         with self.assertRaises(ValueError): timer.result()
         with self.assertRaisesRegex(RuntimeError, "failure"):
-            with timer.phase("resolve_generation"): raise RuntimeError("failure")
+            with timer.phase("resolve_source"): raise RuntimeError("failure")
         with self.assertRaises(ValueError): timer.result()
 
     def test_workload_keeps_both_recomputations_and_rejects_changed_content(self):
-        from tools import qualify_continuous_analytics as reference
+        from tools import analytics_qualification_fixture as reference
         digests = probe("ordinary/small")["expected"]
-        counts = {"reference": 0, "actual": 0}
-        class Store:
-            @contextmanager
-            def read(self): yield self
-            def execute(self, *args): return self
-            def fetchone(self): return {"generation_id": "g", "publication_epoch": "e", "projection_generation": 2}
-            def _validate_persisted_generation(self, *args, **kwargs):
-                counts["actual"] += 1
-                return dict(digests)
-        store = Store(); store.database = store
+        @contextmanager
+        def snapshot(account):
+            yield SimpleNamespace(source_revision=1), None
+
         work = Workload.__new__(Workload)
-        work.f = SimpleNamespace(stores=SimpleNamespace(projections=store))
-        work.last = SimpleNamespace(projection_generation=2)
-        def expected(*args, **kwargs):
-            counts["reference"] += 1
-            return SimpleNamespace(projection=SimpleNamespace(**digests))
-        module = SimpleNamespace(GenerationReference=SimpleNamespace(from_projection=lambda *a: SimpleNamespace(projection_generation=2)))
-        with patch.dict("sys.modules", {"app.analytics.generation_reference": module}), patch.object(reference, "reference_artifact", expected):
+        work.f = SimpleNamespace(source=None, rows=SimpleNamespace(snapshot=snapshot))
+        work.counts = lambda: {"revision": 1}
+        work.account, work.clock = "synthetic", None
+        with patch.object(reference, "expected_digests", return_value=digests) as expected, \
+                patch.object(reference, "stored_digests", return_value=dict(digests)) as actual:
             for _ in range(2):
                 value = work.verify()
                 self.assertEqual(value["expected"], value["actual"])
                 self.assertEqual(tuple(value["verification_timings"]["components_seconds"]), COMPONENTS)
-            self.assertEqual(counts, {"reference": 2, "actual": 2})
-            with patch.object(store, "_validate_persisted_generation", return_value=dict(digests, graph_digest="sha256:"+"b"*64)):
-                with self.assertRaisesRegex(ValueError, "independent_rebuild_mismatch"): work.verify()
+            self.assertEqual((expected.call_count, actual.call_count), (2, 2))
+            actual.return_value = dict(digests, summary_digest="sha256:" + "b" * 64)
+            with self.assertRaisesRegex(ValueError, "independent_rebuild_mismatch"):
+                work.verify()
 
     def test_progress_is_advisory_and_reports_failure(self):
         with TemporaryDirectory() as directory, patch("builtins.print"):

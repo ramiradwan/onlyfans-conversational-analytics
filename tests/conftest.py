@@ -100,10 +100,9 @@ def pytest_report_header(config):
 
 
 def pytest_collection_finish():
-    from tests import kept_connections, loop_writes
+    from tests import loop_writes
 
     loop_writes.install()
-    kept_connections.install()
 
 
 @pytest.hookimpl(wrapper=True)

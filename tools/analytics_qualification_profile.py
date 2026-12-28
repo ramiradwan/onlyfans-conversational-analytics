@@ -1,7 +1,7 @@
 """Optional thread-local attribution; instrumented runs never qualify latency."""
 from functools import wraps
 from pathlib import Path
-from threading import Lock, get_ident
+from threading import get_ident
 import sys
 import time
 
@@ -9,15 +9,8 @@ from tools import analytics_qualification as q
 
 # Coarse call boundaries avoid retaining source values or tracing every record.
 FUNCTIONS = frozenset({
-    'build_candidate', 'publish_candidate', 'stage_artifact', 'stage_built_artifact',
-    'scan_identity', '_build_inner', 'build_analysis', 'enrich_conversation',
-    'analyze_conversation', '_bounded_candidate_graph', 'write_analysis',
-    'read_verified_conversation', 'build_conversation_metrics_from_bound_values',
-    'validate', 'recompute_generation', 'verify_analysis', '_validate_persisted_generation',
-    '_activate_completed_generation', 'collect_garbage',
-    '_available_store', '_identity_matches_unlocked', 'store_identity',
-    '_owned_transaction', 'take',
-    '_quiesce_heartbeat_for_terminal_transition',
+    'step', '_register_analyzer', '_add_accounts', '_next', '_analyze', '_write', '_follow', '_applying',
+    '_compare_chat', '_expire', '_retry', '_fill', '_check', 'read_messages', 'read_rows',
 })
 
 
@@ -53,34 +46,35 @@ class ThreadFunctionProfile:
 
 
 def install(work, output: Path):
-    lock, sequence = Lock(), [0]
     work.profile_phase = None
+    original = work.f.rows._work
+    sequence = 0
 
-    def wrap(method, name):
-        @wraps(method)
-        def measured(*args, **kwargs):
+    @wraps(original)
+    def measured(*args, **kwargs):
+        nonlocal sequence
+        if sys.getprofile() is not None:
+            raise RuntimeError('attribution_profiler_already_active')
+        profiles = {}
+
+        def observe(frame, event, argument):
             phase = work.profile_phase
             if phase is None:
-                return method(*args, **kwargs)
-            if sys.getprofile() is not None:
-                raise RuntimeError('attribution_profiler_already_active')
-            with lock:
-                sequence[0] += 1
-                index = sequence[0]
-            profiler = ThreadFunctionProfile(getattr(method, '__code__', None))
-            started = time.monotonic()
-            sys.setprofile(profiler.observe)
-            try:
-                return method(*args, **kwargs)
-            finally:
-                sys.setprofile(None)
-                q.write_once(output / 'profiles' / f'{index:04}-{name}.json', {
-                    'schema': 'analytics-attribution.v2', 'qualifies_latency': False,
-                    'phase': phase, 'method': name,
-                    'seconds': time.monotonic() - started,
-                    'thread_id': profiler.thread, 'observed': q.stamp(),
-                    'functions': profiler.functions()})
-        return measured
+                return
+            if phase not in profiles:
+                profiles[phase] = ThreadFunctionProfile(original.__code__)
+            profiles[phase].observe(frame, event, argument)
 
-    for name in ('build_candidate', 'publish_candidate'):
-        setattr(work.f.pipeline, name, wrap(getattr(work.f.pipeline, name), name))
+        sys.setprofile(observe)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            sys.setprofile(None)
+            for phase, profile in profiles.items():
+                sequence += 1
+                q.write_once(output / 'profiles' / f'{sequence:04}-follow.json', {
+                    'schema': 'analytics-attribution.v3', 'qualifies_latency': False,
+                    'phase': phase, 'method': 'follow', 'thread_id': profile.thread,
+                    'observed': q.stamp(), 'functions': profile.functions()})
+
+    work.f.rows._work = measured

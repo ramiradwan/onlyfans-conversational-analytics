@@ -2,7 +2,7 @@ import { webcrypto } from 'node:crypto';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { expectedAccountRef, parseQuestionResult, parseSourceEvidence, questionThroughDate } from '../src/analytics/questionContract';
+import { expectedAccountRef, parseQuestionResult, parseSourceEvidence } from '../src/analytics/questionContract';
 import { initialQuestionDates, makeQuestionPlan } from '../src/analytics/questionWindow';
 import { contextFailure, createQuestionApi } from '../src/services/questionApi';
 import { findingsResponse, findingsSource } from '../src/story-only/findingsFixtures';
@@ -16,26 +16,13 @@ describe('Question response contracts', () => {
   });
   it('accepts a row snapshot only with its own complete identity and retention fields', () => {
     const value = answer();
-    const { account_ref, source_revision, source_message_count, retention_due_at } = value.question.snapshot;
-    const snapshot = { account_ref, source_revision, source_message_count, retention_due_at,
-      source_snapshot_digest: value.question.definition_digest };
-    value.question.snapshot = snapshot;
-    expect(questionThroughDate(parseQuestionResult(value, plan))).toBe(plan.cutoff);
+    const snapshot = value.question.snapshot;
+    expect(parseQuestionResult(value, plan).question.cutoff).toBe(plan.cutoff);
     for (const change of [{ source_snapshot_digest: undefined }, { source_snapshot_digest: 'bad' },
       { generation_id: 'invented' }, { derived_at: plan.cutoff }, { retention_due_at: null }]) {
       const question = { ...value.question, snapshot: { ...snapshot, ...change } };
       expect(() => parseQuestionResult({ ...value, question }, plan)).toThrow();
     }
-  });
-  it.each([
-    ['2026-09-20T01:59:59.999+14:00', true],
-    ['2026-09-19T08:00:00-04:00', true],
-    ['2026-09-19T15:00:00.001+03:00', false],
-  ] as const)('compares the cutoff against %s as an instant', (derived, first) => {
-    const value = answer();
-    if (!('derived_at' in value.question.snapshot)) throw new Error('Expected published fixture');
-    value.question.snapshot.derived_at = derived;
-    expect(questionThroughDate(value)).toBe(first ? derived : plan.cutoff);
   });
   it('validates a source-linked result and exact evidence', () => {
     expect(parseQuestionResult(answer(), plan).page.rows).toHaveLength(1);

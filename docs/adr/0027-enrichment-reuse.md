@@ -2,10 +2,8 @@
 
 # ADR 0027: Reuse versioned analyzer results within analytics generations
 
-- Status: accepted
+- Status: superseded by [ADR 0061](0061-analysis-rows-that-follow-the-messages.md) on 2026-12-28
 - Date: 2026-09-19
-
-See [selected analysis storage](../analytics/shared-graph-storage.md) for the current implementation.
 
 ## Decision
 

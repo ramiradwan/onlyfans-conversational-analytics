@@ -6,16 +6,15 @@ from pathlib import Path
 import pytest
 
 from app.analytics.factory import create_analytics_stores
-from app.analytics.identity import canonical_identity
-from app.analytics.opaque_refs import message_ref
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
-from app.analytics.pipeline import AnalyticsPipeline
+from app.analytics.graph_export import export_account
+from tests.message_analysis_fixture import settle_rows
 from app.persistence.backup import backup_canonical_database, backup_projections_database, verify_backup
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
-from tests.retired_graph_fixture import seed_retired_graph
+from tests.retired_graph_fixture import earlier_catalog, seed_retired_graph
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -46,53 +45,25 @@ def _history_source(repositories) -> HistoryAnalyticsSource:
     return HistoryAnalyticsSource(repositories.history)
 
 
-def _identity_reader(repositories):
-    history_source = _history_source(repositories)
-
-    def read(account_id: str):
-        if not history_source.account_exists(account_id):
-            return None
-        return canonical_identity(history_source.account_read_model(account_id))
-    return read
-
-
-def _analytics(repositories, path: Path, *, clock=lambda: NOW):
-    # The store measures the retention window against its own clock, so it takes
-    # the same frozen time as the pipeline. Left on wall time, a source time this
-    # file states as an offset from NOW expires once NOW is far enough past.
-    stores = create_analytics_stores("sqlite", projections_path=path, activation=repositories.projection_activation, canonical_identity_reader=_identity_reader(repositories), retention_clock=clock)
-    pipeline = AnalyticsPipeline(_history_source(repositories), projections=stores.projections, graph=stores.graph,
-                                 clock=clock)
-    return stores, pipeline
-
-
-def _close(stores) -> None:
-    close = getattr(stores.projections, "close_retention_scheduler", None)
-    if close is not None:
-        close()
-
-
 @pytest.mark.parametrize("delete_scope", ["message", "participant"])
 def test_old_projection_cohort_cannot_resurrect_deleted_workspace_data(tmp_path: Path, delete_scope: str) -> None:
     canonical_path = tmp_path / "canonical.sqlite3"
     projections_path = tmp_path / "analytics.sqlite3"
     repositories = _seed_account(canonical_path)
-    stores, pipeline = _analytics(repositories, projections_path)
-    target_ref = message_ref(ACCOUNT, TARGET_CHAT, TARGET_MESSAGE)
-    survivor_ref = message_ref(ACCOUNT, SURVIVOR_CHAT, SURVIVOR_MESSAGE)
+    stores = create_analytics_stores(canonical_database=repositories.database, projections_path=projections_path)
     try:
-        initial = pipeline.project_account(ACCOUNT).artifact.projection
-        assert {item.message_ref for item in initial.message_enrichments} == {target_ref, survivor_ref}
-        assert repositories.database is not None and stores.database is not None
+        settle_rows(repositories.database, stores.projections.database, lambda: NOW)
+        with stores.projections.database.read() as db:
+            assert {row[0] for row in db.execute("SELECT message_id FROM message_analysis")} == {TARGET_MESSAGE, SURVIVOR_MESSAGE}
         canonical_backup = tmp_path / "before-delete.canonical.backup"
         projections_backup = tmp_path / "before-delete.analytics.backup"
         backup_canonical_database(repositories.database, canonical_backup)
-        backup_projections_database(stores.database, projections_backup)
+        backup_projections_database(stores.projections.database, projections_backup)
         retention = CreatorVaultRetention(repositories.database, clock=lambda: NOW)
         if delete_scope == "message": retention.delete_message(ACCOUNT, TARGET_MESSAGE)
         else: retention.delete_participant(ACCOUNT, TARGET_PARTICIPANT)
     finally:
-        _close(stores)
+        stores.projections.close()
     _, restored_projection = restore_backup_pair_with_deletion_barriers(canonical_backup, canonical_path, projections_backup=projections_backup, projections_destination=projections_path, overwrite=True, now=NOW)
     assert restored_projection is None and not projections_path.exists()
     restored_repositories = create_canonical_repositories("sqlite", canonical_path=canonical_path)
@@ -102,120 +73,11 @@ def test_old_projection_cohort_cannot_resurrect_deleted_workspace_data(tmp_path:
         assert barrier is not None and barrier["scope_kind"] == delete_scope
         work = connection.execute("SELECT work_kind FROM projection_work WHERE creator_account_id=? ORDER BY created_at", (ACCOUNT,)).fetchall()
         assert [row["work_kind"] for row in work] == ["reseed"]
-    restored_stores, restored_pipeline = _analytics(restored_repositories, projections_path)
-    try:
-        assert restored_stores.projections.get(ACCOUNT) is None
-        restored_pipeline.project_account(ACCOUNT)
-        active = restored_stores.projections.get(ACCOUNT)
-        assert active is not None
-        active_refs = {item.message_ref for item in active.message_enrichments}
-        assert target_ref not in active_refs and active_refs == {survivor_ref}
-        assert active.creator_metrics.message_count == 1
-    finally:
-        _close(restored_stores)
-
-
-def test_projection_restore_rejects_source_time_expired_generation(tmp_path: Path) -> None:
-    source_dir = tmp_path / "source"
-    repositories = _seed_account(source_dir / "canonical.sqlite3", sent_at=NOW - timedelta(days=89) + timedelta(microseconds=1))
-    stores, pipeline = _analytics(repositories, source_dir / "analytics.sqlite3")
-    try:
-        pipeline.project_account(ACCOUNT)
-        assert repositories.database is not None and stores.database is not None
-        canonical_backup = tmp_path / "canonical.backup"
-        projections_backup = tmp_path / "analytics.backup"
-        backup_canonical_database(repositories.database, canonical_backup)
-        backup_projections_database(stores.database, projections_backup)
-    finally:
-        _close(stores)
-    restored_canonical = tmp_path / "restored" / "canonical.sqlite3"
-    restored_projections = tmp_path / "restored" / "analytics.sqlite3"
-    _, projection_manifest = restore_backup_pair_with_deletion_barriers(canonical_backup, restored_canonical, projections_backup=projections_backup, projections_destination=restored_projections, now=NOW + timedelta(days=2))
-    assert projection_manifest is None and restored_canonical.exists() and not restored_projections.exists()
-
-
-@pytest.mark.parametrize("changed", [False, True])
-def test_projection_restore_keeps_matching_unexpired_generation(tmp_path: Path, changed) -> None:
-    source_dir = tmp_path / "source"
-    repositories = _seed_account(source_dir / "canonical.sqlite3")
-    stores, pipeline = _analytics(repositories, source_dir / "analytics.sqlite3")
-    try:
-        expected = pipeline.project_account(ACCOUNT).artifact.projection
-        assert repositories.database is not None and stores.database is not None
-        canonical_backup = tmp_path / "canonical.backup"
-        projections_backup = tmp_path / "analytics.backup"
-        if changed:
-            with repositories.database.transaction() as db:
-                triggers = db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' "
-                                      "AND tbl_name='account_messages' ORDER BY rowid").fetchall()
-                for name, _ in triggers:
-                    db.execute(f'DROP TRIGGER "{name}"')
-                db.execute("UPDATE account_messages SET text=text||'x'")
-                for _, trigger in triggers:
-                    db.execute(trigger)
-        backup_canonical_database(repositories.database, canonical_backup)
-        expected_projection_manifest = backup_projections_database(stores.database, projections_backup)
-    finally:
-        _close(stores)
-    restored_canonical = tmp_path / "restored" / "canonical.sqlite3"
-    restored_projections = tmp_path / "restored" / "analytics.sqlite3"
-    _, projection_manifest = restore_backup_pair_with_deletion_barriers(canonical_backup, restored_canonical, projections_backup=projections_backup, projections_destination=restored_projections, now=NOW)
-    if changed:
-        assert projection_manifest is None and not restored_projections.exists()
-        return
-    assert projection_manifest == expected_projection_manifest
-    restored_repositories = create_canonical_repositories("sqlite", canonical_path=restored_canonical)
-    restored_stores, _ = _analytics(restored_repositories, restored_projections)
-    try:
-        assert restored_stores.projections.get(ACCOUNT) == expected
-        assert restored_stores.projections.published_read(ACCOUNT, lambda value: value) == expected
-    finally:
-        _close(restored_stores)
-
-
-def test_paired_restore_rejects_existing_message_from_another_account(tmp_path):
-    from app.analytics.graph_projection import RelationshipGraphProjector
-    from app.analytics.retention_store import RetentionBoundSQLiteAnalyticsProjectionStore
-
-    other = 'other-restore-account'
-    canonical = tmp_path / 'source' / 'canonical.sqlite3'
-    _seed_account(canonical)
-    repositories = _seed_account(canonical, account=other)
-    source = _history_source(repositories)
-    pipeline = AnalyticsPipeline(source, clock=lambda: NOW)
-    obsolete = pipeline.project_account(other).artifact
-    foreign_ref = message_ref(other, TARGET_CHAT, TARGET_MESSAGE)
-    assert foreign_ref in {item.message_ref for item in obsolete.projection.message_enrichments}
-
-    class ForeignReferenceProjector(RelationshipGraphProjector):
-        def project(self, account, revision, conversations, enrichments, metrics, **kwargs):
-            graph = super().project(account, revision, conversations, enrichments, metrics, **kwargs)
-            enrichments[0] = enrichments[0].model_copy(update={"message_ref": foreign_ref})
-            return graph
-
-    legacy = seed_retired_graph(canonical.with_name('analytics.sqlite3'), version=41, account=other,
-        identity=source.read_identity(other), activation=repositories.projection_activation, now=NOW, artifact=obsolete)
-    store = RetentionBoundSQLiteAnalyticsProjectionStore(legacy, clock=lambda: NOW,
-        activation=repositories.projection_activation, canonical_identity_reader=source.read_identity, reconcile=False)
-    canonical_backup, projection_backup = tmp_path / 'canonical.backup', tmp_path / 'analytics.backup'
-    try:
-        writer = AnalyticsPipeline(source, projections=store, clock=lambda: NOW,
-                                   graph_projector=ForeignReferenceProjector())
-        assert writer.project_account(ACCOUNT).artifact.projection.message_enrichments[0].message_ref == foreign_ref
-        backup_canonical_database(repositories.database, canonical_backup)
-        manifest = backup_projections_database(legacy, projection_backup)
-        assert verify_backup(projection_backup, expected_store='projections') == manifest
-    finally:
-        store.close()
-
-    canonical_path = tmp_path / 'restored' / 'canonical.sqlite3'
-    analytics_path = canonical_path.with_name('analytics.sqlite3')
-    _, restored = restore_backup_pair_with_deletion_barriers(
-        canonical_backup, canonical_path, projections_backup=projection_backup,
-        projections_destination=analytics_path, now=NOW,
-    )
-    assert restored is None
-    assert canonical_path.exists() and not analytics_path.exists()
+    stores = create_analytics_stores(canonical_database=restored_repositories.database, projections_path=projections_path)
+    settle_rows(restored_repositories.database, stores.projections.database, lambda: NOW)
+    with stores.projections.database.read() as db:
+        assert [row[0] for row in db.execute("SELECT message_id FROM message_analysis")] == [SURVIVOR_MESSAGE]
+    stores.projections.close()
 
 
 def test_standalone_restore_retires_exempt_generations_and_verifies_staged_store(tmp_path, monkeypatch):
@@ -224,15 +86,12 @@ def test_standalone_restore_retires_exempt_generations_and_verifies_staged_store
     canonical = tmp_path / 'source' / 'canonical.sqlite3'
     repositories = _seed_account(canonical)
     source = _history_source(repositories)
-    artifact = AnalyticsPipeline(source, clock=lambda: NOW).project_account(ACCOUNT).artifact
+    artifact = export_account(ACCOUNT, source.account_read_model(ACCOUNT), cutoff=NOW-timedelta(days=90))
     legacy = seed_retired_graph(canonical.with_name('analytics.sqlite3'), version=41, account=ACCOUNT,
-        identity=source.read_identity(ACCOUNT), activation=repositories.projection_activation, now=NOW, artifact=artifact)
+        identity=source.read_identity(ACCOUNT), now=NOW, artifact=artifact)
     source_backup = tmp_path / 'analytics.backup'
-    try:
-        manifest = backup_projections_database(legacy, source_backup)
-        assert verify_backup(source_backup, expected_store='projections') == manifest
-    finally:
-        legacy.release_wal_anchor()
+    manifest = backup_projections_database(legacy, source_backup)
+    assert verify_backup(source_backup, expected_store='projections') == manifest
 
     verify = backup._verify_database
     checks = []
@@ -247,9 +106,9 @@ def test_standalone_restore_retires_exempt_generations_and_verifies_staged_store
     assert backup.restore_backup(source_backup, target, expected_store='projections') == manifest
     db = backup._destination_database('projections', target).open_detached(target, read_only=True)
     try:
-        assert db.execute('SELECT generation_id FROM projection_generations').fetchone() is None
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 53
-        assert checks == [41, 41, 53]
+        assert db.execute("SELECT name FROM sqlite_schema WHERE name='projection_generations'").fetchone() is None
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
+        assert checks == [41, 41, 54]
     finally:
         db.close()
 
@@ -261,13 +120,12 @@ def test_retirement_compacts_the_encrypted_file_once(tmp_path: Path, monkeypatch
     repositories = _seed_account(tmp_path / "canonical.sqlite3")
     source = _history_source(repositories)
     path = tmp_path / "analytics.sqlite3"
-    artifact = AnalyticsPipeline(source, clock=lambda: NOW).project_account(ACCOUNT).artifact
+    artifact = export_account(ACCOUNT, source.account_read_model(ACCOUNT), cutoff=NOW-timedelta(days=90))
     legacy = seed_retired_graph(path, version=41, account=ACCOUNT, identity=source.read_identity(ACCOUNT),
-        activation=repositories.projection_activation, now=NOW, artifact=artifact, blocks=8, block_bytes=131072)
+        now=NOW, artifact=artifact, blocks=8, block_bytes=131072)
     with legacy.transaction() as connection:
         connection.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,'{}',1,'paused')",
                            (account_ref(ACCOUNT),))
-    legacy.release_wal_anchor()
     identity, original_size = path.stat().st_ino, path.stat().st_size
     vacuums = []
     execute = _TrackedConnection.execute
@@ -294,87 +152,84 @@ def test_retirement_compacts_the_encrypted_file_once(tmp_path: Path, monkeypatch
     assert vacuums == [path]
 
 
-@pytest.mark.parametrize("schema_version,invalid_source", ((38, None), (39, None), (40, None),
-    (41, None), (42, None), (41, 'expired'), (41, 'foreign')))
-def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, schema_version: int, invalid_source) -> None:
+def _legacy_owned_graph(path, account_ref):
+    database = ProjectionsDatabase(path, migrations_dir=earlier_catalog(path.parent, 53))
+    digest = "sha256:" + "1" * 64
+    stamp = "2026-08-31T00:00:00.000000Z"
+    with database.transaction() as db:
+        db.execute("INSERT INTO projection_publication_epochs VALUES('epoch','owner',?,'open',?,NULL)",
+                   (digest, stamp))
+        db.execute("""INSERT INTO projection_generations(
+            generation_id,creator_account_id,status,schema_version,build_version,canonical_revision,
+            canonical_content_digest,canonical_high_water_json,pipeline_revision,pipeline_config_digest,
+            pipeline_identity_digest,publication_epoch,owner_id,owner_pid,owner_process_started_at,
+            owner_instance_nonce,owner_capability_digest,lease_expires_at,started_at)
+            VALUES('sample',?,'building',3,'sample',1,?,'{}','sample',?,?,'epoch','owner',1,?,'abc',?,?,?)""",
+            (account_ref, digest, digest, digest, stamp, digest, stamp, stamp))
+        db.execute("INSERT INTO graph_nodes VALUES('sample',?,?,'participant',NULL,'{}')",
+                   (account_ref, "g1:" + "1" * 64))
+        assert db.execute("SELECT count(*) FROM graph_owned_nodes").fetchone()[0] == 1
+        db.execute("INSERT INTO message_analysis_missing VALUES(1,1,zeroblob(32),1,0)")
+    return database
+
+
+@pytest.mark.parametrize("schema_version", [38, 39, 40, 41, 42, 53])
+def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, schema_version: int) -> None:
     repositories = _seed_account(tmp_path / "source" / "canonical.sqlite3")
     source = _history_source(repositories)
-    artifact = AnalyticsPipeline(source, clock=lambda: NOW).project_account(ACCOUNT).artifact
-    stored = artifact
-    if invalid_source == 'foreign':
-        from app.analytics.projection_encoding import projection_digest
-
-        first, *rest = artifact.projection.message_enrichments
-        foreign = first.model_copy(update={'message_ref': message_ref(ACCOUNT, TARGET_CHAT, 'foreign-fixture-message')})
-        projection = artifact.projection.model_copy(update={'message_enrichments': [foreign, *rest]})
-        projection = projection.model_copy(update={'projection_digest': projection_digest(projection)})
-        stored = artifact.model_copy(update={'projection': projection})
-    legacy = seed_retired_graph(tmp_path / "source" / "analytics.sqlite3", version=schema_version,
-        account=ACCOUNT, identity=source.read_identity(ACCOUNT), activation=repositories.projection_activation,
-        now=NOW, artifact=stored)
-    canonical_backup = tmp_path / "canonical.backup"
+    artifact = export_account(ACCOUNT, source.account_read_model(ACCOUNT), cutoff=NOW-timedelta(days=90))
+    path = tmp_path / "source" / "analytics.sqlite3"
+    if schema_version == 53:
+        legacy = _legacy_owned_graph(path, artifact.projection.account_ref)
+    else:
+        legacy = seed_retired_graph(path, version=schema_version, account=ACCOUNT,
+                                    identity=source.read_identity(ACCOUNT), now=NOW, artifact=artifact)
     analytics_backup = tmp_path / "analytics.backup"
-    try:
-        assert artifact.projection.creator_metrics.message_count == 2
-        with legacy.transaction() as db:
-            account = artifact.projection.account_ref
-            db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,'{}',1,'paused')",
-                       (account,))
-            if schema_version >= 39:
-                subject_id = db.execute("INSERT INTO nlp_subjects(account_ref,key) VALUES(?,'example')", (account,)).lastrowid
-                db.execute(
-                    "INSERT INTO nlp_report_sources VALUES(?,?,'chat','source','version','speaker',?,'record',"
-                    "'complete',0,'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL)",
-                    (account, TARGET_MESSAGE, NOW.timestamp(), (NOW + timedelta(days=1)).timestamp()),
-                )
-                db.execute(
-                    "INSERT INTO nlp_report_findings SELECT account_ref,message_id,0,1,'concept.example',"
-                    "'concept_mentions','example',NULL,?,sent_at,speaker_ref,participant FROM nlp_report_sources",
-                    (subject_id,),
-                )
-            totals = legacy.scan_capacity(db)
-            assert totals["account_rows"] == 1
-            assert totals["report_rows"] == (1 if schema_version >= 39 else 0)
-        backup_canonical_database(repositories.database, canonical_backup)
-        manifest = backup_projections_database(legacy, analytics_backup)
-        assert manifest.schema_version == schema_version
-        assert verify_backup(analytics_backup, expected_store="projections") == manifest
-    finally:
-        legacy.release_wal_anchor()
+    assert artifact.projection.creator_metrics.message_count == 2
+    with legacy.transaction() as db:
+        account = artifact.projection.account_ref
+        db.execute("INSERT INTO nlp_accounts(account_ref,profile_json,selection_epoch,mode) VALUES(?,'{}',1,'paused')",
+                   (account,))
+        if schema_version >= 39:
+            subject_id = db.execute("INSERT INTO nlp_subjects(account_ref,key) VALUES(?,'example')", (account,)).lastrowid
+            db.execute(
+                "INSERT INTO nlp_report_sources VALUES(?,?,'chat','source','version','speaker',?,'record',"
+                "'complete',0,'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL)",
+                (account, TARGET_MESSAGE, NOW.timestamp(), (NOW + timedelta(days=1)).timestamp()),
+            )
+            db.execute(
+                "INSERT INTO nlp_report_findings SELECT account_ref,message_id,0,1,'concept.example',"
+                "'concept_mentions','example',NULL,?,sent_at,speaker_ref,participant FROM nlp_report_sources",
+                (subject_id,),
+            )
+        totals = legacy.scan_capacity(db)
+        assert totals["account_rows"] == 1
+        assert totals["report_rows"] == (1 if schema_version >= 39 else 0)
+    manifest = backup_projections_database(legacy, analytics_backup)
+    assert manifest.schema_version == schema_version
+    assert verify_backup(analytics_backup, expected_store="projections") == manifest
 
-    canonical_path = tmp_path / "restored" / "canonical.sqlite3"
-    analytics_path = tmp_path / "restored" / "analytics.sqlite3"
-    restore_time = NOW + timedelta(days=89) if invalid_source == 'expired' else NOW
-    _, restored = restore_backup_pair_with_deletion_barriers(
-        canonical_backup, canonical_path, projections_backup=analytics_backup,
-        projections_destination=analytics_path, now=restore_time,
-    )
-    assert restored == manifest
-    from app.persistence.backup import _destination_database
-    copied = _destination_database('projections', analytics_path).open_detached(analytics_path)
-    try:
-        assert copied.execute("SELECT 1 FROM projection_generations").fetchone() is None
-        assert copied.execute("SELECT count(*) FROM nlp_accounts").fetchone()[0] == 1
-    finally:
-        copied.close()
-
-    restored_repositories = create_canonical_repositories("sqlite", canonical_path=canonical_path)
-    stores, pipeline = _analytics(restored_repositories, analytics_path, clock=lambda: restore_time)
-    try:
-        assert stores.projections.get(ACCOUNT) is None
-        pipeline.project_account(ACCOUNT)
-        if invalid_source == 'expired':
-            assert not stores.projections.get(ACCOUNT).message_enrichments
+    target = tmp_path / "restored.sqlite3"
+    if schema_version == 53:
+        with ProjectionsDatabase(path).read() as db:
+            assert db.execute("SELECT 1 FROM message_analysis_missing").fetchone()
+            assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='graph_owned_nodes'").fetchone()
+            assert db.execute("SELECT literal_key FROM nlp_report_findings").fetchone()[0] == "example"
+    from app.persistence.backup import restore_backup
+    assert restore_backup(analytics_backup, target, expected_store="projections") == manifest
+    database = ProjectionsDatabase(target)
+    with database.read() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 54
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='projection_generations'").fetchone()
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='graph_owned_nodes'").fetchone()
+        assert not db.execute("SELECT 1 FROM message_analysis_missing").fetchone()
+        assert db.execute("SELECT count(*) FROM nlp_accounts").fetchone()[0] == 1
+        database.verify_capacity_in(db)
+        if schema_version == 38:
+            assert totals.pop("snapshot_bytes") == 0
         else:
-            assert stores.projections.get_artifact(ACCOUNT) == artifact
-        with stores.database.read() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 53
-            assert db.execute("SELECT graph_layout FROM projection_generations WHERE status='active'").fetchone()[0] == "analysis"
-            stores.database.verify_capacity_in(db)
-            if schema_version == 38:
-                assert totals.pop("snapshot_bytes") == 0
-            else:
-                assert tuple(db.execute("SELECT key,mentions,senders,messages,occurrences FROM nlp_subjects").fetchone()) == ("example", 1, 1, 1, 1)
-            assert stores.database.scan_capacity(db) == totals
-    finally:
-        _close(stores)
+            finding, = db.execute("SELECT * FROM nlp_report_findings")
+            assert tuple(finding) == (account, TARGET_MESSAGE, 0, 1, "concept.example", "concept_mentions",
+                                      "example", None, subject_id, NOW.timestamp(), "speaker", 1)
+            assert tuple(db.execute("SELECT key,mentions,senders,messages,occurrences FROM nlp_subjects").fetchone()) == ("example", 1, 1, 1, 1)
+        assert database.scan_capacity(db) == totals

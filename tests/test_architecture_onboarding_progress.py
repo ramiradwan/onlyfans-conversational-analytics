@@ -107,7 +107,9 @@ def test_reporting_has_no_authorization_or_existing_data_control_path() -> None:
 
     independent_surfaces = (
         ROOT / "app/security/activation_gate.py",
-        ROOT / "app/services/data_ingest.py",
+        ROOT / "app/analytics/message_analysis/thread.py",
+        ROOT / "app/analytics/message_analysis/follow.py",
+        ROOT / "app/analytics/rebuild.py",
         ROOT / "app/transport/ingestion.py",
         ROOT / "app/api/endpoints/frontend.py",
         ROOT / "app/api/endpoints/history.py",

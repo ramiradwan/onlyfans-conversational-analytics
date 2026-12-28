@@ -15,7 +15,7 @@ from uuid import uuid4
 from tools import analytics_qualification as q
 from tools.analytics_qualification_fixture import Journal, Workload
 from tools.analytics_qualification_idle import async_wait_at_least
-from tools.analytics_qualification_workloads import direct, matrix, scheduled
+from tools.analytics_qualification_workloads import direct, finish_runtime, matrix, scheduled
 from tools.analytics_qualification_questions import questions
 from tools.analytics_qualification_execution import mark_state
 from tools.analytics_qualification_progress import CollectorProgress
@@ -63,12 +63,10 @@ def stop_after_verified_probe(work, journal, config, report, cases, probe):
 async def visibility(work, journal, config, instance, *, restarted=False):
     from app.analytics.query_runtime import QuestionResources
     from app.analytics.scheduling import InProcessProjectionScheduler
-    from app.models.analytics import AvailabilityStatus
-    resources = QuestionResources(work.f.source, work.f.pipeline)
-    scheduler = InProcessProjectionScheduler(work.f.pipeline, worker_count=1, queue_capacity=64,
-                                            reconciliation_interval=30)
+    resources = QuestionResources(work.f.source, work.f.rows)
+    scheduler = InProcessProjectionScheduler(work.f.rows, worker_count=1)
     report = {"initial_messages": work.size, "probes": [], "complete": False,
-              "runtime_processes": [instance]}
+              "runtime_processes": [instance], "backlog": None}
     cases = work.manifest["visibility"]["process_cases"][config["repeat"]]
     attempted = []
     progress = getattr(work, "qualification_progress", None)
@@ -79,27 +77,23 @@ async def visibility(work, journal, config, instance, *, restarted=False):
             await direct(work, journal, resources, "cold")
         with step("restart.scheduler_readiness" if restarted else "scheduler.readiness"):
             resources.start()
-            await scheduler.start(recover=True)
+            await scheduler.start()
             if restarted:
-                state = await scheduler.wait(work.account)
-                if state.availability != AvailabilityStatus.AVAILABLE:
-                    raise ValueError("restart_not_ready")
-        if restarted:
-            with step("restart.reference_capture"):
-                reference = await asyncio.to_thread(work.capture_current_reference)
-                journal.save("restart-reference", reference)
+                work.f.rows.start()
+                work.reference = await asyncio.to_thread(work.wait_current)
+                journal.save("restart-reference", work.reference)
         for case in cases[-1:] if restarted else cases[:-1]:
             attempted.append(case)
             state, thread = case.split("/")
             if not restarted:
                 mark_state(config, state, instance)
-            if state == "rebuilt":
-                await direct(work, journal, resources, "unchanged_rebuild")
+            if state == "rechecked":
+                await direct(work, journal, resources, "unchanged_read")
             if state == "idle":
                 with step("idle.wait"):
                     elapsed = await async_wait_at_least(work.manifest["visibility"]["idle_seconds"])
                     journal.save("idle", {"seconds": elapsed})
-            probe = await scheduled(work, journal, resources, scheduler, "one_committed_message",
+            probe = await scheduled(work, journal, resources, "one_committed_message",
                 lambda: work.add(0 if thread == "dominant" else 1, "visibility-" + case.replace("/", "-")), case=case)
             probe["process_instance"] = instance
             report["probes"].append(probe)
@@ -107,28 +101,14 @@ async def visibility(work, journal, config, instance, *, restarted=False):
                 break
         else:
             report["complete"] = True
+        report["backlog"] = work.pending_rows()
     except Exception as error:
         report.update(complete=False, error_type=type(error).__name__, error=str(error),
                       unexecuted_cases=[case for case in (cases[-1:] if restarted else cases)
                                         if case not in attempted])
         journal.save("failure", {"error_type": type(error).__name__, "error": str(error)})
     finally:
-        # A resource or journal failure must not skip the owned scheduler shutdown.
-        try:
-            resources.close()
-        finally:
-            try:
-                report["scheduler_closed"] = await scheduler.close(timeout=10)
-            finally:
-                report["detached_workers"] = scheduler.detached_worker_count
-                report["backlog"] = scheduler.retained_account_count
-                if (report.get("scheduler_closed") is not True
-                        or report["detached_workers"] or report["backlog"]):
-                    report["complete"] = False
-                try:
-                    journal.save("visibility", report)
-                finally:
-                    work.close()
+        await finish_runtime(work, resources, scheduler, report, journal, "visibility")
     return report
 
 
@@ -146,6 +126,7 @@ def collect_visibility(work, journal, config, instance, *, restarted=False):
     report["restart_scheduler_closed"] = restart["scheduler_closed"]
     report["restart_detached_workers"] = restart["detached_workers"]
     report["restart_backlog"] = restart["backlog"]
+    report["restart_shutdown_seconds"] = restart["shutdown_seconds"]
     for key in ("stopped_after_verified_failure", "unexecuted_cases", "error", "error_type"):
         if key in restart:
             report[key] = restart[key]
@@ -211,13 +192,8 @@ def collect(config):
                 "manifest_sha256": q.digest(manifest), "source_counts": work.counts(),
                 "kind_adapter": "known_synthetic_kinds" if config["known_kinds"] else "production_unknown_kinds",
                 "input_path": "direct_synthetic_database_fixture", "question_case": config["case"]})
-            if mode == "matrix":
-                report = asyncio.run(matrix(work, journal))
-            elif mode == "questions-child":
-                report = asyncio.run(questions(work, journal, instance, config["case"], config["state"], configured_at))
-            elif mode == "questions":
-                candidate = work.f.pipeline.build_candidate(work.account, force=True)
-                work.f.pipeline.publish_candidate(candidate)
+            if mode == "questions":
+                work.f.follow()
                 preparation = work.verify()
                 work.close()
                 work = None
@@ -226,9 +202,15 @@ def collect(config):
                 journal.save("prepared", {"seconds": preparation_seconds, **preparation})
                 report = child(config, output / "fresh-process", "questions-child")
                 report.update(preparation_seconds=preparation_seconds, preparation=preparation)
-            elif mode in {"visibility", "visibility-restarted"}:
-                report = collect_visibility(work, journal, config, instance,
-                                            restarted=mode == "visibility-restarted")
+            elif mode in {"matrix", "questions-child", "visibility", "visibility-restarted"}:
+                # The runtime now owns the files. A failed shutdown must never reach fixture cleanup.
+                owned, work = work, None
+                if mode == "matrix":
+                    report = asyncio.run(matrix(owned, journal))
+                elif mode == "questions-child":
+                    report = asyncio.run(questions(owned, journal, instance, config["case"], config["state"], configured_at))
+                else:
+                    report = collect_visibility(owned, journal, config, instance, restarted=mode == "visibility-restarted")
             else:
                 raise ValueError("unknown_collector")
     except BaseException as error:

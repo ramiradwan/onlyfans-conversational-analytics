@@ -1,208 +1,109 @@
-"""Verify analyzer calls and exact rebuild output using independent source mutations."""
+"""Only new analysis should call the analyzers again."""
 
-from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 
-from app.analytics.analyzers import RuleBasedSentimentAnalyzer, RuleBasedTopicEntityAnalyzer, RuleBasedEngagementAnalyzer
-from app.analytics.enrichment import EnrichmentStage
 from app.analytics.analyzers import AnalyzerCachePolicy
-from app.analytics.factory import create_analytics_stores
-from app.analytics.identity import canonical_identity
-from app.analytics.pipeline import AnalyticsPipeline
-from app.canonical.read_models import AccountReadModel
-from app.persistence.projection_activation import InMemoryProjectionActivationRepository
+from app.analytics.enrichment import EnrichmentStage
+from app.analytics.message_analysis.rows import MessageAnalyzer
+from tests.message_analysis_fixture import World, check_equal, stored_rows
 
-pytestmark = [pytest.mark.ci_tier('integration')]
-
-NOW = datetime(2026, 9, 18, 12, tzinfo=timezone.utc)
-ACCOUNT = "synthetic-cache-owner"
-
-
-class Source:
-    def __init__(self):
-        self.revision = 1
-        self.conversations = {"chat": {"conversation_id": "chat", "platform_user_id": "fan",
-            "messages": [self.message(index) for index in range(3)]}}
-
-    @staticmethod
-    def message(index):
-        return {"message_id": str(index), "source_ordinal": index, "text": f"Thanks price ${index+1}",
-                "sent_at": NOW-timedelta(days=2)+timedelta(minutes=index), "direction": "inbound"}
-
-    def account_exists(self, account):
-        return account in {ACCOUNT, "synthetic-other"}
-
-    def account_revisions(self):
-        return [(ACCOUNT, self.revision)]
-
-    def account_read_model(self, account):
-        return AccountReadModel(view_revision=self.revision, conversations=deepcopy(self.conversations))
-
-
-def counters():
-    instances = []
-    for base in (RuleBasedSentimentAnalyzer, RuleBasedTopicEntityAnalyzer, RuleBasedEngagementAnalyzer):
-        class Counting(base):
-            calls = 0
-            def analyze(self, message):
-                self.calls += 1
-                return super().analyze(message)
-        instances.append(Counting())
-    return instances
+pytestmark = [pytest.mark.ci_tier("integration")]
 
 
 @pytest.fixture
-def setup(tmp_path):
-    source = Source()
-    identity = lambda account: canonical_identity(source.account_read_model(account))
-    activation = InMemoryProjectionActivationRepository(identity)
-    stores = create_analytics_stores('sqlite', projections_path=tmp_path/'analytics.sqlite3',
-        activation=activation, canonical_identity_reader=identity, retention_clock=lambda: NOW)
-    analyzers = counters()
-    stage = EnrichmentStage(sentiment=analyzers[0], topics_entities=analyzers[1], engagement=analyzers[2])
-    pipeline = AnalyticsPipeline(source, projections=stores.projections, enrichment=stage, clock=lambda: NOW)
-    yield source, pipeline, analyzers, stores
-    close = getattr(stores.projections, "close_retention_scheduler", None)
-    if close:
-        close()
+def calls(monkeypatch):
+    attempted = []
+    original = MessageAnalyzer.__call__
+
+    def observe(self, account, message):
+        attempted.append((account, message["message_id"]))
+        return original(self, account, message)
+
+    monkeypatch.setattr(MessageAnalyzer, "__call__", observe)
+    return attempted
 
 
-def counts(analyzers):
-    return [analyzer.calls for analyzer in analyzers]
+def test_a_new_message_leaves_a_hundred_rows_in_place_after_restart(tmp_path, calls):
+    world = World(tmp_path)
+    [account] = world.accounts
+    world.fill(account, 100, 1)
+    world.follow()
+    assert len(calls) == 100
+    before = stored_rows(world)
+    world.open(tmp_path)
+    world.follow()
+    assert len(calls) == 100
+    chat = world.pick(account)["chat_id"]
+    message = world.add_message(account, chat, world.now - timedelta(days=7))
+    world.follow()
+    assert len(calls) == 101 and calls[-1] == (account.name, message)
+    after = stored_rows(world)
+    assert all(after[place] == row for place, row in before.items())
+    check_equal(world)
 
 
-def assert_cold_equal(source, hot, artifact):
-    cold = AnalyticsPipeline(source, enrichment=hot.enrichment, clock=hot._retention_clock)
-    rebuilt = cold._build(ACCOUNT, source.account_read_model(ACCOUNT),
-                         projection_generation=artifact.projection.projection_generation)
-    assert artifact == rebuilt
+def test_new_messages_need_admission_even_after_the_account_has_rows(tmp_path, calls):
+    world = World(tmp_path)
+    [account] = world.accounts
+    world.fill(account, 3, 1)
+    world.follow()
+    world.admitted = False
+    message = world.add_message(account, world.pick(account)["chat_id"], world.now)
+    world.follow()
+    assert len(calls) == len(stored_rows(world)) == 3
+    world.admitted = True
+    world.follow()
+    assert len(calls) == 4 and calls[-1] == (account.name, message)
+    check_equal(world)
 
 
-def test_unchanged_force_rebuild_reuses_each_analyzer(setup):
-    source, pipeline, analyzers, _ = setup
-    first = pipeline.project_account(ACCOUNT)
-    assert counts(analyzers) == [3, 3, 3]
-    second = pipeline.rebuild_account(ACCOUNT)
-    assert counts(analyzers) == [3, 3, 3]
-    assert first.artifact == second.artifact
-    assert_cold_equal(source, pipeline, second.artifact)
-
-
-@pytest.mark.parametrize("mutation,extra", [("append", 1), ("edit", 1), ("delete", 0),
-    ("late", 1), ("metadata", 1), ("revision", 0), ("participant", 3)])
-def test_only_changed_inputs_run_again(setup, mutation, extra):
-    source, pipeline, analyzers, _ = setup
-    pipeline.project_account(ACCOUNT)
-    messages = source.conversations["chat"]["messages"]
-    if mutation == "append":
-        messages.append(source.message(3))
-    elif mutation == "edit":
-        messages[1]["text"] = "A different synthetic price"
-    elif mutation == "delete":
-        messages.pop(0)
-    elif mutation == "late":
-        item = source.message(8)
-        item["sent_at"] = messages[0]["sent_at"] - timedelta(minutes=1)
-        messages.insert(0, item)
-    elif mutation == "metadata":
-        messages[1]["direction"] = "outbound"
-    elif mutation == "participant":
-        source.conversations["chat"]["platform_user_id"] = "different-fan"
-    for index, message in enumerate(messages):
-        message["source_ordinal"] = index
-    source.revision += 1
-    result = pipeline.project_account(ACCOUNT)
-    assert counts(analyzers) == [3 + extra] * 3
-    assert_cold_equal(source, pipeline, result.artifact)
+def test_no_cross_account_reuse(tmp_path, calls):
+    world = World(tmp_path, accounts=("one", "two"))
+    for account in world.accounts:
+        world.add_message(account, world.add_chat(account), world.now, text="Thanks", message_id="shared")
+    world.follow()
+    assert sorted(calls) == [("one", "shared"), ("two", "shared")]
+    check_equal(world)
 
 
 @pytest.mark.parametrize("change", ["revision", "config", "taxonomy", "model"])
-def test_analyzer_identity_invalidates_predecessor_results(setup, change):
-    source, pipeline, analyzers, stores = setup
-    pipeline.project_account(ACCOUNT)
+def test_a_changed_analyzer_invalidates_previous_results(tmp_path, calls, change):
+    world = World(tmp_path)
+    world.fill(world.accounts[0], 3, 1)
+    world.follow()
+    analyzer = world.analyzer.stage.sentiment
     if change == "revision":
-        analyzers[0].revision += ".changed"
+        analyzer.revision += ".changed"
     elif change == "config":
-        analyzers[0].config_digest = "sha256:" + "1" * 64
+        analyzer.config_digest = "sha256:" + "1" * 64
     elif change == "taxonomy":
-        analyzers[0].cache_policy = AnalyzerCachePolicy(taxonomy_revision="labels.v2")
+        analyzer.cache_policy = AnalyzerCachePolicy(taxonomy_revision="labels.v2")
     else:
-        analyzers[0].cache_policy = AnalyzerCachePolicy(taxonomy_revision="sentiment.labels.v1",
-                                                       model_digest="sha256:" + "2" * 64)
-    stage = EnrichmentStage(sentiment=analyzers[0], topics_entities=analyzers[1], engagement=analyzers[2])
-    changed = AnalyticsPipeline(source, projections=stores.projections, enrichment=stage, clock=lambda: NOW)
-    result = changed.project_account(ACCOUNT)
-    assert counts(analyzers) == ([6, 3, 3] if change in {'revision', 'config'} else [6, 6, 6])
-    assert_cold_equal(source, changed, result.artifact)
+        analyzer.cache_policy = AnalyzerCachePolicy(
+            taxonomy_revision="sentiment.labels.v1", model_digest="sha256:" + "2" * 64,
+        )
+    calls.clear()
+    world.analyzer = MessageAnalyzer(EnrichmentStage(sentiment=analyzer))
+    world.worker = world.new_worker()
+    world.follow()
+    assert len(calls) == len(set(calls)) == 3
+    assert len(stored_rows(world)) == 3
 
 
-def test_no_cross_account_reuse(setup):
-    _, pipeline, analyzers, _ = setup
-    pipeline.project_account(ACCOUNT)
-    pipeline.project_account("synthetic-other")
-    assert counts(analyzers) == [6, 6, 6]
-    pipeline.rebuild_account(ACCOUNT)
-    assert counts(analyzers) == [6, 6, 6]
+def test_failed_analyzer_leaves_no_partial_row(tmp_path, calls, monkeypatch):
+    world = World(tmp_path)
+    world.fill(world.accounts[0], 1, 1)
 
+    def failed(message):
+        raise RuntimeError("synthetic analyzer failure")
 
-def test_context_window_changes_recheck_the_conversation(setup):
-    source, pipeline, analyzers, stores = setup
-    class ContextSentiment(RuleBasedSentimentAnalyzer):
-        cache_policy = AnalyzerCachePolicy(taxonomy_revision="sentiment.labels.v1",
-            context_revision="previous.v1", preceding_messages=1)
-        calls = 0
-        def analyze_with_context(self, message, context):
-            self.calls += 1
-            return super().analyze(message.model_copy(update={"text": " ".join(m.text for m in context) + message.text}))
-    contextual = ContextSentiment()
-    stage = EnrichmentStage(sentiment=contextual, topics_entities=analyzers[1], engagement=analyzers[2])
-    pipeline = AnalyticsPipeline(source, projections=stores.projections, enrichment=stage, clock=lambda: NOW)
-    pipeline.project_account(ACCOUNT)
-    source.conversations["chat"]["messages"][0]["text"] = "Not good"
-    source.revision += 1
-    result = pipeline.project_account(ACCOUNT)
-    assert contextual.calls == 5
-    assert counts(analyzers)[1:] == [4, 4]
-    assert_cold_equal(source, pipeline, result.artifact)
-
-
-def test_cancelled_unpublished_results_are_never_reused(setup):
-    source, pipeline, analyzers, _ = setup
-    candidate = pipeline.build_candidate(ACCOUNT)
-    pipeline.discard_candidate(candidate)
-    pipeline.project_account(ACCOUNT)
-    assert counts(analyzers) == [6, 6, 6]
-
-
-def test_accepted_outputs_survive_pipeline_recreation(setup):
-    source, pipeline, analyzers, stores = setup
-    original = pipeline.project_account(ACCOUNT)
-    replacement = AnalyticsPipeline(source, projections=stores.projections,
-        enrichment=pipeline.enrichment, clock=lambda: NOW)
-    assert replacement.rebuild_account(ACCOUNT).artifact == original.artifact
-    assert counts(analyzers) == [3, 3, 3]
-
-
-def test_missing_opt_in_analyzer_runs_without_reuse(setup):
-    source, _, analyzers, stores = setup
-    analyzers[0].cache_policy = None
-    pipeline = AnalyticsPipeline(source, projections=stores.projections,
-        enrichment=EnrichmentStage(sentiment=analyzers[0], topics_entities=analyzers[1], engagement=analyzers[2]),
-        clock=lambda: NOW)
-    pipeline.project_account(ACCOUNT)
-    pipeline.rebuild_account(ACCOUNT)
-    assert counts(analyzers) == [6, 3, 3]
-
-
-def test_fresh_message_cannot_extend_old_context_expiry(setup):
-    source, pipeline, _, _ = setup
-    oldest = NOW - timedelta(days=89)
-    source.conversations["chat"]["messages"][0]["sent_at"] = oldest
-    pipeline.project_account(ACCOUNT)
-    pipeline._retention_clock = lambda: NOW + timedelta(days=2)
-    source.revision += 1
-    result = pipeline.rebuild_account(ACCOUNT)
-    assert len(result.artifact.projection.message_enrichments) == 2
-    assert_cold_equal(source, pipeline, result.artifact)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.analyzer.stage.topics_entities, "analyze", failed)
+        world.follow()
+        assert calls and not stored_rows(world)
+    world.now += timedelta(days=1)
+    world.follow()
+    assert len(stored_rows(world)) == 1
+    check_equal(world)

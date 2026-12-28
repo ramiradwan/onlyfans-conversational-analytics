@@ -50,14 +50,13 @@ def test_frozen_canonical_commit_refuses_valid_staged_output(data, monkeypatch):
 @pytest.mark.parametrize("environment", ["test", "production"])
 def test_frozen_saved_read_and_replay_need_no_execution(data, monkeypatch, environment):
     from tests.test_nlp_recovery import prepare
-    from tests.test_report_maintenance import Lifecycle
     from app.analytics.nlp_report_maintenance import ReportMaintenance
     from uuid import uuid4
 
     c, refs = prepare(data)
     fixture, repository, spec, _, profile, frames, policy = data
     c.begin(ACCOUNT, profile, refs, intent=str(uuid4()))
-    maintenance = ReportMaintenance(repository.database, Lifecycle(fixture.stores.projections),
+    maintenance = ReportMaintenance(repository.database, fixture.stores.projections,
                                     clock=lambda: fixture.clock.now.timestamp())
     monkeypatch.setattr(settings, "environment", environment)
     monkeypatch.setattr(sys, "frozen", True, raising=False)

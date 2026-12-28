@@ -14,13 +14,10 @@ import time
 
 _sink = None
 _FIELDS = frozenset({
-    "account_ref", "canonical_revision", "generation_id", "origin",
+    "account_ref", "canonical_revision", "origin",
     "admitted_events", "before_message_count", "after_message_count",
-    "source_event_ref", "pending_accounts", "recovery_requests",
-    "active_publications", "workers_joined", "clock_resolution_ns",
-    "clock_implementation", "projection_digest", "graph_digest",
-    "canonical_content_digest", "complete",
-    "attempt_id", "full_rebuild",
+    "source_event_ref", "workers_joined", "clock_resolution_ns",
+    "clock_implementation", "complete",
 })
 
 

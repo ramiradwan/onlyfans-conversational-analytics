@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
-from app.analytics.identity import canonical_identity
+from app.analytics.query_sql import source_snapshot
 from app.analytics.query_execution import QuestionBudget, QuestionLimits
 from tools import analytics_qualification as qualification
 from tools.analytics_qualification_fixture import Workload
@@ -23,15 +23,15 @@ def test_rechecking_100k_identity_fits_the_unchanged_request_budget(tmp_path):
         source = HistoryAnalyticsSource(work.f.repositories.history)
         now = [0.0]
         source._tokens._clock = lambda: now[0]
-        expected = canonical_identity(source.account_read_model(work.account))
+        with work.f.repositories.database.read_snapshot() as db:
+            expected = source.observed_token_in(db, work.account)
+        assert expected is not None
         for instant in (0.0, 61.0):
             now[0] = instant
-            assert source.prepare_question_identity(work.account) == expected
             for _ in range(100):
                 budget = QuestionBudget(QuestionLimits())
-                with source.open_question_scope(work.account, budget) as scope:
-                    assert scope.identity == expected
-                assert budget.records_examined == 2
+                with source_snapshot(work.f.repositories.database, budget) as db:
+                    assert source.observed_token_in(db, work.account) == expected
                 assert budget.limits.max_records == 10000
     finally:
         work.close()

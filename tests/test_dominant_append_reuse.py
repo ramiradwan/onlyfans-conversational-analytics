@@ -1,32 +1,34 @@
-"""A verified unchanged prefix does not repeat message-local graph construction."""
+"""Only changed inputs should invoke the analyzer, including ties and late edits."""
 from datetime import timedelta
 
 import pytest
 
+from app.analytics.message_analysis.rows import MessageAnalyzer
 from tests.continuous_analytics_fixture import (
-    ACCOUNT, NOW, make_fixture, insert_message, advance, cleanup, cold_equal,
+    ACCOUNT, NOW, advance, check_summary, cleanup, dominant_fixture, insert_message, reopen_fixture,
 )
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
 
-def dominant_fixture(path, schema=(), *, size=1024):
-    f = make_fixture(path, conversations=3, messages=0, initial_revision=0, schema=schema)
-    with f.repositories.database.transaction() as db:
-        for i in range(size):
-            insert_message(db, 'chat-0', f'dominant-{i}', NOW - timedelta(hours=2) + timedelta(seconds=i), i)
-        for chat in (1, 2):
-            insert_message(db, f'chat-{chat}', f'small-{chat}', NOW - timedelta(hours=3), 0)
-    return f
+@pytest.fixture
+def analyzed(monkeypatch):
+    original = MessageAnalyzer.__call__
+    ids = []
 
+    def observe(self, account, message):
+        ids.append(message['message_id'])
+        return original(self, account, message)
 
+    monkeypatch.setattr(MessageAnalyzer, '__call__', observe)
+    return ids
 
 
 @pytest.mark.parametrize('mutation', ['edit', 'late', 'delete', 'participant'])
 def test_prefix_changes_match_complete_conversation_work(tmp_path, mutation, analytics_schema):
     f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
-        f.pipeline.project_account(ACCOUNT)
+        f.follow()
         with f.repositories.database.transaction() as db:
             if mutation == 'edit':
                 db.execute("UPDATE account_messages SET text='Changed prefix' WHERE message_id='dominant-0'")
@@ -38,24 +40,22 @@ def test_prefix_changes_match_complete_conversation_work(tmp_path, mutation, ana
                 db.execute("UPDATE account_chats SET platform_user_id='different-participant' WHERE chat_id='chat-0'")
             insert_message(db, 'chat-0', 'new-last-message', NOW, 2)
             advance(db)
-        result = f.pipeline.project_account(ACCOUNT)
-        cold_equal(f, result.artifact)
+        check_summary(f)
     finally:
         cleanup(f)
 
 
 @pytest.mark.parametrize('text', ['Hello, can you help tomorrow?', 'Bad service https://example.test/help $12'])
-def test_append_changed_topics_and_sentiment_keep_full_rebuild_semantics(tmp_path, text, analytics_schema):
+def test_append_changed_topics_and_sentiment_keep_full_rebuild_semantics(tmp_path, text, analytics_schema, analyzed):
     f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
-        f.pipeline.project_account(ACCOUNT)
-        before = [a.calls for a in f.analyzers]
+        f.follow()
+        analyzed.clear()
         with f.repositories.database.transaction() as db:
             insert_message(db, 'chat-0', 'different-finding', NOW, 3, text=text)
             advance(db)
-        result = f.pipeline.project_account(ACCOUNT)
-        assert [a.calls-n for a, n in zip(f.analyzers, before)] == [1, 1, 1]
-        cold_equal(f, result.artifact)
+        check_summary(f)
+        assert analyzed == ['different-finding']
     finally:
         cleanup(f)
 
@@ -63,76 +63,68 @@ def test_append_changed_topics_and_sentiment_keep_full_rebuild_semantics(tmp_pat
 def test_expired_prefix_cannot_use_append_reuse(tmp_path, analytics_schema):
     f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
-        f.pipeline.project_account(ACCOUNT)
+        f.follow()
         f.clock.now = NOW + timedelta(days=91)
         with f.repositories.database.transaction() as db:
             insert_message(db, 'chat-0', 'retained-new-message', f.clock.now, 2)
             advance(db)
-        result = f.pipeline.project_account(ACCOUNT)
-        assert len(result.artifact.projection.message_enrichments) == 1
-        cold_equal(f, result.artifact)
+        assert len(check_summary(f).projection.message_enrichments) == 1
     finally:
         cleanup(f)
 
 
-def test_tied_timestamp_append_preserves_canonical_order(tmp_path, monkeypatch, analytics_schema):
+def test_tied_timestamp_append_preserves_canonical_order(tmp_path, analytics_schema, analyzed):
     f = dominant_fixture(tmp_path, analytics_schema, size=48)
     try:
         with f.repositories.database.transaction() as db:
             insert_message(db, 'chat-0', 'a-tied-tail', NOW, 2)
             advance(db)
-        f.pipeline.project_account(ACCOUNT)
-        before = [a.calls for a in f.analyzers]
-        def unexpected_graph_rows(*args, **kwargs):
-            pytest.fail('A built-in append used the caller-owned graph projector')
-
-        monkeypatch.setattr(f.pipeline.graph_projector, 'batches', unexpected_graph_rows)
+        f.follow()
+        analyzed.clear()
         with f.repositories.database.transaction() as db:
             insert_message(db, 'chat-0', 'z-tied-tail', NOW, 2)
             advance(db)
-        result = f.pipeline.project_account(ACCOUNT)
-        assert [a.calls-n for a, n in zip(f.analyzers, before)] == [1, 1, 1]
-        cold_equal(f, result.artifact)
+        check_summary(f)
+        assert analyzed == ['z-tied-tail']
     finally:
         cleanup(f)
 
 
-def test_analysis_append_reuses_unchanged_inputs(tmp_path, monkeypatch, analytics_schema):
-    from app.analytics import sqlite_projection_store as storage
-    from app.analytics.factory import create_analytics_stores
-
-    f = make_fixture(tmp_path, conversations=3, messages=12, schema=analytics_schema)
-
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("size", [
+    96,
+    pytest.param(1024, marks=[pytest.mark.slow, pytest.mark.ci_tier("scale")]),
+])
+def test_one_append_analyzes_only_the_new_input(tmp_path, analytics_schema, restart, size, analyzed):
+    f = dominant_fixture(tmp_path, analytics_schema, size=size)
     try:
-        f.pipeline.project_account(ACCOUNT)
-        original_store = f.stores.projections
-        predecessor = original_store._active_generation_row(storage.account_ref(ACCOUNT))["generation_id"]
-        original_store.close()
-        calls = []
-        recompute = storage.recompute_generation
-
-        def observe(db, generation, **kwargs):
-            if generation == predecessor:
-                calls.append(generation)
-            return recompute(db, generation, **kwargs)
-
-        monkeypatch.setattr(storage, "recompute_generation", observe)
-        f.stores = create_analytics_stores("sqlite", projections_path=tmp_path / "analytics.sqlite3",
-            activation=f.repositories.projection_activation, canonical_identity_reader=f.source.read_identity,
-            retention_clock=lambda: f.clock.now)
-        f.pipeline.projections = f.stores.projections
-        f.pipeline.graph = f.stores.graph
-        assert f.pipeline.prepare_questions(ACCOUNT, 1)
-        assert calls == [predecessor]
-        before = [analyzer.calls for analyzer in f.analyzers]
-        f.source.loaded.clear()
+        f.follow()
+        if restart:
+            cleanup(f)
+            f = reopen_fixture(tmp_path, NOW)
+        analyzed.clear()
         with f.repositories.database.transaction() as db:
-            insert_message(db, "chat-0", "new-last-message", NOW, 20)
+            insert_message(db, 'chat-0', 'new-last-message', NOW, size)
             advance(db)
-        result = f.pipeline.project_account(ACCOUNT)
-        assert [analyzer.calls - count for analyzer, count in zip(f.analyzers, before)] == [1, 1, 1]
-        assert f.source.loaded == ["chat-0"]
-        assert calls == [predecessor]
-        cold_equal(f, result.artifact)
+        check_summary(f)
+        assert analyzed == ['new-last-message']
     finally:
-        f.stores.projections.close()
+        cleanup(f)
+
+
+@pytest.mark.parametrize("size,position", [
+    (3, 1), (260, 258), (32, 1),
+    pytest.param(514, 1, marks=[pytest.mark.slow, pytest.mark.ci_tier("scale")]),
+])
+def test_deletion_does_not_repeat_surviving_analysis(tmp_path, analytics_schema, analyzed, size, position):
+    from app.persistence.retention import CreatorVaultRetention
+
+    f = dominant_fixture(tmp_path, analytics_schema, size=size)
+    try:
+        f.follow()
+        analyzed.clear()
+        CreatorVaultRetention(f.repositories.database, clock=lambda: NOW).delete_message(ACCOUNT, f"dominant-{position}")
+        check_summary(f)
+        assert analyzed == []
+    finally:
+        cleanup(f)

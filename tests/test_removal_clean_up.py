@@ -120,11 +120,11 @@ def counts_oldest(world, answer) -> bool:
     return world.oldest.date() in days
 
 
-@pytest.mark.parametrize(("way", "enabled"), [("command", False), ("sweep", True)])
-def test_the_clean_up_goes_on_when_the_rows_have_followed(world, runtime, client, maintained, way, enabled):  # noqa: F811
+@pytest.mark.parametrize("way", ["command", "sweep"])
+def test_the_clean_up_goes_on_when_the_rows_have_followed(world, runtime, client, maintained, way):  # noqa: F811
     """The rows are held back until the worker takes its full pause."""
-    rows, operations = composed(runtime, enabled).message_analysis, ManagedDeletionOperations(world.messages)
-    assert not enabled or counts_oldest(world, full(client)[1])
+    rows, operations = composed(runtime).rows, ManagedDeletionOperations(world.messages)
+    assert counts_oldest(world, full(client)[1])
     remove_oldest(world, client, way)
     wait_until(lambda: (False, False) in maintained)
     assert not is_stored(world) and has_row(world) and operations.fenced_accounts() == {"first"}
@@ -132,16 +132,15 @@ def test_the_clean_up_goes_on_when_the_rows_have_followed(world, runtime, client
     rows.start()
     wait_until(lambda: not operations.fenced_accounts())
     assert not has_row(world)
-    if enabled:
-        answers = []
-        wait_until(lambda: answers.append(full(client)) or answers[-1][0] == 200)
-        assert not counts_oldest(world, answers[-1][1])
+    answers = []
+    wait_until(lambda: answers.append(full(client)) or answers[-1][0] == 200)
+    assert not counts_oldest(world, answers[-1][1])
 
 
 def test_the_clean_up_goes_on_when_the_analytics_file_can_be_opened(world, runtime, client, maintained, monkeypatch):  # noqa: F811
-    projections = runtime(True).pipeline.projections
+    projections = runtime().rows.projections
     with monkeypatch.context() as held:
-        held.setattr(projections, "_open_store", lambda: 1 / 0)
+        held.setattr(projections, "_open_checked_store", lambda: 1 / 0)
         remove_oldest(world, client, "command")
         wait_until(lambda: (False, False) in maintained)
     passes = len(maintained)
@@ -160,16 +159,12 @@ def stores(world, monkeypatch):
     return messages, messages, findings
 
 
-@pytest.mark.parametrize(("way", "enabled"), [("command", True), ("sweep", True), ("command", False)])
-def test_only_current_rows_answer_the_summary_during_cleanup(world, runtime, client, stores, monkeypatch, way, enabled):  # noqa: F811
+@pytest.mark.parametrize("way", ["command", "sweep"])
+def test_only_current_rows_answer_the_summary_during_cleanup(world, runtime, client, stores, way):  # noqa: F811
     """No worker acknowledges the removal, even when the rows have caught up."""
-    configured = composed(runtime, enabled)
+    configured = composed(runtime)
     states = StartupStates(lambda: (*stores, configured.scheduler))
-    if enabled:
-        assert counts_oldest(world, full(client)[1])
-    else:
-        monkeypatch.setattr("app.services.insights_service.build_analytics_update",
-                            lambda *args: pytest.fail("A generation read passed the deletion fence"))
+    assert counts_oldest(world, full(client)[1])
     if way == "command":
         world.retention.delete_message("first", "oldest")
     else:
@@ -182,17 +177,14 @@ def test_only_current_rows_answer_the_summary_during_cleanup(world, runtime, cli
     assert client.get("/api/v1/insights/questions").status_code == 503
     assert client.get("/api/v1/insights/findings/publication").status_code == 503
     status, answer = full(client)
-    assert status == (200 if enabled else 503)
-    if enabled:
-        assert not counts_oldest(world, answer)
+    assert status == 200 and not counts_oldest(world, answer)
     state = client.portal.call(states.read, "first")
     assert state.findings == "starting"
-    assert state.analytics == ("ready" if enabled else "starting")
-    if enabled:
-        assert client.get("/api/v1/insights/full", params={"creator_account_id": "other"}).status_code == 403
-        stores[2].failed = True
-        assert full(client)[0] == 503
-        assert client.portal.call(states.read, "first").analytics == "unavailable"
+    assert state.analytics == "ready"
+    assert client.get("/api/v1/insights/full", params={"creator_account_id": "other"}).status_code == 403
+    stores[2].failed = True
+    assert full(client)[0] == 503
+    assert client.portal.call(states.read, "first").analytics == "unavailable"
 
 
 def test_closed_runtime_at_summary_selection_returns_the_analytics_error(client, stores, monkeypatch):  # noqa: F811
@@ -211,7 +203,7 @@ def test_closed_runtime_at_summary_selection_returns_the_analytics_error(client,
 def test_a_second_removal_during_a_refusal_withholds_the_days(world, runtime, client, stores, monkeypatch):  # noqa: F811
     from app.analytics.message_analysis import thread
 
-    composed(runtime, True)
+    composed(runtime)
     with world.messages.read() as db:
         other = db.execute("SELECT message_id FROM account_messages WHERE creator_account_id='first' "
                            "AND message_id!='oldest' AND is_deleted=0 LIMIT 1").fetchone()[0]
@@ -235,7 +227,7 @@ def test_a_second_removal_during_a_refusal_withholds_the_days(world, runtime, cl
 
 def test_a_removal_that_has_not_committed_holds_the_summary(world, runtime, client, stores, monkeypatch):  # noqa: F811
     """The old rows and the committed messages still agree behind the pre-commit fence."""
-    configured = composed(runtime, True)
+    configured = composed(runtime)
     transaction = world.messages.transaction
     assert counts_oldest(world, full(client)[1])
 
@@ -247,14 +239,14 @@ def test_a_removal_that_has_not_committed_holds_the_summary(world, runtime, clie
             assert world.messages.committing_deletion == "first"
             status, answer = full(client)
             assert status == 503 and "days" not in answer["detail"]
-            assert not configured.message_analysis.heads("first", None).get("metrics")
+            assert not configured.rows.heads("first", None).get("metrics")
 
     monkeypatch.setattr(world.messages, "transaction", before_commit)
     world.retention.delete_message("first", "oldest")
 
 
 def test_no_answer_counts_a_removed_message_while_saves_arrive(world, runtime, client, maintained):  # noqa: F811
-    composed(runtime, True).message_analysis.start()
+    composed(runtime).rows.start()
     first, given = world.accounts[0], []
     chat = world.pick(first)["chat_id"]
 
