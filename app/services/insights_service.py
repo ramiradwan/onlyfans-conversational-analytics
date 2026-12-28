@@ -385,13 +385,7 @@ def _read_rows(rows, account, consume, summary):
     try:
         return rows.read(account, lambda state: consume(state, state.window_totals) if summary else consume(state))
     except MessageAnalysisUnavailable as error:
-        if error.reason == "absent":
-            raise CanonicalAccountNotFound() from error
-        if error.reason == "refused":
-            raise ProjectionUnavailable(availability="error", reason_code="analytics_projection_not_admitted") from error
-        if error.reason == "expired":
-            raise ProjectionUnavailable(reason_code="analytics_projection_expired") from error
-        raise ProjectionUnavailable(availability="building") from error
+        raise error.as_read_error() from error
 
 
 def _read_published(runtime, account, consume, *, summary=False):
@@ -642,8 +636,7 @@ async def _run_question_read(policy, value, *, evidence=False, findings=False, c
     account = authorized_account(policy, None)
     runtime = analytics_runtime()
     resources, question = runtime.questions, not (evidence or findings or context)
-    # The analysis rows don't answer questions yet, and nothing else is kept while they are.
-    if resources is None or resources.closed or (question and runtime.pipeline.message_analysis is not None):
+    if resources is None or resources.closed:
         raise ProjectionUnavailable()
     cancelled = Event()
     operation = (resources.evidence_context if context else
@@ -661,7 +654,7 @@ async def _run_question_read(policy, value, *, evidence=False, findings=False, c
                 runtime.scheduler.request_report_maintenance(account)
             raise
         refresh = resources.take_refresh(account) or not isinstance(error, EvidenceUnavailable)
-        if not refresh:
+        if not refresh or runtime.pipeline.message_analysis is not None:
             raise
         state = runtime.scheduler.state(account)
         if not runtime.scheduler.closed and callable(getattr(runtime.source, "account_revision", None)):

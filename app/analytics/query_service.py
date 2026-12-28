@@ -1,4 +1,4 @@
-"""Validate and execute approved questions against pinned read-only generations."""
+"""Validate and execute approved questions against pinned read-only snapshots."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Callable, Iterable
+
+from pydantic import TypeAdapter
 
 from app.analytics.cancellation import CancellationCheck
 from app.analytics.errors import (
@@ -29,6 +31,7 @@ from app.analytics.query_contracts import (
     QuestionPlan,
     QuestionResult,
     QuestionSnapshot,
+    QuestionSource,
     ResolvedQuestion,
     utc_instant,
 )
@@ -47,6 +50,8 @@ from app.analytics.query_execution import (
     QuestionResultInvalid,
 )
 from app.security.runtime_policy import RuntimePolicy, authorized_account
+
+_snapshot = TypeAdapter(QuestionSource)
 
 REASONS = MappingProxyType(
     {
@@ -176,16 +181,21 @@ class AnalyticsQuestionService:
         try:
             with self._reader.open(account, budget) as session:
                 budget.check()
-                snapshot = QuestionSnapshot.model_validate(session.snapshot)
+                snapshot = _snapshot.validate_python(session.snapshot)
                 # Only a replacement selected on retry may postdate the request.
                 acquired = checked_time()
-                if not retry and snapshot.derived_at > now:
+                if isinstance(snapshot, QuestionSnapshot) and not retry and snapshot.derived_at > now:
                     raise QuestionResultInvalid()
                 self._check_snapshot(snapshot, account, acquired)
                 # The same publication can gain or lose proof at this cutoff.
                 # A later confirmation beyond it still gives the same answer.
                 through = session.reading.confirmed_through
+                retention_cutoff = historical_retention_cutoff(acquired)
+                projection_cutoff = getattr(session, "projection_cutoff", None)
+                if projection_cutoff is not None:
+                    retention_cutoff = max(retention_cutoff, projection_cutoff)
                 snapshot_digest = digest({
+                    "clipped": plan.start <= retention_cutoff,
                     "snapshot": snapshot.model_dump(mode="json"),
                     "complete": session.reading.complete,
                     "confirmed": through is not None and utc_instant(through) >= cutoff,
@@ -196,10 +206,6 @@ class AnalyticsQuestionService:
                 ):
                     raise StaleQuestionCursor()
                 clean_plan = plan.model_copy(update={"cursor": None, "cutoff": cutoff})
-                retention_cutoff = historical_retention_cutoff(acquired)
-                projection_cutoff = getattr(session, "projection_cutoff", None)
-                if projection_cutoff is not None:
-                    retention_cutoff = max(retention_cutoff, projection_cutoff)
                 resolved = ResolvedQuestion(
                     plan=clean_plan,
                     account_ref=account,
@@ -253,9 +259,9 @@ class AnalyticsQuestionService:
 
     @staticmethod
     def _check_snapshot(
-        snapshot: QuestionSnapshot, account: str, now: datetime
+        snapshot: QuestionSource, account: str, now: datetime
     ) -> None:
-        if snapshot.account_ref != account or snapshot.derived_at > now:
+        if snapshot.account_ref != account or (isinstance(snapshot, QuestionSnapshot) and snapshot.derived_at > now):
             raise QuestionResultInvalid()
         if snapshot.retention_due_at is not None and snapshot.retention_due_at <= now:
             raise ProjectionUnavailable(reason_code="analytics_question_source_expired")

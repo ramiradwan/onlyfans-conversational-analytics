@@ -2,14 +2,16 @@
 
 import asyncio
 from collections import OrderedDict
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import secrets
 from threading import RLock, BoundedSemaphore
+from time import monotonic
 
 from app.analytics.errors import AnalyticsError, ProjectionStorageUnavailable, ProjectionUnavailable
 from app.analytics.evidence import EvidenceResolver, EvidenceUnavailable
 from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
-from app.analytics.query_reader import PublishedQuestionReader
+from app.analytics.query_reader import PublishedQuestionReader, RowQuestionReader
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
 from app.models.question_evidence import ReportEvidenceReference, utc_instant
 from app.security.runtime_policy import authorized_account
@@ -21,6 +23,8 @@ class PricingNotQualified(AnalyticsError):
 
 
 class QuestionResources:
+    READ_SLOTS = 2
+
     def __init__(self, source, pipeline, *, clock=lambda: datetime.now(timezone.utc),
                  findings_navigation=None):
         from app.analytics.nlp_navigation import NavigationRegistry
@@ -37,7 +41,7 @@ class QuestionResources:
         self._policies = OrderedDict()
         self._refresh_requests = set()
         self._lock = RLock()
-        self._slots = BoundedSemaphore(2)
+        self._slots = BoundedSemaphore(self.READ_SLOTS)
         self._maintenance = None
         self._report_time = None
         from app.analytics.question_connections import QuestionConnectionPool
@@ -78,17 +82,25 @@ class QuestionResources:
             self._connections.invalidate()
         return account
 
-    def execute(self, policy, request, *, cancellation_check=None, retry_advanced=False):
+    @contextmanager
+    def _read_slot(self):
         from app.analytics.errors import ProjectionBackpressure
 
-        if not self._slots.acquire(blocking=False):
-            raise ProjectionBackpressure()
+        with self._lock:
+            if self.closed:
+                raise ProjectionUnavailable()
+            if not self._slots.acquire(blocking=False):
+                raise ProjectionBackpressure()
         try:
+            yield
+        finally:
+            self._slots.release()
+
+    def execute(self, policy, request, *, cancellation_check=None, retry_advanced=False):
+        with self._read_slot():
             with self.evidence.registrations():
                 return self._execute(policy, request, cancellation_check=cancellation_check,
                                      retry_advanced=retry_advanced)
-        finally:
-            self._slots.release()
 
     def _execute(self, policy, request, *, cancellation_check=None, retry_advanced=False):
         from app.analytics.query_contracts import QuestionPlan
@@ -101,16 +113,21 @@ class QuestionResources:
             raise InvalidAnalyticsRequest("analytics_question_invalid", "The question or its filters are invalid.") from None
         if plan.question == "pricing_discussions.v1":
             raise PricingNotQualified()
-        if not callable(getattr(self.source, "open_question_scope", None)):
+        rows = self.pipeline.message_analysis
+        capability = "observed_token_in" if rows is not None else "open_question_scope"
+        if not callable(getattr(self.source, capability, None)):
             raise ProjectionUnavailable(reason_code="analytics_question_source_unavailable")
-        reader = PublishedQuestionReader(self.source, self.pipeline.projections, account,
-            policy, self.evidence, self.pipeline.pipeline_revision, self.pipeline.pipeline_config_digest,
-            preparing=self._pending_questions.is_pending if self._pending_questions is not None else None,
-            conversation=plan.filters.conversation_ref,
-            connections=self._connections if (
-                callable(getattr(self.source, 'use_question_connection', None))
-                and callable(getattr(self.pipeline.projections, 'question_connection_database', None))
-                and callable(getattr(self.pipeline.projections.activation, 'read_scope', None))) else None)
+        if rows is not None:
+            reader = RowQuestionReader(self.source, rows, account, policy, self.evidence, plan.filters.conversation_ref)
+        else:
+            reader = PublishedQuestionReader(self.source, self.pipeline.projections, account,
+                policy, self.evidence, self.pipeline.pipeline_revision, self.pipeline.pipeline_config_digest,
+                preparing=self._pending_questions.is_pending if self._pending_questions is not None else None,
+                conversation=plan.filters.conversation_ref,
+                connections=self._connections if (
+                    callable(getattr(self.source, 'use_question_connection', None))
+                    and callable(getattr(self.pipeline.projections, 'question_connection_database', None))
+                    and callable(getattr(self.pipeline.projections.activation, 'read_scope', None))) else None)
         service = AnalyticsQuestionService(reader,
             [RegisteredQuestion("no_later_creator_reply.v1", "canonical.client-parity.v1", no_later_creator_reply),
              RegisteredQuestion("participant_activity_decline.v1", "two-weeks.utc.v1", participant_activity_decline)],
@@ -119,11 +136,7 @@ class QuestionResources:
                                retry_advanced=retry_advanced)
 
     def resolve(self, policy, reference, *, cancellation_check=None):
-        from app.analytics.errors import ProjectionBackpressure
-
-        if not self._slots.acquire(blocking=False):
-            raise ProjectionBackpressure()
-        try:
+        with self._read_slot():
             account = self._remember(policy)
             def cancelled():
                 return self._cancelled(account, cancellation_check)
@@ -131,8 +144,6 @@ class QuestionResources:
                 from app.analytics.nlp_report_read import resolve_report
                 return resolve_report(self, policy, reference, cancellation_check=cancelled)
             return self.evidence.resolve(policy, reference, cancellation_check=cancelled)
-        finally:
-            self._slots.release()
 
     def _cancelled(self, account, external):
         with self._lock:
@@ -141,15 +152,12 @@ class QuestionResources:
 
     def findings(self, policy, request, *, cancellation_check=None):
         """Use the existing read slots, cancellation and evidence owner."""
-        from app.analytics.errors import ProjectionBackpressure
         from app.analytics import nlp_read_projection, recurring_mentions
         from app.analytics.nlp_report_read import read_report, readiness
         from app.analytics.query_execution import REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionLimits
         from app.models.recurring_mentions import ConversationSubjectsRequest, RecurringMentionsRequest
 
-        if not self._slots.acquire(blocking=False):
-            raise ProjectionBackpressure()
-        try:
+        with self._read_slot():
             with self.evidence.registrations():
                 account = self._remember(policy)
                 def cancelled():
@@ -164,20 +172,13 @@ class QuestionResources:
                 if isinstance(request, RecurringMentionsRequest):
                     return recurring_mentions.read(self, policy, request, budget)
                 return nlp_read_projection.read(self, policy, request, budget)
-        finally:
-            self._slots.release()
 
     def evidence_context(self, policy, request, *, cancellation_check=None):
         """Read a registered source neighborhood within the saved-read limits."""
-        from app.analytics.errors import ProjectionBackpressure
         from app.analytics.evidence_context import read_context
 
-        if not self._slots.acquire(blocking=False):
-            raise ProjectionBackpressure()
-        try:
+        with self._read_slot():
             return read_context(self, policy, request, cancellation_check=cancellation_check)
-        finally:
-            self._slots.release()
 
     def _request_refresh(self, account):
         with self._lock:
@@ -224,4 +225,11 @@ class QuestionResources:
                     loop.call_soon_threadsafe(self._maintenance.cancel)
 
     def wait_closed(self, timeout=5.0):
-        return self._connections.wait_closed(timeout)
+        # Cancellation can leave a worker holding snapshots outside the publication pool.
+        deadline = monotonic() + max(0, timeout)
+        with ExitStack() as drained:
+            for _ in range(self.READ_SLOTS):
+                if not self._slots.acquire(timeout=max(0, deadline - monotonic())):
+                    return False
+                drained.callback(self._slots.release)
+            return self._connections.wait_closed(max(0, deadline - monotonic()))

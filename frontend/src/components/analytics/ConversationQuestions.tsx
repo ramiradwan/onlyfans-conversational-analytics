@@ -5,7 +5,7 @@ import { useStore } from 'zustand';
 import { QuestionSourceDialog } from './QuestionSourceDialog';
 import { ReadingTable } from './ReadingTable';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
-import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
+import { activityWeekMs, questionThroughDate, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
 import { useInterrupted } from '../../hooks/useInterrupted';
 import { usePageStatus } from '../../hooks/usePageStatus';
@@ -72,8 +72,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
   const feedbackError = state.canRun && !startup && (Boolean(validation) || state.status === 'error');
   const result = state.result;
   const resultsLive = useQuietReturn(renewing, result && String(state.pageNumber));
-  const throughDate = result && (Date.parse(result.question.cutoff) < Date.parse(result.question.snapshot.derived_at)
-    ? result.question.cutoff : result.question.snapshot.derived_at);
+  const throughDate = result && questionThroughDate(result);
   const activityResult = result?.question.plan.question === 'participant_activity_decline.v1';
   const undetermined = result?.page.undetermined_conversation_count ?? 0;
   function submit(event: React.FormEvent) {

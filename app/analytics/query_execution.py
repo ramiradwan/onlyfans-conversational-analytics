@@ -11,7 +11,7 @@ from app.analytics.errors import AnalyticsError
 from app.analytics.query_contracts import (
     PagePosition,
     QuestionPage,
-    QuestionSnapshot,
+    QuestionSource,
     ResolvedQuestion,
 )
 
@@ -102,17 +102,13 @@ class QuestionBudget:
 
 
 class QuestionReadSession(Protocol):
-    """A pinned generation whose visibility is rechecked before returning results."""
+    """A pinned snapshot whose visibility is rechecked before returning results."""
 
     @property
     def reading(self) -> Reading: ...
 
     @property
-    def snapshot(self) -> QuestionSnapshot: ...
-
-    def assert_current(
-        self, snapshot: QuestionSnapshot, budget: QuestionBudget
-    ) -> None: ...
+    def snapshot(self) -> QuestionSource: ...
 
 
 class QuestionReader(Protocol):

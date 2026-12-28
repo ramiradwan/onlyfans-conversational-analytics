@@ -2,7 +2,7 @@
 
 # Query conversations and open their sources
 
-The insights API accepts the [closed question plans](questions.md) and returns source-linked, versioned pages. Reads use the active SQLite analytics publication and live canonical records. They do not run classifiers, construct a graph, or rebuild projections inline. While `MESSAGE_ANALYSIS_ENABLED` is on, nothing is published or rebuilt, so questions and rebuild requests are refused with `503`.
+The insights API accepts the [closed question plans](questions.md) and returns source-linked, versioned pages. With `MESSAGE_ANALYSIS_ENABLED` on, questions use the current analysis rows and the matching canonical snapshot. Rebuild requests return `503` in this mode. With the setting off, questions use the active SQLite publication and live canonical records. Neither reader runs classifiers, constructs a graph or rebuilds projections inline.
 
 ## Routes
 
@@ -42,9 +42,17 @@ The deterministic feature cannot be advertised as a qualified no-reply list unti
 
 ## Read and publication limits
 
-Question resources admit at most two concurrent reads. The question service enforces its shared record, time, pagination, and evidence limits. SQL progress handlers and lock timeouts use the remaining request budget. Cancellation propagates when a request or runtime closes.
+Question resources admit at most two concurrent reads. The question service enforces its shared record, time, pagination, and evidence limits. SQL progress handlers and lock timeouts use the remaining request budget. Cancellation propagates when a request or runtime closes. Shutdown closes admission and waits for workers to release their read slots, including workers that still hold snapshots after their callers have cancelled.
 
-The runtime retains at most two canonical and two analytics database handles for these reads. Each request borrows exclusive, thread-bound read leases. Leases retain no transaction, cursor, source data, publication, or result between requests. The encrypted connection configuration stays in force; every lease checks current file permissions and physical identity, including SQLite sidecars. Publication and canonical witnesses are read again within the request. Failed, replaced, or cancelled leases are discarded, and shutdown cancels and joins active owners before releasing their handles.
+### Analysis rows
+
+While the row reader is active, both enabled questions use the follower's paired read snapshots. The reader selects chats by time or conversation reference, including those with failed analyses. It reads sender identity, event kinds, latest ties, acquisition proof, removals and source versions from the pinned canonical file. It registers evidence only after checking the current source, removal fence, proof and retention deadline again. If the rows cannot answer, the request fails without starting a generation build.
+
+A row answer carries a `source_snapshot_digest` instead of publication fields. [Question pagination](questions.md) binds the source count and earliest expiry as well. A message that leaves at the early cleanup boundary invalidates the next page even if the source revision stays the same.
+
+### Published generations
+
+For publications, the runtime retains at most two canonical and two analytics database handles for these reads. Each request borrows exclusive, thread-bound read leases. Leases retain no transaction, cursor, source data, publication, or result between requests. The encrypted connection configuration stays in force; every lease checks current file permissions and physical identity, including SQLite sidecars. Publication and canonical witnesses are read again within the request. Failed, replaced, or cancelled leases are discarded, and shutdown cancels and joins active owners before releasing their handles.
 
 The scheduler prepares the exact account-content digest before questions are ready. It scans canonical content outside request budgets and rechecks the account, source token, revision, and tracking schema before caching it. A cold or expired question returns the existing preparing state and requests owned recovery. Requests never substitute an unverified stored digest or start a full-account identity scan. Source selection and result construction still use the unchanged record and time limits.
 
@@ -60,10 +68,10 @@ The in-memory projection backend has no published-question adapter. It reports u
 
 Resources keep a bounded set of account bindings. A principal switching accounts clears the previous account's locators. Canonical commit notifications, Vault commands, retention cleanup, and runtime shutdown discard affected links. A local task removes expired locators every 30 seconds; reads enforce expiry immediately.
 
-An invalid or unbound evidence reference does not request a rebuild. A stale registered source or unavailable publication may enqueue recovery through the existing scheduler. Recovery still passes the licensed pipeline's admission check. Scheduling failure cannot make a refused result readable.
+An invalid or unbound evidence reference does not request a rebuild. On the generation reader, a stale registered source or unavailable publication may enqueue recovery through the existing scheduler. Recovery still passes the licensed pipeline's admission check. Scheduling failure cannot make a refused result readable.
 
 ## Verification
 
-Run `tests/test_analytics_query_handlers.py` for the 36 hand-authored expected cases. Run `tests/test_analytics_query_endpoints.py` for encrypted storage, publication, endpoint, lifecycle, and source-resolution checks. The endpoint tests distinguish synthetic known event kinds from the production adapter's missing metadata.
+Run `tests/test_message_analysis_reads.py` for row-backed questions, cursor expiry, source changes and evidence leases. Run `tests/test_analytics_query_handlers.py` for the 36 hand-authored expected cases. Run `tests/test_analytics_query_endpoints.py` for encrypted storage, publication, endpoint, lifecycle, and source-resolution checks. The endpoint tests distinguish synthetic known event kinds from the production adapter's missing metadata.
 
 These checks do not qualify pricing language accuracy, laptop capacity, installer size, or Cosmos compatibility. The [qualification procedure](qualification.md) defines those separate gates.

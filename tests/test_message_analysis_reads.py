@@ -15,12 +15,17 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.analytics import runtime as analytics_runtime
+from app.analytics.canonical_source import HistoryAnalyticsSource
+from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.graph_analysis_versions import remove_left_versions
 from app.analytics.message_analysis import follow, thread as thread_module
 from app.analytics.message_analysis.read import NEVER, MessageAnalysisUnavailable
 from app.analytics.message_analysis.position import RESULT_RETENTION
 from app.analytics.message_analysis.rows import DAY_US, MILLION, microseconds, moment
-from app.analytics.opaque_refs import account_ref
+from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
+from app.analytics.query_cursor import StaleQuestionCursor
+from app.analytics.query_execution import QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits
+from app.analytics.query_runtime import PricingNotQualified, QuestionResources
 from app.analytics.pipeline import AnalyticsPipeline
 from app.api import activation
 from app.api.dependencies import get_authenticated_account_session
@@ -31,8 +36,9 @@ from app.persistence import database as database_module
 from app.protocol.payloads import PublicationHeads
 from app.security import analysis_authorization
 from app.services import insights_service
+from tests.analytics_coverage_fixture import seed_coverage
 from tests.message_analysis_fixture import (
-    World, check_equal, differences, expected_summary, published, stored_rows, summary,
+    World, check_equal, differences, event_kind, expected_summary, published, stamp, stored_rows, summary,
 )
 from tests.test_analytics_evidence import policy
 from tests.test_message_analysis import UNLUCKY, change_rows, follower, reason, runtime, value, wait_until  # noqa: F401
@@ -56,7 +62,11 @@ def template(tmp_path_factory):
 
 
 @pytest.fixture
-def world(template, tmp_path):
+def world(template, tmp_path, request, monkeypatch):
+    if getattr(request, "param", None) == "durable":
+        # Publication leases require the app's normal FULL synchronous mode.
+        from tests import message_analysis_fixture
+        monkeypatch.setattr(message_analysis_fixture, "without_flushing", lambda _: None)
     return template.copy(tmp_path / "world")
 
 
@@ -289,9 +299,11 @@ def test_the_routes_answer_from_the_rows_and_wait_for_the_newest_change(world, r
         assert ({chat["conversation_ref"]: chat for chat in saved["conversation_metrics"]}
                 == {chat.conversation_ref: chat.model_dump(mode="json") for chat in projection.conversation_metrics})
     assert refused == ["behind"] * 4
-    assert client.post("/api/v1/insights/questions", json=dict(
+    response = client.post("/api/v1/insights/questions", json=dict(
         question="no_later_creator_reply.v1", timezone="UTC", start=(world.now - timedelta(days=1)).isoformat(),
-        end=world.now.isoformat(), cutoff=world.now.isoformat())).json()["detail"]["availability"] == "unavailable"
+        end=world.now.isoformat(), cutoff=world.now.isoformat()))
+    assert response.status_code == 200, response.json()
+    assert "source_snapshot_digest" in response.json()["question"]["snapshot"]
 
 
 def test_what_a_refusal_tells(world, runtime, client, monkeypatch):  # noqa: F811
@@ -356,10 +368,10 @@ def test_no_way_in_builds_a_generation_while_the_rows_answer(world, runtime, mon
 
     async def read():
         assert await asyncio.to_thread(configured.message_analysis.follows, "first", 1, TEST_WAIT_SECONDS)
-        with pytest.raises(insights_service.ProjectionUnavailable):
-            await insights_service.answer_question(policy("first"), dict(
-                question="no_later_creator_reply.v1", timezone="UTC", start=(world.now - timedelta(days=1)).isoformat(),
-                end=world.now.isoformat(), cutoff=world.now.isoformat()))
+        result = await insights_service.answer_question(policy("first"), dict(
+            question="no_later_creator_reply.v1", timezone="UTC", start=(world.now - timedelta(days=1)).isoformat(),
+            end=world.now.isoformat(), cutoff=world.now.isoformat()))
+        assert result.question.snapshot.source_revision == source.account_revision("first")
         await insights_service.build_analytics_update("first", None, None)
         await asyncio.to_thread(insights_service.saved_metrics, "first")
 
@@ -588,3 +600,357 @@ def test_a_full_disk_is_told_until_there_is_space_again(world, monkeypatch):
     finally:
         assert thread.close(20)
     check_equal(world)
+
+
+@pytest.fixture
+def questions(tmp_path):
+    """No publication, a real follower and the app's question and evidence owners."""
+    world = World(tmp_path, archive=True, unlucky=UNLUCKY)
+    with world.opened():
+        runtime = QuestionResources(HistoryAnalyticsSource(world.history), SimpleNamespace(message_analysis=follower(world)),
+                                    clock=lambda: world.now)
+        try:
+            yield world, runtime
+        finally:
+            runtime.close()
+
+
+def ask(world, runtime, *, activity=False, chat=None, **options):
+    plan = dict(timezone="UTC", start=world.now - timedelta(days=14), end=world.now, cutoff=world.now,
+                question="participant_activity_decline.v1" if activity else "no_later_creator_reply.v1")
+    if chat:
+        plan["filters"] = dict(conversation_ref=conversation_ref("first", chat))
+    return runtime.execute(policy("first"), plan | options)
+
+
+def send(world, chat, age, *, kind="human_message", matching=True, inbound=True, text="Sample"):
+    world.number += 1
+    key = f"message-{world.number}"
+    sender = chat.replace("chat", "person") if matching else "other"
+    message = dict(message_id=key, chat_id=chat, text=text, sent_at=stamp(world.now - age),
+                   sender_platform_user_id=sender if inbound else "first", direction="inbound" if inbound else "outbound")
+    if kind:
+        message["event_kind"] = event_kind(chat, kind, world.number)
+    world.send(world.accounts[0], dict(type="message.upsert", message=message))
+    return key
+
+
+def test_row_reply_uses_exact_sources_and_keeps_failed_analysis_and_cursor_order(questions):
+    world, resources = questions
+    first, second, tied, unknown, different, answered, at_end = [world.add_chat(world.accounts[0]) for _ in range(7)]
+    ago = timedelta(days=1)
+    ids = {first: send(world, first, ago), second: send(world, second, ago, text="Failed" + UNLUCKY)}
+    send(world, first, timedelta(), kind="non_message_event")
+    send(world, tied, ago)
+    send(world, tied, ago, inbound=False)
+    send(world, unknown, ago, kind=None)
+    send(world, different, ago, matching=False)
+    send(world, answered, ago)
+    send(world, answered, timedelta(), inbound=False)
+    send(world, at_end, timedelta())
+    world.follow()
+    assert value(world, "SELECT count(*) FROM message_analysis_missing WHERE failed=1") == 1
+    result = ask(world, resources, page_size=1)
+    assert result.question.snapshot.source_message_count == 9
+    assert (result.page.evaluated_conversation_count, result.page.undetermined_conversation_count,
+            result.page.total_matching_conversations) == (6, 3, 2)
+    assert result.page.coverage.history == "unknown" and result.next_cursor
+    # Fresh reads advance the clock, but don't change which answer owns the cursor.
+    world.now += timedelta(seconds=1)
+    plan = result.question.plan.model_dump()
+    next_page = resources.execute(policy("first"), plan | {"cursor": result.next_cursor})
+    assert result.question.snapshot == next_page.question.snapshot and not next_page.next_cursor
+    ordered = sorted(ids, key=lambda chat: conversation_ref("first", chat))
+    for chat, row in zip(ordered, result.page.rows + next_page.page.rows, strict=True):
+        reference, = row.evidence
+        assert reference.message_ref == message_ref("first", chat, ids[chat])
+        assert reference.source_revision == result.question.snapshot.source_revision
+        assert resources.resolve(policy("first"), reference).location.message_id == ids[chat]
+        scoped = ask(world, resources, chat=chat)
+        assert scoped.page.rows == (row,) and scoped.question.snapshot.source_message_count == 1
+        assert scoped.question.snapshot.retention_due_at == result.question.snapshot.retention_due_at
+    with pytest.raises(EvidenceUnavailable):
+        resources.resolve(policy("other"), reference)
+    assert value(world, "SELECT count(*) FROM projection_generations") == 0
+    send(world, first, timedelta(), inbound=False)
+    with pytest.raises(insights_service.ProjectionUnavailable):
+        ask(world, resources)
+    world.follow()
+    with pytest.raises(StaleQuestionCursor):
+        resources.execute(policy("first"), plan | {"cursor": result.next_cursor})
+
+
+def test_row_activity_requires_complete_history_including_removals_and_counts_the_cutoff(questions):
+    world, resources = questions
+    chat = world.add_chat(world.accounts[0])
+    messages = [send(world, chat, timedelta(days=days)) for days in (14, 13, 12, 11, 8, 7, 0)]
+    world.follow()
+    page = ask(world, resources, activity=True, chat=chat).page
+    assert page.undetermined_conversation_count == 1 and not page.rows
+    with world.messages.transaction() as db:
+        seed_coverage(db, "first", [chat], world.now)
+    world.follow()
+    page = ask(world, resources, activity=True, chat=chat).page
+    row, = page.rows
+    assert page.coverage.history == "complete" and (row.earlier_messages, row.recent_messages) == (5, 2)
+    assert {resources.resolve(policy("first"), ref).location.message_id for ref in row.evidence} == {messages[4], messages[-1]}
+    world.retention.delete_message("first", messages[-1])
+    world.follow()
+    with pytest.raises(EvidenceUnavailable):
+        resources.resolve(policy("first"), row.evidence[0])
+    page = ask(world, resources, activity=True, chat=chat).page
+    assert page.undetermined_conversation_count == 1 and not page.rows and page.coverage.history == "partial"
+
+
+@pytest.mark.parametrize("change", ["delete", "append", "expire", "restore", "proof"])
+def test_row_question_rechecks_the_source_before_registering_evidence(questions, monkeypatch, change):
+    from app.analytics import canonical_source
+
+    world, resources = questions
+    chat = world.add_chat(world.accounts[0])
+    key = send(world, chat, timedelta(days=1))
+    with world.messages.transaction() as db:
+        seed_coverage(db, "first", [chat], world.now)
+    world.follow()
+    read, evidence = canonical_source.read_transaction_evidence, []
+
+    def advance(*args, **kwargs):
+        record = read(*args, **kwargs)
+        evidence.append(record.reference())
+        if change == "delete":
+            world.retention.delete_message("first", key)
+        elif change == "append":
+            send(world, chat, timedelta(), inbound=False)
+        elif change == "expire":
+            world.now += timedelta(days=89)
+        elif change == "proof":
+            with world.messages.transaction() as db:
+                db.execute("UPDATE coverage_members SET head_reconciled_through=NULL")
+        else:
+            with world.messages.transaction() as db:
+                db.execute("UPDATE knowledge_store_identity SET restore_incarnation=lower(hex(randomblob(16)))")
+        return record
+
+    monkeypatch.setattr(canonical_source, "read_transaction_evidence", advance)
+    with pytest.raises(insights_service.ProjectionUnavailable):
+        ask(world, resources)
+    assert len(evidence) == 1
+    with pytest.raises(EvidenceUnavailable):
+        resources.resolve(policy("first"), evidence[0])
+
+
+def test_row_question_keeps_cancellation_and_pricing_gate(questions):
+    world, resources = questions
+    world.follow()
+    assert not ask(world, resources).page.rows
+    with pytest.raises(PricingNotQualified):
+        ask(world, resources, question="pricing_discussions.v1")
+    with pytest.raises(QuestionCancelled):
+        resources.execute(policy("first"), ask(world, resources).question.plan, cancellation_check=lambda: True)
+
+
+def test_row_cursor_survives_idle_time_but_not_early_removal_without_a_revision(questions):
+    world, resources = questions
+    first, second, oldest = [world.add_chat(world.accounts[0]) for _ in range(3)]
+    send(world, first, timedelta(days=1))
+    send(world, second, timedelta(days=2))
+    send(world, oldest, RESULT_RETENTION - timedelta(seconds=90), text="Failed" + UNLUCKY)
+    world.follow()
+    answer = ask(world, resources, page_size=1)
+    snapshot = answer.question.snapshot
+    assert snapshot.source_message_count == 3 and snapshot.retention_due_at == world.now + timedelta(seconds=90)
+    scoped = ask(world, resources, chat=first).question.snapshot
+    assert scoped.retention_due_at == snapshot.retention_due_at and scoped.source_message_count == 1
+    next_plan = answer.question.plan.model_dump() | {"cursor": answer.next_cursor}
+    world.now += timedelta(seconds=31)
+    # Still retained until the follower runs. The deadline is the actual retention boundary.
+    assert resources.execute(policy("first"), next_plan).question.snapshot == snapshot
+    world.follow()
+    replacement = ask(world, resources).question.snapshot
+    assert replacement.source_revision == snapshot.source_revision and replacement.source_message_count == 2
+    with pytest.raises(StaleQuestionCursor):
+        resources.execute(policy("first"), next_plan)
+
+
+def test_row_cursor_rechecks_coverage_when_the_start_becomes_clipped(questions):
+    world, resources = questions
+    for _ in range(2):
+        send(world, world.add_chat(world.accounts[0]), timedelta(days=1))
+    world.follow()
+    answer = ask(world, resources, page_size=1, start=world.now - RESULT_RETENTION + timedelta(seconds=80))
+    assert answer.next_cursor and not answer.question.selection_clipped_by_retention
+    world.now += timedelta(seconds=80)
+    with pytest.raises(StaleQuestionCursor):
+        resources.execute(policy("first"), answer.question.plan.model_dump() | {"cursor": answer.next_cursor})
+
+
+def test_row_read_leases_end_on_restore_and_after_the_original_deadline(questions):
+    world, resources = questions
+    chat = world.add_chat(world.accounts[0])
+    send(world, chat, timedelta(days=2))
+    world.follow()
+    reference, = ask(world, resources).page.rows[0].evidence
+    with world.messages.transaction() as db:
+        db.execute("UPDATE knowledge_store_identity SET restore_incarnation=lower(hex(randomblob(16)))")
+    with pytest.raises(EvidenceUnavailable):
+        resources.resolve(policy("first"), reference)
+    reference, = ask(world, resources).page.rows[0].evidence
+    assert resources.resolve(policy("first"), reference)
+    world.now += timedelta(minutes=15)
+    with pytest.raises(EvidenceUnavailable):
+        resources.resolve(policy("first"), reference)
+
+
+def test_row_candidates_spend_the_budget_and_filter_before_charging_unrelated_chats(questions):
+    world, resources = questions
+    for _ in range(3):
+        chat = world.add_chat(world.accounts[0])
+        send(world, chat, timedelta(days=1))
+    world.follow()
+    with resources.pipeline.message_analysis.snapshot("first") as (state, _):
+        for only in (None, conversation_ref("first", chat)):
+            budget = QuestionBudget(QuestionLimits(max_records=2))
+            with pytest.raises(QuestionLimitExceeded) if only is None else nullcontext():
+                places = state.question_places(world.now - timedelta(days=1), world.now, only, budget, activity=False)
+                assert len(places) == 1
+            assert budget.records_examined == (3 if only is None else 1)
+
+
+@pytest.mark.parametrize("world", ["durable"], indirect=True)
+def test_both_readers_charge_activity_for_each_message_and_keep_the_same_answer(world, runtime, monkeypatch):  # noqa: F811
+    from functools import partial
+    from app.analytics import query_runtime
+
+    chat = world.add_chat(world.accounts[0])
+    with world.opened():
+        for number in range(72):
+            send(world, chat, timedelta(days=9 + number % 2, minutes=number))
+        send(world, chat, timedelta(days=3))
+        send(world, chat, timedelta(days=2))
+        with world.messages.transaction() as db:
+            seed_coverage(db, "first", [chat], world.now)
+        world.follow()
+        for enabled in (True, False):
+            configured = composed(runtime, enabled)
+            if not enabled:
+                configured.pipeline.project_account("first")
+            resources = configured.questions
+            answer = ask(world, resources, activity=True, chat=chat)
+            row, = answer.page.rows
+            assert (row.earlier_messages, row.recent_messages) == (72, 2)
+            assert (answer.page.evaluated_conversation_count, answer.page.total_matching_conversations) == (1, 1)
+            assert len(row.evidence) == 2
+            # A small budget makes the same boundary observable without a ten-thousand-message fixture.
+            with monkeypatch.context() as limited:
+                limited.setattr(query_runtime, "AnalyticsQuestionService",
+                                partial(query_runtime.AnalyticsQuestionService, limits=QuestionLimits(max_records=64)))
+                for only in (None, chat):
+                    with pytest.raises(QuestionLimitExceeded):
+                        ask(world, resources, activity=True, chat=only)
+                assert ask(world, resources, chat=chat).page.total_matching_conversations == 1
+
+
+def test_shutdown_waits_for_a_cancelled_question_to_release_both_snapshots(world, runtime, monkeypatch):  # noqa: F811
+    configured = composed(runtime, True)
+    resources, rows = configured.questions, configured.pipeline.message_analysis
+    opened, release, waiting = Event(), Event(), Event()
+    drained = []
+    snapshot, wait_closed = rows.snapshot, resources.wait_closed
+
+    @contextmanager
+    def pause(*args, **kwargs):
+        with snapshot(*args, **kwargs) as pair:
+            opened.set()
+            assert release.wait(TEST_WAIT_SECONDS)
+            yield pair
+
+    def observe(timeout):
+        drained.append(wait_closed(0))
+        waiting.set()
+        return wait_closed(timeout)
+
+    monkeypatch.setattr(rows, "snapshot", pause)
+    monkeypatch.setattr(resources, "wait_closed", observe)
+    monkeypatch.setattr(insights_service, "analytics_runtime", lambda: configured)
+
+    async def cancel():
+        question = asyncio.create_task(insights_service.answer_question(policy("first"), dict(
+            question="no_later_creator_reply.v1", timezone="UTC", start=world.now - timedelta(days=1), end=world.now)))
+        try:
+            assert await asyncio.to_thread(opened.wait, TEST_WAIT_SECONDS)
+            question.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await question
+            closing = asyncio.create_task(analytics_runtime.shutdown_default_analytics_runtime(timeout=TEST_WAIT_SECONDS))
+            assert await asyncio.to_thread(waiting.wait, TEST_WAIT_SECONDS)
+            assert drained == [False] and not closing.done()
+            # A request queued before close but not yet admitted cannot acquire a read slot.
+            with pytest.raises(insights_service.ProjectionUnavailable):
+                ask(world, resources)
+        finally:
+            release.set()
+        assert await closing
+        assert wait_closed(0)
+
+    asyncio.run(cancel())
+
+
+@pytest.mark.parametrize("stage", ["head", "position", "closing"])
+def test_question_deadline_interrupts_opening_and_closing_sql(questions, monkeypatch, stage):
+    from functools import partial
+    from app.analytics import query_runtime
+
+    world, resources = questions
+    send(world, world.add_chat(world.accounts[0]), timedelta(days=1))
+    world.follow()
+    inside, cuts = Event(), []
+
+    class Connection(database_module._TrackedConnection):
+        def execute(self, sql, parameters=(), /):
+            if "h.safety_revision" in sql:
+                cuts.append(sql)
+            if ((stage == "head" and "JOIN canonical_revision_marks m" in sql)
+                    or (stage == "position" and "SELECT * FROM message_analysis_accounts" in sql)
+                    or (stage == "closing" and "h.safety_revision" in sql and len(cuts) == 2)):
+                # Only a progress check inside this statement can observe the overrun.
+                inside.set()
+                try:
+                    super().execute("""WITH RECURSIVE items(n) AS (SELECT 1 UNION ALL SELECT n+1
+                        FROM items WHERE n<1000) SELECT sum(n) FROM items""")
+                finally:
+                    inside.clear()
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(database_module, "_TrackedConnection", Connection)
+    monkeypatch.setattr(query_runtime, "AnalyticsQuestionService",
+                        partial(query_runtime.AnalyticsQuestionService, monotonic=lambda: 2.0 if inside.is_set() else 0.0))
+    with world.messages.nothing_kept(), world.rows.nothing_kept(), pytest.raises(QuestionLimitExceeded):
+        ask(world, resources)
+
+
+def test_reply_record_budget_counts_joined_facts_once_across_thousands_of_chats(questions):
+    world, resources = questions
+    at = world.now - timedelta(days=1)
+    chats = [f"chat-{i}" for i in range(3500)]
+    with world.messages.transaction() as db:
+        db.executemany("""INSERT INTO account_chats(
+            creator_account_id,chat_id,record_kind,platform_user_id,content_hash,
+            winning_stream_epoch,winning_source_seq,is_deleted,updated_at)
+            VALUES ('first',?,'full',?,'synthetic',1,1,0,?)""",
+            [(chat, chat, stamp(at)) for chat in chats])
+        db.executemany("""INSERT INTO account_messages(
+            creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,
+            direction,content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at,event_kind_json)
+            VALUES ('first',?,?,?,'Sample',?,'inbound','synthetic',1,1,0,?,?)""",
+            [(chat, chat, chat, stamp(at), stamp(at), json.dumps(event_kind(chat, "human_message", i)))
+             for i, chat in enumerate(chats)])
+        seed_coverage(db, "first", chats, world.now)
+    world.follow()
+    first = ask(world, resources)
+    assert first.page.evaluated_conversation_count == first.page.total_matching_conversations == len(chats)
+    assert not first.page.undetermined_conversation_count and first.next_cursor
+    second = ask(world, resources, cursor=first.next_cursor)
+    expected = sorted(conversation_ref("first", chat) for chat in chats)
+    assert [row.conversation_ref for row in first.page.rows + second.page.rows] == expected[:100]
+    assert all(row.coverage == "complete" for row in first.page.rows + second.page.rows)
+    assert resources.resolve(policy("first"), second.page.rows[0].evidence[0]).text == "Sample"

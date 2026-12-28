@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import cached_property
@@ -16,7 +17,7 @@ from app.analytics.graph_analysis_versions import remove_left_versions
 from app.analytics.message_analysis.follow import MessageAnalysisWorker
 from app.analytics.message_analysis.position import RESULT_RETENTION, read_heads
 from app.analytics.message_analysis.read import (
-    MessageAnalysis, MessageAnalysisUnavailable, message_analysis_follows, read_message_analysis,
+    MessageAnalysis, MessageAnalysisUnavailable, message_analysis_follows, read_message_analysis, source_snapshot,
 )
 from app.analytics.message_analysis.rows import MessageAnalyzer, message_day, microseconds
 from app.analytics.source_tokens import publication_cut
@@ -122,25 +123,30 @@ class MessageAnalysisFollower:
                     raise
 
     def _read(self, account: str, consume: Callable[[MessageAnalysis], Answer]) -> Answer:
+        with self.snapshot(account) as (state, _):
+            return consume(state)
+
+    @contextmanager
+    def snapshot(self, account: str, *, verify=None, budget=None):
+        """Pin both files for one read and check the removal fence and expiry again on success."""
         rows = self._projections.database
         if rows is None:
             raise MessageAnalysisUnavailable("opening")
         with read_message_analysis(rows, self._messages, account, self._analyzer, expired_at=self._clock() - RESULT_RETENTION,
-                                   admitted=self._admitted) as state:
+                                   admitted=self._admitted, budget=budget) as state:
             cut = publication_cut(state.messages, account)
-            answer = consume(state)
-        if not self._same_removals(account, cut):
+            yield state, cut
+        if not self._same_removals(account, cut, verify, budget):
             raise MessageAnalysisUnavailable("behind")
         if state.oldest <= microseconds(self._clock() - RESULT_RETENTION):
             raise MessageAnalysisUnavailable("expired")
-        return answer
 
-    def _same_removals(self, account: str, cut: tuple | None) -> bool:
+    def _same_removals(self, account: str, cut: tuple | None, verify=None, budget=None) -> bool:
         # A removal can have raised its fence while both files still show the old revision.
         if cut is None or self._messages.committing_deletion == account:
             return False
-        with self._messages.read_snapshot() as source:
-            return publication_cut(source, account) == cut
+        with source_snapshot(self._messages, budget) as source:
+            return publication_cut(source, account) == cut and (verify is None or verify(source))
 
     def heads(self, account: str, known: dict[str, Any] | None) -> dict[str, Any]:
         """What tells a page that the rows have moved. While they can't answer, the ``known`` state stands, or no marker is told."""

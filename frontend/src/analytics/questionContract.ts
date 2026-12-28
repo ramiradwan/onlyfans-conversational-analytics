@@ -43,12 +43,17 @@ const row = z.discriminatedUnion('reason', [
   evidenceRow.extend({ reason: z.literal('participant_activity_decline'), coverage: z.literal('complete'),
     earlier_messages: count.min(5), recent_messages: count, evidence_truncated: z.literal(false) }),
 ]);
-const snapshot = z.object({
-  account_ref: ref('a1'), source_revision: count, projection_generation: count.min(1),
-  generation_id: z.string().min(1).max(128), canonical_content_digest: digest,
-  projection_digest: digest, derived_at: instant, source_message_count: count,
+const source = z.object({
+  account_ref: ref('a1'), source_revision: count, source_message_count: count,
   retention_due_at: instant.nullable(),
 }).strict();
+const snapshot = z.union([
+  source.extend({ source_snapshot_digest: digest }),
+  source.extend({
+    projection_generation: count.min(1), generation_id: z.string().min(1).max(128),
+    canonical_content_digest: digest, projection_digest: digest, derived_at: instant,
+  }),
+]).refine((value) => !value.source_message_count || value.retention_due_at !== null);
 const resultSchema = z.object({
   schema_version: z.literal('analytics-question-result.v1'), availability: z.literal('available'),
   counting_unit: z.literal('conversations'),
@@ -99,6 +104,12 @@ export class QuestionContractError extends Error {
 export function evidenceKey(value: QuestionEvidence): string {
   return JSON.stringify(evidenceReference.parse(value));
 }
+export function questionThroughDate(result: QuestionResult): string {
+  const { cutoff, snapshot } = result.question;
+  return 'derived_at' in snapshot && Date.parse(snapshot.derived_at) <= Date.parse(cutoff)
+    ? snapshot.derived_at : cutoff;
+}
+
 export function snapshotKey(result: QuestionResult): string {
   return JSON.stringify([result.question.account_ref, result.question.definition_digest,
     result.question.snapshot, result.question.cutoff]);

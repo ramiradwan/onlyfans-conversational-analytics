@@ -126,9 +126,20 @@ class PagePosition(QuestionRecord):
         )
 
 
-class QuestionSnapshot(QuestionRecord):
+class _SourceSnapshot(QuestionRecord):
     account_ref: AccountRef
     source_revision: Count
+    source_message_count: Count
+    retention_due_at: Instant | None
+
+    @model_validator(mode="after")
+    def retention_is_known(self) -> _SourceSnapshot:
+        if self.source_message_count and self.retention_due_at is None:
+            raise ValueError("question_retention_missing")
+        return self
+
+
+class QuestionSnapshot(_SourceSnapshot):
     projection_generation: Annotated[StrictInt, Field(ge=1)]
     generation_id: Annotated[
         StrictStr, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9:_-]+$")
@@ -136,14 +147,13 @@ class QuestionSnapshot(QuestionRecord):
     canonical_content_digest: Sha256Digest
     projection_digest: Sha256Digest
     derived_at: Instant
-    source_message_count: Count
-    retention_due_at: Instant | None
 
-    @model_validator(mode="after")
-    def retention_is_known(self) -> QuestionSnapshot:
-        if self.source_message_count and self.retention_due_at is None:
-            raise ValueError("question_retention_missing")
-        return self
+
+class RowQuestionSnapshot(_SourceSnapshot):
+    source_snapshot_digest: Sha256Digest
+
+
+QuestionSource = QuestionSnapshot | RowQuestionSnapshot
 
 
 class QuestionCoverage(QuestionRecord):
@@ -210,7 +220,7 @@ class ResolvedQuestion(QuestionRecord):
     retention_cutoff_exclusive: Instant
     selection_clipped_by_retention: StrictBool
     definition_digest: Sha256Digest
-    snapshot: QuestionSnapshot
+    snapshot: QuestionSource
 
 
 class QuestionResult(QuestionRecord):
