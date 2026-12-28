@@ -173,7 +173,11 @@ class MessageAnalysisWorker:
         def forget(db):
             db.execute("DELETE FROM message_analysis_accounts WHERE account_no=?", (work.account_no,))
 
-        return Group(work, [(place, None) for place in places], can_rest=True) if places else Group(work, also=forget)
+        if not places:
+            return Group(work, also=forget)
+        # If cleanup stops here, the messages file can still be at the same revision when analysis resumes.
+        return Group(work, [(place, None) for place in places],
+                     position=lambda count: dict(filling="missing") | FROM_THE_TOP, can_rest=True)
 
     def _follow(self, source, db, work: Work) -> Group | None:
         """Apply the changes since the stored position, in the order of their revisions."""

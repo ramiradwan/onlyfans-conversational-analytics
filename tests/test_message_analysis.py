@@ -482,6 +482,42 @@ def test_without_a_licence_rows_are_only_removed(world):
     check_equal(world)
 
 
+@pytest.mark.parametrize("waiting,older", [(False, True), (True, True), (True, False)],
+                         ids=["analyzed", "mixed", "waiting_only"])
+def test_reenabling_after_one_removal_recounts_from_the_newest_message(tmp_path, monkeypatch, waiting, older):
+    """The source didn't change while the analysis was off, so no change record will restore the lost row."""
+    world = World(tmp_path)
+    account = world.accounts[0]
+    monkeypatch.setattr(follow, "COMPARED", 1)
+    with world.opened():
+        chat = world.add_chat(account)
+        if older:
+            world.add_message(account, chat, world.now - timedelta(days=2))
+        world.follow()
+        if older:
+            assert value(world, "SELECT fill_sent_at FROM message_analysis_accounts") is not None
+        world.admitted = not waiting
+        world.add_message(account, chat, world.now - timedelta(days=1))
+        latest = world.add_message(account, chat, world.now)
+        world.follow()
+        assert value(world, "SELECT count(*) FROM message_analysis_missing") == (2 if waiting else 0)
+        if not older:
+            assert not stored_rows(world, account)
+        assert world.new_worker().leave().outcomes == [(place_of(world, account, latest), None)]
+        assert message_analysis_follows(world.rows, world.messages, account.name, inf)
+
+        world.admitted = True
+        world.worker = world.new_worker()
+        with world.read(account) as values, pytest.raises(MessageAnalysisUnavailable, match="filling"):
+            values.require_filled(microseconds(world.now))
+        if waiting:
+            world.worker.step()  # Retry can only see the older waiting message.
+            assert value(world, "SELECT count(*) FROM message_analysis_missing") == 0
+            assert reason(world, account) == "filling"
+        world.follow()
+        check_equal(world)
+
+
 @pytest.mark.parametrize("leave", [False, True], ids=["chat", "account"])
 def test_removing_a_whole_chat_works_backwards_in_bounded_groups(tmp_path, monkeypatch, leave):
     """Removing the last row doesn't rewrite a successor that is about to leave as well."""
