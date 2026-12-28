@@ -1988,10 +1988,10 @@ def test_storage_samples_one_policy_before_reading_and_rechecks_after(monkeypatc
     ("storage_reader", "app.persistence.retention.storage_heads"),
     ("publication_reader", "app.analytics.publication_events.publication_heads"),
 ])
-def test_only_changed_heads_need_a_session_check(monkeypatch, reader, source):
-    from contextlib import nullcontext
+def test_page_samples_each_head_once_between_session_checks(monkeypatch, reader, source):
     from types import SimpleNamespace
-    from app.api import activation, dependencies
+    from fastapi import HTTPException
+    from app.api import activation
     from app.api.endpoints import transport_ws
     from app.api.security import bridge_binding
     from app.security.runtime_policy import AuthContext
@@ -2002,34 +2002,106 @@ def test_only_changed_heads_need_a_session_check(monkeypatch, reader, source):
         state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
     binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator", principal_id="reader",
         capabilities=["analytics.heads", "storage.heads"], report=None)
-    calls, heads = [], {"first": "1", "vault": "1"}
+    calls, heads, opened = [], {"first": "1", "vault": "1"}, []
+    replaced = AuthContext("reader", "creator", "creator", session_id="replacement")
+    replace_during_read = False
 
     def policy(_):
         calls.append("policy")
         return SimpleNamespace(identity=actor)
 
     def sample(*args, **options):
+        nonlocal actor
         calls.append("read")
+        if reader == "storage_reader":
+            assert options["creator"] == (actor.role == "creator")
+        if replace_during_read:
+            actor = replaced
         return dict(heads)
 
-    monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=SimpleNamespace(
-        read_snapshot=nullcontext, deletion_pending_in=lambda *_: False)))
+    canonical = transport_ws.transport_manager.canonical_database
+    connect = canonical.connect
+
+    def opening(**options):
+        opened.append(canonical.store_name)
+        return connect(**options)
+
+    monkeypatch.setattr(canonical, "connect", opening)
     monkeypatch.setattr(transport_ws, "connection_runtime_policy", policy)
     monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
-    monkeypatch.setattr(dependencies, "require_analytics_account", lambda _, **options: None)
     monkeypatch.setattr(source, sample)
     transport_ws._guard_pairing_reader(socket, binding)
     read = getattr(socket.state, reader)
     known = read()
     assert known == heads and calls == ["policy", "read", "policy"]
     calls.clear()
-    assert read(known) == known and calls == ["read"]
+    opened.clear()
+    assert read(known) == known and calls == ["policy", "read"]
+    assert opened == ["canonical"]
     calls.clear()
+    opened.clear()
     heads["first"] = "2"
-    assert read(known) == heads and calls == ["read", "policy", "read", "policy"]
-    # A changed value never leaves without its checks.
-    actor = AuthContext("reader", "creator", "creator", session_id="replacement")
-    assert read(known) is None
+    assert read(known) == heads and calls == ["policy", "read", "policy"]
+    assert opened == ["canonical"]
+    calls.clear()
+    replace_during_read = True
+    assert read(known) is None and calls == ["policy", "read", "policy"]
+    calls.clear()
+    assert read(known) is None and calls == ["policy"]
+
+    def inactive():
+        raise HTTPException(503)
+
+    actor = AuthContext("reader", "creator", "operator", session_id="other")
+    binding.marker = bridge_binding(actor)
+    replace_during_read = False
+    heads["vault"] = None
+    assert read(known) == heads
+    socket.headers["sec-fetch-site"] = "cross-site"
+    calls.clear()
+    assert read(heads) is None and calls == ["policy"]
+    socket.headers.clear()
+    monkeypatch.setattr(activation, "require_activated_runtime", inactive)
+    calls.clear()
+    assert read(heads) is None and calls == ["policy"]
+
+
+def test_publication_sees_a_deletion_committed_after_the_account_check(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.analytics.database import ProjectionsDatabase
+    from app.api import activation, dependencies
+    from app.api.endpoints import transport_ws
+    from app.api.security import bridge_binding
+    from app.bootstrap import canonical_store
+    from app.security.runtime_policy import AuthContext
+
+    repositories = create_canonical_repositories("sqlite", canonical_path=tmp_path / "canonical.sqlite3")
+    monkeypatch.setattr(canonical_store, "value", repositories.history)
+    monkeypatch.setattr(transport_manager, "canonical_database", repositories.database)
+    projections = SimpleNamespace(database=ProjectionsDatabase(tmp_path / "analytics.sqlite3"))
+    scheduler = SimpleNamespace(pipeline=SimpleNamespace(projections=projections, message_analysis=None))
+    actor = AuthContext("reader", "creator", "creator", session_id="original")
+    socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={}, app=SimpleNamespace(
+        state=SimpleNamespace(analytics_scheduler=scheduler, report_clock=utc_now)))
+    binding = SimpleNamespace(marker=bridge_binding(actor), creator_account_id="creator", principal_id="reader",
+        capabilities=["analytics.heads"], report=True)
+    monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=actor))
+    monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
+    transport_ws._guard_pairing_reader(socket, binding)
+    before = socket.state.publication_reader()
+    assert socket.state.progress_stage == (False,)
+    check = dependencies.require_analytics_account
+
+    def delete_after_check(account, *, scoped):
+        check(account, scoped=scoped)
+        with repositories.database.transaction() as db:
+            db.execute("INSERT INTO deletion_barriers VALUES (?,'message','removed',1,?,'test')",
+                       (account, utc_now().isoformat()))
+
+    monkeypatch.setattr(dependencies, "require_analytics_account", delete_after_check)
+    after = socket.state.publication_reader(before)
+    assert socket.state.progress_stage == (True,)
+    assert after["findings"] != before["findings"]
 
 
 @pytest.fixture
@@ -2062,7 +2134,7 @@ def rows(monkeypatch):
         capabilities=["analytics.heads"], report=None)
     monkeypatch.setattr(transport_ws, "monotonic", lambda: world.clock)
     monkeypatch.setattr(transport_ws, "transport_manager", SimpleNamespace(canonical_database=SimpleNamespace(
-        read_snapshot=nullcontext, deletion_pending_in=lambda *_: False)))
+        shared_reads=nullcontext, read=nullcontext, deletion_pending_in=lambda *_: False)))
     monkeypatch.setattr(transport_ws, "connection_runtime_policy", lambda _: SimpleNamespace(identity=actor))
     monkeypatch.setattr(activation, "require_activated_runtime", lambda: None)
     monkeypatch.setattr(dependencies, "require_analytics_account", lambda _, **options: None)
@@ -2095,8 +2167,8 @@ def test_many_changes_of_the_analysis_rows_are_told_as_few(rows):
         if answer != known:
             told.append(answer["metrics"])
         known = answer
-    # Only a new page waits for the rows. A change is read once to notice it and once after the checks of the session.
-    assert len(told) == 5 and rows.waits == [READ_SECONDS] + [0.0] * 2 * len(told)
+    # Only a new page waits for the rows. Each subsequent change needs one read.
+    assert len(told) == 5 and rows.waits == [READ_SECONDS] + [0.0] * len(told)
     # Findings are told at once, and that doesn't put off the rows.
     rows.findings, rows_told = "2", state.rows_told
     rows.clock += 0.01
@@ -2128,7 +2200,8 @@ def test_a_count_names_the_removals_that_it_reflects(rows):
 
     rows.counting = removed_while_counting
     rows.clock += 1
-    assert rows.read(known)["counting"]["removals"] == rows.removals - 1 > 1
+    assert rows.read(known)["counting"]["removals"] == 1
+    assert rows.removals == 2
 
 
 @pytest.mark.asyncio
@@ -2166,8 +2239,18 @@ async def test_summary_catch_up_reaches_a_waiting_page_during_report_cleanup(row
         await wait_for_test_state(lambda: len(frames()) == 2)
         assert frames()[-1]["publications"] == {"metrics": "10100", "findings": "1"}
         assert frames()[-1]["startup"]["findings"] == "starting"
+        # A known marker cannot bypass the full account gate while the report is unavailable.
+        known = frames()[-1]["publications"]
+        rows.clock += 1
+        assert rows.read(known) is None
+        assert rows.read(known, rows_only=True)["metrics"] == "10200"
         # A change of reader must not expose a generation under the row-only check.
-        rows.pipeline.message_analysis = None
+        def switched(*args, **options):
+            rows.pipeline.message_analysis = None
+            return dict(metrics="of a projection", findings="1")
+
+        monkeypatch.setattr("app.analytics.publication_events.publication_heads", switched)
+        assert rows.read(known, rows_only=True) is None
         assert rows.read(rows_only=True) is None
     finally:
         await manager.disconnect_bridge(binding.connection_id)

@@ -18,11 +18,12 @@ from fastapi import (
 )
 from pydantic import ValidationError
 
-from app.bootstrap import bridge_store, transport_manager
+from app.bootstrap import StoreUnavailable, bridge_store, transport_manager
 from app.api.activation import admit_companion_socket
 from app.api.security import bridge_binding, connection_runtime_policy, held_runtime_policy
 from app.core.config import settings
 from app.persistence import sqlite_api as sqlite3
+from app.persistence.database import SQLiteConfigurationError
 from app.protocol import (
     AGENT_TO_BRAIN_ADAPTER,
     BRAIN_TO_BRIDGE_ADAPTER,
@@ -648,30 +649,29 @@ def _guard_pairing_reader(websocket, binding):
         current.held = lambda: matched(held_runtime_policy(websocket)) is not None
         websocket.state.pairing_reader = current
         if binding.marker and "analytics.heads" in binding.capabilities:
-            def unchanged(sample, known):
-                # Unchanged heads are not sent, so only a change needs the session checks.
-                try:
-                    return known is not None and sample() == known
-                except sqlite3.Error:
-                    return False
+            def heads_policy():
+                from app.api.activation import require_activated_runtime
+                from app.api.security import get_authenticated_runtime_policy
+
+                # The live session is held until the access store changes or a grant expires.
+                # Admit before sampling, then recheck before returning anything new.
+                admission = matched_policy()
+                if admission is None or websocket.headers.get("sec-fetch-site") not in (None, "same-origin"):
+                    return None
+                require_activated_runtime()
+                return get_authenticated_runtime_policy(admission)
 
             def read_publications(known=None, *, rows_only=False):
-                from app.api.activation import require_activated_runtime
                 from app.api.dependencies import account_bound_to_session, require_analytics_account
-                from app.api.security import get_authenticated_runtime_policy
                 from app.analytics.publication_events import publication_heads
 
                 websocket.state.publication_delay = websocket.state.publication_wait = None
 
-                def sample(known=None):
+                def sample(account, deleting):
                     scheduler = getattr(websocket.app.state, "analytics_scheduler", None)
                     database = scheduler and getattr(scheduler.pipeline.projections, "database", None)
                     if database is None or (rows_only and scheduler.pipeline.message_analysis is None):
                         return None
-                    account = binding.creator_account_id
-                    canonical = transport_manager.canonical_database
-                    with canonical.read_snapshot() as db:
-                        deleting = canonical.deletion_pending_in(db, account)
                     if deleting and binding.report:
                         websocket.state.progress_stage = (True,)
                     heads = publication_heads(database, account, deleting=deleting,
@@ -679,6 +679,8 @@ def _guard_pairing_reader(websocket, binding):
                         stage=(lambda value: setattr(websocket.state, "progress_stage", value)) if binding.report else None,
                         schedule=lambda delay: setattr(websocket.state, "publication_delay", delay))
                     rows = scheduler.pipeline.message_analysis
+                    if rows is None and rows_only:
+                        return None
                     if rows is None or heads is None:
                         return heads
                     wait = websocket.state.rows_told + ROWS_SECONDS - monotonic() if known else 0
@@ -688,21 +690,24 @@ def _guard_pairing_reader(websocket, binding):
                         return dict(known, findings=heads["findings"])
                     return dict(rows.heads(account, known), findings=heads["findings"])
 
-                if unchanged(lambda: sample(known), known):
-                    return known
-                admission = matched_policy()
-                if admission is None or websocket.headers.get("sec-fetch-site") not in (None, "same-origin"):
-                    return None
                 try:
-                    require_activated_runtime()
-                    policy = get_authenticated_runtime_policy(admission)
+                    policy = heads_policy()
+                    if policy is None:
+                        return None
                     account = account_bound_to_session(policy, binding.creator_account_id)
-                    require_analytics_account(account, scoped=rows_only)
-                    heads = sample(known)
+                    canonical = transport_manager.canonical_database
+                    # The gate and the subsequent deletion check share a connection, not a snapshot.
+                    with canonical.shared_reads():
+                        require_analytics_account(account, scoped=rows_only)
+                        with canonical.read() as db:
+                            deleting = canonical.deletion_pending_in(db, account)
+                    heads = sample(account, deleting)
+                    if known is not None and heads == known:
+                        return known
                     if websocket.state.publication_wait is None:
                         websocket.state.rows_told = monotonic()
                     return heads if current() else None
-                except (HTTPException, sqlite3.Error):
+                except (HTTPException, StoreUnavailable, SQLiteConfigurationError, sqlite3.Error):
                     return None
 
             def read_text_analysis(db):
@@ -719,34 +724,27 @@ def _guard_pairing_reader(websocket, binding):
                     schedule=lambda delay: setattr(websocket.state, "storage_delay", delay))
 
             def read_storage(known=None):
-                from app.api.activation import require_activated_runtime
-                from app.api.security import get_authenticated_runtime_policy, require_creator
+                from app.api.security import require_creator
                 from app.persistence.retention import storage_heads
 
                 websocket.state.storage_delay = None
 
-                def sample(creator):
+                try:
+                    policy = heads_policy()
+                    if policy is None:
+                        return None
+                    creator = policy.identity.role == "creator"
+                    if creator:
+                        require_creator(policy)
                     canonical = transport_manager.canonical_database
                     with canonical.read_snapshot() as db:
                         heads = storage_heads(canonical, binding.creator_account_id, creator=creator, connection=db)
                         if "text_analysis.heads" in binding.capabilities:
                             heads["text_analysis"] = read_text_analysis(db)
-                    return heads
-
-                if unchanged(lambda: sample(known["vault"] is not None), known):
-                    return known
-                admission = matched_policy()
-                if admission is None or websocket.headers.get("sec-fetch-site") not in (None, "same-origin"):
-                    return None
-                try:
-                    require_activated_runtime()
-                    policy = get_authenticated_runtime_policy(admission)
-                    creator = policy.identity.role == "creator"
-                    if creator:
-                        require_creator(policy)
-                    heads = sample(creator)
+                    if heads == known:
+                        return known
                     return heads if current() else None
-                except (HTTPException, sqlite3.Error):
+                except (HTTPException, StoreUnavailable, SQLiteConfigurationError, sqlite3.Error):
                     return None
 
             if "storage.heads" in binding.capabilities:

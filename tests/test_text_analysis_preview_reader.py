@@ -216,8 +216,9 @@ async def test_a_page_hears_of_a_saved_preview_and_of_its_end(tmp_path, monkeypa
     from types import SimpleNamespace
     from app.api import activation
     from app.api.endpoints import transport_ws
-    from app.api.security import bridge_binding
+    from app.api.security import bridge_binding, webauthn_session_token
     from app.core.config import settings
+    from app.persistence import auth
     from app.persistence.database import LocalSQLite
     from app.persistence.text_analysis_heads import text_analysis_head
     from app.transport.manager import InMemoryTransportManager
@@ -233,14 +234,15 @@ async def test_a_page_hears_of_a_saved_preview_and_of_its_end(tmp_path, monkeypa
     manager = SimpleNamespace(canonical_database=x.repository.database, send_bridge=send,
                               system_state_payload=lambda _: {}, bridges={})
     monkeypatch.setattr(transport_ws, 'transport_manager', manager)
-    monkeypatch.setattr(transport_ws, 'connection_runtime_policy', lambda _: x.http_policy())
     monkeypatch.setattr(transport_ws, 'utc_now', lambda: x.f.clock.now)
     monkeypatch.setattr(activation, 'require_activated_runtime', lambda: None)
     monkeypatch.setattr(settings, 'auth_database_path', x.auth.database.path)
+    monkeypatch.setitem(auth._session_stores, x.auth.database.path, x.auth)
 
     async def connect():
         identity = x.http_policy().identity
-        socket = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+        cookies = {settings.bridge_session_cookie_name: webauthn_session_token(identity, x.identity.session.session_value)}
+        socket = SimpleNamespace(state=SimpleNamespace(), cookies=cookies, headers={}, scope={}, url=SimpleNamespace(path="/ws/bridge"))
         page = SimpleNamespace(websocket=socket, marker=bridge_binding(identity), creator_account_id=ACCOUNT,
             principal_id=identity.principal_id, connection_id='page', model=None, report=None, listed=0,
             capabilities=['analytics.heads', 'storage.heads', 'text_analysis.heads'])
@@ -289,6 +291,9 @@ async def test_a_page_hears_of_a_saved_preview_and_of_its_end(tmp_path, monkeypa
         await connect()
         markers.append(await told())
         assert len(set(markers)) == 4
+        watching = pages.pop()
+        watching.cancel()
+        await asyncio.gather(watching, return_exceptions=True)
         # A repeat reads only the message store until the access store changes.
         read, open_store, opened = manager.bridges['page'].websocket.state.storage_reader, LocalSQLite.connect, []
         known = await asyncio.to_thread(read)
@@ -296,6 +301,20 @@ async def test_a_page_hears_of_a_saved_preview_and_of_its_end(tmp_path, monkeypa
             opened.append(store.store_name), open_store(store, **options))[1])
         assert await asyncio.to_thread(read, known) == known
         assert opened == ['canonical']
+        # An unrelated commit invalidates the held policy once, even though the settings haven't changed.
+        x.auth.revoke(RevocationKey(RevocationScopeType.AGENT_PAIRING, 'other-pairing'))
+        opened.clear()
+        current = await asyncio.to_thread(read, known)
+        assert current["history"] == known["history"] and current["vault"] == known["vault"]
+        assert opened == ['auth', 'canonical', 'auth']
+        opened.clear()
+        assert await asyncio.to_thread(read, current) == current
+        assert opened == ['canonical']
+        # A session change can arrive while the storage marker itself stays unchanged.
+        x.auth.revoke(RevocationKey(RevocationScopeType.BRIDGE_SESSION, x.identity.session.session_id))
+        opened.clear()
+        assert await asyncio.to_thread(read, current) is None
+        assert opened == ['auth']
     finally:
         for page in pages:
             page.cancel()
