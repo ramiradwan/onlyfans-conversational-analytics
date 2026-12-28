@@ -2,7 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { expect, test } from '@playwright/test';
 
 import { assertJournalOrder, check, dropNextReply, fixture, prepareProfile, processingCommand, readJson, ready, sameMeaning,
-  stats, withTextAnalysis, observeSavedRead } from '../lib/text-analysis-browser.mjs';
+  stats, withTextAnalysis, observeSavedRead, openMessageCard } from '../lib/text-analysis-browser.mjs';
 
 test('first saved finding is visible after explicit processing enablement', async ({}, testInfo) => {
   await withTextAnalysis('joint', async (x) => {
@@ -146,45 +146,38 @@ test('processing commands preserve durable enrollment and canonical findings', a
       return value;
     };
     const openSource = async (item, button, baseline) => {
-      const { value: source, body } = await readFromUi('/api/v1/insights/questions/evidence', () => button.click());
-      check(sameMeaning(body, item.reference) && sameMeaning(source.reference, item.reference), 'source_reference');
-      const message = fixture.messages.find((entry) => entry.message_id === source.location.message_id);
-      check(Boolean(message) && source.location.conversation_id === fixture.messages[0].conversation_id
-        && source.text === message.text && source.direction === message.direction, 'source_identity');
-      const dialog = x.page.getByRole('dialog', { name: 'Saved message', exact: true });
-      await expect(dialog.locator('blockquote')).toHaveText(message.text);
+      const { value: context, body: request } = await readFromUi('/api/v1/insights/questions/evidence/context', () => button.click());
+      check(sameMeaning(request, { reference: item.reference, request_version: 'analytics-findings-request.v1',
+        expected_publication_id: baseline.publication.publication_id, before: 5, after: 5, include_reply: true })
+        && context.schema_version === 'analytics-evidence-context.v3'
+        && sameMeaning(context.reference, item.reference) && context.items.length === 2
+        && context.items.every(entry => entry.reference.report_publication === baseline.publication.publication_id)
+        && !context.has_earlier_stored_items && !context.has_later_stored_items, 'context_binding');
+      const source = context.items[context.anchor_index];
+      const { dialog, message, text } = await openMessageCard(x.page, item.reference);
+      check(context.location.message_id === message.message_id && context.location.conversation_id === message.conversation_id
+        && source.text === message.text && source.direction === message.direction && sameMeaning(source.reference, item.reference), 'source_identity');
       if (item.reference.span) {
         const points = Array.from(message.text), { start, end } = item.reference.span;
         check(start === 7 && end === 11, 'second_occurrence');
-        await expect(dialog.locator('mark')).toHaveText(points.slice(start, end).join(''));
-        const surrounding = await dialog.locator('mark').evaluate((mark) => ({ before: mark.previousSibling?.textContent ?? '', after: mark.nextSibling?.textContent ?? '' }));
+        await expect(text.locator('mark')).toHaveText(points.slice(start, end).join(''));
+        const surrounding = await text.locator('mark').evaluate((mark) => ({ before: mark.previousSibling?.textContent ?? '', after: mark.nextSibling?.textContent ?? '' }));
         check(surrounding.before === points.slice(0, start).join('') && surrounding.after === points.slice(end).join(''), 'exact_unicode_highlight');
         check(source.browser_span.start === points.slice(0, start).join('').length
           && source.browser_span.end === points.slice(0, end).join('').length, 'browser_offsets');
       } else {
         check(source.browser_span === null, 'topic_whole_message');
-        await expect(dialog.locator('mark')).toHaveCount(0);
+        await expect(text.locator('mark')).toHaveCount(0);
       }
-      const { value: context, body: request } = await readFromUi('/api/v1/insights/questions/evidence/context',
-        () => dialog.getByRole('button', { name: 'Show surrounding messages', exact: true }).click());
-      check(sameMeaning(request, { reference: item.reference, request_version: 'analytics-findings-request.v1',
-        expected_publication_id: baseline.publication.publication_id, before: 5, after: 5, include_reply: true })
-        && context.schema_version === 'analytics-evidence-context.v2'
-        && sameMeaning(context.reference, source.reference) && context.items.length === 2
-        && context.items.every(entry => entry.reference.report_publication === baseline.publication.publication_id)
-        && !context.has_earlier_stored_items && !context.has_later_stored_items, 'context_binding');
-      const anchor = context.items[context.anchor_index];
-      check(sameMeaning(anchor.reference, source.reference) && anchor.text === source.text
-        && sameMeaning(anchor.browser_span, source.browser_span)
-        && context.items.every((entry) => entry.reference.account_ref === source.reference.account_ref
+      check(context.items.every((entry) => entry.reference.account_ref === source.reference.account_ref
           && entry.reference.conversation_ref === source.reference.conversation_ref)
         && sameMeaning(context.items.map((entry) => entry.text), [...fixture.messages].reverse().map((entry) => entry.text))
         && context.items.every((entry, index) => index === context.anchor_index || entry.browser_span === null && entry.reference.span == null)
         && context.items[0].reference.message_ref !== context.items[1].reference.message_ref, 'context_inventory');
-      const contextView = dialog.getByLabel('Surrounding saved messages', { exact: true });
+      const contextView = dialog.getByRole('region', { name: 'Messages', exact: true });
       await expect(contextView).toBeVisible();
       for (const entry of fixture.messages) await expect(contextView.getByText(entry.text, { exact: true })).toBeVisible();
-      await expect(contextView.getByText(/^This quote · /)).toHaveCount(1);
+      await expect(contextView.locator('[aria-current=true]')).toHaveCount(1);
       await expect(contextView.locator('mark')).toHaveCount(item.reference.span ? 1 : 0);
       await dialog.getByRole('button', { name: 'Close', exact: true }).click(); await expect(dialog).toHaveCount(0);
       await unchanged();

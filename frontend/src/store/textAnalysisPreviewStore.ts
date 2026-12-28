@@ -2,10 +2,10 @@ import { createStore } from 'zustand';
 
 import { textAnalysisScopeKey, textAnalysisScopeReady, type TextAnalysisContext, type TextAnalysisRole } from './textAnalysisExecutionStore';
 import { literalKey, subjectKey } from '../analytics/literalsContract';
-import { expectedAccountRef, evidenceKey, parseSourceEvidence, type QuestionEvidence, type SourceEvidence } from '../analytics/questionContract';
+import { expectedAccountRef, evidenceKey, parseEvidenceContext, type QuestionEvidence, type EvidenceContext } from '../analytics/questionContract';
 import { parsePreviewOutcome, textAnalysisCanonicalJson, type ClientIntentCursor, type PreviewOutcome, type SavedPreview } from '../analytics/textAnalysisContract';
 import { followAnalysis } from '../services/localAnalysis';
-import { quoteFailure, QuoteTimeoutError } from '../services/questionApi';
+import { missingMessage, quoteFailure, QuoteTimeoutError } from '../services/questionApi';
 import { onResultsRemoved } from '../services/startupReadiness';
 import { textAnalysisApi, TextAnalysisApiError } from '../services/textAnalysisApi';
 import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLifetime, type TextAnalysisObservation } from '../services/textAnalysisClient';
@@ -23,7 +23,7 @@ export interface TextAnalysisPreviewState {
   nextIntent: ClientIntentCursor | null;
   recoveryOverflow: boolean;
   recoveryConflict: boolean;
-  source: SourceEvidence | null;
+  source: EvidenceContext | null;
   sourceLoading: boolean;
   sourceError: string | null; retrySource?: () => void;
 }
@@ -235,7 +235,8 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
     if (!enabled || store.getState().busy || !output?.output.summaries.some((item) => item.evidence.some((entry) => evidenceKey(entry.reference) === evidenceKey(reference)))) return;
     const lifetime = begin(); store.setState({ source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
     try {
-      const source = parseSourceEvidence(await client.api.evidence(output.output.contribution_id, reference, lifetime.signal), reference);
+      const context = parseEvidenceContext(await client.api.evidence(output.output.contribution_id, reference, lifetime.signal), reference);
+      const source = context.items[context.anchor_index];
       if (output.schema_version === 'text-analysis-preview-saved.v2') {
         const span = source.browser_span;
         const exact = span && literalKey(source.text.slice(span.start, span.end));
@@ -245,12 +246,13 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
           throw new Error('The saved occurrence changed.');
         }
       }
-      if (lifetime.active()) store.setState({ source, sourceLoading: false });
+      if (lifetime.active()) store.setState({ source: context, sourceLoading: false });
     } catch (error) {
       if (!lifetime.active()) return;
-      const timedOut = error instanceof QuoteTimeoutError;
-      store.setState({ saved: timedOut ? output : null, source: null, sourceLoading: false,
-        ...quoteFailure(error, retried ? undefined : () => { if (lifetime.active()) void openSource(reference, true); }) });
+      const retry = retried ? undefined : () => { if (lifetime.active()) void openSource(reference, true); };
+      const unavailable = error instanceof TextAnalysisApiError && (error.status === 404 || error.status === 409);
+      store.setState({ saved: error instanceof QuoteTimeoutError ? output : null, source: null, sourceLoading: false,
+        ...(unavailable ? missingMessage : quoteFailure(error, retry)) });
     } finally { if (lifetime.active()) void watcher?.drain(); }
   }
   function closeSource() {

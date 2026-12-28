@@ -170,7 +170,8 @@ def test_report_reads_use_one_publication_boundary() -> None:
     for module, methods in {
         "nlp_read_projection": {"read": "read_page"},
         "recurring_mentions": {"read": "read_page", "read_conversation_subjects": "read_report"},
-        "nlp_report_read": {"read_page": "read_report", "resolve_report": "read_report"},
+        "nlp_report_read": {"read_page": "read_report"},
+        "evidence_context": {"read_context": "read_report"},
     }.items():
         tree = ast.parse((analytics / f"{module}.py").read_text(encoding="utf-8"))
         functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}

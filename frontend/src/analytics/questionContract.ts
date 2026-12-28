@@ -76,15 +76,10 @@ const reasons: Record<QuestionId, QuestionRow['reason']> = {
   'pricing_discussions.v1': 'pricing_discussion',
   'participant_activity_decline.v1': 'participant_activity_decline',
 };
-export const evidenceResponse = z.object({
-  reference: evidenceReference,
-  location: z.object({ conversation_id: z.string().min(1).max(512),
-    message_id: z.string().min(1).max(512) }).strict(),
-  text: z.string().max(131072), direction: z.enum(['inbound', 'outbound']),
-  checked_at: instant, browser_span: span.nullable(),
-  stored_version_kept: z.boolean().optional(),
+const contextItem = z.object({
+  reference: evidenceReference, text: z.string().max(131072), direction: z.enum(['inbound', 'outbound']),
+  browser_span: span.nullable(), stored_version_kept: z.boolean().optional(),
 }).strict();
-export type SourceEvidence = z.infer<typeof evidenceResponse>;
 export const questionCatalog = z.object({ questions: z.array(z.object({
   question: questionId, enabled: z.boolean(), limitations: z.array(z.string().max(512)).max(8).optional(),
   reason: z.string().max(128).optional(),
@@ -154,16 +149,12 @@ export function parseQuestionResult(value: unknown, request: QuestionPlan): Ques
   return result;
 }
 
-export function parseSourceEvidence(value: unknown, reference: QuestionEvidence): SourceEvidence {
-  const parsed = evidenceResponse.safeParse(value);
-  if (!parsed.success || evidenceKey(parsed.data.reference) !== evidenceKey(reference)) throw new QuestionContractError();
-  const result = parsed.data;
+function checkSpan({ reference, text, browser_span }: z.infer<typeof contextItem>) {
   if (reference.span) {
-    const points = Array.from(result.text);
-    if (reference.span.end > points.length || result.browser_span?.start !== points.slice(0, reference.span.start).join('').length
-      || result.browser_span?.end !== points.slice(0, reference.span.end).join('').length) throw new QuestionContractError();
-  } else if (result.browser_span !== null) throw new QuestionContractError();
-  return result;
+    const points = Array.from(text);
+    if (reference.span.end > points.length || browser_span?.start !== points.slice(0, reference.span.start).join('').length
+      || browser_span?.end !== points.slice(0, reference.span.end).join('').length) throw new QuestionContractError();
+  } else if (browser_span !== null) throw new QuestionContractError();
 }
 
 /** Compare a response with the active account; this does not grant read authority. */
@@ -185,36 +176,39 @@ export async function expectedAccountRef(accountId: string): Promise<string> {
 }
 
 
-export const evidenceContextRequest = z.object({
-  reference: reportEvidence, request_version: z.literal('analytics-findings-request.v1'),
-  expected_publication_id: publicationId,
-  before: count.max(5).default(5), after: count.max(5).default(5),
-  include_reply: z.boolean().optional(),
-}).strict().refine(r => r.reference.report_publication === r.expected_publication_id);
-export type EvidenceContextRequest = z.infer<typeof evidenceContextRequest>;
-const contextItem = evidenceResponse.omit({ location: true, checked_at: true }).extend({ reference: reportEvidence });
+function publication(reference: QuestionEvidence) {
+  return 'report_publication' in reference ? reference.report_publication : undefined;
+}
+
+export function evidenceContextRequest(input: QuestionEvidence, surrounding = true) {
+  const reference = evidenceReference.parse(input);
+  return { reference, request_version: 'analytics-findings-request.v1',
+    expected_publication_id: publication(reference),
+    before: surrounding ? 5 : 0, after: surrounding ? 5 : 0, include_reply: surrounding };
+}
+
 const evidenceContextResponse = z.object({
-  schema_version: z.literal('analytics-evidence-context.v2'), reference: reportEvidence, checked_at: instant,
+  schema_version: z.literal('analytics-evidence-context.v3'), reference: evidenceReference, checked_at: instant,
+  conversation_title: z.string().min(1),
+  location: z.object({ conversation_id: z.string().min(1).max(512), message_id: z.string().min(1).max(512) }).strict(),
   anchor_index: count.max(10), items: z.array(contextItem).min(1).max(11),
   reply_to: z.union([count.max(10), contextItem]).nullish(),
   has_earlier_stored_items: z.boolean(), has_later_stored_items: z.boolean(),
 }).strict();
 export type EvidenceContext = z.infer<typeof evidenceContextResponse>;
-export function parseEvidenceContext(value: unknown, request: EvidenceContextRequest, source: SourceEvidence): EvidenceContext {
-  const checked = evidenceContextRequest.safeParse(request);
+export function parseEvidenceContext(value: unknown, reference: QuestionEvidence, surrounding = true): EvidenceContext {
   const parsed = evidenceContextResponse.safeParse(value);
-  if (!checked.success || !parsed.success) throw new QuestionContractError();
+  if (!parsed.success) throw new QuestionContractError();
   const r = parsed.data;
   const anchor = r.items[r.anchor_index];
-  if (evidenceKey(r.reference) !== evidenceKey(request.reference)
-    || evidenceKey(source.reference) !== evidenceKey(request.reference)
-    || r.reference.report_publication !== request.expected_publication_id
-    || !anchor || r.anchor_index > request.before || r.items.length - r.anchor_index - 1 > request.after
+  const limit = surrounding ? 5 : 0;
+  if (evidenceKey(r.reference) !== evidenceKey(reference)
+    || !anchor || r.anchor_index > limit || r.items.length - r.anchor_index - 1 > limit
     || new Set(r.items.map((item) => item.reference.message_ref)).size !== r.items.length
-    || evidenceKey(anchor.reference) !== evidenceKey(source.reference) || anchor.text !== source.text
-    || anchor.direction !== source.direction || JSON.stringify(anchor.browser_span) !== JSON.stringify(source.browser_span)) throw new QuestionContractError();
+    || evidenceKey(anchor.reference) !== evidenceKey(reference)) throw new QuestionContractError();
+  checkSpan(anchor);
   const reply = r.reply_to;
-  if (reply != null && !request.include_reply) throw new QuestionContractError();
+  if (reply != null && !surrounding) throw new QuestionContractError();
   if (typeof reply === 'number' && (reply === r.anchor_index || !r.items[reply])) throw new QuestionContractError();
   const extra = reply != null && typeof reply === 'object' ? reply : null;
   if (extra && r.items.some(item => item.reference.message_ref === extra.reference.message_ref)) throw new QuestionContractError();
@@ -222,13 +216,12 @@ export function parseEvidenceContext(value: unknown, request: EvidenceContextReq
   const visible = extra ? [...r.items, extra] : r.items;
   for (const [index, item] of visible.entries()) {
     const at = Date.parse(item.reference.sent_at);
-    if (item.reference.report_publication !== request.expected_publication_id
-      || item.reference.account_ref !== request.reference.account_ref
-      || item.reference.conversation_ref !== request.reference.conversation_ref
-      || item.reference.source_revision !== request.reference.source_revision || (index < r.items.length && at < previous)
+    if (publication(item.reference) !== publication(reference)
+      || item.reference.account_ref !== reference.account_ref
+      || item.reference.conversation_ref !== reference.conversation_ref
+      || item.reference.source_revision !== reference.source_revision || (index < r.items.length && at < previous)
       || (index !== r.anchor_index && (item.reference.span != null || item.browser_span !== null))) throw new QuestionContractError();
     previous = at;
-    parseSourceEvidence({ ...item, location: source.location, checked_at: r.checked_at }, item.reference);
   }
   return r;
 }

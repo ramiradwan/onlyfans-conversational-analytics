@@ -99,6 +99,7 @@
     "next_cursor": null
   },
   "source": {
+    "schema_version": "analytics-evidence-context.v3",
     "reference": {
       "account_ref": "a1:57ec15090ce0fafb3a01ffb861ae2d0cf44a16fa652b3d78d2019dab88293e35",
       "conversation_ref": "c1:3c44b79e26c6fc85a0fdad7cb185b7974841efc9744e623a0ad6184c0060e483",
@@ -112,9 +113,26 @@
       "conversation_id": "synthetic-chat-a",
       "message_id": "synthetic-m1"
     },
-    "text": "A\ud83d\udc4b price \u20ac20",
-    "direction": "inbound",
+    "conversation_title": "Fan synthetic-participant",
     "checked_at": "2026-12-29T09:31:16Z",
-    "browser_span": null
+    "anchor_index": 0,
+    "items": [
+      {
+        "reference": {
+          "account_ref": "a1:57ec15090ce0fafb3a01ffb861ae2d0cf44a16fa652b3d78d2019dab88293e35",
+          "conversation_ref": "c1:3c44b79e26c6fc85a0fdad7cb185b7974841efc9744e623a0ad6184c0060e483",
+          "message_ref": "m1:a3f65af75a8d14bcd20d4f049720bfe805794a205452855dcab0066d420a0ba1",
+          "source_revision": 8,
+          "source_version_digest": "sha256:56ffc66da8facaef9dc268bb31ff1edd57fd607af4acd2848bc2f3e240a40183",
+          "sent_at": "2026-12-28T08:31:16Z",
+          "span": null
+        },
+        "text": "A👋 price €20",
+        "direction": "inbound",
+        "browser_span": null
+      }
+    ],
+    "has_earlier_stored_items": false,
+    "has_later_stored_items": false
   }
 }

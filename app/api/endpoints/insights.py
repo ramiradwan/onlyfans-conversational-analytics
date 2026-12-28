@@ -8,8 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
-from app.analytics.evidence_contracts import EvidenceContextRequest, ResolvedEvidence, ResolvedEvidenceContext
-from app.analytics.query_contracts import QuestionEvidence, QuestionPlan, QuestionResult
+from app.analytics.evidence_contracts import EvidenceContextRequest, ResolvedEvidenceContext
+from app.analytics.query_contracts import QuestionPlan, QuestionResult
 from app.api.security import verify_csrf_token, verify_same_origin
 
 
@@ -36,7 +36,7 @@ from app.models.insights import (
 )
 from app.services import insights_service
 from app.models.nlp_literals import LITERAL_OFFSET_CEILING, LiteralFindingsRequest, LiteralFindingsResponse
-from app.models.question_evidence import ReportEvidenceReference, SourceId
+from app.models.question_evidence import SourceId
 from app.models.recurring_mentions import (
     ConversationSubjectsReport, ConversationSubjectsRequest, RecurringMentionsReport, RecurringMentionsRequest,
 )
@@ -462,24 +462,6 @@ async def answer_question(request: Request, response: Response,
         return await insights_service.answer_question(policy, await _question_body(request))
     except (AnalyticsError, HTTPException) as error:
         raise _question_failure(error) from None
-
-
-async def resolve_evidence(request: Request, response: Response,
-                           policy: RuntimePolicy = Depends(get_scoped_analytics_session, scope="function")):
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        verify_same_origin(request)
-        verify_csrf_token(policy, request.headers.get("x-csrf-token"))
-        _question_parameters(request)
-        return await insights_service.resolve_question_evidence(policy, await _question_body(request))
-    except (AnalyticsError, HTTPException) as error:
-        raise _question_failure(error) from None
-
-
-router.add_api_route("/questions/evidence", resolve_evidence, methods=["POST"], response_model=ResolvedEvidence,
-                     operation_id="resolveAnalyticsEvidence", responses=PROTECTED_ERROR_RESPONSES,
-                     openapi_extra=_question_schema(QuestionEvidence | ReportEvidenceReference),
-                     route_class_override=_ProtectedFindingsReadRoute)
 
 
 async def resolve_evidence_context(request: Request, response: Response,

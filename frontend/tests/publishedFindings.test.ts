@@ -13,7 +13,7 @@ import jointEvidence from '../../shared/analytics/findings-evidence-joint.v5.jso
 import jointPublished from '../../shared/analytics/findings-response-joint.v5.json';
 import { publication } from '../src/analytics/findingsPublication';
 import { parseFindings, type FindingsRequest } from '../src/analytics/findingsContract';
-import { expectedAccountRef, parseSourceEvidence } from '../src/analytics/questionContract';
+import { expectedAccountRef, parseEvidenceContext } from '../src/analytics/questionContract';
 
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 afterEach(() => vi.unstubAllGlobals());
@@ -42,7 +42,8 @@ describe('published findings response fixtures', () => {
     expect(comparisonResult.comparison.tasks.map((task) => task.task)).toEqual(tasks);
     const reference = result.evidence_page.items.find((item) => item.task === 'concept_mentions'
       && item.reference.message_ref === source.resolved_evidence.reference.message_ref && item.reference.span?.start === 7)!.reference;
-    const resolved = parseSourceEvidence(source.resolved_evidence, reference);
+    const card = parseEvidenceContext(source.resolved_evidence, reference);
+    const resolved = card.items[card.anchor_index];
     expect(resolved.reference.span).toEqual({ start: 7, end: 11 });
     expect(resolved.browser_span).toEqual({ start: 8, end: 12 });
     expect(resolved.text.slice(resolved.browser_span!.start, resolved.browser_span!.end)).toBe('echo');
@@ -66,7 +67,8 @@ describe('published findings response fixtures', () => {
     const result = parseFindings(published, requestFor(published));
     const reference = result.evidence_page.items.find((item) => item.task === 'concept_mentions'
       && item.reference.message_ref === evidence.resolved_evidence.reference.message_ref && item.reference.span?.start === 7)!.reference;
-    const source = parseSourceEvidence(evidence.resolved_evidence, reference);
+    const card = parseEvidenceContext(evidence.resolved_evidence, reference);
+    const source = card.items[card.anchor_index];
     expect(source.reference.span).toEqual({ start: 7, end: 11 });
     expect(source.browser_span).toEqual({ start: 8, end: 12 });
     expect(source.text.slice(source.browser_span!.start, source.browser_span!.end)).toBe('echo');

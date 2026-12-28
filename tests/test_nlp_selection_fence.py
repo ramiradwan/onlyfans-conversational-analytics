@@ -13,6 +13,7 @@ from app.models.text_analysis_enrollment import CurrentEnrollment
 from app.nlp.profiles import read_profile
 from app.persistence.findings_selection import remove_in, select_in
 from app.persistence.nlp_dependencies import DependencyPersistence
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import ACCOUNT
 from tests.test_nlp_read_projection import ready  # noqa: F401
 
@@ -56,7 +57,7 @@ def test_selection_commit_during_read_rejects_the_answer(ready, monkeypatch, eve
     monkeypatch.setattr(read, '_report_state', interrupt)
     if evidence:
         with pytest.raises(EvidenceUnavailable):
-            ready.resources.resolve(ready.policy, reference)
+            read_card(ready.resources, ready.policy, reference)
     else:
         with pytest.raises(ProjectionUnavailable):
             ready.resources.findings(ready.policy, ready.request)
@@ -64,7 +65,7 @@ def test_selection_commit_during_read_rejects_the_answer(ready, monkeypatch, eve
     with pytest.raises(ProjectionUnavailable):
         ready.resources.findings(ready.policy, ready.request)
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(ready.policy, reference)
+        read_card(ready.resources, ready.policy, reference)
 
 
 def test_same_profile_reselection_never_rebinds_an_old_reference(ready):
@@ -82,9 +83,9 @@ def test_same_profile_reselection_never_rebinds_an_old_reference(ready):
     assert after.tasks == original.tasks and after.publication != original.publication
     new = after.evidence_page.items[0].reference
     assert old.message_ref == new.message_ref
-    assert ready.resources.resolve(ready.policy, new).reference == new
+    assert read_card(ready.resources, ready.policy, new).reference == new
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(ready.policy, old)
+        read_card(ready.resources, ready.policy, old)
     with pytest.raises(ProjectionUnavailable):
         ready.resources.findings(ready.policy, ready.request)
 
@@ -100,7 +101,7 @@ def test_pause_keeps_the_eligible_cut_but_never_admits_more_work(ready):
     assert (before.processing_mode, after.processing_mode) == ('enabled', 'paused')
     assert before.tasks == after.tasks and before.publication == after.publication
     assert not x.runner.process_batch(ACCOUNT, maximum=1)
-    assert x.resources.resolve(x.read_policy, before.evidence_page.items[0].reference)
+    assert read_card(x.resources, x.read_policy, before.evidence_page.items[0].reference)
 
 
 def enrollment(**changes):
@@ -215,7 +216,7 @@ async def test_selection_after_account_erasure_never_reuses_the_erased_epoch(rea
     assert state['selection_epoch'] == erased + 1
     assert state['mode'] == 'enabled' and read_profile(state['profile_json']) == ready.profile
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(ready.policy, bound)
+        read_card(ready.resources, ready.policy, bound)
 
 
 def test_unreadable_queue_profile_cannot_change_report_authority(ready):

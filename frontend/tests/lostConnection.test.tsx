@@ -7,7 +7,7 @@ import type { FindingsCategoryFilter, FindingsDirection } from '../src/analytics
 import { App, returnPath } from '../src/App';
 import { bridgeTransportStore } from '../src/store/transportStore';
 import { useUserStore } from '../src/store/userStore';
-import { findingsAccount as account, findingsRequest, groupedFindingsResponse, identity } from '../src/story-only/findingsFixtures';
+import { findingsAccount as account, findingsRequest, groupedFindingsResponse, identity, findingsSource } from '../src/story-only/findingsFixtures';
 import { literalsRequest, literalsResponse } from '../src/story-only/literalsFixtures';
 import { analyticsUpdateFixture } from './analyticsFixture';
 import { programFixture } from './programFixture';
@@ -72,10 +72,11 @@ const answers: Record<string, (url: URL, init?: RequestInit) => object | Promise
     reply.question.cutoff = reply.question.plan.cutoff = reply.checked_at = plan.cutoff;
     return reply;
   },
-  '/api/v1/insights/questions/evidence': (_url, init) => {
-    const ref = JSON.parse(String(init?.body));
-    return { reference: ref, text: 'Ping me later', direction: 'inbound',
-      checked_at: '2026-09-19T12:00:00Z', location: { conversation_id: 'chat-1', message_id: 'fixture' }, browser_span: ref.span };
+  '/api/v1/insights/questions/evidence/context': (_url, init) => {
+    const { reference } = JSON.parse(String(init?.body));
+    if (reference.span?.start) return findingsSource(reference);
+    return { ...findingsSource(reference, { text: 'Ping me later', browser_span: reference.span }),
+      location: { conversation_id: 'chat-1', message_id: 'fixture' } };
   },
   '/api/v1/nlp/client-intents': () => ({ items: [], next_after: null }),
   '/api/v1/nlp/execution/view': () => ({ ...enrollment, current: { ...enrollment.current, creator_account_id: account } }),
@@ -427,7 +428,7 @@ it.each<[string, string, RegExp, Step[], string[], (() => void)?]>([
   ['a source', analytics, /Support/, [...ask, ['View source 1 for conversation 1', /Ping me later/]], ['Close']],
   ['Topics', analytics, /Support/, [...topics, [/^Example topic/, /Messages about/i]],
     ['Topics', 'How this is counted', 'See all topics', 'Report details']],
-  ['a quote', analytics, /Support/, [...topics, [/^Quote 1/, /Close/]], ['Close']],
+  ['a quote', analytics, /Support/, [...topics, [/^Quote 1/, /Open chat/]], ['Close']],
   ['a full report', analytics, /Support/, [[recurring, /processing options|Show details/]],
     [recurring, 'Show details', 'Full report processing options']],
   ['a saved report', analytics, /Support/, [[recurring, /Open saved report/], ['Open saved report', /item/], ['Show quotes for item', /Open quote 1/]],

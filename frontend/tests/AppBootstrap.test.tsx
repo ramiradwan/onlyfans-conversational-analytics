@@ -327,6 +327,12 @@ describe('signed Bridge role bootstrap', () => {
 it('restores only a validated conversation on both returns', async () => {
   const { returnPath } = await import('../src/App');
   expect(returnPath(new URL('https://example.test/inbox?conversation=chat-7&extra=no'))).toBe('/inbox?conversation=chat-7');
+  expect(returnPath(new URL('https://example.test/inbox?conversation=chat-7&extra=no&message=m%262'))).toBe('/inbox?conversation=chat-7&message=m%262');
+  for (const message of ['%0A', 'a%C2%85b', '%20', 'a&message=b', 'x'.repeat(257)]) {
+    expect(returnPath(new URL('https://example.test/inbox?conversation=chat-7&message=' + message))).toBe('/inbox?conversation=chat-7');
+  }
+  expect(returnPath(new URL('https://example.test/inbox?message=m1'))).toBe('/inbox');
+  expect(returnPath(new URL('https://example.test/analytics?conversation=c&message=m'))).toBe('/analytics?conversation=c');
   expect(returnPath(new URL('https://example.test/inbox?conversation=%0A'))).toBe('/inbox');
   expect(returnPath(new URL('https://example.test/inbox?conversation=a%C2%85b'))).toBe('/inbox');
   expect(returnPath(new URL('https://example.test/inbox?conversation=a&conversation=b'))).toBe('/inbox');

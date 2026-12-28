@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { LiteralsClient } from '../src/analytics/literalsClient';
 import { parseLiterals, type LiteralFindings } from '../src/analytics/literalsContract';
-import type { SourceEvidence } from '../src/analytics/questionContract';
+import type { EvidenceContext } from '../src/analytics/questionContract';
 import { QuestionApiError } from '../src/services/questionApi';
 import { createLiteralsStore, type LiteralsStore } from '../src/store/literalsStore';
 import { findingsBaselineFixture as baseline, findingsSource } from '../src/story-only/findingsFixtures';
@@ -14,43 +14,20 @@ let store: LiteralsStore;
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 afterEach(() => { store?.actions.dispose(); vi.unstubAllGlobals(); });
 function setup(overrides: Partial<LiteralsClient> = {}) {
-  const api: LiteralsClient = { context: vi.fn(async () => { throw new Error('Unavailable'); }), read: vi.fn(async (r) => parseLiterals(literalsResponse(r), r)), evidence: vi.fn(async (r) => findingsSource(r)), ...overrides };
+  const api: LiteralsClient = { read: vi.fn(async (r) => parseLiterals(literalsResponse(r), r)), evidence: vi.fn(async (r) => findingsSource(r)), ...overrides };
   store = createLiteralsStore(api); store.actions.setContext(baseline, context(), 'all'); return api;
 }
 const ready = () => vi.waitFor(() => expect(store.getState().status).toBe('ready'));
 describe('literal findings store', () => {
-  it('keeps raw context separate and clears it when the active category changes', async () => {
-    setup({ context: vi.fn(async (request, source) => ({ schema_version: 'analytics-evidence-context.v2',
-      reference: request.reference,
-      checked_at: source.checked_at, anchor_index: 0,
-      items: [{ reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
-      has_earlier_stored_items: false, has_later_stored_items: true })) }); await store.actions.load();
-    const result = store.getState().result!;
-    await store.actions.openSource(result.evidence_page.items[0].reference);
-    await store.actions.showContext();
-    expect(store.getState().sourceContext?.items).toHaveLength(1);
-    expect(store.getState().result).toBe(result);
-    store.actions.setContext(baseline, context(), 'all', null, { task: 'message_topics', category_id: 'synthetic-topic' });
-    expect(store.getState().sourceContext).toBeNull();
-    expect(store.getState().source).toBeNull();
-  });
-
-  it('binds surrounding messages to the verified source and rejects late context after closing', async () => {
-    let resolve!: (value: Awaited<ReturnType<LiteralsClient['context']>>) => void;
-    const api = setup({ context: vi.fn(() => new Promise((done) => { resolve = done; })) }); await store.actions.load();
+  it('rejects a late message card after closing', async () => {
+    const pending = Promise.withResolvers<EvidenceContext>();
+    setup({ evidence: () => pending.promise }); await store.actions.load();
     const reference = store.getState().result!.evidence_page.items[0].reference;
-    await store.actions.openSource(reference);
-    const source = store.getState().source!;
-    expect(source).not.toBeNull();
-    const pending = store.actions.showContext();
-    expect(api.context).toHaveBeenCalledWith(expect.objectContaining({ reference, expected_publication_id: baseline.publication_id }), source, expect.any(AbortSignal));
+    const opening = store.actions.openSource(reference);
     store.actions.closeSource();
-    resolve({ schema_version: 'analytics-evidence-context.v2', reference, checked_at: source.checked_at, anchor_index: 0,
-      items: [{ reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
-      has_earlier_stored_items: false, has_later_stored_items: false });
-    await pending;
-    expect(store.getState().sourceContext).toBeNull();
-    expect(store.getState().contextLoading).toBe(false);
+    pending.resolve(findingsSource(reference));
+    await opening;
+    expect(store.getState().source).toBeNull();
   });
 
   it('is lazy, pins pagination/selection and retains ranked rows when selecting sources', async () => {
@@ -67,7 +44,7 @@ describe('literal findings store', () => {
     let resolve!: (v: LiteralFindings) => void;
     const read = vi.fn<LiteralsClient['read']>().mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
       .mockImplementation(async (r) => parseLiterals(literalsResponse(r), r));
-    let resolveSource!: (v: SourceEvidence) => void;
+    let resolveSource!: (v: EvidenceContext) => void;
     const evidence = vi.fn<LiteralsClient['evidence']>(() => new Promise((done) => { resolveSource = done; }));
     setup({ read, evidence }); const first = store.actions.load(); await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
     const signal = read.mock.calls[0][1]!;
@@ -117,29 +94,13 @@ it('distinguishes a quote timeout from a failed verification', async () => {
   setup({ evidence: limitedQuestions.evidence });
   await store.actions.load();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState().sourceError).toBe('Opening this quote took too long. Try again.');
+  expect(store.getState().sourceError).toBe('Opening this message took too long.');
   expect(store.getState().source).toBeNull();
 });
 
-it('retries surrounding messages in place without asking to refresh the results', async () => {
-  const api = setup();
+it('clears a quote whose report is no longer available', async () => {
+  setup({ evidence: async () => { throw new QuestionApiError('stale', 'Expired', true); } });
   await store.actions.load();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  const source = store.getState().source;
-  await store.actions.showContext();
-  expect(store.getState().contextError).toBe('We couldn’t open the surrounding messages. Try again.');
-  expect(store.getState().source).toBe(source);
-  await store.actions.showContext();
-  expect(api.context).toHaveBeenCalledTimes(2);
-  expect(api.read).toHaveBeenCalledTimes(1);
-});
-
-it('removes a quote whose report is no longer available during expansion', async () => {
-  setup({ context: async () => { throw new QuestionApiError('stale', 'Expired', true); } });
-  await store.actions.load();
-  await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState().source).toBeTruthy();
-  await store.actions.showContext();
-  expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.',
-    contextError: null, contextLoading: false });
+  expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.', retrySource: undefined });
 });

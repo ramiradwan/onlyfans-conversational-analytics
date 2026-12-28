@@ -99,8 +99,8 @@ function report({ rows, reading }, publication, params) {
 /** Answers the reads of the card with one state of FAN_CARDS, or with the whole list. A test can change what a message says. */
 export async function prepareFanCard(page, name, change = text => text) {
   const state = name in FAN_CARDS ? name : 'list';
-  let publication;
-  await page.exposeFunction('fanCardPublication', value => { publication = value; });
+  let publication, conversation_title;
+  await page.exposeFunction('fanCardPublication', (value, title) => { publication = value; conversation_title = title; });
   await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
     const csrf = document.createElement('meta');
     Object.assign(csrf, { name: 'csrf-token', content: 'fixture' });
@@ -114,11 +114,14 @@ export async function prepareFanCard(page, name, change = text => text) {
       return FAN_CARDS[state] ? route.fulfill({ json: report(FAN_CARDS[state], publication, url.searchParams) })
         : route.fulfill({ status: 422, json: {} });
     }
-    if (!url.pathname.endsWith('/evidence')) return route.fulfill({ status: 404, json: {} });
-    const reference = route.request().postDataJSON();
+    if (!url.pathname.endsWith('/evidence/context')) return route.fulfill({ status: 404, json: {} });
+    const { reference } = route.request().postDataJSON();
     const { message_id, text, direction } = saved.get(reference.message_ref);
-    return route.fulfill({ json: { reference, location: { conversation_id: CONVERSATION, message_id }, text: change(text), direction,
-      checked_at: '2026-06-30T12:04:00.000Z', browser_span: reference.span } });
+    return route.fulfill({ json: { schema_version: 'analytics-evidence-context.v3', reference,
+      location: { conversation_id: CONVERSATION, message_id }, conversation_title,
+      checked_at: '2026-06-30T12:04:00.000Z', anchor_index: 0,
+      items: [{ reference, text: change(text), direction, browser_span: reference.span }],
+      has_earlier_stored_items: false, has_later_stored_items: false } });
   });
 }
 
@@ -157,7 +160,7 @@ async function openFanCard(page, name) {
     startReadiness(() => {}, 'fixture');
     acceptReadiness({ binding: 'fixture', inbox: 'ready', findings: 'ready', analytics: 'ready' });
     const publication = { ...identity, account_ref: await expectedAccountRef(creatorAccountId) };
-    await window.fanCardPublication(publication);
+    await window.fanCardPublication(publication, fan ?? conversations.find(row => row.conversation_id === conversationId).display_name);
     analyticsStore.setState({ publication, publicationStatus: 'available' });
   }, { conversationId: CONVERSATION, history, fan });
   if (page.viewportSize().width < 900) await page.getByRole('list', { name: 'Conversation list' }).getByRole('button').first().click();

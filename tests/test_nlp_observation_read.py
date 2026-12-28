@@ -10,6 +10,7 @@ from app.analytics.opaque_refs import conversation_ref
 from app.analytics.query_execution import QuestionCancelled
 from app.models.nlp_observations import ObservationLinksRequest, ObservationLinksResponse
 from app.nlp.profiles import AnalysisProfile
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import ACCOUNT, advance
 from tests.test_nlp_read_projection import FixtureAdapter, ready, report_snapshot  # noqa: F401
 from tests.test_nlp_task_subsets import publish, subset  # noqa: F401
@@ -45,7 +46,7 @@ def test_topic_links_keep_population_counts_partial_state_and_no_normalization_a
         assert link.kind == 'message_topic' and link.reference.span is None
         assert link.source.source_ref == link.reference.message_ref
         assert link.provenance.publication_id == result.publication.publication_id
-        assert ready.resources.resolve(ready.policy, link.reference).text.startswith('\U0001f600')
+        assert read_card(ready.resources, ready.policy, link.reference).anchor.text.startswith('\U0001f600')
 
 
 @pytest.mark.parametrize('ready',['categories'],indirect=True)
@@ -84,8 +85,8 @@ def test_literal_links_exact_unicode_spans_counts_and_pinned_pages(ready):
     assert len({(link.reference.message_ref,link.reference.span.start,link.reference.span.end)
                 for link in literal.link_page.items}) == 5
     link = next(link for link in literal.link_page.items if link.reference.span.start == 7)
-    resolved = ready.resources.resolve(ready.policy,link.reference)
-    assert resolved.text[7:11] == 'echo' and (resolved.browser_span.start,resolved.browser_span.end) == (8,12)
+    resolved = read_card(ready.resources, ready.policy,link.reference)
+    assert resolved.anchor.text[7:11] == 'echo' and (resolved.anchor.browser_span.start,resolved.anchor.browser_span.end) == (8,12)
     for change in (dict(subject_id=2**53-1), dict(category_id='concept.disabled')):
         with pytest.raises(InvalidAnalyticsRequest):
             fetch(ready, focus=focus | change, expected_normalization_sha256=first.normalization_sha256)

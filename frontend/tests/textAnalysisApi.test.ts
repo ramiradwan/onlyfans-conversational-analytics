@@ -1,3 +1,4 @@
+import { findingsSource } from '../src/story-only/findingsFixtures';
 import { webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -48,10 +49,9 @@ describe('text analysis HTTP', () => {
   });
   it('resolves the selected saved contribution through its CSRF-protected evidence port', async () => {
     const reference = saved.output.summaries.find((item) => item.kind === 'mention_category')!.evidence[1].reference;
-    const value = { reference, location: { conversation_id: 'example-conversation', message_id: 'example-message' },
-      text: '😀 echo echo', direction: 'inbound', checked_at: '2026-10-25T00:00:00Z', browser_span: { start: 8, end: 12 } };
+    const value = findingsSource(reference, { text: '😀 echo echo', browser_span: { start: 8, end: 12 } });
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(json(value));
-    const source = await createTextAnalysisApi({ fetcher, csrf: () => 'csrf' }).evidence(saved.output.contribution_id, reference);
+    const { items: [source] } = await createTextAnalysisApi({ fetcher, csrf: () => 'csrf' }).evidence(saved.output.contribution_id, reference);
     expect(source.text.slice(source.browser_span!.start, source.browser_span!.end)).toBe('echo');
     expect(fetcher).toHaveBeenCalledExactlyOnceWith(`/api/v1/nlp/previews/results/${saved.output.contribution_id}/evidence`, expect.objectContaining({
       method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -60,9 +60,8 @@ describe('text analysis HTTP', () => {
   });
   it.each(['reference', 'browser_span'] as const)('refuses a mismatched saved source %s', async (field) => {
     const reference = saved.output.summaries.find((item) => item.kind === 'mention_category')!.evidence[1].reference;
-    const value = { reference: field === 'reference' ? { ...reference, message_ref: `m1:${'f'.repeat(64)}` } : reference,
-      location: { conversation_id: 'example-conversation', message_id: 'example-message' }, text: '😀 echo echo', direction: 'inbound',
-      checked_at: '2026-10-25T00:00:00Z', browser_span: field === 'browser_span' ? { start: 7, end: 11 } : { start: 8, end: 12 } };
+    const value = findingsSource(field === 'reference' ? { ...reference, message_ref: 'm1:' + 'f'.repeat(64) } : reference, {
+      text: '😀 echo echo', browser_span: field === 'browser_span' ? { start: 7, end: 11 } : { start: 8, end: 12 } });
     const api = createTextAnalysisApi({ fetcher: vi.fn(async () => json(value)), csrf: () => 'csrf' });
     await expect(api.evidence(saved.output.contribution_id, reference)).rejects.toThrow();
   });

@@ -2,7 +2,7 @@ import { parseFindings, parseGroupedFindings, FindingsContractError, type Findin
 import { labels } from './findingsCopy';
 import { findingsReadiness, reportPin } from './findingsPublication';
 import { expectedAccountRef } from './questionContract';
-import type { EvidenceContextRequest, EvidenceContext, QuestionEvidence, SourceEvidence } from './questionContract';
+import type { EvidenceContext, QuestionEvidence } from './questionContract';
 import { findingsRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
@@ -14,8 +14,7 @@ export class FindingsClientError extends Error {
 }
 export interface FindingsClient {
   read(request: FindingsRequest, signal?: AbortSignal): Promise<FindingsResponse>;
-  context(request: EvidenceContextRequest, source: SourceEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
-  evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<SourceEvidence>;
+  evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
 }
 export function buildFindingsUrl(request: FindingsRequest): string {
   const params = new URLSearchParams({ ...reportPin(request.baseline), direction: request.direction,
@@ -69,7 +68,7 @@ export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: (
   const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis);
   const sources = createQuestionApi({ ...options, store: 'findings' });
   return {
-    evidence: sources.evidence, context: sources.context,
+    evidence: sources.evidence,
     async read(request, signal) {
       try {
         const result = await readStoreData('findings', fetcher, buildFindingsUrl(request), { method: 'GET', credentials: 'same-origin',

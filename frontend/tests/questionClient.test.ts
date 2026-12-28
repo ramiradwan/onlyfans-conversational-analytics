@@ -2,9 +2,9 @@ import { webcrypto } from 'node:crypto';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { expectedAccountRef, parseQuestionResult, parseSourceEvidence } from '../src/analytics/questionContract';
+import { expectedAccountRef, parseQuestionResult, parseEvidenceContext } from '../src/analytics/questionContract';
 import { initialQuestionDates, makeQuestionPlan } from '../src/analytics/questionWindow';
-import { contextFailure, createQuestionApi } from '../src/services/questionApi';
+import { createQuestionApi, quoteFailure } from '../src/services/questionApi';
 import { findingsResponse, findingsSource } from '../src/story-only/findingsFixtures';
 import { ACCOUNT, ACCOUNT_REF, answer, catalog, evidence, limitedQuestions, NOW, plan, stalledBody } from './questionFixture';
 
@@ -26,7 +26,7 @@ describe('Question response contracts', () => {
   });
   it('validates a source-linked result and exact evidence', () => {
     expect(parseQuestionResult(answer(), plan).page.rows).toHaveLength(1);
-    expect(parseSourceEvidence(evidence(), evidence().reference).text).toContain('Synthetic');
+    expect(parseEvidenceContext(evidence(), evidence().reference).items[0].text).toContain('Synthetic');
   });
   it.each(['scope', 'revision', 'rows', 'text', 'cursor', 'counts', 'window', 'truncated'])(
     'rejects a mismatched %s response', (fault) => {
@@ -44,13 +44,13 @@ describe('Question response contracts', () => {
   it('rejects replacement source text and invalid browser spans', () => {
     const value = evidence();
     value.reference.source_version_digest = `sha256:${'2'.repeat(64)}`;
-    expect(() => parseSourceEvidence(value, evidence().reference)).toThrow();
+    expect(() => parseEvidenceContext(value, evidence().reference)).toThrow();
     const unicode = evidence();
-    unicode.text = 'A👋B'; unicode.reference.span = { start: 1, end: 2 };
-    unicode.browser_span = { start: 1, end: 3 };
-    expect(parseSourceEvidence(unicode, unicode.reference).browser_span?.end).toBe(3);
-    unicode.browser_span.end = 2;
-    expect(() => parseSourceEvidence(unicode, unicode.reference)).toThrow();
+    unicode.items[0].text = 'A👋B'; unicode.reference.span = { start: 1, end: 2 };
+    unicode.items[0].browser_span = { start: 1, end: 3 };
+    expect(parseEvidenceContext(unicode, unicode.reference).items[0].browser_span?.end).toBe(3);
+    unicode.items[0].browser_span.end = 2;
+    expect(() => parseEvidenceContext(unicode, unicode.reference)).toThrow();
   });
 });
 describe('Question client', () => {
@@ -98,26 +98,32 @@ describe('Question calendar windows', () => {
     });
 });
 
-it.each([401, 403, 404, 503])('rechecks the quote after a context refusal and handles status %i', async status => {
-  const reference = findingsResponse().evidence_page.items[0].reference;
-  const request = { reference, request_version: 'analytics-findings-request.v1' as const,
-    expected_publication_id: reference.report_publication, before: 5, after: 5, include_reply: true };
-  const calls: string[] = [];
-  const client = createQuestionApi({ csrf: () => 'synthetic', fetcher: async url => {
-    calls.push(String(url).split('/').pop()!);
-    return calls.length === 1 ? Response.json({ detail: { code: 'analytics_evidence_unavailable' } }, { status: 404 })
-      : Response.json({}, { status });
-  } });
-  const result = await client.context(request, findingsSource(reference)).catch(contextFailure);
-  expect(calls).toEqual(['context', 'evidence']);
-  expect(result).toEqual(status === 503
-    ? { contextError: 'We couldn’t open the surrounding messages. Try again.' }
-    : { source: null, sourceError: 'This message is no longer available.' });
+it.each([true, false])('reads the card once and pins only report evidence (report = %s)', async report => {
+  const card = report ? findingsSource(findingsResponse().evidence_page.items[0].reference) : evidence();
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(card));
+  const client = createQuestionApi({ csrf: () => 'synthetic', fetcher });
+  expect(await client.evidence(card.reference)).toEqual(card);
+  expect(fetcher).toHaveBeenCalledOnce();
+  const [url, options] = fetcher.mock.calls[0];
+  expect(url).toBe('/api/v1/insights/questions/evidence/context');
+  expect(options?.method).toBe('POST');
+  expect(JSON.parse(String(options?.body))).toStrictEqual({ reference: card.reference, request_version: 'analytics-findings-request.v1',
+    ...(report && { expected_publication_id: findingsResponse().publication.publication_id }),
+    before: 5, after: 5, include_reply: true });
+});
+
+it('withdraws an unavailable message without retrying it', async () => {
+  const fetcher = vi.fn(async () => Response.json({ detail: { code: 'analytics_evidence_unavailable' } }, { status: 404 }));
+  const client = createQuestionApi({ csrf: () => 'synthetic', fetcher });
+  expect(await client.evidence(evidence().reference).catch(quoteFailure)).toEqual({
+    sourceError: 'This message is no longer available.', retrySource: undefined,
+  });
+  expect(fetcher).toHaveBeenCalledOnce();
 });
 
 describe('Question limits', () => {
   it('distinguishes quote limits from questions, the catalog and clearing', async () => {
-    await expect(limitedQuestions.evidence(evidence().reference)).rejects.toThrow('Opening this quote took too long. Try again.');
+    await expect(limitedQuestions.evidence(evidence().reference)).rejects.toThrow('Opening this message took too long.');
     await expect(limitedQuestions.answer(plan)).rejects.toThrow('This question could not be completed. Try again.');
     await expect(limitedQuestions.catalog()).rejects.toThrow('This request could not be completed. Try again.');
     await expect(limitedQuestions.clear()).rejects.toThrow('This request could not be completed. Try again.');
@@ -130,7 +136,7 @@ describe('Question limits', () => {
       }) });
       const timeout = api.evidence(evidence().reference).catch((error: unknown) => error);
       await vi.advanceTimersByTimeAsync(12_000);
-      expect(await timeout).toMatchObject({ message: 'Opening this quote took too long. Try again.' });
+      expect(await timeout).toMatchObject({ message: 'Opening this message took too long.' });
       const controller = new AbortController();
       const cancelled = api.evidence(evidence().reference, controller.signal);
       controller.abort();

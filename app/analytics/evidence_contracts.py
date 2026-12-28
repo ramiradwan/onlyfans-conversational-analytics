@@ -7,13 +7,15 @@ import json
 from typing import Annotated, Literal, Protocol
 
 from pydantic import Field, StrictStr, model_validator
+from pydantic_core import PydanticCustomError
 
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
 from app.analytics.query_contracts import (
     Count, Instant, QuestionEvidence, QuestionRecord, SourceSpan,
 )
 from app.analytics.query_execution import QuestionBudget
-from app.models.question_evidence import ReportEvidenceReference, ReportRequest, SourceId
+from app.models.question_evidence import PublicationId, ReportEvidenceReference, SourceId
+
 MAX_EVIDENCE_TEXT_CHARS = 65_536
 MAX_EVIDENCE_CONTEXT_BYTES = 1_048_576
 
@@ -57,25 +59,35 @@ class EvidenceMessage(QuestionRecord):
         )
 
 
-class ResolvedEvidence(QuestionRecord):
-    reference: ReportEvidenceReference | QuestionEvidence
-    location: EvidenceLocation = Field(repr=False)
-    text: Annotated[StrictStr, Field(max_length=MAX_EVIDENCE_TEXT_CHARS, repr=False)]
-    direction: Literal["inbound", "outbound"]
-    checked_at: Instant
-    browser_span: SourceSpan | None = None
-    stored_version_kept: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+EvidenceReference = ReportEvidenceReference | QuestionEvidence
 
 
-class EvidenceContextRequest(ReportRequest):
-    reference: ReportEvidenceReference
+class EvidenceContextRequest(QuestionRecord):
+    request_version: Literal["analytics-findings-request.v1"]
+    reference: EvidenceReference
+    expected_publication_id: PublicationId | None = None
     before: Annotated[int, Field(strict=True, ge=0, le=5)] = 5
     after: Annotated[int, Field(strict=True, ge=0, le=5)] = 5
     include_reply: Annotated[bool, Field(strict=True)] = False
 
+    @model_validator(mode="after")
+    def matches_publication(self):
+        if self.expected_publication_id != getattr(self.reference, "report_publication", None):
+            raise ValueError("evidence_context_publication_invalid")
+        return self
+
+
+def browser_span(text: str, span: SourceSpan | None) -> SourceSpan | None:
+    if span is None:
+        return None
+    if span.end > len(text):
+        raise ValueError("evidence_context_span_invalid")
+    return SourceSpan(start=len(text[:span.start].encode("utf-16-le")) // 2,
+                      end=len(text[:span.end].encode("utf-16-le")) // 2)
+
 
 class EvidenceContextItem(QuestionRecord):
-    reference: ReportEvidenceReference
+    reference: EvidenceReference
     text: Annotated[StrictStr, Field(max_length=MAX_EVIDENCE_TEXT_CHARS, repr=False)]
     direction: Literal["inbound", "outbound"]
     browser_span: SourceSpan | None = None
@@ -83,8 +95,10 @@ class EvidenceContextItem(QuestionRecord):
 
 
 class ResolvedEvidenceContext(QuestionRecord):
-    schema_version: Literal["analytics-evidence-context.v2"] = "analytics-evidence-context.v2"
-    reference: ReportEvidenceReference
+    schema_version: Literal["analytics-evidence-context.v3"] = "analytics-evidence-context.v3"
+    reference: EvidenceReference
+    location: EvidenceLocation = Field(repr=False)
+    conversation_title: Annotated[StrictStr, Field(min_length=1, repr=False)]
     checked_at: Instant
     anchor_index: Annotated[int, Field(strict=True, ge=0, le=10)]
     items: Annotated[tuple[EvidenceContextItem, ...], Field(min_length=1, max_length=11)]
@@ -94,9 +108,13 @@ class ResolvedEvidenceContext(QuestionRecord):
     reply_to: Annotated[int, Field(strict=True, ge=0, le=10)] | EvidenceContextItem | None = Field(
         default=None, exclude_if=lambda value: value is None)
 
+    @property
+    def anchor(self) -> EvidenceContextItem:
+        return self.items[self.anchor_index]
+
     @model_validator(mode="after")
     def coherent_context(self):
-        if self.anchor_index >= len(self.items) or self.items[self.anchor_index].reference != self.reference:
+        if self.anchor_index >= len(self.items) or self.anchor.reference != self.reference:
             raise ValueError("evidence_context_anchor_invalid")
         if isinstance(self.reply_to, int) and (
                 self.reply_to >= len(self.items) or self.reply_to == self.anchor_index):
@@ -105,7 +123,7 @@ class ResolvedEvidenceContext(QuestionRecord):
         rows = self.items + ((self.reply_to,) if isinstance(self.reply_to, EvidenceContextItem) else ())
         for index, item in enumerate(rows):
             ref = item.reference
-            if (ref.report_publication != self.reference.report_publication
+            if (getattr(ref, "report_publication", None) != getattr(self.reference, "report_publication", None)
                     or ref.account_ref != self.reference.account_ref
                     or ref.conversation_ref != self.reference.conversation_ref
                     or ref.source_revision != self.reference.source_revision
@@ -117,13 +135,10 @@ class ResolvedEvidenceContext(QuestionRecord):
             span = ref.span
             if index != self.anchor_index and span is not None:
                 raise ValueError("evidence_context_neighbor_span")
-            expected = None if span is None else SourceSpan(
-                start=len(item.text[:span.start].encode("utf-16-le")) // 2,
-                end=len(item.text[:span.end].encode("utf-16-le")) // 2)
-            if (span is not None and span.end > len(item.text)) or item.browser_span != expected:
+            if item.browser_span != browser_span(item.text, span):
                 raise ValueError("evidence_context_span_invalid")
         if len(self.model_dump_json().encode("utf-8")) > MAX_EVIDENCE_CONTEXT_BYTES:
-            raise ValueError("evidence_context_byte_limit")
+            raise PydanticCustomError("evidence_context_byte_limit", "Evidence context too large")
         return self
 
 

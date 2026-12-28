@@ -142,18 +142,21 @@ export function formatMessageDateHeading(
   return formatMessageDate(value, now, timeZone);
 }
 
-export function formatTimestamp(value: string | null, now: Date = new Date(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
-  if (value === null) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-
-  const time = new Intl.DateTimeFormat('en-GB', {
+export function messageTime(date: Date, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+  return new Intl.DateTimeFormat('en-GB', {
     hour: '2-digit',
     hour12: false,
     minute: '2-digit',
     timeZone,
   }).format(date);
+}
 
+export function formatTimestamp(value: string | null, now: Date = new Date(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
+  if (value === null) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const time = messageTime(date, timeZone);
   const day = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
   const year = new Intl.DateTimeFormat('en', { timeZone, year: 'numeric' });
   const sameYear = year.format(date) === year.format(now);
@@ -166,4 +169,14 @@ export function formatTimestamp(value: string | null, now: Date = new Date(), ti
     ...(sameYear ? {} : { year: 'numeric' }),
   }).format(date);
   return `${dateLabel}, ${time}`;
+}
+
+export function inboxSelection(params: URLSearchParams) {
+  function id(name: string) {
+    const values = params.getAll(name);
+    const value = values[0];
+    return values.length === 1 && /^\P{Cc}{1,256}$/u.test(value) && value.trim() ? value : null;
+  }
+  const conversation = id('conversation');
+  return { conversation, message: conversation && id('message') };
 }

@@ -133,7 +133,7 @@ export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(gl
     headers: { Accept: 'application/json' }, signal,
   }, access);
   return {
-    evidence: sources.evidence, context: sources.context,
+    evidence: sources.evidence,
     async capability(signal: AbortSignal): Promise<PaidInsightsCapability | null> {
       // Access determines which report to show while the data is opening.
       const response = await get('/api/v1/nlp/paid-insights', signal, true);
@@ -167,10 +167,11 @@ export async function resolveRecurringQuote(client: RecurringMentionsClient, rep
   const evidence = report.evidence_page.items.find(item => item.subject_id === row.subject_id && evidenceKey(item.reference) === evidenceKey(reference));
   check(report.row_page.items.some(item => item.subject_id === row.subject_id && item.literal_key === row.literal_key)
     && evidence && subjectKey(evidence.literal_key) === subjectKey(row.literal_key));
-  const source = await client.evidence(reference, signal);
+  const context = await client.evidence(reference, signal);
+  const source = context.items[context.anchor_index];
   const span = source.browser_span;
   check(span && source.direction === 'inbound' && literalKey(source.text.slice(span.start, span.end)) === evidence.literal_key);
-  return source;
+  return context;
 }
 
 /** Read all pages of the same published report before offering its local download. */

@@ -12,6 +12,7 @@ from app.analytics.errors import InvalidAnalyticsRequest, ProjectionUnavailable
 from app.analytics.evidence import EvidenceUnavailable
 from app.models.insights import FindingsCategoryFilter, FindingsRequest
 from app.nlp.profiles import AnalysisProfile
+from tests.evidence_cards import card_item, post_card, read_card
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, make_fixture, cleanup, advance
 from tests.test_history_kind_adoption import synthetic_kind
 from tests.test_nlp_processing_publication import ConformanceAdapter, FIXTURES
@@ -224,9 +225,9 @@ def test_published_both_tasks_counts_coverage_labels_and_exact_repeated_spans(re
         for e in response.evidence_page.items
         if e.reference.span is not None and e.reference.span.start == 7
     )
-    resolved = ready.resources.resolve(ready.policy, item.reference)
-    assert resolved.text[7:11] == "echo"
-    assert (resolved.browser_span.start, resolved.browser_span.end) == (8, 12)
+    resolved = read_card(ready.resources, ready.policy, item.reference)
+    assert resolved.anchor.text[7:11] == "echo"
+    assert (resolved.anchor.browser_span.start, resolved.anchor.browser_span.end) == (8, 12)
 
 
 def test_missing_declared_labels_never_substitute_an_unverified_catalogue(ready):
@@ -249,7 +250,7 @@ def test_shared_published_wire_fixture(ready, tmp_path):
         for e in response.evidence_page.items
         if e.reference.span is not None and e.reference.span.start == 7
     )
-    resolved = ready.resources.resolve(ready.policy, item.reference)
+    resolved = read_card(ready.resources, ready.policy, item.reference)
     values = {
         "findings-response.v5.json": response.model_dump(mode="json"),
         "findings-comparison.v5.json": comparison.model_dump(mode="json"),
@@ -343,7 +344,7 @@ def test_live_delete_and_expiry_revoke_summary_and_registered_evidence(ready):
         ready.fixture.repositories.database, clock=lambda: ready.fixture.clock.now
     ).delete_all(ACCOUNT)
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(ready.policy, reference)
+        read_card(ready.resources, ready.policy, reference)
     with pytest.raises(ProjectionUnavailable):
         ready.resources.findings(ready.policy, ready.request)
 
@@ -418,9 +419,9 @@ def test_api_publication_fence_filters_and_existing_unicode_evidence(api, ready)
         for item in response.json()["evidence_page"]["items"]
         if item["reference"]["span"] and item["reference"]["span"]["start"] == 7
     )
-    resolved = client.post("/api/v1/insights/questions/evidence", json=evidence)
+    resolved = post_card(client, evidence)
     assert resolved.status_code == 200, resolved.text
-    assert resolved.json()["text"][7:11] == "echo"
+    assert card_item(resolved)["text"][7:11] == "echo"
     mismatch = client.get(
         "/api/v1/insights/findings", params={**query, "expected_publication_id": uuid4().hex}
     )

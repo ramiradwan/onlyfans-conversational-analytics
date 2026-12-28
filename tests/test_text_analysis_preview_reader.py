@@ -88,7 +88,7 @@ def test_baseline_read_survives_pair_invalidation_module_cache_and_projection_lo
     for summary in output.summaries:
         for entry in summary.evidence:
             resolved = x.service.read_saved_evidence(x.http_policy(), x.receipt.contribution_id, entry.reference)
-            assert resolved.reference == entry.reference and resolved.text == 'Thanks pricing'
+            assert resolved.reference == entry.reference and resolved.anchor.text == 'Thanks pricing'
             assert resolved.location.model_dump() == x.binding.sources[entry.ordinal].location.model_dump()
     assert x.service.read_outcome(x.http_policy(), x.body.external_key).receipt.state == 'committed'
     assert x.service.prepare(x.http_policy(), x.body).receipt.state == 'committed'
@@ -146,7 +146,7 @@ def test_saved_preview_resolves_original_quote_with_a_later_notice(shown):
             (ACCOUNT, x.binding.sources[0].location.message_id, x.f.clock.now.isoformat()))
         advance(db)
     resolved = x.service.read_saved_evidence(x.http_policy(), x.receipt.contribution_id, reference)
-    assert resolved.reference == reference and resolved.stored_version_kept
+    assert resolved.reference == reference and resolved.anchor.stored_version_kept
     assert canonical_bytes(x.service.read_shown(x.http_policy(), x.receipt.contribution_id)) == x.frame
 
 
@@ -427,13 +427,15 @@ def test_actual_saved_evidence_route_preserves_repeated_unicode_spans_without_an
                     assert result.headers['Cache-Control'] == 'no-store'
                     value = result.json()
                     assert value['reference'] == entry.reference.model_dump(mode='json')
-                    assert value['text'] == text
+                    assert value['conversation_title']
+                    anchor = value['items'][value['anchor_index']]
+                    assert anchor['reference'] == value['reference'] and anchor['text'] == text
                     assert value['location'] == binding.sources[entry.ordinal].location.model_dump(mode='json')
                     expected_span = None if entry.reference.span is None else {
                         'start': entry.reference.span.start+1, 'end': entry.reference.span.end+1}
-                    assert value['browser_span'] == expected_span
+                    assert anchor['browser_span'] == expected_span
                     if expected_span is not None:
-                        raw = value['text'].encode('utf-16-le')
+                        raw = anchor['text'].encode('utf-16-le')
                         assert raw[expected_span['start']*2:expected_span['end']*2].decode('utf-16-le') == 'café'
         assert x.service.read_outcome(x.http_policy(), body.external_key).receipt.state == 'committed'
         with x.repository.database.read() as db:

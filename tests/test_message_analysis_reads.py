@@ -33,6 +33,7 @@ from app.models.insights import AnalyticsUpdate
 from app.persistence import database as database_module
 from app.protocol.payloads import PublicationHeads
 from app.services import insights_service
+from tests.evidence_cards import read_card
 from tests.analytics_coverage_fixture import seed_coverage
 from tests.message_analysis_fixture import (
     World, check_equal, differences, event_kind, expected_summary, published, stamp, stored_rows, summary,
@@ -444,12 +445,12 @@ def test_row_reply_uses_exact_sources_and_keeps_failed_analysis_and_cursor_order
         reference, = row.evidence
         assert reference.message_ref == message_ref("first", chat, ids[chat])
         assert reference.source_revision == result.question.snapshot.source_revision
-        assert resources.resolve(policy("first"), reference).location.message_id == ids[chat]
+        assert read_card(resources, policy("first"), reference).location.message_id == ids[chat]
         scoped = ask(world, resources, chat=chat)
         assert scoped.page.rows == (row,) and scoped.question.snapshot.source_message_count == 1
         assert scoped.question.snapshot.retention_due_at == result.question.snapshot.retention_due_at
     with pytest.raises(EvidenceUnavailable):
-        resources.resolve(policy("other"), reference)
+        read_card(resources, policy("other"), reference)
     send(world, first, timedelta(), inbound=False)
     with pytest.raises(insights_service.ProjectionUnavailable):
         ask(world, resources)
@@ -471,11 +472,11 @@ def test_row_activity_requires_complete_history_including_removals_and_counts_th
     page = ask(world, resources, activity=True, chat=chat).page
     row, = page.rows
     assert page.coverage.history == "complete" and (row.earlier_messages, row.recent_messages) == (5, 2)
-    assert {resources.resolve(policy("first"), ref).location.message_id for ref in row.evidence} == {messages[4], messages[-1]}
+    assert {read_card(resources, policy("first"), ref).location.message_id for ref in row.evidence} == {messages[4], messages[-1]}
     world.retention.delete_message("first", messages[-1])
     world.follow()
     with pytest.raises(EvidenceUnavailable):
-        resources.resolve(policy("first"), row.evidence[0])
+        read_card(resources, policy("first"), row.evidence[0])
     page = ask(world, resources, activity=True, chat=chat).page
     assert page.undetermined_conversation_count == 1 and not page.rows and page.coverage.history == "partial"
 
@@ -522,7 +523,7 @@ def test_row_question_rechecks_the_source_before_registering_evidence(questions,
         ask(world, resources)
     assert len(evidence) == 1
     with pytest.raises(EvidenceUnavailable):
-        resources.resolve(policy("first"), evidence[0])
+        read_card(resources, policy("first"), evidence[0])
 
 
 def test_row_question_keeps_cancellation_and_pricing_gate(questions):
@@ -579,12 +580,12 @@ def test_row_read_leases_end_on_restore_and_after_the_original_deadline(question
     with world.messages.transaction() as db:
         db.execute("UPDATE knowledge_store_identity SET restore_incarnation=lower(hex(randomblob(16)))")
     with pytest.raises(EvidenceUnavailable):
-        resources.resolve(policy("first"), reference)
+        read_card(resources, policy("first"), reference)
     reference, = ask(world, resources).page.rows[0].evidence
-    assert resources.resolve(policy("first"), reference)
+    assert read_card(resources, policy("first"), reference)
     world.now += timedelta(minutes=15)
     with pytest.raises(EvidenceUnavailable):
-        resources.resolve(policy("first"), reference)
+        read_card(resources, policy("first"), reference)
 
 
 def test_row_candidates_spend_the_budget_and_filter_before_charging_unrelated_chats(questions):
@@ -783,4 +784,4 @@ def test_reply_record_budget_counts_joined_facts_once_across_thousands_of_chats(
     expected = sorted(conversation_ref("first", chat) for chat in chats)
     assert [row.conversation_ref for row in first.page.rows + second.page.rows] == expected[:100]
     assert all(row.coverage == "complete" for row in first.page.rows + second.page.rows)
-    assert resources.resolve(policy("first"), second.page.rows[0].evidence[0]).text == "Sample"
+    assert read_card(resources, policy("first"), second.page.rows[0].evidence[0]).anchor.text == "Sample"

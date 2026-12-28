@@ -14,6 +14,7 @@ from app.api.endpoints import insights
 from app.security.local_sessions import build_runtime_policy
 from app.security.runtime_policy import AuthContext
 from app.services import insights_service
+from tests.evidence_cards import card_item, post_card
 from tests.test_nlp_read_projection import api, ready, report_snapshot  # noqa: F401
 
 pytestmark = pytest.mark.ci_tier('integration')
@@ -84,7 +85,7 @@ def test_observation_validation_wrapper_preserves_typed_openapi_and_other_routes
     recurring_path = '/api/v1/insights/findings/recurring-mentions'
     assert set(paths) == {'/api/v1/insights/' + suffix for suffix in (
         'findings', 'findings/publication', 'findings/literals', 'findings/observations',
-        'findings/recurring-mentions', 'findings/conversation-subjects', 'questions/evidence',
+        'findings/recurring-mentions', 'findings/conversation-subjects',
         'questions/evidence/context')}
     published = client.app.openapi()['paths']
     recurring = published[recurring_path]['get']
@@ -160,8 +161,8 @@ def test_observation_http_reads_topic_and_literal_sources_without_writes_or_reco
     assert body['normalization_status'] == 'available' and body['link_page']['total'] == 5
     reference = next(item['reference'] for item in body['link_page']['items']
                      if item['reference']['span']['start'] == 7)
-    source = client.post('/api/v1/insights/questions/evidence', json=reference)
-    assert source.status_code == 200 and source.json()['text'][7:11] == 'echo'
+    source = post_card(client, reference)
+    assert source.status_code == 200 and card_item(source)['text'][7:11] == 'echo'
     node = body['link_page']['items'][0]['target']['subject_id']
     literal = client.get(PATH, params=base | {'subject_id': node, 'category_id': 'concept.synthetic',
         'expected_normalization_sha256': body['normalization_sha256']})

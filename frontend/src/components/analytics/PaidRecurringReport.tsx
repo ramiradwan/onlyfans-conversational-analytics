@@ -1,11 +1,11 @@
 import { Box, Button, Stack, Typography } from '@mui/material';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-import { MentionEvidenceDialog } from './MentionEvidenceDialog';
+import { MessageCard } from './MessageCard';
 import { RecurringMentionsReport } from './RecurringMentionsReport';
 import { RecurringReportProgressCard } from './RecurringReportProgress';
 import { reportProgressPresentation } from './reportProgressPresentation';
-import type { SourceEvidence } from '../../analytics/questionContract';
+import type { EvidenceContext } from '../../analytics/questionContract';
 import { resolveRecurringQuote, type RecurringMentionsClient } from '../../analytics/recurringMentions';
 import { useRecurringReport } from '../../hooks/useRecurringReport';
 import { useQuietReturn, useRenewedSource, useReportReset, useResultLayout } from '../../hooks/useStartupMessage';
@@ -21,7 +21,7 @@ type Props = { account: string; scope: string; profile: string; files: ReportMod
   uncertain?: boolean;
   /** Each change reads progress again at once. */
   wake?: number };
-type Quote = { key: string; source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
+type Quote = { key: string; source: EvidenceContext | null; sourceError: string | null; retrySource?: () => void };
 
 export function PaidRecurringReport({ account, scope, profile, files, client, checkAccess, onReady, uncertain, wake = 0 }: Props) {
   const data = useRecurringReport(account, scope, profile, client, checkAccess);
@@ -109,7 +109,7 @@ export function PaidRecurringReport({ account, scope, profile, files, client, ch
       {data.kind === 'invalidated' && <Typography role="status">Updating the report after deletion…</Typography>}
       {showSaved && saved}
     </>}
-    <MentionEvidenceDialog state={{ ...dialog.display,
+    <MessageCard state={{ ...dialog.display,
       sourceError: visibleQuote?.sourceError ?? null, retrySource: visibleQuote?.retrySource }}
       actions={{ closeSource: () => { dialog.cancel(); pending.current?.abort(); setQuote(null); } }} />
   </Box>;

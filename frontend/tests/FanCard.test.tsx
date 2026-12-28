@@ -12,7 +12,7 @@ import { inOrder, keepPlaces, subjectTitle, todayLabel, wantedWords, withoutMess
 import type { SavedWords } from '../src/components/inbox/useSavedWords';
 import { analyticsStoreActions } from '../src/store/analyticsStore';
 import { bridgeTransportStore } from '../src/store/transportStore';
-import { findingsBaselineFixture } from '../src/story-only/findingsFixtures';
+import { findingsBaselineFixture, findingsSource } from '../src/story-only/findingsFixtures';
 import { theme } from '../src/theme';
 import { pass } from './renewal';
 
@@ -74,8 +74,9 @@ type Answer = Response | Promise<Response>;
 const reads = vi.fn<(params: URLSearchParams) => Answer>();
 const words = vi.fn<(reference: ReportEvidence) => Answer>();
 const showInChat = vi.fn<(words: SavedWords) => void>();
-const evidence = (reference: ReportEvidence) => Response.json({ reference, ...texts.get(reference.message_ref)!, checked_at: NOW,
-  location: { conversation_id: 'alice', message_id: reference.message_ref }, browser_span: reference.span });
+const evidence = (reference: ReportEvidence) => Response.json({
+  ...findingsSource(reference, { ...texts.get(reference.message_ref)!, browser_span: reference.span }), checked_at: NOW,
+  location: { conversation_id: 'alice', message_id: reference.message_ref } });
 type Served = ConversationSubjectsPage | ((params: URLSearchParams) => Answer);
 const publish = (report: Served) => reads.mockImplementation(typeof report === 'function' ? report : () => Response.json(report));
 
@@ -127,7 +128,7 @@ beforeEach(() => {
   showInChat.mockReset();
   vi.spyOn(analyticsStoreActions, 'refreshFindings').mockResolvedValue(undefined);
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => init?.method === 'POST'
-    ? words(JSON.parse(String(init.body))) : reads(new URL(url, document.baseURI).searchParams));
+    ? words(JSON.parse(String(init.body)).reference) : reads(new URL(url, document.baseURI).searchParams));
   document.head.insertAdjacentHTML('beforeend', '<meta name="csrf-token" content="test">');
 });
 

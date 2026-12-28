@@ -8,6 +8,7 @@ import pytest
 from app.analytics.errors import ProjectionUnavailable
 from app.analytics.evidence import EvidenceUnavailable
 from app.models.recurring_mentions import RecurringMentionsRequest
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import ACCOUNT, advance
 from tests.test_nlp_read_projection import api, make_ready  # noqa: F401
 
@@ -65,9 +66,9 @@ def test_repeated_spans_and_separate_chats_require_distinct_incoming_senders(rea
     assert {entry.subject_id for entry in result.evidence_page.items} == {row.subject_id}
     assert len({entry.reference.message_ref for entry in result.evidence_page.items}) == 3
     for entry in result.evidence_page.items:
-        exact = ready.resources.resolve(ready.policy, entry.reference)
+        exact = read_card(ready.resources, ready.policy, entry.reference)
         span = entry.reference.span
-        assert exact.text[span.start:span.end] == row.literal_key
+        assert exact.anchor.text[span.start:span.end] == row.literal_key
 
     selected = _request(publication, subject_id=row.subject_id, expected_normalization_sha256=result.normalization_sha256,
                         evidence_limit=2)
@@ -106,11 +107,11 @@ def test_edit_or_erasure_retires_the_old_evidence_and_the_recurrence(ready, chan
     publication = _add_second_sender(ready)
     request = _request(publication)
     report = ready.resources.findings(ready.policy, request)
-    quotes = [ready.resources.resolve(ready.policy, hit.reference) for hit in report.evidence_page.items]
+    quotes = [read_card(ready.resources, ready.policy, hit.reference) for hit in report.evidence_page.items]
     removed = next(quote.reference for quote in quotes if quote.location.conversation_id == "chat-1")
     other_account = replace(ready.policy, identity=replace(ready.policy.identity, creator_account_id="other-account"))
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(other_account, removed)
+        read_card(ready.resources, other_account, removed)
 
     database = ready.fixture.repositories.database
     if change == "edit":
@@ -124,7 +125,7 @@ def test_edit_or_erasure_retires_the_old_evidence_and_the_recurrence(ready, chan
         retention = CreatorVaultRetention(database, clock=lambda: ready.fixture.clock.now)
         assert retention.delete_participant(ACCOUNT, "counterpart-two") > 0
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(ready.policy, removed)
+        read_card(ready.resources, ready.policy, removed)
     with pytest.raises(ProjectionUnavailable):
         ready.resources.findings(ready.policy, request)
 

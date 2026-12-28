@@ -28,6 +28,7 @@ from app.persistence.retention import CreatorVaultRetention
 from app.security.analysis_authorization import require_stored_analysis_run
 from app.security.runtime_policy import RuntimeAuthorizationDenied
 from app.services import insights_service
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import ACCOUNT, NOW, advance, insert_message
 from tests.test_nlp_recovery import complete
 from tests.test_text_analysis_enrollment_runtime import configured_execution_runtime, eventually, published
@@ -183,14 +184,14 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
                 assert link.provenance.component_id == stored['result']['component_id']
                 assert link.provenance.component_sha256 == stored['result']['component_sha256']
                 assert link.provenance.publication_id == publication.publication_id
-                resolved = resources.resolve(reader, link.reference)
+                resolved = read_card(resources, reader, link.reference)
                 if task.task == 'message_topics':
                     assert link.kind == 'message_topic' and link.reference.span is None
-                    assert resolved.text == 'Thanks pricing'
+                    assert resolved.anchor.text == 'Thanks pricing'
                 else:
                     assert link.kind == 'literal_occurrence' and link.target.literal_key == 'Thanks'
                     assert (link.reference.span.start, link.reference.span.end) == (0, 6)
-                    assert resolved.text[link.reference.span.start:link.reference.span.end] == 'Thanks'
+                    assert resolved.anchor.text[link.reference.span.start:link.reference.span.end] == 'Thanks'
         assert links['concept_mentions'].normalization_sha256 == 'sha256:' + POLICY.sha256
         retired_source = json.loads(bytes(contributions[0][2]))['source']['source_ref']
         retired_evidence = next(link.reference for link in links['concept_mentions'].link_page.items
@@ -205,7 +206,7 @@ async def test_enrolled_findings_recover_links_and_retire_sources(tmp_path, monk
         with pytest.raises(ProjectionUnavailable):
             resources.findings(reader, request)
         with pytest.raises(EvidenceUnavailable):
-            resources.resolve(reader, retired_evidence)
+            read_card(resources, reader, retired_evidence)
         erasure = FindingsErasure(x.source, x.f.stores.projections.database, clock=lambda: x.f.clock.now)
         for _ in range(80):
             if erasure.step(ACCOUNT, target, account_wide=0):

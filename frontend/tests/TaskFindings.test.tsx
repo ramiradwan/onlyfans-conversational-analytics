@@ -1152,9 +1152,9 @@ describe('TaskFindings', () => {
     fireEvent.click(await screen.findByRole('radio', { name: 'Mentions' }));
     fireEvent.click(screen.getByRole('button', { name: /Unnamed mention synthetic-mention/ }));
     fireEvent.click((await screen.findAllByRole('button', { name: /Open the message from/ }))[1]);
-    const dialog = await screen.findByRole('dialog', { name: 'Saved message' });
+    const dialog = await screen.findByRole('dialog', { name: 'Riley Morgan' });
     await waitFor(() => expect(dialog.querySelector('mark')?.textContent).toBe('item'));
-    expect(dialog.querySelector('blockquote')?.textContent).toBe(findingsSourceText);
+    expect(dialog.querySelector('[role=article] p')?.textContent).toBe(findingsSourceText.replace('<img>', ''));
     expect(dialog.querySelector('mark')?.previousSibling?.textContent).toBe('😀 e\u0301 item and ');
     expect(dialog.querySelector('img')).toBeNull();
     expect(api.evidence).toHaveBeenCalledWith(expect.objectContaining({ span: { start: 14, end: 18 } }), expect.any(AbortSignal));
@@ -1169,7 +1169,7 @@ describe('TaskFindings', () => {
     const { update } = setup();
     fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
     fireEvent.click(await screen.findByRole('button', { name: /Open the message from/ }));
-    await within(await screen.findByRole('dialog')).findByText(/^Received · /);
+    await within(await screen.findByRole('dialog')).findByRole('article', { name: 'Inbound message' });
     act(() => update({ ...context(), creatorAccountId: 'other-synthetic-account' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('table')).toBeNull();
@@ -1558,15 +1558,15 @@ it.each(['topics', 'phrases'])('keeps an open %s quote through a publication', a
   const phrases = kind === 'phrases';
   fireEvent.click(await screen.findByRole('button', { name: phrases ? 'Show phrases' : /^Example topic/ }));
   fireEvent.click((await screen.findAllByRole('button', { name: phrases ? /^Quote 1:/ : /^Open the message from/ }))[0]);
-  const quote = await screen.findByRole('blockquote');
+  const quote = await screen.findByRole('article', { name: 'Inbound message' });
   const current = phrases ? literalStore : store;
   const next = { ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
   vi.useFakeTimers();
   try {
     x.rerender(next);
-    expect(screen.getByRole('blockquote')).toBe(quote);
+    expect(screen.getByRole('article', { name: 'Inbound message' })).toBe(quote);
     await act(async () => vi.advanceTimersByTimeAsync(1));
   } finally { vi.useRealTimers(); }
   await waitFor(() => expect(current.getState().source?.reference).toMatchObject({ report_publication: next.publication_id }));
-  expect(screen.getByRole('blockquote').textContent).toBe(quote.textContent);
+  expect(screen.getByRole('article', { name: 'Inbound message' }).textContent).toBe(quote.textContent);
 });

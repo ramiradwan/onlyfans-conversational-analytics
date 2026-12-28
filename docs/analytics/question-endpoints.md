@@ -10,14 +10,16 @@ The insights API accepts the [closed question plans](questions.md) and returns s
 |---|---|
 | `GET /api/v1/insights/questions` | List question availability and limitations. |
 | `POST /api/v1/insights/questions` | Execute a question plan. |
-| `POST /api/v1/insights/questions/evidence` | Resolve a returned source reference. |
+| `POST /api/v1/insights/questions/evidence/context` | Open a message with its saved context. |
 | `DELETE /api/v1/insights/questions/evidence` | Clear the current account's source links. |
 
 Every route requires the existing activated, authenticated runtime. POST and DELETE also require the configured origin and session CSRF token in `X-CSRF-Token`. Account authority comes from the session. Request query parameters cannot select an account or override a plan.
 
 POST accepts uncompressed `application/json` bodies of at most 16 KiB. Duplicate keys, malformed JSON, unsupported fields, and invalid windows are rejected without echoing the input. Body reads have a two-second timeout. Successful reads and handler failures use `Cache-Control: no-store`.
 
-Questions return opaque source references. Open a reference to read the exact saved text and the identifiers needed for local navigation. Render the text as plain text. Clear results when the account or session changes. Reject any page from a different snapshot.
+Questions return opaque source references. Send the reference and `request_version: "analytics-findings-request.v1"` to the context route. For a report reference, include the matching `expected_publication_id`. Each side of the message accepts zero to five entries via `before` and `after`. Set `include_reply` to request the original message for a reply.
+
+The [context response](evidence.md) contains the checked text, chat name and identifiers for local navigation. Render the text as plain text. Clear results when the account or session changes. Reject any page from a different snapshot.
 
 ## Available source information
 

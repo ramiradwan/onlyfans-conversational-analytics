@@ -96,7 +96,6 @@ function open(status: RecurringProgress | number, view: 'card' | 'overview' = 'c
     capability: vi.fn<RecurringMentionsClient['capability']>(),
     report: vi.fn<RecurringMentionsClient['report']>(async request => parseRecurringReport(reportFixture(request), request)),
     evidence: vi.fn<RecurringMentionsClient['evidence']>(async ref => findingsSource(ref)),
-    context: vi.fn<RecurringMentionsClient['context']>(),
   } satisfies RecurringMentionsClient;
   const checkAccess = vi.fn();
   let rescope = (_scope: string) => {};
@@ -212,7 +211,7 @@ describe('saved report progress', () => {
     const { client, fetcher } = open(progress);
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
     expect(fetcher).toHaveBeenCalledOnce();
-    expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+    expect((await screen.findByRole('article', { name: 'Inbound message' })).querySelector('mark')?.textContent).toBe('item');
     expect(client.evidence).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open report so far' }));
@@ -227,7 +226,7 @@ describe('saved report progress', () => {
     // The click lands after the commit that shows the button and before that commit's passive effects run.
     await waitFor(() => fireEvent.click(screen.getByRole('button', { name: /item.*2 fans/ })));
     expect(client.evidence.mock.calls[0]?.[1].aborted).toBe(false);
-    expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+    expect((await screen.findByRole('article', { name: 'Inbound message' })).querySelector('mark')?.textContent).toBe('item');
     expect(client.report).toHaveBeenCalledTimes(1);
   });
 
@@ -316,10 +315,10 @@ describe('saved report progress', () => {
 
   it('does not open a quote when a saved source changes', async () => {
     const { client } = open(progress);
-    client.evidence.mockImplementation(async ref => ({ ...findingsSource(ref), direction: 'outbound' }));
+    client.evidence.mockImplementation(async ref => findingsSource(ref, { direction: 'outbound' }));
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/couldn’t open this quote/));
-    expect(screen.queryByRole('blockquote')).toBeNull();
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/couldn’t open this message/));
+    expect(screen.queryByRole('article', { name: 'Inbound message' })).toBeNull();
   });
 
   it.each(filePhases.flatMap(phase => [[phase, 404], [phase, 503]] as const))(
@@ -551,7 +550,7 @@ describe('an early quote', () => {
     const { client } = open(progress);
     omitReference(client);
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-    expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+    expect((await screen.findByRole('article', { name: 'Inbound message' })).querySelector('mark')?.textContent).toBe('item');
     expect(client.report).toHaveBeenCalledTimes(2);
     expect(client.report.mock.calls[1][0]).toMatchObject({ subjectId, normalization, baseline: { publication_id: identity.publication_id } });
     expect(client.evidence).toHaveBeenCalledTimes(1);
@@ -560,19 +559,19 @@ describe('an early quote', () => {
   it('keeps an open quote until the visible rows change', async () => {
     const { client } = open(progress);
     fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-    await screen.findByRole('blockquote');
-    expect(document.body.textContent).toContain(findingsSourceText);
+    await screen.findByRole('article', { name: 'Inbound message' });
+    expect(document.body.textContent).toContain(findingsSourceText.replace('<img>', ''));
     const page = deferred<void>();
     changeSnapshot(client, page.promise);
     await waitFor(() => expect(client.report).toHaveBeenCalledWith(
       expect.objectContaining({ baseline: expect.objectContaining({ publication_id: later.publication_id }) }), expect.anything()));
-    expect(screen.getByRole('blockquote').textContent).toContain(findingsSourceText);
+    expect(screen.getByRole('article', { name: 'Inbound message' }).textContent).toContain(findingsSourceText.replace('<img>', ''));
     await act(async () => { page.resolve(); });
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     // Found by its text, because an open dialog would hide the phrase button from role queries.
     expect(await screen.findByText('“gift”')).toBeTruthy();
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(document.body.textContent).not.toContain(findingsSourceText);
+    expect(document.body.textContent).not.toContain(findingsSourceText.replace('<img>', ''));
   });
 
   it('cancels a pending quote only when the visible rows change', async () => {
@@ -604,7 +603,7 @@ describe('an early quote', () => {
     act(() => analyticsStore.setState({ publication: null, publicationStatus: 'pending' }));
     expect(signal.aborted).toBe(true);
     await act(async () => { reply.resolve(); });
-    expect(document.body.textContent).not.toContain(findingsSourceText);
+    expect(document.body.textContent).not.toContain(findingsSourceText.replace('<img>', ''));
     expect(screen.queryByText('“item”')).toBeNull();
   });
 
@@ -643,7 +642,6 @@ function workspace(reply: () => Response | Promise<Response>,
     capability: vi.fn<RecurringMentionsClient['capability']>(),
     report: vi.fn<RecurringMentionsClient['report']>(async request => parseRecurringReport(reportFixture(request), request)),
     evidence: vi.fn<RecurringMentionsClient['evidence']>(async ref => findingsSource(ref)),
-    context: vi.fn<RecurringMentionsClient['context']>(),
   } satisfies RecurringMentionsClient;
   vi.spyOn(reportHooks, 'useRecurringAccess').mockReturnValue({ account, scope: 'fictional-session', client, checkAccess: vi.fn(),
     access: { schema_version: 'paid-insights-pilot.v1', profile_sha256: sha, can_process: canProcess, can_preview: false,
@@ -1052,9 +1050,9 @@ it('explains early quote timeouts without reporting a changed quote', async () =
   const { client } = open(progress);
   client.evidence.mockImplementation(limitedQuestions.evidence);
   fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-  expect(await screen.findByText('Opening this quote took too long. Try again.')).toBeTruthy();
+  expect(await screen.findByText('Opening this message took too long.')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('This quote can’t be opened right now.')).toBeTruthy();
+  expect(await screen.findByText('This message can’t be opened right now.')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   expect(client.evidence).toHaveBeenCalledTimes(2);
 });
@@ -1161,8 +1159,8 @@ it('retains the paid progress footprint while waiting again', async () => {
 it.each(['unavailable', 'pending', 'refused'])('removes the old phrase and quote on a %s publication', async state => {
   const { client } = open(progress);
   fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-  await screen.findByRole('blockquote');
-  expect(document.body.textContent).toContain(findingsSourceText);
+  await screen.findByRole('article', { name: 'Inbound message' });
+  expect(document.body.textContent).toContain(findingsSourceText.replace('<img>', ''));
   if (state === 'refused') {
     client.report.mockRejectedValue(new Error('report_expired'));
     act(() => analyticsStore.setState({ publication: later }));
@@ -1170,8 +1168,8 @@ it.each(['unavailable', 'pending', 'refused'])('removes the old phrase and quote
   } else {
     act(() => analyticsStore.setState({ publication: null, publicationStatus: state }));
   }
-  await waitFor(() => expect(screen.queryByRole('blockquote')).toBeNull());
-  expect(document.body.textContent).not.toContain(findingsSourceText);
+  await waitFor(() => expect(screen.queryByRole('article', { name: 'Inbound message' })).toBeNull());
+  expect(document.body.textContent).not.toContain(findingsSourceText.replace('<img>', ''));
   expect(screen.queryByText('“item”')).toBeNull();
 });
 
@@ -1278,12 +1276,12 @@ it.each([
 it('keeps an early quote through a publication of the same message', async () => {
   const { client } = open(progress);
   fireEvent.click(await screen.findByRole('button', { name: /item.*2 fans/ }));
-  const quote = await screen.findByRole('blockquote');
+  const quote = await screen.findByRole('article', { name: 'Inbound message' });
   vi.useFakeTimers();
   act(() => analyticsStore.setState({ publication: later }));
-  expect(screen.getByRole('blockquote')).toBe(quote);
+  expect(screen.getByRole('article', { name: 'Inbound message' })).toBe(quote);
   await act(async () => vi.advanceTimersByTimeAsync(10));
   vi.useRealTimers();
   await waitFor(() => expect(client.evidence.mock.calls.at(-1)?.[0]).toMatchObject({ report_publication: later.publication_id }));
-  expect(await screen.findByRole('blockquote')).toBeTruthy();
+  expect(await screen.findByRole('article', { name: 'Inbound message' })).toBeTruthy();
 });

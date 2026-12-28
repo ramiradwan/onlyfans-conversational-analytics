@@ -1,11 +1,11 @@
 import { Alert, Box, Button, Stack, Typography } from '@mui/material';
 import { useEffect, useRef, useState } from 'react';
 
-import { MentionEvidenceDialog } from './MentionEvidenceDialog';
+import { MessageCard } from './MessageCard';
 import { samePublication, type FindingsScope } from '../../analytics/findingsPublication';
 import { formatDateLabel, formatMessageTime } from '../../analytics/formatAnalytics';
 import { subjectKey } from '../../analytics/literalsContract';
-import { evidenceKey, expectedAccountRef, type ReportEvidence, type SourceEvidence } from '../../analytics/questionContract';
+import { evidenceKey, expectedAccountRef, type ReportEvidence, type EvidenceContext } from '../../analytics/questionContract';
 import { exportRecurringReport, ReportPublicationChanged, resolveRecurringQuote, savedPhraseGroupingUnavailable, savedReportReadError, type RecurringMentionsClient, type RecurringReport, type RecurringReportRequest, type RecurringRow } from '../../analytics/recurringMentions';
 import { textAnalysisDigest } from '../../analytics/textAnalysisContract';
 import { useInterrupted } from '../../hooks/useInterrupted';
@@ -26,7 +26,7 @@ type Page = {
   rows: (string | null)[]; evidence: (string | null)[];
 };
 const firstPage: Page = { subjectId: null, normalization: null, rows: [null], evidence: [null] };
-type SourceState = { reference: ReportEvidence; source: SourceEvidence | null; sourceError: string | null; retrySource?: () => void };
+type SourceState = { reference: ReportEvidence; source: EvidenceContext | null; sourceError: string | null; retrySource?: () => void };
 type Props = {
   account: string; baseline: FindingsScope | null; client: RecurringMentionsClient;
   progressMessage?: string | null;
@@ -276,7 +276,7 @@ export function RecurringMentionsReport({ account, baseline, client, onRefreshBa
         </>}
       </Stack></ResultSlot></Box>
     </Box>
-    <MentionEvidenceDialog state={{ ...dialog.display,
+    <MessageCard state={{ ...dialog.display,
       sourceError: activeSource?.sourceError ?? null, retrySource: activeSource?.retrySource }}
       actions={{ closeSource: () => { dialog.cancel(); sourceController.current?.abort(); setSource(null); } }} />
   </Panel>;

@@ -22,7 +22,6 @@ function fixture() {
     capability: vi.fn<RecurringMentionsClient['capability']>(),
     report: vi.fn<RecurringMentionsClient['report']>(async (request) => parseRecurringReport(reportFixture(request), request)),
     evidence: vi.fn<RecurringMentionsClient['evidence']>(async (ref) => findingsSource(ref)),
-    context: vi.fn<RecurringMentionsClient['context']>(),
   } satisfies RecurringMentionsClient;
 }
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
@@ -107,11 +106,11 @@ describe('Recurring mentions', () => {
     const item = report.evidence_page.items[0];
     for (const exact of ['ITEM', 'Item', 'item']) {
       item.literal_key = exact;
-      const source = findingsSource(item.reference);
-      client.evidence.mockResolvedValue({ ...source, text: source.text.replace('item', exact) });
+      const source = findingsSource(item.reference).items[0];
+      client.evidence.mockResolvedValue(findingsSource(item.reference, { text: source.text.replace('item', exact) }));
       await expect(resolveRecurringQuote(client, report, row, item.reference, signal())).resolves.toBeDefined();
       const wrongCase = exact === 'item' ? 'ITEM' : 'item';
-      client.evidence.mockResolvedValue({ ...source, text: source.text.replace('item', wrongCase) });
+      client.evidence.mockResolvedValue(findingsSource(item.reference, { text: source.text.replace('item', wrongCase) }));
       await expect(resolveRecurringQuote(client, report, row, item.reference, signal())).rejects.toThrow();
     }
   });
@@ -195,7 +194,7 @@ describe('Recurring mentions', () => {
     expect(screen.queryByRole('button', { name: /^Open quote 1/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Show quotes for item' }));
     fireEvent.click(await screen.findByRole('button', { name: /^Open quote 1/ }));
-    expect((await screen.findByRole('blockquote')).querySelector('mark')?.textContent).toBe('item');
+    expect((await screen.findByRole('article', { name: 'Inbound message' })).querySelector('mark')?.textContent).toBe('item');
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.queryByRole('button', { name: 'Check for report updates' })).toBeNull();
@@ -206,10 +205,10 @@ describe('Recurring mentions', () => {
     expect(prior.isConnected).toBe(true);
     await waitFor(() => expect(client.report.mock.calls.at(-1)?.[0]).toMatchObject({ baseline: updated, subjectId, normalization }));
     await screen.findByRole('button', { name: /^Open quote 1/ });
-    client.evidence.mockImplementation(async (ref) => ({ ...findingsSource(ref), direction: 'outbound' }));
+    client.evidence.mockImplementation(async (ref) => findingsSource(ref, { direction: 'outbound' }));
     fireEvent.click(screen.getByRole('button', { name: /^Open quote 2/ }));
-    await screen.findByText(/couldn’t open this quote/);
-    expect(screen.queryByRole('blockquote')).toBeNull();
+    await screen.findByText(/couldn’t open this message/);
+    expect(screen.queryByRole('article', { name: 'Inbound message' })).toBeNull();
     expect(refresh).toHaveBeenCalledTimes(1);
   });
   it('exports a free saved report through the desktop save picker with its grouped counts and exact spans', async () => {
@@ -262,9 +261,9 @@ it('opens a long phrase without overflowing and keeps timeout feedback in the qu
   const title = await screen.findByRole('heading', { name: /^Quotes for/ });
   expect(getComputedStyle(title).overflowWrap).toBe('anywhere');
   fireEvent.click(screen.getByRole('button', { name: /^Open quote 1/ }));
-  expect(await screen.findByText('Opening this quote took too long. Try again.')).toBeTruthy();
+  expect(await screen.findByText('Opening this message took too long.')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('This quote can’t be opened right now.')).toBeTruthy();
+  expect(await screen.findByText('This message can’t be opened right now.')).toBeTruthy();
 });
 
 it('offers a local retry only after the saved report lookup is unavailable', async () => {
@@ -300,17 +299,17 @@ it.each([false, true])('keeps the saved report dialog and selection while replac
     fireEvent.click(screen.getByRole('button', { name: 'Open saved report' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Show quotes for item' }));
     fireEvent.click(await screen.findByRole('button', { name: /^Open quote 1/ }));
-    await screen.findByRole('blockquote');
+    await screen.findByRole('article', { name: 'Inbound message' });
     const close = screen.getByRole('button', { name: 'Close' });
     close.focus();
     act(() => { publish(over ? 'ready' : 'starting', Number(over)); });
-    expect(screen.queryByRole('blockquote')).toBeNull();
+    expect(screen.queryByRole('article', { name: 'Inbound message' })).toBeNull();
     expect(document.body.textContent).not.toContain('2 fans');
     expect(screen.queryByText(/Getting your report/)).toBeNull();
     expect(document.activeElement).toBe(close);
     expect(screen.getByRole('dialog')).toBeTruthy();
     act(() => { publish('ready', Number(over)); });
-    await screen.findByRole('blockquote');
+    await screen.findByRole('article', { name: 'Inbound message' });
     expect(document.activeElement).toBe(close);
     expect(client.evidence).toHaveBeenCalledTimes(2);
     expect(client.report.mock.calls.at(-1)?.[0].subjectId).toBe(subjectId);
@@ -331,7 +330,7 @@ it.each([['report', 'Finding phrases…'], ['quote', 'Opening message…']])('sa
     const quote = await screen.findByRole('button', { name: /^Open quote 1/ });
     if (place === 'quote') {
       fireEvent.click(quote);
-      await screen.findByRole('blockquote');
+      await screen.findByRole('article', { name: 'Inbound message' });
     }
     heard.said.length = 0;
     vi.useFakeTimers();
@@ -395,7 +394,7 @@ it.each(['before', 'during'])('keeps a saved quote requested %s a publication', 
   const button = await screen.findByRole('button', { name: /^Open quote 1/ });
   if (when === 'before') {
     fireEvent.click(button);
-    await screen.findByRole('blockquote');
+    await screen.findByRole('article', { name: 'Inbound message' });
   }
   const next = { ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
   const gate = Promise.withResolvers<void>();
@@ -404,11 +403,11 @@ it.each(['before', 'during'])('keeps a saved quote requested %s a publication', 
   try {
     page.rerender(renderPage(next));
     if (when === 'during') fireEvent.click(button);
-    else expect(screen.getByRole('blockquote')).toBeTruthy();
+    else expect(screen.getByRole('article', { name: 'Inbound message' })).toBeTruthy();
     await act(async () => vi.advanceTimersByTimeAsync(10));
     expect(client.evidence).toHaveBeenCalledTimes(when === 'during' ? 0 : 1);
     gate.resolve();
   } finally { vi.useRealTimers(); }
   await waitFor(() => expect(client.evidence.mock.calls.at(-1)?.[0]).toMatchObject({ report_publication: next.publication_id }));
-  expect(await screen.findByRole('blockquote')).toBeTruthy();
+  expect(await screen.findByRole('article', { name: 'Inbound message' })).toBeTruthy();
 });

@@ -15,7 +15,8 @@ from app.analytics.errors import ProjectionUnavailable
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.query_contracts import SourceSpan
 from app.analytics.query_execution import QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits
-from tests.test_analytics_evidence import (ACCOUNT, LOCATION, NOW, TEXT, policy, prepared, stored)  # noqa: F401
+from tests.evidence_cards import post_card
+from tests.test_analytics_evidence import (ACCOUNT, LOCATION, NOW, TEXT, policy, prepared, registered_card, stored)  # noqa: F401
 from tests.test_history_kind_adoption import synthetic_kind
 from app.analytics import evidence_context
 from app.models.question_evidence import ReportEvidenceReference
@@ -63,17 +64,34 @@ def test_exact_unicode_anchor_bounded_neighbors_and_unchanged_registration(store
     response = resolve(stored, resolver, ref, source)
     assert len(response.items) == 11 and response.anchor_index == 5
     assert response.has_earlier_stored_items and response.has_later_stored_items
-    anchor = response.items[response.anchor_index]
+    anchor = response.anchor
     assert anchor.reference.model_dump(exclude={'report_publication'}) == ref.model_dump() and anchor.text == TEXT
     assert anchor.browser_span == SourceSpan(start=1, end=3)
     assert all(item.reference.span is None and item.browser_span is None
                for i, item in enumerate(response.items) if i != response.anchor_index)
     assert dict(resolver._entries) == entries
     assert all(resolver._entries[key] is value for key, value in entries.items())
-    assert 'location' not in response.model_dump_json() and 'conversation_id' not in response.model_dump_json()
+    assert response.location == LOCATION and response.conversation_title == "Fan synthetic-participant"
+    assert all("location" not in item.model_dump() for item in response.items)
     point = resolve(stored, resolver, ref, source, before=0, after=0)
     assert len(point.items) == 1 and point.anchor_index == 0
     assert point.has_earlier_stored_items and point.has_later_stored_items
+
+
+def test_card_reads_the_current_inbox_title_for_only_its_account(stored):
+    resolver, ref, source = prepared(stored)
+    plan = context_plan(ref)
+    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=5000))
+    with stored.database.read_snapshot() as db:
+        page = evidence_context.neighbors(db, source, ACCOUNT, LOCATION, plan, NOW, budget)
+    with stored.database.transaction() as db:
+        db.execute("UPDATE account_chats SET display_name='Other'")
+        db.execute("UPDATE account_chats SET display_name=? WHERE creator_account_id=? AND chat_id=?",
+                   ("  New 🌙 name\u00a0", ACCOUNT, LOCATION.conversation_id))
+    with stored.database.read_snapshot() as db:
+        context = evidence_context.verify_neighbors(db, ACCOUNT, plan, page, NOW, budget)
+    assert context.conversation_title == "New 🌙 name"
+    assert context.location == LOCATION and "New 🌙 name" not in repr(context)
 
 
 def save_reference(db, reply, *, owner=ACCOUNT, message_id=LOCATION.message_id):
@@ -91,7 +109,7 @@ def test_saved_quote_and_context_use_live_notices_without_changing_the_reference
     resolver, ref, source = prepared(stored, span=SourceSpan(start=1, end=2))
     plan = context_plan(ref, before=0, include_reply=True)
     budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=5000))
-    assert 'stored_version_kept' not in resolver.resolve(policy(), ref).model_dump()
+    assert 'stored_version_kept' not in registered_card(resolver, policy(), ref).anchor.model_dump()
     with stored.database.read_snapshot() as db:
         page = evidence_context.neighbors(db, source, ACCOUNT, LOCATION, plan, NOW, budget)
     with stored.database.transaction() as db:
@@ -107,7 +125,8 @@ def test_saved_quote_and_context_use_live_notices_without_changing_the_reference
         result = evidence_context.verify_neighbors(db, ACCOUNT, plan, page, NOW, budget)
     assert [item.stored_version_kept for item in result.items] == [True, False]
     assert result.reply_to.stored_version_kept
-    quote = resolver.resolve(policy(), ref)
+    context = registered_card(resolver, policy(), ref)
+    quote = context.anchor
     assert quote.reference == ref and quote.text == TEXT and quote.browser_span == SourceSpan(start=1, end=3)
     assert quote.model_dump()['stored_version_kept'] is True
     assert source.read_evidence_message(ACCOUNT, LOCATION, budget, incoming_participant=True).stored_version_kept
@@ -126,7 +145,7 @@ def test_context_links_only_an_independently_stored_original_and_reuses_visible_
     assert outside.reply_to.reference.message_ref == response.items[0].reference.message_ref
     assert outside.reply_to.reference.source_version_digest == response.items[0].reference.source_version_digest
     assert outside.reply_to.reference.report_publication == outside.reference.report_publication
-    assert 'message_id' not in outside.model_dump_json()
+    assert 'message_id' not in outside.reply_to.model_dump_json()
     for bad in (True, 1, 2, response.items[0]):
         with pytest.raises(ValidationError):
             ResolvedEvidenceContext.model_validate({**response.model_dump(), 'reply_to': bad})
@@ -187,22 +206,26 @@ def test_context_request_is_closed_and_strict(field, value):
 
 
 @pytest.mark.parametrize('text', ['\0' * 65537, '\U0001f600' * 65536], ids=['message-bound', 'response-bound'])
-def test_context_refuses_full_message_and_encoded_response_overflow(stored, text):
+def test_context_keeps_anchor_when_neighbors_exceed_text_or_response_limit(stored, text):
     with stored.database.transaction() as db:
         for number in range(1, 7):
             insert(db, f'large-{number}', (NOW - timedelta(hours=1, minutes=number)).isoformat(), text)
-    resolver, ref, source = prepared(stored)
-    with pytest.raises(EvidenceUnavailable):
-        resolve(stored, resolver, ref, source)
+        insert(db, 'original', (NOW - timedelta(hours=2)).isoformat(), 'A separate source')
+        save_reference(db, ['ref', 'original'])
+    resolver, ref, source = prepared(stored, span=SourceSpan(start=1, end=2))
+    response = resolve(stored, resolver, ref, source, include_reply=True)
+    assert response.anchor_index == 0 and [item.text for item in response.items] == [TEXT]
+    assert response.items[0].browser_span == SourceSpan(start=1, end=3)
+    assert response.reply_to.text == 'A separate source'
+    assert len(response.model_dump_json().encode()) <= 1_048_576
 
 
-def test_dense_time_bucket_refuses_within_record_budget(stored):
+def test_dense_time_bucket_keeps_anchor_within_record_budget(stored):
     with stored.database.transaction() as db:
         for number in range(100):
             insert(db, f'dense-{number:03}', (NOW - timedelta(hours=1)).isoformat())
     resolver, ref, source = prepared(stored)
-    with pytest.raises(QuestionLimitExceeded):
-        resolve(stored, resolver, ref, source)
+    assert [item.text for item in resolve(stored, resolver, ref, source).items] == [TEXT]
     assert stored.database.open_connection_count(stored.database.path) == 0
 
 
@@ -281,9 +304,9 @@ def test_authenticated_context_reuses_the_anchor_without_registering_neighbors(e
         response = client.post(CONTEXT, json=request)
         assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
         result = ResolvedEvidenceContext.model_validate(response.json())
-        assert result.schema_version == 'analytics-evidence-context.v2'
+        assert result.schema_version == 'analytics-evidence-context.v3'
         assert result.reference.model_dump(mode='json') == request['reference']
-        assert result.items[result.anchor_index].reference == result.reference
+        assert result.anchor.reference == result.reference
         assert 'location' not in response.json()['items'][0]
         for changes in ({'before': True}, {'after': '1'}, {'expected_generation': 2**53},
                         {'expected_generation': '1'}, {'location': {}}, {'before': 6}):
@@ -297,7 +320,7 @@ def test_authenticated_context_reuses_the_anchor_without_registering_neighbors(e
             patch.setattr('app.api.security._development_context_allowed', lambda: False)
             assert client.post(CONTEXT, json=request, headers={'Origin': 'https://example.invalid'}).status_code == 403
         neighbor = next(item for item in result.items if item.reference != result.reference)
-        assert client.post(EVIDENCE, json=neighbor.reference.model_dump(mode='json')).status_code == 404
+        assert post_card(client, neighbor.reference.model_dump(mode='json')).status_code == 404
         assert not scheduled
 
 
@@ -310,9 +333,9 @@ def test_published_context_resolves_one_original_without_granting_independent_ac
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, scheduled, _):
         request = registered(client)
-        location = client.post(EVIDENCE, json=request['reference']).json()['location']
-        chat = location['conversation_id']
         page = client.post(CONTEXT, json=request).json()
+        location = page['location']
+        chat = location['conversation_id']
         neighbor = next(item for item in page['items'] if item['reference'] != request['reference'])
         with x.repository.database.transaction() as db:
             ids = db.execute('SELECT message_id FROM account_messages WHERE creator_account_id=? AND chat_id=?',
@@ -325,7 +348,7 @@ def test_published_context_resolves_one_original_without_granting_independent_ac
         result = client.post(CONTEXT, json=plan)
         assert result.status_code == 200 and result.headers['cache-control'] == 'no-store'
         assert result.json()['reply_to'] == neighbor
-        assert client.post(EVIDENCE, json=neighbor['reference']).status_code == 404
+        assert post_card(client, neighbor['reference']).status_code == 404
         with x.repository.database.transaction() as db:
             save_reference(db, ['conflict'], owner=owner, message_id=location['message_id'])
         assert 'reply_to' not in client.post(CONTEXT, json=plan).json()
@@ -341,7 +364,7 @@ def test_published_reimport(env, tmp_path, monkeypatch):
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session1', monkeypatch) as (client, _, _):
         first = registered(client)
-        loc = client.post(EVIDENCE, json=first['reference']).json()['location']
+        loc = post_card(client, first['reference']).json()['location']
         chat, anchor = loc['conversation_id'], loc['message_id']
         with x.repository.database.transaction() as db:
             target = db.execute("""SELECT message_id FROM account_messages WHERE creator_account_id=? AND chat_id=?
@@ -478,9 +501,9 @@ def test_pinned_context_backfill_and_replacement(env, tmp_path, monkeypatch, rep
     maintained(x, x.cut)
     with report_client(x, tmp_path / 'session', monkeypatch) as (client, _, __):
         request = dict(registered(client), before=1, after=1)
-        chat = client.post(EVIDENCE, json=request['reference']).json()['location']['conversation_id']
-        anchor = datetime.fromisoformat(request['reference']['sent_at'])
         before = client.post(CONTEXT, json=request).json()
+        chat = before['location']['conversation_id']
+        anchor = datetime.fromisoformat(request['reference']['sent_at'])
         assert len(before['items']) > 1
 
         def append():
@@ -601,8 +624,6 @@ def test_conversation_subjects_context(subject_case, subtests):
 def _clock_ahead(x, incoming, anchor):
     from app.services import insights_service
 
-    quotes = [x.client.post(EVIDENCE, json=req['reference']) for req in x.requests]
-    assert [response.status_code for response in quotes] == [200, 200]
     assert [datetime.fromisoformat(req['reference']['sent_at']) for req in x.requests] == [
         x.now + timedelta(seconds=seconds) for seconds in (incoming, 2)]
     entries = insights_service.analytics_runtime().questions.evidence._entries
@@ -614,7 +635,7 @@ def _clock_ahead(x, incoming, anchor):
     assert result['anchor_index'] == anchor
     assert result['reference'] == x.requests[anchor]['reference']
     assert datetime.fromisoformat(result['checked_at']) == x.now
-    assert [item['text'] for item in result['items']] == [quote.json()['text'] for quote in quotes]
+    assert [item['text'] for item in result['items']] == ['🌙 ping', 'Synthetic reply']
     assert [item['browser_span'] for item in result['items']] == [
         {'start': 3, 'end': 7} if anchor == 0 else None, None]
     assert [item['reference']['span'] for item in result['items']] == [

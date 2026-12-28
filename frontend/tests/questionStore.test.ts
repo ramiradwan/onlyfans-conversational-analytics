@@ -7,7 +7,7 @@ import type { QuestionResult } from '../src/analytics/questionContract';
 import { acceptReadiness, connectionLost, startReadiness } from '../src/services/startupReadiness';
 import type { QuestionApi } from '../src/services/questionApi';
 import { createQuestionStore, type QuestionStore } from '../src/store/questionStore';
-import { answer, catalog, context, evidence, NOW, plan, thread } from './questionFixture';
+import { answer, catalog, context, evidence, NOW, plan } from './questionFixture';
 
 let controller: QuestionStore;
 beforeEach(() => { vi.stubGlobal('crypto', webcrypto); vi.useFakeTimers(); vi.setSystemTime(NOW); });
@@ -15,21 +15,20 @@ afterEach(() => { controller?.actions.dispose(); vi.useRealTimers(); vi.unstubAl
 async function setup(overrides: Partial<QuestionApi> = {}) {
   const api: QuestionApi = { catalog: vi.fn(async () => catalog), answer: vi.fn(async (p) => answer(p)),
     evidence: vi.fn(async () => evidence()), clear: vi.fn(async () => undefined), ...overrides };
-  const getPage = vi.fn(async () => thread());
-  controller = createQuestionStore(api, { getPage });
+  controller = createQuestionStore(api);
   controller.actions.setContext(context());
   await Promise.resolve();
-  return { api, getPage };
+  return { api };
 }
 describe('Question lifecycle', () => {
   it('loads a page and resolves the exact source and conversation', async () => {
-    const { getPage } = await setup();
+    const { api } = await setup();
     await controller.actions.run(plan);
     expect(controller.getState().status).toBe('ready');
     await controller.actions.openSource(answer().page.rows[0].evidence[0]);
     expect(controller.getState().source?.location.conversation_id).toBe('synthetic-chat');
-    await controller.actions.openConversation();
-    expect(getPage).toHaveBeenCalledOnce(); expect(controller.getState().thread?.items).toHaveLength(1);
+    expect(api.evidence).toHaveBeenCalledOnce();
+    expect(controller.getState().source?.items).toHaveLength(2);
   });
   it.each(['account', 'revision', 'disconnect', 'dispose'])('handles late results after %s changes', async (change) => {
     let finish!: (value: QuestionResult) => void;
@@ -52,7 +51,7 @@ describe('Question lifecycle', () => {
     expect(controller.getState().source).toBeNull();
   });
   it('keeps answers and opens newer history while more messages arrive', async () => {
-    const { getPage } = await setup();
+    const { api } = await setup();
     const next = context();
     const projection = { ...next.projection, status: 'pending' as const, canonical_revision: 8 };
     controller.actions.setContext({ ...next, projection });
@@ -63,51 +62,23 @@ describe('Question lifecycle', () => {
       canonical_revision: 9, projected_revision: 8, projected_at: new Date().toISOString() },
       coverage: { ...next.coverage, as_of: new Date().toISOString() } });
     await vi.advanceTimersByTimeAsync(0);
-    const newer = thread();
-    newer.projection.canonical_revision = 9;
-    newer.projection.projected_revision = 8;
-    getPage.mockResolvedValue(newer);
-    await controller.actions.openConversation();
-    expect(controller.getState().thread).toEqual(newer);
+    expect(api.evidence).toHaveBeenCalledTimes(2);
+    expect(controller.getState().source).toEqual(evidence());
     expect(controller.getState().result).toEqual(answer());
   });
   it('keeps an open thread in place when its reference passes a background check', async () => {
-    const { api, getPage } = await setup();
+    const { api } = await setup();
     await controller.actions.run(plan);
     const result = controller.getState().result!;
     const ref = result.page.rows[0].evidence[0];
     await controller.actions.openSource(ref);
-    await controller.actions.openConversation();
     const next = context();
     controller.actions.setContext({ ...next, projection: { ...next.projection, canonical_revision: 8 } });
-    expect(controller.getState()).toMatchObject({ source: evidence(), thread: thread(), sourceLoading: false });
+    expect(controller.getState()).toMatchObject({ source: evidence(), sourceLoading: false });
     expect(controller.getState().result).toBe(result);
     await vi.advanceTimersByTimeAsync(0);
     expect(api.evidence).toHaveBeenLastCalledWith(ref, expect.any(AbortSignal));
-    expect(getPage).toHaveBeenCalledOnce();
-    expect(controller.getState().thread).toEqual(thread());
-  });
-
-  it('discards late history and rechecks the new revision before displaying it', async () => {
-    const { api, getPage } = await setup();
-    await controller.actions.run(plan);
-    await controller.actions.openSource(answer().page.rows[0].evidence[0]);
-    let finish!: (value: ReturnType<typeof thread>) => void;
-    getPage.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const pending = controller.actions.openConversation();
-    await vi.advanceTimersByTimeAsync(0);
-    const signal = vi.mocked(api.evidence).mock.calls.at(-1)![1]!;
-    vi.mocked(api.evidence).mockRejectedValue(new Error('unavailable'));
-    const next = context();
-    controller.actions.setContext({ ...next, projection: { ...next.projection, canonical_revision: 8 } });
-    expect(signal.aborted).toBe(false);
-    finish(thread());
-    await pending;
-    await vi.advanceTimersByTimeAsync(0);
-    expect(controller.getState()).toMatchObject({ source: null, thread: null });
-    expect(controller.getState().result).toBeTruthy();
-    await vi.advanceTimersByTimeAsync(15 * 60_000);
-    expect(controller.getState().result).toBeNull();
+    expect(controller.getState().source).toEqual(evidence());
   });
 
   it('holds the shown answer through a reconnect and keeps its original expiry', async () => {
@@ -200,13 +171,7 @@ describe('Question lifecycle', () => {
     await controller.actions.openSource(answer(plan, 2).page.rows[0].evidence[0]);
     expect(api.evidence).not.toHaveBeenCalled();
   });
-  it('refuses conversation history from another account', async () => {
-    const { getPage } = await setup(); await controller.actions.run(plan);
-    await controller.actions.openSource(answer().page.rows[0].evidence[0]);
-    getPage.mockResolvedValue({ ...thread(), creator_account_id: 'synthetic-other' });
-    await controller.actions.openConversation();
-    expect(controller.getState().thread).toBeNull(); expect(controller.getState().source).toBeNull();
-  });
+
 });
 
 it('pages backward without mixing rows and without extending result expiry', async () => {
@@ -240,14 +205,13 @@ it('clears a refused quote and history without clearing the answer on revision c
   await controller.actions.run(plan);
   const ref = answer().page.rows[0].evidence[0];
   await controller.actions.openSource(ref);
-  await controller.actions.openConversation();
-  expect(Boolean(controller.getState().source?.text && controller.getState().thread)).toBe(true);
+  expect(Boolean(controller.getState().source?.items.length)).toBe(true);
   removed = true;
   const next = context();
   controller.actions.setContext({ ...next, viewRevision: 8, projection: { ...next.projection, canonical_revision: 8, status: 'pending' } });
   await vi.advanceTimersByTimeAsync(100);
   await expect(api.evidence(ref, new AbortController().signal)).rejects.toThrow('unavailable');
-  expect(controller.getState()).toMatchObject({ source: null, thread: null });
+  expect(controller.getState()).toMatchObject({ source: null });
   expect(controller.getState().result).toBeTruthy();
 });
 
@@ -260,7 +224,7 @@ it('drops a late quote response from the previous revision', async () => {
   controller.actions.setContext({ ...next, viewRevision: 8, projection: { ...next.projection, canonical_revision: 8 } });
   finish(evidence());
   await pending;
-  expect(Boolean(controller.getState().source?.text)).toBe(false);
+  expect(Boolean(controller.getState().source?.items[0].text)).toBe(false);
 });
 
 it('keeps the shorter source deadline across reconnects', async () => {
@@ -299,24 +263,22 @@ describe('source rechecks', () => {
   }
 
   async function shown() {
-    const { api, getPage } = await setup();
+    const { api } = await setup();
     await controller.actions.run(plan);
     const ref = answer().page.rows[0].evidence[0];
     await controller.actions.openSource(ref);
-    await controller.actions.openConversation();
     const check = vi.mocked(api.evidence);
     check.mockClear();
     const pending: Array<{ pass: () => void; refuse: () => void; signal?: AbortSignal }> = [];
     check.mockImplementation((_ref, signal) => new Promise((resolve, reject) => {
       pending.push({ pass: () => resolve(evidence()), refuse: () => reject(new Error('unavailable')), signal });
     }));
-    return { ...controller.getState(), check, pending, ref, getPage };
+    return { ...controller.getState(), check, pending, ref };
   }
 
   it('keeps the quote and history through twenty revisions with only one follow-up', async () => {
     const initial = await shown();
-    const visible = () => controller.getState().source === initial.source
-      && controller.getState().thread === initial.thread && !controller.getState().sourceLoading;
+    const visible = () => controller.getState().source?.reference.message_ref === initial.ref.message_ref && !controller.getState().sourceLoading;
     const changes: boolean[] = [];
     const stop = controller.subscribe(() => changes.push(visible()));
     for (let i = 8; i <= 27; i++) {
@@ -335,7 +297,6 @@ describe('source rechecks', () => {
     controller.actions.setContext(revision(27));
     expect(initial.check).toHaveBeenCalledTimes(2);
     for (const [ref] of initial.check.mock.calls) expect(ref).toEqual(initial.ref);
-    expect(initial.getPage).toHaveBeenCalledOnce();
     stop();
     expect(changes).not.toContain(false);
     expect(visible()).toBe(true);
@@ -348,11 +309,11 @@ describe('source rechecks', () => {
     controller.actions.setContext(revision(8));
     await vi.advanceTimersByTimeAsync(0);
     controller.actions.setContext(revision(9));
-    expect(controller.getState().thread).toBe(initial.thread);
+    expect(controller.getState().source).toBe(initial.source);
     initial.pending[0].refuse();
     await vi.advanceTimersByTimeAsync(0);
     expect(controller.getState()).toMatchObject({
-      source: null, thread: null, sourceLoading: false, sourceError: 'We couldn’t open this quote.',
+      source: null, sourceLoading: false, sourceError: 'We couldn’t open this message.',
     });
     expect(controller.getState().result).toBe(initial.result);
     expect(initial.check).toHaveBeenCalledOnce();
@@ -369,17 +330,16 @@ describe('source rechecks', () => {
     if (event === 'resync') controller.actions.setContext({ ...revision(8), readModelState: 'resyncing' });
     if (event === 'reconnect') controller.actions.setContext({ ...revision(8), connection: 'disconnected', session: null });
     if (event === 'gap') controller.actions.setContext(revision(10));
-    expect(controller.getState()).toMatchObject({ source: null, thread: null, sourceLoading: true });
+    expect(controller.getState()).toMatchObject({ source: null, sourceLoading: true });
     expect(initial.pending[0].signal?.aborted).toBe(true);
     if (event !== 'gap') controller.actions.setContext(revision(9));
     initial.pending[0].pass();
     await vi.advanceTimersByTimeAsync(0);
     expect(controller.getState().source).toBeNull();
-    expect(controller.getState().thread).toBeNull();
     expect(initial.check).toHaveBeenCalledTimes(2);
     initial.pending[1].pass();
     await vi.advanceTimersByTimeAsync(0);
-    expect(controller.getState()).toMatchObject({ source: evidence(), thread: thread() });
+    expect(controller.getState()).toMatchObject({ source: evidence() });
     expect(controller.getState().result).toBe(initial.result);
   });
 
@@ -395,7 +355,7 @@ describe('source rechecks', () => {
       negotiated_protocol_version: '2', server_version: 'synthetic',
     } });
     if (event === 'expiry') await vi.advanceTimersByTimeAsync(15 * 60_000);
-    expect(controller.getState()).toMatchObject({ source: null, thread: null, sourceLoading: false });
+    expect(controller.getState()).toMatchObject({ source: null, sourceLoading: false });
     expect(initial.pending[0].signal?.aborted).toBe(true);
     initial.pending[0].pass();
     await vi.advanceTimersByTimeAsync(0);
@@ -437,28 +397,27 @@ it('keeps a quote when the metrics change without rerunning the pinned question'
   expect(api.evidence).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])('removes a question, quote, thread and late history before the next answer, after a removal that is over: %s', async over => {
+it.each([false, true])('removes a question, card and late response before the next answer, after a removal that is over: %s', async over => {
   vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
   const stop = startReadiness(vi.fn(), 'scope');
   const publish = (analytics: 'ready' | 'starting', removals = 0) =>
     acceptReadiness({ binding: 'scope', inbox: 'ready', findings: analytics, analytics, removals });
   publish('ready');
   try {
-    const { api, getPage } = await setup();
+    const { api } = await setup();
     await controller.actions.run(plan);
     await controller.actions.openSource(evidence().reference);
-    await controller.actions.openConversation();
-    expect(controller.getState().thread).toBeTruthy();
-    const pending = Promise.withResolvers<ReturnType<typeof thread>>();
-    getPage.mockReturnValueOnce(pending.promise);
-    const late = controller.actions.openConversation();
+    expect(controller.getState().source).toBeTruthy();
+    const pending = Promise.withResolvers<ReturnType<typeof evidence>>();
+    vi.mocked(api.evidence).mockReturnValueOnce(pending.promise);
+    const late = controller.actions.openSource(evidence().reference);
     await Promise.resolve();
     publish(over ? 'ready' : 'starting', Number(over));
-    const empty = { result: null, source: null, thread: null, retrySource: undefined };
+    const empty = { result: null, source: null, retrySource: undefined };
     expect(controller.getState()).toMatchObject(empty);
-    pending.resolve(thread());
+    pending.resolve(evidence());
     await late;
-    expect(controller.getState()).toMatchObject(over ? { thread: null } : empty);
+    expect(controller.getState()).toMatchObject(over ? { source: null } : empty);
     publish('ready', Number(over));
     await vi.waitFor(() => expect(controller.getState().source).toEqual(evidence()));
     expect(api.answer).toHaveBeenCalledTimes(2);
@@ -483,7 +442,7 @@ it.each([0, 1])('takes an answer and its quote away with the first state after a
     controller.actions.setContext({ ...next, session, connection: 'reconnecting', readModelState: 'degraded' });
     expect(controller.getState()).toMatchObject({ result, source });
     stop.push({ removals });
-    expect(controller.getState()).toMatchObject(removals ? { result: null, source: null, thread: null } : { result, source });
+    expect(controller.getState()).toMatchObject(removals ? { result: null, source: null } : { result, source });
   } finally { stop(); }
 });
 

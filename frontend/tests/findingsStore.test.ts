@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FindingsClientError, type FindingsClient } from '../src/analytics/findingsClient';
 import { parseFindings, type FindingsResponse } from '../src/analytics/findingsContract';
-import type { SourceEvidence } from '../src/analytics/questionContract';
+import type { EvidenceContext } from '../src/analytics/questionContract';
 import { QuestionApiError } from '../src/services/questionApi';
 import { createFindingsPresentation, createFindingsStore, type FindingsStore } from '../src/store/findingsStore';
 import { expectedAccountRef } from '../src/analytics/questionContract';
@@ -15,7 +15,7 @@ let store: FindingsStore;
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 afterEach(() => { store?.actions.dispose(); vi.unstubAllGlobals(); });
 function setup(overrides: Partial<FindingsClient> = {}, presentation?: ReturnType<typeof createFindingsPresentation>) {
-  const api: FindingsClient = { context: vi.fn(async () => { throw new Error('Unavailable'); }), read: vi.fn(async (request) => parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request)),
+  const api: FindingsClient = { read: vi.fn(async (request) => parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request)),
     evidence: vi.fn(async (reference) => findingsSource(reference)), ...overrides };
   store = createFindingsStore(api, { presentation }); store.actions.setContext(baseline, context(), 'all');
   return api;
@@ -115,38 +115,15 @@ describe('findings store', () => {
     expect(store.getState().firstInsight).toBe(true);
   });
 
-  it('keeps raw context separate and clears it when the active category changes', async () => {
-    setup({ context: vi.fn(async (request, source) => ({ schema_version: 'analytics-evidence-context.v2',
-      reference: request.reference,
-      checked_at: source.checked_at, anchor_index: 0,
-      items: [{ reference: source.reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
-      has_earlier_stored_items: false, has_later_stored_items: true })) }); await ready();
-    const result = store.getState().result!;
-    await store.actions.openSource(result.evidence_page.items[0].reference);
-    await store.actions.showContext();
-    expect(store.getState().sourceContext?.items).toHaveLength(1);
-    expect(store.getState().result).toBe(result);
-    store.actions.setContext(baseline, context(), 'all', { task: 'message_topics', category_id: 'synthetic-topic' });
-    expect(store.getState().sourceContext).toBeNull();
-    expect(store.getState().source).toBeNull();
-  });
-
-  it('binds surrounding messages to the verified source and rejects late context after closing', async () => {
-    let resolve!: (value: Awaited<ReturnType<FindingsClient['context']>>) => void;
-    const api = setup({ context: vi.fn(() => new Promise((done) => { resolve = done; })) }); await ready();
+  it('rejects a late message card after closing', async () => {
+    const pending = Promise.withResolvers<EvidenceContext>();
+    setup({ evidence: () => pending.promise }); await ready();
     const reference = store.getState().result!.evidence_page.items[0].reference;
-    await store.actions.openSource(reference);
-    const source = store.getState().source!;
-    expect(source).not.toBeNull();
-    const pending = store.actions.showContext();
-    expect(api.context).toHaveBeenCalledWith(expect.objectContaining({ reference, expected_publication_id: baseline.publication_id }), source, expect.any(AbortSignal));
+    const opening = store.actions.openSource(reference);
     store.actions.closeSource();
-    resolve({ schema_version: 'analytics-evidence-context.v2', reference, checked_at: source.checked_at, anchor_index: 0,
-      items: [{ reference, text: source.text, direction: source.direction, browser_span: source.browser_span }],
-      has_earlier_stored_items: false, has_later_stored_items: false });
-    await pending;
-    expect(store.getState().sourceContext).toBeNull();
-    expect(store.getState().contextLoading).toBe(false);
+    pending.resolve(findingsSource(reference));
+    await opening;
+    expect(store.getState().source).toBeNull();
   });
 
   it('owns category identity and resets both pages across task/category changes', async () => {
@@ -168,7 +145,7 @@ describe('findings store', () => {
     let resolveRead!: (value: FindingsResponse) => void;
     const read = vi.fn<FindingsClient['read']>().mockImplementationOnce(() => new Promise((done) => { resolveRead = done; }))
       .mockImplementation(async (request) => parseFindings(findingsFilteredResponse(request), request));
-    let resolveSource!: (value: SourceEvidence) => void;
+    let resolveSource!: (value: EvidenceContext) => void;
     const evidence = vi.fn<FindingsClient['evidence']>(() => new Promise((done) => { resolveSource = done; }));
     setup({ read, evidence }); await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
     const firstSignal = read.mock.calls[0][1] as AbortSignal;
@@ -238,8 +215,8 @@ describe('findings store', () => {
     expect(store.getState().firstInsight).toBe(true);
   });
   it('discards a pending source when filters or source revision change', async () => {
-    let resolve!: (value: SourceEvidence) => void;
-    const evidence = vi.fn(() => new Promise<SourceEvidence>((done) => { resolve = done; }));
+    let resolve!: (value: EvidenceContext) => void;
+    const evidence = vi.fn(() => new Promise<EvidenceContext>((done) => { resolve = done; }));
     setup({ evidence }); await ready();
     const reference = store.getState().result!.evidence_page.items[1].reference;
     const pending = store.actions.openSource(reference);
@@ -264,7 +241,7 @@ describe('findings store', () => {
     await store.actions.openSource(ref); expect(store.getState().source).not.toBeNull();
     vi.mocked(api.evidence).mockResolvedValueOnce(findingsSource({ ...ref, source_version_digest: `sha256:${'9'.repeat(64)}` }));
     await store.actions.openSource(ref);
-    expect(store.getState().source).toBeNull(); expect(store.getState().sourceError).toMatch(/may have changed or been removed/);
+    expect(store.getState().source).toBeNull(); expect(store.getState().sourceError).toBe('We couldn’t open this message.');
   });
   it('refuses mixed immutable snapshots across evidence pages', async () => {
     const api = setup(); await ready();
@@ -292,31 +269,15 @@ it('distinguishes a quote timeout from a failed verification', async () => {
   setup({ evidence: limitedQuestions.evidence });
   await ready();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState().sourceError).toBe('Opening this quote took too long. Try again.');
+  expect(store.getState().sourceError).toBe('Opening this message took too long.');
   expect(store.getState().source).toBeNull();
 });
 
-it('retries surrounding messages in place without asking to refresh the results', async () => {
-  const api = setup();
+it('clears a quote whose report is no longer available', async () => {
+  setup({ evidence: async () => { throw new QuestionApiError('stale', 'Expired', true); } });
   await ready();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  const source = store.getState().source;
-  await store.actions.showContext();
-  expect(store.getState().contextError).toBe('We couldn’t open the surrounding messages. Try again.');
-  expect(store.getState().source).toBe(source);
-  await store.actions.showContext();
-  expect(api.context).toHaveBeenCalledTimes(2);
-  expect(api.read).toHaveBeenCalledTimes(1);
-});
-
-it('removes a quote whose report is no longer available during expansion', async () => {
-  setup({ context: async () => { throw new QuestionApiError('stale', 'Expired', true); } });
-  await ready();
-  await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState().source).toBeTruthy();
-  await store.actions.showContext();
-  expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.',
-    contextError: null, contextLoading: false });
+  expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.', retrySource: undefined });
 });
 
 it('keeps the selected quote until the next findings publication arrives', async () => {

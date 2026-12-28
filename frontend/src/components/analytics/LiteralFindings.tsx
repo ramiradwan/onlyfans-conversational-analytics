@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useState } from 'react';
 import { useStore } from 'zustand';
 
 import { ChartPanel } from './ChartPanel';
-import { MentionEvidenceDialog } from './MentionEvidenceDialog';
+import { MessageCard } from './MessageCard';
 import { ReadingTable } from './ReadingTable';
 import type { FindingsCategoryFilter, FindingsDirection } from '../../analytics/findingsContract';
 import type { FindingsScope } from '../../analytics/findingsPublication';
@@ -119,6 +119,6 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
         </Popover>
       </Stack>}
     </Stack>
-    <MentionEvidenceDialog {...dialog} />
+    <MessageCard {...dialog} />
   </ChartPanel>;
 }

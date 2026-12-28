@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
-import type { EvidenceContext, QuestionEvidence, SourceEvidence } from '../analytics/questionContract';
+import type { EvidenceContext, QuestionEvidence } from '../analytics/questionContract';
 import { startupCopy, stepCopy } from '../services/startupCopy';
 import { namedStep, onResultsRemoved, readiness, removedAfter, resultVersion, subscribeReadiness, subscribeSteps, type Store } from '../services/startupReadiness';
 import type { FindingsState, FindingsStore } from '../store/findingsStore';
@@ -83,32 +83,31 @@ export function useReportReset(clear: () => void, conversations?: () => readonly
   useLayoutEffect(() => onResultsRemoved('findings', clear, conversations));
 }
 
-type Quote = { source: SourceEvidence | null; sourceContext?: EvidenceContext | null; contextLoading?: boolean; sourceLoading?: boolean };
-type Choice = { id: string; conversation: string; expanded?: boolean; span?: QuestionEvidence['span']; page?: string; verified?: Quote };
+type Quote = { source: EvidenceContext | null; sourceLoading?: boolean };
+type Choice = { id: string; conversation: string; span?: QuestionEvidence['span']; page?: string; verified?: Quote };
 
 // A publication may retain the verified quote. A removal keeps only the selection.
 export function useRenewedSource(state: Quote | null, page: string | undefined, waiting: boolean,
   open: (matches: (ref: QuestionEvidence) => boolean, choice: Choice) => void, conversations?: () => readonly string[]) {
   const [choice, set] = useState<Choice | null>(null);
-  const withdraw = useCallback(() => set(last => last && { id: last.id, conversation: last.conversation, expanded: last.expanded, span: last.span }), []);
+  const withdraw = useCallback(() => set(last => last && { id: last.id, conversation: last.conversation, span: last.span }), []);
   useReportReset(withdraw, conversations);
   const due = choice && (!choice.page || choice.page !== page);
   const source = state?.source;
-  const context = state?.sourceContext;
   useLayoutEffect(() => {
     if (waiting) return;
     if (choice && due) {
       if (page) open(ref => ref.message_ref === choice.id && ref.conversation_ref === choice.conversation, choice);
       set(page ? { ...choice, page } : null);
     } else if (source && page) {
-      if (source !== choice?.verified?.source || context !== choice.verified.sourceContext || Boolean(context || state?.contextLoading) !== choice.expanded)
-        set({ id: source.reference.message_ref, conversation: source.reference.conversation_ref, span: source.reference.span, page, expanded: Boolean(context || state?.contextLoading),
-          verified: { source, sourceContext: context } });
+      if (source !== choice?.verified?.source)
+        set({ id: source.reference.message_ref, conversation: source.reference.conversation_ref, span: source.reference.span, page,
+          verified: { source } });
     } else if (choice && !state?.sourceLoading) set(null);
   });
   const held = waiting || due || state?.sourceLoading ? choice?.verified : null;
   return {
-    display: { source: source ?? held?.source ?? null, sourceContext: context ?? held?.sourceContext,
+    display: { source: source ?? held?.source ?? null,
       sourceLoading: !held && Boolean(due || state?.sourceLoading) },
     defer: (ref: QuestionEvidence) => set({ id: ref.message_ref, conversation: ref.conversation_ref, span: ref.span }),
     cancel: () => set(null),
@@ -119,10 +118,10 @@ export function useRenewedSource(state: Quote | null, page: string | undefined, 
 export function useFindingSource(state: FindingsState | LiteralsState, actions: FindingsStore['actions'] | LiteralsStore['actions'],
   waiting: boolean) {
   const result = state.result;
-  const dialog = useRenewedSource(state, result?.publication.publication_id, waiting, (matchesMessage, { span, expanded }) => {
+  const dialog = useRenewedSource(state, result?.publication.publication_id, waiting, (matchesMessage, { span }) => {
     const matches = result?.evidence_page.items.filter(item => matchesMessage(item.reference));
     const item = matches?.find(entry => entry.reference.span?.start === span?.start) ?? matches?.[0];
-    if (item) void actions.openSource(item.reference).then(() => { if (expanded) void actions.showContext(); });
+    if (item) void actions.openSource(item.reference);
   });
   return { state: { ...state, ...dialog.display }, actions: { ...actions,
     openSource: async (ref: QuestionEvidence) => waiting ? dialog.defer(ref) : actions.openSource(ref),

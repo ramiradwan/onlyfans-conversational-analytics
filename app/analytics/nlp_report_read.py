@@ -6,10 +6,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from app.analytics.canonical_source import read_report_evidence, read_transaction_evidence
+from app.analytics.canonical_source import read_report_evidence
 from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
-from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.errors import InvalidAnalyticsRequest, ProjectionStorageUnavailable, ProjectionUnavailable
 from app.analytics.nlp_findings_store import require_erasure_idle
 from app.analytics.nlp_report_maintenance import (
@@ -377,31 +376,6 @@ def read_page(resources, policy, request, budget, query, present):
         raise ReportReadUnavailable('report_invalid') from None
     resources.evidence.bind_report(policy, bindings, resources.report_clock(), budget, epoch, source_cut=cut)
     return response
-
-
-def resolve_report(resources, policy, reference, *, cancellation_check):
-    def exact(ref, entry, budget):
-        location = entry.location
-
-        def pinned(db, state, selected):
-            if entry.source_cut != report_cut(state) or state['availability'] != 'available':
-                raise EvidenceUnavailable()
-
-        def verify(c, account, state, _):
-            message = read_transaction_evidence(c, account, location, budget, exclude_system=True)
-            now = resources.report_clock()
-            if (message is None or (ref.span is not None and ref.span.end > len(message.text))
-                    or ref.sent_at <= historical_retention_cutoff(now)):
-                raise EvidenceUnavailable()
-            expected = message.reference(ref.span).model_copy(update={'source_revision': ref.source_revision})
-            if expected.model_dump() != ref.model_dump(exclude={'report_publication'}):
-                raise EvidenceUnavailable()
-            return message
-
-        return read_report(resources, policy, budget, pinned, verify=verify, evidence_reference=ref,
-                           chats=lambda *_: {location.conversation_id})
-
-    return resources.evidence.resolve(policy, reference, report_read=exact, cancellation_check=cancellation_check)
 
 
 def _publication(state):

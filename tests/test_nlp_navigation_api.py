@@ -8,6 +8,7 @@ from app.analytics.errors import ProjectionBackpressure, ProjectionUnavailable
 from app.analytics.nlp_navigation import NavigationRegistry
 from app.models.insights import GroupedFindingsRequest
 from app.nlp.navigation import navigation_identity
+from tests.evidence_cards import card_item, post_card
 from tests.test_nlp_navigation_read import descriptor
 from tests.test_nlp_read_projection import ready, report_snapshot
 
@@ -46,8 +47,8 @@ def test_grouped_http_reuses_saved_report_and_exact_source_evidence(navigation_a
         assert body[field] == flat.json()[field]
     reference = next(item['reference'] for item in body['evidence_page']['items']
                      if item['reference']['span'] and item['reference']['span']['start'] == 7)
-    source = api.client.post('/api/v1/insights/questions/evidence', json=reference)
-    assert source.status_code == 200 and source.json()['text'][7:11] == 'echo'
+    source = post_card(api.client, reference)
+    assert source.status_code == 200 and card_item(source)['text'][7:11] == 'echo'
     with ready.fixture.stores.projections.database.read() as db:
         assert report_snapshot(db) == before
     assert not api.scheduled

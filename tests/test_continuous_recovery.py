@@ -16,6 +16,7 @@ from app.analytics.query_runtime import QuestionResources
 from app.analytics.scheduling import InProcessProjectionScheduler
 from app.persistence.retention import CreatorVaultRetention
 from app.services import insights_service
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import (
     ACCOUNT, NOW, advance, check_summary, cleanup, insert_message, make_fixture, reopen_fixture, stored_ids,
 )
@@ -466,10 +467,10 @@ def test_question_evidence_expires_at_the_exact_source_deadline(ready):
         assert result.question.retention_cutoff_exclusive == sent - timedelta(minutes=1)
         reference = result.page.rows[0].evidence[0]
         assert reference.sent_at == sent
-        resources.resolve(who, reference)
+        read_card(resources, who, reference)
         ready.clock.now = sent + timedelta(days=90)
         with pytest.raises(EvidenceUnavailable):
-            resources.resolve(who, reference)
+            read_card(resources, who, reference)
         with pytest.raises(ProjectionUnavailable):
             resources.execute(who, plan)
         ready.follow()

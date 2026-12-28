@@ -4,7 +4,7 @@ import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, Response
 from starlette.concurrency import run_in_threadpool
 
-from app.analytics.evidence_contracts import ResolvedEvidence
+from app.analytics.evidence_contracts import ResolvedEvidenceContext
 from app.api.activation import require_activated_runtime
 from app.api.dependencies import get_authenticated_account_session, account_bound_to_session, require_analytics_account
 from app.api.security import verify_csrf_token, verify_same_origin
@@ -68,7 +68,7 @@ def saved_view(contribution_id: str, policy=Depends(get_authenticated_account_se
         ) from None
 
 
-@router.post('/results/{contribution_id}/evidence', response_model=ResolvedEvidence,
+@router.post('/results/{contribution_id}/evidence', response_model=ResolvedEvidenceContext,
              openapi_extra=_evidence_request_schema())
 async def saved_evidence(contribution_id: str, request: Request, response: Response,
                          policy=Depends(get_authenticated_account_session)):

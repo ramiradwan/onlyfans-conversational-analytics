@@ -21,6 +21,7 @@ from app.persistence.text_analysis_authority import FixtureTextAnalysisLifecycle
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.runtime_policy import AuthContext
 from app.security.text_analysis_policy import encode_run_context
+from tests.evidence_cards import read_card
 from tests.continuous_analytics_fixture import ACCOUNT, advance, cleanup, insert_message, make_fixture
 from tests.test_history_kind_adoption import synthetic_kind
 from tests.test_nlp_processing_publication import ConformanceAdapter, FixtureDependencies, failed_response
@@ -147,12 +148,12 @@ def test_canonical_literals_publish_exact_unicode_and_paused_reads_do_not_execut
     }
     spans = set()
     for item in first.evidence_page.items:
-        resolved = resources.resolve(identity.policy, item.reference)
+        resolved = read_card(resources, identity.policy, item.reference)
         span = item.reference.span
         spans.add((span.start, span.end))
-        assert resolved.text == TEXT
+        assert resolved.anchor.text == TEXT
         assert TEXT[span.start:span.end] in ('cafe\u0301', 'caf\u00e9', 'Caf\u00e9')
-        assert (resolved.browser_span.start, resolved.browser_span.end) == (span.start+1, span.end+1)
+        assert (resolved.anchor.browser_span.start, resolved.anchor.browser_span.end) == (span.start+1, span.end+1)
     assert len(spans) == 3
     assert resources.findings(identity.policy, request) == first
     resources.close()

@@ -1,19 +1,20 @@
-"""Bounded context around a registered finding, on its exact source cut."""
+"""Read one checked message card for a finding, question or preview."""
 from datetime import datetime, timedelta
 
 from pydantic import ValidationError
 
-from app.analytics.canonical_source import read_transaction_evidence
+from app.analytics.canonical_source import UnreadableEvidence, read_transaction_evidence
 from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.evidence_contracts import (
-    MAX_EVIDENCE_CONTEXT_BYTES, EvidenceContextItem, EvidenceContextRequest, EvidenceLocation, EvidenceMessage,
-    ResolvedEvidenceContext,
+    EvidenceContextItem, EvidenceContextRequest, EvidenceLocation, EvidenceMessage,
+    ResolvedEvidenceContext, browser_span,
 )
 from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
 from app.analytics.nlp_report_read import _accept, _latest_admitted, read_report, report_cut
-from app.analytics.query_execution import REPORT_READ_WALL_CLOCK_MS, QuestionBudget, QuestionLimits
-from app.analytics.query_sql import bounded_sql
-from app.models.question_evidence import ReportEvidenceReference, SourceSpan
+from app.analytics.query_execution import QuestionLimitExceeded
+from app.analytics.query_sql import source_snapshot
+from app.models.question_evidence import ReportEvidenceReference
+from app.persistence.database import inbox_title
 from app.protocol.common import MessageObservation
 
 
@@ -48,15 +49,25 @@ def read_reply_target(connection, account_id, location, budget, *, now: datetime
 def neighbors(db, source, account, location, request, now, budget, *, report=None):
     ref = request.reference
     visible_through = max(now, _latest_admitted(report, ref.account_ref, budget)) if report is not None else now
-    locations, anchor, earlier, later = source.evidence_context_locations(
-        db, account, location, request.before, request.after, budget,
-        cutoff=historical_retention_cutoff(now), now=visible_through, report=report)
+    # Each visible message costs two records on each snapshot. Leave room
+    # for the chat title and both checks of the original before seeking.
+    reserve = 4 * (request.before + 1 + request.after) + 1 + (11 if request.include_reply else 0)
+    try:
+        locations, anchor, earlier, later = source.evidence_context_locations(
+            db, account, location, request.before, request.after, budget, reserve=reserve,
+            cutoff=historical_retention_cutoff(now), now=visible_through, report=report)
+    except QuestionLimitExceeded:
+        budget.check()  # A timeout or cancellation still aborts the read.
+        locations, anchor, earlier, later = (location,), 0, False, False
     if (not 1 <= len(locations) <= request.before + request.after + 1
             or not 0 <= anchor < len(locations) or locations[anchor] != location):
         raise EvidenceUnavailable()
-    messages = []
-    for index, loc in enumerate(locations):
-        message = read_transaction_evidence(db, account, loc, budget, exclude_system=index == anchor)
+
+    def read(loc):
+        message = read_transaction_evidence(db, account, loc, budget, exclude_system=loc == location,
+                                            distinguish_unreadable=loc != location)
+        if isinstance(message, UnreadableEvidence):
+            return None
         if message is None or message.source_revision < ref.source_revision:
             raise EvidenceUnavailable()
         if report is not None:
@@ -65,10 +76,13 @@ def neighbors(db, source, account, location, request, now, budget, *, report=Non
                 (ref.account_ref, loc.message_id, loc.conversation_id)).fetchone()
             if row is None or "sha256:" + row[0] != message.reference().source_version_digest:
                 raise EvidenceUnavailable()
-        messages.append(message)
+        return message
+
+    messages = [read(loc) for loc in locations]
+    if None in messages:
+        messages, anchor = [messages[anchor]], 0
     target = None
-    # Leave enough budget to recheck every visible item and both link endpoints.
-    if request.include_reply and budget.records_examined + 2 * len(messages) + 11 <= budget.limits.max_records:
+    if request.include_reply:
         target = read_reply_target(db, account, location, budget, now=now)
         if target is not None and target.source_revision < ref.source_revision:
             target = None
@@ -92,11 +106,16 @@ def _verified_reply(db, account, request, messages, anchor, target, now, budget)
     for index, message in enumerate(messages):
         if message.location == target.location:
             return index if index != anchor else None
-    ref = ReportEvidenceReference(**target.reference().model_dump(exclude={"source_revision"}),
-                                  source_revision=request.reference.source_revision,
-                                  report_publication=request.expected_publication_id)
-    return EvidenceContextItem(reference=ref, text=current.text, direction=current.direction,
-                               stored_version_kept=current.stored_version_kept)
+    return _item(current, request)
+
+
+def _item(message, request, span=None):
+    ref = message.reference(span).model_copy(update={"source_revision": request.reference.source_revision})
+    if request.expected_publication_id is not None:
+        ref = ReportEvidenceReference(**ref.model_dump(), report_publication=request.expected_publication_id)
+    return EvidenceContextItem(reference=ref, text=message.text, direction=message.direction,
+                               stored_version_kept=message.stored_version_kept,
+                               browser_span=browser_span(message.text, span))
 
 
 def verify_neighbors(db, account, request, page, now, budget):
@@ -105,53 +124,63 @@ def verify_neighbors(db, account, request, page, now, budget):
     items = []
     for index, observed in enumerate(messages):
         current = read_transaction_evidence(db, account, observed.location, budget, exclude_system=index == anchor)
-        if (current is None or current.reference().source_version_digest != observed.reference().source_version_digest
+        if (current is None or current.source_revision < request.reference.source_revision
+                or current.reference().source_version_digest != observed.reference().source_version_digest
                 or not cutoff < observed.sent_at <= (visible_through or now)):
             raise EvidenceUnavailable()
         span = request.reference.span if index == anchor else None
-        ref = ReportEvidenceReference(**observed.reference(span).model_dump(exclude={"source_revision"}),
-                                      source_revision=request.reference.source_revision,
-                                      report_publication=request.expected_publication_id)
-        if index == anchor and ref != request.reference:
+        item = _item(current, request, span)
+        if index == anchor and item.reference != request.reference:
             raise EvidenceUnavailable()
-        browser_span = None if span is None else SourceSpan(
-            start=len(observed.text[:span.start].encode('utf-16-le')) // 2,
-            end=len(observed.text[:span.end].encode('utf-16-le')) // 2)
-        items.append(EvidenceContextItem(reference=ref, text=current.text, direction=current.direction,
-                                         stored_version_kept=current.stored_version_kept, browser_span=browser_span))
-    context = ResolvedEvidenceContext(reference=request.reference, checked_at=now,
-        anchor_index=anchor, items=items, has_earlier_stored_items=earlier, has_later_stored_items=later)
+        items.append(item)
+    location = messages[anchor].location
+    budget.consume()
+    chat = db.execute("""SELECT display_name, platform_user_id FROM account_chats
+        WHERE creator_account_id=? AND chat_id=? AND is_deleted=0""",
+        (account, location.conversation_id)).fetchone()
+    if chat is None:
+        raise EvidenceUnavailable()
     reply = _verified_reply(db, account, request, messages, anchor, target, now, budget)
-    if reply is None:
-        return context
-    linked = context.model_copy(update={"reply_to": reply})
-    if len(linked.model_dump_json().encode("utf-8")) > MAX_EVIDENCE_CONTEXT_BYTES:
-        return context
-    return ResolvedEvidenceContext.model_validate(linked)
+    fields = dict(reference=request.reference, checked_at=now, location=location,
+                  conversation_title=inbox_title(chat),
+                  has_earlier_stored_items=earlier, has_later_stored_items=later)
+    try:
+        return ResolvedEvidenceContext(**fields, anchor_index=anchor, items=items, reply_to=reply)
+    except ValidationError as error:
+        if error.errors(include_input=False)[0]['type'] != 'evidence_context_byte_limit':
+            raise
+    # Only the optional surroundings can be dropped. Keep the checked original.
+    if isinstance(reply, int):
+        reply = items[reply]
+    return ResolvedEvidenceContext(**fields, anchor_index=0, items=[items[anchor]], reply_to=reply)
 
 
 def read_context(resources, policy, request, *, cancellation_check=None):
     account = resources._remember(policy)
-    budget = QuestionBudget(QuestionLimits(max_records=128, wall_clock_ms=REPORT_READ_WALL_CLOCK_MS),
-                            cancellation_check=lambda: resources._cancelled(account, cancellation_check))
+    budget = resources.evidence.budget(lambda: resources._cancelled(account, cancellation_check), max_records=128)
     try:
         request = EvidenceContextRequest.model_validate(request)
-        if request.expected_publication_id != request.reference.report_publication:
-            raise EvidenceUnavailable()
-        with resources.evidence.registered_report(policy, request.reference, budget) as entry:
+        with resources.evidence.registered(policy, request.reference, budget) as entry:
             def select(db, state, selected):
-                if (state['availability'] != 'available' or entry.source_cut != report_cut(state)
-                        or request.expected_publication_id != request.reference.report_publication):
+                if state['availability'] != 'available' or entry.source_cut != report_cut(state):
                     raise EvidenceUnavailable()
-                with resources.source.history.database.read_snapshot() as c, bounded_sql(c, budget):
+                with source_snapshot(resources.source.history.database, budget) as c:
                     return neighbors(c, resources.source, account, entry.location, request,
                                      resources.report_clock(), budget, report=db)
 
             def verify(c, account, state, page):
                 return verify_neighbors(c, account, request, page, resources.report_clock(), budget)
 
-            result = read_report(resources, policy, budget, select, verify=verify, evidence_reference=request.reference,
-                                 chats=lambda *_: {entry.location.conversation_id})
+            if isinstance(request.reference, ReportEvidenceReference):
+                result = read_report(resources, policy, budget, select, verify=verify,
+                                     evidence_reference=request.reference,
+                                     chats=lambda *_: {entry.location.conversation_id})
+            else:
+                with resources.evidence.question_snapshot(entry, account, budget) as c:
+                    page = neighbors(c, resources.source, account, entry.location, request,
+                                     resources.report_clock(), budget)
+                with resources.evidence.question_snapshot(entry, account, budget) as c:
+                    result = verify(c, account, None, page)
             oldest = min(item.reference.sent_at for item in result.items)
             if isinstance(result.reply_to, EvidenceContextItem):
                 oldest = min(oldest, result.reply_to.reference.sent_at)

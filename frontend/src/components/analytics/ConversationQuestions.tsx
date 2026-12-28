@@ -2,7 +2,7 @@ import { Alert, Box, Button, MenuItem, Stack, TableBody, TableCell, TableContain
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useStore } from 'zustand';
 
-import { QuestionSourceDialog } from './QuestionSourceDialog';
+import { MessageCard } from './MessageCard';
 import { ReadingTable } from './ReadingTable';
 import { formatMessageTime } from '../../analytics/formatAnalytics';
 import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
@@ -203,6 +203,6 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
       </Stack>
     </Panel>
     </Covered>
-    <QuestionSourceDialog state={state} actions={questions.actions} />
+    <MessageCard origin="questions" state={state} actions={questions.actions} />
   </>;
 }

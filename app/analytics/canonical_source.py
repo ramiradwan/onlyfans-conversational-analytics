@@ -164,7 +164,8 @@ class HistoryAnalyticsSource:
                 connection, account_id, location, budget, source_tokens=self._tokens, exclude_system=True,
             )
 
-    def evidence_context_locations(self, db, account_id, location, before, after, budget, *, cutoff, now, report=None):
+    def evidence_context_locations(self, db, account_id, location, before, after, budget, *,
+                                   cutoff, now, report=None, reserve=0):
         """Seek UTC time buckets, then order bounded candidates at full precision."""
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.query_contracts import utc_instant
@@ -175,7 +176,7 @@ class HistoryAnalyticsSource:
                 or not db.in_transaction):
             raise EvidenceUnavailable()
         location = EvidenceLocation.model_validate(location)
-        record_limit = min(budget.limits.max_records,
+        record_limit = min(budget.limits.max_records - reserve,
                            budget.records_examined + EVIDENCE_CONTEXT_TIMESTAMP_ROW_LIMIT)
 
         def consume(count=1):

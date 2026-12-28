@@ -1,9 +1,9 @@
 import { analyticsDeadline, readStoreData, scoped, type Store } from './startupReadiness';
 import {
-  evidenceContextRequest, parseEvidenceContext, type EvidenceContextRequest, type EvidenceContext,
-  parseQuestionResult, parseSourceEvidence, questionCatalog, evidenceReference, questionPlan,
+  evidenceContextRequest, parseEvidenceContext, type EvidenceContext,
+  parseQuestionResult, questionCatalog, questionPlan,
   QuestionContractError, type QuestionCatalog, type QuestionEvidence, type QuestionPlan,
-  type QuestionResult, type SourceEvidence,
+  type QuestionResult,
 } from '../analytics/questionContract';
 
 export class QuestionApiError extends Error {
@@ -13,38 +13,24 @@ export class QuestionApiError extends Error {
   }
 }
 
-export const contextUnavailable = 'Surrounding messages aren’t available.';
-
-class ContextUnavailableError extends QuestionApiError {
-  constructor() { super('unavailable', contextUnavailable); }
-}
-
-const messageUnavailable = 'This message is no longer available.';
-export const contextRetry = 'We couldn’t open the surrounding messages. Try again.';
-
-export function contextFailure(error: unknown) {
-  if (error instanceof QuestionApiError && error.invalidatesReport) {
-    return { source: null, sourceError: messageUnavailable };
-  }
-  return { contextError: error instanceof ContextUnavailableError ? error.message : contextRetry };
-}
-
 export class QuoteTimeoutError extends QuestionApiError {
-  constructor() { super('error', 'Opening this quote took too long. Try again.'); }
+  constructor() { super('error', 'Opening this message took too long.'); }
 }
 
-export function quoteFailure(error: unknown, retrySource?: () => void, fallback = 'We couldn’t open this quote.') {
+export const missingMessage = { sourceError: 'This message is no longer available.', retrySource: undefined };
+
+export function quoteFailure(error: unknown, retrySource?: () => void) {
   if (error instanceof QuoteTimeoutError) {
-    return { sourceError: retrySource ? error.message : 'This quote can’t be opened right now.', retrySource };
+    return { sourceError: retrySource ? error.message : 'This message can’t be opened right now.', retrySource };
   }
-  return { sourceError: fallback, retrySource: undefined };
+  if (error instanceof QuestionApiError && error.state === 'stale') return missingMessage;
+  return { sourceError: 'We couldn’t open this message.', retrySource: undefined };
 }
 
 export interface QuestionApi {
   catalog(signal?: AbortSignal): Promise<QuestionCatalog>;
   answer(plan: QuestionPlan, signal?: AbortSignal): Promise<QuestionResult>;
-  evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<SourceEvidence>;
-  context(request: EvidenceContextRequest, source: SourceEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
+  evidence(reference: QuestionEvidence, signal?: AbortSignal, surrounding?: boolean): Promise<EvidenceContext>;
   clear(signal?: AbortSignal): Promise<void>;
 }
 interface Options {
@@ -81,18 +67,15 @@ function httpError(status: number, value: unknown, method: string, path: string)
   const invalidated = code === 'report_expired' || code === 'report_publication_changed'
     || code === 'report_evidence_changed' || code === 'report_selection_changed'
     || code === 'analytics_question_cursor_stale' || code === 'analytics_question_cursor_invalid';
-  if (status === 404 && path === '/evidence/context' && code === 'analytics_evidence_unavailable') {
-    return new ContextUnavailableError();
-  }
   if (status === 404 || invalidated) {
     return new QuestionApiError('stale', 'These results or source messages are no longer available. Run the question again.', true,
-      !invalidated && status === 404 && path === '/evidence');
+      !invalidated && status === 404 && path === '/evidence/context');
   }
   if (status === 503 && (availability === 'building' || detail === 'starting' || code === 'starting')) {
     return new QuestionApiError('building', 'We couldn’t answer this question.');
   }
   if (code === 'analytics_question_limit_exceeded') {
-    if (method === 'POST' && path === '/evidence') return new QuoteTimeoutError();
+    if (method === 'POST' && path === '/evidence/context') return new QuoteTimeoutError();
     return new QuestionApiError('unavailable', method === 'POST' && !path
       ? 'This question could not be completed. Try again.' : 'This request could not be completed. Try again.');
   }
@@ -136,15 +119,10 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
     } catch (error) {
       if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
       if (error instanceof QuestionApiError) throw error;
-      if (controller.signal.aborted && method === 'POST' && path === '/evidence') throw new QuoteTimeoutError();
+      if (controller.signal.aborted && method === 'POST' && path === '/evidence/context') throw new QuoteTimeoutError();
       if (error instanceof QuestionContractError) throw error;
       throw new QuestionApiError('error', 'The app could not be reached. Check that it is running and try again.');
     } finally { cancelDeadline(); signal?.removeEventListener('abort', abort); }
-  }
-  async function evidence(reference: QuestionEvidence, signal?: AbortSignal) {
-    const checked = evidenceReference.safeParse(reference);
-    if (!checked.success) throw new QuestionContractError();
-    return parseSourceEvidence(await request('POST', '/evidence', checked.data, signal), checked.data);
   }
   return {
     async catalog(signal) {
@@ -157,21 +135,9 @@ export function createQuestionApi(options: Options = {}): QuestionApi {
       if (!checked.success) throw new QuestionContractError();
       return parseQuestionResult(await request('POST', '', checked.data, signal), checked.data);
     },
-    evidence,
-    async context(input, source, signal) {
-      const checked = evidenceContextRequest.safeParse(input);
-      if (!checked.success) throw new QuestionContractError();
-      try {
-        return parseEvidenceContext(await request('POST', '/evidence/context', checked.data, signal), checked.data, source);
-      } catch (error) {
-        if (!(error instanceof ContextUnavailableError) || signal?.aborted) throw error;
-        // A missing message can be the quote itself or any other row in the group.
-        const current = await evidence(checked.data.reference, signal);
-        if (current.text !== source.text || current.direction !== source.direction) {
-          throw new QuestionApiError('stale', messageUnavailable, true);
-        }
-        throw error;
-      }
+    async evidence(reference, signal, surrounding = true) {
+      const input = evidenceContextRequest(reference, surrounding);
+      return parseEvidenceContext(await request('POST', '/evidence/context', input, signal), input.reference, surrounding);
     },
     async clear(signal) { await request('DELETE', '/evidence', undefined, signal); },
   };

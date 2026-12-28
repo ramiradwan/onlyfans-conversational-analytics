@@ -2,37 +2,33 @@ import { createStore } from 'zustand';
 
 import {
   evidenceKey, expectedAccountRef, QuestionContractError, snapshotKey,
-  type QuestionCatalog, type QuestionEvidence, type QuestionPlan, type QuestionResult, type SourceEvidence,
+  type QuestionCatalog, type QuestionEvidence, type QuestionPlan, type QuestionResult, type EvidenceContext,
 } from '../analytics/questionContract';
-import type { MessagePageResponse, StateChange } from '../protocol';
+import type { StateChange } from '../protocol';
 import { isLive, type BridgeTransportState } from './transportStore';
-import { createMessageApi, type MessageApi } from '../services/messageApi';
 import { createQuestionApi, QuestionApiError, quoteFailure, type QuestionApi } from '../services/questionApi';
 import { onResultsRemoved, readiness, subscribeReadiness, resultVersion, waitForReady } from '../services/startupReadiness';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'dataRevision' | 'viewRevision' | 'publications' | 'projection' | 'coverage' | 'connection' | 'readModelState'>;
 const sourceRevision = (context: Context) => [context.dataRevision ?? context.viewRevision, context.projection.canonical_revision].join('/');
-type Selection = { reference: QuestionEvidence; before?: string | null };
-type SelectedSource = Selection & { checkedRevision: string | null; checking: boolean; due: boolean };
+type SelectedSource = { reference: QuestionEvidence; checkedRevision: string | null; checking: boolean; due: boolean };
 
 export interface QuestionState {
   status: 'idle' | 'loading' | 'running' | 'ready' | 'building' | 'unavailable' | 'stale' | 'error';
   message: string | null;
   catalog: QuestionCatalog | null;
   result: QuestionResult | null;
-  source: SourceEvidence | null;
+  source: EvidenceContext | null;
   sourceLoading: boolean;
-  thread: MessagePageResponse | null;
-  threadPhase: 'evidence' | 'messages' | null;
   sourceError: string | null; retrySource?: () => void;
   pageNumber: number;
   canRun: boolean;
 }
 const initial: QuestionState = { status: 'idle', message: null, catalog: null,
-  result: null, source: null, sourceLoading: false, thread: null,
-  threadPhase: null, sourceError: null, retrySource: undefined, pageNumber: 1, canRun: false };
+  result: null, source: null, sourceLoading: false,
+  sourceError: null, retrySource: undefined, pageNumber: 1, canRun: false };
 
-export function createQuestionStore(api: QuestionApi = createQuestionApi(), messages: MessageApi = createMessageApi()) {
+export function createQuestionStore(api: QuestionApi = createQuestionApi()) {
   const store = createStore<QuestionState>(() => ({ ...initial }));
   let context: Context | null = null;
   let sessionId: string | undefined;
@@ -41,7 +37,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
   let expiry: ReturnType<typeof setTimeout> | null = null;
   let requests: QuestionPlan[] = [];
   let stopRenewal: (() => void) | undefined;
-  let reopen: { message: string; thread: boolean } | null = null;
+  let reopen: string | null = null;
   let pending: { plan: QuestionPlan; number: number } | null = null;
   let retries = 0;
   let published: (() => void) | undefined;
@@ -55,8 +51,8 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     pending = reopen = null;
     selectedSource = null;
     abort(); clearTimer(); requests = []; selectedSnapshot = null; expiresAt = 0;
-    store.setState({ result: null, source: null, thread: null, sourceError: null, retrySource: undefined,
-      sourceLoading: false, threadPhase: null, status: 'stale',
+    store.setState({ result: null, source: null, sourceError: null, retrySource: undefined,
+      sourceLoading: false, status: 'stale',
       message: store.getState().canRun ? message : store.getState().message, pageNumber: 1 });
   }
   const begin = () => { abort(); request = new AbortController(); return { id: sequence, signal: request.signal }; };
@@ -67,7 +63,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     const known = error instanceof QuestionApiError;
     store.setState({ status: known ? error.state : 'error',
       message: known || error instanceof QuestionContractError ? error.message : 'The question could not be completed. Try again.',
-      result: null, source: null, thread: null, sourceLoading: false, threadPhase: null });
+      result: null, source: null, sourceLoading: false });
   }
   async function catalog() {
     if (!context?.creatorAccountId) return;
@@ -81,14 +77,14 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
   function renew() {
     const state = store.getState();
     if (!readiness() || (!state.result && (state.status !== 'running' || !requests.length))) return;
-    if (selectedSource) reopen = { message: selectedSource.reference.message_ref, thread: selectedSource.before !== undefined };
+    if (selectedSource) reopen = selectedSource.reference.message_ref;
     selectedSource = null;
     selectedSnapshot = null;
     if (state.result) retries = 0;
     pending = { plan: requests[0], number: 1 };
     requests = [];
     if (state.canRun) void page(pending.plan, 1, true);
-    else store.setState({ result: null, source: null, thread: null, sourceError: null, retrySource: undefined });
+    else store.setState({ result: null, source: null, sourceError: null, retrySource: undefined });
   }
   function setContext(next: Context, changes?: readonly StateChange[]) {
     stopRenewal ??= onResultsRemoved('metrics', renew);
@@ -123,9 +119,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     const location = state.source?.location;
     const removed = location && changes?.some(change =>
       (change.type === 'conversation.delete' || change.type === 'message.tail.delete')
-      && change.conversation_id === location.conversation_id
-      && (change.type === 'conversation.delete' || change.message_id === location.message_id
-        || state.thread?.items.some(item => item.message_id === change.message_id)));
+      && change.conversation_id === location.conversation_id);
     const hide = selectedSource && (removed || gap && !next.session?.binding);
     if (!hide && sameSession && state.canRun === canRun && (canRun || state.message === message)) {
       if (!canRun || !selectedSource) return;
@@ -145,7 +139,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     }
     const kept = canRun && sameSession && state.catalog && !hide;
     store.setState({ canRun, message, status: canRun ? (state.result ? 'ready' : 'idle') : 'unavailable',
-      ...(!kept && { source: null, thread: null, sourceLoading: Boolean(selectedSource || reopen), threadPhase: null,
+      ...(!kept && { source: null, sourceLoading: Boolean(selectedSource || reopen),
         sourceError: null, retrySource: undefined }) });
     if (canRun && pending) void page(pending.plan, pending.number, true);
     else if (canRun && selectedSource) void checkSource(selectedSource);
@@ -191,7 +185,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     const run = begin();
     if (!restoring) clearTimer();
     store.setState({ status: 'running', message: null, result: null, source: null,
-      thread: null, sourceError: null, retrySource: undefined, sourceLoading: Boolean(reopen), threadPhase: null });
+      sourceError: null, retrySource: undefined, sourceLoading: Boolean(reopen) });
     try {
       const expected = await expectedAccountRef(account);
       if (!current(run.id)) return;
@@ -215,8 +209,8 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
       store.setState({ result, pageNumber: number, status: 'ready', sourceLoading: Boolean(selection) });
       expiry = setTimeout(() => invalidate('These results expired. Run the question again.'), lifetime);
       if (selection) {
-        const reference = result.page.rows.flatMap(row => row.evidence).find(ref => ref.message_ref === selection.message);
-        if (reference) await readSource({ reference, before: selection.thread ? null : undefined });
+        const reference = result.page.rows.flatMap(row => row.evidence).find(ref => ref.message_ref === selection);
+        if (reference) await readSource(reference);
         else closeSource();
       }
     } catch (error) {
@@ -237,64 +231,44 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
   async function openSource(reference: QuestionEvidence) {
     const result = store.getState().result;
     if (!result?.page.rows.some(r => r.evidence.some(e => evidenceKey(e) === evidenceKey(reference)))) return;
-    await readSource({ reference });
+    await readSource(reference);
   }
-  async function openConversation(older = false) {
-    const { source, thread } = store.getState();
-    if (source && (!older || thread?.older_cursor)) {
-      await readSource({ reference: source.reference, before: older ? thread!.older_cursor : null });
-    }
-  }
-  function readSource(selection: Selection, retried = false) {
-    const { result, canRun, source } = store.getState();
+  function readSource(reference: QuestionEvidence, retried = false) {
+    const { result, canRun } = store.getState();
     if (!result || !canRun) return;
-    selectedSource = { ...selection, checkedRevision: null, checking: false, due: false };
-    const hide = retried || selection.before === undefined;
-    store.setState({ source: hide ? null : source, thread: null, sourceLoading: hide,
-      threadPhase: selection.before === undefined ? null : 'evidence', sourceError: null, retrySource: undefined });
+    selectedSource = { reference, checkedRevision: null, checking: false, due: false };
+    store.setState({ source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
     return checkSource(selectedSource, retried);
   }
   async function checkSource(selection: SelectedSource, retried = false) {
     if (!context?.creatorAccountId) return;
-    const account = context.creatorAccountId;
     const revision = sourceRevision(context);
-    const { reference, before } = selection;
-    const { source, thread } = store.getState();
+    const { reference } = selection;
     const run = begin();
     selection.checking = true;
     selection.due = false;
     try {
       const checked = await api.evidence(reference, run.signal);
       if (!current(run.id)) return;
-      let loaded = thread;
-      if (!selection.due && before !== undefined && !thread) {
-        store.setState({ threadPhase: 'messages' });
-        loaded = await messages.getPage({ conversationId: checked.location.conversation_id,
-          before, limit: 50, signal: run.signal });
-        if (!current(run.id)) return;
-        if (loaded.creator_account_id !== account || loaded.conversation_id !== checked.location.conversation_id) throw new QuestionContractError();
-      }
       selection.checking = false;
       selection.checkedRevision = revision;
       if (selection.due) {
         void checkSource(selection, retried);
         return;
       }
-      if (!source || loaded !== thread || source.stored_version_kept !== checked.stored_version_kept) {
-        store.setState({ source: checked, sourceLoading: false, thread: loaded, threadPhase: null });
-      }
+      store.setState({ source: checked, sourceLoading: false });
     } catch (error) {
       if (!current(run.id)) return;
       selectedSource = null;
-      const retry = retried ? undefined : () => { if (current(run.id)) void readSource({ reference, before }, true); };
-      store.setState({ source: null, thread: null, sourceLoading: false, threadPhase: null, ...quoteFailure(error, retry) });
+      const retry = retried ? undefined : () => { if (current(run.id)) void readSource(reference, true); };
+      store.setState({ source: null, sourceLoading: false, ...quoteFailure(error, retry) });
     }
   }
   function closeSource() {
     selectedSource = null;
     if (!reopen) abort();
     reopen = null;
-    store.setState({ source: null, sourceLoading: false, thread: null, threadPhase: null, sourceError: null, retrySource: undefined });
+    store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
   }
   function dispose() {
     stopRenewal?.(); stopRenewal = undefined;
@@ -303,7 +277,7 @@ export function createQuestionStore(api: QuestionApi = createQuestionApi(), mess
     abort(); clearTimer(); context = null; sessionId = undefined; requests = []; selectedSnapshot = null; expiresAt = 0;
     store.setState({ ...initial });
   }
-  return { ...store, actions: { setContext, catalog, run, next, previous, openSource, openConversation,
+  return { ...store, actions: { setContext, catalog, run, next, previous, openSource,
     closeSource, dispose, invalidate } };
 }
 export type QuestionStore = ReturnType<typeof createQuestionStore>;

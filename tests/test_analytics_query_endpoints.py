@@ -22,6 +22,7 @@ from app.api.dependencies import get_authenticated_account_session
 from app.api.endpoints import insights
 from app.api.security import csrf_token
 from app.services import insights_service
+from tests.evidence_cards import card_item, post_card, read_card
 from tests.kept_connections import connections_kept
 from tests.message_analysis_fixture import settle_rows
 from tests.test_history_kind_adoption import synthetic_kind
@@ -127,13 +128,18 @@ def test_query_to_source_round_trip(ready):
     assert body["question"]["cutoff"] == NOW.isoformat().replace("+00:00", "Z")
     assert response.headers["cache-control"] == "no-store"
     reference = body["page"]["rows"][0]["evidence"][0]
-    source = ready.client.post("/api/v1/insights/questions/evidence", json=reference)
+    source = post_card(ready.client, reference)
     assert source.status_code == 200, source.text
-    assert source.json()["text"] == "A\U0001f44b price \u20ac20"
+    assert card_item(source)["text"] == "A\U0001f44b price \u20ac20"
+    card = source.json()
+    assert card["schema_version"] == "analytics-evidence-context.v3"
+    assert card["conversation_title"] == "Fan synthetic-participant"
+    assert card["location"] == LOCATION.model_dump()
+    assert card_item(source)["reference"] == reference
     assert source.headers["cache-control"] == "no-store"
     assert "text" not in body["page"]["rows"][0]
     assert ready.client.delete("/api/v1/insights/questions/evidence").status_code == 204
-    assert ready.client.post("/api/v1/insights/questions/evidence", json=reference).status_code == 404
+    assert post_card(ready.client, reference).status_code == 404
 
 
 def test_question_reuses_pinned_canonical_connection_for_evidence(ready, monkeypatch):
@@ -188,7 +194,7 @@ def test_coverage_change_revokes_cursor_and_keeps_exact_source_links(ready):
     reference = first["page"]["rows"][0]["evidence"][0]
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE coverage_members SET history_started_at=NULL WHERE creator_account_id=?", (ACCOUNT,))
-    assert ready.client.post("/api/v1/insights/questions/evidence", json=reference).status_code == 200
+    assert post_card(ready.client, reference).status_code == 200
     ready.follow()
     stale = ready.client.post("/api/v1/insights/questions", json=plan(page_size=1, cursor=first["next_cursor"]))
     assert stale.status_code == 422 and stale.json()["detail"]["code"] == "analytics_question_cursor_stale"
@@ -240,11 +246,11 @@ def test_activity_keeps_six_to_three_and_both_sources_after_final_creator_reply(
         row, = page["rows"]
         assert (row["earlier_messages"], row["recent_messages"]) == (6, 3)
         for anchor, message_id in zip(row["evidence"], ("orchard-8", "orchard-5"), strict=True):
-            detail = ready.client.post(endpoint + "/evidence", json=anchor)
+            detail = post_card(ready.client, anchor)
             assert detail.status_code == 200, detail.text
             source = detail.json()
             assert source["location"] == {"conversation_id": chat, "message_id": message_id}
-            assert source["direction"] == "inbound"
+            assert source["items"][source["anchor_index"]]["direction"] == "inbound"
 
     check_comparison(1)
     with ready.stored.database.transaction() as db:
@@ -290,7 +296,7 @@ def test_activity_catalog_reader_and_sources_are_account_bound(ready):
     assert (row["earlier_messages"], row["recent_messages"], row["coverage"]) == (6, 3, "complete")
     assert "Fictional orchard" not in answer.text
     for anchor, message in zip(row["evidence"], ("Fictional orchard note 8", "Fictional orchard note 5"), strict=True):
-        assert ready.client.post(endpoint + "/evidence", json=anchor).json()["text"] == message
+        assert card_item(post_card(ready.client, anchor))["text"] == message
     continuation = {**request, "cursor": first["next_cursor"]}
     second = ready.client.post(endpoint, json=continuation).json()
     row2 = second["page"]["rows"][0]
@@ -298,13 +304,13 @@ def test_activity_catalog_reader_and_sources_are_account_bound(ready):
     assert second["next_cursor"] is None
     use(other)
     assert ready.client.post(endpoint, json=request).json()["page"]["rows"] == []
-    assert ready.client.post(endpoint + "/evidence", json=row["evidence"][0]).status_code == 404
+    assert post_card(ready.client, row["evidence"][0]).status_code == 404
     assert ready.client.post(endpoint, json=continuation).status_code == 422
     use(account)
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET is_deleted=1 WHERE creator_account_id=? AND message_id='orchard-8'", (account,))
         db.execute("UPDATE account_heads SET canonical_revision=2 WHERE creator_account_id=?", (account,))
-    assert ready.client.post(endpoint + "/evidence", json=row["evidence"][0]).status_code == 404
+    assert post_card(ready.client, row["evidence"][0]).status_code == 404
     ready.follow()
     updated = ready.client.post(endpoint, json=request).json()["page"]
     assert updated["total_matching_conversations"] == 1 and updated["undetermined_conversation_count"] == 2
@@ -381,7 +387,7 @@ def test_cross_account_evidence_is_refused_before_source_lookup(ready, monkeypat
     def forbidden(*args):
         raise AssertionError("foreign evidence read")
     monkeypatch.setattr(ready.source, "read_evidence_message", forbidden)
-    assert ready.client.post("/api/v1/insights/questions/evidence", json=row["evidence"][0]).status_code == 404
+    assert post_card(ready.client, row["evidence"][0]).status_code == 404
 
 
 def test_missing_removal_fence_refuses_even_an_empty_page(ready, monkeypatch):
@@ -437,7 +443,7 @@ def test_closing_runtime_invalidates_bound_source_references(ready):
     reference = result["page"]["rows"][0]["evidence"][0]
     ready.resources.close()
     assert not ready.resources.evidence._entries
-    assert ready.client.post("/api/v1/insights/questions/evidence", json=reference).status_code == 503
+    assert post_card(ready.client, reference).status_code == 503
 
 
 def test_origin_and_authenticated_account_are_required(ready, monkeypatch):
@@ -571,7 +577,7 @@ def test_canonical_followup_honors_selection_and_cutoff(ready, offset, expected_
     assert page["undetermined_conversation_count"] == 0
 
 
-@pytest.mark.parametrize("route", ["/questions", "/questions/evidence"])
+@pytest.mark.parametrize("route", ["/questions", "/questions/evidence/context"])
 def test_query_parameters_cannot_override_an_authenticated_request(ready, route):
     response = ready.client.post("/api/v1/insights" + route,
         params={"creator_account_id": OTHER}, json=plan())
@@ -610,7 +616,7 @@ def test_scoped_deletion_fences_the_source_before_following(ready):
     previous = ready.resources.execute(policy(), b)
     CreatorVaultRetention(ready.stored.database, clock=lambda: NOW).delete_message(ACCOUNT, "synthetic-m1")
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(policy(), ref)
+        read_card(ready.resources, policy(), ref)
     with pytest.raises(ProjectionUnavailable):
         ready.resources.execute(policy(), b)
     assert ready.client.get("/api/v1/insights/full").status_code == 503
@@ -625,12 +631,12 @@ def test_scoped_deletion_fences_the_source_before_following(ready):
 def test_replaced_source_never_displays_new_text_as_old_evidence(ready):
     first = ready.resources.execute(policy(), plan())
     ref = first.page.rows[0].evidence[0]
-    prior = ready.resources.resolve(policy(), ref)
+    prior = read_card(ready.resources, policy(), ref)
     with ready.stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET text=? WHERE creator_account_id=? AND message_id=?",
                    ("changed", ACCOUNT, prior.location.message_id))
     with pytest.raises(EvidenceUnavailable):
-        ready.resources.resolve(policy(), ref)
+        read_card(ready.resources, policy(), ref)
     with pytest.raises(ProjectionUnavailable):
         ready.resources.execute(policy(), plan())
     assert ready.client.get("/api/v1/insights/full").status_code == 503
@@ -639,7 +645,7 @@ def test_replaced_source_never_displays_new_text_as_old_evidence(ready):
     assert updated.question.snapshot.source_revision > first.question.snapshot.source_revision
     current = updated.page.rows[0].evidence[0]
     assert current.source_version_digest != ref.source_version_digest
-    assert ready.resources.resolve(policy(), current).text == "changed"
+    assert read_card(ready.resources, policy(), current).anchor.text == "changed"
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)
@@ -655,7 +661,7 @@ def test_findings_read_keeps_existing_question_evidence(ready, monkeypatch):
 
     monkeypatch.setattr(nlp_report_read, "read_report", read)
     assert ready.resources.findings(policy(), None)
-    assert ready.resources.resolve(policy(), reference).reference == reference
+    assert read_card(ready.resources, policy(), reference).reference == reference
 
 
 @pytest.mark.parametrize("stored", ["sqlite"], indirect=True)

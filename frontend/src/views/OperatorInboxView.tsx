@@ -31,7 +31,7 @@ import { ConversationSubjectsPane } from '../components/inbox/ConversationSubjec
 import { FanCard, FanNote, HideFanCard } from '../components/inbox/FanCard';
 import { heldText } from '../components/inbox/heldText';
 import { cardInChat, columnWidths, oneColumn } from '../components/inbox/inboxColumns';
-import { getConversationTitle, sortConversations } from '../components/inbox/inboxModel';
+import { getConversationTitle, inboxSelection, sortConversations } from '../components/inbox/inboxModel';
 import type { MarkedMessage } from '../components/inbox/MessageBubble';
 import { MessageStreamPane } from '../components/inbox/MessageStreamPane';
 import type { SavedWords } from '../components/inbox/useSavedWords';
@@ -281,12 +281,13 @@ export default function OperatorInboxView(props: OperatorInboxViewProps) {
 
 function RoutedInbox(props: OperatorInboxViewProps) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const requestedConversationId = searchParams.get('conversation');
-  return <Inbox {...props} requestedConversationId={requestedConversationId}
+  const { conversation, message } = inboxSelection(searchParams);
+  return <Inbox {...props} requestedConversationId={conversation} requestedMessageId={message}
     onSelectConversation={(conversationId) => {
-      if (requestedConversationId === conversationId) return;
+      if (conversation === conversationId && !message) return;
       const next = new URLSearchParams(searchParams);
       next.set('conversation', conversationId);
+      next.delete('message');
       setSearchParams(next, { replace: true });
     }} />;
 }
@@ -299,9 +300,11 @@ function Inbox({
   conversationInsight = null,
   analyticsWindowSource,
   requestedConversationId = null,
+  requestedMessageId = null,
   onSelectConversation,
 }: OperatorInboxViewProps & {
   requestedConversationId?: string | null;
+  requestedMessageId?: string | null;
   onSelectConversation?: (conversationId: string) => void;
 }) {
   const isNarrow = useMediaQuery(oneColumn);
@@ -449,6 +452,7 @@ function Inbox({
     [activeConversationId, messageApi, pageRecoveryKey, store],
   );
 
+  const [marked, setMarked] = useState<MarkedMessage & { conversationId: string } | null>(null);
   useEffect(() => {
     store.setActiveConversation?.(activeConversationId);
   }, [activeConversationId, store]);
@@ -456,7 +460,13 @@ function Inbox({
   useEffect(() => () => {
     initialPageRequest.current?.controller.abort();
     initialPageRequest.current = null;
-  }, [activeConversationId, state.session, store]);
+  }, [activeConversationId, requestedMessageId, state.session, store]);
+
+  useEffect(() => {
+    if (!activeConversationId || !requestedMessageId) return;
+    store.openMessage?.(activeConversationId, requestedMessageId, OPENED_MESSAGE_OFFSET);
+    setMarked({ conversationId: activeConversationId, messageId: requestedMessageId, span: null, words: '' });
+  }, [activeConversationId, requestedMessageId, store]);
 
   useEffect(() => {
     if (activeConversationId === null) return;
@@ -482,7 +492,6 @@ function Inbox({
     if (requestedConversationId && activeConversationId === requestedConversationId) setDetailOpen(true);
   }, [requestedConversationId, activeConversationId]);
 
-  const [marked, setMarked] = useState<MarkedMessage & { conversationId: string } | null>(null);
   const selectConversation = (conversationId: string) => {
     restoreListFocus.current = false;
     setMarked(null);

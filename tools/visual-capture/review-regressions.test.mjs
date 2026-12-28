@@ -715,7 +715,7 @@ test('messages of one line take the places of their shapes in an opened subject'
     await FAN_CARD_SCREENS['nothing-after'](page).waitFor();
     let answer;
     const answered = new Promise(resolve => { answer = resolve; });
-    await page.route('**/evidence', async (route) => { await answered; await route.fallback(); });
+    await page.route('**/evidence/context', async (route) => { await answered; await route.fallback(); });
     await fanCard(page).getByRole('button', { name: /Full set/ }).click();
     const places = part => part.evaluateAll(nodes => nodes.map((node) => {
       const { x, y, width, height } = node.getBoundingClientRect();

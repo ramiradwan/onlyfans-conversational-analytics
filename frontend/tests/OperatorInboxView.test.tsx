@@ -1,3 +1,4 @@
+import { findingsSource } from '../src/story-only/findingsFixtures';
 import { ThemeProvider } from '@mui/material/styles';
 import {
   act,
@@ -222,6 +223,32 @@ beforeEach(() => {
 });
 
 afterEach(() => cleanup());
+
+it.each([true, false])('opens the requested chat around a quote and accepts the latest page if deleted (found = %s)', async found => {
+  const store = createBridgeTransportStore();
+  store.bindAccount(ACCOUNT_ID);
+  store.setConnection('connected');
+  const latest = message('new', 'Latest words', AS_OF);
+  const selected = conversation('alice', 'Alice', AS_OF, latest);
+  const result = page('alice', found ? [message('m&2', 'Quoted words', EARLIER), latest] : [latest]);
+  store.applySnapshot({ ...snapshot([selected]), window: { generation: result.projection_generation, start: '00', revision: 7,
+    selected, previous: null, next: null, total: 1, unread: 0 } });
+  const api = apiFor({ alice: result });
+  render(<ThemeProvider theme={theme}>
+    <MemoryRouter initialEntries={['/inbox?conversation=alice&message=m%262']}>
+      <OperatorInboxView messageApi={api} store={store} recurringWorkspace={false} />
+    </MemoryRouter>
+  </ThemeProvider>);
+  await waitFor(() => expect(store.getState().messagePages.alice.status).toBe('ready'));
+  expect(api.getPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    around: 'm&2', generation: result.projection_generation, conversationId: 'alice',
+  }));
+  expect(store.getState().messagePages.alice.reading?.messageId).toBe(found ? 'm&2' : undefined);
+  const quote = screen.queryByText('Quoted words');
+  if (found) expect(quote?.closest('li')?.tabIndex).toBe(-1);
+  else expect(quote).toBeNull();
+  expect(screen.getAllByText('Latest words').length).toBeGreaterThan(0);
+});
 
 describe('OperatorInboxView summary and REST-page integration', () => {
   it('shows one card with what is missing and what happens when the initial inbox read fails', () => {
@@ -772,10 +799,10 @@ it('shows saved subjects without graph insights and advances by the returned cur
   });
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST') {
-      const reference = JSON.parse(String(init.body));
-      return Response.json({ reference, text: reference.span ? 'Custom video, please!' : 'The next saved message.',
-        direction: reference.span ? 'inbound' : 'outbound', checked_at: AS_OF,
-        location: { conversation_id: 'alice', message_id: 'synthetic' }, browser_span: reference.span });
+      const { reference } = JSON.parse(String(init.body));
+      return Response.json({ ...findingsSource(reference, { text: reference.span ? 'Custom video, please!' : 'The next saved message.',
+        direction: reference.span ? 'inbound' : 'outbound', browser_span: reference.span }), checked_at: AS_OF,
+        location: { conversation_id: 'alice', message_id: 'synthetic' } });
     }
     const params = new URL(url, 'http://localhost').searchParams;
     return Response.json(params.has('row_cursor') ? makeReport('Another subject', 2, false) : makeReport('Custom video', 1, true));
@@ -858,10 +885,10 @@ async function reviewedSubjectsFixture() {
   csrf.content = 'test';
   document.head.append(csrf);
   const evidence = (init?: RequestInit, words = 'Ping me later') => {
-    const reference = JSON.parse(String(init?.body));
-    return Response.json({ reference, text: reference.span ? words : 'The later message.',
-      direction: reference.span ? 'inbound' : 'outbound', checked_at: following.sent_at,
-      location: { conversation_id: 'alice', message_id: 'synthetic' }, browser_span: reference.span });
+    const { reference } = JSON.parse(String(init?.body));
+    return Response.json({ ...findingsSource(reference, { text: reference.span ? words : 'The later message.',
+      direction: reference.span ? 'inbound' : 'outbound', browser_span: reference.span }), checked_at: following.sent_at,
+      location: { conversation_id: 'alice', message_id: 'synthetic' } });
   };
   return { store, analyticsStore, publication, saved, refresh, evidence,
     render: (recurringWorkspace = true) => renderInbox(store, apiFor({ alice: page('alice', []) }), recurringWorkspace),
@@ -1018,7 +1045,7 @@ it('opens a subject of the first page after another publication of the same ment
     await findSubject('Second');
     await f.open();
     await waitFor(() => expect(f.messages()).toHaveLength(2));
-    expect(f.readWords.mock.calls.map(([init]) => JSON.parse(String(init.body)).report_publication))
+    expect(f.readWords.mock.calls.map(([init]) => JSON.parse(String(init.body)).reference.report_publication))
       .toEqual([f.publication.publication_id, f.publication.publication_id, f.publication.publication_id]);
   } finally { f.dispose(); }
 });
@@ -1094,7 +1121,7 @@ it.each(['back', 'account', 'report', 'reconnect', 'fan'])('discards the late wo
       });
     }
     expect(requests[0].signal!.aborted).toBe(true);
-    await act(async () => late.resolve(Response.json({ ...await f.evidence(requests[0]).json(), text: 'Ping too late' })));
+    await act(async () => late.resolve(f.evidence(requests[0], 'Ping too late')));
     expect(document.body.textContent).not.toContain('too late');
   } finally { f.dispose(); }
 });
