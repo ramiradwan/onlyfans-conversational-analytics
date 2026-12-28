@@ -481,6 +481,77 @@ def test_without_a_licence_rows_are_only_removed(world):
     check_equal(world)
 
 
+def test_shared_subjects_keep_all_occurrences_but_count_each_message_once(tmp_path, monkeypatch):
+    analyze = Analyzer.__call__
+
+    def scored(*args):
+        row = analyze(*args)
+        return row._replace(mentions=tuple(item._replace(confidence=score)
+                                           for score, item in enumerate(row.mentions, 700_000)))
+
+    monkeypatch.setattr(Analyzer, "__call__", scored)
+    world = World(tmp_path)
+    account = world.accounts[0]
+    with world.opened():
+        chat = world.add_chat(account)
+        messages = [world.add_message(account, chat, world.now, text="#one @two #ONE") for _ in range(2)]
+        world.follow()
+        for row in stored_rows(world, account).values():
+            first, _, last = row.mentions
+            assert first.subject_ref == last.subject_ref
+            assert [(item.category, item.confidence) for item in row.mentions] == [
+                ("hashtag", 700_000), ("mention", 700_001), ("hashtag", 700_002)]
+        for remaining, message in zip((2, 1), messages):
+            assert value(world, "SELECT count(*) FROM message_analysis_subjects WHERE messages=?", remaining) == 2
+            world.retention.delete_message(account.name, message)
+            world.follow()
+        assert value(world, "SELECT count(*) FROM message_analysis_subjects") == 0
+        assert value(world, "SELECT count(*) FROM message_analysis_mentions") == 0
+
+
+def test_first_count_adapts_to_the_number_of_rows_a_writer_can_commit(tmp_path, monkeypatch):
+    """Stop repeatedly analyzing a whole group for a slow writer. Fill full groups once it recovers."""
+    monkeypatch.setattr(follow, "ANALYZED", 20)
+    clock, cost, write = 0, 0.026, follow.put
+
+    def timed_write(*args):
+        nonlocal clock
+        write(*args)
+        clock += cost
+
+    monkeypatch.setattr(follow, "perf_counter", lambda: clock)
+    monkeypatch.setattr(follow, "put", timed_write)
+    world = World(tmp_path)
+    world.fill(world.accounts[0], 60, 6, days=8)
+    with world.opened():
+        first = world.worker.step()
+        assert len(first.outcomes) == 20 and len(stored_rows(world)) == 4
+        second = world.worker.step()
+        assert 4 <= len(second.outcomes) <= 6 and len(stored_rows(world)) == 8
+        cost = 0.007
+        transaction = world.rows.transaction
+
+        @contextmanager
+        def delayed_commit():
+            nonlocal clock
+            with transaction() as db:
+                yield db
+            clock += 0.12
+
+        # Slow commits leave only part of the transaction budget for writing rows.
+        with monkeypatch.context() as patched:
+            patched.setattr(world.rows, "transaction", delayed_commit)
+            for _ in range(4):
+                world.worker.step()
+            assert 4 <= len(world.worker.step().outcomes) <= 6
+            # Cheap rows can fill a whole group even while commits are slow.
+            cost = 0.0004
+            world.worker.step()
+        assert len(world.worker.step().outcomes) == 20
+        world.follow()
+        check_equal(world)
+
+
 def test_a_new_analyzer_version_replaces_the_rows_from_the_newest_on(world, monkeypatch):
     """A period is refused until all of its rows are of the new version."""
     monkeypatch.setattr(follow, "ANALYZED", 20)

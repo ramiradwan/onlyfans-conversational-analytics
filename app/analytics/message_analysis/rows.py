@@ -177,13 +177,14 @@ def put(db, account_no: int, analyzer_no: int, place: int, row: Row) -> None:
     before = db.execute("""SELECT inbound,at FROM message_analysis
         WHERE chat_no=? AND (at,stream_epoch,source_seq,message_id,place)<(?,?,?,?,?)
         ORDER BY at DESC,stream_epoch DESC,source_seq DESC,message_id DESC,place DESC LIMIT 1""", key).fetchone()
-    for occurrence, mention in enumerate(row.mentions):
-        subject = db.execute("SELECT subject_no FROM message_analysis_subjects WHERE account_no=? AND subject_ref=?",
-                             (account_no, mention.subject_ref)).fetchone()
-        if subject is None:
-            subject = db.execute("""INSERT INTO message_analysis_subjects(account_no,kind,subject_ref,category,label)
-                VALUES (?,?,?,?,?) RETURNING subject_no""", (account_no, *mention[:4])).fetchone()
-        db.execute("INSERT INTO message_analysis_mentions VALUES (?,?,?,?)", (place, occurrence, subject[0], mention.confidence))
+    if row.mentions:
+        db.executemany("""INSERT INTO message_analysis_subjects(account_no,kind,subject_ref,category,label)
+            VALUES (?,?,?,?,?) ON CONFLICT(account_no,subject_ref) DO NOTHING""",
+            ((account_no, *mention[:4]) for mention in row.mentions))
+        db.executemany("""INSERT INTO message_analysis_mentions VALUES (?,?,(
+            SELECT subject_no FROM message_analysis_subjects WHERE account_no=? AND subject_ref=?),?)""",
+            ((place, occurrence, account_no, mention.subject_ref, mention.confidence)
+             for occurrence, mention in enumerate(row.mentions)))
     db.execute(f"""INSERT INTO message_analysis(place,account_no,chat_no,analyzer_no,{','.join(_VALUES)},
             previous_inbound,since_previous_us) VALUES (?,?,?,?{',?' * len(_VALUES)},?,?)""",
         (place, account_no, chat[0], analyzer_no, *row[2:-1], before and before[0], before and row.at - before[1]))
