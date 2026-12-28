@@ -121,12 +121,17 @@ def _inputs(connection, *, scratch_source=None):
         "app/analytics/source_snapshot.py", "app/analytics/source_coverage.py",
         "app/analytics/graph_analysis_inputs.py", "app/analytics/query_facts.py",
         "app/analytics/canonical_source.py", "app/analytics/source_tokens.py", "app/analytics/query_canonical.py",
-        "app/analytics/query_reply_source.py", "app/persistence/history.py",
+        "app/analytics/query_reader.py", "app/analytics/query_reply_source.py", "app/persistence/history.py",
     )
+    # SQLite also reports reads from CTEs and table-valued functions over bound inputs.
+    # Only stored relations can have change triggers.
+    stored = {name for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+    )} - WORKFLOW_TABLES
     reads = {}
 
     def authorize(action, table, column, _db, _source):
-        if action == sqlite_api.SQLITE_READ and table not in WORKFLOW_TABLES | {"sqlite_master", "requested"}:
+        if action == sqlite_api.SQLITE_READ and table in stored:
             reads.setdefault(table, set()).add(column)
         return 0
 
@@ -137,7 +142,7 @@ def _inputs(connection, *, scratch_source=None):
             if scratch_source is not None and path.endswith("/source_snapshot.py"):
                 source = scratch_source.read_text(encoding="utf-8")
             for sql in _queries(source, connection, inbox=path.endswith("/history.py")):
-                named = set(re.findall(r":(account|start|end|limit)\b", sql))
+                named = re.findall(r"[:@$]([A-Za-z_]\w*)", sql)
                 bindings = dict.fromkeys(named) if named else (None,) * sql.count("?")
                 connection.execute("EXPLAIN " + sql, bindings).fetchall()
     finally:

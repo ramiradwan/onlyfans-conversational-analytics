@@ -139,8 +139,8 @@ def test_question_definition_revision_invalidates_old_answer_definitions(monkeyp
     resources = module.QuestionResources.__new__(module.QuestionResources)
     resources._remember = lambda policy: 'synthetic-partition'
     resources.source = SimpleNamespace(open_question_scope=lambda *args: None)
-    resources.pipeline = SimpleNamespace(projections=None, pipeline_revision='synthetic-revision',
-        pipeline_config_digest='synthetic-digest')
+    resources.pipeline = SimpleNamespace(message_analysis=None, projections=None,
+        pipeline_revision='synthetic-revision', pipeline_config_digest='synthetic-digest')
     resources.evidence, resources._pending_questions = None, None
     resources.secret, resources.clock = b'synthetic-secret', lambda: NOW
     assert resources._execute(None, resolved().plan.model_dump(), cancellation_check=None) == 'canonical.client-parity.v1'
