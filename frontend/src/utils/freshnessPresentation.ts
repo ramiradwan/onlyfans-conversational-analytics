@@ -36,6 +36,7 @@ const settings = { label: 'Open settings', destination: 'settings' as const };
 const creator = { label: 'Open OnlyFans', destination: 'creator' as const };
 const extension = { label: 'Open extension', destination: 'setup' as const };
 const paused: Record<string, FreshnessPresentation> = {
+  history_off: { label: 'Message history is off', title: 'Message history is off', sentence: 'The app can’t check for missed messages.', icon: 'dot', tone: 'unknown' },
   user_paused: { label: 'Paused by you', title: 'Paused by you', sentence: 'New messages are not collected until you resume.', icon: 'pause', tone: 'user', action: settings },
   consent_needed: { label: 'Collection consent needed', title: 'Consent needed', sentence: 'Review the updated terms to resume collection.', icon: 'dot', tone: 'attention', action: extension },
   extension_offline: { label: 'Extension not connected', title: 'Extension not connected', sentence: 'The app has no current connection to the browser extension.', icon: 'dot', tone: 'attention' },

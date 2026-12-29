@@ -274,7 +274,7 @@ class CatchupLedger:
         if desired == "paused":
             return "user_paused"
         if desired in {None, "not_started", "revoked"}:
-            return "consent_needed"
+            return "history_off"
         if not self._live(r, now):
             return "extension_offline"
         if not r["supported"] or not self.policy.catchup_enabled:

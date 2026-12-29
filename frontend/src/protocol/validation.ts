@@ -330,7 +330,7 @@ export const analyticsView = object({
 
 export const catchupFreshness = object({
   status: literal('paused', 'checking', 'never_checked', 'behind', 'current'),
-  reason: nullable(literal('user_paused', 'consent_needed', 'extension_offline', 'no_onlyfans_tab',
+  reason: nullable(literal('user_paused', 'history_off', 'consent_needed', 'extension_offline', 'no_onlyfans_tab',
     'onlyfans_sleeping', 'account_changed', 'applying_settings', 'capture_off', 'extension_outdated',
     'catch_up', 'canary', 'awaiting_check', 'daily_cap', 'check_incomplete', 'not_observing', 'chats_unreadable')),
   gap_epoch: integer(0), uncertain_since: nullable(isoDateTime), check_id: nullable(uuid),

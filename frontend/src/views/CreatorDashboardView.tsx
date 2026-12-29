@@ -56,6 +56,7 @@ import {
   type MetricEvidence,
 } from '../utils/dataReadiness';
 import {
+  catchingUp,
   extensionConnection,
   protocolErrorText,
   setupIncomplete,
@@ -93,6 +94,7 @@ type CreatorDashboardState = Omit<
   'agent' | 'protocolError' | 'system'
 > & {
   creatorAccountId?: string | null;
+  catchupFreshness?: BridgeTransportState['catchupFreshness'];
   session?: { connection_id: string } | null;
   agent: Pick<
     NonNullable<BridgeTransportState['agent']>,
@@ -469,7 +471,7 @@ export default function CreatorDashboardView({
   const showActivation = showCommercial && (showSetup
     || collectionReview && activationAdmitted && !desktop.pending && !collection.reviewOperation);
   const connectionSummary = <DashboardConnection browser={browser} connection={connection}
-    current={Boolean(readiness.verified)} action={compact ? collectionReview : null}
+    checkingMessages={catchingUp(state)} action={compact ? collectionReview : null}
     desktopConnected={state.connection === 'connected'} canViewSettings={canViewSettings && !collectionReview} />;
   const continuation = (!compact && collectionReview) || showActivation ? <Stack spacing={1}>
     {!compact && collectionReview}

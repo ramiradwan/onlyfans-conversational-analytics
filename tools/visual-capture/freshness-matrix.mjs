@@ -3,7 +3,7 @@ const states = [
   ['never_checked', null], ['current', null],
   ...['canary', 'catch_up', 'first_check'].map((reason) => ['checking', reason]),
   ...['awaiting_check', 'daily_cap', 'check_incomplete', 'not_observing'].map((reason) => ['behind', reason]),
-  ...['user_paused', 'consent_needed', 'extension_offline', 'no_onlyfans_tab', 'onlyfans_sleeping', 'account_changed', 'applying_settings', 'capture_off', 'extension_outdated', 'unrecognized-reason'].map((reason) => ['paused', reason]),
+  ...['user_paused', 'consent_needed', 'extension_offline', 'no_onlyfans_tab', 'onlyfans_sleeping', 'account_changed', 'applying_settings', 'capture_off', 'extension_outdated', 'history_off', 'unrecognized-reason'].map((reason) => ['paused', reason]),
 ];
 const frames = states.map(([status, reason]) => ({ freshness: { status, reason, check_id: null, uncertain_since: status === 'behind' ? '2025-12-31T21:59:00.000Z' : null, last_closed_at: status === 'never_checked' ? null : date, observing_since: date }, bridge: 'connected', snapshotUsable: true }));
 frames.push({ ...frames[1], freshness: { ...frames[1].freshness, reason: 'chats_unreadable', unreadable_chats: 2, proven_until: date } });

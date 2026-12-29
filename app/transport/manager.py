@@ -152,7 +152,7 @@ def bridge_freshness(value, binding):
     if "state.catchup_freshness.v2" in binding.capabilities:
         return value
     legacy = {key: item for key, item in value.items() if key not in {"unreadable_chats", "proven_until"}}
-    if legacy["reason"] == "chats_unreadable":
+    if legacy["reason"] in {"chats_unreadable", "history_off"}:
         legacy.update(status="behind", reason="check_incomplete")
     return legacy
 

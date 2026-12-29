@@ -151,7 +151,7 @@ export const captureReasonRecovery = Object.freeze({
   paused: 'collection_paused',
 });
 export const catchupReasonRecovery = Object.freeze({
-  user_paused: 'collection_paused', consent_needed: 'review_required',
+  user_paused: 'collection_paused', history_off: 'collection_paused', consent_needed: 'review_required',
   extension_offline: 'browser_disconnected', no_onlyfans_tab: 'browser_disconnected',
   onlyfans_sleeping: 'browser_disconnected', account_changed: 'account_mismatch',
   applying_settings: 'operation_pending', capture_off: 'collection_paused',
