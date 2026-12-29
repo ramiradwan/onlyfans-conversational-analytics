@@ -964,6 +964,8 @@ def test_production_direct_inputs_are_complete_and_match_the_producer():
     assert profile['distribution'] == 'direct-appinstaller'
     assert profile['identity']['publisher'] == data['signing']['subject'] == 'CN=Dipsy, O=Dipsy, L=London, C=GB'
     assert profile['app_installer_uri'] == data['hosting']['app_installer_uri']
+    download = msix.read_json(ROOT / 'extension/desktop-download.json')
+    assert download['desktop_app_download_url'] == profile['app_installer_uri']
     assert profile['minimum_os_version'] == '10.0.26200.0'
     # Input provisioning does not authorize a product release.
     assert data['stable_feed_published'] is False
