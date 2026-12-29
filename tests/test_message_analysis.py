@@ -1335,8 +1335,11 @@ def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyz
     async def run():
         # One account that can't be swept keeps this state.
         first_sweep.state = "unavailable"
-        starting = asyncio.create_task(main._start_durable_analytics(cancel, asyncio.Event(), first_sweep))
+        storage_ready = asyncio.Event()
+        starting = asyncio.create_task(main._start_durable_analytics(cancel, storage_ready, first_sweep))
         try:
+            # Deletion can run as soon as the store is open, before analysis starts.
+            await asyncio.wait_for(storage_ready.wait(), timeout=120)
             await asyncio.to_thread(wait_until, lambda: deletions.reconcile("first"))
             rows = stored_rows(world)
             assert place not in rows and place_of(world, first, new) not in rows and not starting.done()

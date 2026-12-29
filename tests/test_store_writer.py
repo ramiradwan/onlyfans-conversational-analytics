@@ -86,12 +86,12 @@ def removal(program, monkeypatch):
     def start(*, impatient=False):
         seed_message(message_id="removed", chat_id="removed-chat", participant_id="removed-fan")
         if impatient:
-            # A change that does not wait for its turn finds the store locked, and fails at once.
-            # The projection has a thread of its own and does wait for the store, so it ends first.
             program.client.portal.call(wait_for_test_state, lambda: not transport_manager._projection_tasks)
-            monkeypatch.setattr(database, "busy_timeout_ms", 1)
         answer = program.pool.submit(post_command, program.client, REMOVE, csrf=creator_csrf())
         assert running.wait(TEST_WAIT_SECONDS)
+        if impatient:
+            # Only competing writes should fail fast. The removal now holds the lock.
+            monkeypatch.setattr(database, "busy_timeout_ms", 1)
         return answer
 
     def release():
