@@ -19,14 +19,33 @@ export function connectionRetryDelay(attempt: number, random = Math.random, base
   return Math.min(maxMs, Math.max(baseMs, Math.round(exponential * (0.8 + 0.4 * random()))));
 }
 
+const OFFLINE_DELAYS = [1_000, 2_000, 4_000, 8_000, 16_000, 45_000] as const;
+const FOCUS_RETRY_MS = 5_000;
+
+function offlineDelay(step: number) {
+  const delay = OFFLINE_DELAYS[step - 1];
+  if (delay === undefined) throw new RangeError('Invalid offline retry step');
+  return delay;
+}
+
+export function affectsSurface(changes: object, area: string) {
+  if (area !== 'local') return false;
+  const keys = Object.keys(changes);
+  return keys.length !== 1 || keys[0] !== CONNECTION_RECOVERY_KEY;
+}
+
 interface RecoveryState {
+  offline_step?: number;
   schema: typeof SCHEMA;
   attempts: number;
   next_attempt_at: number;
 }
 
 function isRecoveryState(value: unknown): value is RecoveryState {
-  return typeof value === 'object' && value !== null && Object.keys(value).length === 3
+  return typeof value === 'object' && value !== null && ('offline_step' in value
+    ? Object.keys(value).length === 4 && typeof value.offline_step === 'number'
+      && Number.isInteger(value.offline_step) && value.offline_step >= 1 && value.offline_step <= OFFLINE_DELAYS.length
+    : Object.keys(value).length === 3)
     && 'schema' in value && value.schema === SCHEMA
     && 'attempts' in value && typeof value.attempts === 'number' && Number.isSafeInteger(value.attempts)
     && value.attempts >= 0 && value.attempts <= CONNECTION_ATTEMPT_LIMIT
@@ -41,37 +60,61 @@ export function createConnectionRecovery({ storage, now = Date.now, random = Mat
   random?: () => number;
 }) {
   const queue = new SerialExecutor();
+  let revision = 0;
   async function load() {
     const saved = (await storage.get([CONNECTION_RECOVERY_KEY]))[CONNECTION_RECOVERY_KEY];
     const time = now();
-    if (!isRecoveryState(saved)) return { time, attempts: 0, retryAfterMs: 0 };
-    const skew = recoveryClockSkewMs(saved.next_attempt_at, time, CONNECTION_COOLDOWN_MS);
+    if (!isRecoveryState(saved)) return { time, attempts: 0, step: 0, retryAfterMs: 0 };
+    const step = saved.offline_step ?? 0;
+    const skew = recoveryClockSkewMs(saved.next_attempt_at, time, step ? offlineDelay(step) : CONNECTION_COOLDOWN_MS);
     const next = saved.next_attempt_at - skew;
     if (skew) await storage.set({ [CONNECTION_RECOVERY_KEY]: { ...saved, next_attempt_at: next } });
-    return { time, attempts: saved.attempts, retryAfterMs: Math.max(0, next - time) };
+    return { time, step, attempts: saved.attempts, retryAfterMs: Math.max(0, next - time) };
   }
   return Object.freeze({
     retryAfterMs() {
       return queue.run(async () => (await load()).retryAfterMs);
     },
+    onFocus(current: () => boolean) {
+      return queue.run(async () => {
+        const { time, step, attempts, retryAfterMs } = await load();
+        if (!step || !current()) return false;
+        if (retryAfterMs === 0) return true;
+        if (offlineDelay(step) - retryAfterMs < FOCUS_RETRY_MS) return false;
+        await storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts,
+          offline_step: step, next_attempt_at: time } });
+        return true;
+      });
+    },
     reserve() {
       return queue.run(async () => {
-        const { time, attempts: previous, retryAfterMs } = await load();
+        const { time, step, attempts: previous, retryAfterMs } = await load();
         if (retryAfterMs) {
           throw Object.assign(new Error('Automatic connection recovery is cooling down'), {
             code: 'companion_recovery_backoff', retryAfterMs,
           });
         }
+        const reservation = ++revision;
         // A completed circuit cooldown admits one new bounded sequence.
         const attempts = previous === CONNECTION_ATTEMPT_LIMIT ? 1 : previous + 1;
         await storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts,
           next_attempt_at: time + connectionRetryDelay(attempts, random) } });
+        // Only a known pre-open failure can replace this charge. Worker loss,
+        // ambiguous failures and interrupted writes retain the original penalty.
+        return (current: () => boolean) => queue.run(async () => {
+          if (revision !== reservation || !current()) return;
+          revision++;
+          const offlineStep = Math.min(step + 1, OFFLINE_DELAYS.length);
+          await storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts: attempts - 1,
+            offline_step: offlineStep, next_attempt_at: now() + offlineDelay(offlineStep) } });
+        });
       });
     },
     stable() {
-      return queue.run(() => storage.set({ [CONNECTION_RECOVERY_KEY]: {
-        schema: SCHEMA, attempts: 0, next_attempt_at: 0,
-      } }));
+      return queue.run(() => {
+        revision++;
+        return storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts: 0, next_attempt_at: 0 } });
+      });
     },
   });
 }

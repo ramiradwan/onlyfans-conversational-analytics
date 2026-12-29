@@ -480,6 +480,53 @@ test('a new pairing starts Full on its existing connection and a later consent c
   assert.equal(h.controller.allowsFullCapture(), false);
 });
 
+test('focus can advance a pending identity timer, wake Full and only restore controls while paused', async () => {
+  const scheduler = manualScheduler();
+  const h = harness({ scheduler, hasSavedPairing: async () => true });
+  const events = [];
+  const alarms = [];
+  h.chromeApi.alarms.get = async () => ({ periodInMinutes: 1 });
+  h.chromeApi.alarms.create = async name => alarms.push(name);
+  await h.controller.initialize();
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  assert.equal(h.controller.phase, 'identity');
+  assert.equal(alarms.includes('ofca-agent-reconcile'), false);
+  const pending = [...scheduler.timers].find(timer => timer.delay === 500);
+  h.controller.adapter.retryOnFocus = async () => { events.push('eligible'); return true; };
+  h.controller.adapter.loadBrainBinding = async () => {};
+  h.controller.adapter.ensureControl = async focused => events.push(focused ? 'focused-control' : 'control');
+  h.controller.runtime.wake = async () => events.push('full');
+  const { runtime } = h.chromeApi;
+  const [listener] = runtime.onMessage.listeners;
+  const hint = { type: 'ofca.browser.focus' };
+  const site = { id: runtime.id, frameId: 0, url: 'https://onlyfans.com/' };
+  const reject = () => assert.fail('invalid focus sender');
+  listener(hint, { ...site, frameId: 1 }, reject);
+  listener(hint, { ...site, url: 'https://example.com/' }, reject);
+  listener({ ...hint, extra: true }, site, reject);
+  assert.deepEqual(events, []);
+  const focus = async (sender = site) => {
+    listener(hint, sender, () => {});
+    listener(hint, sender, () => {});
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await focus();
+  assert.equal(h.controller.phase, 'full');
+  assert.ok(pending && !scheduler.timers.has(pending));
+  assert.deepEqual(events, ['eligible']);
+  await focus({ id: runtime.id, url: runtime.getURL('options.html') });
+  assert.deepEqual(events.splice(0), ['eligible', 'eligible', 'full']);
+  await h.controller.setMode('pause');
+  await focus();
+  for (const listener of h.chromeApi.alarms.onAlarm.listeners) listener({ name: 'ofca-agent-reconcile' });
+  assert.deepEqual(events.splice(0), ['eligible', 'focused-control', 'control']);
+  assert.equal(h.controller.allowsFullCapture(), false);
+  await h.controller.setMode('revoked');
+  await focus();
+  assert.deepEqual(events, []);
+});
+
 test('saved pairing retries binding with capped backoff without leaving identity, then starts full', async () => {
   const scheduler = manualScheduler();
   const h = harness({ scheduler, hasSavedPairing: async () => true });

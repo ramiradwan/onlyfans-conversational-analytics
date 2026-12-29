@@ -1,6 +1,7 @@
 import { isRecord } from '../contracts/values.mts';
 import {
   type CaptureControlOwner,
+  FOCUS_MESSAGE_TYPE,
   UI_STATUS_MESSAGE_TYPE,
   UI_HISTORY_CHOICE_MESSAGE_TYPE,
   UI_TRANSITION_MESSAGE_TYPE,
@@ -116,6 +117,7 @@ export class ConsentController {
   private readonly messageListener = this.#onMessage.bind(this);
   private readonly storageListener = this.#onStorageChanged.bind(this);
   private readonly permissionListener = () => { void this.reconcile().catch(() => undefined); };
+  private focusPending = false;
   private readonly alarmListener: (alarm: chrome.alarms.Alarm) => void;
 
   constructor({
@@ -198,6 +200,9 @@ export class ConsentController {
     this.alarmListener = (alarm) => {
       if (alarm?.name === CONNECTION_RECONCILE_ALARM) {
         this.lifecycle.requestBindingRetry();
+        if (this.phase === 'paused' && this.state.resume_mode === 'full' && !this.deletionPending) {
+          void this.adapter.ensureControl?.().catch(() => undefined);
+        }
         requestReport(runtime, { periodic: true });
       }
       if (alarm?.name === PREVIEW_PRUNE_ALARM_NAME) {
@@ -230,12 +235,31 @@ export class ConsentController {
     alarm?.catch?.(() => undefined);
     // Startup can remain in identity mode longer than the connection cooldown.
     // Register the runtime's existing alarm before authenticated startup succeeds.
-    const recoveryAlarm = this.chromeApi.alarms?.create?.(CONNECTION_RECONCILE_ALARM, {
-      delayInMinutes: 1,
+    void this.#ensureRecoveryAlarm().catch(() => undefined);
+    this.registered = true;
+  }
+
+  async #ensureRecoveryAlarm() {
+    const alarms = this.chromeApi.alarms;
+    const existing = await alarms?.get?.(CONNECTION_RECONCILE_ALARM);
+    if (existing?.periodInMinutes === CONNECTION_RECONCILE_PERIOD_MINUTES) return;
+    await alarms?.create?.(CONNECTION_RECONCILE_ALARM, {
+      delayInMinutes: CONNECTION_RECONCILE_PERIOD_MINUTES,
       periodInMinutes: CONNECTION_RECONCILE_PERIOD_MINUTES,
     });
-    recoveryAlarm?.catch?.(() => undefined);
-    this.registered = true;
+  }
+
+  async #recoverOnFocus() {
+    await this.initialize();
+    const generation = this.controlGeneration;
+    const phase = this.phase;
+    if (this.deletionPending || (phase !== 'full' && phase !== 'identity'
+      && !(phase === 'paused' && this.state.resume_mode === 'full'))) return;
+    if (!await this.adapter.retryOnFocus?.() || generation !== this.controlGeneration
+      || this.deletionPending || phase !== this.phase) return;
+    if (phase === 'identity') this.lifecycle.requestBindingRetry(true);
+    else if (phase === 'paused') await this.adapter.ensureControl?.(true);
+    else await this.runtime.wake();
   }
 
   #assertGeneration(generation: number) {
@@ -622,6 +646,16 @@ export class ConsentController {
 
   #onMessage(message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (message: unknown) => void) {
     if (!isRecord(message)) return false;
+    if (message.type === FOCUS_MESSAGE_TYPE) {
+      if (Object.keys(message).length !== 1 || (!trustedContentSender(sender, this.chromeApi)
+        && !allowsUiMessage(sender, message, this.chromeApi))) return false;
+      if (!this.focusPending) {
+        this.focusPending = true;
+        void this.#recoverOnFocus().catch(() => undefined).finally(() => { this.focusPending = false; });
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
     if (message.type === OBSERVER_STATE_TYPE) {
       sendResponse({ ok: this.observer.observe(message, sender) });
       return false;

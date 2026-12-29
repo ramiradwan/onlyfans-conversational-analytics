@@ -5,6 +5,8 @@ import type { SerialExecutor } from './operation-scope.mts';
 
 export type Runtime = Pick<AgentRuntime, 'configuration' | 'transport' | 'history' | 'start' | 'wake' | 'suspend'>;
 export interface BindingAdapter {
+  retryOnFocus?(): Promise<boolean>;
+  ensureControl?(focused?: boolean): Promise<void>;
   invalidate?: () => void;
   loadBrainBinding(options: { signal: AbortSignal }): Promise<unknown>;
   clearBrainBinding(): Promise<unknown>;
@@ -135,10 +137,14 @@ export class ConsentRuntime {
       && this.phase === 'identity' && this.options.currentState().mode === 'full';
   }
 
-  requestBindingRetry() {
+  requestBindingRetry(focused = false) {
     const generation = this.options.currentGeneration();
-    if (!this.#canRetryBinding(generation) || this.bindingRetryTimer !== null
-      || this.bindingAlarmPending !== null) return;
+    if (!this.#canRetryBinding(generation) || this.bindingAlarmPending !== null) return;
+    if (this.bindingRetryTimer !== null) {
+      if (!focused) return;
+      this.options.scheduler.clearTimeout(this.bindingRetryTimer);
+      this.bindingRetryTimer = null;
+    }
     const retry = this.options.controlQueue.run(async () => {
       if (this.bindingRetryTimer === null) await this.#retryBinding(generation);
     });

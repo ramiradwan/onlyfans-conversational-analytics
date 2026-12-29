@@ -149,12 +149,19 @@ with the same incognito flag and retires their socket authority. Persisted withd
 fences reject an old-epoch refresh across worker restarts. Presentation-only account
 and profile accessors remain available for unconfirmed states and grant no authority.
 
-Connection recovery uses exponential delays with jitter. Six unsuccessful or
-short-lived attempts trigger a five-minute cooldown. UI polling, alarms and worker
-reconstruction cannot skip that cooldown: the extension reserves each protected
-handshake in `chrome.storage.local` before networking. That record contains only a
-schema version, attempt count and next-attempt time. A connection must remain
-usable for one minute before resetting the retry budget.
+The extension reserves each automatic attempt in `chrome.storage.local` before
+networking. If the socket reports an error before opening, the extension keeps
+the previous failure count and retries after 1, 2, 4, 8, 16 and then 45 seconds.
+Returning to a connected site's tab or an extension page can bring that retry
+forward after five seconds.
+A sleeping worker can retry on the existing minute alarm. Actual timing depends
+on browser scheduling.
+
+Other failures and short sessions keep the exponential delays with jitter and
+the five-minute cooldown after six attempts. Focus, UI reads, alarms and worker
+restarts cannot bypass that cooldown. The record holds a schema version, failure
+count, next-attempt time and optional offline retry step. A stable connection
+resets the budget after ten seconds.
 
 History cancellation on session loss also backs off (3 seconds, doubling to a
 60-second cap). A disabled wake cannot erase the failure streak. Independently,
