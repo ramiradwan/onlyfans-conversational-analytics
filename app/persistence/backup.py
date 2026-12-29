@@ -7,6 +7,7 @@ import hashlib
 import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -125,6 +126,35 @@ def _identity_preflight(**roles: str | Path) -> dict[str, Path]:
     return {name: identity.path for name, identity in identities.items()}
 
 
+def _archive_expiries(connection, now):
+    """Use the same indexed time boundaries as the live sweep, including explicit archive off."""
+    from app.persistence.retention import CreatorVaultRetention, account_retention, production_indefinite_gate_open
+
+    if not production_indefinite_gate_open() or connection.execute("PRAGMA user_version").fetchone()[0] < 48:
+        return
+    for (account,) in connection.execute("SELECT creator_account_id FROM archive_policies WHERE shared_archive=1"):
+        policy = account_retention(connection, account)
+        due = CreatorVaultRetention._due_messages(connection, account, policy, now)
+        first = next(due, None)
+        if first is not None:
+            yield account, chain((first,), due)
+
+
+def _finish_archive_expiry(database):
+    """Finish pending expiry before pinning an exact canonical snapshot."""
+    from app.persistence.retention import CreatorVaultRetention, SWEEP_TRANSACTION_SECONDS, production_indefinite_gate_open
+
+    if not production_indefinite_gate_open():
+        return
+    vault = CreatorVaultRetention(database)
+    now = vault.now()
+    with database.read_snapshot() as db:
+        accounts = [account for account, _ in _archive_expiries(db, now)]
+    for account in accounts:
+        while not vault.enforce_within(account, SWEEP_TRANSACTION_SECONDS, now=now)[1]:
+            pass
+
+
 def backup_canonical_database(
     database: LocalSQLite,
     destination: str | Path,
@@ -204,6 +234,8 @@ def create_online_backup(
     try:
         with LocalSQLite.exclusive_lifecycle(destination_path):
             _require_exclusive(destination_path)
+            if store_name == "canonical" and _pinned_source is None:
+                _finish_archive_expiry(database)
             with (database.fresh() if _pinned_source is None else nullcontext(_pinned_source.connection)) as source:
                 source_high_water = high_water_reader(source)
                 schema_version = int(source.execute("PRAGMA user_version").fetchone()[0])
@@ -225,6 +257,9 @@ def create_online_backup(
                 if copied_schema != schema_version:
                     raise SQLiteBackupError("backup schema verification failed")
                 created_at = datetime.now(timezone.utc)
+                # A concurrent import or a shorter policy may have won the race to the snapshot.
+                if store_name == "canonical" and any(_archive_expiries(verification, created_at)):
+                    raise SQLiteBackupError("archive_cleanup_pending")
                 verification.execute(
                     """
                     CREATE TABLE __backup_metadata (

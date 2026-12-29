@@ -34,7 +34,7 @@ from app.security.local_data_key import (
 )
 
 
-ANALYTICS_BACKUP_SCHEMA_VERSIONS = (38, 39, 40, 41, 42, 43, 44, 46, 47, 49, 50, 51, 52, 53)
+ANALYTICS_BACKUP_SCHEMA_VERSIONS = (38, 39, 40, 41, 42, 43, 44, 46, 47, 49, 50, 51, 52, 53, 54)
 BUILT_IN_GRAPH_RETIREMENT_VERSION = 43
 _LEGACY_ANALYTICS_CAPACITY_RULES = (
     "name GLOB 'analytics_capacity_*' OR name IN "
@@ -50,12 +50,12 @@ _REPORT_CAPACITY_RULES = (
 # Only installed schemas with the complete set of contributing rules may admit work.
 _CAPACITY = {
     'canonical_capacity': (
-        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47), 'knowledge', ('job_rows', 'storage_units'),
+        (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49), 'knowledge', ('job_rows', 'storage_units'),
         "name GLOB 'canonical_capacity_*' OR name GLOB 'analytics_change_findings_selections_*'",
         'e60088f473aaab11d6f0bccfac9c5815a06f782cdc790807360ae4e4daa404ce',
     ),
     'analytics_capacity': (
-        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
+        (BUILT_IN_GRAPH_RETIREMENT_VERSION, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55), 'nlp', ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'source_rows'),
         _REPORT_CAPACITY_RULES,
         '97144bd4d154b7a2b89fb6961df138f6b0aed5faf0fb485e2aa757edc6381567',
     ),
@@ -83,6 +83,8 @@ _DURABLE_CATALOG_SHA256 = {
     45: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
     46: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
     47: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
+    48: '2611be6d01d317a40ccf739232b3d852fe4dec8d23da96c6f88942dfdd591836',
+    49: 'c5a8af8bc874fcf794658ee0131110c1522047348963b7bca5dc3b0b4680f7d7',
 }
 _DURABLE_CAPACITY_NAMES = ('live_jobs', 'live_bytes', 'exempt_bytes', 'compact_bytes')
 
@@ -130,6 +132,10 @@ def _checked_capacity_rows(db, table, *, creating_version=None):
     if table == 'analytics_capacity' and creating_version == 38:
         names = ('account_rows', 'literal_bytes', 'record_bytes', 'report_rows', 'snapshot_bytes', 'source_rows')
         digest = '1024e990d4ca96ae770983899888d98abb82e504311c1d24d42bdf9803b081f4'
+    if table == 'analytics_capacity' and (creating_version or db.execute("PRAGMA user_version").fetchone()[0]) == 55:
+        names = ('account_rows', 'literal_bytes', 'queue_locator_bytes', 'record_bytes', 'report_locator_bytes',
+                 'report_rows', 'source_rows')
+        digest = '5c5bedbfb54b14e5bb9ad19bdd108d2d9d30ef7e3aa96d2b3bf129d8a6a454b9'
     rules = db.execute(
         "SELECT group_concat(sql,char(0)) FROM (SELECT sql FROM sqlite_master "
         f"WHERE type='trigger' AND ({predicate}) ORDER BY name)"
@@ -1773,6 +1779,10 @@ class ProjectionsSQLite(LocalSQLite):
         count, size = db.execute('SELECT count(*),coalesce(sum(record_bytes),0) FROM nlp_report_sources').fetchone()
         values['report_rows'] = count
         values['record_bytes'] = size
+        if db.execute('PRAGMA user_version').fetchone()[0] == 55:
+            keys = 'account_ref source_ref conversation_id message_id'
+            values['queue_locator_bytes'] = total('nlp_sources', keys)
+            values['report_locator_bytes'] = total('nlp_report_sources', keys)
         subjects = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_subjects'").fetchone()
         values['literal_bytes'] = (total('nlp_report_findings', 'literal_key') + total('nlp_subjects', 'key')

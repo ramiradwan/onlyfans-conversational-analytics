@@ -1,14 +1,24 @@
 """Indexed deletion checks for creator scopes and upstream notices."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 _UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+DAY_US = 86_400_000_000
+
+
+def microseconds(value: datetime) -> int:
+    """Use the same exact UTC instant for an indexed source and a query boundary."""
+    delta = value - _UTC_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def moment(value: int | None) -> datetime | None:
+    return None if value is None else _UTC_EPOCH + timedelta(microseconds=value)
 
 
 def retention_utc_us(timestamp: str) -> int:
     """Preserve the exact instant, including offsets and fractional seconds."""
-    delta = datetime.fromisoformat(timestamp) - _UTC_EPOCH
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return microseconds(datetime.fromisoformat(timestamp))
 
 
 def retention_utc_us_or_null(timestamp: str | None) -> int | None:

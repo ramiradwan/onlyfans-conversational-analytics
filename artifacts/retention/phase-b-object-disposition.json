@@ -22,13 +22,13 @@
       "authority": "authoritative local conversation source state",
       "deletion_behavior": "creator deletion uses durable deletion barriers and removes managed source/dependent state",
       "recovery_behavior": "restore and replay must reconcile current deletion barriers before publication",
-      "retention_rule": "bounded working retention unless an explicit Creator Vault policy applies"
+      "retention_rule": "30 days from sending unless an explicit account archive keeps messages longer"
     },
     "workspace": {
       "authority": "non-authoritative analytics/read-model state derived from canonical source state",
       "deletion_behavior": "source-scope deletion invalidates or rebuilds dependent state",
       "recovery_behavior": "may be discarded/rebuilt; restored copies remain subordinate to canonical deletion authority",
-      "retention_rule": "bounded or disposable; participant-linked analytics remain bounded and no hidden raw archive is permitted"
+      "retention_rule": "90 days from sending by default. Eligible source links follow an explicitly shared account archive. Working scores and previews remain bounded. No duplicate raw archive."
     }
   },
   "objects": [

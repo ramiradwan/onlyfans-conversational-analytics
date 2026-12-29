@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import json
 from typing import Any, Iterable, NamedTuple
 
@@ -11,10 +11,9 @@ from app.analytics.enrichment_inputs import analyzer_policy
 from app.analytics.opaque_refs import REF_PREFIXES, RefDomain, conversation_ref, participant_ref
 from app.analytics.query_facts import imported_history_kind
 from app.models.analytics import MessageAnalysisInput
+from app.persistence.retention import analysis_allowed_sql
 
 MILLION = 1_000_000
-DAY_US = 86_400 * MILLION
-EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 SENTIMENTS = {"positive": 1, "neutral": 0, "negative": -1}
 TOPIC, ENTITY, STATE = 1, 2, 3
 
@@ -60,14 +59,6 @@ class Row(NamedTuple):
 
 
 _VALUES = Row._fields[2:-1]
-
-
-def microseconds(value: datetime) -> int:
-    return (value - EPOCH) // timedelta(microseconds=1)
-
-
-def moment(value: int | None) -> datetime | None:
-    return None if value is None else EPOCH + timedelta(microseconds=value)
 
 
 def digest(ref: str) -> bytes:
@@ -123,9 +114,10 @@ def counts(event_kind: str | None, chat: str) -> bool:
     return event_kind is None or imported_history_kind(event_kind, chat) != "system"
 
 
-def read_messages(source, account: str, places: Iterable[int]) -> dict[int, Any]:
+def read_messages(source, account: str, places: Iterable[int], cut: int) -> dict[int, Any]:
     """The messages to count that are at these row numbers now."""
-    return {row["place"]: row for row in source.execute(_MESSAGES, (account, json.dumps(list(places))))
+    sql = _MESSAGES + f" AND retention_utc_us(m.sent_at)>? AND {analysis_allowed_sql(source)}"
+    return {row["place"]: row for row in source.execute(sql, (account, json.dumps(list(places)), cut))
             if counts(row["event_kind"], row["chat_id"])}
 
 
@@ -136,9 +128,11 @@ def message_day(source, account: str, start: datetime, end: datetime | None, ord
     for sent_at, kind, chat in source.execute(f"""SELECT m.sent_at,m.event_kind_json,m.chat_id
             FROM account_messages m JOIN account_chats c USING (creator_account_id,chat_id)
             WHERE m.creator_account_id=? AND m.is_deleted=0 AND +c.is_deleted=0 AND m.sent_at BETWEEN ? AND ?
+              AND {analysis_allowed_sql(source)}
             ORDER BY m.sent_at {order}""", (account, low, high)):
-        if counts(kind, chat):
-            return date.fromisoformat(sent_at[:10])
+        at = datetime.fromisoformat(sent_at)
+        if start <= at and (end is None or at <= end) and counts(kind, chat):
+            return at.astimezone(timezone.utc).date()
     return None
 
 

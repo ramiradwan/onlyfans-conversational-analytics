@@ -46,7 +46,8 @@ class PreviewScope(Contract):
     @model_validator(mode='after')
     def coherent(self):
         from datetime import timedelta
-        if self.lower_exclusive != self.cutoff - timedelta(days=90):
+        from app.nlp.preview_parameters import PREVIEW_SOURCE_POLICY
+        if self.lower_exclusive != self.cutoff - timedelta(days=PREVIEW_SOURCE_POLICY.retention_days):
             raise ValueError('preview_scope_invalid')
         if self.source_count == 0:
             if self.earliest is not None or self.latest is not None:

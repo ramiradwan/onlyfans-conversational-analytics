@@ -19,7 +19,7 @@ from app.persistence.managed_recovery import (
     prune_managed_recovery_files,
     remove_set_aside_stores,
 )
-from app.persistence.retention import CreatorVaultRetention, utc_now
+from app.persistence.retention import CreatorVaultRetention, SWEEP_TRANSACTION_SECONDS, utc_now
 from app.persistence.store_writer import WriterClosed
 
 
@@ -27,8 +27,6 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_MAINTENANCE_INTERVAL_SECONDS = 60.0
 FIRST_SWEEP_RETRY_SECONDS = 5.0
 MINIMUM_ERASURE_REST_SECONDS = 0.25
-# Reserve time for change finalization and commit, which run after the group budget.
-SWEEP_TRANSACTION_SECONDS = 0.5
 SWEEP_REST_SECONDS = 0.15
 STARTUP_DELETION_PASSES = 2
 

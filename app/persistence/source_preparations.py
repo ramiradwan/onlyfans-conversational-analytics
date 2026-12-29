@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from app.persistence.onboarding import OnboardingJourneyUnavailable, require_journey
 from app.security.installation_continuation import canonical_request
 
-# Shorter than the published 90-day maximum. Never extend on replay.
+# Enrollment receipts have their own lifetime. Never extend it on replay.
 RETENTION = timedelta(days=30)
 INITIAL = "initial-enrollment"
 REGISTERED = "registered-continuation"

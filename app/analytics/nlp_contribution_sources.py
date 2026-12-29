@@ -1,9 +1,9 @@
 """Source validation supplied explicitly to dormant canonical result storage."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 
 from app.analytics.canonical_source import read_transaction_evidence
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+from app.persistence.retention import account_retention
 from app.analytics.nlp_findings_store import source_binding
 from app.analytics.nlp_record_validation import validate_source_bound_record
 from app.analytics.nlp_preview import (
@@ -33,20 +33,27 @@ class ContributionSourceGuard:
     def origin_budget(self):
         return QuestionBudget(QuestionLimits(max_records=8, wall_clock_ms=1000))
 
-    def read_source(self, db, spec, location, budget):
+    def read_source(self, db, spec, location, budget, now):
         conversation_id, message_id = location
-        return read_transaction_evidence(
+        instant = datetime.fromtimestamp(now, timezone.utc)
+        source = read_transaction_evidence(
             db, spec.creator_account_id, dict(conversation_id=conversation_id, message_id=message_id),
-            budget, exclude_system=True,
+            budget, exclude_system=True, now=instant,
             incoming_participant=spec.policy_identity_sha256 == RECURRENCE_SOURCE_DIGEST)
+        if source is None:
+            # Distinguish an expired source from a changed one without loading its words.
+            row = db.execute("SELECT sent_at FROM account_messages WHERE creator_account_id=? AND message_id=?",
+                             (spec.creator_account_id, message_id)).fetchone()
+            cutoff = account_retention(db, spec.creator_account_id).analysis_cutoff(instant)
+            if row and cutoff is not None and datetime.fromisoformat(row[0]) <= cutoff:
+                raise ValueError('knowledge_source_expired')
+        return source
 
     def source(self, db, spec, member, budget, now):
-        source = self.read_source(db, spec, (member.location.conversation_id, member.location.message_id), budget)
+        source = self.read_source(db, spec, (member.location.conversation_id, member.location.message_id), budget, now)
         if (source is None or source_binding(source) != member.source
                 or hashlib.sha256(source.text.encode('utf8')).hexdigest() != member.text_sha256):
             raise ValueError('knowledge_source_changed')
-        if source.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) <= datetime.fromtimestamp(now, timezone.utc):
-            raise ValueError('knowledge_source_expired')
         return source
 
     def current_input(self, db, spec, budget):

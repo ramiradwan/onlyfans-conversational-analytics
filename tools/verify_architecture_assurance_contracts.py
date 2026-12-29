@@ -127,6 +127,25 @@ def check_file_contains(
 # -----------------------------------------------------------------------------
 
 
+def duplicate_analysis_periods(source: str) -> list[int]:
+    """Reject a second working window without confusing it with a 90-second timeout."""
+    lines = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "timedelta":
+            days = next((kw.value for kw in node.keywords if kw.arg == "days"), node.args[0] if node.args else None)
+            if _eval_simple_ast(days) == 90:
+                lines.add(node.lineno)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                name = getattr(target, "id", "").lower()
+                if ("retention" in name or "analytics" in name) and _eval_simple_ast(node.value) in (90, 90 * 86400):
+                    lines.add(node.lineno)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult) and _eval_simple_ast(node) == 90 * 86400:
+            lines.add(node.lineno)
+    return sorted(lines)
+
+
 def verify_referenced_codebase() -> list[tuple[bool, str]]:
     """Statically verify all files, symbols, constants, and pragmas cited in contracts."""
     checks: list[tuple[bool, str]] = []
@@ -249,10 +268,10 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         ("app/analytics/graph_export.py", "configuration_digest"),
         ("app/analytics/graph_export.py", "graph_matches_projection"),
         ("app/analytics/canonical_source.py", "HistoryAnalyticsSource"),
-        ("app/analytics/historical_derivation.py", "HistoricalDerivationProvenance"),
+        ("app/persistence/retention.py", "account_retention"),
         ("app/analytics/historical_derivation.py", "historical_retention_cutoff"),
         ("app/analytics/historical_derivation.py", "source_time_is_authorized"),
-        ("app/analytics/historical_derivation.py", "PARTICIPANT_ANALYTICS_MAX_DAYS"),
+        ("app/persistence/retention.py", "PARTICIPANT_ANALYTICS_MAX_DAYS"),
         ("app/analytics/historical_derivation.py", "HISTORICAL_DERIVATION_SCHEMA"),
         ("app/analytics/historical_derivation.py", "RETENTION_BASIS"),
         ("app/analytics/metrics.py", "build_conversation_metrics"),
@@ -338,7 +357,7 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
         ("app/protocol/common.py", "MAX_SNAPSHOT_RECORD_BYTES", 393216),
         ("app/transport/manager.py", "LEASE_EXPIRED_CLOSE_CODE", 4001),
         ("app/analytics/historical_derivation.py", "HISTORICAL_DERIVATION_SCHEMA", "historical-derivation.v1"),
-        ("app/analytics/historical_derivation.py", "PARTICIPANT_ANALYTICS_MAX_DAYS", 90),
+        ("app/persistence/retention.py", "PARTICIPANT_ANALYTICS_MAX_DAYS", 90),
         ("app/analytics/historical_derivation.py", "RETENTION_BASIS", "canonical_message_sent_at"),
     ]
     for rel_path, const_name, expected_val in constants_to_verify:
@@ -347,6 +366,15 @@ def verify_referenced_codebase() -> list[tuple[bool, str]]:
             checks.append((True, f"{rel_path}::{const_name} == {expected_val!r}"))
         else:
             checks.append((False, f"{rel_path}::{const_name} expected {expected_val!r}, got {actual_val!r}"))
+
+    duplicates = []
+    for folder in ("app/analytics", "app/persistence", "app/models", "app/nlp", "app/services"):
+        for path in (ROOT / folder).rglob("*.py"):
+            if path == ROOT / "app/persistence/retention.py":
+                continue
+            for line in duplicate_analysis_periods(path.read_text(encoding="utf-8")):
+                duplicates.append(f"{path.relative_to(ROOT)}:{line}")
+    checks.append((not duplicates, "Use the shared analysis period in retention.py " + ", ".join(duplicates)))
 
     # 9. SQLite Pragmas in LocalSQLite.connect
     db_file = ROOT / "app/persistence/database.py"
@@ -406,14 +434,15 @@ def verify_ingestion_contract_structure() -> list[tuple[bool, str]]:
         else:
             checks.append((True, f"Disallowed calibration absent: {desc}"))
 
-    # 3. Catalogue entries: exact count (54) and correct ID families
+    # 3. Catalogue entries: exact count (58) and correct ID families
     entry_blocks = re.split(r"#### Entry ", text)[1:]
-    checks.append((len(entry_blocks) == 54, f"Ingestion catalogue has exactly 54 entries (found {len(entry_blocks)})"))
+    checks.append((len(entry_blocks) == 58, f"Ingestion catalogue has exactly 58 entries (found {len(entry_blocks)})"))
 
     expected_ids = (
         [f"S{i:02d}" for i in range(1, 4)]
         + [f"D{i:02d}" for i in range(1, 10)]
         + [f"A{i:02d}" for i in range(1, 15)]
+        + [f"CD{i:02d}" for i in range(1, 5)]
         + [f"N{i:02d}" for i in range(1, 21)]
         + [f"AG{i:02d}" for i in range(1, 9)]
     )
@@ -444,12 +473,12 @@ def verify_ingestion_contract_structure() -> list[tuple[bool, str]]:
                 missing_field_reports.append(f"Entry {entry_id} missing field '{field}'")
 
     if found_ids == expected_ids:
-        checks.append((True, f"All 54 entry IDs match expected sequence (S01-S03, D01-D09, A01-A14, N01-N20, AG01-AG08)"))
+        checks.append((True, f"All 58 entry IDs match expected sequence (S01-S03, D01-D09, A01-A14, CD01-CD04, N01-N20, AG01-AG08)"))
     else:
         checks.append((False, f"Catalogue IDs mismatch. Expected {len(expected_ids)} items, found: {found_ids}"))
 
     if all_fields_ok:
-        checks.append((True, f"All 54 catalogue entries contain all 9 required fields"))
+        checks.append((True, f"All 58 catalogue entries contain all 9 required fields"))
     else:
         checks.append((False, f"Entries missing required fields: {missing_field_reports[:5]}..."))
 

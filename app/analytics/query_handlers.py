@@ -4,6 +4,7 @@ from bisect import insort
 from datetime import timezone
 from operator import itemgetter
 
+from app.analytics.historical_derivation import source_time_is_authorized
 from app.analytics.query_contracts import (
     ACTIVITY_WEEK, ActivityQuestionRow, PagePosition, QuestionCoverage, QuestionPage,
     QuestionRow, activity_declined,
@@ -67,8 +68,8 @@ def _page(session: QuestionFactsSession, question, after, budget, *, reason):
                 and conversation.conversation_ref != question.plan.filters.conversation_ref):
             continue
         messages = [m for m in conversation.messages
-                    if question.retention_cutoff_exclusive < m.sent_at <= question.cutoff
-                    and not _system(m)]
+                    if m.sent_at <= question.cutoff and not _system(m)
+                    and source_time_is_authorized(m.sent_at, cutoff=question.retention_cutoff_exclusive)]
         selected = [m for m in messages if question.plan.start <= m.sent_at
                     and (m.sent_at < question.plan.end or (activity and m.sent_at == question.plan.end))]
         if not selected and not (activity and conversation.has_removed_activity):

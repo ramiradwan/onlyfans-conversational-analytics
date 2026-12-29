@@ -16,7 +16,6 @@ const baseCapabilities: CreatorVaultStatus['capabilities'] = {
   finite_retention: true,
   indefinite_retention: true,
   deletion_scopes: ['message', 'conversation', 'participant', 'all'],
-  unlink_archive_treatments: ['preserve', 'delete'],
   export: true,
 };
 
@@ -34,7 +33,6 @@ function createMockVaultApi(status: CreatorVaultStatus): CreatorVaultApi {
       },
       deletion_revision: 1,
       deletion_operation: null,
-      unlink_archive_treatment: command.unlink_archive_treatment ?? null,
     }),
     retryDeletion: async (operationId) => ({
       operation_id: operationId,
@@ -73,6 +71,8 @@ const finiteRetentionApi = createMockVaultApi({
     enabled: true,
     policy_type: 'finite',
     finite_horizon_days: 365,
+    shared: false,
+    oldest_message_at: null,
     revision: 1,
   },
   capabilities: baseCapabilities,
@@ -85,6 +85,8 @@ const disabledApi = createMockVaultApi({
     enabled: false,
     policy_type: 'disabled',
     finite_horizon_days: null,
+    shared: false,
+    oldest_message_at: null,
     revision: 1,
   },
   capabilities: baseCapabilities,
@@ -97,6 +99,8 @@ const incompleteDeletionApi = createMockVaultApi({
     enabled: true,
     policy_type: 'finite',
     finite_horizon_days: 180,
+    shared: false,
+    oldest_message_at: null,
     revision: 2,
   },
   capabilities: baseCapabilities,

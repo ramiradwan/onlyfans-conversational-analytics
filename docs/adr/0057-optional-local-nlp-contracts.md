@@ -12,6 +12,7 @@
 - Amended: 2026-12-18 (clarify the projection window).
 - Amended: 2026-12-23 (one fan's subjects during removals and the state of the saved report).
 - Amended: 2026-12-28 (message context and paged recurring report sources).
+- Amended: 2026-12-29 (shared archive and execution identity).
 - Extends: ADRs 0009, 0027 and 0056. ADR 0012 remains proposed.
 
 ## Decision
@@ -117,11 +118,11 @@ Final transitions acquire dependency and store-lifecycle ownership before an aut
 
 Preview has two initial kinds: `topic_category` and `mention_category`. Each shows one supported category summary with its complete observed evidence. Rank by distinct supporting conversations, then messages, descending. Mentions next use exact occurrence count descending. Category ID ascending breaks ties. `+N` counts additional supported categories of that kind, excluding the shown category. It requires resolved assessment and complete examination of that kind's entire disclosed frozen scope. Otherwise omit the total and qualify ranking as observed support in the assessed portion. Complete retained evidence does not imply complete input examination.
 
-The recurring mentions report reads the current saved local publication. It uses incoming human messages from the 90 days ending at the saved generation and includes rows that generation saved with a later source timestamp. The reported period ends at the later of the generation cut and the newest saved incoming message. The message sender must match the known counterpart in that account's conversation. The report ranks subjects used by at least two distinct senders. It orders by sender count, then message count, both descending, then subject key in Unicode code point order. The newest incoming mention supplies each row's exact spelling. Evidence retains the exact spelling at each span. Opening or exporting a saved report reads stored data and binds the publication and exact source versions.
+The recurring mentions report reads the current saved local publication. It uses eligible incoming human messages within the account archive at the saved generation and includes rows that generation saved with a later source timestamp. The reported period ends at the later of the generation cut and the newest saved incoming message. The message sender must match the known counterpart in that account's conversation. The report ranks subjects used by at least two distinct senders. It orders by sender count, then message count, both descending, then subject key in Unicode code point order. The newest incoming mention supplies each row's exact spelling. Evidence retains the exact spelling at each span. Opening or exporting a saved report reads stored data and binds the publication and exact source versions.
 
 The version 2 preview uses the same phrase rule with the latest 100 eligible incoming messages in the 90 days ending at preparation. The customer confirms the frozen sample before execution. The selected profile must independently declare and verify only concept mentions. One preview shows the highest-ranked qualifying phrase with every observed supporting span. It discloses the number of additional qualifying phrases only when every selected message received a complete assessment. With partial assessment, the ranking covers the assessed portion. An empty, unrepresentable or oversized result leaves the existing preview permission available. A shown result spends the same single-use permission in the transaction that saves it. Existing category previews retain their original selection and saved evidence.
 
-Summary and the relationship graph use a separate projection. Its build selects messages sent strictly after a UTC cutoff. To find the cutoff, add one hour to the build time, take the next UTC midnight strictly after that time, then subtract 90 days. At build time the window spans 88 days 23 hours to just under 89 days 23 hours. It never exceeds 90 days. The preceding projection may continue to serve while its replacement builds. It stops serving as soon as its oldest source reaches 90 days. Report evidence and preview eligibility keep their existing source-time checks.
+For question and Summary reads, see [ADR 0061](0061-analysis-rows-that-follow-the-messages.md). The offline graph export applies the account policy at the next UTC midnight after the build time plus one hour. An unlimited archive has no lower time boundary.
 
 Preview uses a separate versioned canonical representation. Retain selected summaries, supporting assignments or exact occurrences, source and chat references, coverage, permitted counts and immutable provenance. Declared taxonomy and input inventory remain input metadata. Examination metadata must not reveal discarded positives. Unshown findings and full candidate records remain bounded transient state, including before commitment. Ordinary full-record staging is unsuitable. Evidence overflow ends before output rather than truncating evidence or substituting another category.
 
@@ -170,6 +171,12 @@ The saved report has its own startup state. It is `ready` while the analysis sto
 Resolve the page against the message store under the report's existing checks. Copying names or text into analysis storage would create another copy to update or erase. A separate request per quote would let one page span multiple reads of a changing publication. Bound work by the requested page size and keep the interactive response within 1 MiB. A long message can appear as a passage with a mark relative to the displayed text. The reference keeps its original source offsets.
 
 Opening a quote checks the source again. `analytics-evidence-context.v3` returns the full quote, its inbox location, the current chat name and any verified context together. A passage or an inbox link never authorizes a read. Account changes, source removal and expiry must also withdraw any affected passages and names already displayed.
+
+### 2026-12-29 Source eligibility and the shared archive
+
+A current account policy controls access to the saved subject links and their sources. A report page rechecks source eligibility. A preview still samples a maximum of 90 days. A saved deadline is not sufficient authority to display an old result. A source without a time limit has no expiry timestamp.
+
+The v1 execution recipe retains its fixed `SourcePolicy.retention_days` value for issued permits and completed work. Archive changes affect which messages the account can use, without changing the model, recipe digest or permit.
 
 ## Consequences
 

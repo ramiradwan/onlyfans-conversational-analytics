@@ -13,12 +13,12 @@ from dotenv import dotenv_values
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import checked_store_id
-from app.analytics.message_analysis.position import RESULT_RETENTION, at_head, continues, read_heads, read_position
+from app.analytics.message_analysis.position import at_head, continues, read_heads, read_position
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, read_message_analysis
 from app.analytics.message_analysis.rows import MessageAnalyzer
 from app.analytics.query_contracts import QuestionSnapshot, utc_instant
 from app.analytics.query_reader import question_snapshot
-from app.analytics.rebuild import ReadOnlyCanonicalDatabase, _file_identity, _safe_absolute_path
+from app.analytics.rebuild import RebuildFailure, ReadOnlyCanonicalDatabase, _file_identity, _safe_absolute_path
 from app.analytics.source_tokens import SourceTokens, publication_cut
 from app.persistence.database import ProjectionsSQLite
 from app.persistence.migrations import load_migration_catalog, resolve_migration_catalog
@@ -135,8 +135,7 @@ def _fixture_content(connection, expected_messages):
 def _stores(inputs):
     canonical_path, projection_path = _paths(inputs)
     with ReadOnlyCanonicalDatabase(canonical_path) as canonical, _projection_snapshot(projection_path) as db:
-        versions = (canonical.connection.execute("PRAGMA data_version").fetchone()[0],
-                    db.execute("PRAGMA data_version").fetchone()[0])
+        projection_version = db.execute("PRAGMA data_version").fetchone()[0]
         canonical.validate_schema()
         if (canonical.connection.execute("PRAGMA user_version").fetchone()[0]
                 != len(resolve_migration_catalog(canonical.connection))):
@@ -149,12 +148,15 @@ def _stores(inputs):
         if db.execute("SELECT count(*) FROM message_analysis_accounts").fetchone()[0] != 1:
             raise ValueError("oracle_dedicated_account_required")
         yield canonical.connection, db
-        canonical.verify_identity()
-        canonical.connection.rollback()
+        try:
+            canonical.verify_identity()
+        except RebuildFailure as error:
+            if error.code != "canonical_source_changed":
+                raise
+            raise ValueError("oracle_source_changed_during_verification") from error
         db.rollback()
         if (canonical.connection.total_changes != 0 or db.total_changes != 0
-                or versions != (canonical.connection.execute("PRAGMA data_version").fetchone()[0],
-                                db.execute("PRAGMA data_version").fetchone()[0])):
+                or projection_version != db.execute("PRAGMA data_version").fetchone()[0]):
             raise ValueError("oracle_source_changed_during_verification")
 
 
@@ -236,7 +238,7 @@ def verify_package(inputs: dict, snapshot: dict, output_path: Path, previous_sna
         cut = publication_cut(messages, _ACCOUNT)
         try:
             with read_message_analysis(_pinned(db), _pinned(messages), _ACCOUNT, MessageAnalyzer(),
-                                       expired_at=now - RESULT_RETENTION, admitted=lambda _: False) as state:
+                                       now=now, admitted=lambda _: False) as state:
                 if (token is None or token.revision != state.source_revision or cut is None
                         or state.heads["counting"] is not None):
                     raise ValueError("oracle_source_not_current")

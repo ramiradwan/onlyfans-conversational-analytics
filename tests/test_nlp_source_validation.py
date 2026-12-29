@@ -150,8 +150,8 @@ def _add_fan_messages(database, state, fan, messages, *, coverage='pending', lan
             [(state['account_ref'], source, 'version', fan, f'chat-{fan}', f'{fan}-{sent_at}', state['scan_epoch'], lane)
              for source, sent_at in messages])
         db.executemany(
-            "INSERT INTO nlp_report_sources VALUES(?,?,?,?,'version',?,?,'pending',?,0,NULL,NULL,10000000,'inbound',"
-            "'conversation',1,NULL,0,NULL,NULL)",
+            "INSERT INTO nlp_report_sources VALUES(?,?,?,?,'version',?,?,'pending',?,0,NULL,NULL,'inbound',"
+            "'conversation',1,NULL,0,NULL,NULL,10000000)",
             [(state['account_ref'], f'{fan}-{sent_at}', f'chat-{fan}', source, fan, float(sent_at), coverage)
              for source, sent_at in messages])
 
@@ -240,7 +240,7 @@ def _add_report_rows(database, state, fan, times, *, coverage):
     with database.transaction() as db:
         db.executemany(
             f"INSERT INTO nlp_report_sources VALUES(?,?,?,?,'version',?,?,'{status}','{coverage}',0,{record[1]},{record[2]},"
-            f"10000000,'inbound','conversation',1,NULL,{record[0]},NULL,NULL)",
+            f"'inbound','conversation',1,NULL,{record[0]},NULL,NULL,10000000)",
             [(state['account_ref'], f'{fan}-read-{sent_at}', f'chat-{fan}', f'read-{fan}-{sent_at}', fan, float(sent_at))
              for sent_at in times])
 

@@ -123,6 +123,22 @@ def test_ineligible_member_removes_whole_preview_without_refund(shown, change):
         assert not db.execute('SELECT 1 FROM text_analysis_preview_outputs').fetchone()
 
 
+def test_archive_does_not_extend_preview_outputs(shown, monkeypatch):
+    from app.persistence.contributions import retire_expired
+
+    x = shown
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'open')
+    archive = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    archive.set_policy(ACCOUNT, 'indefinite_until_delete', creator_action_ref='open')
+    with x.repository.database.transaction() as db:
+        assert db.execute('SELECT 1 FROM text_analysis_preview_outputs').fetchone()
+        retire_expired(db, x.f.clock.now + timedelta(days=90), ACCOUNT)
+        assert not db.execute('SELECT 1 FROM text_analysis_preview_outputs').fetchone()
+        assert not db.execute('SELECT 1 FROM text_analysis_preview_capsules').fetchone()
+        assert db.execute('SELECT state FROM text_analysis_preview_admissions').fetchone()[0] == 'spent'
+        assert db.execute('SELECT 1 FROM account_messages WHERE is_deleted=0').fetchone()
+
+
 def test_unrelated_addition_preserves_original_preview_bytes(shown):
     x = shown
     reference = decode_preview(x.frame).summaries[0].evidence[0].reference

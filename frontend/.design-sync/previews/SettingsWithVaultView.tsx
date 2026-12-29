@@ -75,13 +75,14 @@ const mockVaultStatus: CreatorVaultStatus = {
     enabled: true,
     policy_type: 'finite',
     finite_horizon_days: 365,
+    shared: false,
+    oldest_message_at: null,
     revision: 3,
   },
   capabilities: {
     finite_retention: true,
     indefinite_retention: true,
     deletion_scopes: ['message', 'conversation', 'participant', 'all'],
-    unlink_archive_treatments: ['preserve', 'delete'],
     export: true,
   },
   deletion_operation: null,
@@ -100,7 +101,6 @@ const mockVaultApi: CreatorVaultApi = {
     },
     deletion_revision: 1,
     deletion_operation: null,
-    unlink_archive_treatment: command.unlink_archive_treatment ?? null,
   }),
   retryDeletion: async (operationId) => ({
     operation_id: operationId,

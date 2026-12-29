@@ -609,6 +609,7 @@ def test_evidence_import_admission_keeps_ordinary_and_newer_deletion_barriers(fi
                 conversation_id="import-chat", message_id="import-message"
             ),
             QuestionBudget(QuestionLimits(max_records=8, wall_clock_ms=1000)),
+            now=fixture.clock.now,
         )
 
     import_message("first")
@@ -818,7 +819,7 @@ def _seed_previous_catalog(f, database):
     with database.transaction() as db:
         assert db.execute('PRAGMA user_version').fetchone()[0] == 35
         for index, location in enumerate(f.source.nlp_location_page(ACCOUNT)):
-            message = f.source.read_evidence_message(ACCOUNT, location, budget)
+            message = f.source.read_evidence_message(ACCOUNT, location, budget, now=f.clock.now)
             profile, _, document = case(message=message)
             for task in document['tasks']:
                 task['result']['payload'].update(outcome='assessed_no_match', findings=[], reason='none')
@@ -909,7 +910,7 @@ def test_upgrade_discards_only_completed_erasure_positions(prior_erasure_store):
     with latest.read() as db:
         assert [dict(row) for row in db.execute("SELECT * FROM nlp_erasure_state ORDER BY account_ref")] == previous_rows
         assert checked_store_id(db) == updated[0]
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 55
 
 
 @pytest.mark.parametrize("whole, restart", [

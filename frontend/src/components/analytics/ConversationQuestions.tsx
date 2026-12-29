@@ -159,7 +159,8 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
         </Typography>
         {(result || renewing) && <Box aria-live={resultsLive}><ResultSlot empty={renewing}>{result && <Stack spacing={1.5} data-journey-state="questions.results">
           <Typography variant="caption" color="text.secondary">Messages up to {formatMessageTime(result.question.cutoff)}.</Typography>
-          {result.question.selection_clipped_by_retention && <Alert severity="info">Messages older than 90 days were not read.</Alert>}
+          {result.question.selection_clipped_by_retention && result.question.retention_cutoff_exclusive &&
+            <Alert severity="info">Results only include messages sent after {formatMessageTime(result.question.retention_cutoff_exclusive)}.</Alert>}
           {result.page.coverage.history !== 'complete' && <Alert severity="info">The saved history may be incomplete. These results describe only the messages read.</Alert>}
           {undetermined > 0 && <Alert severity="warning" data-journey-state="questions.undetermined">
             {activityResult ? 'Activity' : result.question.plan.question === 'pricing_discussions.v1' ? 'Pricing status' : 'Reply status'} could not be determined for {undetermined} {undetermined === 1 ? 'conversation.' : 'conversations.'} Only confirmed matches are counted.

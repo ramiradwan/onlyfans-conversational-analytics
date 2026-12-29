@@ -10,8 +10,8 @@ from time import monotonic
 
 from app.analytics.errors import AnalyticsError, ProjectionUnavailable
 from app.analytics.evidence import EvidenceResolver
-from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
 from app.analytics.query_reader import RowQuestionReader
+from app.analytics.query_summary import answer as archive_answer
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
 from app.models.question_evidence import utc_instant
 from app.security.runtime_policy import authorized_account
@@ -107,8 +107,8 @@ class QuestionResources:
             raise ProjectionUnavailable(reason_code="analytics_question_source_unavailable")
         reader = RowQuestionReader(self.source, self.rows, account, policy, self.evidence, plan.filters.conversation_ref)
         service = AnalyticsQuestionService(reader,
-            [RegisteredQuestion("no_later_creator_reply.v1", "canonical.client-parity.v1", no_later_creator_reply),
-             RegisteredQuestion("participant_activity_decline.v1", "two-weeks.utc.v1", participant_activity_decline)],
+            [RegisteredQuestion("no_later_creator_reply.v1", "canonical.client-parity.v1", archive_answer),
+             RegisteredQuestion("participant_activity_decline.v1", "two-weeks.utc.v1", archive_answer)],
             cursor_secret=self.secret, clock=lambda: self.clock())
         return service.execute(policy, plan, cancellation_check=lambda: self._cancelled(account, cancellation_check))
 

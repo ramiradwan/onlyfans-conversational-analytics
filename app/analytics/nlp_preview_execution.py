@@ -13,7 +13,6 @@ if TYPE_CHECKING:
     from app.services.nlp_dependencies import DependencyService
 
 from app.analytics.evidence_contracts import EvidenceLocation
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.nlp_findings_store import source_binding
 from app.analytics.nlp_preview import PreviewAccumulator, encode_preview
 from app.analytics.nlp_processing import execution_slot, infer_source
@@ -21,7 +20,7 @@ from app.nlp.presentation import frozen_labels
 from app.analytics.query_execution import QuestionBudget, QuestionLimits, QuestionCancelled
 from app.models.text_analysis_preview import NoPreviewOutput, PreviewLabel
 from app.nlp import v2
-from app.nlp.preview_parameters import RECURRENCE_SOURCE_DIGEST
+from app.nlp.preview_parameters import PREVIEW_SOURCE_POLICY, RECURRENCE_SOURCE_DIGEST
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,14 +92,14 @@ class PreviewComputeOwner:
                     wall_clock_ms=min(30_000, milliseconds)), cancellation_check=source_cancelled)
                 if binding.spec.policy_identity_sha256 == RECURRENCE_SOURCE_DIGEST:
                     value = self.source.read_evidence_message(binding.spec.creator_account_id,
-                        EvidenceLocation(**member.location.model_dump()), budget, incoming_participant=True)
+                        EvidenceLocation(**member.location.model_dump()), budget, incoming_participant=True, now=self.clock())
                 else:
                     value = self.source.read_evidence_message(binding.spec.creator_account_id,
-                        EvidenceLocation(**member.location.model_dump()), budget, exclude_system=True)
+                        EvidenceLocation(**member.location.model_dump()), budget, exclude_system=True, now=self.clock())
                 if (value is None or source_binding(value) != member.source
                         or hashlib.sha256(value.text.encode('utf8')).hexdigest() != member.text_sha256):
                     raise ValueError('knowledge_source_changed')
-                if value.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) <= self.clock():
+                if value.sent_at + timedelta(days=PREVIEW_SOURCE_POLICY.retention_days) <= self.clock():
                     raise ValueError('knowledge_source_expired')
                 check()
                 return value.model_copy(update={'source_revision': member.source_revision})

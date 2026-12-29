@@ -78,7 +78,18 @@ def _publication_state(db, account, *, check_head):
         WHERE e.creator_account_id=? AND i.singleton=1""", (account,)).fetchone()
     if row is None or row[7] == 0 or row[3] not in (None, row[1]):
         return None
-    return tuple(row)
+    # The policy revision also changes on an analysis-only removal.
+    # A previously opened question or report must recheck the new decision.
+    from app.persistence.retention import account_retention
+
+    policy = account_retention(db, account)
+    return (f"{row[0]}:{policy.revision}:{int(policy.shared)}", *tuple(row)[1:])
+
+
+def same_publication_scope(cut, current):
+    """The store and archive must match. Only the two removal counters can advance."""
+    return (current is not None and isinstance(cut, (tuple, list)) and len(cut) == 10
+            and tuple(cut[:8]) == current[:8])
 
 
 def check_published_cut(db, account, revision, cut, *, conversation=None, budget=None, membership=None,
@@ -93,8 +104,7 @@ def check_published_cut(db, account, revision, cut, *, conversation=None, budget
     if state is None:
         raise ProjectionUnavailable(availability="building")
     current, head, pending = state[:10], state[10], state[11]
-    if (not isinstance(cut, (tuple, list)) or len(cut) != 10
-            or tuple(cut[:8]) != current[:8] or pending
+    if (not same_publication_scope(cut, current) or pending
             or head < revision or current[8] < cut[8] or current[9] < cut[9]):
         raise ProjectionUnavailable(availability="building")
     # Exact evidence uses the indexed live-message and barrier checks on the same snapshot.

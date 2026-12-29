@@ -1,7 +1,6 @@
 """Bounded processing of canonical enrollment work."""
 from __future__ import annotations
 
-from datetime import timedelta
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -10,7 +9,6 @@ from threading import Lock, current_thread
 from uuid import uuid4
 
 from app.analytics.evidence_contracts import EvidenceLocation
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.nlp_findings_store import (
     FindingsStore, MAX_SOURCES, mention_outcome, source_binding,
 )
@@ -143,10 +141,7 @@ class FindingsRunner:
                               cancellation_check=self.cancellation_check)
 
     def _read(self, account_id, location, budget):
-        message = self.source.read_evidence_message(account_id, location, budget, exclude_system=True)
-        if message is None or message.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) <= self.clock():
-            return None
-        return message
+        return self.source.read_evidence_message(account_id, location, budget, exclude_system=True, now=self.clock())
 
     def reconcile(self, account_id, *, maximum=MAX_SOURCES, connections=None):
         """Apply one bounded portion of the enrolled queue's outstanding changes."""

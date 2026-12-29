@@ -20,8 +20,8 @@ const responses = {
     comparison_code: null, agent_identity_thumbprint: null, expires_at: '2026-07-19T12:00:00Z' },
   open: browser, capture: browser, update: history, revoke: history,
   command: { action: 'disable', status: { creator_account_id: 'sample',
-    policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, revision: 3 },
-    capabilities: { finite_retention: true, indefinite_retention: false, deletion_scopes: [], unlink_archive_treatments: [], export: true } } },
+    policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, oldest_message_at: null, revision: 3 },
+    capabilities: { finite_retention: true, indefinite_retention: false, deletion_scopes: [], export: true } } },
   retry: operation,
 };
 type Path = keyof typeof responses;

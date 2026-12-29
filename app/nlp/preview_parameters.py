@@ -3,6 +3,7 @@ import hashlib
 from typing import Literal
 
 from app.models.text_analysis_jobs import ExecutionParameters
+from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.nlp.profiles import ComponentRecipe, Descriptor, PolicyIdentity, artifact_closure_digest
 
 
@@ -30,7 +31,7 @@ class PreviewSourcePolicy(Descriptor):
     population: Literal['latest-live-evidence-eligible-at-cutoff'] = 'latest-live-evidence-eligible-at-cutoff'
     max_messages: Literal[32] = 32
     max_text_chars: Literal[65536] = 65536
-    retention_days: Literal[90] = 90
+    retention_days: Literal[PARTICIPANT_ANALYTICS_MAX_DAYS] = PARTICIPANT_ANALYTICS_MAX_DAYS
     interval: Literal['lower-exclusive-cutoff-inclusive'] = 'lower-exclusive-cutoff-inclusive'
     ordering: Literal['utc-sent-at-message-id'] = 'utc-sent-at-message-id'
 

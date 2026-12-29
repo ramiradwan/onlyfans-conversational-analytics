@@ -16,7 +16,7 @@ from app.models.knowledge_contributions import (
 from app.nlp import v2
 from app.nlp.profiles import CheckedProfile, canonical_bytes
 from app.persistence.database import _checked_durable_capacity
-from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
+from app.persistence.retention import ArchivePolicy, PARTICIPANT_ANALYTICS_MAX_DAYS, account_retention
 from app.persistence.seal_integrity import SealDigestInput, SealMember, check_profile, seal_digest
 
 MAX_MEMBERS = 4096
@@ -105,10 +105,6 @@ class Origin:
         row = self.header if self.compact else self.job
         return None if row is None else (row['creator_account_id'], row['installation_id'])
 
-    @property
-    def expiry(self):
-        return self.header['source_valid_until']
-
 
 @dataclass(frozen=True, slots=True)
 class OriginRows:
@@ -116,6 +112,7 @@ class OriginRows:
     sources: tuple
     profile_bytes: bytes | None
     spec: JobSpec | None
+    retention: ArchivePolicy | None
 
     @property
     def locations(self):
@@ -129,6 +126,12 @@ class ResultReader:
         self.db = db
         self._catalog_version = None
         self._profiles = {}
+        self._retention = {}
+
+    def retention_for(self, account):
+        if account not in self._retention:
+            self._retention[account] = account_retention(self.db, account)
+        return self._retention[account]
 
     def locate(self, identifier, *, by_job=False, budget=None):
         column = 'job_id' if by_job else 'contribution_id'
@@ -235,13 +238,12 @@ class ResultReader:
         _check(spec.algorithm_profile_sha256 == seal.profile_sha256, 'knowledge_profile_corrupt')
         return CompactProof(seal, manifest, spec, checked, tuple(rows))
 
-    @staticmethod
-    def _capture(origin, rows):
+    def _capture(self, origin, rows):
         if origin is None or origin.error is not None:
-            return OriginRows(origin, (), None, None)
-        if origin.proof is not None:
-            return OriginRows(origin, tuple(rows), None, origin.spec)
-        return OriginRows(origin, tuple(rows), origin.job['profile'], origin.spec)
+            return OriginRows(origin, (), None, None, None)
+        retention = self.retention_for(origin.spec.creator_account_id)
+        profile = origin.job['profile'] if origin.proof is None else None
+        return OriginRows(origin, tuple(rows), profile, origin.spec, retention)
 
     def capture_promotion(self, job_id, budget):
         """Read back a new group while its execution rows still prove it."""
@@ -558,6 +560,10 @@ def validate_committed(rows, live, *, scope, now, source_guard, profile_sha256=N
     except ValueError as error:
         return CommittedValidation('invalid', str(error))
     capture = CommittedCapture(seal, tuple(live.get(member.location) for member in seal.members))
+    # Verify the original issue period even when the owner later changes the archive.
+    # The current account policy alone determines whether a member may still be read.
+    header = rows.origin.header
+    issued = header['issued_days'] if 'issued_days' in header.keys() else PARTICIPANT_ANALYTICS_MAX_DAYS
     expiry, records = [], []
     for member, source in zip(seal.members, capture.evidence, strict=True):
         if source is None:
@@ -571,8 +577,10 @@ def validate_committed(rows, live, *, scope, now, source_guard, profile_sha256=N
             return CommittedValidation('superseded', 'knowledge_source_changed')
         if stored.source != current or sha(source.text.encode('utf-8')) != stored.text_sha256:
             return CommittedValidation('invalid', 'knowledge_source_digest_mismatch')
-        expiry.append(source.sent_at.timestamp() + PARTICIPANT_ANALYTICS_MAX_DAYS * 86400)
-        if expiry[-1] <= now:
+        if issued is not None:
+            expiry.append(source.sent_at.timestamp() + issued * 86400)
+        deadline = rows.retention.analysis_due(source.sent_at)
+        if deadline is not None and deadline.timestamp() <= now:
             return CommittedValidation('superseded', 'knowledge_source_expired')
         try:
             if member.record is None:
@@ -592,6 +600,7 @@ class RecoveryMember:
     seal: SealedResult
     member: SealedMember
     record: v2.EnrichmentRecord
+    valid_until: float | None = None
 
     def matches(self, other):
         version = 'nlp-result.v4' if self.seal.compact else self.record.schema_version

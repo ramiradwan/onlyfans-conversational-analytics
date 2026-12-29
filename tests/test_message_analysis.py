@@ -26,7 +26,7 @@ from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.message_analysis import check, follow, thread as thread_module
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, message_analysis_follows
-from app.analytics.message_analysis.rows import microseconds
+from app.persistence.deletion_scope import microseconds
 from app.analytics.message_analysis.thread import MessageAnalysisFollower
 from app.analytics.opaque_refs import account_ref
 from app.core.config import settings
@@ -47,6 +47,50 @@ pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 CRASH_WORKER = Path(__file__).with_name("message_analysis_crash_worker.py")
 # One of the endings that the fixture gives to its messages.
 UNLUCKY = " #weekend"
+
+
+@pytest.mark.parametrize("days", [30, 90, 365, None], ids=["off", "quarter", "year", "unlimited"])
+def test_follow_matches_fresh_archive_rebuild(tmp_path, monkeypatch, days):
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
+    world = World(tmp_path)
+    account, = world.accounts
+    if days != 30:
+        world.retention.set_policy(account.name, "indefinite_until_delete" if days is None else "finite",
+                                   finite_horizon_days=days, creator_action_ref="archive")
+    chat = world.add_chat(account)
+    for age in (2, 1, 21, 4, 89, 190, 1096):
+        if days is not None and age >= days:
+            continue
+        world.add_message(account, chat, world.now - timedelta(days=age))
+        world.follow()
+    incremental = stored_rows(world), stored_sums(world)
+    assert len(incremental[0]) == (4 if days == 30 else 5)
+    fresh = tmp_path / "rebuild"
+    fresh.mkdir()
+    keep(world.messages, fresh / world.messages.path.name)
+    world.open(fresh)
+    world.follow()
+    assert (stored_rows(world), stored_sums(world)) == incremental
+
+
+def test_gate_rollback_does_not_stall_a_second_account(tmp_path, monkeypatch):
+    world = World(tmp_path, ("first", "second"))
+    first, second = world.accounts
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
+    from app.persistence.retention import RetentionPolicyError, account_kept_days
+    from app.services.retention_maintenance import RetentionMaintenance
+
+    world.retention.set_policy(first.name, "indefinite_until_delete", creator_action_ref="archive")
+    world.follow()
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
+    sweep = RetentionMaintenance(world.messages, clock=lambda: world.now).run_once()
+    assert not sweep.failed_account_count
+    with world.messages.read_snapshot() as db, pytest.raises(RetentionPolicyError, match="gate is closed"):
+        account_kept_days(db, first.name)
+    chat = world.add_chat(second)
+    world.add_message(second, chat, world.now)
+    world.follow()
+    assert len(stored_rows(world, second)) == 1
 
 
 @pytest.fixture(scope="module")
@@ -1291,8 +1335,11 @@ def test_a_deletion_is_acknowledged_before_the_first_sweep_and_nothing_is_analyz
     async def run():
         # One account that can't be swept keeps this state.
         first_sweep.state = "unavailable"
-        starting = asyncio.create_task(main._start_durable_analytics(cancel, asyncio.Event(), first_sweep))
+        storage_ready = asyncio.Event()
+        starting = asyncio.create_task(main._start_durable_analytics(cancel, storage_ready, first_sweep))
         try:
+            # Deletion can run as soon as the store is open, before analysis starts.
+            await asyncio.wait_for(storage_ready.wait(), timeout=120)
             await asyncio.to_thread(wait_until, lambda: deletions.reconcile("first"))
             rows = stored_rows(world)
             assert place not in rows and place_of(world, first, new) not in rows and not starting.done()

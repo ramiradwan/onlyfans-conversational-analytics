@@ -2,7 +2,8 @@
 from typing import Literal
 
 from app.analytics.evidence_contracts import MAX_EVIDENCE_TEXT_CHARS
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, RETENTION_BASIS
+from app.analytics.historical_derivation import RETENTION_BASIS
+from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.models.text_analysis_jobs import ExecutionParameters
 from app.nlp.contracts import Digest
 from app.nlp.profiles import ComponentRecipe, Descriptor, artifact_closure_digest
@@ -14,6 +15,7 @@ class SourcePolicy(Descriptor):
     directions: Literal['both'] = 'both'
     population: Literal['complete-retained-eligible-account'] = 'complete-retained-eligible-account'
     max_text_chars: int = MAX_EVIDENCE_TEXT_CHARS
+    # Fixed recipe identity used by issued permits. The live account policy governs each source.
     retention_days: int = PARTICIPANT_ANALYTICS_MAX_DAYS
     retention_basis: Literal['canonical_message_sent_at'] = RETENTION_BASIS
 

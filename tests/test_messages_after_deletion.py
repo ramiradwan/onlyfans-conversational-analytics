@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 
 from app.analytics.canonical_source import _LIVE_EVIDENCE
-from app.analytics.query_canonical import LIVE_MESSAGE, _removed_rows
+from app.analytics.query_canonical import LIVE_MESSAGE, removed_chats
+from app.persistence.deletion_scope import retention_utc_us
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import InvariantViolation
 from app.persistence.retention import CreatorVaultRetention
@@ -76,7 +77,8 @@ def test_delivery_after_deletion(history, kind, via_snapshot, with_chat):
     with history.database.read() as db:
         assert tuple(db.execute("SELECT platform_user_id,display_name FROM account_chats").fetchone()) == (
             FAN if with_chat else None, CHAT if with_chat else None)
-        assert list(_removed_rows(db, ACCOUNT, BEFORE, AFTER, 10))
+        assert list(db.execute(removed_chats(db), dict(
+            account=ACCOUNT, low=retention_utc_us(BEFORE), high=retention_utc_us(AFTER))))
     frames.commit_base_snapshot(history, stream_id=uuid4(), messages=messages)
     check(history, ["new"])
     with history.database.read() as db:
@@ -339,7 +341,7 @@ def test_every_deletion_authority_reader_is_reviewed(history):
                 functions.setdefault(path.relative_to(root).as_posix(), set()).add(owner)
     assert functions == {
         "analytics/message_analysis/follow.py": {"_chats"},
-        "analytics/query_canonical.py": {"_removed_rows"},
+        "analytics/query_canonical.py": {"removed_chats"},
         "analytics/source_tokens.py": {"_publication_state", "check_published_cut"},
         "persistence/archive_export.py": {"build"},
         "persistence/database.py": {"<module>", "track_deletion_fences"},
@@ -483,11 +485,11 @@ def test_one_sender_does_not_own_another_participants_messages(history, owner):
     with history.database.read() as db:
         assert not db.execute("SELECT 1 FROM participant_deletion_chat_scopes").fetchone()
         assert {r[0] for r in db.execute("SELECT entity_id FROM entity_conflicts")} == {"other", "sent"}
-        from app.analytics.query_canonical import CanonicalQuestionScope
+        from tests.question_scope import FullScanQuestionScope
         from app.analytics.query_execution import QuestionBudget, QuestionLimits
 
         budget = QuestionBudget(QuestionLimits())
-        scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+        scope = FullScanQuestionScope(db, ACCOUNT, budget)
         end = CUT + timedelta(seconds=1)
         assert scope._removed_activity(CUT, end, budget) == {None}
         assert not scope._removed_activity(datetime.fromisoformat(AFTER), end, budget)
@@ -737,7 +739,7 @@ def test_commit_does_not_acknowledge_unexplained_staging_loss(history):
 
 
 def test_mixed_sender_gap_survives_removal_and_return_of_the_known_chat(history):
-    from app.analytics.query_canonical import CanonicalQuestionScope
+    from tests.question_scope import FullScanQuestionScope
     from app.analytics.query_execution import QuestionBudget, QuestionLimits
 
     owned = frames.chat()
@@ -752,7 +754,7 @@ def test_mixed_sender_gap_survives_removal_and_return_of_the_known_chat(history)
             send(history, key, 1, frames.raw_message("later", sent_at=AFTER))
         with history.database.read() as db:
             budget = QuestionBudget(QuestionLimits())
-            scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+            scope = FullScanQuestionScope(db, ACCOUNT, budget)
             end = CUT + timedelta(seconds=1)
             assert None in scope._removed_activity(CUT, end, budget)
             assert not scope._removed_activity(datetime.fromisoformat(AFTER), end, budget)

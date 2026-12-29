@@ -27,13 +27,16 @@ def freeze_preview_scope(repository, source, account, cutoff, budget, *, selecti
     recurring = selection_policy == RECURRENCE_SELECTION_POLICY
     cap = (RECURRENCE_SOURCE_POLICY if recurring else PREVIEW_SOURCE_POLICY).max_messages
     cutoff = cutoff.astimezone(timezone.utc)
-    lower = cutoff - timedelta(days=90)
+    lower = cutoff - timedelta(days=PREVIEW_SOURCE_POLICY.retention_days)
     heap = []
     with repository.database.read() as db, bounded_sql(db, budget):
         db.execute('BEGIN')
         head = db.execute('SELECT canonical_revision FROM account_heads WHERE creator_account_id=?', (account,)).fetchone()
         if head is None:
             raise ValueError('preview_account_unavailable')
+        from app.persistence.retention import account_retention
+        cutoff_at = account_retention(db, account).analysis_cutoff(cutoff)
+        eligible_after = max(lower, cutoff_at) if cutoff_at is not None else lower
         revision = int(head[0])
         identity = scan_identity(db, account, revision, check=budget.check, consume=budget.consume)
         scoped = HistoryAnalyticsSource(source.history, connection=db)
@@ -43,12 +46,13 @@ def freeze_preview_scope(repository, source, account, cutoff, budget, *, selecti
             rows = scoped.nlp_location_page(account, after, limit=64)
             if not rows:
                 break
-            incoming = read_incoming_participant_evidence(db, account, rows, budget) if recurring else None
+            incoming = (read_incoming_participant_evidence(db, account, rows, budget, after=eligible_after)
+                        if recurring else None)
             for row in rows:
                 budget.consume()
                 after = (row.conversation_id, row.message_id)
                 evidence = incoming.get(after) if recurring else read_transaction_evidence(
-                    db, account, row.model_dump(mode='python'), budget, exclude_system=True)
+                    db, account, row.model_dump(mode='python'), budget, exclude_system=True, now=cutoff)
                 if evidence is None or not lower < evidence.sent_at <= cutoff:
                     continue
                 key = (evidence.sent_at, evidence.location.message_id)

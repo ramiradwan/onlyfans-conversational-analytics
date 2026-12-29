@@ -22,6 +22,18 @@ pytestmark = [pytest.mark.ci_tier('fast')]
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_analytics_period_has_one_authority():
+    from tools.verify_architecture_assurance_contracts import duplicate_analysis_periods, verify_referenced_codebase
+
+    assert duplicate_analysis_periods("PROCESS_SECONDS = 90") == []
+    for duplicate in ("RETENTION_DAYS = 90", "cutoff = now - timedelta(days=90)", "limit = 90 * 86_400"):
+        assert duplicate_analysis_periods(duplicate) == [1]
+    failures = [description for valid, description in verify_referenced_codebase() if not valid]
+    assert not failures
+
+
 MANIFEST = DEFAULT_MANIFEST_PATH
 ASSURANCE_REPORT = ROOT / "docs" / "architecture-assurance.md"
 QUALIFIED_INGESTION_ANALYTICS_INVARIANTS = frozenset(

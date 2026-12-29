@@ -78,6 +78,7 @@ def seed_message(
     message_id: str = "message-1",
     chat_id: str = "chat-1",
     participant_id: str = "participant-1",
+    sent_at: datetime = NOW,
 ) -> None:
     now = NOW.isoformat()
     with transport_manager.canonical_database.transaction() as connection:
@@ -108,7 +109,7 @@ def seed_message(
                 chat_id,
                 participant_id,
                 "private text",
-                now,
+                sent_at.isoformat(),
                 now,
                 now,
             ),
@@ -304,7 +305,7 @@ if retirement:
         return apply(db, migration)
 
     def held_compaction(runner, db):
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 55
         compaction_entered.set()
         assert compaction_release.wait(15)
         if failure == 'retirement_compaction_failure':
@@ -595,7 +596,7 @@ with TestClient(app) as client:
                         'retryable': True,
                     }}
                     with previous.read() as db:
-                        expected_version = 42 if failure == 'retirement_failure' else 54
+                        expected_version = 42 if failure == 'retirement_failure' else 55
                         assert db.execute('PRAGMA user_version').fetchone()[0] == expected_version
                     if failure == 'retirement_failure':
                         retry_retirement.set()
@@ -903,6 +904,8 @@ def test_creator_vault_commands_are_creator_authorized_and_gate_indefinite() -> 
             "policy_type": "disabled",
             "finite_horizon_days": None,
             "revision": 0,
+            "shared": False,
+            "oldest_message_at": None,
         }
         assert initial.json()["capabilities"]["indefinite_retention"] is False
 
@@ -923,6 +926,8 @@ def test_creator_vault_commands_are_creator_authorized_and_gate_indefinite() -> 
             "policy_type": "finite",
             "finite_horizon_days": 365,
             "revision": 1,
+            "shared": False,
+            "oldest_message_at": None,
         }
 
         indefinite = post_command(
@@ -953,6 +958,33 @@ def test_creator_vault_commands_are_creator_authorized_and_gate_indefinite() -> 
         assert denied.status_code == 403
 
 
+def test_shared_period_requires_current_confirmation(monkeypatch):
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
+    with TestClient(app) as client:
+        seed_message()
+        status = client.get("/api/v1/settings/creator-vault").json()
+        assert status["creator_account_id"] == DEV_ACCOUNT_ID
+        assert status["policy"]["oldest_message_at"]
+        assert not status["policy"]["shared"]
+        command = {"action": "enable_finite", "finite_horizon_days": 365}
+        assert post_command(client, command, csrf=creator_csrf()).status_code == 422
+        command["expected_revision"] = status["policy"]["revision"]
+        short = dict(command, finite_horizon_days=89)
+        assert post_command(client, short, csrf=creator_csrf()).status_code == 422
+        # A backlog larger than a writer turn finishes with one confirmation.
+        monkeypatch.setattr("app.persistence.retention.EXPIRY_GROUP_SIZE", 1)
+        monkeypatch.setattr("app.api.endpoints.creator_vault.SWEEP_TRANSACTION_SECONDS", 0)
+        for key in ("late-1", "late-2"):
+            seed_message(message_id=key, sent_at=NOW - timedelta(days=31))
+        changed = post_command(client, command, csrf=creator_csrf())
+        assert changed.status_code == 200 and changed.json()["status"]["policy"]["shared"]
+        assert changed.json()["status"]["policy"]["revision"] == command["expected_revision"] + 1
+        assert not message_exists("late-1") and not message_exists("late-2")
+        stale = post_command(client, dict(command, finite_horizon_days=90), csrf=creator_csrf())
+        assert stale.status_code == 409 and stale.json()["detail"] == "archive_policy_changed"
+        assert client.get("/api/v1/settings/creator-vault").json()["policy"]["finite_horizon_days"] == 365
+
+
 def test_indefinite_control_appears_only_when_production_gate_is_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -963,7 +995,7 @@ def test_indefinite_control_appears_only_when_production_gate_is_open(
         assert status.json()["capabilities"]["indefinite_retention"] is True
         enabled = post_command(
             client,
-            {"action": "enable_indefinite"},
+            {"action": "enable_indefinite", "expected_revision": status.json()["policy"]["revision"]},
             csrf=creator_csrf(),
         )
         assert enabled.status_code == 200
@@ -983,7 +1015,8 @@ def test_every_policy_command_starts_the_replay_that_opens_the_inbox(monkeypatch
             connection.execute("UPDATE archive_membership SET source_event_at=? WHERE message_id='message-1'",
                                ((NOW - timedelta(days=31)).isoformat(),))
         assert CreatorVaultRetention(database).enforce(DEV_ACCOUNT_ID) == ["message-1"]
-        assert post_command(client, command, csrf=creator_csrf()).status_code == 200
+        revision = CreatorVaultRetention(database).policy(DEV_ACCOUNT_ID).revision
+        assert post_command(client, dict(command, expected_revision=revision), csrf=creator_csrf()).status_code == 200
         client.portal.call(wait_for_test_state, lambda: not database.projection_deletion_fenced(DEV_ACCOUNT_ID))
         page = client.get("/api/v1/conversations/chat-1/messages")
         assert [item["message_id"] for item in page.json()["items"]] == ["message-2"]
@@ -1188,7 +1221,7 @@ def test_scoped_deletion_retries_projection_after_findings_complete(monkeypatch)
         assert [item["message_id"] for item in page.json()["items"]] == ["message-1"]
 
 
-def test_delete_all_and_unlink_require_explicit_archive_treatment() -> None:
+def test_unlink_rejects_retired_preserve_command_then_deletes() -> None:
     seed_message()
     with TestClient(app) as client:
         assert post_command(
@@ -1197,29 +1230,15 @@ def test_delete_all_and_unlink_require_explicit_archive_treatment() -> None:
             csrf=creator_csrf(),
         ).status_code == 200
 
-        missing_treatment = post_command(
-            client,
-            {"action": "unlink"},
-            csrf=creator_csrf(),
-        )
-        assert missing_treatment.status_code == 422
-
         preserved = post_command(
             client,
             {"action": "unlink", "unlink_archive_treatment": "preserve"},
             csrf=creator_csrf(),
         )
-        assert preserved.status_code == 200
-        assert preserved.json()["unlink_archive_treatment"] == "preserve"
+        assert preserved.status_code == 422
         assert message_exists("message-1") is True
-
-        deleted = post_command(
-            client,
-            {"action": "unlink", "unlink_archive_treatment": "delete"},
-            csrf=creator_csrf(),
-        )
+        deleted = post_command(client, {"action": "unlink"}, csrf=creator_csrf())
         assert deleted.status_code == 200
-        assert deleted.json()["unlink_archive_treatment"] == "delete"
         assert deleted.json()["deletion_revision"] == 1
         assert message_exists("message-1") is False
 

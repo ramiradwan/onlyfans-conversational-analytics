@@ -20,7 +20,7 @@ Call `bind(policy, reference, location, valid_until=...)` before returning the r
 
 ## Refusals
 
-Deleted records, message/chat tombstones, account/conversation/message/participant deletion barriers, and retained participant deletion scopes prevent resolution. Parent conversation deletion also prevents access. The source-time 90-day limit applies independently of archive storage or the question cutoff.
+Deleted records, message/chat tombstones, account/conversation/message/participant deletion barriers, and retained participant deletion scopes prevent resolution. Parent conversation deletion also prevents access. An analysis exclusion also blocks evidence while leaving the source available for ordinary reading. Apply the current account policy to the source send time, independently of the question cutoff.
 
 A missing or changed source, invalid span or failed verification returns no message text or chat name. The reader can omit optional context when the lookup exceeds the record budget or the response would exceed 1 MiB. It must still verify the quoted message.
 

@@ -44,7 +44,7 @@ def make_data(tmp_path, now=NOW, *, fixture=None, schema=()):
     repository = ContributionRepository(f.repositories.database, source_guard=ContributionSourceGuard(), clock=lambda: f.clock.now.timestamp())
     budget = QuestionBudget(QuestionLimits(max_records=100_000, wall_clock_ms=30_000))
     with f.repositories.database.read() as db:
-        sources = [read_transaction_evidence(db, ACCOUNT, {'conversation_id': 'chat-0', 'message_id': f'm-0-{i}'}, budget)
+        sources = [read_transaction_evidence(db, ACCOUNT, {'conversation_id': 'chat-0', 'message_id': f'm-0-{i}'}, budget, now=now)
                    for i in range(2)]
     identity = content_identity(f.source)
     members = [SourceMemberSpec(ordinal=i, location=s.location.model_dump(), source=source_binding(s), source_revision=s.source_revision,
@@ -108,6 +108,87 @@ def create(data):
 def seal(data):
     (_, repo, _, _, _, _, policy), token = stage_compact(data)
     return token, repo.commit(token, policy=policy)
+
+
+def test_archive_migration_preserves_existing_seal_and_proofs(tmp_path, monkeypatch):
+    from functools import partial
+    from shutil import copyfile
+    from app.persistence.database import capacity_values
+    from app.persistence.migrations import CanonicalMigrationRunner
+    from tests import continuous_analytics_fixture as fixtures
+
+    previous = tmp_path / 'old'
+    previous.mkdir()
+    for path in (Path(__file__).parents[1] / 'app/persistence/sql').glob('*.sql'):
+        if int(path.name[:4]) < 49:
+            copyfile(path, previous / path.name)
+    with monkeypatch.context() as patch:
+        patch.setattr(fixtures, 'create_canonical_repositories',
+                      partial(fixtures.create_canonical_repositories, migrations_dir=previous))
+        fixture = make_data(tmp_path)
+        data = next(fixture)
+    try:
+        _, repo, spec, *_, policy = data
+        _, manifest = seal(data)
+        with repo.database.read() as db:
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 48
+            header = tuple(db.execute('SELECT * FROM knowledge_seals').fetchone())
+            payloads = [tuple(row) for row in db.execute('SELECT * FROM knowledge_results ORDER BY ordinal')]
+            before = capacity_values(db, 'canonical_capacity')
+        CanonicalMigrationRunner(repo.database).run()
+        with repo.database.read() as db:
+            assert tuple(db.execute('SELECT * FROM knowledge_seals').fetchone()) == (*header, 90)
+            assert [tuple(row) for row in db.execute('SELECT * FROM knowledge_results ORDER BY ordinal')] == payloads
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
+            assert capacity_values(db, 'canonical_capacity') == before
+        assert repo.get_committed(spec.contribution_id, policy=policy) == manifest
+    finally:
+        next(fixture, None)
+
+
+def test_closing_gate_retires_results_issued_for_a_longer_archive(data, monkeypatch):
+    f, repo, spec, *_, policy = data
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'open')
+    archive = CreatorVaultRetention(repo.database, clock=lambda: f.clock.now)
+    archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='one-year')
+    # Rebuild the fixture identity after the policy change, before issuing the proof.
+    identity = content_identity(f.source)
+    members = [member.model_copy(update={'source_revision': identity.revision}) for member in data[3]]
+    updated = spec.input.model_copy(update=dict(canonical_revision=identity.revision,
+        canonical_content_sha256=identity.content_digest.removeprefix('sha256:'),
+        inventory_sha256=inventory_digest(members)))
+    spec = spec.model_copy(update={'input': updated})
+    _, manifest = seal((f, repo, spec, members, *data[4:]))
+    f.clock.now += timedelta(days=100)
+    assert repo.get_committed(spec.contribution_id, policy=policy) == manifest
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'closed')
+    with repo.database.transaction() as db:
+        retire_expired(db, f.clock.now, ACCOUNT, source_sweep=True)
+        assert not db.execute('SELECT 1 FROM knowledge_results').fetchone()
+        assert db.execute('SELECT 1 FROM account_messages WHERE is_deleted=0').fetchone()
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'open')
+    with pytest.raises(ValueError, match='knowledge_contribution_unavailable'):
+        repo.get_committed(spec.contribution_id, policy=policy)
+
+
+def test_archive_extension_preserves_the_original_sealed_deadline(data, monkeypatch):
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'open')
+    f, repo, spec, *_, policy = data
+    _, manifest = seal(data)
+    archive = CreatorVaultRetention(repo.database, clock=lambda: f.clock.now)
+    archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='one-year')
+    f.clock.now = datetime.fromtimestamp(manifest.source_valid_until, timezone.utc)
+    with repo.database.transaction() as db:
+        retire_expired(db, f.clock.now, ACCOUNT)
+    assert repo.get_committed(spec.contribution_id, policy=policy) == manifest
+    archive.set_policy(ACCOUNT, 'indefinite_until_delete', creator_action_ref='no-limit')
+    f.clock.now += timedelta(days=3 * 365)
+    with repo.database.transaction() as db:
+        retire_expired(db, f.clock.now)
+    assert repo.get_committed(spec.contribution_id, policy=policy) == manifest
+    archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=90, creator_action_ref='shorten')
+    with repo.database.read() as db:
+        assert db.execute('SELECT count(*) FROM knowledge_results').fetchone()[0] == 0
 
 
 def test_saved_legacy_job_validates_and_commits(data):
@@ -1918,7 +1999,7 @@ def test_compact_proof_precedes_reader_decisions(compact, monkeypatch, path):
             reports = SimpleNamespace(execute=lambda *_: db.execute("SELECT ?", (spec.contribution_id,)))
             erasure = SimpleNamespace(clock=lambda: f.clock.now)
             assert FindingsErasure._valid_until(erasure, reports, ResultReader(db), ACCOUNT, member.source.account_scope,
-                                                message, f.clock.now + timedelta(days=1)) is None
+                                                message, f.clock.now + timedelta(days=1)) == (False, None)
         elif path == 'pin-selection':
             fields = db.execute('PRAGMA main.table_info(knowledge_seals)').fetchall()
             columns = ','.join("'9' AS manifest_sha256" if field['name'] == 'manifest_sha256' else field['name']
@@ -1948,7 +2029,7 @@ def test_compact_adapter_verdict(compact, fault, expected):
         reader = ResultReader(db)
         rows = reader.capture(reader.locate(spec.contribution_id))
         budget = guard.budget()
-        live = {location: guard.read_source(db, spec, location, budget) for location in rows.locations}
+        live = {location: guard.read_source(db, spec, location, budget, repo.clock()) for location in rows.locations}
         scope = ACCOUNT, spec.installation_id, spec.organization_id
         if fault == 'scope':
             scope = (*scope[:2], 'other')
@@ -2075,7 +2156,7 @@ def _seal_messages(data, start, stop):
     example = v2.read_record(frames[0])
     budget = repo.source_guard.budget()
     with repo.database.transaction() as db:
-        sources = [repo.source_guard.read_source(db, template, ('chat-0', f'm-0-{index}'), budget)
+        sources = [repo.source_guard.read_source(db, template, ('chat-0', f'm-0-{index}'), budget, repo.clock())
                    for index in range(start, stop)]
         members = [SourceMemberSpec(ordinal=ordinal, location=source.location.model_dump(),
             source=source_binding(source), source_revision=source.source_revision,
@@ -2166,7 +2247,12 @@ def test_only_checked_writer_inserts_seals():
                 if 'into' in sql.lower():
                     sites.extend((path.relative_to(app).as_posix(), line)
                                  for _ in insert.finditer(_normalize_sql(sql)))
-    assert [path for path, _ in sites] == ['persistence/contributions.py']
+    migration = 'persistence/sql/0049_archive_results.sql'
+    assert [path for path, _ in sites] == ['persistence/contributions.py', migration]
+    # The migration may only copy the previously checked rows with their original policy.
+    sql = (app / migration).read_text(encoding='utf-8')
+    assert 'CREATE TABLE retained_seals AS SELECT * FROM knowledge_seals;' in sql
+    assert 'INSERT INTO knowledge_seals SELECT *,90 FROM retained_seals;' in sql
     _, line = sites[0]
     source, start = inspect.getsourcelines(ContributionRepository.commit_in)
     assert start <= line < start + len(source)

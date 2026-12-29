@@ -45,15 +45,15 @@ const row = z.discriminatedUnion('reason', [
     earlier_messages: count.min(5), recent_messages: count, evidence_truncated: z.literal(false) }),
 ]);
 const snapshot = z.object({
-  account_ref: ref('a1'), source_revision: count, source_message_count: count,
+  account_ref: ref('a1'), source_revision: count, source_message_count: count.nullable(),
   retention_due_at: instant.nullable(), source_snapshot_digest: digest,
-}).strict().refine((value) => !value.source_message_count || value.retention_due_at !== null);
+}).strict();
 const resultSchema = z.object({
   schema_version: z.literal('analytics-question-result.v1'), availability: z.literal('available'),
   counting_unit: z.literal('conversations'),
   question: z.object({
     plan: questionPlan, account_ref: ref('a1'), cutoff: instant,
-    retention_cutoff_exclusive: instant, selection_clipped_by_retention: z.boolean(),
+    retention_cutoff_exclusive: instant.nullable(), selection_clipped_by_retention: z.boolean(),
     definition_digest: digest, snapshot,
   }).strict(),
   page: z.object({
@@ -104,7 +104,10 @@ export function parseQuestionResult(value: unknown, request: QuestionPlan): Ques
   const result = parsed.data;
   const { question: q, page } = result;
   const sameInstant = (a: string, b: string) => Date.parse(a) === Date.parse(b);
-  if (q.plan.question !== request.question || !sameInstant(q.plan.start, request.start)
+  const unlimited = q.retention_cutoff_exclusive === null;
+  if ((unlimited && q.selection_clipped_by_retention)
+    || (q.snapshot.source_message_count !== 0 && unlimited !== (q.snapshot.retention_due_at === null))
+    || q.plan.question !== request.question || !sameInstant(q.plan.start, request.start)
     || !sameInstant(q.plan.end, request.end) || q.plan.timezone !== request.timezone
     || q.plan.page_size !== request.page_size || q.account_ref !== q.snapshot.account_ref
     || (request.cutoff && !sameInstant(q.cutoff, request.cutoff))
@@ -129,7 +132,7 @@ export function parseQuestionResult(value: unknown, request: QuestionPlan): Ques
     if (r.reason === 'participant_activity_decline') {
       const split = Date.parse(request.end) - activityWeekMs;
       activityMessages += r.earlier_messages + r.recent_messages;
-      if (activityMessages > q.snapshot.source_message_count || q.selection_clipped_by_retention || r.earlier_messages - r.recent_messages < 3
+      if ((q.snapshot.source_message_count !== null && activityMessages > q.snapshot.source_message_count) || q.selection_clipped_by_retention || r.earlier_messages - r.recent_messages < 3
         || 2 * r.recent_messages > r.earlier_messages || r.evidence.length !== (r.recent_messages ? 2 : 1)
         || r.evidence.some((e) => Date.parse(e.sent_at) < Date.parse(request.start))
         || r.evidence.filter((e) => Date.parse(e.sent_at) < split).length !== 1) throw new QuestionContractError();
@@ -142,7 +145,7 @@ export function parseQuestionResult(value: unknown, request: QuestionPlan): Ques
       const at = Date.parse(e.sent_at);
       if (e.account_ref !== q.account_ref || e.conversation_ref !== r.conversation_ref
         || e.source_revision !== q.snapshot.source_revision || at > Date.parse(r.latest_evidence_at)
-        || at <= Date.parse(q.retention_cutoff_exclusive) || at > Date.parse(q.cutoff)
+        || (q.retention_cutoff_exclusive !== null && at <= Date.parse(q.retention_cutoff_exclusive)) || at > Date.parse(q.cutoff)
         || (request.question === 'pricing_discussions.v1'
           && (at < Date.parse(request.start) || at >= Date.parse(request.end)))) throw new QuestionContractError();
     }

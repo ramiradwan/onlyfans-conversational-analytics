@@ -19,7 +19,8 @@ from app.nlp.profiles import AnalysisProfile, SubsetAnalysisProfile, canonical_b
 from app.persistence.committed_results import (
     MAX_MEMBERS, CommittedValidation, ResultReader, load as _load, origin_scope, sha as _sha, validate_committed,
 )
-from app.persistence.database import capacity_values
+from app.persistence.database import capacity_values, retention_utc_us
+from app.persistence.retention import account_retention
 from app.persistence.findings_selection import remove_in
 from app.persistence.seal_integrity import SealDigestInput, SealMember, seal_digest, verify_profile
 from app.security.runtime_policy import RuntimePolicy, authorized_account
@@ -500,13 +501,16 @@ class ContributionRepository:
         if not claimed_at <= now < token.lease_expires_at:
             raise ValueError(reason)
 
-    def _source_valid_until(self, db, job_id):
+    def _source_valid_until(self, db, job_id, *, preview=False):
         self._owned_connection(db)
-        from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
-        return min((datetime.fromisoformat(r[0]).timestamp() + PARTICIPANT_ANALYTICS_MAX_DAYS * 86400
-                    for r in db.execute('SELECT m.sent_at FROM knowledge_sources s JOIN account_messages m '
-                        'ON m.creator_account_id=s.creator_account_id AND m.message_id=s.message_id WHERE s.job_id=?',
-                        (job_id,))), default=None)
+        row = db.execute('SELECT m.creator_account_id,min(retention_utc_us(m.sent_at)) '
+                         'FROM knowledge_sources s JOIN account_messages m '
+                         'USING(creator_account_id,message_id) WHERE s.job_id=?', (job_id,)).fetchone()
+        if row[1] is None:
+            return None
+        retention = account_retention(db, row[0])
+        days = retention.preview_days if preview else retention.source_days
+        return None if days is None else row[1] / 1_000_000 + days * 86_400
 
     def stage_member(self, token, ordinal, frame, *, policy):
         with self.database.transaction() as db:
@@ -659,6 +663,8 @@ class ContributionRepository:
                 created_at=row['created_at'], sealed_at=sealed_at, members=members)
             digest = seal_digest(seal)
             header = dict(seal.model_dump(exclude={'members'}), spec_z=spec_z, seal_sha256=digest)
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 49:
+                header['issued_days'] = account_retention(db, spec.creator_account_id).source_days
             self._require_fresh_seal(token, sealed_at)
             db.execute(f'INSERT INTO knowledge_seals ({",".join(header)}) VALUES ({",".join("?" for _ in header)})',
                        tuple(header.values()))
@@ -732,7 +738,7 @@ class ContributionRepository:
         live = {}
         if rows.spec is not None and rows.spec.creator_account_id == scope[0]:
             budget = self._budget()
-            live[location] = self.source_guard.read_source(db, rows.spec, location, budget)
+            live[location] = self.source_guard.read_source(db, rows.spec, location, budget, self.clock())
             budget.check()
         result = validate_committed(rows, live, scope=scope, now=self.clock(), source_guard=self.source_guard,
                                     profile_sha256=context.algorithm_profile_sha256, expected_location=location)
@@ -750,7 +756,7 @@ class ContributionRepository:
             scope = (rows.spec.creator_account_id, policy.identity_authority.installation_id,
                      policy.identity_authority.organization_id)
             for location in rows.locations:
-                live[location] = self.source_guard.read_source(db, rows.spec, location, budget)
+                live[location] = self.source_guard.read_source(db, rows.spec, location, budget, self.clock())
         result = validate_committed(rows, live, scope=scope, now=self.clock(), source_guard=self.source_guard)
         budget.check()
         if result.outcome != 'valid':
@@ -881,10 +887,49 @@ def storage_high_water(connection):
     return {'rows': count, 'sha256': digest.hexdigest()}
 
 
-def retire_expired(connection, now, account_id=None):
-    """Conservatively erase whole contributions if any member expires."""
+def _retire_archive_results(connection, now, account, source_sweep):
+    retention = account_retention(connection, account)
+    if retention.preview_days != retention.source_days:
+        # A preview is an operational sample. Only visit preview requests,
+        # even when this account has years of licensed results.
+        end = now - timedelta(days=retention.preview_days)
+        connection.execute("""DELETE FROM knowledge_jobs WHERE job_id IN (
+            SELECT i.job_id FROM text_analysis_intents i INDEXED BY text_analysis_intents_preview
+            CROSS JOIN knowledge_sources s ON s.job_id=i.job_id
+            CROSS JOIN account_messages m USING(creator_account_id,message_id)
+            WHERE i.authority_kind='preview' AND i.creator_account_id=?
+            AND retention_utc_us(m.sent_at)<=?)""", (account, retention_utc_us(end.isoformat())))
+    cutoff = retention.analysis_cutoff(now)
+    if cutoff is None or (source_sweep and retention.shared):
+        # Message deletion in this transaction already retires each linked result.
+        return
+    # Issued deadlines cannot be used after the archive period changes.
+    # Seek the original send times. Never alter a sealed result in place.
+    for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        values = (account, working, vault, retention_utc_us(cutoff.isoformat()))
+        due = """SELECT DISTINCT r.job_id FROM archive_membership a INDEXED BY archive_membership_due
+                 CROSS JOIN {} r USING(creator_account_id,message_id)
+                 WHERE a.creator_account_id=? AND a.working_purpose=? AND a.vault_purpose=?
+                 AND retention_utc_us(a.source_event_at)<=?"""
+        connection.execute('INSERT INTO knowledge_retiring ' + due.format('knowledge_results'), values)
+        connection.execute('DELETE FROM knowledge_jobs WHERE job_id IN (' + due.format('knowledge_sources') + ')', values)
+
+
+def retire_expired(connection, now, account_id=None, *, source_sweep=False):
+    """Retire one-message jobs and indivisible older proofs as soon as any input expires."""
     if not connection.execute("PRAGMA main.table_info(knowledge_jobs)").fetchone():
         return
+    if connection.execute('PRAGMA user_version').fetchone()[0] >= 49:
+        if account_id is None:
+            for (account,) in connection.execute("SELECT creator_account_id FROM account_heads"):
+                retire_expired(connection, now, account, source_sweep=source_sweep)
+            return
+        # The gate can close after a longer period was selected. Even if that
+        # choice has since changed, issued deadlines no longer describe the account.
+        if connection.execute("SELECT 1 FROM archive_policies WHERE creator_account_id=? AND policy_revision>0",
+                              (account_id,)).fetchone():
+            _retire_archive_results(connection, now, account_id, source_sweep)
+            return
     from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
     retention_period = timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
     cutoff_time = now - retention_period

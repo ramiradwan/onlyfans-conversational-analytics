@@ -86,7 +86,7 @@ class CreatorVaultExporter:
                     """SELECT m.message_id,m.chat_id AS conversation_id,
                               m.sender_platform_user_id,m.text,m.sent_at,m.direction,
                               m.lifecycle_origin,m.lifecycle_started_at,
-                              a.source_event_at,a.vault_policy_revision
+                              a.source_event_at,? AS vault_policy_revision
                        FROM account_messages m
                        JOIN archive_membership a
                          ON a.creator_account_id=m.creator_account_id
@@ -95,7 +95,7 @@ class CreatorVaultExporter:
                          AND a.vault_purpose=1
                          AND retention_utc_us(a.source_event_at)>?
                        ORDER BY a.source_event_at,m.message_id""",
-                    (creator_account_id, due),
+                    (policy["policy_revision"], creator_account_id, due),
                 )
             ]
             conversations = [] if not messages else [

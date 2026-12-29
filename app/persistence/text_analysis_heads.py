@@ -3,7 +3,7 @@ import hashlib
 import json
 
 from app.persistence.database import held_answers, retention_utc_us
-from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
+from app.persistence.retention import account_retention
 
 
 def _deadlines(raw):
@@ -47,9 +47,11 @@ def text_analysis_head(canonical, authentication, account, *, now, services=(), 
                                "FROM text_analysis_preview_capsules WHERE job_id=i.job_id) END "
                                "FROM text_analysis_intents i INDEXED BY text_analysis_intents_preview "
                                "WHERE i.authority_kind='preview' AND i.creator_account_id=?", account)
-    times = [retention_utc_us(earliest) + PARTICIPANT_ANALYTICS_MAX_DAYS * 86_400_000_000
+    retention = account_retention(canonical, account)
+    times = [retention_utc_us(earliest) + retention.preview_days * 86_400_000_000
              for *_, earliest in previews if earliest]
     state = [
+        retention.revision, retention.shared,
         rows(canonical, "SELECT c.mode_version,e.enrollment_id,e.state FROM text_analysis_account_current c "
                         "LEFT JOIN text_analysis_enrollments e USING(enrollment_id) WHERE c.creator_account_id=?", account),
         # These rows are only ever added.

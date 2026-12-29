@@ -1,13 +1,12 @@
 """Restartable erasure of source-bound findings without executing analysis."""
 
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import time
 from typing import NamedTuple
 from uuid import uuid4
 
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.nlp_findings_store import (
     encoded,
     source_binding,
@@ -28,10 +27,11 @@ _REPORT_TABLES = ("nlp_report_findings", "nlp_report_sources", "nlp_report_state
 class _PageRow(NamedTuple):
     """A message of a scan page: its place, the values its findings must have to stay, and until when they can.
 
-    Without a readable message there are no values. Without its stored result there is no time.
+    A missing result invalidates the row. A valid row can have no expiry.
     """
     place: list
     keep: tuple | None = None
+    valid: bool = False
     until: str | None = None
 
 
@@ -421,17 +421,27 @@ class FindingsErasure:
         return erased
 
     def _valid_until(self, db, results, account, ref, member, expires):
-        """The earlier expiry of a message and of its stored result, or None when that result is gone."""
+        """Return the effective deadline of a valid result, or reject a missing or expired one."""
         # A still-live sibling may have lost its entire multi-message contribution.
         row = db.execute("SELECT contribution_id FROM nlp_report_sources WHERE account_ref=? AND message_id=?",
                          (ref, member)).fetchone()
         if row and row[0] is not None:
             origin = results.locate(row[0])
             if not (origin is not None and origin.error is None and origin.scope[0] == account
-                    and (origin.compact or origin.job['state'] == 'committed') and origin.expiry is not None):
-                return None
-            expires = min(expires, datetime.fromtimestamp(origin.expiry, timezone.utc))
-        return expires.isoformat() if expires > self.clock() else None
+                    and (origin.compact or origin.job['state'] == 'committed')):
+                return False, None
+            if expires is not None and origin.spec.input.source_count > 1:
+                table = 'knowledge_result_locations' if origin.compact else 'knowledge_sources'
+                first = results.db.execute('SELECT min(retention_utc_us(m.sent_at)) '
+                    f'FROM {table} s JOIN account_messages m USING(creator_account_id,message_id) '
+                    'WHERE s.job_id=?', (origin.spec.job_id,)).fetchone()[0]
+                if first is None:
+                    return False, None
+                oldest = datetime.fromtimestamp(first / 1_000_000, timezone.utc)
+                expires = results.retention_for(account).analysis_due(oldest)
+        if expires is None:
+            return True, None
+        return expires > self.clock(), expires.astimezone(timezone.utc).isoformat()
 
     def _read_page(self, account_id, ref, cursor, deadline, limit):
         """Read the next messages, and what the comparison needs about them, in one snapshot of their store.
@@ -446,6 +456,7 @@ class FindingsErasure:
             try:
                 safety = self.deletions.safety(account_id)
                 results = ResultReader(history)
+                retention = results.retention_for(account_id)
                 for location in self.source.nlp_location_page(account_id, cursor, limit=limit):
                     remaining = deadline - time.monotonic()
                     # Only the first read can use the full remaining budget.
@@ -455,17 +466,17 @@ class FindingsErasure:
                         return safety, rows or None
                     budget = QuestionBudget(QuestionLimits(max_records=3, wall_clock_ms=read_ms))
                     try:
-                        message = self.source.read_erasure_message(account_id, location, budget, connection=history)
+                        message = self.source.read_erasure_message(account_id, location, budget, connection=history, now=self.clock())
                     except QuestionLimitExceeded:
                         return safety, rows or None
                     row = _PageRow([location.conversation_id, location.message_id])
                     if message is not None:
-                        expires = (message.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)).astimezone(timezone.utc)
-                        if expires > self.clock():
-                            binding = source_binding(message)
-                            row = row._replace(
-                                keep=(location.message_id, binding.source_ref, binding.source_version, binding.speaker_ref),
-                                until=self._valid_until(db, results, account_id, ref, location.message_id, expires))
+                        valid, until = self._valid_until(db, results, account_id, ref, location.message_id,
+                                                         retention.analysis_due(message.sent_at))
+                        binding = source_binding(message)
+                        row = row._replace(
+                            keep=(location.message_id, binding.source_ref, binding.source_version, binding.speaker_ref),
+                            valid=valid, until=until)
                     rows.append(row)
             finally:
                 history.rollback()
@@ -505,7 +516,7 @@ class FindingsErasure:
         with self._write(state) as db:
             place, results = _erase_report_range(
                 db, ref, cursor and cursor[1], page[-1].place if page else None,
-                [row.keep for row in page if row.until])
+                [row.keep for row in page if row.valid])
             due, epoch = state["due_at"], state["scan_epoch"]
             for row in page:
                 if row.place[1] > place[1]:
@@ -513,7 +524,7 @@ class FindingsErasure:
                 if row.keep is None:
                     continue
                 _, key, version, speaker = row.keep
-                if row.until is None:
+                if not row.valid:
                     db.execute("DELETE FROM nlp_jobs WHERE account_ref=? AND source_ref=?", (ref, key))
                     db.execute("DELETE FROM nlp_sources WHERE account_ref=? AND source_ref=?", (ref, key))
                 else:
@@ -522,7 +533,8 @@ class FindingsErasure:
                         "AND source_version=? AND speaker_ref=?",
                         (epoch, ref, key, version, speaker),
                     )
-                    due = min(due or row.until, row.until)
+                    if row.until is not None:
+                        due = min(due or row.until, row.until)
             if cursor and not self.deletions.single_source(account_id, results) and db.execute(
                     "SELECT 1 FROM nlp_report_sources WHERE account_ref=? AND message_id<=? AND contribution_id IN "
                     f"({','.join('?' * len(results))}) LIMIT 1", (ref, cursor[1], *results)).fetchone():

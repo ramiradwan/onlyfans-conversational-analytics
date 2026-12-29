@@ -20,7 +20,8 @@ from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.message_analysis import follow, thread as thread_module
 from app.analytics.message_analysis.read import NEVER, MessageAnalysisUnavailable
 from app.analytics.message_analysis.position import RESULT_RETENTION
-from app.analytics.message_analysis.rows import DAY_US, MILLION, microseconds, moment
+from app.persistence.deletion_scope import DAY_US, microseconds, moment
+from app.analytics.message_analysis.rows import MILLION
 from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.query_cursor import StaleQuestionCursor
 from app.analytics.query_execution import QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits
@@ -415,6 +416,222 @@ def send(world, chat, age, *, kind="human_message", matching=True, inbound=True,
     return key
 
 
+def archive(world, monkeypatch, days=None):
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
+    return world.retention.set_policy("first", "indefinite_until_delete" if days is None else "finite",
+                                      finite_horizon_days=days, creator_action_ref="choose-period")
+
+
+@pytest.mark.parametrize("days", [90, 365])
+def test_shared_questions_follow_exact_deadline_without_keeping_older_scores(questions, monkeypatch, days):
+    world, resources = questions
+    assert archive(world, monkeypatch, days).shared
+    # The simulated microsecond must pass on both clocks together.
+    initial = world.now
+    monkeypatch.setattr(resources.evidence, "_monotonic", lambda: (world.now - initial).total_seconds())
+    first, second = [world.add_chat(world.accounts[0]) for _ in range(2)]
+    tick = timedelta(microseconds=1)
+    period = timedelta(days=days)
+    send(world, first, period - tick)
+    send(world, second, period)
+    world.follow()
+    assert value(world, "SELECT count(*) FROM message_analysis") == 0
+    start = world.now - period - tick
+    result = ask(world, resources, start=start)
+    assert result.question.snapshot.source_message_count is None
+    assert result.question.snapshot.retention_due_at == world.now + tick
+    assert result.question.retention_cutoff_exclusive == world.now - period
+    assert result.question.selection_clipped_by_retention
+    row, = result.page.rows
+    assert row.conversation_ref == conversation_ref("first", first)
+    ref, = row.evidence
+    assert read_card(resources, policy("first"), ref).expires_at == world.now + tick
+    world.now += tick
+    with pytest.raises(EvidenceUnavailable):
+        read_card(resources, policy("first"), ref)
+    assert not ask(world, resources, start=start).page.rows
+
+
+def test_unlimited_question_and_quote_end_with_a_shorter_period(questions, monkeypatch):
+    world, resources = questions
+    assert archive(world, monkeypatch).shared
+    old, recent = [world.add_chat(world.accounts[0]) for _ in range(2)]
+    send(world, old, timedelta(days=1096))
+    send(world, old, timedelta(days=1095))
+    send(world, recent, timedelta(days=2))
+    world.follow()
+    assert value(world, "SELECT count(*) FROM message_analysis") == 1
+    start = world.now - timedelta(days=1200)
+    result = ask(world, resources, start=start, page_size=1)
+    assert result.next_cursor and not result.question.selection_clipped_by_retention
+    assert result.question.retention_cutoff_exclusive is result.question.snapshot.retention_due_at is None
+    old_row, = ask(world, resources, start=start, chat=old).page.rows
+    ref, = old_row.evidence
+    card = read_card(resources, policy("first"), ref)
+    assert len(card.items) == 2 and card.expires_at == world.now + timedelta(minutes=15)
+    with pytest.raises(MessageAnalysisUnavailable, match="behind"):
+        with resources.rows.snapshot("first"):
+            archive(world, monkeypatch, 365)
+    world.follow()
+    with pytest.raises(EvidenceUnavailable):
+        read_card(resources, policy("first"), ref)
+    with pytest.raises(StaleQuestionCursor):
+        ask(world, resources, start=start, page_size=1, cursor=result.next_cursor)
+    assert not ask(world, resources, start=start, chat=old).page.rows
+    archive(world, monkeypatch)
+    world.follow()
+    assert not ask(world, resources, start=start, chat=old).page.rows
+    assert ask(world, resources, start=start, chat=recent).page.rows
+
+
+def test_excluded_analysis_never_returns_as_a_quote_or_a_score(questions, monkeypatch):
+    world, resources = questions
+    archive(world, monkeypatch)
+    chat = world.add_chat(world.accounts[0])
+    send(world, chat, timedelta(days=370))
+    key = send(world, chat, timedelta(days=2))
+    world.follow()
+    ref, = ask(world, resources).page.rows[0].evidence
+    assert value(world, "SELECT count(*) FROM message_analysis") == 1
+    world.retention.exclude_analysis("first", key)
+    with pytest.raises(EvidenceUnavailable):
+        read_card(resources, policy("first"), ref)
+    world.follow()
+    assert not ask(world, resources).page.rows
+    with world.messages.read_snapshot() as db:
+        assert db.execute("SELECT text FROM account_messages WHERE message_id=?", (key,)).fetchone()[0] == "Sample"
+    world.now += timedelta(days=100)
+    world.follow()
+    world.now -= timedelta(days=100)
+    world.worker = world.new_worker()
+    world.follow()
+    assert value(world, "SELECT count(*) FROM message_analysis") == 0
+    other, = ask(world, resources, start=world.now - timedelta(days=400)).page.rows[0].evidence
+    assert other.sent_at == world.now - timedelta(days=370)
+    assert len(read_card(resources, policy("first"), other).items) == 1
+
+
+def test_excluding_activity_cannot_create_a_decline(questions, monkeypatch):
+    world, resources = questions
+    archive(world, monkeypatch)
+    chat = world.add_chat(world.accounts[0])
+    for number in range(10):
+        send(world, chat, timedelta(days=9 + number % 2, minutes=number))
+    for number in range(5):
+        send(world, chat, timedelta(days=3, minutes=number))
+    key = send(world, chat, timedelta(days=2))
+    with world.messages.transaction() as db:
+        seed_coverage(db, "first", [chat], world.now)
+    world.follow()
+    before = ask(world, resources, activity=True).page
+    assert not before.rows and before.undetermined_conversation_count == 0
+    world.retention.exclude_analysis("first", key)
+    world.follow()
+    page = ask(world, resources, activity=True).page
+    assert not page.rows and page.undetermined_conversation_count == 1
+    assert page.coverage.history == "partial"
+
+
+def test_exclusion_while_scoring_discards_the_in_flight_result(questions, monkeypatch):
+    world, resources = questions
+    archive(world, monkeypatch)
+    chat = world.add_chat(world.accounts[0])
+    world.follow()
+    key = send(world, chat, timedelta(days=1))
+    write = world.worker._write
+
+    def exclude_before_write(group):
+        assert group.outcomes
+        world.retention.exclude_analysis("first", key)
+        write(group)
+
+    with monkeypatch.context() as race:
+        race.setattr(world.worker, "_write", exclude_before_write)
+        world.worker.step()
+    assert value(world, "SELECT count(*) FROM message_analysis") == 0
+    world.follow()
+    assert not ask(world, resources).page.rows
+
+
+@pytest.mark.parametrize("activity", [False, True])
+def test_archive_aggregates_beyond_the_record_budget(questions, monkeypatch, activity):
+    world, resources = questions
+    archive(world, monkeypatch)
+    size = QuestionLimits().max_records + 1
+    end = world.now - timedelta(days=180)
+    chats = [f"chat-{i}" for i in range(1 if activity else size)]
+    with world.messages.transaction() as db:
+        db.executemany("""INSERT INTO account_chats(
+            creator_account_id,chat_id,record_kind,platform_user_id,content_hash,
+            winning_stream_epoch,winning_source_seq,is_deleted,updated_at)
+            VALUES ('first',?,'full',?,'synthetic',1,1,0,?)""",
+            ((chat, chat, stamp(end)) for chat in chats))
+        db.executemany("""INSERT INTO account_messages(
+            creator_account_id,message_id,chat_id,sender_platform_user_id,text,sent_at,
+            direction,content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at,event_kind_json)
+            VALUES ('first',?,?,?,'Sample',?,'inbound','synthetic',1,1,0,?,?)""",
+            ((str(i), chat, chat, stamp(end - age), stamp(end), json.dumps(event_kind(chat, "human_message", i)))
+             for i in range(size) for chat in [chats[i % len(chats)]]
+             for age in [timedelta(days=(2 if i == 0 else 9 + i % 2), seconds=i) if activity else timedelta(days=1)]))
+        seed_coverage(db, "first", chats, world.now)
+    world.follow()
+    options = dict(page_size=1, start=end - timedelta(days=14), end=end, cutoff=end, activity=activity)
+    answer = ask(world, resources, **options)
+    assert answer.page.evaluated_conversation_count == answer.page.total_matching_conversations == len(chats)
+    row, = answer.page.rows
+    if activity:
+        assert (row.earlier_messages, row.recent_messages) == (size - 1, 1)
+        assert len(row.evidence) == 2 and not answer.next_cursor
+    else:
+        expected = sorted(conversation_ref("first", chat) for chat in chats)
+        assert row.conversation_ref == expected[0] and answer.next_cursor
+        second = ask(world, resources, cursor=answer.next_cursor, **options)
+        assert second.page.rows[0].conversation_ref == expected[1] and second.next_cursor
+    assert read_card(resources, policy("first"), row.evidence[0]).anchor.text == "Sample"
+
+
+def test_aggregate_pages_agree_with_the_individual_messages(questions, monkeypatch):
+    from app.analytics.canonical_source import read_transaction_evidence
+    from app.analytics.query_handlers import no_later_creator_reply, participant_activity_decline
+    from tests.question_scope import FullScanQuestionScope
+
+    world, resources = questions
+    archive(world, monkeypatch)
+    chats = [world.add_chat(world.accounts[0]) for _ in range(8)]
+    for chat in chats:
+        for day in (8, 10, 11, 12, 14):
+            send(world, chat, timedelta(days=day))
+    send(world, chats[0], timedelta(days=2))
+    send(world, chats[1], timedelta(days=1), inbound=False)
+    send(world, chats[1], timedelta(days=1, microseconds=1))
+    send(world, chats[2], timedelta(days=1), kind="non_message_event")
+    send(world, chats[3], timedelta(days=2), kind=None)
+    send(world, chats[4], timedelta(days=2), matching=False)
+    send(world, chats[5], timedelta(days=8), inbound=False)
+    send(world, chats[6], timedelta())
+    key = send(world, chats[7], timedelta(days=3))
+    with world.messages.transaction() as db:
+        seed_coverage(db, "first", chats, world.now)
+    world.retention.exclude_analysis("first", key)
+    world.follow()
+
+    for options, handler in (({}, no_later_creator_reply),
+                             (dict(end=world.now - timedelta(days=5)), no_later_creator_reply),
+                             (dict(activity=True), participant_activity_decline)):
+        result = ask(world, resources, **options)
+        with world.messages.read_snapshot() as db:
+            budget = QuestionBudget(QuestionLimits())
+            scope = FullScanQuestionScope(db, "first", budget)
+
+            def evidence(message, budget):
+                location = scope.locations[message.message_ref]
+                live = read_transaction_evidence(db, "first", location, budget, now=world.now, exclude_system=True)
+                return live.reference(), location
+
+            scope.evidence = evidence
+            assert result.page == handler(scope, result.question, None, budget)
+
+
 def test_row_reply_uses_exact_sources_and_keeps_failed_analysis_and_cursor_order(questions):
     world, resources = questions
     first, second, tied, unknown, different, answered, at_end = [world.add_chat(world.accounts[0]) for _ in range(7)]
@@ -594,16 +811,22 @@ def test_row_candidates_spend_the_budget_and_filter_before_charging_unrelated_ch
         chat = world.add_chat(world.accounts[0])
         send(world, chat, timedelta(days=1))
     world.follow()
+    from app.analytics.query_canonical import CanonicalQuestionScope
+    from app.analytics.query_summary import fetch_page
+
+    requests = [ask(world, resources, chat=only).question for only in (None, chat)]
     with resources.rows.snapshot("first") as (state, _):
-        for only in (None, conversation_ref("first", chat)):
+        scope = CanonicalQuestionScope(state.messages, "first", QuestionBudget(QuestionLimits()))
+        for question in requests:
+            only = question.plan.filters.conversation_ref
             budget = QuestionBudget(QuestionLimits(max_records=2))
             with pytest.raises(QuestionLimitExceeded) if only is None else nullcontext():
-                places = state.question_places(world.now - timedelta(days=1), world.now, only, budget, activity=False)
-                assert len(places) == 1
+                rows = fetch_page(scope, question, None, budget)
+                assert len(rows) == 1
             assert budget.records_examined == (3 if only is None else 1)
 
 
-def test_activity_charges_each_message_and_preserves_both_weeks(world, runtime, monkeypatch):  # noqa: F811
+def test_activity_charges_fetched_groups_and_preserves_both_weeks(world, runtime, monkeypatch):  # noqa: F811
     from functools import partial
     from app.analytics import query_runtime
 
@@ -613,8 +836,12 @@ def test_activity_charges_each_message_and_preserves_both_weeks(world, runtime, 
             send(world, chat, timedelta(days=9 + number % 2, minutes=number))
         send(world, chat, timedelta(days=3))
         send(world, chat, timedelta(days=2))
+        extra = [world.add_chat(world.accounts[0]) for _ in range(64)]
+        for other in extra:
+            for number in range(5):
+                send(world, other, timedelta(days=9 + number % 2, minutes=number))
         with world.messages.transaction() as db:
-            seed_coverage(db, "first", [chat], world.now)
+            seed_coverage(db, "first", [chat, *extra], world.now)
         world.follow()
         resources = composed(runtime).questions
         answer = ask(world, resources, activity=True, chat=chat)
@@ -626,9 +853,11 @@ def test_activity_charges_each_message_and_preserves_both_weeks(world, runtime, 
         with monkeypatch.context() as limited:
             limited.setattr(query_runtime, "AnalyticsQuestionService",
                             partial(query_runtime.AnalyticsQuestionService, limits=QuestionLimits(max_records=64)))
-            for only in (None, chat):
-                with pytest.raises(QuestionLimitExceeded):
-                    ask(world, resources, activity=True, chat=only)
+            assert ask(world, resources, activity=True, chat=chat).page.rows == (row,)
+            with pytest.raises(QuestionLimitExceeded):
+                ask(world, resources, activity=True, page_size=65)
+            first = ask(world, resources, activity=True, page_size=1)
+            assert first.next_cursor and first.page.total_matching_conversations == 65
             assert ask(world, resources, chat=chat).page.total_matching_conversations == 1
 
 

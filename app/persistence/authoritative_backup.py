@@ -21,7 +21,7 @@ from app.persistence.backup import (
     SQLiteBackupError, BackupManifest, _canonical_high_water, _manifest_path,
     _key_path, _identity_preflight, _stage_verified_file_unlocked, _publish_staged_file,
     _exclusive_targets, _verify_database, create_online_backup, verify_backup,
-    _pinned_read_snapshot, _require_exclusive,
+    _finish_archive_expiry, _pinned_read_snapshot, _require_exclusive,
 )
 from app.persistence.private_files import (
     reject_path_aliases, private_file_identity, apply_private_file_security,
@@ -294,6 +294,7 @@ def create_authoritative_backup(owner:AuthoritativePairOwner,directory)->Authori
                         destination=directory)
     directory.mkdir(parents=True,exist_ok=False)
     apply_private_directory_security(directory)
+    _finish_archive_expiry(owner.canonical_database)
     # Both snapshots are forced while BOTH writers are excluded. Copy only
     # after releasing those writers, from these exact retained read snapshots.
     with ExitStack() as reads:
@@ -398,9 +399,10 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
             finally:
                 current.close()
             from app.persistence.retention_restore import _merge_authority, _queue_projection_reseed, _read_authority
+            restored_at = now or datetime.now(timezone.utc)
             current=owner.open_current('canonical')
             try:
-                authority=_read_authority(current)
+                authority=_read_authority(current, now=restored_at)
             finally:
                 current.close()
             new_pair=PairIdentity(manifest.pair.auth_store_id,manifest.pair.canonical_store_id,owner.installation_id,uuid4().hex)
@@ -418,8 +420,7 @@ def restore_authoritative_backup(owner:OfflineAuthoritativeRestoreOwner,director
                     try:
                         db.execute('PRAGMA foreign_keys=ON'); db.execute('BEGIN IMMEDIATE')
                         if name=='canonical':
-                            restored_at = now or datetime.now(timezone.utc)
-                            _merge_authority(db, authority)
+                            _merge_authority(db, authority, now=restored_at)
                             _queue_projection_reseed(db, now=restored_at)
                             from app.persistence.contributions import reconcile_restored
                             reconcile_restored(db, restored_at)

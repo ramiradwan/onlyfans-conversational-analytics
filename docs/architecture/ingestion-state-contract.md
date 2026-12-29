@@ -319,7 +319,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 
 ### 2.4 Bounded snapshot ingestion lifecycle
 
-#### Entry D01: Creator deletion and later delivery
+#### Entry CD01: Creator deletion and later delivery
 - **Classification:** `normative behavior`
 - **Stimulus:** A creator removes an account's messages, a conversation, a participant or an individual message.
 - **Precondition:** The caller holds deletion authority for the account.
@@ -330,7 +330,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Persistent/restart expectation:** Migration 0041 reconciles earlier account cutoffs from retained managed requests before resetting receipts for streams with broad deletions. A first upload can resume if it depends on no old receipt and every received message is accounted for and admissible. Restore reconciles the greatest cutoff with current deletion authority.
 - **Protected invariant:** A reader with an older snapshot cannot publish an erased inbox page. The last reader releases the log for cleanup.
 
-#### Entry D02: Snapshot coverage under current consent
+#### Entry CD02: Snapshot coverage under current consent
 - **Classification:** `normative behavior`
 - **Stimulus:** A repair snapshot includes reading evidence.
 - **Precondition:** The reading starts in the snapshot or is known to the account.
@@ -341,7 +341,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Persistent/restart expectation:** Only accepted evidence can establish coverage after restart.
 - **Protected invariant:** A stale reading cannot prevent recovery of messages or certify coverage.
 
-#### Entry D03: Refused live coverage
+#### Entry CD03: Refused live coverage
 - **Classification:** `normative behavior`
 - **Stimulus:** A live coverage delta fails a coverage invariant.
 - **Precondition:** The connection owns the active stream.
@@ -352,7 +352,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Persistent/restart expectation:** The request belongs to one connection. Reconnection checks the durable checkpoint and staging again.
 - **Protected invariant:** Missing evidence cannot cause an endless series of repair requests.
 
-#### Entry D04: Upload interrupted by deletion
+#### Entry CD04: Upload interrupted by deletion
 - **Classification:** `normative behavior`
 - **Stimulus:** A chunk or commit refers to an upload removed by a deletion.
 - **Precondition:** The connection acknowledged that upload or offered to resume it.

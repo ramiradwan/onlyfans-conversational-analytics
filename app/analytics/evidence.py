@@ -16,9 +16,6 @@ from app.analytics.errors import AnalyticsError
 from app.analytics.evidence_contracts import (
     EvidenceLocation, EvidenceMessage, EvidenceSource,
 )
-from app.analytics.historical_derivation import (
-    PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff,
-)
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
 from app.analytics.query_contracts import QuestionEvidence, utc_instant
 from app.analytics.query_cursor import digest
@@ -28,6 +25,11 @@ from app.analytics.query_execution import (
 from app.analytics.query_sql import source_snapshot
 from app.models.question_evidence import ReportEvidenceReference
 from app.security.runtime_policy import RuntimePolicy, authorized_account
+
+
+def lease_until(now: datetime, *deadlines: datetime | None) -> datetime:
+    """A local quote is temporary even when its source has no scheduled expiry."""
+    return min([now + timedelta(minutes=15), *(end for end in deadlines if end is not None)])
 
 
 class EvidenceUnavailable(AnalyticsError):
@@ -102,7 +104,7 @@ class EvidenceResolver:
                     location: EvidenceLocation, budget: QuestionBudget) -> EvidenceMessage:
         with _safe_errors():
             budget.check()
-            value = self._source.read_evidence_message(account, location, budget)
+            value = self._source.read_evidence_message(account, location, budget, now=utc_instant(self._clock()))
             if value is None:
                 raise EvidenceUnavailable()
             message = EvidenceMessage.model_validate(value)
@@ -113,7 +115,7 @@ class EvidenceResolver:
             if reference.span is not None and reference.span.end > len(message.text):
                 raise EvidenceUnavailable()
             now = utc_instant(self._clock())
-            if not historical_retention_cutoff(now) < reference.sent_at <= now:
+            if reference.sent_at > now:
                 raise EvidenceUnavailable()
             budget.check()
             return message
@@ -134,8 +136,7 @@ class EvidenceResolver:
                 epoch = self._epoch
             message = self._read_exact(account, ref, target, budget)
             now = utc_instant(self._clock())
-            expiry = min(utc_instant(valid_until), now + timedelta(minutes=15),
-                         ref.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
+            expiry = lease_until(now, utc_instant(valid_until))
             if expiry <= now:
                 raise EvidenceUnavailable()
             entry = _Locator(account_ref(account), target, now, expiry,
@@ -206,8 +207,7 @@ class EvidenceResolver:
         tick = self._monotonic()
         for ref, location, valid_until in bindings:
             self._matches_location(account, ref, location)
-            expiry = min(valid_until, now + timedelta(minutes=15),
-                         ref.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS))
+            expiry = lease_until(now, valid_until)
             if expiry <= now or ref.account_ref != account_ref(account):
                 raise EvidenceUnavailable()
             entries.append((ref, _Locator(ref.account_ref, location, now, expiry,

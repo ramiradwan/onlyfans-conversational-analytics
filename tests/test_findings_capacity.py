@@ -56,6 +56,7 @@ def test_report_upgrade_indexes_existing_jobs_without_claiming_coverage(tmp_path
                        [('a', 0, 'erase'), ('b', 7, 'index')])
         before = dict(database.scan_capacity(db), report_rows=0, literal_bytes=0, record_bytes=0)
         before.pop('snapshot_bytes')
+        before.update(report_locator_bytes=0, queue_locator_bytes=8)
     with ProjectionsDatabase(path).transaction() as db:
         assert equal(db) == before
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='nlp_literal_accounts'").fetchone()
@@ -109,6 +110,7 @@ def test_populated_upgrade_refuses_wrong_totals_and_retries(tmp_path, monkeypatc
         assert before == dict(account_rows=2, source_rows=2, record_bytes=4, snapshot_bytes=14)
         before.update(report_rows=0, literal_bytes=0, record_bytes=0)
         before.pop('snapshot_bytes')
+        before.update(report_locator_bytes=0, queue_locator_bytes=8)
         assert equal(db) == before
         db.execute('SAVEPOINT removal')
         db.execute("DELETE FROM nlp_accounts WHERE account_ref='a'")
@@ -136,7 +138,7 @@ def test_all_tracking_and_immutable_guards_required_on_writer(tmp_path):
     with ProjectionsDatabase(tmp_path / 'findings.sqlite3').transaction() as db:
         names = db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND "
                            "name GLOB 'analytics_capacity_*'").fetchall()
-        assert len(names) == 22
+        assert len(names) == 27
         for name, in names:
             db.execute('SAVEPOINT rule')
             db.execute(f'DROP TRIGGER {name}')
@@ -159,7 +161,7 @@ def test_all_tracking_and_immutable_guards_required_on_writer(tmp_path):
 def test_conflict_policy_cannot_hide_overflow_or_underflow(tmp_path):
     with ProjectionsDatabase(tmp_path / 'findings.sqlite3').transaction() as db:
         insert = ("INSERT OR {} INTO nlp_report_sources VALUES('a','m','c','r','v','s',0,'record','complete',"
-                  "0,'id','hash',1,'inbound','chat',1,NULL,1,NULL,NULL)")
+                  "0,'id','hash','inbound','chat',1,NULL,1,NULL,NULL,1)")
         for conflict in ('IGNORE', 'REPLACE'):
             db.execute("UPDATE analytics_capacity SET value=? WHERE name='record_bytes'", (2**63-1,))
             with pytest.raises(sqlite3.IntegrityError, match='capacity_value_invalid'):
@@ -198,7 +200,9 @@ def test_exact_account_and_locator_limits_exclude_only_new_entries(execution, mo
     store.select('second', x.profile)
     with pytest.raises(ValueError, match='nlp_account_limit'):
         store.select('third', x.profile)
-    monkeypatch.setattr(findings, 'MAX_LOCATORS', 1)
+    from app.analytics.opaque_refs import account_ref, message_ref
+    keys = (account_ref(ACCOUNT), message_ref(ACCOUNT, 'chat-0', 'm-0-0'), 'chat-0', 'm-0-0')
+    monkeypatch.setattr(findings, 'MAX_LOCATOR_BYTES', sum(len(key.encode()) for key in keys))
     assert x.runner.reconcile(ACCOUNT)
     with store.database.read() as db:
         assert equal(db)['source_rows'] == 1
@@ -228,11 +232,11 @@ def test_replay_repairs_only_changed_source_without_an_inventory_hash(execution,
         db.execute("INSERT INTO analytics_change_requests VALUES(?,'message','m-0-0',2,1)", (ACCOUNT,))
     assert not hasattr(findings, 'inventory_digest')
     if change == 'missing':
-        monkeypatch.setattr(findings, 'MAX_LOCATORS', 0)
+        monkeypatch.setattr(findings, 'MAX_LOCATOR_BYTES', 0)
         assert reports.run(ACCOUNT).reason == 'report_locator_storage_limit'
         with store.database.read() as db:
             assert equal(db)['report_rows'] == 0
-    monkeypatch.setattr(findings, 'MAX_LOCATORS', 1)
+    monkeypatch.setattr(findings, 'MAX_LOCATOR_BYTES', initial['report_locator_bytes'])
     assert reports.run(ACCOUNT).sources == 1
     assert reports.run(ACCOUNT).outcome == 'idle'
     with store.database.read() as db:
@@ -289,7 +293,7 @@ def test_report_charges_survive_conflicts_and_reverse_on_cascade(execution, recu
         db.execute('SAVEPOINT retract')
         db.execute('DELETE FROM nlp_report_sources')
         assert not db.execute('SELECT 1 FROM nlp_report_findings').fetchone()
-        assert equal(db) == dict(before, report_rows=0, record_bytes=0, literal_bytes=0)
+        assert equal(db) == dict(before, report_rows=0, record_bytes=0, literal_bytes=0, report_locator_bytes=0)
         db.execute('ROLLBACK TO retract')
         assert equal(db) == before
 
@@ -303,7 +307,8 @@ def test_report_capacity_tracks_admitted_rows_and_preserves_auditing(execution):
     assert maintenance(x).run(ACCOUNT).findings == 5
     db = x.runner.findings.database
     with db.read() as connection:
-        assert set(equal(connection)) == {'account_rows', 'source_rows', 'report_rows', 'record_bytes', 'literal_bytes'}
+        assert set(equal(connection)) == {'account_rows', 'source_rows', 'report_rows', 'record_bytes', 'literal_bytes',
+                                           'queue_locator_bytes', 'report_locator_bytes'}
     assert db.audit_capacity()
 
 
@@ -400,7 +405,7 @@ def test_subject_migration_rejects_a_bad_counter_before_committing(tmp_path):
         assert db.execute("SELECT value FROM analytics_capacity WHERE name='account_rows'").fetchone()[0] == 1
         db.execute("UPDATE analytics_capacity SET value=0 WHERE name='account_rows'")
     with ProjectionsDatabase(legacy.path).read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 55
         plan = db.execute("""EXPLAIN QUERY PLAN SELECT coverage,unrepresentable FROM nlp_report_sources
             INDEXED BY nlp_report_sources_fan_coverage WHERE account_ref=? AND speaker_ref=? AND participant=1
             ORDER BY coverage DESC,unrepresentable DESC LIMIT 1""", ('fixture', 'fan')).fetchone()[-1]
@@ -432,7 +437,7 @@ def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, re
         path = tmp_path / 'restored.sqlite3'
         assert restore_backup(backup, path, expected_store='projections') == manifest
     with ProjectionsDatabase(path).transaction() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 55
         assert 'read_metadata' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_sources)')}
         assert 'record_digest' not in {r[1] for r in db.execute('PRAGMA table_info(nlp_jobs)')}
         indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
@@ -442,7 +447,7 @@ def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, re
             "SELECT has_job,queue_valid_until,erasure_seen_epoch,state,owner,expires_at,mention_outcome "
             "FROM nlp_sources JOIN nlp_jobs USING(account_ref,source_ref) ORDER BY account_ref"
         )] == [(1, 42, 7, 'running', 'worker', 99, None), (1, 42, 7, 'done', None, None, 'assessed')]
-        assert equal(db) == totals
+        assert equal(db) == dict(totals, report_locator_bytes=0, queue_locator_bytes=8)
         assert checked_store_id(db)
         db.execute("DELETE FROM nlp_jobs WHERE account_ref='a'")
         assert db.execute("SELECT has_job FROM nlp_sources WHERE account_ref='a'").fetchone()[0] == 0
@@ -451,6 +456,36 @@ def test_queue_upgrade_preserves_capacity_claims_and_receipt_guards(tmp_path, re
         db.execute('DROP TRIGGER nlp_jobs_attach_source')
         with pytest.raises(ValueError, match="nlp_erasure_guards_invalid"):
             checked_store_id(db)
+
+def test_archive_upgrade_rechecks_an_idle_report_and_charges_utf8_locators(tmp_path):
+    from app.analytics.database import checked_store_id
+    from tests.retired_graph_fixture import earlier_catalog
+
+    path = tmp_path / 'old.sqlite3'
+    prior = ProjectionsDatabase(path, migrations_dir=earlier_catalog(tmp_path, 54))
+    with prior.transaction() as db:
+        populate(db, historical=False)
+        db.execute("UPDATE nlp_sources SET message_id='é'")
+        db.execute("""INSERT INTO nlp_report_state VALUES(
+            'a','old',1,'canonical','pair',1,'selected','enrollment','profile',1,
+            1,1,1,'nlp-report.findings.v2','available',NULL,1,NULL,0,'installation',1,1,NULL,'[]')""")
+        db.execute("""INSERT INTO nlp_report_sources VALUES(
+            'a','é','chat','ref','version','speaker',1.0,'pending','pending',
+            0,NULL,NULL,2.0,'inbound','conversation',1,NULL,0,NULL,NULL)""")
+        assert equal(db)['report_rows'] == 1
+        with pytest.raises(ValueError, match='nlp_capacity_catalog'):
+            findings.checked_capacity(db)
+    with ProjectionsDatabase(path).transaction() as db:
+        assert checked_store_id(db)
+        charges = equal(db)
+        assert tuple(db.execute('SELECT valid_until,direction FROM nlp_report_sources').fetchone()) == (2.0, 'inbound')
+        with pytest.raises(sqlite3.IntegrityError, match='capacity_contributor_immutable'):
+            db.execute("UPDATE nlp_report_sources SET valid_until=NULL")
+        assert charges['queue_locator_bytes'] == 10 and charges['report_locator_bytes'] == 10
+        assert db.execute('SELECT queue_completion_revision FROM nlp_report_state').fetchone()[0] == 0
+        db.execute("UPDATE nlp_sources SET message_id='abc'")
+        assert equal(db)['queue_locator_bytes'] == 12
+
 
 @pytest.mark.parametrize("size", [1000, 100000])
 def test_progress_sample_cost_is_independent_of_queue_size(tmp_path, size):

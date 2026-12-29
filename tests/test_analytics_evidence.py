@@ -167,7 +167,7 @@ def registered_card(resolver, who, reference, **options):
 
 def prepared(stored, *, location=LOCATION, span=None, **kwargs):
     source = HistoryAnalyticsSource(stored.history)
-    record = source.read_evidence_message(ACCOUNT, location, budget())
+    record = source.read_evidence_message(ACCOUNT, location, budget(), now=NOW)
     assert record is not None
     ref = record.reference(span)
     resolver = EvidenceResolver(source, clock=kwargs.pop("clock", lambda: NOW), **kwargs)
@@ -189,7 +189,7 @@ def test_source_resolution_returns_exact_message_and_browser_span(stored):
 
 def test_text_and_metadata_affect_version_but_account_revision_does_not(stored):
     _, ref, source = prepared(stored)
-    record = source.read_evidence_message(ACCOUNT, LOCATION, budget())
+    record = source.read_evidence_message(ACCOUNT, LOCATION, budget(), now=NOW)
     changed = record.model_copy(update={"source_revision": 8}).reference()
     assert changed.source_version_digest == ref.source_version_digest
     private = record.model_copy(update={"source_state_token": "synthetic-private-token"}).reference()
@@ -208,7 +208,7 @@ def test_differing_text_preserves_saved_quote_and_marks_fresh_resolution(deliver
     key, _ = commit_base_snapshot(history, messages=[first])
     source = HistoryAnalyticsSource(history)
     location = EvidenceLocation(conversation_id=first["chat_id"], message_id=first["message_id"])
-    original = source.read_evidence_message(ACCOUNT_ID, location, budget())
+    original = source.read_evidence_message(ACCOUNT_ID, location, budget(), now=NOW)
     assert not original.stored_version_kept
     saved = original.reference()
     changed = {**first, "text": "Other wording"}
@@ -216,7 +216,7 @@ def test_differing_text_preserves_saved_quote_and_marks_fresh_resolution(deliver
         assert history.commit_delta(key, delta(1, {"type": "message.upsert", "message": changed})).status == "accepted"
     else:
         commit_base_snapshot(history, stream_id=uuid4(), messages=[changed])
-    current = source.read_evidence_message(ACCOUNT_ID, location, budget())
+    current = source.read_evidence_message(ACCOUNT_ID, location, budget(), now=NOW)
     assert current.reference().source_version_digest == saved.source_version_digest
     resolver = EvidenceResolver(source, clock=lambda: NOW)
     resolver.bind(policy(ACCOUNT_ID), saved, location, valid_until=NOW + timedelta(days=1))
@@ -315,7 +315,7 @@ def test_account_switch_and_unauthenticated_request_return_no_text(stored, monke
 
 def test_same_native_ids_are_isolated_by_account(stored):
     resolver, ref, source = prepared(stored)
-    other = source.read_evidence_message(OTHER, LOCATION, budget()).reference()
+    other = source.read_evidence_message(OTHER, LOCATION, budget(), now=NOW).reference()
     assert other.message_ref != ref.message_ref
     assert other.source_version_digest != ref.source_version_digest
     resolver.bind(policy(OTHER), other, LOCATION, valid_until=NOW + timedelta(days=1))
@@ -332,7 +332,8 @@ def test_expired_source_cannot_be_bound_even_when_canonical_data_remains(stored_
     with stored.database.transaction() as db:
         db.execute("UPDATE account_messages SET sent_at=? WHERE creator_account_id=?",
                    ((NOW - timedelta(days=days)).isoformat(), ACCOUNT))
-    message = source.read_evidence_message(ACCOUNT, LOCATION, budget())
+    assert source.read_evidence_message(ACCOUNT, LOCATION, budget(), now=NOW) is None
+    message = source.read_evidence_message(ACCOUNT, LOCATION, budget(), now=NOW - timedelta(days=days))
     resolver = EvidenceResolver(source, clock=lambda: NOW)
     with pytest.raises(EvidenceUnavailable):
         resolver.bind(policy(), message.reference(), LOCATION, valid_until=NOW + timedelta(days=1))
@@ -377,7 +378,7 @@ def test_monotonic_deadline_and_clock_rollback_fail_closed(stored):
 def test_eviction_and_restart_require_reissuing_query_references(stored):
     resolver, first, source = prepared(stored, max_entries=1)
     second_location = EvidenceLocation(conversation_id="synthetic-chat-b", message_id="synthetic-m2")
-    second = source.read_evidence_message(ACCOUNT, second_location, budget()).reference()
+    second = source.read_evidence_message(ACCOUNT, second_location, budget(), now=NOW).reference()
     resolver.bind(policy(), second, second_location, valid_until=NOW + timedelta(days=1))
     assert len(resolver._entries) == 1
     with pytest.raises(EvidenceUnavailable):
@@ -456,7 +457,7 @@ def test_snapshot_bound_gateway_is_not_accepted_as_live_evidence(stored):
     with stored.database.read() as connection:
         source = HistoryAnalyticsSource(stored.history, connection=connection)
         with pytest.raises(ValueError, match="evidence_live_read_required"):
-            source.read_evidence_message(ACCOUNT, LOCATION, budget())
+            source.read_evidence_message(ACCOUNT, LOCATION, budget(), now=NOW)
 
 
 def test_large_message_returns_unavailable_without_changing_canonical_text(stored):
@@ -599,14 +600,14 @@ def test_transaction_evidence_sql_interrupt_preserves_request_failure(stored, mo
     expected = QuestionLimitExceeded if fault == "limit" else QuestionCancelled
     with pytest.raises(expected) as caught:
         with source_snapshot(stored.database, request_budget) as connection:
-            assert read_transaction_evidence(connection, ACCOUNT, LOCATION, request_budget) is not None
-            read_transaction_evidence(connection, ACCOUNT, LOCATION, request_budget)
+            assert read_transaction_evidence(connection, ACCOUNT, LOCATION, request_budget, now=NOW) is not None
+            read_transaction_evidence(connection, ACCOUNT, LOCATION, request_budget, now=NOW)
     assert caught.value is refusals[0]
     assert evidence_reads[0] == 2 and len(connections) == 1
     assert callbacks == [True, False]
     assert request_budget.limits == QuestionLimits()
     with source_snapshot(stored.database, budget()) as connection:
-        assert read_transaction_evidence(connection, ACCOUNT, LOCATION, budget()).text == TEXT
+        assert read_transaction_evidence(connection, ACCOUNT, LOCATION, budget(), now=NOW).text == TEXT
     assert len(connections) == 2 and callbacks == [True, False, True, False]
 
 
@@ -647,9 +648,9 @@ def test_gateway_cancellation_restores_the_progress_handler(stored, monkeypatch)
     with monkeypatch.context() as patch:
         patch.setattr(stored.database, "read_snapshot", cancelled_read)
         with pytest.raises(QuestionCancelled):
-            source.read_evidence_message(ACCOUNT, LOCATION, limit)
+            source.read_evidence_message(ACCOUNT, LOCATION, limit, now=NOW)
     assert callbacks == [(True, 100), (False, 0)]
-    assert source.read_evidence_message(ACCOUNT, LOCATION, budget()).text == TEXT
+    assert source.read_evidence_message(ACCOUNT, LOCATION, budget(), now=NOW).text == TEXT
 
 
 def test_sparse_attachment_text_can_be_resolved_without_a_model(stored):
@@ -664,8 +665,8 @@ def test_sparse_attachment_text_can_be_resolved_without_a_model(stored):
 def test_clearing_an_account_fences_inflight_binding(stored, monkeypatch):
     resolver, ref, source = prepared(stored)
     original = source.read_evidence_message
-    def cleared(account, location, limit):
-        record = original(account, location, limit)
+    def cleared(account, location, limit, **kwargs):
+        record = original(account, location, limit, **kwargs)
         resolver.clear_account(policy())
         return record
     monkeypatch.setattr(source, "read_evidence_message", cleared)
@@ -680,7 +681,7 @@ def test_embedded_null_does_not_bypass_source_byte_limit(stored, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("oversized text reached source model construction")
     monkeypatch.setattr("app.analytics.canonical_source.EvidenceMessage", forbidden)
-    assert HistoryAnalyticsSource(stored.history).read_evidence_message(ACCOUNT, LOCATION, budget()) is None
+    assert HistoryAnalyticsSource(stored.history).read_evidence_message(ACCOUNT, LOCATION, budget(), now=NOW) is None
 
 
 @pytest.mark.parametrize(("elapsed_seconds", "expires"), [

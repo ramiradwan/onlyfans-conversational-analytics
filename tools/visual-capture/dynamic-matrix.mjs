@@ -85,7 +85,7 @@ export function dynamicSequence(view, width) {
   for (const desired of ['not_started', 'running', 'paused', 'revoked']) for (const effective of ['not_applied', desired]) add(`fixture-api:history:${desired}:${effective}`);
   for (const authority of ['required', 'active', 'unavailable']) for (const admission of ['admitted', 'blocked']) add(`fixture-api:activation:${authority}:${admission}`);
   for (const policy of ['disabled', 'finite', 'indefinite_until_delete']) for (const capable of [false, true]) for (const deletion of [null, 'pending', 'incomplete', 'complete']) add(`fixture-api:vault:${policy}:${capable}:${deletion}`);
-  add('archive:open', 'archive:invalid', 'archive:indefinite', 'archive:cancel', 'delete:open', 'delete:pending', 'delete:error');
+  add('archive:invalid', 'archive:open', 'archive:finite', 'archive:indefinite', 'archive:cancel', 'delete:open', 'delete:pending', 'delete:error');
   for (const state of ['selection', 'waiting', 'review', 'uncertain', 'accepted', 'unavailable']) add('activation:' + state);
   for (const outcome of ['unconfirmed', 'network', 'success']) for (const stage of ['open', 'pending', 'response', 'readiness']) add(`redemption:${outcome}:${stage}`);
   for (const outcome of ['failure', 'success']) { add(`export:${outcome}:pending`, `export:${outcome}:response`); for (const stage of ['open', 'pending', 'response']) add(`deletion:${outcome}:${stage}`); }

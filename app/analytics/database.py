@@ -71,10 +71,10 @@ def checked_store_id(connection) -> str:
     identity = connection.execute(
         "SELECT store_id FROM projection_store_identity WHERE singleton=1"
     ).fetchone()
-    if (identity is None or connection.execute("PRAGMA user_version").fetchone()[0] != 54
+    if (identity is None or connection.execute("PRAGMA user_version").fetchone()[0] != 55
             or connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1
             or not rules or hashlib.sha256(rules.encode()).hexdigest() !=
-            "f8abe53c59056decf3f35956a04a4299a052ffcf88deafcc8b704fc6bc753944"):
+            "6e5b38c00800fb1d985157de40f7dc0005e1f3c235bc01b0f81db230fbcc7d01"):
         raise ValueError("nlp_erasure_guards_invalid")
     return identity[0]
 
@@ -124,7 +124,7 @@ class _AnalyticsMigrationRunner(MigrationRunner):
             except Exception as error:
                 self._check_cancellation()
                 raise GraphRetirementUpgradeError() from error
-        if migration.name in ("analysis_layout", "retire_analysis_generations"):
+        if migration.name in ("analysis_layout", "retire_analysis_generations", "archive_report"):
             try:
                 return super()._apply(connection, migration)
             except Exception as error:

@@ -120,13 +120,13 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     await recovering.goto(BRAIN_ORIGIN + '/settings');
     await expect(recovering.getByRole('button', { name: 'Connection options' })).toBeVisible();
     await expect(observer.getByRole('button', { name: 'Connection options' })).toBeVisible();
-    const archive = page => page.getByRole('switch', { name: 'Archive', exact: true });
+    const archive = page => page.getByRole('button', { name: 'Set up archive', exact: true });
     await expect(archive(observer)).toBeEnabled({ timeout: 15000 });
     expect(vaultReads).toBeGreaterThan(1);
     await expect(archive(recovering)).toBeEnabled();
     await archive(recovering).click();
     await recovering.getByRole('button', { name: 'Turn on archive', exact: true }).click();
-    await expect(archive(observer)).toBeChecked();
+    await expect(observer.getByRole('button', { name: 'Change archive', exact: true })).toBeEnabled();
     expect(await pinCount()).toBe(0);
     await observer.route('**/api/v1/companion/pins', async route => {
       if (blocked) return route.continue();

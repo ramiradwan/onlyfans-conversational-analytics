@@ -22,6 +22,7 @@ from app.nlp.profiles import AnalysisProfile
 from app.persistence import sqlite_api
 from app.persistence.database import SQLiteConfigurationError, capacity_values
 from app.persistence.nlp_dependencies import DependencyPersistence
+from app.persistence.retention import ArchivePolicy, account_retention
 from app.security.runtime_policy import authorized_account
 from app.security.text_analysis_identity import TextAnalysisIdentityOwner
 
@@ -49,9 +50,10 @@ class CanonicalReport:
     acknowledged: int
     report_store: str | None
     revision: int
+    retention: ArchivePolicy
 
     def fence(self):
-        return self.pair, self.selection, self.scope, self.mode, self.report_store
+        return self.pair, self.selection, self.scope, self.mode, self.report_store, self.retention
 
 
 def _canonical(db, account, profiles):
@@ -70,7 +72,7 @@ def _canonical(db, account, profiles):
         mode = 'enabled' if row['mode'] == 'enabled' else 'paused'
         if recovery is None:
             presentation = row['selection_binding']
-    return CanonicalReport(pair, selection, scope, mode, profile, presentation, recovery, *heads)
+    return CanonicalReport(pair, selection, scope, mode, profile, presentation, recovery, *heads, account_retention(db, account))
 
 
 def _authority(authentication, db, policy, now):
@@ -118,7 +120,7 @@ def _earliest_expiry(db, state):
     rows = [db.execute('SELECT valid_until FROM nlp_report_sources INDEXED BY nlp_report_sources_conversation '
                        f'WHERE account_ref=? AND conversation_id=? ORDER BY {order} LIMIT 1',
                        (state['account_ref'], chat)).fetchone() for chat in state['chats']]
-    return min((row[0] for row in rows if row), default=None)
+    return min((row[0] for row in rows if row and row[0] is not None), default=None)
 
 
 def _report_state(db, ref, canonical, now, *, chats=None):
@@ -131,7 +133,7 @@ def _report_state(db, ref, canonical, now, *, chats=None):
     row = db.execute('SELECT * FROM nlp_report_state WHERE account_ref=?', (ref,)).fetchone()
     if row is None or store is None or row['contract'] != CONTRACT:
         raise ReportReadUnavailable('report_waiting_for_capture', maintain=True)
-    state = dict(row)
+    state = dict(row, retention=canonical.retention)
     if (state['selection_version'], state['selection_state'], state['enrollment_id'],
             state['profile_sha256'], state['selection_installation_id']) != canonical.selection:
         raise ReportReadUnavailable('report_selection_changed', maintain=True)
@@ -347,8 +349,9 @@ def read_page(resources, policy, request, budget, query, present, *, messages=Fa
         locations = [EvidenceLocation(conversation_id=h['conversation_id'], message_id=h['message_id']) for h in checked]
         live = {}
         titles = {} if messages else None
+        after = state['retention'].analysis_cutoff(resources.report_clock())
         for start in range(0, len(locations), 64):
-            live.update(read_report_evidence(c, account, locations[start:start + 64], budget, titles=titles))
+            live.update(read_report_evidence(c, account, locations[start:start + 64], budget, titles=titles, after=after))
         bindings = []
         for index, (hit, loc) in enumerate(zip(checked, locations, strict=True)):
             budget.check()
@@ -377,7 +380,7 @@ def read_page(resources, policy, request, budget, query, present, *, messages=Fa
                                    stored_version_kept=message.stored_version_kept)
             reference = ReportEvidenceReference(**original.model_dump(exclude={'source_revision'}),
                 source_revision=state['source_revision'], report_publication=state['publication_id'])
-            bindings.append((reference, loc, _instant(hit['valid_until'])))
+            bindings.append((reference, loc, _instant(hit['valid_until']) if hit['valid_until'] is not None else None))
         return page, hits, bindings, report_cut(state)
 
     page, hits, bindings, cut = read_report(resources, policy, budget, pinned, verify=verify,

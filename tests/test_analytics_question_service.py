@@ -26,6 +26,7 @@ from app.analytics.query_execution import (
 )
 from app.analytics.query_service import AnalyticsQuestionService, RegisteredQuestion
 from app.analytics.query_canonical import Reading
+from app.persistence.retention import ArchivePolicy
 from app.security.runtime_policy import (
     AuthContext,
     AuthorizationEpoch,
@@ -89,6 +90,7 @@ def row(
 
 class PreparedReader:
     reading = Reading()
+    retention = ArchivePolicy(ACCOUNT, False, "disabled", None, 0, False)
     expired_at = NOW - timedelta(days=180)
 
     def __init__(self, rows=(), *, account=ACCOUNT, now=NOW):
@@ -393,6 +395,22 @@ def test_source_change_during_read_returns_no_result():
     with pytest.raises(ProjectionUnavailable):
         service(reader, change).execute(policy(), plan())
     assert reader.checks == 2
+
+
+@pytest.mark.parametrize("count", [None, 1])
+@pytest.mark.parametrize("days", [None, 365])
+def test_deadline_must_agree_with_the_archive_even_without_a_message_count(count, days):
+    reader = PreparedReader([row("1")])
+    reader.retention = ArchivePolicy(ACCOUNT, True, "finite" if days else "indefinite_until_delete",
+                                     days, 1, days is None, shared=True)
+    reader.expired_at = None
+    reader.snapshot = reader.snapshot.model_copy(update={
+        "source_message_count": count,
+        "retention_due_at": None if days else NOW + timedelta(days=1),
+    })
+    with pytest.raises(QuestionResultInvalid):
+        service(reader).execute(policy(), plan())
+    assert reader.calls == 0
 
 
 def test_expired_projection_is_not_read_or_rebuilt():

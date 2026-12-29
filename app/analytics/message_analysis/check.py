@@ -12,7 +12,8 @@ from math import inf
 from typing import Any
 
 from app.analytics.message_analysis.position import Group, Outcome, Work, places_of
-from app.analytics.message_analysis.rows import DAY_US, Row, read_rows
+from app.persistence.deletion_scope import DAY_US
+from app.analytics.message_analysis.rows import Row, read_rows
 
 logger = logging.getLogger(__name__)
 

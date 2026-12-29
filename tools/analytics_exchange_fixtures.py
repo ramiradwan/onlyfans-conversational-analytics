@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
-from datetime import timedelta
 import json
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from app.analytics.exchange_contracts import (
     ExchangeClassification, ExchangeConversation, ExchangeFacts,
     ExchangeObservation, ExchangeSourceBinding,
 )
+from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.identity import canonical_identity
 from app.analytics.opaque_refs import account_ref, conversation_ref, message_ref
 from app.analytics.query_contracts import QuestionEvidence, QuestionPlan, utc_instant
@@ -118,7 +118,7 @@ class SyntheticSource:
 
     def facts(self):
         observations, conversations = [], set()
-        cutoff = self.now - timedelta(days=90)
+        cutoff = historical_retention_cutoff(self.now)
         for item in self.case["messages"]:
             if item["account"] != self.account or item["deleted"] or utc_instant(item["at"]) <= cutoff:
                 continue
