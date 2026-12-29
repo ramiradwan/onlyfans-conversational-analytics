@@ -26,7 +26,7 @@ from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.message_analysis import check, follow, thread as thread_module
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, message_analysis_follows
-from app.analytics.message_analysis.rows import microseconds
+from app.persistence.deletion_scope import microseconds
 from app.analytics.message_analysis.thread import MessageAnalysisFollower
 from app.analytics.opaque_refs import account_ref
 from app.core.config import settings

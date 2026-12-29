@@ -17,8 +17,9 @@ from typing import NamedTuple
 
 from app.analytics.message_analysis.check import plan_check
 from app.analytics.message_analysis.position import EXPIRY_MARGIN_US, Group, Head, Outcome, Work, continues, places_of, read_heads
+from app.persistence.deletion_scope import DAY_US, microseconds, moment
 from app.analytics.message_analysis.rows import (
-    DAY_US, MessageAnalyzer, Missing, Row, counts, digest, mark_missing, microseconds, moment, person, put, read_messages, remove,
+    MessageAnalyzer, Missing, Row, counts, digest, mark_missing, person, put, read_messages, remove,
     set_person,
 )
 from app.analytics.opaque_refs import account_ref, conversation_ref

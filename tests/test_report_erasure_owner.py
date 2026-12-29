@@ -850,8 +850,8 @@ def _second_result(data, monkeypatch, tmp_path):
         advance(db)
     read = contributions.read_transaction_evidence
 
-    def others(db, account, location, budget):
-        return read(db, account, dict(location, message_id=f"m-0-{int(location['message_id'][-1]) + 2}"), budget)
+    def others(db, account, location, budget, *, now):
+        return read(db, account, dict(location, message_id=f"m-0-{int(location['message_id'][-1]) + 2}"), budget, now=now)
 
     with monkeypatch.context() as shifted:
         shifted.setattr(contributions, 'read_transaction_evidence', others)
@@ -1482,7 +1482,7 @@ def test_erasure_evidence_requires_its_own_transaction_and_restores_the_handler(
     try:
         history = f.repositories.database
         location, = f.source.nlp_location_page(ACCOUNT)
-        read = partial(f.source.read_erasure_message, ACCOUNT, location)
+        read = partial(f.source.read_erasure_message, ACCOUNT, location, now=f.clock.now)
         budget = QuestionBudget(QuestionLimits())
         with history.read() as db, pytest.raises(ValueError, match="canonical_snapshot_required"):
             read(budget, connection=db)

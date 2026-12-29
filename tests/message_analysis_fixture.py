@@ -20,7 +20,8 @@ from app.analytics.database import ProjectionsDatabase
 from app.analytics.message_analysis.follow import MessageAnalysisWorker
 from app.analytics.message_analysis.position import EXPIRY_MARGIN_US, RESULT_RETENTION
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, read_message_analysis
-from app.analytics.message_analysis.rows import DAY_US, MILLION, MessageAnalyzer, digest, microseconds, moment, read_rows
+from app.persistence.deletion_scope import DAY_US, microseconds, moment
+from app.analytics.message_analysis.rows import MILLION, MessageAnalyzer, digest, read_rows
 from app.analytics.opaque_refs import REF_PREFIXES, account_ref, conversation_ref, message_ref
 from app.analytics.query_facts import imported_history_kind
 from app.models.analytics import AnalyticsProjection

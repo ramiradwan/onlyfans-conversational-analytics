@@ -14,7 +14,7 @@ from typing import Any, Callable, Literal
 
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import EXPIRY_WORK, CanonicalSQLite, canonical_validation_cache, retention_utc_us
-from app.persistence.deletion_scope import was_deleted
+from app.persistence.deletion_scope import DAY_US, was_deleted
 
 WORKING_RAW_MAX_DAYS = 30
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
@@ -145,7 +145,7 @@ def due_until(days: int | None, now: datetime) -> int:
     if days is None:
         return -(2**63)
     # With no valid purpose even a future-dated message must be removed.
-    return retention_utc_us(_iso(now)) - days * 86_400_000_000 if days else 2**63 - 1
+    return retention_utc_us(_iso(now)) - days * DAY_US if days else 2**63 - 1
 
 
 def oldest_eligible_at(connection: sqlite3.Connection, account: str, policy: ArchivePolicy,

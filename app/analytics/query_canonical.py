@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from app.analytics.errors import ProjectionUnavailable
-from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
-from app.persistence.deletion_scope import covered, retention_utc_us
+from app.analytics.source_coverage import AcquisitionCoverage
+from app.persistence.deletion_scope import covered
 
 
 @dataclass(frozen=True)
@@ -46,23 +46,10 @@ class CanonicalQuestionScope:
         self.budget.consume()
         return reading(self.connection, self.account)
 
-    def conversation_coverage(self, chat, question):
-        through = self.reading.confirmed_through
-        return question_coverage(self.coverage.conversation(chat), question, through)
-
     def check(self, budget):
         budget.check()
         if self.connection.execute("PRAGMA data_version").fetchone()[0] != self.token:
             raise ProjectionUnavailable(availability="building")
-
-    def _removed_activity(self, start, end, budget):
-        """An erased message cannot supply evidence that activity fell."""
-        rows = self.connection.execute(removed_chats(self.connection) + " LIMIT :limit", dict(
-            account=self.account, low=retention_utc_us(start.isoformat()), high=retention_utc_us(end.isoformat()),
-            limit=budget.limits.max_records - budget.records_examined + 1))
-        gaps = {row[0] for row in rows}
-        budget.consume(len(gaps))
-        return gaps
 
 
 _CHAT_PRESENT = """

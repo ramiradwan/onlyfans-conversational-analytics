@@ -4,7 +4,7 @@ from datetime import timedelta
 from functools import lru_cache
 
 from app.analytics.evidence_contracts import EvidenceLocation
-from app.analytics.message_analysis.rows import DAY_US, microseconds, moment
+from app.persistence.deletion_scope import DAY_US, microseconds, moment
 from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.query_canonical import LIVE_MESSAGE, removed_chats
 from app.analytics.query_contracts import (

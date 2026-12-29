@@ -4,7 +4,9 @@ from datetime import datetime, timedelta, timezone
 
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.opaque_refs import conversation_ref, message_ref
-from app.analytics.query_canonical import CanonicalQuestionScope, LIVE_MESSAGE
+from app.analytics.query_canonical import CanonicalQuestionScope, LIVE_MESSAGE, removed_chats
+from app.analytics.source_coverage import question_coverage
+from app.persistence.deletion_scope import retention_utc_us
 from app.analytics.query_contracts import utc_instant
 from app.analytics.query_facts import QuestionConversation, QuestionMessage, imported_history_kind
 from app.analytics.query_summary import DATE_TOLERANCE_DAYS
@@ -36,6 +38,19 @@ def insert_message(db, message_id, sent_at, sequence=0, *, text="Sample"):
 
 
 class FullScanQuestionScope(CanonicalQuestionScope):
+    def conversation_coverage(self, chat, question):
+        through = self.reading.confirmed_through
+        return question_coverage(self.coverage.conversation(chat), question, through)
+
+    def _removed_activity(self, start, end, budget):
+        """An erased message cannot supply evidence that activity fell."""
+        rows = self.connection.execute(removed_chats(self.connection) + " LIMIT :limit", dict(
+            account=self.account, low=retention_utc_us(start.isoformat()), high=retention_utc_us(end.isoformat()),
+            limit=budget.limits.max_records - budget.records_examined + 1))
+        gaps = {row[0] for row in rows}
+        budget.consume(len(gaps))
+        return gaps
+
     def conversations(self, question, budget):
         if question.plan.question == "no_later_creator_reply.v1":
             yield from reply_conversations(self, question, budget)

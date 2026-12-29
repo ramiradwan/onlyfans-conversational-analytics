@@ -14,8 +14,9 @@ from typing import Any, Iterator
 
 from app.analytics.errors import AnalyticsError, CanonicalAccountNotFound, ProjectionUnavailable
 from app.analytics.message_analysis.position import at_head, continues, read_heads, read_position, score_cutoff
+from app.persistence.deletion_scope import DAY_US, microseconds, moment
 from app.analytics.message_analysis.rows import (
-    DAY_US, ENTITY, MILLION, SENTIMENTS, STATE, TOPIC, MessageAnalyzer, digest, microseconds, moment, reference,
+    ENTITY, MILLION, SENTIMENTS, STATE, TOPIC, MessageAnalyzer, digest, reference,
 )
 from app.analytics.metrics import conversation_totals, creator_metrics, sample_coverage
 from app.analytics.opaque_refs import account_ref

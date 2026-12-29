@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
-from app.analytics.message_analysis.rows import MILLION, Missing, Row, digest, microseconds, moment
+from app.persistence.deletion_scope import microseconds, moment
+from app.analytics.message_analysis.rows import MILLION, Missing, Row, digest
 from app.analytics.opaque_refs import account_ref
 from app.persistence.retention import ArchivePolicy, PARTICIPANT_ANALYTICS_MAX_DAYS, account_retention
 

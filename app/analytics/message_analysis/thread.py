@@ -18,7 +18,8 @@ from app.analytics.message_analysis.position import read_heads, score_cutoff
 from app.analytics.message_analysis.read import (
     MessageAnalysis, MessageAnalysisUnavailable, message_analysis_follows, read_message_analysis,
 )
-from app.analytics.message_analysis.rows import MessageAnalyzer, message_day, microseconds
+from app.persistence.deletion_scope import microseconds
+from app.analytics.message_analysis.rows import MessageAnalyzer, message_day
 from app.analytics.query_sql import source_snapshot
 from app.analytics.source_tokens import publication_cut
 from app.core.readiness import erasure_due

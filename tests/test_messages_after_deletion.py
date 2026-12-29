@@ -485,11 +485,11 @@ def test_one_sender_does_not_own_another_participants_messages(history, owner):
     with history.database.read() as db:
         assert not db.execute("SELECT 1 FROM participant_deletion_chat_scopes").fetchone()
         assert {r[0] for r in db.execute("SELECT entity_id FROM entity_conflicts")} == {"other", "sent"}
-        from app.analytics.query_canonical import CanonicalQuestionScope
+        from tests.question_scope import FullScanQuestionScope
         from app.analytics.query_execution import QuestionBudget, QuestionLimits
 
         budget = QuestionBudget(QuestionLimits())
-        scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+        scope = FullScanQuestionScope(db, ACCOUNT, budget)
         end = CUT + timedelta(seconds=1)
         assert scope._removed_activity(CUT, end, budget) == {None}
         assert not scope._removed_activity(datetime.fromisoformat(AFTER), end, budget)
@@ -739,7 +739,7 @@ def test_commit_does_not_acknowledge_unexplained_staging_loss(history):
 
 
 def test_mixed_sender_gap_survives_removal_and_return_of_the_known_chat(history):
-    from app.analytics.query_canonical import CanonicalQuestionScope
+    from tests.question_scope import FullScanQuestionScope
     from app.analytics.query_execution import QuestionBudget, QuestionLimits
 
     owned = frames.chat()
@@ -754,7 +754,7 @@ def test_mixed_sender_gap_survives_removal_and_return_of_the_known_chat(history)
             send(history, key, 1, frames.raw_message("later", sent_at=AFTER))
         with history.database.read() as db:
             budget = QuestionBudget(QuestionLimits())
-            scope = CanonicalQuestionScope(db, ACCOUNT, budget)
+            scope = FullScanQuestionScope(db, ACCOUNT, budget)
             end = CUT + timedelta(seconds=1)
             assert None in scope._removed_activity(CUT, end, budget)
             assert not scope._removed_activity(datetime.fromisoformat(AFTER), end, budget)

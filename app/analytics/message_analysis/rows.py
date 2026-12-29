@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import json
 from typing import Any, Iterable, NamedTuple
 
@@ -14,8 +14,6 @@ from app.models.analytics import MessageAnalysisInput
 from app.persistence.retention import analysis_allowed_sql
 
 MILLION = 1_000_000
-DAY_US = 86_400 * MILLION
-EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 SENTIMENTS = {"positive": 1, "neutral": 0, "negative": -1}
 TOPIC, ENTITY, STATE = 1, 2, 3
 
@@ -61,14 +59,6 @@ class Row(NamedTuple):
 
 
 _VALUES = Row._fields[2:-1]
-
-
-def microseconds(value: datetime) -> int:
-    return (value - EPOCH) // timedelta(microseconds=1)
-
-
-def moment(value: int | None) -> datetime | None:
-    return None if value is None else EPOCH + timedelta(microseconds=value)
 
 
 def digest(ref: str) -> bytes:

@@ -20,7 +20,8 @@ from app.analytics.evidence import EvidenceUnavailable
 from app.analytics.message_analysis import follow, thread as thread_module
 from app.analytics.message_analysis.read import NEVER, MessageAnalysisUnavailable
 from app.analytics.message_analysis.position import RESULT_RETENTION
-from app.analytics.message_analysis.rows import DAY_US, MILLION, microseconds, moment
+from app.persistence.deletion_scope import DAY_US, microseconds, moment
+from app.analytics.message_analysis.rows import MILLION
 from app.analytics.opaque_refs import conversation_ref, message_ref
 from app.analytics.query_cursor import StaleQuestionCursor
 from app.analytics.query_execution import QuestionBudget, QuestionCancelled, QuestionLimitExceeded, QuestionLimits

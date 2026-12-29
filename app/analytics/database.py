@@ -124,7 +124,7 @@ class _AnalyticsMigrationRunner(MigrationRunner):
             except Exception as error:
                 self._check_cancellation()
                 raise GraphRetirementUpgradeError() from error
-        if migration.name in ("analysis_layout", "retire_analysis_generations"):
+        if migration.name in ("analysis_layout", "retire_analysis_generations", "archive_report"):
             try:
                 return super()._apply(connection, migration)
             except Exception as error:
