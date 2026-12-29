@@ -20,7 +20,7 @@ import { readArchiveEntries } from './qualification/archive-entries.mjs';
 import { signingPublicationTrust, SIGNING_PUBLICATION_TRUST_SHA256, SIGNING_PUBLICATION_TRUST_B64 } from './runtime/signing-publication-trust.mts';
 import { SIGNER_RELEASE, signerReleaseFiles, auditInstalledSigner, auditSignerMetadata } from './qualification/signer-release.mjs';
 import { auditPackagedSnow, SNOW_WASM_FILE } from './qualification/companion-snow-release.mjs';
-import { requireCustomerRelease } from './runtime/customer-release-config.mts';
+import { customerReleaseConfig, requireCustomerRelease, validateCustomerReleaseConfig } from './runtime/customer-release-config.mts';
 import { writeTechnicalReview } from './qualification/technical-review.mjs';
 import { projectSupportChannels } from './ui/support-channels.mts';
 
@@ -72,6 +72,11 @@ const EXPECTED_OPTIONAL_HOST_PERMISSIONS = Object.freeze([
 // The hosted origin is only the sign-in popup's navigation target. No manifest
 // value names it: no host access, no external messaging and no connect-src.
 let workspaceHostedOrigin = null;
+const downloadPath = argumentValue('--desktop-download-config');
+if (process.argv.includes('--desktop-download-config') && !downloadPath) throw Error('Missing desktop download file');
+export const desktopDownload = downloadPath === null
+  ? customerReleaseConfig
+  : validateCustomerReleaseConfig(await readJson(path.resolve(downloadPath)));
 const EXPECTED_HOST_PERMISSIONS = Object.freeze(['http://bridge.localhost/*']);
 const EXPECTED_EXTERNAL_MATCHES = Object.freeze(['http://bridge.localhost:17871/*']);
 const EXPECTED_EXTENSION_CSP = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' ws://127.0.0.1:17871; frame-ancestors 'none';";
@@ -466,7 +471,10 @@ async function compileOnce(signingRule, legalBindings) {
   const plugins = legalBindings === null
     ? [packagedSignerPlugin(signingRule)]
     : [packagedSignerPlugin(signingRule), legalBindingsPlugin(legalBindings)];
-  plugins.push({ name: 'onboarding-release-origin', setup(context) {
+  plugins.push({ name: 'release-configuration', setup(context) {
+    context.onLoad({ filter: /[\\/]desktop-download\.json$/ }, () => ({
+      contents: JSON.stringify(desktopDownload, null, 2), loader: 'json',
+    }));
     context.onLoad({ filter: /[\\/]runtime[\\/]onboarding-release-config\.m?[jt]s$/ }, () => ({
       contents: `export const onboardingHostedOrigin = ${JSON.stringify(workspaceHostedOrigin)};`, loader: 'js',
     }));
@@ -787,6 +795,16 @@ async function auditArtifactView(view, {
     const source = TEXT_DECODER.decode(bytes);
     auditExecutableSource(filename, source);
     auditReadOnlyExecutable(filename, source);
+    if (filename === 'setup.js' || filename === 'options.js') {
+      // A tagged ZIP can be audited from a later checkout. Read the bundled
+      // JSON literal without executing the script or rebuilding current UI.
+      const downloads = [...source.matchAll(
+        /schema: "ofca-customer-release\/v1",\s*desktop_app_download_url: ("[^"\r\n]*")\s*\}/gu,
+      )];
+      assert.equal(downloads.length, 1, filename + ' must contain one desktop download configuration');
+      assert.equal(JSON.parse(downloads[0][1]), desktopDownload.desktop_app_download_url,
+        filename + ' desktop download differs from the release configuration');
+    }
     if (filename === 'background.js') {
       auditReadOnlyBackground(source);
       if (expectedLegalBindings !== null) {
@@ -1046,7 +1064,7 @@ export async function packageChromeArtifact(metadata, signingRule, legalBindings
   const filename = await writeChromeArchive(metadata);
   try {
     const { digest } = await auditChromeArchive(filename, signingRule, legalBindings, expectedSupportChannels);
-    if (!qualification) requireCustomerRelease();
+    if (!qualification) requireCustomerRelease(desktopDownload);
     return { filename, digest };
   } catch (error) {
     // A refused package must never be mistaken for a release candidate.
@@ -1149,7 +1167,7 @@ async function main() {
   }
 
   const packageRequested = process.argv.includes('--package');
-  if (packageRequested && !process.argv.includes('--qualification')) requireCustomerRelease();
+  if (packageRequested && !process.argv.includes('--qualification')) requireCustomerRelease(desktopDownload);
   const signingRule = await loadSigningRule({ required: packageRequested });
   const legalBindings = await verifyLegalReleaseBindings({ required: packageRequested });
   const extensionConfig = await loadExtensionConfig({
@@ -1166,7 +1184,7 @@ async function main() {
     const report = process.argv.includes('--review-report') ? path.join(DIST, 'technical-review.json') : argumentValue('--review-report');
     if (report) await writeTechnicalReview({
       path: path.resolve(report), filename, digest, entries: BROWSER_ENTRIES, compiled, qualification,
-      excludedModules: EXCLUDED_MODULES,
+      excludedModules: EXCLUDED_MODULES, customerReleaseConfig: desktopDownload,
     });
     process.stdout.write(`Chrome package created: ${filename} (${digest}).\n`);
     return;

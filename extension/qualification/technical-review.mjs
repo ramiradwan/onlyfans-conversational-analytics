@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { checkSmokeResults } from './browser-smoke.mjs';
 import { readArchiveEntries } from './archive-entries.mjs';
-import { customerReleaseConfig } from '../runtime/customer-release-config.mts';
 import { LOCAL_PAIRING_WS, LOCAL_SERVICE_WS, LOCAL_SIGN_IN_TIMING_WS } from '../transport/local-service-endpoints.mts';
 import { SNOW_WASM_FILE } from './companion-snow-release.mjs';
 
@@ -61,7 +60,7 @@ const reviewerSteps = [
 
 // The caller has completed the archive audit and has the exact esbuild graphs
 // that produced these bytes. No local paths, signing inputs or browsing data.
-export async function writeTechnicalReview({ path, filename, digest: expected, entries, compiled, qualification, excludedModules }) {
+export async function writeTechnicalReview({ path, filename, digest: expected, entries, compiled, qualification, excludedModules, customerReleaseConfig }) {
   const bytes = await readFile(filename);
   assert.equal(digest(bytes), expected, 'candidate changed after audit');
   const files = readArchiveEntries(bytes);

@@ -63,6 +63,9 @@ async function run(executable, args, { cwd = EXTENSION_ROOT, env = process.env, 
 
 async function main() {
   const customerRelease = argumentValue('--customer-release-config');
+  const download = argumentValue('--desktop-download-config');
+  if (process.argv.includes('--desktop-download-config') && !download) throw Error('Missing desktop download file');
+  const downloadArgs = download === null ? [] : ['--desktop-download-config=' + path.resolve(download)];
   const signingRule = argumentValue('--packaged-signing-rule');
   assert.equal(signingRule, null, 'Dynamic release verification rejects raw-rule overrides');
   const legalBindings = argumentValue('--legal-release-bindings');
@@ -90,6 +93,7 @@ async function main() {
   const buildArgs = [
     path.join(EXTENSION_ROOT, 'build.mjs'),
     '--package',
+    ...downloadArgs,
     ...(qualificationReport ? ['--qualification'] : []),
     `--review-report=${review}`,
     `--customer-release-config=${path.resolve(customerRelease)}`,
@@ -115,6 +119,7 @@ async function main() {
     await run(process.execPath, [
       path.join(EXTENSION_ROOT, 'build.mjs'),
       '--audit-package',
+      ...downloadArgs,
       `--customer-release-config=${path.resolve(customerRelease)}`,
       `--artifact=${artifact}`,
       `--legal-release-bindings=${path.resolve(legalBindings)}`,
