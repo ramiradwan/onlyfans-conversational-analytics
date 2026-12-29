@@ -161,6 +161,45 @@ async def test_real_pairing_commits_only_the_independent_code_for_this_operator_
 
 
 @pytest.mark.asyncio
+async def test_ready_desktop_can_pair_a_second_browser_without_replacing_the_first(setup, monkeypatch):
+    from test_desktop_browser_tasks import observation
+
+    browser = SimpleNamespace(task_id=str(uuid4()), journey_id=str(uuid4()), generation=str(uuid4()))
+    observed = {**observation(browser), "extension_id": CHROME, "creator_account_id": setup.local.account}
+    monkeypatch.setattr(setup.tasks, "read", lambda *_, **__: observed)
+    monkeypatch.setattr(setup.tasks, "progress", lambda *_: observed)
+    operation, helper = await begin(setup)
+    first, code = awaiting(setup, CHROME)
+    await setup.pairing.compare(helper, operation, code)
+    apply_initial_configuration(setup, first)
+    await setup.coordinator.reconcile(setup.native, operation["operation_id"], actor=setup.actor)
+    await setup.coordinator.drain()
+
+    snapshot = setup.coordinator.read(setup.native, actor=setup.actor)
+    assert snapshot["local_ready"] and snapshot["next_task"] == "complete"
+    assert "browser.pair" not in setup.coordinator.read(setup.native)["allowed_actions"]
+    assert "browser.pair" in snapshot["allowed_actions"]
+    second_operation, second_helper = await begin(setup)
+    pending = setup.coordinator.read(setup.native, actor=setup.actor)
+    assert pending["local_ready"] and "browser.pair" not in pending["allowed_actions"]
+    attachment = setup.tasks.attachment(second_operation)
+    assert attachment["participant"] is None and attachment["creator_account_id"] == setup.local.account
+    choices, browser = setup.tasks.extensions(second_operation["operation_id"], "browser.pairing-confirmation")
+    assert browser is None and {CHROME, EDGE} <= choices.keys()
+    review = command(pending, "browser.access")
+    await setup.coordinator.command(setup.native, review, actor=setup.actor)
+    await setup.coordinator.drain()
+    assert setup.tasks.extensions(review["operation_id"], "browser.access") == (choices, None)
+    setup.local.request = {**setup.local.request, "agent_installation_id": str(uuid4())}
+    second, code = awaiting(setup, EDGE)
+    await setup.pairing.compare(second_helper, second_operation, code)
+    apply_initial_configuration(setup, second)
+    persistence = setup.local.service.persistence
+    assert persistence.session_authority(first).pin.extension_id == CHROME
+    assert persistence.session_authority(second).pin.extension_id == EDGE
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("recorded,offered", [(CHROME, EDGE), (EDGE, CHROME), (EDGE, EDGE)])
 async def test_setup_pairs_only_the_extension_it_recorded(setup, monkeypatch, recorded, offered):
     from test_desktop_browser_tasks import observation

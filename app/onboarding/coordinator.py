@@ -280,6 +280,8 @@ class DesktopOnboardingCoordinator:
                 actions.append("activation.review")
             if session.stage == "runtime" and facts["configuration"] == facts["enrollment"] == "verified":
                 actions.append("browser.access")
+                if local_ready:
+                    actions.append("browser.pair")
             if decision is not None:
                 actions.append("account.confirm" if decision["action"] == "connect-account" else "activation.confirm")
             if authentication is not None and authentication["operation_id"] is not None:
@@ -519,7 +521,12 @@ class DesktopOnboardingCoordinator:
                 "provider": provider,
             }
         tasks = getattr(self.owner, "browser_tasks", None)
-        if tasks is not None:
+        adding_browser = snapshot["local_ready"] and (action == "browser.pair" or (
+            action == "browser.access" and any(item["action"] == "browser.pair" for item in snapshot["pending_operations"])))
+        if adding_browser:
+            # The saved browser belongs to the previous connection, including its profile.
+            scope.update(browser=None, new_browser=True)
+        elif tasks is not None:
             scope["extension_id"] = tasks.decide_extension(connection, snapshot["journey_id"], scope,
                 parent_id=authentication["operation_id"] if action.startswith("auth.") else None)
         accepted = self.owner.admit(connection, snapshot["journey_id"], action=action, scope=scope, actor=actor)

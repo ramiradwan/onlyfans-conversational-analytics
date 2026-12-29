@@ -267,6 +267,8 @@ class BrowserTasks:
             operation = connection.execute("SELECT journey_id,owner_scope_json FROM desktop_setup_operations WHERE operation_id=?",
                 (operation_id,)).fetchone()
         scope = json.loads(operation["owner_scope_json"])
+        if scope.get("new_browser") and purpose in {"browser.pairing-confirmation", "browser.access"}:
+            return trusted, None
         known = self._extension(scope)
         if known is None and purpose != "browser.authentication":
             # The first command of a setup has no answer yet. Its own task brings it.

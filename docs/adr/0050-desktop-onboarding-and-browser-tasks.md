@@ -5,7 +5,7 @@
 - Status: Accepted.
 - Decision authority: Product owner, through approval of the desktop onboarding implementation plan.
 - Supersedes: ADR 0047's single browser workspace and extension-owned Full presentation; ADR 0045's direct Chrome access from Bridge; ADR 0048's browser return presentation. ADR 0049's durable ownership, fencing and uncertain-outcome requirements remain authoritative.
-- Amended: 2026-11-08, 2026-11-12 (proposed: push-based end of the sign-in popup), 2026-11-14 (wording: the sign-in popup may open on a local waiting page first), 2026-11-17 (browser setup progress survives presentation expiry), 2026-11-19 (one explicit gesture carries the protected sign-in and an ordinary replacement's provider choice, and expired protected recovery work that provably never committed retires), 2026-12-26 (Edge is supported as well as Chrome)
+- Amended: 2026-11-08, 2026-11-12 (proposed: push-based end of the sign-in popup), 2026-11-14 (wording: the sign-in popup may open on a local waiting page first), 2026-11-17 (browser setup progress survives presentation expiry), 2026-11-19 (one explicit gesture carries the protected sign-in and an ordinary replacement's provider choice, and expired protected recovery work that provably never committed retires), 2026-12-26 (Edge is supported as well as Chrome), 2026-12-29 (adding another browser after setup)
 
 ## Decision
 
@@ -40,6 +40,8 @@ After pairing, closed browser tasks and bounded acknowledgements use the authent
 The two stores give one package two extension identities. A packaged app accepts exactly these two. They are compiled in, and no setting adds to them. A source checkout also accepts its configured build. Brain records which extension claimed a pairing, taken from the origin of its connection, and only that one can open its sessions, unseal its storage and take its sign-ins. A pairing older than this record belongs to the Chrome identity. The other extension can neither end a claimed pairing window nor replace a pairing. Where a decision names Chrome as the browser, it means the browser that runs the task's extension.
 
 One setup command belongs to one extension. Brain decides this when it accepts the command and saves the answer with it: the extension that answered the task, else the one of the account's newest pairing, else the one in saved setup progress. A command of a running sign-in takes the answer of that sign-in. The return address, the waiting window, the dispatch and the helper read the saved answer. The first command of a setup has no answer yet. Its helper asks both extensions, and the one that it settles on keeps the task and gets the later commands.
+
+When the user adds a browser after setup, the saved extension and profile belong to the previous connection. The new pairing and its access review start without a browser preference. The desktop uses its normal default browser selection. Both tasks still require the selected creator account. Existing connections and sign-ins keep their own extension identities.
 
 An identity tells the store and not the running browser. The Edge identity runs only in Edge. The Chrome identity, which an unpacked folder also has, can run in either. The native host therefore opens Edge for the Edge identity, and Chrome, else Edge, for the Chrome identity. Without a known extension it opens the Windows default browser if it is one of the two, else Chrome, else Edge. A renderer can name one of the two browsers and still cannot select an executable path, profile or address.
 
