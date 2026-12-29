@@ -344,6 +344,51 @@ def test_pinned_recurring_pages_and_live_evidence(env, tmp_path, monkeypatch):
         assert client.get(REPORT, params=page).status_code == 503
 
 
+def test_archive_keeps_a_three_year_quote_and_retracts_it_with_its_source(env, tmp_path, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+    from tests.test_report_maintenance import _insert_message, advance
+
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'open')
+    x = env(messages=())
+    archive = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    archive.set_policy(ACCOUNT, 'indefinite_until_delete', creator_action_ref='test-open')
+    with x.repository.database.transaction() as db:
+        _insert_message(db, x.now, 0, 'chat-a', 'old', 'fan-1', 'echo', 3 * 365, 'inbound', False)
+        _insert_message(db, x.now, 1, 'chat-b', 'recent', 'fan-2', 'echo', 1, 'inbound', False)
+        advance(db)
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).sources == 2
+    with x.repository.database.read() as db:
+        assert db.execute('SELECT count(*) FROM knowledge_seals WHERE source_valid_until IS NULL '
+                          'AND issued_days IS NULL').fetchone()[0] == 2
+    with x.f.stores.projections.database.read() as db:
+        assert db.execute('SELECT count(*) FROM nlp_sources WHERE queue_valid_until IS NULL').fetchone()[0] == 2
+        assert db.execute('SELECT count(*) FROM nlp_report_sources WHERE valid_until IS NULL').fetchone()[0] == 2
+    with report_client(x, tmp_path / 'old-quotes', monkeypatch) as (client, _, __):
+        pin = _pin(client)
+        page = client.get(REPORT, params=pin)
+        assert page.status_code == 200
+        report = page.json()
+        assert report['requested_window']['start'] is None and report['expires_at'] is None
+        assert report['row_page']['items'][0]['supporting_messages'] == 2
+        refs = [row['reference'] for row in report['evidence_page']['items']]
+        assert len(refs) == 2 and all(post_card(client, ref).status_code == 200 for ref in refs)
+        archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='test-shorten')
+        assert client.get(REPORT, params=pin).status_code == 503
+        assert all(post_card(client, ref).status_code == 404 for ref in refs)
+    assert x.maintenance.run(ACCOUNT).sources == 1
+    with x.repository.database.read() as db:
+        assert [row[0] for row in db.execute('SELECT message_id FROM knowledge_results')] == ['recent']
+    with x.f.stores.projections.database.read() as db:
+        sent, expiry = db.execute('SELECT sent_at,valid_until FROM nlp_report_sources').fetchone()
+        assert expiry == sent + 365 * 86400
+    archive.set_policy(ACCOUNT, 'indefinite_until_delete', creator_action_ref='test-open-again')
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).sources == 1
+    with x.f.stores.projections.database.read() as db:
+        assert db.execute('SELECT valid_until FROM nlp_report_sources').fetchone()[0] is None
+
+
 def test_report_passage_retains_the_original_span_and_full_card(env, tmp_path, monkeypatch):
     text = '🌙' * 576 + ' cafe\u0301!'
     x = env(messages=(('chat-a', 'a', 'fan-1', text, 1, 'inbound', False),

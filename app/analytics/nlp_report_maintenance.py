@@ -15,8 +15,9 @@ import time
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import islice
-from typing import NamedTuple
+from typing import Iterator, NamedTuple
 from uuid import uuid4
 
 from app.analytics import nlp_findings_store as storage, nlp_literals
@@ -24,7 +25,6 @@ from app.analytics.canonical_source import REPORT_EVIDENCE_RECORD_COST, read_rep
 from app.analytics.database import report_write_cache
 from app.analytics.errors import ProjectionStorageUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.nlp_contribution_sources import ContributionSourceGuard
 from app.analytics.nlp_findings_store import FindingsStore, encoded, source_binding
 from app.analytics.opaque_refs import account_ref, conversation_ref
@@ -37,7 +37,8 @@ from app.persistence import sqlite_api
 from app.persistence.committed_results import (
     MAX_MEMBERS, RecoveryMember, ResultReader, load as _load, origin_scope, validate_committed,
 )
-from app.persistence.database import SQLiteConfigurationError, capacity_values
+from app.persistence.database import SQLiteConfigurationError
+from app.persistence.retention import ArchivePolicy, account_retention
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.text_analysis_policy import decode_run_context
 
@@ -47,7 +48,6 @@ CONTRACT = 'nlp-report.findings.v2'
 PAGE = 256
 READ_PAGE = 64
 INCREMENTAL_RECORD_LIMIT = 100_000
-RETENTION_SECONDS = PARTICIPANT_ANALYTICS_MAX_DAYS * 86400
 COVERAGE = ('complete', 'partial', 'pending', 'failed', 'unsupported', 'uncertain')
 MAX_RECOVERY_REFERENCES = 64
 
@@ -84,12 +84,12 @@ def verify_tracking(connection, previous):
 
 
 def reconstruction_record_limit(*, recovery=False):
-    sources = storage.MAX_LOCATORS * (REPORT_EVIDENCE_RECORD_COST + storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE)
+    sources = INCREMENTAL_RECORD_LIMIT * (REPORT_EVIDENCE_RECORD_COST + storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE)
     return sources + (3 * MAX_RECOVERY_REFERENCES * MAX_MEMBERS if recovery else 0)
 
 
 class ReconstructionBudget:
-    # Full reconstruction is bounded by the admitted population and cooperatively cancelled.
+    # Each batch is independently bounded and cooperatively cancelled.
     def __init__(self, check_cancelled, *, recovery=False):
         self._check_cancelled = check_cancelled
         self._remaining = reconstruction_record_limit(recovery=recovery)
@@ -140,7 +140,8 @@ class Capture:
     budget: QuestionBudget | ReconstructionBudget
     recovery: dict | None
     related: dict
-    prepared: tuple[list, list] | None = None
+    retention: ArchivePolicy
+    prepared: Iterator[tuple[list, list]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,21 +301,20 @@ class ReportMaintenance:
             try:
                 self._check_cancelled()
                 store_id, state, erasure = self._report_state(ref)
-                capture = self._capture(account_id, store_id, state, erasure)
-                if capture is None:
-                    return MaintenanceResult('idle')
-                sources, findings = self._derive(ref, capture)
+                # Reconstruct directly into the unpublished transaction. Neither the message
+                # bodies nor a second copy of the complete report accumulate in memory.
+                with self.canonical.read_snapshot() as c:
+                    capture = self._capture(c, account_id, store_id, state, erasure)
+                    if capture is None:
+                        return MaintenanceResult('idle')
+                    pages = self._derive(ref, capture)
+                    self._check_cancelled()
+                    with commit_guard():
+                        sources, findings = self._apply(ref, capture, pages, store_id, state, erasure)
             except (sqlite_api.Error, SQLiteConfigurationError, QuestionLimitExceeded):
                 return MaintenanceResult('refused', reason='report_capture_unavailable')
-            self._check_cancelled()
-            # Explicit recovery also pins its initiating authority and source at commit.
-            with commit_guard():
-                self._apply(ref, capture, sources, findings, store_id, state, erasure)
             # Observe time spent publishing without changing the cut or extending any deadline.
             self.clock()
-            for source in sources:
-                if source[-2] is not None:
-                    LOGGER.warning('report_contribution_invalid %s', source[-2])
             self._check_cancelled()
             if capture.dirty or capture.reconstruct:
                 acknowledged = self._acknowledge(account_id, capture, store_id)
@@ -325,7 +325,7 @@ class ReportMaintenance:
         except ReportMaintenanceRefused as error:
             return MaintenanceResult('refused', reason=error.args[0])
         return MaintenanceResult('applied', capture.reconstruct, capture.complete, len(capture.dirty),
-                                 len(sources), len(findings), acknowledged=acknowledged)
+                                 sources, findings, acknowledged=acknowledged)
 
     def accounts_with_work(self, cursor=None, limit=None):
         """One scheduler page, or drain the inventory for an explicit inspection."""
@@ -511,85 +511,92 @@ class ReportMaintenance:
             return CanonicalIdentity(*tuple(row)[2:6])
         raise ReportMaintenanceRefused('report_pair_invalid')
 
-    def _capture(self, account_id, store_id, state, erasure):
+    def _capture(self, c, account_id, store_id, state, erasure):
         """One canonical read snapshot."""
         cut = float(self.clock())
-        with self.canonical.read_snapshot() as c:
-            pair = self._pair(c)
-            self._check_tracking(c, pair)
-            heads = c.execute('SELECT change_revision,safety_revision,contribution_revision,dirty_count,'
-                              'findings_applied_revision,findings_store_id,queue_revision,coalesce(canonical_revision,0) AS source_revision '
-                              'FROM analytics_change_heads LEFT JOIN account_heads USING(creator_account_id) '
-                              'WHERE creator_account_id=?', (account_id,)).fetchone()
-            if heads is None:
-                return None
-            from app.analytics.source_tokens import publication_cut
-            heads = dict(heads)
-            heads["source_cut"] = json.dumps(publication_cut(c, account_id))
-            dirty = [(row[0], row[1], row[2]) for row in c.execute(
-                "SELECT scope_kind,scope_key,last_change_revision FROM analytics_dirty_scopes "
-                "WHERE creator_account_id=? AND consumer='findings' ORDER BY last_change_revision LIMIT ?",
-                (account_id, self.page + 1))]
-            # Rows of another contract version are rebuilt rather than reused.
-            lost = state is None or heads['findings_store_id'] != store_id or state['contract'] != CONTRACT
-            # A restore gives the pair a new incarnation without a dirty scope.
-            moved = not lost and (state['canonical_store_id'], state['pair_incarnation']) != pair[:2]
-            expired = state is not None and state['earliest_expiry'] is not None and state['earliest_expiry'] <= cut
-            ahead = state is not None and state['applied_change_revision'] > heads['change_revision']
-            if not dirty and not expired and not lost and not moved and not ahead and state['queue_completion_revision'] is None:
-                return None
-            complete = len(dirty) <= self.page
-            dirty = dirty[:self.page]
-            # A pending account scope is applied first, whatever page the older scopes fill.
-            account_scope = c.execute("SELECT 1 FROM analytics_dirty_scopes WHERE creator_account_id=? "
-                                      "AND consumer='findings' AND scope_kind='account' AND scope_key='*'",
-                                      (account_id,)).fetchone()
-            selection, row = effective_selection(c, account_id, pair[2], capsule=True)
-            # One reader checks each profile document once for every result of the run.
-            reader = ResultReader(c)
-            profile, scope, unavailable, recovery = selected_profile(c, account_id, selection, row, self._profiles, reader)
-            reconstruct = (lost or moved or account_scope is not None
-                or (state['selection_version'], state['selection_state'], state['enrollment_id'],
-                    state['profile_sha256'], state['selection_installation_id']) != selection
-                or ahead or (recovery is not None and (expired or profile is None)))
-            if (state is None and erasure[-1] and selection[1] != 'selected' and not dirty
-                    and heads['findings_store_id'] == store_id
-                    and heads['findings_applied_revision'] == heads['change_revision']):
-                return None
-            if profile is None:
-                availability = ('unavailable', unavailable)
-            else:
-                availability = ('available', None)
-            messages = [key for kind, key, _ in dirty if kind == 'message']
-            conversations = [key for kind, key, _ in dirty if kind == 'conversation']
-            tasks = {b.task: next(t for t in profile.component(b.component_id).tasks if t.task == b.task)
-                     for b in profile.bindings} if profile else {}
-            locations = {}
-            if not reconstruct and profile is not None:
-                locations = self._incremental_locations(c, account_id, messages, conversations)
-                reconstruct = locations is None
-            if reconstruct:
-                capture = Capture(cut, heads, dirty, True, True, pair, selection, scope, availability,
-                                  set(messages), set(conversations), tasks, set(), {}, {},
-                                  ReconstructionBudget(self._check_cancelled, recovery=recovery is not None), recovery, {})
-                if profile is not None:
-                    capture.prepared = self._rebuild_rows(c, account_id, capture, reader)
-                return capture
+        pair = self._pair(c)
+        self._check_tracking(c, pair)
+        heads = c.execute('SELECT change_revision,safety_revision,contribution_revision,dirty_count,'
+                          'findings_applied_revision,findings_store_id,queue_revision,coalesce(canonical_revision,0) AS source_revision '
+                          'FROM analytics_change_heads LEFT JOIN account_heads USING(creator_account_id) '
+                          'WHERE creator_account_id=?', (account_id,)).fetchone()
+        if heads is None:
+            return None
+        from app.analytics.source_tokens import publication_cut, same_publication_scope
+        heads = dict(heads)
+        current = publication_cut(c, account_id)
+        heads["source_cut"] = json.dumps(current)
+        dirty = [(row[0], row[1], row[2]) for row in c.execute(
+            "SELECT scope_kind,scope_key,last_change_revision FROM analytics_dirty_scopes "
+            "WHERE creator_account_id=? AND consumer='findings' ORDER BY last_change_revision LIMIT ?",
+            (account_id, self.page + 1))]
+        # Rows of another contract version are rebuilt rather than reused.
+        lost = state is None or heads['findings_store_id'] != store_id or state['contract'] != CONTRACT
+        # Changes in another chat cannot bring an old archive into scope.
+        # Only removal counters can be reconciled by an incremental update.
+        if not lost and state['source_cut'] != heads['source_cut']:
+            previous = json.loads(state['source_cut']) if state['source_cut'] else None
+            lost = not dirty or not same_publication_scope(previous, current)
+        # A restore gives the pair a new incarnation without a dirty scope.
+        moved = not lost and (state['canonical_store_id'], state['pair_incarnation']) != pair[:2]
+        expired = state is not None and state['earliest_expiry'] is not None and state['earliest_expiry'] <= cut
+        ahead = state is not None and state['applied_change_revision'] > heads['change_revision']
+        if not dirty and not expired and not lost and not moved and not ahead and state['queue_completion_revision'] is None:
+            return None
+        complete = len(dirty) <= self.page
+        dirty = dirty[:self.page]
+        # A pending account scope is applied first, whatever page the older scopes fill.
+        account_scope = c.execute("SELECT 1 FROM analytics_dirty_scopes WHERE creator_account_id=? "
+                                  "AND consumer='findings' AND scope_kind='account' AND scope_key='*'",
+                                  (account_id,)).fetchone()
+        # Read the policy and each profile document once for this snapshot.
+        reader = ResultReader(c)
+        retention = reader.retention_for(account_id)
+        after = retention.analysis_cutoff(datetime.fromtimestamp(cut, timezone.utc))
+        selection, row = effective_selection(c, account_id, pair[2], capsule=True)
+        profile, scope, unavailable, recovery = selected_profile(c, account_id, selection, row, self._profiles, reader)
+        reconstruct = (lost or moved or account_scope is not None
+            or (state['selection_version'], state['selection_state'], state['enrollment_id'],
+                state['profile_sha256'], state['selection_installation_id']) != selection
+            or ahead or (recovery is not None and (expired or profile is None)))
+        if (state is None and erasure[-1] and selection[1] != 'selected' and not dirty
+                and heads['findings_store_id'] == store_id
+                and heads['findings_applied_revision'] == heads['change_revision']):
+            return None
+        if profile is None:
+            availability = ('unavailable', unavailable)
+        else:
+            availability = ('available', None)
+        messages = [key for kind, key, _ in dirty if kind == 'message']
+        conversations = [key for kind, key, _ in dirty if kind == 'conversation']
+        tasks = {b.task: next(t for t in profile.component(b.component_id).tasks if t.task == b.task)
+                 for b in profile.bindings} if profile else {}
+        locations = {}
+        if not reconstruct and profile is not None:
+            locations = self._incremental_locations(c, account_id, messages, conversations)
+            reconstruct = locations is None
+        if reconstruct:
+            capture = Capture(cut, heads, dirty, True, True, pair, selection, scope, availability,
+                              set(messages), set(conversations), tasks, set(), {}, {},
+                              ReconstructionBudget(self._check_cancelled, recovery=recovery is not None), recovery, {}, retention)
+            if profile is not None:
+                capture.prepared = self._rebuild_rows(c, account_id, capture, reader)
+            return capture
 
-            budget = QuestionBudget(QuestionLimits(max_records=INCREMENTAL_RECORD_LIMIT, wall_clock_ms=30_000),
-                                    cancellation_check=self.cancelled)
-            live, participants = {}, set()
-            for chunk in _chunks(locations.items()):
-                batch, fans = self._live_sources(c, account_id, chunk, budget)
-                live.update(batch)
-                participants.update(fans)
-            related = {}
-            if recovery is not None and live:
-                children, related = self._recovery_children(c, account_id, recovery, live, budget, False, reader)
-            else:
-                children = self._children(c, selection[2], live, budget, reader) if live else {}
+        budget = QuestionBudget(QuestionLimits(max_records=INCREMENTAL_RECORD_LIMIT, wall_clock_ms=30_000),
+                                cancellation_check=self.cancelled)
+        live, participants = {}, set()
+        for chunk in _chunks(locations.items()):
+            batch, fans = self._live_sources(c, account_id, chunk, budget, after=after)
+            live.update(batch)
+            participants.update(fans)
+        related = {}
+        if recovery is not None and live:
+            children, related = self._recovery_children(c, account_id, recovery, live, budget, False, reader, after=after)
+        else:
+            children = self._children(c, selection[2], live, budget, reader) if live else {}
         return Capture(cut, heads, dirty, complete, reconstruct, pair, selection, scope, availability,
-                       set(messages), set(conversations), tasks, participants, live, children, budget, recovery, related)
+                       set(messages), set(conversations), tasks, participants, live, children, budget, recovery, related, retention)
 
     def _incremental_locations(self, c, account, messages, conversations):
         locations = {}
@@ -620,30 +627,24 @@ class ReportMaintenance:
                 {message for (_, message), (_, participant) in results.items() if participant})
 
     def _rebuild_rows(self, c, account, capture, reader):
-        """Keep one page of canonical messages and the derived publication payload."""
+        """Read one bounded page at a time from the pinned canonical snapshot."""
         recovered = self._rebuild_recovered(c, account, capture, reader) if capture.recovery is not None else {}
         ref = account_ref(account)
-        sources, findings, record_bytes = [], [], 0
+        after = capture.retention.analysis_cutoff(datetime.fromtimestamp(capture.cut, timezone.utc))
         for chunk in _chunks(c.execute('SELECT message_id,chat_id FROM account_messages '
                                        'WHERE creator_account_id=? AND is_deleted=0', (account,))):
+            capture.budget = ReconstructionBudget(self._check_cancelled)
             capture.live, capture.participants = self._live_sources(
-                c, account, chunk, capture.budget, after=capture.cut - RETENTION_SECONDS)
+                c, account, chunk, capture.budget, after=after)
             if not capture.live:
                 continue
             if capture.recovery is None:
                 capture.children = self._children(c, capture.selection[2], capture.live, capture.budget, reader)
-            batch, hits = self._derive_rows(ref, capture, recovered=recovered)
-            if len(sources) + len(batch) > storage.MAX_LOCATORS:
-                raise ReportMaintenanceRefused('report_locator_storage_limit')
-            record_bytes += sum(row[-3] for row in batch)
-            if record_bytes > storage.MAX_RECORD_STORAGE:
-                raise ReportMaintenanceRefused('report_record_storage_limit')
-            sources.extend(batch)
-            findings.extend(hits)
+            yield self._derive_rows(ref, capture, recovered=recovered)
         capture.live, capture.children, capture.participants = {}, {}, set()
-        return sources, findings
 
     def _rebuild_recovered(self, c, account, capture, reader):
+        after = capture.retention.analysis_cutoff(datetime.fromtimestamp(capture.cut, timezone.utc))
         records, guard = {}, ContributionSourceGuard()
         for origin in sorted(capture.recovery['references']):
             recovery = dict(capture.recovery, references=(origin,))
@@ -652,7 +653,7 @@ class ReportMaintenance:
                 live = {}
                 locations = ((message, chat) for chat, message in child.result.locations)
                 for chunk in _chunks(locations):
-                    batch, _ = self._live_sources(c, account, chunk, capture.budget)
+                    batch, _ = self._live_sources(c, account, chunk, capture.budget, after=after)
                     live.update(((item.location.conversation_id, key), item) for key, item in batch.items())
                 self._read_recovered_child(capture, child, live, guard, records, {message for _, message in live})
         return records
@@ -684,7 +685,7 @@ class ReportMaintenance:
         return children
 
     @staticmethod
-    def _recovery_children(c, account, recovery, live, budget, reconstruct, reader=None):
+    def _recovery_children(c, account, recovery, live, budget, reconstruct, reader=None, *, after=None):
         # Read all siblings of every touched pin before publishing any member.
         pins = dict(recovery['references'])
         reader = reader or ResultReader(c)
@@ -718,7 +719,7 @@ class ReportMaintenance:
         if not reconstruct:
             for chunk in _chunks(related.items()):
                 locations = [EvidenceLocation(conversation_id=chat, message_id=key) for key, chat in chunk]
-                for key, (message, _) in read_report_evidence(c, account, locations, budget).items():
+                for key, (message, _) in read_report_evidence(c, account, locations, budget, after=after).items():
                     extra[key] = message
         return children, extra
 
@@ -732,11 +733,13 @@ class ReportMaintenance:
         if validation.outcome != 'valid':
             raise ReportMaintenanceRefused('report_recovery_invalid')
         seal = validation.capture.seal
+        # A recovered contribution can describe several sources in one sealed result.
+        until = capture.retention.analysis_due(min(item.sent_at for item in validation.capture.evidence)) if seal.members else None
         for member, (record, _) in zip(seal.members, validation.records, strict=True):
             key = member.location[1]
             if key not in wanted:
                 continue
-            candidate = RecoveryMember(seal, member, record)
+            candidate = RecoveryMember(seal, member, record, until.timestamp() if until else None)
             if key in records:
                 if not records[key].matches(candidate):
                     raise ReportMaintenanceRefused('report_recovery_conflict')
@@ -746,7 +749,7 @@ class ReportMaintenance:
     def _derive(self, ref, capture):
         if capture.prepared is not None:
             return capture.prepared
-        return self._derive_rows(ref, capture)
+        return (self._derive_rows(ref, capture),)
 
     def _derive_rows(self, ref, capture, *, recovered=None):
         sources, findings = [], []
@@ -764,8 +767,9 @@ class ReportMaintenance:
             capture.budget.check()
             conversation = message.location.conversation_id
             sent = message.sent_at.timestamp()
-            valid_until = sent + RETENTION_SECONDS
-            if valid_until <= capture.cut:
+            deadline = capture.retention.analysis_due(message.sent_at)
+            valid_until = deadline.timestamp() if deadline is not None else None
+            if valid_until is not None and valid_until <= capture.cut:
                 continue
             binding = source_binding(message)
             status, record_bytes = 'pending', 0
@@ -796,7 +800,8 @@ class ReportMaintenance:
             if committed is not None:
                 record, record_sha, manifest, record_bytes = committed
                 status, contribution_id = 'record', manifest.contribution_id
-                valid_until = manifest.source_valid_until
+                if saved is not None:
+                    valid_until = saved.valid_until
                 coverage = {}
                 for task in record.tasks:
                     payload = task.result.payload
@@ -845,7 +850,7 @@ class ReportMaintenance:
         except (TypeError, ValueError):
             return False
 
-    def _apply(self, ref, capture, sources, findings, store_id, state, erasure):
+    def _apply(self, ref, capture, pages, store_id, state, erasure):
         """One analytics write transaction."""
         prior = None if state is None else (state['publication_id'], state['publication_revision'])
         heads = capture.heads
@@ -867,8 +872,8 @@ class ReportMaintenance:
                 if (None if current is None else tuple(current)) != prior:
                     raise ReportMaintenanceRefused('report_state_changed')
                 if state is None and erasure[-1] and capture.selection[1] != 'selected':
-                    return
-                invalid_count = sum(source[-2] is not None for source in sources)
+                    return 0, 0
+                invalid_count = source_count = finding_count = 0
                 if capture.reconstruct:
                     f.execute('DELETE FROM nlp_report_sources WHERE account_ref=?', (ref,))
                 else:
@@ -888,7 +893,14 @@ class ReportMaintenance:
                 if (capture.selection[1] == 'selected' and (not state or state['selection_state'] != 'selected')
                         and storage.account_limit_reached(f, ref)):
                     raise ReportMaintenanceRefused('report_account_limit')
-                self._insert(f, sources, findings)
+                for sources, findings in pages:
+                    self._insert(f, sources, findings)
+                    source_count += len(sources)
+                    finding_count += len(findings)
+                    for source in sources:
+                        if source[-2] is not None:
+                            invalid_count += 1
+                            LOGGER.warning('report_contribution_invalid %s', source[-2])
                 earliest = f.execute('SELECT min(valid_until) FROM nlp_report_sources WHERE account_ref=?',
                                      (ref,)).fetchone()[0]
                 version, selection_state, enrollment_id, profile_sha256, installation_id = capture.selection
@@ -915,14 +927,20 @@ class ReportMaintenance:
                      earliest, invalid_count, installation_id, heads['source_revision'], scan_complete,
                      heads['source_cut'], heads['queue_revision']))
                 self._check_cancelled()
+                if capture.reconstruct:
+                    with self.canonical.read_snapshot() as current:
+                        if account_retention(current, capture.retention.creator_account_id) != capture.retention:
+                            raise ReportMaintenanceRefused('report_state_changed')
+                return source_count, finding_count
 
     @staticmethod
     def _insert(db, sources, findings):
         try:
-            used = capacity_values(db, 'analytics_capacity')
+            used = storage.checked_capacity(db)
         except ValueError as error:
             raise ReportMaintenanceRefused('report_capacity_unavailable') from error
-        if used['report_rows'] + len(sources) > storage.MAX_LOCATORS:
+        keys = sum(len(row[i].encode()) for row in sources for i in (0, 1, 2, 3))
+        if used['report_locator_bytes'] + keys > storage.MAX_LOCATOR_BYTES:
             raise ReportMaintenanceRefused('report_locator_storage_limit')
         committed = Counter((row[0], row[1]) for row in sources if row[7] == 'record')
         if any(count > storage.MAX_COMMITTED_CHILDREN_PER_MESSAGE for count in committed.values()):

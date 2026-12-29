@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.activation import require_activated_runtime
 from app.bootstrap import transport_manager
@@ -24,6 +25,8 @@ from app.persistence.deletion_operations import (
 )
 from app.persistence.retention import (
     CreatorVaultRetention,
+    PARTICIPANT_ANALYTICS_MAX_DAYS,
+    SWEEP_TRANSACTION_SECONDS,
     RetentionPolicyError,
     production_indefinite_gate_open,
     storage_heads,
@@ -47,7 +50,6 @@ CommandAction = Literal[
     "delete_all",
     "unlink",
 ]
-UnlinkArchiveTreatment = Literal["preserve", "delete"]
 
 
 class VaultPolicyResponse(BaseModel):
@@ -57,6 +59,8 @@ class VaultPolicyResponse(BaseModel):
     ]
     finite_horizon_days: int | None
     revision: int
+    shared: bool
+    oldest_message_at: datetime | None
 
 
 class VaultDeletionOperationResponse(BaseModel):
@@ -69,7 +73,6 @@ class VaultCapabilitiesResponse(BaseModel):
     finite_retention: bool = True
     indefinite_retention: bool
     deletion_scopes: list[Literal["message", "conversation", "participant", "all"]]
-    unlink_archive_treatments: list[UnlinkArchiveTreatment]
     export: bool = True
 
 
@@ -81,10 +84,12 @@ class VaultStatusResponse(BaseModel):
 
 
 class VaultCommandRequest(BaseModel):
+    # Never interpret a retired preserve request as confirmation to delete.
+    model_config = ConfigDict(extra="forbid")
     action: CommandAction
-    finite_horizon_days: int | None = Field(default=None, gt=0)
+    finite_horizon_days: int | None = Field(default=None, gt=0, le=36500)
     target_id: str | None = None
-    unlink_archive_treatment: UnlinkArchiveTreatment | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
 
 
 class VaultCommandResponse(BaseModel):
@@ -92,7 +97,6 @@ class VaultCommandResponse(BaseModel):
     status: VaultStatusResponse
     deletion_revision: int | None = None
     deletion_operation: VaultDeletionOperationResponse | None = None
-    unlink_archive_treatment: UnlinkArchiveTreatment | None = None
 
 
 def _retention() -> CreatorVaultRetention:
@@ -115,7 +119,10 @@ def _status(account_id: str) -> VaultStatusResponse:
     database = transport_manager.canonical_database
     before = storage_heads(database, account_id)["vault"]
     for _ in range(3):
-        policy = _retention().policy(account_id)
+        retention = _retention()
+        policy = retention.policy(account_id)
+        oldest = (None if policy.policy_type == "indefinite_until_delete" and not production_indefinite_gate_open()
+                  else retention.oldest_message_at(account_id))
         outstanding = _deletions().outstanding(account_id)
         after = storage_heads(database, account_id)["vault"]
         if before == after:
@@ -130,11 +137,12 @@ def _status(account_id: str) -> VaultStatusResponse:
             policy_type=policy.policy_type,
             finite_horizon_days=policy.finite_horizon_days,
             revision=policy.revision,
+            shared=policy.shared,
+            oldest_message_at=oldest,
         ),
         capabilities=VaultCapabilitiesResponse(
             indefinite_retention=production_indefinite_gate_open(),
             deletion_scopes=["message", "conversation", "participant", "all"],
-            unlink_archive_treatments=["preserve", "delete"],
         ),
         deletion_operation=(
             None if outstanding is None else _operation_response(outstanding)
@@ -153,17 +161,11 @@ def _reject_unexpected(
     *,
     allow_horizon: bool = False,
     allow_target: bool = False,
-    allow_unlink_treatment: bool = False,
 ) -> None:
     if not allow_horizon and request.finite_horizon_days is not None:
         raise HTTPException(status_code=422, detail="finite_horizon_days is not valid for this action")
     if not allow_target and request.target_id is not None:
         raise HTTPException(status_code=422, detail="target_id is not valid for this action")
-    if not allow_unlink_treatment and request.unlink_archive_treatment is not None:
-        raise HTTPException(
-            status_code=422,
-            detail="unlink_archive_treatment is not valid for this action",
-        )
 
 
 async def _finish_deletion(
@@ -202,7 +204,7 @@ def get_creator_vault_status(
     return _status(policy.identity.creator_account_id)
 
 
-def _apply_command(account_id: str, command: VaultCommandRequest) -> tuple[int | None, str | None]:
+def _apply_command(account_id: str, command: VaultCommandRequest) -> tuple[int | None, str | None] | None:
     """Store one command, and return its deletion revision and the operation that a full removal has opened."""
     retention = _retention()
     deletion_revision: int | None = None
@@ -210,38 +212,31 @@ def _apply_command(account_id: str, command: VaultCommandRequest) -> tuple[int |
     action_ref = f"creator-control:{command.action}:{uuid4()}"
 
     try:
-        if command.action == "enable_finite":
-            _reject_unexpected(command, allow_horizon=True)
-            if command.finite_horizon_days is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail="finite_horizon_days is required for finite retention",
-                )
-            retention.set_policy(
-                account_id,
-                "finite",
-                finite_horizon_days=command.finite_horizon_days,
-                creator_action_ref=action_ref,
+        if (production_indefinite_gate_open()
+                and command.action in {"enable_finite", "enable_indefinite", "disable", "unlink"}
+                and command.expected_revision is None):
+            raise HTTPException(status_code=422, detail="expected_revision is required for archive changes")
+        if command.action in {"enable_finite", "enable_indefinite", "disable"}:
+            _reject_unexpected(command, allow_horizon=command.action == "enable_finite")
+            if command.action == "enable_finite":
+                if command.finite_horizon_days is None:
+                    raise HTTPException(422, detail="finite_horizon_days is required for finite retention")
+                if production_indefinite_gate_open() and command.finite_horizon_days < PARTICIPANT_ANALYTICS_MAX_DAYS:
+                    raise HTTPException(422, detail="archive_period_too_short")
+                policy_type = "finite"
+            elif command.action == "enable_indefinite":
+                if not production_indefinite_gate_open():
+                    raise HTTPException(409, detail="indefinite_retention_unavailable")
+                policy_type = "indefinite_until_delete"
+            else:
+                policy_type = "disabled"
+            saved = retention.set_policy(
+                account_id, policy_type, finite_horizon_days=command.finite_horizon_days,
+                creator_action_ref=action_ref, expected_revision=command.expected_revision,
+                sweep_seconds=SWEEP_TRANSACTION_SECONDS,
             )
-        elif command.action == "enable_indefinite":
-            _reject_unexpected(command)
-            if not production_indefinite_gate_open():
-                raise HTTPException(
-                    status_code=409,
-                    detail="indefinite_retention_unavailable",
-                )
-            retention.set_policy(
-                account_id,
-                "indefinite_until_delete",
-                creator_action_ref=action_ref,
-            )
-        elif command.action == "disable":
-            _reject_unexpected(command)
-            retention.set_policy(
-                account_id,
-                "disabled",
-                creator_action_ref=action_ref,
-            )
+            if saved is None:
+                return None
         elif command.action == "delete_message":
             _reject_unexpected(command, allow_target=True)
             deletion_revision = retention.delete_message(account_id, _target(command))
@@ -251,26 +246,15 @@ def _apply_command(account_id: str, command: VaultCommandRequest) -> tuple[int |
         elif command.action == "delete_participant":
             _reject_unexpected(command, allow_target=True)
             deletion_revision = retention.delete_participant(account_id, _target(command))
-        elif command.action == "delete_all":
+        else:
             _reject_unexpected(command)
             operation_id = str(uuid4())
-            deletion_revision = retention.delete_all(
-                account_id, provenance=f"creator_delete:{operation_id}"
-            )
-        else:
-            _reject_unexpected(command, allow_unlink_treatment=True)
-            if command.unlink_archive_treatment is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail="unlink_archive_treatment is required for unlink",
+            if command.action == "unlink":
+                deletion_revision = retention.unlink(
+                    account_id, provenance=f"unlink_delete:{operation_id}", expected_revision=command.expected_revision
                 )
-            if command.unlink_archive_treatment == "preserve":
-                retention.unlink(account_id, preserve_archive=True)
             else:
-                operation_id = str(uuid4())
-                deletion_revision = retention.delete_all(
-                    account_id, provenance=f"unlink_delete:{operation_id}"
-                )
+                deletion_revision = retention.delete_all(account_id, provenance=f"creator_delete:{operation_id}")
     except RetentionPolicyError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     finally:
@@ -294,7 +278,10 @@ async def apply_creator_vault_command(
     account_id = policy.identity.creator_account_id
     writer = transport_manager.canonical_database.writer
     deletion_operation: ManagedDeletionOperation | None = None
-    deletion_revision, operation_id = await writer.run(_apply_command, account_id, command)
+    # Yield the writer between expiry batches. Every pass checks the confirmed revision.
+    while (result := await writer.run(_apply_command, account_id, command)) is None:
+        transport_manager.schedule_projection(account_id)
+    deletion_revision, operation_id = result
     if operation_id is not None:
         deletion_operation = await _finish_deletion(account_id, operation_id, _deletions())
     elif command.action in {"delete_message", "delete_conversation", "delete_participant"}:
@@ -311,7 +298,6 @@ async def apply_creator_vault_command(
         deletion_operation=(
             None if deletion_operation is None else _operation_response(deletion_operation)
         ),
-        unlink_archive_treatment=command.unlink_archive_treatment,
     )
 
 

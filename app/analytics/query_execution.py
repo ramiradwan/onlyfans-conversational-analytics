@@ -19,6 +19,7 @@ from app.analytics.query_contracts import (
 
 if TYPE_CHECKING:
     from app.analytics.query_canonical import Reading
+    from app.persistence.retention import ArchivePolicy
 
 
 # Reads that open several fresh snapshots: the report bracket and evidence resolution.
@@ -75,6 +76,8 @@ class QuestionBudget:
         self._deadline = monotonic() + limits.wall_clock_ms / 1000
         self._cancelled = cancellation_check
         self.records_examined = 0
+        # A grouped page transfers only its rows. Validate its total against the pinned SQL count.
+        self.aggregate_count: int | None = None
 
     def check(self) -> None:
         if self.records_examined > self.limits.max_records:
@@ -109,7 +112,10 @@ class QuestionReadSession(Protocol):
     def reading(self) -> Reading: ...
 
     @property
-    def expired_at(self) -> datetime: ...
+    def expired_at(self) -> datetime | None: ...
+
+    @property
+    def retention(self) -> ArchivePolicy: ...
 
     @property
     def snapshot(self) -> QuestionSnapshot: ...

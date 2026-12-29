@@ -15,7 +15,7 @@ from uuid import uuid4
 import pytest
 
 from app.analytics import canonical_source
-from app.analytics import query_canonical, source_tokens
+from app.analytics import query_canonical, query_summary, source_tokens
 from app.analytics.historical_derivation import historical_retention_cutoff
 from app.analytics.opaque_refs import conversation_ref
 from app.analytics.query_contracts import QuestionPlan
@@ -28,7 +28,7 @@ from app.persistence.database import (
 )
 from app.persistence.history import HistoryRepository, _unread_reason_column
 from app.persistence.migrations import MigrationChecksumError, MigrationRunner, load_migration_catalog
-from app.persistence.retention import CreatorVaultRetention
+from app.persistence.retention import CreatorVaultRetention, analysis_allowed_sql
 from app.persistence.retention_restore import restore_canonical_with_deletion_barriers
 from tests.activity_question_fixture import seed_activity_inbox
 from tests.analytics_coverage_fixture import seed_coverage
@@ -53,6 +53,7 @@ SQL_PARTS = {
     "kind_column": "event_kind_json", "columns": canonical_source._EVIDENCE_COLUMNS,
     "placeholders": "?", "restriction": "", "participant": "m.sender_platform_user_id=c.platform_user_id",
     "relation": ">", "order": "ASC",
+    "exclusions": query_canonical.EXCLUDED_MESSAGES_SQL,
     "LIVE_CHAT": query_canonical.LIVE_CHAT, "LIVE_MESSAGE": query_canonical.LIVE_MESSAGE,
     "slots": "?", "ids": "?", "work_keys": "message_ids",
 }
@@ -70,6 +71,8 @@ def _render_query(argument, parts):
         return argument.value
     if isinstance(argument, ast.Name):
         return parts[argument.id]
+    if isinstance(argument, ast.Call):
+        return parts[ast.unparse(argument)]
     if isinstance(argument, ast.JoinedStr):
         return "".join(part.value if isinstance(part, ast.Constant) else parts[ast.unparse(part.value)]
                        for part in argument.values)
@@ -107,6 +110,8 @@ def _queries(source, connection, *, inbox=False, progress=False):
                     and lead.value.lstrip().upper().startswith(("SELECT", "WITH"))):
                 continue
             parts = SQL_PARTS | ({"placeholders": "(?,?)"} if "WITH requested" in lead.value else {})
+            for db in ("connection", "scope.connection", "db"):
+                parts[f"analysis_allowed_sql({db})"] = analysis_allowed_sql(connection)
             if inbox:
                 parts["_unread_reason_column(canonical_connection)"] = _unread_reason_column(connection)
             if isinstance(scope, ast.Module) and "{columns}{kind_column}" in ast.unparse(argument):
@@ -124,7 +129,8 @@ def _inputs(connection, *, scratch_source=None):
         "app/analytics/source_snapshot.py", "app/analytics/source_coverage.py",
         "app/analytics/query_facts.py",
         "app/analytics/canonical_source.py", "app/analytics/source_tokens.py", "app/analytics/query_canonical.py",
-        "app/analytics/query_reader.py", "app/analytics/query_reply_source.py", "app/persistence/history.py",
+        "app/analytics/query_reader.py", "app/analytics/query_summary.py",
+        "app/persistence/history.py",
     )
     # SQLite also reports reads from CTEs and table-valued functions over bound inputs.
     # Only stored relations can have change triggers.
@@ -138,16 +144,25 @@ def _inputs(connection, *, scratch_source=None):
             reads.setdefault(table, set()).add(column)
         return 0
 
+    query_summary.register_functions(connection)
+    connection.create_function("question_coverage", 3, lambda *args: "unknown")
     connection.set_authorizer(authorize)
     try:
         for path in paths:
             source = (ROOT / path).read_text(encoding="utf-8")
             if scratch_source is not None and path.endswith("/source_snapshot.py"):
                 source = scratch_source.read_text(encoding="utf-8")
-            for sql in _queries(source, connection, inbox=path.endswith("/history.py"),
-                                progress=path == "app/analytics/query_canonical.py"):
+            statements = list(_queries(source, connection, inbox=path.endswith("/history.py"),
+                                       progress=path == "app/analytics/query_canonical.py"))
+            if path.endswith("/query_canonical.py"):
+                statements.extend(query_summary.statement(connection, activity) for activity in (True, False))
+            for sql in statements:
                 named = re.findall(r"[:@$]([A-Za-z_]\w*)", sql)
-                bindings = dict.fromkeys(named) if named else (None,) * sql.count("?")
+                # Numbered SQLite arguments can refer to an earlier binding.
+                count = 0
+                for index in re.findall(r"\?(\d*)", sql):
+                    count = max(count, int(index)) if index else count + 1
+                bindings = dict.fromkeys(named) if named else (None,) * count
                 connection.execute("EXPLAIN " + sql, bindings).fetchall()
     finally:
         connection.set_authorizer(None)
@@ -1282,15 +1297,12 @@ def test_canonical_maintenance_connection_options(database, tmp_path, monkeypatc
 def test_message_locations_follow_commit_revision_and_reset(database):
     _setup(database)
     with database.transaction() as db:
-        from app.analytics.query_canonical import _removed_rows
-        plans = []
+        from app.persistence.deletion_scope import retention_utc_us
 
-        class Reader:
-            def execute(self, sql, args):
-                plans.extend(row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args))
-                return db.execute(sql, args)
-
-        assert not list(_removed_rows(Reader(), ACCOUNT, NOW, NOW, 1))
+        sql = query_canonical.removed_chats(db)
+        args = dict(account=ACCOUNT, low=retention_utc_us(NOW), high=retention_utc_us(NOW))
+        plans = [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args)]
+        assert not list(db.execute(sql, args))
         assert any("account_messages_removed" in line for line in plans)
         original = dict(db.execute("SELECT message_id,rowid FROM account_messages"))
         revision = db.execute("SELECT canonical_revision FROM account_heads").fetchone()[0]

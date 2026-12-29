@@ -381,7 +381,7 @@ class Analysis:
     def read(self):
         return read_message_analysis(
             self.rows, self.messages, CREATOR_ID, MessageAnalyzer(),
-            expired_at=LIVE_CUTOFF, admitted=lambda _: True,
+            now=EVALUATION_CLOCK, admitted=lambda _: True,
         )
 
     def verify(self, account):

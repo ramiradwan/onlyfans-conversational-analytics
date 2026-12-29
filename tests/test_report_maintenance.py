@@ -19,8 +19,9 @@ from app.analytics.factory import create_analytics_stores
 from app.analytics.nlp_canonical_execution import CanonicalFindingsExecution
 from app.analytics.nlp_contribution_sources import ContributionSourceGuard
 from app.analytics.nlp_processing import FindingsRunner
+from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.nlp_report_maintenance import (
-    CONTRACT, COVERAGE, RETENTION_SECONDS, ReportMaintenance, TRACKING_SHA256, tracking_digest,
+    CONTRACT, COVERAGE, ReportMaintenance, TRACKING_SHA256, tracking_digest,
 )
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_execution import QuestionLimitExceeded
@@ -531,7 +532,7 @@ def test_category_pages_match_sealed_reference_across_windows_and_groups(env):
         for chat, key, _, _, _, direction, system in MESSAGES:
             if system:
                 continue
-            message = read_transaction_evidence(db, ACCOUNT, dict(conversation_id=chat, message_id=key), budget)
+            message = read_transaction_evidence(db, ACCOUNT, dict(conversation_id=chat, message_id=key), budget, now=x.now)
             status = {'c2': 'pending', 'c3': 'unsupported', 'c4': 'failed'}.get(key, 'record')
             sources.append((dict(status=status, direction=direction, record_digest=key), message.reference(), message.location))
 
@@ -1019,6 +1020,90 @@ def test_each_cut_equals_the_oracle_including_window_boundaries(env):
     sources, _, state = report_rows(x)
     assert 'a1' not in {row[1] for row in sources}
     assert state['earliest_expiry'] == (sent_at(x, 'a3') + timedelta(days=90)).timestamp()
+
+
+def test_archive_decision_repairs_a_previously_idle_publication(env, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'closed')
+    x = env(messages=(('chat-a', 'recent', 'fan-1', 'echo', 1, 'inbound', False),))
+    archive = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='one-year')
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).sources == 1
+    assert x.maintenance.run(ACCOUNT).outcome == 'idle'
+    archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=366, creator_action_ref='extra-day')
+    from app.analytics.source_tokens import check_published_cut
+    for legacy in (False, True):
+        if legacy:
+            with x.f.stores.projections.database.transaction() as db:
+                db.execute("UPDATE nlp_report_state SET source_cut=json_set(source_cut,'$[0]','legacy')")
+        assert x.maintenance.run(ACCOUNT).outcome in ('applied', 'idle')
+        assert x.maintenance.run(ACCOUNT).outcome == 'idle'
+        state = report_rows(x)[2]
+        with x.repository.database.read() as db:
+            check_published_cut(db, ACCOUNT, state['source_revision'], json.loads(state['source_cut']))
+        assert len(report_rows(x)[0]) == 1
+
+
+def test_gate_rollback_repairs_other_chats_even_with_pending_messages(env, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'open')
+    x = env(messages=())
+    archive = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='year')
+    with x.repository.database.transaction() as db:
+        _insert_message(db, x.now, 0, 'chat-a', 'older', 'fan-1', 'echo', 120, 'inbound', False)
+        advance(db)
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).sources == 1
+    assert x.maintenance.run(ACCOUNT).outcome == 'idle'
+
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'closed')
+    with x.repository.database.transaction() as db:
+        _insert_message(db, x.now, 1, 'chat-b', 'recent', 'fan-2', 'echo', 2, 'inbound', False)
+        advance(db)
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).outcome == 'applied'
+    assert x.maintenance.run(ACCOUNT).outcome == 'idle'
+    assert {row[1] for row in report_rows(x)[0]} == {'recent'}
+
+
+def test_shortening_during_reconstruction_rolls_back_the_previous_policy(env, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+
+    monkeypatch.setenv('OFCA_CREATOR_VAULT_INDEFINITE_GATE', 'open')
+    x = env(messages=())
+    archive = CreatorVaultRetention(x.repository.database, clock=lambda: x.f.clock.now)
+    archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='one-year')
+    with x.repository.database.transaction() as db:
+        _insert_message(db, x.now, 0, 'chat-a', 'soon-gone', 'fan-1', 'echo', 120, 'inbound', False)
+        _insert_message(db, x.now, 1, 'chat-b', 'kept', 'fan-2', 'echo', 8, 'inbound', False)
+        advance(db)
+    drain(x)
+    derive = x.maintenance._derive_rows
+
+    def shorten(*args, **kwargs):
+        sources, findings = derive(*args, **kwargs)
+        assert len(sources) == 2 and all(row[7] == 'record' for row in sources)
+        archive.set_policy(ACCOUNT, 'finite', finite_horizon_days=90, creator_action_ref='shorten')
+        return sources, findings
+
+    with monkeypatch.context() as patch:
+        patch.setattr(x.maintenance, '_derive_rows', shorten)
+        assert x.maintenance.run(ACCOUNT).reason == 'report_state_changed'
+    with x.f.stores.projections.database.read() as db:
+        assert not db.execute('SELECT 1 FROM nlp_report_sources').fetchone()
+    assert x.maintenance.run(ACCOUNT).sources == 1
+    assert [row[1] for row in report_rows(x)[0]] == ['kept']
+    archive.exclude_analysis(ACCOUNT, 'kept')
+    drain(x)
+    assert x.maintenance.run(ACCOUNT).sources == 0
+    assert not report_rows(x)[0]
+    with x.repository.database.read() as db:
+        assert db.execute("SELECT 1 FROM account_messages WHERE message_id='kept' AND is_deleted=0").fetchone()
+        assert not db.execute('SELECT 1 FROM knowledge_results').fetchone()
 
 
 def test_expired_rows_leave_without_a_dirty_entry(env):
@@ -1704,11 +1789,13 @@ IMMUTABLE = {'knowledge_sources', 'knowledge_members', 'knowledge_contributions'
              'knowledge_attempts', 'knowledge_result_profiles', 'knowledge_results', 'knowledge_seals'}
 IDENTITY = {'authoritative_pair', 'knowledge_store_identity', 'sqlite_master', 'sqlite_schema',
             'analytics_change_heads', 'analytics_dirty_scopes', 'analytics_change_limits', 'analytics_change_selection_order'}
-READ_GUARDS = {'knowledge_meter', 'knowledge_retiring', 'canonical_change_epochs'}
+# The archive decision and exclusions are fenced by the independently checked publication cut.
+READ_GUARDS = {'knowledge_meter', 'knowledge_retiring', 'canonical_change_epochs', 'archive_policies',
+               'analysis_exclusions'}
 NO_INPUT = {
     'canonical_change_record', 'canonical_change_unpublished', 'canonical_revision_marks',
     'account_coverage_heads', 'analytics_insert_notes',
-    'analytics_source_tokens', 'archive_membership', 'archive_policies', 'canonical_capacity',
+    'analytics_source_tokens', 'archive_membership', 'canonical_capacity',
     'capture_daily_counters', 'capture_report_receipts', 'command_result_receipts', 'command_results',
     'command_transitions', 'commands', 'committed_snapshots', 'config_documents',
     'config_installations', 'config_required', 'coverage_generations', 'coverage_members',
@@ -2958,18 +3045,18 @@ def test_reconstruction_source_chunks_do_not_eagerly_read_the_snapshot():
     assert len(consumed) == 128
 
 
-def test_report_reconstruction_budget_covers_the_admitted_locator_limit():
+def test_report_reconstruction_budget_covers_each_bounded_batch():
     from app.analytics import nlp_findings_store as limits
-    from app.analytics.nlp_report_maintenance import ReconstructionBudget, reconstruction_record_limit
+    from app.analytics.nlp_report_maintenance import INCREMENTAL_RECORD_LIMIT, ReconstructionBudget, reconstruction_record_limit
 
     assert limits.MAX_COMMITTED_CHILDREN_PER_MESSAGE == 1
     assert reconstruction_record_limit() == 300_000
     budget = ReconstructionBudget(lambda: None)
-    budget.consume(2 * limits.MAX_LOCATORS)
-    budget.consume(limits.MAX_LOCATORS * limits.MAX_COMMITTED_CHILDREN_PER_MESSAGE)
+    budget.consume(2 * INCREMENTAL_RECORD_LIMIT)
+    budget.consume(INCREMENTAL_RECORD_LIMIT * limits.MAX_COMMITTED_CHILDREN_PER_MESSAGE)
     with pytest.raises(QuestionLimitExceeded):
         budget.consume()
-    assert limits.MAX_LOCATORS * v2.MAX_RECORD_BYTES > limits.MAX_RECORD_STORAGE
+    assert INCREMENTAL_RECORD_LIMIT * v2.MAX_RECORD_BYTES > limits.MAX_RECORD_STORAGE
     assert limits.MAX_RECORD_STORAGE // v2.MAX_RECORD_BYTES == 4_096
 
 
@@ -2984,10 +3071,10 @@ def test_report_admission_rejects_an_extra_locator(tmp_path, monkeypatch):
     from app.analytics.database import ProjectionsDatabase
     from app.analytics.nlp_report_maintenance import ReportMaintenanceRefused
 
-    monkeypatch.setattr(storage, 'MAX_LOCATORS', 1)
     ref = account_ref(ACCOUNT)
     first = (ref, 'one', 'chat', 'source', 'version', 'fan', 1.0, 'pending', 'pending',
              0, None, None, 2.0, 'inbound', 'conversation', 1, None, 0, None, None)
+    monkeypatch.setattr(storage, 'MAX_LOCATOR_BYTES', sum(len(key.encode()) for key in first[:4]))
     with ProjectionsDatabase(tmp_path / 'locator.sqlite3').transaction() as db:
         ReportMaintenance._insert(db, [first], [])
         with pytest.raises(ReportMaintenanceRefused, match='report_locator_storage_limit'):
@@ -3081,7 +3168,7 @@ def _scale_seal(repository, template, profile, policy, source, sources, *, menti
                 attempt_fence=fence, job_attempt_id=attempt, scope_sha256=record_digest(spec),
                 member_count=len(sealed), ordered_members_sha256=members_digest(sealed), profile_sha256=profile_digest,
                 authorization_epoch=policy.authorization_epoch.value,
-                source_valid_until=min(message.sent_at.timestamp() for message in messages) + RETENTION_SECONDS)
+                source_valid_until=min(message.sent_at.timestamp() for message in messages) + PARTICIPANT_ANALYTICS_MAX_DAYS * 86400)
             seal = SealDigestInput(job_id=job, contribution_id=spec.contribution_id, installation_id=spec.installation_id,
                 organization_id=spec.organization_id, creator_account_id=spec.creator_account_id,
                 account_ref=account_ref(spec.creator_account_id), spec_sha256=manifest.scope_sha256,
@@ -3153,7 +3240,7 @@ def test_report_upgrade_rebuilds_at_the_locator_ceiling(contribution_data, tmp_p
     profile = mentions_only(joint)
     template = template.model_copy(update={'algorithm_profile_sha256': profile.identity_digest()})
     now = f.clock.now
-    count = storage.MAX_LOCATORS
+    count = 100_000
     records = 40_000
     chats = ('a' * 64, 'b' * 64)
     messages = [f'm{index:076d}' for index in range(count)]
@@ -3189,7 +3276,7 @@ def test_report_upgrade_rebuilds_at_the_locator_ceiling(contribution_data, tmp_p
     path = tmp_path / 'envelope.sqlite3'
     legacy = ProjectionsDatabase(path, migrations_dir=catalog)
     ref, sent, cut = account_ref(ACCOUNT), (now - timedelta(days=1)).timestamp(), now.timestamp()
-    expiry = sent + RETENTION_SECONDS
+    expiry = sent + PARTICIPANT_ANALYTICS_MAX_DAYS * 86400
     with legacy.transaction() as db:
         store = db.execute('SELECT store_id FROM projection_store_identity WHERE singleton=1').fetchone()[0]
         state = dict(account_ref=ref, publication_id=uuid4().hex, publication_revision=1,
@@ -3252,7 +3339,7 @@ def test_oversized_conversation_scope_rebuilds_and_publishes_atomically(env, tmp
     from tests.test_recurring_report_route import PUBLICATION, report_client
 
     x = env(messages=())
-    size = 50_001
+    size = 100_001
     with x.repository.database.transaction() as db:
         for index in range(size):
             _insert_message(db, x.now, 0, 'chat-a', f'm-{index:06d}', 'fan-1', 'echo', 1, 'inbound', False)
@@ -3384,7 +3471,11 @@ def test_many_subjects_per_saved_result_and_ordered_rollup_pages(contribution_da
             with _sample_scale_phase(phase, path):
                 return original(*args)
 
-        monkeypatch.setattr(maintenance, method, measured)
+        def measured_pages(*args, original=original, phase=phase, path=path):
+            with _sample_scale_phase(phase, path):
+                yield from original(*args)
+
+        monkeypatch.setattr(maintenance, method, measured_pages if method == '_rebuild_rows' else measured)
     with closing(f.stores.projections.database.connect()):
         result = maintenance.run(ACCOUNT)
     assert (result.outcome, result.sources, result.findings) == ('applied', records, records * per_result)

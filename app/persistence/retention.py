@@ -20,6 +20,8 @@ WORKING_RAW_MAX_DAYS = 30
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
 MANAGED_RECOVERY_MAX_DAYS = 30
 EXPIRY_GROUP_SIZE = 50
+# Reserve time for change finalization and commit, which run after the group budget.
+SWEEP_TRANSACTION_SECONDS = 0.5
 PolicyType = Literal["disabled", "finite", "export_and_delete", "indefinite_until_delete"]
 ScopeKind = Literal["account", "conversation", "message", "participant"]
 
@@ -36,16 +38,48 @@ class ArchivePolicy:
     finite_horizon_days: int | None
     revision: int
     indefinite_gate_open: bool
+    shared: bool = False
+
+    @property
+    def analysis_days(self) -> int | None:
+        return kept_days(self) if self.shared and self.enabled else PARTICIPANT_ANALYTICS_MAX_DAYS
+
+    @property
+    def source_days(self) -> int | None:
+        """A result requiring the message ends when either purpose ends.
+
+        A confirmed switch back to working storage has a 90-day analysis
+        ceiling but its source expires at 30, even during a partial sweep.
+        """
+        return kept_days(self) if self.shared else self.analysis_days
+
+    @property
+    def preview_days(self) -> int:
+        """Preview samples have a separate, bounded processing interval."""
+        return min(self.source_days or PARTICIPANT_ANALYTICS_MAX_DAYS, PARTICIPANT_ANALYTICS_MAX_DAYS)
+
+    def analysis_cutoff(self, now: datetime) -> datetime | None:
+        """Exclude analysis at or before this send time. None means no time limit."""
+        days = self.source_days
+        return None if days is None else _utc(now) - timedelta(days=days)
+
+    def analysis_due(self, sent_at: datetime) -> datetime | None:
+        days = self.source_days
+        return None if days is None else _utc(sent_at) + timedelta(days=days)
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _iso(value: datetime) -> str:
+def _utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamps must be timezone-aware")
-    return value.astimezone(timezone.utc).isoformat()
+    return value.astimezone(timezone.utc)
+
+
+def _iso(value: datetime) -> str:
+    return _utc(value).isoformat()
 
 
 def _hash(value: Any) -> str:
@@ -74,15 +108,36 @@ def kept_days(policy: ArchivePolicy, working: int = 1, vault: int = 1) -> int | 
     return max(WORKING_RAW_MAX_DAYS * working, (policy.finite_horizon_days or 0) * vault)
 
 
-def account_kept_days(connection: sqlite3.Connection, account: str) -> int | None:
-    """Return the days for the messages of an account, which all have the same purposes."""
+def account_retention(connection: sqlite3.Connection, account: str) -> ArchivePolicy:
+    """Resolve the current period in the same snapshot as the messages it governs."""
     row = connection.execute("SELECT * FROM archive_policies WHERE creator_account_id=?", (account,)).fetchone()
     if row is None:
-        return WORKING_RAW_MAX_DAYS
-    policy = CreatorVaultRetention._policy(row)
+        return ArchivePolicy(account, False, "disabled", None, 0, False)
+    # A closed gate restores the working analysis limit for this account.
+    # Other accounts must still be able to advance and erase results.
+    return CreatorVaultRetention._policy(row)
+
+
+def account_kept_days(connection: sqlite3.Connection, account: str) -> int | None:
+    policy = account_retention(connection, account)
     if policy.policy_type == "indefinite_until_delete" and not production_indefinite_gate_open():
         raise RetentionPolicyError("indefinite archive policy production gate is closed")
     return kept_days(policy)
+
+
+def analysis_allowed_sql(connection: sqlite3.Connection, alias: str = "m") -> str:
+    """Filter analysis-only removals in a query against the canonical messages."""
+    if connection.execute("PRAGMA user_version").fetchone()[0] < 48:
+        return "1"
+    return f"""NOT EXISTS (SELECT 1 FROM analysis_exclusions x
+                 WHERE x.creator_account_id={alias}.creator_account_id AND x.message_id={alias}.message_id)"""
+
+
+def analysis_excluded(connection: sqlite3.Connection, account: str, message_id: str) -> bool:
+    return connection.execute("PRAGMA user_version").fetchone()[0] >= 48 and connection.execute(
+        "SELECT 1 FROM analysis_exclusions WHERE creator_account_id=? AND message_id=?",
+        (account, message_id),
+    ).fetchone() is not None
 
 
 def due_until(days: int | None, now: datetime) -> int:
@@ -91,6 +146,28 @@ def due_until(days: int | None, now: datetime) -> int:
         return -(2**63)
     # With no valid purpose even a future-dated message must be removed.
     return retention_utc_us(_iso(now)) - days * 86_400_000_000 if days else 2**63 - 1
+
+
+def oldest_eligible_at(connection: sqlite3.Connection, account: str, policy: ArchivePolicy,
+                       now: datetime, *, analysis: bool = False) -> datetime | None:
+    """Seek the first live message in each indexed purpose range."""
+    allowed = analysis_allowed_sql(connection) if analysis else "1"
+    first = []
+    for working, vault in ((0, 1), (1, 0), (1, 1)):
+        cutoff = due_until(kept_days(policy, working, vault), now)
+        if analysis:
+            cutoff = max(cutoff, due_until(policy.analysis_days, now))
+        row = connection.execute(
+            f"""SELECT a.source_event_at FROM archive_membership a
+                CROSS JOIN account_messages m USING (creator_account_id,message_id)
+                WHERE a.creator_account_id=? AND a.working_purpose=? AND a.vault_purpose=?
+                  AND retention_utc_us(a.source_event_at)>? AND m.is_deleted=0 AND {allowed}
+                ORDER BY retention_utc_us(a.source_event_at),a.message_id LIMIT 1""",
+            (account, working, vault, cutoff),
+        ).fetchone()
+        if row:
+            first.append(datetime.fromisoformat(row[0]).astimezone(timezone.utc))
+    return min(first, default=None)
 
 
 def storage_heads(database, account, *, creator=True, connection=None):
@@ -107,6 +184,7 @@ def storage_heads(database, account, *, creator=True, connection=None):
     vault = None
     if creator:
         vault = cut("SELECT * FROM archive_policies WHERE creator_account_id=?",
+            "SELECT sent_at FROM account_messages WHERE creator_account_id=? AND is_deleted=0 ORDER BY sent_at LIMIT 1",
             "SELECT target_revision,completed_revision FROM derived_deletion_work WHERE creator_account_id=?",
             """SELECT o.operation_id,o.status,o.deletion_revision,
                    (SELECT completed_at FROM projection_work WHERE creator_account_id=o.creator_account_id
@@ -142,7 +220,11 @@ class CreatorVaultRetention:
                 (creator_account_id,),
             ).fetchone()
             assert row is not None
-            return self._policy(row)
+            return self._policy(row, gate_open=self._indefinite_gate())
+
+    def oldest_message_at(self, account: str) -> datetime | None:
+        with self.database.read_snapshot() as db:
+            return oldest_eligible_at(db, account, account_retention(db, account), self.now())
 
     def set_policy(
         self,
@@ -151,7 +233,10 @@ class CreatorVaultRetention:
         *,
         finite_horizon_days: int | None = None,
         creator_action_ref: str,
-    ) -> ArchivePolicy:
+        expected_revision: int | None = None,
+        sweep_seconds: float = math.inf,
+    ) -> ArchivePolicy | None:
+        """Return None if the writer needs another turn to finish the previous period's cleanup."""
         if not creator_action_ref.strip():
             raise RetentionPolicyError("creator action reference is required")
         if policy_type == "finite":
@@ -162,21 +247,40 @@ class CreatorVaultRetention:
         gate_open = self._indefinite_gate()
         if policy_type == "indefinite_until_delete" and not gate_open:
             raise RetentionPolicyError("indefinite archive policy production gate is closed")
-        current = self._clock()
-        now = _iso(current)
-        with self.database.deletion_transaction(creator_account_id) as connection:
-            self._ensure_policy(connection, creator_account_id, now)
-            revision = int(connection.execute(
-                "SELECT policy_revision FROM archive_policies WHERE creator_account_id=?",
-                (creator_account_id,),
-            ).fetchone()[0]) + 1
+        account = creator_account_id
+        with self.database.deletion_transaction(account) as connection:
+            current = self.now()
+            now = _iso(current)
+            self._ensure_policy(connection, account, now)
+            row = connection.execute(
+                "SELECT * FROM archive_policies WHERE creator_account_id=?", (account,)
+            ).fetchone()
+            old = self._policy(row, gate_open=gate_open)
+            if expected_revision is not None and old.revision != expected_revision:
+                raise RetentionPolicyError("archive_policy_changed")
             enabled = policy_type != "disabled"
+            supports_shared = gate_open and "shared_archive" in row.keys()
+            new = ArchivePolicy(account, enabled, policy_type, finite_horizon_days,
+                                old.revision + 1, policy_type == "indefinite_until_delete",
+                                supports_shared and policy_type != "export_and_delete")
+            # Retire expired sources under the old decision. The final check and
+            # change share the write lock, including against a concurrent import.
+            if supports_shared:
+                if due_until(kept_days(new), current) < due_until(kept_days(old), current):
+                    due = self._due_messages(connection, account, old, current)
+                    with canonical_validation_cache(connection):
+                        _, finished = self._expire_messages(connection, account, due, now, monotonic() + sweep_seconds)
+                    if not finished:
+                        return None
+                if due_until(new.source_days, current) < due_until(old.source_days, current):
+                    from app.persistence.contributions import retire_expired
+                    retire_expired(connection, current, account)
             if connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
-                # A longer horizon would show again what a sweep removed and the inbox still holds.
+                # An earlier sweep may still be waiting for inbox replay.
                 connection.execute(
                     f"""UPDATE projection_work SET erase=1
                         WHERE creator_account_id=? AND completed_at IS NULL AND {EXPIRY_WORK}""",
-                    (creator_account_id,),
+                    (account,),
                 )
             connection.execute(
                 """UPDATE archive_policies
@@ -184,41 +288,64 @@ class CreatorVaultRetention:
                        creator_action_ref=?,policy_revision=?,indefinite_gate_state=?,updated_at=?
                    WHERE creator_account_id=?""",
                 (int(enabled), policy_type, finite_horizon_days, now if enabled else None,
-                 creator_action_ref, revision,
-                 "open" if policy_type == "indefinite_until_delete" else "closed",
-                 now, creator_account_id),
+                 creator_action_ref, new.revision, "open" if new.indefinite_gate_open else "closed",
+                 now, account),
             )
-            if enabled:
-                connection.execute(
-                    """INSERT INTO archive_membership(
-                           creator_account_id,message_id,source_event_at,working_purpose,
-                           vault_purpose,vault_policy_revision,updated_at)
-                       SELECT creator_account_id,message_id,sent_at,1,1,?,?
-                       FROM account_messages WHERE creator_account_id=?
-                       ON CONFLICT(creator_account_id,message_id) DO UPDATE SET
-                           vault_purpose=1,vault_policy_revision=excluded.vault_policy_revision,
-                           updated_at=excluded.updated_at""",
-                    (revision, now, creator_account_id),
-                )
-            else:
-                connection.execute(
-                    """UPDATE archive_membership SET vault_purpose=0,
-                       vault_policy_revision=NULL,updated_at=? WHERE creator_account_id=?""",
-                    (now, creator_account_id),
-                )
-            if policy_type == "finite":
-                self._enforce_in_transaction(connection, creator_account_id, current)
-            row = connection.execute(
-                "SELECT * FROM archive_policies WHERE creator_account_id=?",
-                (creator_account_id,),
-            ).fetchone()
-            assert row is not None
-            return self._policy(row)
+            if "shared_archive" in row.keys():
+                connection.execute("UPDATE archive_policies SET shared_archive=? WHERE creator_account_id=?",
+                                   (int(new.shared), account))
+            if enabled != old.enabled:
+                self._update_membership(connection, account, enabled, new.revision, now)
+            if supports_shared:
+                self._invalidate_analysis(connection, account, now)
+            if policy_type == "finite" or supports_shared:
+                self._enforce_in_transaction(connection, account, current, sweep_seconds if supports_shared else math.inf)
+            return new
 
-    def unlink(self, creator_account_id: str, *, preserve_archive: bool):
-        if preserve_archive:
-            return self.policy(creator_account_id)
-        return self.delete_all(creator_account_id, provenance="unlink_delete")
+    @staticmethod
+    def _update_membership(connection, account, enabled, revision, now):
+        connection.execute(
+            """UPDATE archive_membership SET vault_purpose=?,vault_policy_revision=?,updated_at=?
+               WHERE creator_account_id=?""", (int(enabled), revision if enabled else None, now, account),
+        )
+
+    @staticmethod
+    def _invalidate_analysis(connection, account, now, message_id=None):
+        """Publish the new decision to the same consumers as a change of source."""
+        if message_id is None:
+            connection.execute("INSERT INTO canonical_change_requests VALUES (?,'account','')", (account,))
+        connection.execute("INSERT INTO analytics_change_source_requests VALUES (?,?,?,1,1)",
+                           (account, "account" if message_id is None else "message", message_id or "*"))
+        connection.execute("UPDATE account_heads SET canonical_revision=canonical_revision+1,updated_at=? "
+                           "WHERE creator_account_id=?", (now, account))
+        # Use the existing removal notification to invalidate open results
+        # even when an exclusion leaves the original message in the inbox.
+        connection.execute(
+            """INSERT INTO projection_work(creator_account_id,canonical_revision,work_kind,created_at,erase)
+               SELECT creator_account_id,canonical_revision,'entity',?,1 FROM account_heads
+               WHERE creator_account_id=?""", (now, account),
+        )
+
+    def exclude_analysis(self, account: str, message_id: str) -> None:
+        """Remove results for one message without deleting the original or changing its archive choice."""
+        from app.persistence.contributions import retire_scope
+
+        with self.database.deletion_transaction(account) as connection:
+            now = _iso(self.now())
+            self._ensure_policy(connection, account, now)
+            if not connection.execute(
+                "INSERT OR IGNORE INTO analysis_exclusions VALUES (?,?)", (account, message_id)
+            ).rowcount:
+                return
+            retire_scope(connection, account, "message", message_id)
+            connection.execute("UPDATE archive_policies SET policy_revision=policy_revision+1 "
+                               "WHERE creator_account_id=?", (account,))
+            self._invalidate_analysis(connection, account, now, message_id)
+
+    def unlink(self, creator_account_id: str, *, provenance: str = "unlink_delete",
+               expected_revision: int | None = None) -> int:
+        return self._delete_scope(creator_account_id, "account", "*", provenance, unlink=True,
+                                  expected_revision=expected_revision)
 
     def delete_message(self, creator_account_id: str, message_id: str, *, provenance: str = "creator_delete") -> int:
         return self._delete_scope(creator_account_id, "message", message_id, provenance)
@@ -257,16 +384,16 @@ class CreatorVaultRetention:
     ) -> tuple[list[str], bool]:
         deadline = monotonic() + seconds
         from app.persistence.contributions import retire_expired
-        retire_expired(connection, current, creator_account_id)
+        retire_expired(connection, current, creator_account_id, source_sweep=True)
         self._ensure_policy(connection, creator_account_id, _iso(current))
         row = connection.execute(
             "SELECT * FROM archive_policies WHERE creator_account_id=?",
             (creator_account_id,),
         ).fetchone()
         assert row is not None
-        policy = self._policy(row)
-        if policy.policy_type == "indefinite_until_delete" and not self._indefinite_gate():
-            raise RetentionPolicyError("indefinite archive policy production gate is closed")
+        # Gate rollback restricts reads and analysis. Maintenance must still
+        # run for every account without changing an existing message choice.
+        policy = self._policy(row, gate_open=self._indefinite_gate())
         due = self._due_messages(connection, creator_account_id, policy, current)
         cutoff = _iso(current - timedelta(days=MANAGED_RECOVERY_MAX_DAYS))
         with canonical_validation_cache(connection):
@@ -373,14 +500,12 @@ class CreatorVaultRetention:
 
         if not action_ref.strip():
             raise RetentionPolicyError("creator import action reference is required")
-        now = _iso(self._clock())
         with self.database.transaction() as connection:
+            current = self.now()
+            now = _iso(current)
             self._ensure_policy(connection, creator_account_id, now)
-            enabled = connection.execute(
-                "SELECT vault_enabled FROM archive_policies WHERE creator_account_id=?",
-                (creator_account_id,),
-            ).fetchone()
-            if enabled is None or not bool(enabled[0]):
+            policy = account_retention(connection, creator_account_id)
+            if not policy.enabled:
                 raise RetentionPolicyError("creator import requires an enabled archive policy")
             chat_id = str(conversation["chat_id"])
             # Import is another delivery of the original message. Its timestamp
@@ -388,6 +513,9 @@ class CreatorVaultRetention:
             if was_deleted(connection, creator_account_id, chat_id, message=message["message_id"],
                            participant=message["sender_platform_user_id"], at=message["sent_at"], imported_at=now):
                 raise RetentionPolicyError("message was deleted")
+            days = account_kept_days(connection, creator_account_id)
+            if policy.shared and retention_utc_us(message["sent_at"]) <= due_until(days, current):
+                raise RetentionPolicyError("message is outside the archive period")
             chat = {
                 "chat_id": chat_id,
                 "record_kind": conversation.get("record_kind", "full"),
@@ -438,7 +566,8 @@ class CreatorVaultRetention:
                    ORDER BY deletion_revision,scope_kind,scope_key""", (creator_account_id,))]
 
     def _delete_scope(self, creator_account_id: str, scope_kind: ScopeKind,
-                      scope_key: str, provenance: str) -> int:
+                      scope_key: str, provenance: str, *, unlink: bool = False,
+                      expected_revision: int | None = None) -> int:
         if not provenance.strip():
             raise RetentionPolicyError("deletion provenance is required")
         now = self._clock()
@@ -446,6 +575,18 @@ class CreatorVaultRetention:
             from app.core.lifecycle_receipts import begin_canonical, end_canonical, enabled
             begin_canonical(connection, creator_account_id, "creator_vault", f"{scope_kind}:{scope_key}")
             self._ensure_policy(connection, creator_account_id, _iso(now))
+            if unlink:
+                policy = connection.execute(
+                    "SELECT * FROM archive_policies WHERE creator_account_id=?", (creator_account_id,),
+                ).fetchone()
+                if expected_revision is not None and policy["policy_revision"] != expected_revision:
+                    raise RetentionPolicyError("archive_policy_changed")
+                connection.execute(
+                    """UPDATE archive_policies SET vault_enabled=0,policy_type='disabled',finite_horizon_days=NULL,
+                       activated_at=NULL,creator_action_ref=?,policy_revision=policy_revision+1,
+                       indefinite_gate_state='closed',shared_archive=0,updated_at=?
+                       WHERE creator_account_id=?""", (provenance, _iso(now), creator_account_id),
+                )
             revision = self._record_barrier(connection, creator_account_id, scope_kind,
                                             scope_key, provenance, now)
             self._purge_scope(connection, creator_account_id, scope_kind, scope_key)
@@ -694,7 +835,7 @@ class CreatorVaultRetention:
             )
 
     @staticmethod
-    def _policy(row: sqlite3.Row) -> ArchivePolicy:
+    def _policy(row: sqlite3.Row, *, gate_open: bool | None = None) -> ArchivePolicy:
         return ArchivePolicy(
             creator_account_id=str(row["creator_account_id"]),
             enabled=bool(row["vault_enabled"]),
@@ -703,4 +844,6 @@ class CreatorVaultRetention:
                                  else int(row["finite_horizon_days"])),
             revision=int(row["policy_revision"]),
             indefinite_gate_open=row["indefinite_gate_state"] == "open",
+            shared=("shared_archive" in row.keys() and bool(row["shared_archive"])
+                    and (production_indefinite_gate_open() if gate_open is None else gate_open)),
         )

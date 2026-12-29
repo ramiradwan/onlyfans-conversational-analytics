@@ -361,7 +361,7 @@ class TextAnalysisPreviewService:
         # live inbox context only and never become preview references.
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.evidence_context import neighbors, verify_neighbors
-        from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
+        from app.persistence.retention import account_retention
 
         request = EvidenceContextRequest(request_version="analytics-findings-request.v1",
                                          reference=reference, include_reply=True)
@@ -369,7 +369,7 @@ class TextAnalysisPreviewService:
             page = neighbors(db, self.source, source.account_id, source.location, request,
                              self.authentication._clock(), budget)
             # Even an unshown member can end the preview before the visible messages expire.
-            until = oldest + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
+            until = oldest + timedelta(days=account_retention(db, source.account_id).preview_days)
             result = verify_neighbors(db, source.account_id, request, page, self.authentication._clock(), budget, until)
         except EvidenceUnavailable:
             raise ValueError('preview_evidence_unavailable') from None

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import time
 
+from app.analytics.historical_derivation import historical_retention_cutoff
 from tools import analytics_qualification as q
 
 
@@ -54,7 +55,7 @@ def expected_digests(source, account, clock):
     from tests.message_analysis_fixture import _with_failed, expected_rows, expected_summary
     model = source.account_read_model(account)
     content = model_content_identity(model).content_digest
-    export = export_account(account, model, cutoff=clock - timedelta(days=90))
+    export = export_account(account, model, cutoff=historical_retention_cutoff(clock))
     expected = _with_failed(export.projection, [])
     return _digests(expected_rows(expected), expected_summary(expected, [], None, None),
                     expected.conversation_metrics, content)

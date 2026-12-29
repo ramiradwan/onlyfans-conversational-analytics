@@ -15,10 +15,7 @@ from app.analytics.errors import (
     InvalidAnalyticsRequest,
     ProjectionUnavailable,
 )
-from app.analytics.historical_derivation import (
-    PARTICIPANT_ANALYTICS_MAX_DAYS,
-    historical_retention_cutoff,
-)
+from app.analytics.historical_derivation import source_time_is_authorized
 from app.analytics.opaque_refs import account_ref
 from app.analytics.query_contracts import (
     ACTIVITY_WEEK,
@@ -170,9 +167,16 @@ class AnalyticsQuestionService:
                 # Unchanged messages can gain or lose proof at this cutoff.
                 # A later confirmation beyond it still gives the same answer.
                 through = session.reading.confirmed_through
-                retention_cutoff = max(historical_retention_cutoff(acquired), session.expired_at)
+                retention = session.retention
+                retention_cutoff = retention.analysis_cutoff(acquired)
+                if session.expired_at is not None:
+                    retention_cutoff = max(retention_cutoff or session.expired_at, session.expired_at)
+                clipped = retention_cutoff is not None and plan.start <= retention_cutoff
+                if snapshot.source_message_count != 0 and (
+                        (snapshot.retention_due_at is None) != (retention.analysis_days is None)):
+                    raise QuestionResultInvalid()
                 snapshot_digest = digest({
-                    "clipped": plan.start <= retention_cutoff,
+                    "clipped": clipped,
                     "snapshot": snapshot.model_dump(mode="json"),
                     "complete": session.reading.complete,
                     "confirmed": through is not None and utc_instant(through) >= cutoff,
@@ -188,7 +192,7 @@ class AnalyticsQuestionService:
                     account_ref=account,
                     cutoff=cutoff,
                     retention_cutoff_exclusive=retention_cutoff,
-                    selection_clipped_by_retention=plan.start <= retention_cutoff,
+                    selection_clipped_by_retention=clipped,
                     definition_digest=registration.definition_digest,
                     snapshot=snapshot,
                 )
@@ -197,7 +201,7 @@ class AnalyticsQuestionService:
                     registration.handler(session, resolved, after, budget)
                 )
                 budget.check()
-                last = self._check_page(page, resolved, after, budget)
+                last = self._check_page(page, resolved, after, budget, retention)
                 checked_at = checked_time()
                 self._check_snapshot(snapshot, account, checked_at)
                 budget.check()
@@ -249,11 +253,13 @@ class AnalyticsQuestionService:
         question: ResolvedQuestion,
         after: PagePosition | None,
         budget: QuestionBudget,
+        retention,
     ) -> PagePosition | None:
         plan, snapshot = question.plan, question.snapshot
         if (
             len(page.rows) > plan.page_size
-            or page.evaluated_conversation_count > budget.records_examined
+            or (page.evaluated_conversation_count > budget.records_examined if budget.aggregate_count is None
+                else page.evaluated_conversation_count != budget.aggregate_count)
         ):
             raise QuestionResultInvalid()
         if snapshot.source_message_count == 0:
@@ -265,10 +271,8 @@ class AnalyticsQuestionService:
                 raise QuestionResultInvalid()
         if page.coverage.evaluated_start is not None:
             if (
-                not question.retention_cutoff_exclusive
-                < page.coverage.evaluated_start
-                <= page.coverage.evaluated_end
-                <= question.cutoff
+                not source_time_is_authorized(page.coverage.evaluated_start, cutoff=question.retention_cutoff_exclusive)
+                or not page.coverage.evaluated_start <= page.coverage.evaluated_end <= question.cutoff
             ):
                 raise QuestionResultInvalid()
         total = page.total_matching_conversations
@@ -313,25 +317,20 @@ class AnalyticsQuestionService:
             if isinstance(row, ActivityQuestionRow):
                 split = plan.end - ACTIVITY_WEEK
                 activity_messages += row.earlier_messages + row.recent_messages
-                if (activity_messages > snapshot.source_message_count or question.selection_clipped_by_retention
+                if ((snapshot.source_message_count is not None and activity_messages > snapshot.source_message_count)
+                        or question.selection_clipped_by_retention
                         or any(e.sent_at < plan.start for e in row.evidence)
                         or sum(e.sent_at < split for e in row.evidence) != 1):
                     raise QuestionResultInvalid()
             for evidence in row.evidence:
                 budget.check()
-                if (
-                    snapshot.retention_due_at is None
-                    or snapshot.retention_due_at
-                    > evidence.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
-                ):
+                due = retention.analysis_due(evidence.sent_at)
+                if due is not None and (snapshot.retention_due_at is None or snapshot.retention_due_at > due):
                     raise QuestionResultInvalid()
                 if evidence.source_revision != snapshot.source_revision:
                     raise QuestionResultInvalid()
-                if (
-                    not question.retention_cutoff_exclusive
-                    < evidence.sent_at
-                    <= question.cutoff
-                ):
+                if (evidence.sent_at > question.cutoff
+                        or not source_time_is_authorized(evidence.sent_at, cutoff=question.retention_cutoff_exclusive)):
                     raise QuestionResultInvalid()
                 if (
                     plan.question == "pricing_discussions.v1"

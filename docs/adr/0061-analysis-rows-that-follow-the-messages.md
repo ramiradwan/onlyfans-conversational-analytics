@@ -8,6 +8,7 @@
 - Amended: 2026-12-28 (read bounded questions from the rows).
 - Amended: 2026-12-28 (use revision marks to retire old message locations).
 - Amended: 2026-12-28 (retire analytics generations).
+- Amended: 2026-12-29 (apply the account archive to source-linked analysis).
 - Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), analytics reads and storage
 
 ## Decision
@@ -24,7 +25,7 @@ A row is found by the row number of its message. SQLite can give the number of a
 
 The Summary and questions open one snapshot of each file and compare positions. A reader refuses stale, expired or unverified rows. It never combines two analyzer versions. Only the message analysis package reads these tables, including during backup and restore.
 
-A row leaves with its message, and at the latest 90 days after the message was sent. The entry of a message without a row leaves in the same way. A deletion is acknowledged only when the rows have reached its revision.
+A score and the entry for a message without a score leave with their source or after the 90-day processing window, whichever comes first. A deletion is acknowledged only when the rows have reached its revision.
 
 How long a message is kept is decided in the messages file alone. A message that is due keeps its row until the removal has reached it. After a start the follower only removes rows until the first complete removal of expired messages, so it never analyzes a message that fell due while the app was closed. A pending deletion doesn't wait for that.
 
@@ -84,6 +85,14 @@ A publication used to remove old message locations. An account using rows has no
 When a writer commits changes, it retires locations older than the oldest retained mark in that account. The work is bounded by the number of stamps the transaction publishes, with a minimum budget of 64 so small writes can clear a backlog. A large import can take several commits to clear. The same transaction keeps the latest change to each conversation, including one that has lost its last message. Readers of conversation changes still see the same set. A write in progress keeps its location until it receives its final revision.
 
 The last applied revision can lie between marks when a writer skips revision numbers. The follower checks whether history covers that revision. If it does not, row numbers and stream positions alone cannot prove that the messages have the same content. The follower retires the old rows and missing entries in bounded groups, keeping reads closed through restarts and further file changes. Registration then starts the account at the current mark. The Summary marker also includes that mark so a different history at the same revision and message count triggers a new read.
+
+### 2026-12-29 One archive for messages and analysis
+
+The canonical account policy in `app/persistence/retention.py` decides source eligibility. With the archive off, messages have a 30-day working period and analysis has a 90-day ceiling. A missing source can end a result earlier. Existing message archives keep their chosen period and the same analysis ceiling. The release gate stays closed by default. Opening it makes a shared choice available. Installing an update or opening the gate alone never enrolls an account.
+
+A confirmed shared choice applies to both the source and its eligible analysis. A year is 365 elapsed days. A finite period excludes the exact boundary, measured from the UTC send instant. No time limit means no scheduled expiry. Readers must still enforce deletions, analysis exclusions and the current policy before serving a result. A longer choice cannot revive expired data.
+
+Keep the links needed to find a subject and its sources. Working scores, preview inputs and temporary results can end sooner. A question can read retained evidence beyond the score window. This avoids keeping a score for every old message or running the full analyzer at question time. The policy revision participates in read validity. It does not identify a different analyzer.
 
 ## Related
 

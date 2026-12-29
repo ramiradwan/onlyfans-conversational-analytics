@@ -23,6 +23,7 @@ from app.analytics.message_analysis.rows import (
 )
 from app.analytics.opaque_refs import account_ref, conversation_ref
 from app.persistence.database import LocalSQLite
+from app.persistence.retention import account_retention, analysis_allowed_sql
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,12 @@ class MessageAnalysisWorker:
 
     def _write(self, group: Group) -> None:
         work, count = group.work, 0
+        # Analysis ran outside the write transaction. Drop a result prepared under
+        # a superseded period or before an exclusion, even if no follower has caught up.
+        if work.head is not None and any(result is not None for _, result in group.outcomes):
+            with self._messages.read_snapshot() as source:
+                if account_retention(source, work.head.account) != work.head.policy:
+                    return
         with self._rows.transaction() as db:
             position = db.execute("SELECT * FROM message_analysis_accounts WHERE account_no=?", (work.account_no,)).fetchone()
             if position is None or tuple(position) != tuple(work.position):
@@ -142,9 +149,7 @@ class MessageAnalysisWorker:
         outcomes: dict[int, Outcome] = dict.fromkeys(places)
         account, cut = work.head.account, work.cut
         errors: list[str] = []
-        for place, message in read_messages(source, account, outcomes).items():
-            if message["at"] <= cut:
-                continue
+        for place, message in read_messages(source, account, outcomes, cut).items():
             failed = False
             if self._may_analyze(work):
                 try:
@@ -238,12 +243,13 @@ class MessageAnalysisWorker:
     def _compare_chat(self, source, db, work: Work, chat: str) -> tuple[list, bool]:
         """What differs between a chat's rows and its messages, and whether that is all."""
         reference = digest(conversation_ref(work.head.account, chat))
-        present = {place: Identity(*identity) for place, kind, *identity in source.execute("""
+        present = {place: Identity(*identity) for place, kind, *identity in source.execute(f"""
             SELECT m.rowid,m.event_kind_json,retention_utc_us(m.sent_at),
                    m.winning_stream_epoch,m.winning_source_seq,m.message_id,m.direction='inbound'
             FROM account_messages m JOIN account_chats c USING (creator_account_id,chat_id)
-            WHERE m.creator_account_id=? AND m.chat_id=? AND m.is_deleted=0 AND c.is_deleted=0""",
-            (work.head.account, chat)) if counts(kind, chat)}
+            WHERE m.creator_account_id=? AND m.chat_id=? AND m.is_deleted=0 AND c.is_deleted=0
+                AND retention_utc_us(m.sent_at)>? AND {analysis_allowed_sql(source)}""",
+            (work.head.account, chat, work.cut)) if counts(kind, chat)}
         if not present:
             # Only the row numbers matter. Take the last messages first so none has a successor to update.
             places = places_of(db, """SELECT place FROM (
@@ -260,7 +266,7 @@ class MessageAnalysisWorker:
         missing = {place: Missing(reference, *rest) for place, *rest in db.execute(
             "SELECT place,at,failed FROM message_analysis_missing WHERE account_no=? AND conversation_ref=?", (work.account_no, reference))}
         outcomes = [(place, None) for place in (*stored, *missing) if place not in present]
-        waiting = {place: Missing(reference, message.at, False) for place, message in present.items() if message.at > work.cut}
+        waiting = {place: Missing(reference, message.at, False) for place, message in present.items()}
         # A failed message may have changed, so it is analyzed again.
         outcomes += [(place, message) for place, message in waiting.items()
                      if missing.get(place) != message and not present[place].same(stored.get(place))]

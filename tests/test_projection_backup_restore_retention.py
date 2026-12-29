@@ -107,8 +107,8 @@ def test_standalone_restore_retires_exempt_generations_and_verifies_staged_store
     db = backup._destination_database('projections', target).open_detached(target, read_only=True)
     try:
         assert db.execute("SELECT name FROM sqlite_schema WHERE name='projection_generations'").fetchone() is None
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 54
-        assert checks == [41, 41, 54]
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 55
+        assert checks == [41, 41, 55]
     finally:
         db.close()
 
@@ -219,7 +219,7 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
     assert restore_backup(analytics_backup, target, expected_store="projections") == manifest
     database = ProjectionsDatabase(target)
     with database.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 54
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 55
         assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='projection_generations'").fetchone()
         assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='graph_owned_nodes'").fetchone()
         assert not db.execute("SELECT 1 FROM message_analysis_missing").fetchone()
@@ -232,4 +232,8 @@ def test_populated_prior_backup_verifies_restores_and_migrates(tmp_path: Path, s
             assert tuple(finding) == (account, TARGET_MESSAGE, 0, 1, "concept.example", "concept_mentions",
                                       "example", None, subject_id, NOW.timestamp(), "speaker", 1)
             assert tuple(db.execute("SELECT key,mentions,senders,messages,occurrences FROM nlp_subjects").fetchone()) == ("example", 1, 1, 1, 1)
+        totals["queue_locator_bytes"] = 0
+        totals["report_locator_bytes"] = (
+            len((account + "source" + "chat" + TARGET_MESSAGE).encode("utf-8")) if schema_version >= 39 else 0
+        )
         assert database.scan_capacity(db) == totals

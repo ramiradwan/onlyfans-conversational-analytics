@@ -13,7 +13,7 @@ from dotenv import dotenv_values
 
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import checked_store_id
-from app.analytics.message_analysis.position import RESULT_RETENTION, at_head, continues, read_heads, read_position
+from app.analytics.message_analysis.position import at_head, continues, read_heads, read_position
 from app.analytics.message_analysis.read import MessageAnalysisUnavailable, read_message_analysis
 from app.analytics.message_analysis.rows import MessageAnalyzer
 from app.analytics.query_contracts import QuestionSnapshot, utc_instant
@@ -236,7 +236,7 @@ def verify_package(inputs: dict, snapshot: dict, output_path: Path, previous_sna
         cut = publication_cut(messages, _ACCOUNT)
         try:
             with read_message_analysis(_pinned(db), _pinned(messages), _ACCOUNT, MessageAnalyzer(),
-                                       expired_at=now - RESULT_RETENTION, admitted=lambda _: False) as state:
+                                       now=now, admitted=lambda _: False) as state:
                 if (token is None or token.revision != state.source_revision or cut is None
                         or state.heads["counting"] is not None):
                     raise ValueError("oracle_source_not_current")

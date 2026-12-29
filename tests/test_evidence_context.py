@@ -129,7 +129,7 @@ def test_saved_quote_and_context_use_live_notices_without_changing_the_reference
     quote = context.anchor
     assert quote.reference == ref and quote.text == TEXT and quote.browser_span == SourceSpan(start=1, end=3)
     assert quote.model_dump()['stored_version_kept'] is True
-    assert source.read_evidence_message(ACCOUNT, LOCATION, budget, incoming_participant=True).stored_version_kept
+    assert source.read_evidence_message(ACCOUNT, LOCATION, budget, now=NOW, incoming_participant=True).stored_version_kept
 
 
 def test_context_links_only_an_independently_stored_original_and_reuses_visible_rows(stored):

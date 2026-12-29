@@ -14,8 +14,9 @@ from app.analytics.exchange_codec import (
 )
 from app.analytics.exchange_contracts import ExchangeSnapshot, PublishedExchange
 from app.analytics.graph_export import export_account
-from app.analytics.historical_derivation import historical_retention_cutoff
+from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
 from app.analytics.opaque_refs import account_ref
+from app.persistence.retention import ArchivePolicy
 from app.analytics.query_canonical import Reading
 from app.analytics.query_contracts import QuestionSnapshot
 from app.analytics.query_facts import QuestionConversation, QuestionMessage
@@ -31,7 +32,7 @@ def bundle_from_artifact(source, artifact):
         projection_generation=projection.projection_generation, generation_id="exchange-" + projection.projection_digest[7:],
         canonical_content_digest=projection.canonical_content_digest, projection_digest=projection.projection_digest,
         derived_at=source.now, source_message_count=len(facts.observations),
-        retention_due_at=min((m.evidence.sent_at + timedelta(days=90) for m in facts.observations), default=None))
+        retention_due_at=min((m.evidence.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) for m in facts.observations), default=None))
     artifact = artifact.model_copy(update={"nodes": sorted(artifact.nodes, key=lambda n: n.node_id),
                                            "edges": sorted(artifact.edges, key=lambda e: e.edge_id)})
     return seal_exchange(artifact=artifact, snapshot=snapshot, facts=facts,
@@ -133,6 +134,7 @@ class ExchangeFactsSession:
     def __init__(self, bundle, current):
         self.bundle, self.current = bundle, current
         snapshot = bundle.snapshot
+        self.retention = ArchivePolicy(snapshot.account_ref, False, "disabled", None, 0, False)
         self.expired_at = historical_retention_cutoff(snapshot.derived_at)
         self.snapshot = QuestionSnapshot(account_ref=snapshot.account_ref, source_revision=snapshot.source_revision,
             source_message_count=snapshot.source_message_count, retention_due_at=snapshot.retention_due_at,

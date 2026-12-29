@@ -219,7 +219,7 @@ class World:
 
     @contextmanager
     def read(self, account: Account):
-        with read_message_analysis(self.rows, self.messages, account.name, self.analyzer, expired_at=self.now - RESULT_RETENTION,
+        with read_message_analysis(self.rows, self.messages, account.name, self.analyzer, now=self.now,
                                    admitted=lambda name: self.admitted) as values:
             yield values
 

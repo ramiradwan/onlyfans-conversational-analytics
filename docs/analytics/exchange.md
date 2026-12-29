@@ -22,7 +22,7 @@ An imported document is a derived result. It cannot establish its own source aut
 
 The exported snapshot keeps its original wire fields. Each target assigns its own receipt. Repeating the same import returns that receipt. The reader rejects different content under an existing identity. For a question, the reader uses the exchange content digest as the source snapshot digest. It checks the source binding and local database again before returning the answer.
 
-Source changes, deletion, or reaching the earliest observation's 90-day retention boundary invalidate the result. Validation uses the current independent source witness, including the question facts digest. A transported projection or ready marker cannot make stale evidence current.
+Source changes, deletion or expiry under the current account policy invalidate the result. Unrestricted duration removes only the time boundary. Validation uses the current independent source witness, including the question facts digest. A transported projection or ready marker cannot make stale evidence current.
 
 ## Internal interfaces
 

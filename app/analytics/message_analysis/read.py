@@ -13,19 +13,19 @@ from statistics import median
 from typing import Any, Iterator
 
 from app.analytics.errors import AnalyticsError, CanonicalAccountNotFound, ProjectionUnavailable
-from app.analytics.message_analysis.position import RESULT_RETENTION, at_head, continues, read_heads, read_position
+from app.analytics.message_analysis.position import at_head, continues, read_heads, read_position, score_cutoff
 from app.analytics.message_analysis.rows import (
     DAY_US, ENTITY, MILLION, SENTIMENTS, STATE, TOPIC, MessageAnalyzer, digest, microseconds, moment, reference,
 )
 from app.analytics.metrics import conversation_totals, creator_metrics, sample_coverage
 from app.analytics.opaque_refs import account_ref
-from app.analytics.query_execution import QuestionLimitExceeded
 from app.analytics.query_sql import source_snapshot
 from app.analytics.summary_buckets import ConversationTotals, Responses, WindowTotals, rounded
 from app.models.analytics import (
     AnalyticsWindow, AnalyzerProvenance, ConversationMetrics, CreatorMetrics, GraphProjectionSummary, WindowScope,
 )
 from app.persistence.database import LocalSQLite
+from app.persistence.retention import oldest_eligible_at
 
 # Later than any message.
 NEVER = 1 << 62
@@ -60,10 +60,10 @@ class MessageAnalysisUnavailable(RuntimeError):
 
 @contextmanager
 def read_message_analysis(rows: LocalSQLite, messages: LocalSQLite, account: str, analyzer: MessageAnalyzer, *,
-                          expired_at: datetime, admitted: Callable[[str], bool], budget=None) -> Iterator[MessageAnalysis]:
+                          now: datetime, admitted: Callable[[str], bool], budget=None) -> Iterator[MessageAnalysis]:
     """Hand out the rows of an account at the committed state of its messages, or refuse.
 
-    Both files stay at that state until the block ends. Messages sent up to ``expired_at`` are never shown.
+    Both files stay at that state until the block ends. Messages sent up to the current cutoff are never shown.
     """
     with source_snapshot(rows, budget) as db, source_snapshot(messages, budget) as source:
         head, position = read_heads(source, account).get(account), read_position(db, account)
@@ -73,8 +73,8 @@ def read_message_analysis(rows: LocalSQLite, messages: LocalSQLite, account: str
             raise MessageAnalysisUnavailable("comparing")
         if position is None or not at_head(position, head):
             raise MessageAnalysisUnavailable("behind")
-        state = MessageAnalysis(db, source, account, position, analyzer, admitted)
-        if state.oldest <= microseconds(expired_at):
+        state = MessageAnalysis(db, source, head, position, analyzer, admitted, now)
+        if state.oldest <= microseconds(score_cutoff(head.policy, now)):
             raise MessageAnalysisUnavailable("expired")
         yield state
 
@@ -101,7 +101,9 @@ class MessageAnalysis:
     analysis lower the coverage like those whose analysis failed.
     """
 
-    def __init__(self, db, messages, account: str, position, analyzer: MessageAnalyzer, admitted: Callable[[str], bool]) -> None:
+    def __init__(self, db, messages, head, position, analyzer: MessageAnalyzer, admitted: Callable[[str], bool], now) -> None:
+        account = head.account
+        self.account, self.policy, self.now = account, head.policy, now
         self._db, self._position, self._analyzer = db, position, analyzer
         self._account_no = position["account_no"]
         self.messages = messages
@@ -140,8 +142,14 @@ class MessageAnalysis:
 
     def question_source(self, only):
         """Bound the answer by all retained messages, even those the analyzer could not read."""
+        if self.policy.shared:
+            # The oldest source sets the deadline across all chats. Counting every saved
+            # message would turn each page into a full archive scan. Only zero is known.
+            oldest = oldest_eligible_at(self.messages, self.account, self.policy, self.now, analysis=True)
+            due = self.policy.analysis_due(oldest) if oldest else None
+            return None if oldest else 0, due, None, self._position["mark"].hex()
         self.require_filled(None)
-        due = None if self.oldest == NEVER else moment(self.oldest) + RESULT_RETENTION
+        due = None if self.oldest == NEVER else self.policy.analysis_due(moment(self.oldest))
         # The count follows a conversation filter. The retention deadline spans the whole account.
         if only:
             count = self._db.execute("""SELECT coalesce((SELECT s.messages
@@ -155,43 +163,12 @@ class MessageAnalysis:
             count = self._sums["messages"] + self._missing
         return count, due, moment(self._position["expired_at"]), self._position["mark"].hex()
 
-    def question_places(self, start, end, only, budget, *, activity):
-        """Locate a candidate in each chat on the pinned message file.
-
-        A chat can have just failed messages. Use the same time or conversation indexes on both
-        sets, then leave sender attribution, message kinds and exact evidence to the source.
-        """
-        params = dict(account=self._account_no, start=microseconds(start), end=microseconds(end),
-                      limit=budget.limits.max_records - budget.records_examined + 1)
-        restrict = ""
-        if only:
-            params["chat"] = digest(only)
-            restrict = " AND c.conversation_ref=:chat"
-        # Activity must examine every message. Stop at the first one beyond the remaining
-        # budget, before reading bodies or sorting a large canonical range.
-        if activity and not only and self._db.execute("""
-                SELECT 1 FROM message_analysis WHERE account_no=:account AND at BETWEEN :start AND :end
-                UNION ALL SELECT 1 FROM message_analysis_missing
-                WHERE account_no=:account AND at BETWEEN :start AND :end LIMIT 1 OFFSET :limit-1""",
-                params).fetchone():
-            raise QuestionLimitExceeded()
-        # Seek by chat and time instead of sorting every message in a long conversation.
-        hits = self._db.execute(f"""
-            SELECT (SELECT place FROM message_analysis m WHERE m.chat_no=c.chat_no
-                    AND m.at BETWEEN :start AND :end ORDER BY m.at DESC LIMIT 1) AS hit
-            FROM message_analysis_chats c WHERE c.account_no=:account {restrict} AND hit IS NOT NULL
-            UNION ALL SELECT max(place) FROM message_analysis_missing c
-            WHERE c.account_no=:account {restrict} AND at BETWEEN :start AND :end
-            GROUP BY conversation_ref LIMIT :limit""", params)
-        places = [row[0] for row in hits]
-        budget.consume(len(places))
-        return places
-
     @property
     def heads(self) -> dict[str, Any]:
         """A marker that moves with everything a complete answer depends on, and the days until every message is counted."""
         counted = () if self.counted_from else (self._sums["messages"], self._missing)
         position = [self._position[name] for name in ("epoch", "revision", "mark", "analyzer_no", "repairs")]
+        position.extend((self.policy.revision, self.policy.shared, self.policy.analysis_days))
         return dict(metrics=sha256(repr((self.account_ref, *position, *counted)).encode()).hexdigest(), counting=self._counting)
 
     @property

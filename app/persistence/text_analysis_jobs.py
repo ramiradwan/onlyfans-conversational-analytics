@@ -383,7 +383,7 @@ class TextAnalysisJobStore:
             source = self.repository._source(db, spec, member, budget)
             self.repository.source_guard.preview_source(output, profile, member, source)
         budget.check()
-        valid_until = self.repository._source_valid_until(db, spec.job_id)
+        valid_until = self.repository._source_valid_until(db, spec.job_id, preview=True)
         if valid_until is not None and valid_until <= self.repository.clock():
             raise ValueError('knowledge_source_expired')
         if old:

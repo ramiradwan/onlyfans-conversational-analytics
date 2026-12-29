@@ -63,7 +63,7 @@ def canonical_utc(value: datetime) -> datetime:
 
 def canonical_conversations(
     account: AccountReadModel,
-    cutoff: datetime,
+    cutoff: datetime | None,
     *,
     cancellation_check: CancellationCheck | None = None,
 ) -> list[CanonicalConversation]:
@@ -137,14 +137,14 @@ def projection_header(
     return projection.model_copy(update={"pipeline_identity_digest": pipeline_identity_digest(projection)})
 
 
-def export_account(account_id: str, account: AccountReadModel, *, cutoff: datetime) -> RebuildArtifact:
+def export_account(account_id: str, account: AccountReadModel, *, cutoff: datetime | None) -> RebuildArtifact:
     """A standalone export is always the first build for its input."""
     enrichment = EnrichmentStage()
     revision = base_revision(enrichment.revision)
     return account_graph(
         account_id, account, cutoff=cutoff,
         enrichment=enrichment, graph_projector=RelationshipGraphProjector(),
-        revision=f"{revision}+cut.{cutoff.date().isoformat()}",
+        revision=revision if cutoff is None else f"{revision}+cut.{cutoff.date().isoformat()}",
         config_digest=configuration_digest(revision, enrichment.config_digest),
         generation=1,
     )
@@ -154,7 +154,7 @@ def account_graph(
     account_id: str,
     account: AccountReadModel,
     *,
-    cutoff: datetime,
+    cutoff: datetime | None,
     enrichment: EnrichmentStage,
     graph_projector: RelationshipGraphProjector,
     revision: str,

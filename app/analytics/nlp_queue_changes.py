@@ -1,6 +1,7 @@
 """Reconcile licensed queue locators from canonical source changes."""
 
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 import json
 import logging
 
@@ -9,8 +10,9 @@ from app.analytics.errors import ProjectionUnavailable
 from app.analytics.evidence_contracts import EvidenceLocation
 from app.analytics.nlp_findings_store import PAGE_SIZE, encoded, mention_outcome, require_erasure_idle, source_binding
 from app.analytics.nlp_contribution_sources import ContributionSourceGuard
+from app.persistence.retention import account_retention
 from app.security.text_analysis_policy import decode_run_context
-from app.analytics.nlp_report_maintenance import RETENTION_SECONDS, ReportMaintenance, effective_selection, verify_tracking
+from app.analytics.nlp_report_maintenance import ReportMaintenance, effective_selection, verify_tracking
 from app.analytics.opaque_refs import account_ref
 
 
@@ -217,8 +219,8 @@ class QueueChanges:
             if chat is None:
                 continue
             message = read_transaction_evidence(db, account, EvidenceLocation(conversation_id=chat,message_id=key),
-                                                budget, exclude_system=True)
-            if message is not None and message.sent_at.timestamp()+RETENTION_SECONDS > now:
+                                                budget, exclude_system=True, now=datetime.fromtimestamp(now, timezone.utc))
+            if message is not None:
                 result[key] = message
         return result
 
@@ -281,7 +283,7 @@ class QueueChanges:
         """, (state['selection_epoch'], state['admission_epoch'], encoded([mark.values() for mark in page.settlement]).decode(),
               state['account_ref'], state['scan_epoch'])).rowcount > 0
 
-    def _apply(self, account, ref, owner, position, expected_state, previous_sweep, page, now, *, connections=None):
+    def _apply(self, account, ref, owner, position, expected_state, previous_sweep, page, now, deadlines, *, connections=None):
         with self.findings.database.transaction(connections=connections) as db:
             require_erasure_idle(db,ref)
             state = db.execute('SELECT * FROM nlp_accounts WHERE account_ref=? AND '
@@ -295,7 +297,7 @@ class QueueChanges:
                            "progress_assessed=0,progress_partial=0,progress_unreadable=0,progress_unknown=0 "
                            "WHERE account_ref=?", (ref,))
             changed = self.findings.apply_queue_page(db, state, page.sources, page.expired, now,
-                incoming=page.incoming,
+                incoming=page.incoming, deadlines=deadlines,
                 conversation=previous_sweep.key if previous_sweep and previous_sweep.kind=='conversation' else None,
                 reset=bool(previous_sweep and previous_sweep.reset))
             changed |= self._mark_page(db, state, page)
@@ -400,6 +402,7 @@ class QueueChanges:
                 limit = min(PAGE_SIZE,maximum-count)
                 owner, position, state, sweep, old, due, expiry = self._local(ref,cut,limit,connections=connections)
                 with scope.read():
+                    retention = account_retention(scope.connection, account)
                     page = self._capture(scope,account,owner,position,sweep,old,due,limit,cut,enrollment,budget,
                                          state['progress_epoch'] <= 0)
                     if page and page.sources:
@@ -414,15 +417,15 @@ class QueueChanges:
                 if page.applied:
                     self._acknowledge(account,owner,page)
                     continue
-                self._apply(account, ref, owner, position, state, sweep, page, cut, connections=connections)
+                deadlines = {key: due.timestamp() for key, message in page.sources.items()
+                             if message is not None and (due := retention.analysis_due(message.sent_at)) is not None}
+                self._apply(account, ref, owner, position, state, sweep, page, cut, deadlines, connections=connections)
                 if page.selection[1] == 'none':
                     if position is None or position['selection'] != self._encode(page.selection):
                         LOGGER.warning('analytics_queue_event reason_code=not_prepared')
                     return False
-                due_times = [message.sent_at.timestamp()+RETENTION_SECONDS
-                             for message in page.sources.values() if message is not None]
-                if due_times:
-                    self.next_expiry = min(due_times if expiry is None else [expiry,*due_times])
+                if deadlines:
+                    self.next_expiry = min(deadlines.values()) if expiry is None else min(expiry, *deadlines.values())
                 if page.receipts or page.completed:
                     self._acknowledge(account,owner,page)
                 if notify is not None and (page.completed or page.expired):

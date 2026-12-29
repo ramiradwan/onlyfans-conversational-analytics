@@ -4,15 +4,23 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
-from app.analytics.message_analysis.rows import MILLION, Missing, Row, digest
+from app.analytics.message_analysis.rows import MILLION, Missing, Row, digest, microseconds, moment
 from app.analytics.opaque_refs import account_ref
+from app.persistence.retention import ArchivePolicy, PARTICIPANT_ANALYTICS_MAX_DAYS, account_retention
 
-RESULT_RETENTION = timedelta(days=90)
+# Scores serve recent summaries. Archive questions use the messages themselves.
+RESULT_RETENTION = timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
 # Rows leave this long before their time, so a follower that looks twice a minute is never late.
 EXPIRY_MARGIN_US = 60 * MILLION
+
+
+def score_cutoff(policy: ArchivePolicy, now: datetime) -> datetime:
+    cutoff = policy.analysis_cutoff(now)
+    recent = now - RESULT_RETENTION
+    return max(recent, cutoff) if cutoff is not None else recent
 
 
 class Head(NamedTuple):
@@ -22,13 +30,15 @@ class Head(NamedTuple):
     epoch: bytes
     revision: int
     mark: bytes
+    policy: ArchivePolicy
 
 
 def read_heads(source, account: str | None = None) -> dict[str, Head]:
-    return {row[0]: Head(*row) for row in source.execute("""SELECT h.creator_account_id,e.epoch,h.canonical_revision,m.mark
+    rows = source.execute("""SELECT h.creator_account_id,e.epoch,h.canonical_revision,m.mark
         FROM account_heads h JOIN canonical_change_epochs e USING (creator_account_id)
         JOIN canonical_revision_marks m ON m.creator_account_id=h.creator_account_id AND m.revision=h.canonical_revision
-        WHERE ?1 IS NULL OR h.creator_account_id=?1""", (account,))}
+        WHERE ?1 IS NULL OR h.creator_account_id=?1""", (account,))
+    return {row[0]: Head(*row, account_retention(source, row[0])) for row in rows}
 
 
 def read_position(db, account: str) -> Any | None:
@@ -75,7 +85,9 @@ class Work:
     @property
     def cut(self) -> int:
         """Messages sent up to this moment have no row."""
-        return self.now - RESULT_RETENTION // timedelta(microseconds=1) + EXPIRY_MARGIN_US
+        if self.head is None:
+            return self.position["expired_at"]
+        return microseconds(score_cutoff(self.head.policy, moment(self.now))) + EXPIRY_MARGIN_US
 
 
 @dataclass

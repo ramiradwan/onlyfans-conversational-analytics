@@ -51,7 +51,7 @@ Canonical history owns accounts, messages and deletions. Live analytics stores m
 
 ### 3.2 Guarantee scope and boundary conditions
 
-Use the same canonical history, settings, clock and eligibility on both sides of each comparison. Live reads exclude messages at or before the 90-day cutoff. The worker clears the first minute early so that a result cannot expire while it is being read. Check the actual oldest source again before returning. For offline exports, subtract 90 days from the first UTC midnight following the frozen time plus one hour. That boundary advances at 23:00 UTC. Compare each surface against its own time window.
+Use the same canonical history, settings, clock and eligibility on both sides of each comparison. Live reads exclude messages at or before the current account cutoff. A source excluded from analysis stays excluded after a rebuild. The worker clears the first minute early so that a result cannot expire while it is being read. Check the actual oldest source again before returning. For finite offline exports, subtract the account period from the first UTC midnight following the frozen time plus one hour. Unlimited exports omit the cutoff. Discard the result if the source changes during export. That boundary advances at 23:00 UTC. Compare each surface against its own time window.
 
 ## 4. Field taxonomy and inventory
 

@@ -78,6 +78,10 @@ new capabilities; absent support is not success. Legacy protocol fixtures are un
 The only hosted bridge is its separately pinned allowlisted projection. Local files and
 fixtures must never be vendored into the commercial service as inbound contracts.
 
+## Local archive
+
+Pairing a browser, losing the connection or locking the app does not change the account archive. The creator can change the period directly in Settings. Existing choices keep their scope until the creator confirms a change. A confirmed account unlink removes local data. Removing a browser connection alone has no such effect. A missing message in a partial update has no deletion meaning.
+
 ## Native workspace recovery
 
 Native recovery uses separate closed adapter messages. They do not change the

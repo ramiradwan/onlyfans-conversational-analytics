@@ -17,12 +17,13 @@ from typing import Callable, Iterator
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.errors import AnalyticsError, CanonicalAccountNotFound, CanonicalRevisionChanged
 from app.analytics.graph_export import export_account, graph_matches_projection
-from app.analytics.historical_derivation import historical_retention_cutoff, projection_boundary
+from app.analytics.historical_derivation import projection_boundary
 from app.analytics.identity import CanonicalIdentity
 from app.analytics.opaque_refs import account_ref
 from app.models.analytics import RebuildArtifact
 from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import CanonicalSQLite, open_encrypted_sqlite
+from app.persistence.retention import account_retention
 from app.persistence.migrations import (
     Migration,
     MigrationError,
@@ -248,6 +249,7 @@ class ReadOnlyCanonicalDatabase:
                     "The canonical database identity changed during rebuild.",
                 )
             connection.execute("BEGIN")
+            self._data_version = connection.execute("PRAGMA data_version").fetchone()[0]
             self.identity = before_open
             self._connection = connection
             return self
@@ -300,7 +302,10 @@ class ReadOnlyCanonicalDatabase:
                 "canonical_source_changed",
                 "The canonical database identity changed during rebuild.",
             ) from error
-        if current != expected:
+        # A writer may have shortened the archive without replacing the file.
+        # Release the export snapshot before checking for concurrent commits.
+        self.connection.rollback()
+        if current != expected or self.connection.execute("PRAGMA data_version").fetchone()[0] != self._data_version:
             raise RebuildFailure(
                 "canonical_source_changed",
                 "The canonical database identity changed during rebuild.",
@@ -422,8 +427,9 @@ def _open_source(
         yield source, database
 
 
-def _source_cutoff() -> datetime:
-    return historical_retention_cutoff(projection_boundary(datetime.now(timezone.utc)))
+def _source_cutoff(source: HistoryAnalyticsSource, account: str) -> datetime | None:
+    policy = account_retention(source.connection, account)
+    return policy.analysis_cutoff(projection_boundary(datetime.now(timezone.utc)))
 
 
 def _serialized_projection(
@@ -436,8 +442,8 @@ def _serialized_projection(
                 "canonical_account_not_found",
                 "The canonical account does not exist.",
             )
-        account = source.account_read_model(account_id)
-        cutoff = _source_cutoff()
+        cutoff = _source_cutoff(source, account_id)
+        account = source.account_read_model(account_id, cutoff=cutoff)
         document = json.dumps(
             export_account(account_id, account, cutoff=cutoff).model_dump(mode="json"),
             ensure_ascii=False,
@@ -453,7 +459,7 @@ def _serialized_projection(
         if (
             projection.account_ref != account_ref(account_id)
             or source.read_identity(account_id) != identity
-            or _source_cutoff() != cutoff
+            or _source_cutoff(source, account_id) != cutoff
         ):
             raise CanonicalRevisionChanged()
         return document

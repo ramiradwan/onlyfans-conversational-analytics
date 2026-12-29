@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import cached_property
 import logging
 import sqlite3
@@ -14,7 +14,7 @@ from time import monotonic, perf_counter
 from typing import Any, TypeVar
 
 from app.analytics.message_analysis.follow import MessageAnalysisWorker
-from app.analytics.message_analysis.position import RESULT_RETENTION, read_heads
+from app.analytics.message_analysis.position import read_heads, score_cutoff
 from app.analytics.message_analysis.read import (
     MessageAnalysis, MessageAnalysisUnavailable, message_analysis_follows, read_message_analysis,
 )
@@ -24,6 +24,7 @@ from app.analytics.source_tokens import publication_cut
 from app.core.readiness import erasure_due
 from app.persistence import sqlite_api
 from app.persistence.database import CanonicalSQLite, LocalSQLite, SQLiteConfigurationError
+from app.persistence.retention import account_retention
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +135,7 @@ class MessageAnalysisFollower:
         if rows is None:
             raise MessageAnalysisUnavailable("opening")
         try:
-            with read_message_analysis(rows, self._messages, account, self._analyzer, expired_at=self._clock() - RESULT_RETENTION,
+            with read_message_analysis(rows, self._messages, account, self._analyzer, now=self._clock(),
                                        admitted=self._admitted, budget=budget) as state:
                 cut = publication_cut(state.messages, account)
                 yield state, cut
@@ -143,7 +144,7 @@ class MessageAnalysisFollower:
         except (SQLiteConfigurationError, sqlite_api.Error) as error:
             # A replaced or damaged file must be reopened by its owner, never by a reader.
             raise MessageAnalysisUnavailable("opening") from error
-        if state.oldest <= microseconds(self._clock() - RESULT_RETENTION):
+        if state.oldest <= microseconds(score_cutoff(state.policy, self._clock())):
             raise MessageAnalysisUnavailable("expired")
 
     def _same_removals(self, account: str, cut: tuple | None, verify=None, budget=None) -> bool:
@@ -170,10 +171,10 @@ class MessageAnalysisFollower:
         """The first and the last UTC day of a period with messages that are counted, or will be. None of the rows are read."""
         if self._messages.committing_deletion == account:
             return None
-        oldest = self._clock() - RESULT_RETENTION
-        start = oldest if start is None else max(start, oldest)
         with self._messages.read_snapshot() as source:
             cut = publication_cut(source, account)
+            oldest = score_cutoff(account_retention(source, account), self._clock()) + timedelta(microseconds=1)
+            start = oldest if start is None else max(start, oldest)
             edges = [message_day(source, account, start, end, order) for order in ("ASC", "DESC")]
         if not self._same_removals(account, cut):
             return None

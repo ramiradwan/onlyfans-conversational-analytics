@@ -14,7 +14,7 @@ Store instants in UTC. Resolve calendar dates in the requested IANA timezone bef
 
 The service fixes an analysis cutoff and source revision for each result. Selection end cannot exceed the cutoff. Follow-up includes messages at the cutoff, but nothing later. Do not claim the cutoff is a complete-history watermark.
 
-Eligibility also uses the current retention clock, independently of the query cutoff. Participant analytics admits source times strictly later than that clock minus 90 days. Moving the query date or rebuilding cannot restore expired data. Show both requested and effective coverage; never silently present a clipped interval as complete.
+Eligibility also uses the current retention clock, independently of the query cutoff. A finite account period admits source times strictly later than that clock minus the period. For no time limit, both the lower retention cutoff and the scheduled expiry are null. A null count means that the reader did not count the entire source history. Moving the query date or rebuilding cannot restore expired data. Show both requested and effective coverage. Never present a clipped interval as complete.
 
 ## Ordering and coverage
 

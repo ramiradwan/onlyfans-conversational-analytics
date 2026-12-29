@@ -130,14 +130,9 @@ class QuestionSnapshot(QuestionRecord):
     account_ref: AccountRef
     source_revision: Count
     source_snapshot_digest: Sha256Digest
-    source_message_count: Count
+    # None means an indexed lookup did not count the archive. Zero means known empty.
+    source_message_count: Count | None
     retention_due_at: Instant | None
-
-    @model_validator(mode="after")
-    def retention_is_known(self) -> QuestionSnapshot:
-        if self.source_message_count and self.retention_due_at is None:
-            raise ValueError("question_retention_missing")
-        return self
 
 
 class QuestionCoverage(QuestionRecord):
@@ -201,7 +196,7 @@ class ResolvedQuestion(QuestionRecord):
     plan: QuestionPlan
     account_ref: AccountRef
     cutoff: Instant
-    retention_cutoff_exclusive: Instant
+    retention_cutoff_exclusive: Instant | None
     selection_clipped_by_retention: StrictBool
     definition_digest: Sha256Digest
     snapshot: QuestionSnapshot

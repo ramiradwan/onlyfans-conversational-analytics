@@ -304,6 +304,61 @@ async def test_rebuild_entry_point_is_stable_across_fresh_sqlite_connections(
 
 @pytest.mark.asyncio
 @time_machine.travel(fixture_clock(), tick=False)
+async def test_archive_rebuild_respects_the_current_policy_and_individual_exclusions(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from app.persistence.retention import CreatorVaultRetention
+
+    path = tmp_path / "canonical.sqlite3"
+    repositories = create_canonical_repositories("sqlite", canonical_path=path)
+    sample = await seed(repositories, "creator-beta")
+    account = sample.creator_account_id
+    vault = CreatorVaultRetention(repositories.database)
+    arguments = argparse.Namespace(backend="sqlite", canonical_path=path, account_id=account, output=None)
+
+    def count():
+        return len(json.loads(rebuild_from_args(arguments))["projection"]["message_enrichments"])
+
+    vault.set_policy(account, "finite", finite_horizon_days=365, creator_action_ref="old")
+    later = fixture_clock() + timedelta(days=180)
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
+    with time_machine.travel(later, tick=False):
+        assert count() == 0
+        vault.set_policy(account, "finite", finite_horizon_days=365, creator_action_ref="shared")
+        assert count() == 3
+        vault.exclude_analysis(account, sample.messages[0]["message_id"])
+        assert count() == 2
+        vault.set_policy(account, "indefinite_until_delete", creator_action_ref="unlimited")
+    with time_machine.travel(later + timedelta(days=1096), tick=False):
+        assert count() == 2
+        vault.set_policy(account, "finite", finite_horizon_days=90, creator_action_ref="shortened")
+        assert count() == 0
+
+
+@pytest.mark.asyncio
+@time_machine.travel(fixture_clock(), tick=False)
+async def test_archive_change_during_export_prevents_publication(tmp_path, monkeypatch):
+    from app.persistence.retention import CreatorVaultRetention
+
+    path = tmp_path / "canonical.sqlite3"
+    repositories = create_canonical_repositories("sqlite", canonical_path=path)
+    sample = await seed(repositories, "creator-beta")
+    account = sample.creator_account_id
+    vault = CreatorVaultRetention(repositories.database)
+    build = rebuild_module.export_account
+
+    def exclude_during_read(*args, **kwargs):
+        artifact = build(*args, **kwargs)
+        vault.exclude_analysis(account, sample.messages[0]["message_id"])
+        return artifact
+
+    monkeypatch.setattr(rebuild_module, "export_account", exclude_during_read)
+    with pytest.raises(rebuild_module.RebuildFailure) as error:
+        rebuild_from_args(argparse.Namespace(backend="sqlite", canonical_path=path, account_id=account, output=None))
+    assert error.value.code == "canonical_source_changed"
+
+
+@pytest.mark.asyncio
+@time_machine.travel(fixture_clock(), tick=False)
 @pytest.mark.parametrize("change", ["source", "cutoff", "graph"])
 async def test_rebuild_refuses_an_invalid_export(tmp_path, monkeypatch, change):
     path = tmp_path / "canonical.sqlite3"
@@ -314,9 +369,9 @@ async def test_rebuild_refuses_an_invalid_export(tmp_path, monkeypatch, change):
     elif change == "cutoff":
         from datetime import timedelta
 
-        cutoff = rebuild_module._source_cutoff()
+        cutoff = historical_retention_cutoff(fixture_clock())
         bounds = iter((cutoff, cutoff + timedelta(days=1)))
-        monkeypatch.setattr(rebuild_module, "_source_cutoff", lambda: next(bounds))
+        monkeypatch.setattr(rebuild_module, "_source_cutoff", lambda source, account: next(bounds))
     else:
         build = rebuild_module.export_account
 

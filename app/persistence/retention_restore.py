@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -10,6 +12,7 @@ from app.persistence import sqlite_api as sqlite3
 from app.persistence.backup import (
     BackupManifest,
     SQLiteBackupError,
+    _archive_expiries,
     _destination_database,
     _discard_projection_file_unlocked,
     _exclusive_targets,
@@ -46,6 +49,8 @@ _Mapping = tuple[str, str, str, int, str]
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _Authority:
     policies: tuple[sqlite3.Row, ...] = ()
+    exclusions: tuple[tuple[str, str], ...] = ()
+    pending_expiry: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
     barriers: tuple[sqlite3.Row, ...] = ()
     retirements: tuple[tuple[str, str, str], ...] = ()
     removals: tuple[_Removal, ...] = ()
@@ -53,10 +58,16 @@ class _Authority:
     mappings: tuple[_Mapping, ...] = ()
 
 
-def _read_authority(connection: sqlite3.Connection) -> _Authority:
+def _read_authority(connection: sqlite3.Connection, *, now: datetime | None = None) -> _Authority:
     try:
         return _Authority(
             policies=tuple(connection.execute("SELECT * FROM archive_policies")),
+            # A message received after the backup can already be due in the current store.
+            pending_expiry=tuple((account, tuple(rows)) for account, rows in _archive_expiries(connection, now))
+                           if now is not None else (),
+            exclusions=tuple(tuple(row) for row in connection.execute(
+                "SELECT creator_account_id,message_id FROM analysis_exclusions"
+            )) if connection.execute("PRAGMA user_version").fetchone()[0] >= 48 else (),
             barriers=tuple(connection.execute("SELECT * FROM deletion_barriers")),
             retirements=tuple(tuple(row) for row in connection.execute(
                 "SELECT installation_id, request_id, spec_sha256 FROM knowledge_retired_intents"
@@ -75,11 +86,11 @@ def _read_authority(connection: sqlite3.Connection) -> _Authority:
         raise SQLiteBackupError("current_retention_authority_unavailable") from error
 
 
-def _current_authority(database: CanonicalSQLite) -> _Authority:
+def _current_authority(database: CanonicalSQLite, *, now: datetime | None = None) -> _Authority:
     try:
         with database.read() as connection:
             connection.execute("BEGIN")
-            return _read_authority(connection)
+            return _read_authority(connection, now=now)
     except sqlite3.Error as error:
         raise SQLiteBackupError("current_retention_authority_unavailable") from error
 
@@ -94,6 +105,17 @@ def _require_removal(connection: sqlite3.Connection, decision: _Removal) -> None
 
 def _require_deletions(connection: sqlite3.Connection, authority: _Authority) -> None:
     """A journaled stage must cover every current deletion before either store is published."""
+    for row in authority.policies:
+        stored = connection.execute(
+            "SELECT * FROM archive_policies WHERE creator_account_id=?", (row["creator_account_id"],)
+        ).fetchone()
+        if stored is None or any(stored[key] != row[key] for key in row.keys()):
+            raise SQLiteBackupError("restore_archive_choice_conflict")
+    for excluded in authority.exclusions:
+        if not connection.execute(
+            "SELECT 1 FROM analysis_exclusions WHERE creator_account_id=? AND message_id=?", excluded
+        ).fetchone():
+            raise SQLiteBackupError("restore_analysis_exclusion_conflict")
     for row in authority.tombstones:
         if not connection.execute(
             """SELECT 1 FROM entity_tombstones WHERE creator_account_id=:creator_account_id
@@ -120,7 +142,7 @@ def _require_deletions(connection: sqlite3.Connection, authority: _Authority) ->
             raise SQLiteBackupError("restore_deletion_conflict")
 
 
-def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> bool:
+def _merge_authority(connection: sqlite3.Connection, authority: _Authority, *, now: datetime | None = None) -> bool:
     from app.persistence.contributions import retire_restored_account
 
     # Check before a barrier can delete the job and obscure a conflicting identity.
@@ -176,39 +198,41 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
             "VALUES (?, ?, ?) ON CONFLICT(installation_id, request_id) DO NOTHING",
             (installation, request, digest),
         )
+    from app.persistence.contributions import retire_scope
+    from app.persistence.retention import CreatorVaultRetention
+
     for row in authority.policies:
+        account = row["creator_account_id"]
+        old = connection.execute(
+            "SELECT * FROM archive_policies WHERE creator_account_id=?", (account,)
+        ).fetchone()
+        if old is not None and dict(old) == dict(row):
+            continue
+        removed = True
         connection.execute(
-            """
-            INSERT INTO archive_policies(
-                creator_account_id,vault_enabled,policy_type,finite_horizon_days,
-                activated_at,creator_action_ref,policy_revision,
-                indefinite_gate_state,updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(creator_account_id) DO UPDATE SET
-                vault_enabled=excluded.vault_enabled,
-                policy_type=excluded.policy_type,
-                finite_horizon_days=excluded.finite_horizon_days,
-                activated_at=excluded.activated_at,
-                creator_action_ref=excluded.creator_action_ref,
-                policy_revision=excluded.policy_revision,
-                indefinite_gate_state=excluded.indefinite_gate_state,
-                updated_at=excluded.updated_at
-            """,
-            tuple(
-                row[key]
-                for key in (
-                    "creator_account_id",
-                    "vault_enabled",
-                    "policy_type",
-                    "finite_horizon_days",
-                    "activated_at",
-                    "creator_action_ref",
-                    "policy_revision",
-                    "indefinite_gate_state",
-                    "updated_at",
-                )
-            ),
+            """INSERT INTO archive_policies(
+                   creator_account_id,vault_enabled,policy_type,finite_horizon_days,activated_at,
+                   creator_action_ref,policy_revision,indefinite_gate_state,updated_at,shared_archive)
+               VALUES (:creator_account_id,:vault_enabled,:policy_type,:finite_horizon_days,:activated_at,
+                   :creator_action_ref,:policy_revision,:indefinite_gate_state,:updated_at,:shared_archive)
+               ON CONFLICT(creator_account_id) DO UPDATE SET
+                   vault_enabled=excluded.vault_enabled,policy_type=excluded.policy_type,
+                   finite_horizon_days=excluded.finite_horizon_days,activated_at=excluded.activated_at,
+                   creator_action_ref=excluded.creator_action_ref,policy_revision=excluded.policy_revision,
+                   indefinite_gate_state=excluded.indefinite_gate_state,updated_at=excluded.updated_at,
+                   shared_archive=excluded.shared_archive""",
+            {"shared_archive": 0, **dict(row)},
         )
+        if old is None or old["vault_enabled"] != row["vault_enabled"]:
+            CreatorVaultRetention._update_membership(
+                connection, account, row["vault_enabled"], row["policy_revision"], row["updated_at"]
+            )
+    for account, message in authority.exclusions:
+        if connection.execute(
+            "INSERT OR IGNORE INTO analysis_exclusions VALUES (?,?)", (account, message)
+        ).rowcount:
+            removed = True
+            retire_scope(connection, account, "message", message)
     if authority.mappings:
         # Keep each chat's actual cutoff. The backup may predate an owner change
         # and cannot extend the mapping just because the sender was erased again.
@@ -297,6 +321,13 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority) -> b
                SELECT 1 FROM account_messages m WHERE m.creator_account_id=c.creator_account_id
                AND m.message_id=c.entity_id AND m.is_deleted=0)"""
     )
+    if now is not None:
+        # Apply the current decision before publishing even if the backup predates
+        # the decision, or was made while a different period was in force.
+        for account, due in chain(authority.pending_expiry, _archive_expiries(connection, now)):
+            CreatorVaultRetention._ensure_policy(connection, account, now.isoformat())
+            CreatorVaultRetention._expire_messages(connection, account, due, now.isoformat(), math.inf)
+            removed = True
     finish_canonical_change_record(connection, restored=True)
     return removed or bool(changed_accounts)
 
@@ -460,7 +491,7 @@ def restore_backup_pair_with_deletion_barriers(
     compatible = False
     try:
         with _exclusive_targets(targets):
-            authority = _current_authority(canonical_database) if canonical_target.exists() else _Authority()
+            authority = _current_authority(canonical_database, now=current_time) if canonical_target.exists() else _Authority()
             _stage_verified_file_unlocked(
                 paths["canonical_source"],
                 canonical_temporary,
@@ -483,7 +514,7 @@ def restore_backup_pair_with_deletion_barriers(
                     if source_pair is None or not _analysis_pair_matches(staged_canonical, projection_manifest):
                         projection_manifest = None
                     _replace_canonical_history(staged_canonical)
-                retired = _merge_authority(staged_canonical, authority)
+                retired = _merge_authority(staged_canonical, authority, now=current_time)
                 _queue_projection_reseed(staged_canonical, now=current_time)
                 from app.persistence.contributions import reconcile_restored
                 reconcile_restored(staged_canonical, current_time)
@@ -606,7 +637,7 @@ def restore_migration_backup_with_deletion_barriers(
         with _exclusive_targets(targets):
             if not destination.is_file():
                 raise SQLiteBackupError("current_retention_authority_unavailable")
-            authority = _current_authority(database)
+            authority = _current_authority(database, now=current_time)
             source_connection = database.open_detached(source, read_only=True)
             staged = database.open_detached(temporary)
             try:
@@ -621,7 +652,7 @@ def restore_migration_backup_with_deletion_barriers(
                 MigrationRunner._validate_applied(staged, catalog)
                 staged.execute("PRAGMA foreign_keys=ON")
                 staged.execute("BEGIN IMMEDIATE")
-                _merge_authority(staged, authority)
+                _merge_authority(staged, authority, now=current_time)
                 _queue_projection_reseed(staged, now=current_time)
                 _replace_canonical_history(staged)
                 from app.persistence.contributions import reconcile_restored

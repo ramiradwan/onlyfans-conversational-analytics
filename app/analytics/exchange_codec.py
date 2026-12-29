@@ -10,6 +10,7 @@ import math
 import re
 
 from app.analytics.exchange_contracts import ExchangeBundle, ExchangeFacts, ExchangeSourceBinding
+from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.identity import pipeline_identity_digest
 from app.analytics.projection_encoding import projection_digest
 from app.analytics.query_contracts import utc_instant
@@ -169,7 +170,7 @@ def validate_exchange(bundle: ExchangeBundle, *, expected: ExchangeSourceBinding
                     or evidence.source_revision != snapshot.source_revision
                     or evidence.conversation_ref not in conversations or evidence.span is not None):
                 raise ExchangeInvalid("analytics_exchange_evidence")
-        due = min((m.evidence.sent_at + timedelta(days=90) for m in facts.observations), default=None)
+        due = min((m.evidence.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS) for m in facts.observations), default=None)
         if due != snapshot.retention_due_at:
             raise ExchangeInvalid("analytics_exchange_retention")
         if expected is not None and source_binding(bundle) != expected:

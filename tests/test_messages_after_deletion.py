@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 
 from app.analytics.canonical_source import _LIVE_EVIDENCE
-from app.analytics.query_canonical import LIVE_MESSAGE, _removed_rows
+from app.analytics.query_canonical import LIVE_MESSAGE, removed_chats
+from app.persistence.deletion_scope import retention_utc_us
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import InvariantViolation
 from app.persistence.retention import CreatorVaultRetention
@@ -76,7 +77,8 @@ def test_delivery_after_deletion(history, kind, via_snapshot, with_chat):
     with history.database.read() as db:
         assert tuple(db.execute("SELECT platform_user_id,display_name FROM account_chats").fetchone()) == (
             FAN if with_chat else None, CHAT if with_chat else None)
-        assert list(_removed_rows(db, ACCOUNT, BEFORE, AFTER, 10))
+        assert list(db.execute(removed_chats(db), dict(
+            account=ACCOUNT, low=retention_utc_us(BEFORE), high=retention_utc_us(AFTER))))
     frames.commit_base_snapshot(history, stream_id=uuid4(), messages=messages)
     check(history, ["new"])
     with history.database.read() as db:
@@ -339,7 +341,7 @@ def test_every_deletion_authority_reader_is_reviewed(history):
                 functions.setdefault(path.relative_to(root).as_posix(), set()).add(owner)
     assert functions == {
         "analytics/message_analysis/follow.py": {"_chats"},
-        "analytics/query_canonical.py": {"_removed_rows"},
+        "analytics/query_canonical.py": {"removed_chats"},
         "analytics/source_tokens.py": {"_publication_state", "check_published_cut"},
         "persistence/archive_export.py": {"build"},
         "persistence/database.py": {"<module>", "track_deletion_fences"},

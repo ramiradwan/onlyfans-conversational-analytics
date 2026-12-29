@@ -147,5 +147,5 @@ class ResolvedEvidenceContext(QuestionRecord):
 
 class EvidenceSource(Protocol):
     def read_evidence_message(
-        self, account_id: str, location: EvidenceLocation, budget: QuestionBudget,
+        self, account_id: str, location: EvidenceLocation, budget: QuestionBudget, *, now: Instant,
     ) -> EvidenceMessage | None: ...

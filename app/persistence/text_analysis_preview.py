@@ -1,5 +1,6 @@
 """Immutable preview requests, capsules and exact shown-output verification."""
 from contextlib import contextmanager
+from datetime import timedelta
 import hashlib
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from app.models.text_analysis_preview_execution import (
 from app.nlp.preview_parameters import require_preview_parameters
 from app.nlp.profiles import canonical_bytes
 from app.persistence.contributions import _load
+from app.persistence.retention import account_retention
 from app.persistence.text_analysis_jobs import TextAnalysisJobStore
 from app.security.text_analysis_policy import decode_run_context
 
@@ -267,6 +269,9 @@ class TextAnalysisPreviewStore:
             self.repository.source_guard.preview_source(output, profile, member, source)
             oldest = source.sent_at if oldest is None else min(oldest, source.sent_at)
         budget.check()
+        days = account_retention(db, spec.creator_account_id).preview_days
+        if oldest is not None and (oldest + timedelta(days=days)).timestamp() <= self.repository.clock():
+            raise PreviewSourceUnavailable('preview_source_unavailable')
         return output, oldest
 
     def validate_saved_reference_in(self, authority, auth_db, db, output):

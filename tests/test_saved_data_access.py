@@ -209,7 +209,6 @@ def test_offline_owner_can_delete_by_id_without_reading_or_exporting_text(worksp
     retention = saved_data.creator_vault._retention()
     if not archived:
         retention.set_policy(ACCOUNT_ID, "disabled", creator_action_ref="fixture-off")
-    retention.unlink(ACCOUNT_ID, preserve_archive=True)
     if hidden:
         # A previous installation marked this message before erasure was automatic.
         with retention.database.transaction() as db:

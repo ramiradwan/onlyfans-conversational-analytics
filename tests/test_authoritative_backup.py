@@ -575,7 +575,7 @@ def test_matched_restore_refuses_unverifiable_retirement(tmp_path, execution, au
         # Simulate a restore staged by the former reader, before the first publication.
         read = retention_restore._read_authority
         with monkeypatch.context() as patch:
-            patch.setattr(retention_restore, '_read_authority', lambda db: replace(read(db), retirements=()))
+            patch.setattr(retention_restore, '_read_authority', lambda db, **kwargs: replace(read(db, **kwargs), retirements=()))
 
             def interrupt(*_):
                 raise OSError('interrupted')
@@ -628,7 +628,7 @@ def test_restored_saved_view_respects_later_removal(tmp_path, monkeypatch, resto
             raise OSError('interrupted')
 
         with monkeypatch.context() as patch:
-            patch.setattr(retention_restore, '_read_authority', lambda db: replace(read(db), removals=()))
+            patch.setattr(retention_restore, '_read_authority', lambda db, **kwargs: replace(read(db, **kwargs), removals=()))
             patch.setattr(module, '_publish_staged_file', interrupt)
             with pytest.raises(OSError, match='interrupted'):
                 restore_set()
@@ -684,7 +684,7 @@ def test_resume_requires_current_deletion_and_chat_cutoffs(tmp_path, monkeypatch
     read = retention_restore._read_authority
     with monkeypatch.context() as patch:
         if missing:
-            patch.setattr(retention_restore, "_read_authority", lambda db: replace(read(db), **{missing: ()}))
+            patch.setattr(retention_restore, "_read_authority", lambda db, **kwargs: replace(read(db, **kwargs), **{missing: ()}))
         patch.setattr(module, "_publish_staged_file", interrupt)
         with pytest.raises(OSError, match="interrupted"):
             restore_authoritative_backup(offline(owner), source, now=now)
@@ -702,3 +702,30 @@ def test_resume_requires_current_deletion_and_chat_cutoffs(tmp_path, monkeypatch
     with store.read() as db:
         assert not db.execute("SELECT 1 FROM account_messages").fetchone()
         assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes").fetchone()[0] == now.isoformat()
+
+
+def test_matched_archive_snapshot_and_restore_finish_pending_expiry(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from app.persistence import retention
+    from tests.test_creator_vault_retention import ACCOUNT, get_message, seed_message
+
+    monkeypatch.setattr(retention, "EXPIRY_GROUP_SIZE", 1)
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
+    owner = make_pair(tmp_path / "live")
+    owner.establish()
+    database = owner.canonical_database
+    vault = retention.CreatorVaultRetention(database)
+    now = datetime.now(timezone.utc)
+    vault.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="start")
+    for mid in ("first", "due"):
+        assert seed_message(database, message_id=mid, sent_at=now - timedelta(days=110))
+    create_authoritative_backup(owner, tmp_path / "before")
+    vault.set_policy(ACCOUNT, "finite", finite_horizon_days=90, creator_action_ref="short", sweep_seconds=0)
+    assert len(vault.barriers(ACCOUNT)) == 1
+    restore_authoritative_backup(offline(owner), tmp_path / "before")
+    assert {row["scope_key"] for row in vault.barriers(ACCOUNT)} == {"first", "due"}
+    assert seed_message(database, message_id="late", sent_at=now - timedelta(days=110))
+    snapshot = create_authoritative_backup(owner, tmp_path / "after")
+    assert verify_authoritative_backup(tmp_path / "after") == snapshot
+    assert get_message(database, "late") is None

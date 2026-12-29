@@ -7,7 +7,6 @@ import json
 import time
 from uuid import uuid4
 
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS
 from app.analytics.evidence_contracts import EvidenceMessage
 from app.analytics.opaque_refs import account_ref, participant_ref
 from app.persistence.database import capacity_values
@@ -22,8 +21,18 @@ PAGE_SIZE = 64
 MAX_JOB_SECONDS = 120
 MAX_RECORD_STORAGE = 256 * 1024 * 1024
 MAX_COMMITTED_CHILDREN_PER_MESSAGE = 1
-MAX_LOCATORS = 100_000
+# Separate from record and literal payloads. Each key pair includes up to two
+# 512-character source IDs plus fixed-width account and source references.
+MAX_LOCATOR_BYTES = 100_000 * 2 * (512 * 4 + 67)
 MAX_ACCOUNTS = 16
+
+
+def checked_capacity(db):
+    """Historic totals can be audited or backed up. New writes need both byte counters."""
+    values = capacity_values(db, 'analytics_capacity')
+    if 'queue_locator_bytes' not in values or 'report_locator_bytes' not in values:
+        raise ValueError('nlp_capacity_catalog')
+    return values
 
 
 def account_limit_reached(db, ref):
@@ -148,7 +157,7 @@ class FindingsStore:
             (ref, epoch),
         )
         if state is None:
-            if (capacity_values(db, 'analytics_capacity')['account_rows'] >= MAX_ACCOUNTS
+            if (checked_capacity(db)['account_rows'] >= MAX_ACCOUNTS
                     or account_limit_reached(db, ref)):
                 raise ValueError('nlp_account_limit')
             db.execute(
@@ -311,10 +320,9 @@ class FindingsStore:
                        (reason, claim.account_ref, claim.source_ref))
             db.execute('UPDATE nlp_accounts SET queue_epoch=queue_epoch+1 WHERE account_ref=?',(claim.account_ref,))
 
-    def apply_queue_page(self, db, state, sources, expired, cut, *, conversation, reset, incoming):
+    def apply_queue_page(self, db, state, sources, expired, cut, *, conversation, reset, incoming, deadlines):
         ref = state['account_ref']
         changed = False
-        remaining = 0
         for key in expired:
             if db.execute('SELECT 1 FROM nlp_sources WHERE account_ref=? AND source_ref=? AND queue_valid_until<=?',
                           (ref,key,cut)).fetchone():
@@ -339,7 +347,7 @@ class FindingsStore:
                 continue
             if binding.account_scope != ref:
                 raise ValueError('nlp_scan_page_invalid')
-            expires = message.sent_at.timestamp() + PARTICIPANT_ANALYTICS_MAX_DAYS*86400
+            expires = deadlines.get(key)
             version_changed = old is None or tuple(old)[1:3] != (binding.source_version,binding.speaker_ref)
             if old is not None and (version_changed or reset):
                 changed |= bool(db.execute('DELETE FROM nlp_jobs WHERE account_ref=? AND source_ref=?',
@@ -348,14 +356,6 @@ class FindingsStore:
             if (not version_changed and old['seen_epoch'] == state['scan_epoch']
                     and old['queue_valid_until'] == expires and old['progress_epoch'] == epoch):
                 continue
-            if old is None:
-                # The writer owns this page. Recheck at the limit because
-                # deleting expired or displaced locators can release capacity.
-                if remaining <= 0:
-                    remaining = MAX_LOCATORS - capacity_values(db, 'analytics_capacity')['source_rows']
-                    if remaining <= 0:
-                        raise ValueError('nlp_locator_storage_limit')
-                remaining -= 1
             lane = 'live' if message.sent_at.timestamp() >= cut-86400 else 'backfill'
             fields = (binding.source_version,binding.speaker_ref,state['scan_epoch'],lane,expires,epoch)
             if old is None:
@@ -366,6 +366,8 @@ class FindingsStore:
                 db.execute('UPDATE nlp_sources SET source_version=?,speaker_ref=?,seen_epoch=?,lane=?,'
                            'queue_valid_until=?,progress_epoch=? WHERE account_ref=? AND source_ref=?', (*fields,ref,binding.source_ref))
             changed = True
+        if changed and checked_capacity(db)['queue_locator_bytes'] > MAX_LOCATOR_BYTES:
+            raise ValueError('nlp_locator_storage_limit')
         return changed
 
     @staticmethod

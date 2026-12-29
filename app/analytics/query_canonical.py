@@ -1,16 +1,11 @@
 """Bounded source selection within a gateway-owned canonical connection."""
 
 from dataclasses import dataclass
-from datetime import timedelta
 from functools import cached_property
 
 from app.analytics.errors import ProjectionUnavailable
-from app.analytics.evidence_contracts import EvidenceLocation
-from app.analytics.opaque_refs import conversation_ref, message_ref
-from app.analytics.query_contracts import utc_instant
-from app.analytics.query_facts import QuestionConversation, QuestionMessage, imported_history_kind
 from app.analytics.source_coverage import AcquisitionCoverage, question_coverage
-from app.persistence.deletion_scope import covered
+from app.persistence.deletion_scope import covered, retention_utc_us
 
 
 @dataclass(frozen=True)
@@ -60,68 +55,13 @@ class CanonicalQuestionScope:
         if self.connection.execute("PRAGMA data_version").fetchone()[0] != self.token:
             raise ProjectionUnavailable(availability="building")
 
-    def conversations(self, question, budget):
-        if question.plan.question == "no_later_creator_reply.v1":
-            from app.analytics.query_reply_source import reply_conversations
-            yield from reply_conversations(self, question, budget)
-            return
-        db, account = self.connection, self.account
-        activity = question.plan.question == "participant_activity_decline.v1"
-        start = question.retention_cutoff_exclusive
-        gaps = set()
-        if activity:
-            start = max(start + timedelta(microseconds=1), question.plan.start)
-            if start <= question.plan.end:
-                gaps = self._removed_activity(start, question.plan.end, budget)
-        chats = set(self.activity_chats(question, budget))
-        chats.update(gaps - {None})
-        for chat in sorted(chats):
-            cref = conversation_ref(account, chat)
-            if question.plan.filters.conversation_ref not in {None, cref}:
-                continue
-            records = db.execute("""SELECT m.message_id,m.sent_at,m.direction,
-                    m.sender_platform_user_id,c.platform_user_id,m.event_kind_json
-                FROM account_messages AS m JOIN account_chats AS c
-                  ON c.creator_account_id=m.creator_account_id AND c.chat_id=m.chat_id
-                WHERE m.creator_account_id=? AND m.chat_id=?
-                  AND m.is_deleted=0 AND c.is_deleted=0
-                  AND julianday(m.sent_at)>=julianday(?)-0.00002
-                  AND julianday(m.sent_at)<=julianday(?)+0.00002
-                """ + LIVE_MESSAGE + " ORDER BY m.sent_at,m.message_id LIMIT ?",
-                (account, chat, start.isoformat(),
-                 question.cutoff.isoformat(),
-                 budget.limits.max_records - budget.records_examined + 1)).fetchall()
-            budget.consume(len(records))
-            messages = []
-            for record in records:
-                budget.check()
-                at = utc_instant(record["sent_at"])
-                if not question.retention_cutoff_exclusive < at <= question.cutoff or at < start:
-                    continue
-                ref = message_ref(account, chat, str(record["message_id"]))
-                self.locations[ref] = EvidenceLocation(conversation_id=chat,
-                                                       message_id=str(record["message_id"]))
-                role = "creator" if record["direction"] == "outbound" else (
-                    "participant" if record["sender_platform_user_id"] == record["platform_user_id"] else "unknown")
-                messages.append(QuestionMessage(ref, at, role,
-                    imported_history_kind(record['event_kind_json'], chat)))
-            coverage = self.conversation_coverage(chat, question)
-            if coverage == "complete" and (chat in gaps or None in gaps):
-                coverage = "partial"
-            yield QuestionConversation(cref, tuple(messages), coverage, has_removed_activity=chat in gaps)
-        self.check(budget)
-
     def _removed_activity(self, start, end, budget):
         """An erased message cannot supply evidence that activity fell."""
-        rows = _removed_rows(self.connection, self.account, start.isoformat(), end.isoformat(),
-                             budget.limits.max_records - budget.records_examined + 1)
-        gaps = set()
-        for chat, sent, removed in rows:
-            budget.consume()
-            # Without a send time, deletion after the start can affect either week.
-            affects_window = start <= utc_instant(sent) <= end if sent is not None else utc_instant(removed) >= start
-            if affects_window:
-                gaps.add(chat)
+        rows = self.connection.execute(removed_chats(self.connection) + " LIMIT :limit", dict(
+            account=self.account, low=retention_utc_us(start.isoformat()), high=retention_utc_us(end.isoformat()),
+            limit=budget.limits.max_records - budget.records_examined + 1))
+        gaps = {row[0] for row in rows}
+        budget.consume(len(gaps))
         return gaps
 
 
@@ -143,11 +83,19 @@ LIVE_MESSAGE = _CHAT_PRESENT + f"""
 """
 
 
-def _removed_rows(db, account, start, end, limit):
-    return db.execute(f"""
+EXCLUDED_MESSAGES_SQL = """UNION ALL
+    SELECT m.chat_id,m.sent_at,NULL FROM analysis_exclusions x
+    JOIN account_messages m USING (creator_account_id,message_id) WHERE x.creator_account_id=:account"""
+
+
+def removed_chats(db):
+    """An undated removal after the start can affect either week."""
+    exclusions = EXCLUDED_MESSAGES_SQL if db.execute("PRAGMA user_version").fetchone()[0] >= 48 else ""
+    return f"""
         WITH removed(chat_id, sent_at, removed_at) AS (
           SELECT chat_id, sent_at, updated_at FROM account_messages
             WHERE creator_account_id=:account AND is_deleted=1
+          {exclusions}
           UNION ALL
           SELECT coalesce(m.chat_id,t.chat_id),m.sent_at,t.deleted_at FROM entity_tombstones t
             LEFT JOIN account_messages m ON m.creator_account_id=t.creator_account_id AND m.message_id=t.entity_id
@@ -169,11 +117,8 @@ def _removed_rows(db, account, start, end, limit):
           SELECT NULL,NULL,deleted_at FROM deletion_barriers
             WHERE creator_account_id=:account AND scope_kind='participant'
         )
-        SELECT r.chat_id,r.sent_at,r.removed_at FROM removed r
+        SELECT DISTINCT r.chat_id FROM removed r
           LEFT JOIN account_chats c ON c.creator_account_id=:account AND c.chat_id=r.chat_id
-          WHERE julianday(coalesce(sent_at,removed_at)) >= julianday(:start)-0.00002
-            AND (sent_at IS NULL OR julianday(sent_at) <= julianday(:end)+0.00002)
-            AND (r.chat_id IS NULL OR (c.is_deleted=0 {LIVE_CHAT}))
-          LIMIT :limit
-        """, {"account": account, "start": start, "end": end,
-              "limit": limit})
+          WHERE :low<=:high AND retention_utc_us(coalesce(sent_at,removed_at))>=:low
+            AND (sent_at IS NULL OR retention_utc_us(sent_at)<=:high)
+            AND (r.chat_id IS NULL OR (c.is_deleted=0 {LIVE_CHAT}))"""

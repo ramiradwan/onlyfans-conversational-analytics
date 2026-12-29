@@ -141,7 +141,7 @@ class HistoryAnalyticsSource:
 
     def read_evidence_message(
         self, account_id: str, location: EvidenceLocation, budget: QuestionBudget,
-        *, exclude_system: bool = False, incoming_participant: bool = False,
+        *, now: datetime, exclude_system: bool = False, incoming_participant: bool = False,
     ) -> EvidenceMessage | None:
         """Read one live, undeleted source by its indexed canonical identity."""
 
@@ -151,17 +151,17 @@ class HistoryAnalyticsSource:
         with source_snapshot(self.history.database, budget) as connection:
             return read_transaction_evidence(
                 connection, account_id, location, budget, source_tokens=self._tokens,
-                exclude_system=exclude_system, incoming_participant=incoming_participant,
+                exclude_system=exclude_system, incoming_participant=incoming_participant, now=now,
             )
 
-    def read_erasure_message(self, account_id, location, budget, *, connection):
+    def read_erasure_message(self, account_id, location, budget, *, connection, now):
         """Use the erasure page's own transaction, with a separate deadline for this message."""
         if (self.connection is not None or not self.history.database.owns_connection(connection)
                 or not connection.in_transaction):
             raise ValueError("canonical_snapshot_required")
         with bounded_sql(connection, budget):
             return read_transaction_evidence(
-                connection, account_id, location, budget, source_tokens=self._tokens, exclude_system=True,
+                connection, account_id, location, budget, source_tokens=self._tokens, exclude_system=True, now=now,
             )
 
     def evidence_context_locations(self, db, account_id, location, before, after, budget, *,
@@ -169,6 +169,7 @@ class HistoryAnalyticsSource:
         """Seek UTC time buckets, then order bounded candidates at full precision."""
         from app.analytics.evidence import EvidenceUnavailable
         from app.analytics.query_contracts import utc_instant
+        from app.persistence.retention import analysis_excluded
 
         if any(type(n) is not int or not 0 <= n <= EVIDENCE_CONTEXT_MAX_SIDE for n in (before, after)):
             raise ValueError('evidence_context_limit_invalid')
@@ -192,7 +193,7 @@ class HistoryAnalyticsSource:
         if anchor is None or anchor[0] is None:
             raise EvidenceUnavailable()
         limits = db.execute('SELECT julianday(?),julianday(?)',
-            (cutoff.isoformat(), now.isoformat())).fetchone()
+            (cutoff.isoformat() if cutoff is not None else None, now.isoformat())).fetchone()
         consume()
         if db.execute("""SELECT 1 FROM account_messages INDEXED BY account_messages_context
                 WHERE creator_account_id=? AND chat_id=? AND is_deleted=0
@@ -224,9 +225,9 @@ class HistoryAnalyticsSource:
                     WHERE m.creator_account_id=? AND m.chat_id=? AND m.message_id=?
                     {_LIVE_EVIDENCE} LIMIT 1""",
                     (account_id, location.conversation_id, row[3])).fetchone()
-                if live is not None:
+                if live is not None and not analysis_excluded(db, account_id, row[3]):
                     key = exact_key(row)
-                    if cutoff < key[0] <= now:
+                    if (cutoff is None or cutoff < key[0]) and key[0] <= now:
                         found.append(key)
             buckets[at] = found
             return found
@@ -235,9 +236,9 @@ class HistoryAnalyticsSource:
         partition = account_ref(account_id) if report is not None else None
         anchor_key = exact_key(anchor[1:])
         if report is not None:
-            lower, upper = cutoff.timestamp(), now.timestamp()
+            lower, upper = cutoff.timestamp() if cutoff is not None else None, now.timestamp()
             stamp = anchor_key[0].timestamp()
-            if not lower < stamp <= upper:
+            if (lower is not None and stamp <= lower) or stamp > upper:
                 raise EvidenceUnavailable()
 
             def pinned_bucket(at):
@@ -251,7 +252,7 @@ class HistoryAnalyticsSource:
                     row = db.execute("""SELECT sent_at,winning_stream_epoch,winning_source_seq,message_id
                         FROM account_messages WHERE creator_account_id=? AND chat_id=? AND message_id=?
                         AND is_deleted=0""", (account_id, location.conversation_id, item[0])).fetchone()
-                    if row is None or utc_instant(row[0]).timestamp() != at:
+                    if row is None or utc_instant(row[0]).timestamp() != at or analysis_excluded(db, account_id, item[0]):
                         # Skip stale neighbors. The anchor must still belong to its exact bucket below.
                         continue
                     keys.append(exact_key(row))
@@ -273,7 +274,7 @@ class HistoryAnalyticsSource:
                     next_row = report.execute(f"""SELECT sent_at FROM nlp_report_sources
                         WHERE account_ref=? AND conversation_id=? AND sent_at {relation} ?
                         ORDER BY sent_at {order} LIMIT 1""", (partition, location.conversation_id, at)).fetchone()
-                    if next_row is None or not lower < next_row[0] <= upper:
+                    if next_row is None or (lower is not None and next_row[0] <= lower) or next_row[0] > upper:
                         break
                     at = next_row[0]
                     found.extend(pinned_bucket(at))
@@ -284,7 +285,7 @@ class HistoryAnalyticsSource:
                       AND julianday(sent_at) {relation} ?
                     ORDER BY julianday(sent_at) {order} LIMIT 1""",
                     (account_id, location.conversation_id, at)).fetchone()
-                if next_row is None or not limits[0] <= next_row[0] <= limits[1]:
+                if next_row is None or (limits[0] is not None and next_row[0] < limits[0]) or next_row[0] > limits[1]:
                     break
                 at = next_row[0]
                 found.extend(load_bucket(at))
@@ -341,10 +342,12 @@ class HistoryAnalyticsSource:
     def account_exists(self, creator_account_id: str) -> bool:
         return self.account_revision(creator_account_id) is not None
 
-    def account_read_model(self, creator_account_id: str) -> AccountReadModel:
+    def account_read_model(self, creator_account_id: str, *, cutoff: datetime | None = None) -> AccountReadModel:
         from app.analytics.errors import ProjectionUnavailable
         from app.analytics.source_coverage import AcquisitionCoverage
         from app.analytics.source_snapshot import instant, message_kind_column
+        from app.persistence.deletion_scope import retention_utc_us
+        from app.persistence.retention import analysis_allowed_sql
 
         with self._snapshot() as connection:
             head = connection.execute(
@@ -380,14 +383,18 @@ class HistoryAnalyticsSource:
                 }
 
             kind_column = message_kind_column(connection)
+            # Filter before reading a body, including in an offline rebuild.
+            earliest = None if cutoff is None else retention_utc_us(cutoff.isoformat())
             messages = connection.execute(
                 f"""SELECT chat_id,message_id,text,sent_at,direction,
                           winning_stream_epoch,winning_source_seq,{kind_column},sender_platform_user_id
-                     FROM account_messages
+                     FROM account_messages AS m
                     WHERE creator_account_id=? AND is_deleted=0
+                      AND (?2 IS NULL OR retention_utc_us(sent_at)>?2)
+                      AND {analysis_allowed_sql(connection)}
                     ORDER BY chat_id,sent_at,winning_stream_epoch,
                              winning_source_seq,message_id""",
-                (creator_account_id,),
+                (creator_account_id, earliest),
             ).fetchall()
             ordinals: dict[str, int] = {}
             for row in messages:
@@ -421,7 +428,7 @@ class UnreadableEvidence:
     sender_id: str = field(repr=False)
 
 
-def read_transaction_evidence(connection, account_id, location, budget, *, exclude_system=False,
+def read_transaction_evidence(connection, account_id, location, budget, *, now: datetime, exclude_system=False,
                               incoming_participant=False, distinguish_unreadable=False, ordinary_only=False,
                               source_tokens: SourceTokens | None = None):
     """Read the message and any required source token from the same canonical transaction."""
@@ -434,7 +441,10 @@ def read_transaction_evidence(connection, account_id, location, budget, *, exclu
             from app.analytics.evidence import EvidenceUnavailable
             raise EvidenceUnavailable()
         source_state_token = f"{token.schema}:{token.value}:{token.revision}"
-    row = _read_evidence_row(connection, account_id, location, exclude_system=exclude_system,
+    from app.persistence.retention import account_retention
+
+    cutoff = account_retention(connection, account_id).analysis_cutoff(now)
+    row = _read_evidence_row(connection, account_id, location, exclude_system=exclude_system, after=cutoff,
                              incoming_participant=incoming_participant, distinguish_unreadable=distinguish_unreadable,
                              ordinary_only=ordinary_only)
     budget.check()
@@ -499,10 +509,10 @@ def first_creator_evidence_location(connection, account_id, locations, budget):
     return None
 
 
-def read_incoming_participant_evidence(connection, account_id, locations, budget):
+def read_incoming_participant_evidence(connection, account_id, locations, budget, *, after=None):
     """Read a bounded page of live messages from known correspondents in this transaction."""
     return {key: message for key, (message, _) in
-            read_report_evidence(connection, account_id, locations, budget, incoming_only=True).items()}
+            read_report_evidence(connection, account_id, locations, budget, incoming_only=True, after=after).items()}
 
 
 REPORT_EVIDENCE_RECORD_COST = 2
@@ -523,7 +533,7 @@ def read_report_evidence(connection, account_id, locations, budget, *, incoming_
         budget.consume(REPORT_EVIDENCE_RECORD_COST * len(requested))
     result = {}
     columns = _EVIDENCE_COLUMNS if titles is None else _LIVE_EVIDENCE_COLUMNS + ",c.display_name,c.platform_user_id"
-    for row in _evidence_page(connection, account_id, requested, columns=columns, incoming_only=incoming_only):
+    for row in _evidence_page(connection, account_id, requested, columns=columns, incoming_only=incoming_only, after=after):
         budget.check()
         key = row["chat_id"], row["message_id"]
         if titles is not None:
@@ -532,8 +542,6 @@ def read_report_evidence(connection, account_id, locations, budget, *, incoming_
         message = _transaction_message(account_id, requested[key], row,
                                        stored_version_kept=titles is not None and bool(row["stored_version_kept"]))
         if after is not None:
-            if message.sent_at.timestamp() <= after:
-                continue
             budget.consume(REPORT_EVIDENCE_RECORD_COST)
         result[key] = message, bool(row['participant'] and row['sender_platform_user_id'].strip())
     budget.check()
@@ -548,13 +556,22 @@ def incoming_participant_times(connection, account_id, locations):
             for row in _evidence_page(connection, account_id, locations, columns="m.sent_at,m.sender_platform_user_id")}
 
 
-def _evidence_page(connection, account_id, requested, *, columns=_EVIDENCE_COLUMNS, incoming_only=True, ordinary_only=False):
+def _evidence_page(connection, account_id, requested, *, columns=_EVIDENCE_COLUMNS, incoming_only=True,
+                   ordinary_only=False, after=None):
+    from app.persistence.database import retention_utc_us
+    from app.persistence.retention import analysis_allowed_sql
     from app.analytics.query_facts import imported_history_kind
 
     placeholders = ",".join("(?,?)" for _ in requested)
     params = [part for key in requested for part in key]
     participant = "m.direction='inbound' AND length(trim(m.sender_platform_user_id))>0 AND m.sender_platform_user_id=c.platform_user_id"
-    restriction = f"AND {participant}" if incoming_only else ""
+    restriction = f"AND {analysis_allowed_sql(connection)}"
+    params.append(account_id)
+    if after is not None:
+        restriction += " AND retention_utc_us(m.sent_at)>?"
+        params.append(retention_utc_us(after.isoformat()))
+    if incoming_only:
+        restriction += f" AND {participant}"
     if ordinary_only:
         restriction += " AND m.lifecycle_origin='ordinary'"
     # CROSS JOIN keeps the requested page as the outer loop. Without it a full page makes the planner
@@ -566,7 +583,7 @@ def _evidence_page(connection, account_id, requested, *, columns=_EVIDENCE_COLUM
              WHERE requested.chat=m.chat_id AND requested.message=m.message_id
                AND m.creator_account_id=? {restriction}
                AND {_EVIDENCE_TEXT_BOUNDS} {_LIVE_EVIDENCE}""",
-        (*params, account_id, MAX_EVIDENCE_TEXT_CHARS, 4 * MAX_EVIDENCE_TEXT_CHARS),
+        (*params, MAX_EVIDENCE_TEXT_CHARS, 4 * MAX_EVIDENCE_TEXT_CHARS),
     )
     for row in rows:
         if (not incoming_only or row["sender_platform_user_id"].strip()) and imported_history_kind(row["event_kind_json"], row["chat_id"]) != "system":
@@ -574,10 +591,12 @@ def _evidence_page(connection, account_id, requested, *, columns=_EVIDENCE_COLUM
 
 
 def _read_evidence_row(connection, account_id, location, *, exclude_system, incoming_participant=False,
-                       distinguish_unreadable=False, ordinary_only=False):
+                       distinguish_unreadable=False, ordinary_only=False, after=None):
+    from app.persistence.retention import analysis_allowed_sql
+
     if incoming_participant:
         return next(_evidence_page(connection, account_id, [(location.conversation_id, location.message_id)],
-                                   columns=_LIVE_EVIDENCE_COLUMNS, ordinary_only=ordinary_only), None)
+                                   columns=_LIVE_EVIDENCE_COLUMNS, ordinary_only=ordinary_only, after=after), None)
     kind_column = ",m.event_kind_json" if exclude_system else ""
     columns = _LIVE_EVIDENCE_COLUMNS
     restriction = f'AND {_EVIDENCE_TEXT_BOUNDS}'
@@ -588,11 +607,14 @@ def _read_evidence_row(connection, account_id, location, *, exclude_system, inco
         restriction += " AND m.lifecycle_origin='ordinary'"
     text_bounds = (MAX_EVIDENCE_TEXT_CHARS, MAX_EVIDENCE_TEXT_CHARS * 4)
     location_params = (account_id, location.message_id, location.conversation_id)
+    if after is not None:
+        restriction = "AND retention_utc_us(m.sent_at)>retention_utc_us(?) " + restriction
+        location_params += (after.isoformat(),)
     params = (*text_bounds, *location_params) if distinguish_unreadable else (*location_params, *text_bounds)
     row = connection.execute(
         f"""SELECT {columns}{kind_column} FROM {_EVIDENCE_TABLES}
             WHERE m.creator_account_id=? AND m.message_id=? AND m.chat_id=?
-              {restriction} {_LIVE_EVIDENCE}
+              AND {analysis_allowed_sql(connection)} {restriction} {_LIVE_EVIDENCE}
             LIMIT 1""", params,
     ).fetchone()
     if exclude_system and row is not None:

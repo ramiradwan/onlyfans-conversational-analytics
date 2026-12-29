@@ -1,6 +1,5 @@
 
 """Read source-backed mentions and subjects from a saved publication."""
-from datetime import timedelta
 from hashlib import sha256
 from math import isfinite
 from time import monotonic
@@ -10,7 +9,6 @@ from app.analytics.canonical_source import (
 )
 from app.analytics.errors import InvalidAnalyticsRequest
 from app.analytics.evidence_contracts import MAX_EVIDENCE_CONTEXT_BYTES, EvidenceLocation, browser_span
-from app.analytics.historical_derivation import PARTICIPANT_ANALYTICS_MAX_DAYS, historical_retention_cutoff
 from app.analytics.nlp_literal_read import literal_unavailable
 from app.analytics.nlp_literals import POLICY
 from app.analytics.nlp_report_read import (
@@ -163,7 +161,7 @@ def read(resources, policy, request, budget):
                 evidence = _fan_page(db, ref, subject, request)
             else:
                 rows, evidence = _read_pages(db, ref, request, spellings=state.setdefault('spellings', []))
-        period = AnalyticsWindow(scope=WindowScope.REQUESTED, start=historical_retention_cutoff(cut),
+        period = AnalyticsWindow(scope=WindowScope.REQUESTED, start=state['retention'].analysis_cutoff(cut),
                                  end=max(cut, newest or cut))
         page = dict(publication=publication, normalization_sha256=normalization, subject_id=subject_id,
                     requested_window=period, effective_window=effective,
@@ -281,11 +279,11 @@ def _reference(message, state, span=None):
 def _mention(db, source, account, fan, state, hit, now, budget, bindings, *, through, report, advanced):
     location = EvidenceLocation(conversation_id=hit['conversation_id'], message_id=hit['message_id'])
     locations, anchor, _, _ = source.evidence_context_locations(
-        db, account, location, 0, NEXT_MESSAGE_LIMIT, budget, cutoff=historical_retention_cutoff(now), now=through,
+        db, account, location, 0, NEXT_MESSAGE_LIMIT, budget, cutoff=state['retention'].analysis_cutoff(now), now=through,
         report=report if advanced else None)
     if anchor != 0 or not 1 <= len(locations) <= NEXT_MESSAGE_LIMIT + 1 or locations[0] != location:
         raise ReportReadUnavailable('report_evidence_changed', maintain=True)
-    message = read_transaction_evidence(db, account, location, budget, incoming_participant=True)
+    message = read_transaction_evidence(db, account, location, budget, incoming_participant=True, now=now)
     span = SourceSpan(start=hit['span_start'], end=hit['span_end'])
     if (message is None or message.direction != 'inbound' or participant_ref(account, message.sender_id) != fan
             or span.end > len(message.text) or message.sent_at != _instant(hit['sent_at'])
@@ -294,13 +292,15 @@ def _mention(db, source, account, fan, state, hit, now, budget, bindings, *, thr
     reference = _reference(message, state, span)
     if reference.message_ref != hit['source_ref'] or reference.source_version_digest != 'sha256:' + hit['source_version']:
         raise ReportReadUnavailable('report_evidence_changed', maintain=True)
-    expiry = _instant(hit['valid_until'])
+    expiry = _instant(hit['valid_until']) if hit['valid_until'] is not None else None
     bindings.append((reference, location, expiry))
 
     following = {'state': 'not_within' if len(locations) > NEXT_MESSAGE_LIMIT else 'none_yet', 'reference': None}
     next_location = first_creator_evidence_location(db, account, locations[1:], budget)
     if next_location is not None:
-        candidate = read_transaction_evidence(db, account, next_location, budget, distinguish_unreadable=True)
+        candidate = read_transaction_evidence(db, account, next_location, budget, distinguish_unreadable=True, now=now)
+        if candidate is None:
+            raise ReportReadUnavailable('report_evidence_changed', maintain=True)
         if isinstance(candidate, UnreadableEvidence):
             following = {'state': 'unreadable', 'reference': None}
         else:
@@ -311,7 +311,7 @@ def _mention(db, source, account, fan, state, hit, now, budget, bindings, *, thr
             if saved is None or next_reference.source_version_digest != 'sha256:' + saved[0]:
                 raise ReportReadUnavailable('report_evidence_changed', maintain=True)
             bindings.append((next_reference, next_location,
-                             candidate.sent_at + timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)))
+                             state['retention'].analysis_due(candidate.sent_at)))
             following = {'state': 'found', 'reference': next_reference}
     return dict(reference=reference, sent_at=message.sent_at, literal_key=hit['literal_key'], next=following)
 
