@@ -15,6 +15,7 @@ from app.persistence.catchup import CatchupLedger
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import InvariantViolation
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
+from app.transport.manager import bridge_freshness
 from test_history_v2 import (
     ACCOUNT_ID, INSTALLATION_ID, STREAM_ID, authorize_history, begin, chat, chunk,
     commit, commit_base_snapshot, delta, identity, message, raw_message,
@@ -102,6 +103,23 @@ def test_no_agent_admission_does_not_claim_extension_version_is_outdated(rig):
     with rig.h.database.transaction() as connection:
         connection.execute("DELETE FROM message_catchup WHERE creator_account_id=?", (ACCOUNT_ID,))
     assert state(rig)["reason"] == "extension_offline"
+
+
+@pytest.mark.parametrize("desired", [None, "not_started", "revoked"])
+def test_history_off_does_not_request_a_terms_review_or_allow_a_check(rig, desired):
+    with rig.h.database.transaction() as c:
+        if desired is None:
+            c.execute("DELETE FROM history_settings WHERE creator_account_id=?", (ACCOUNT_ID,))
+        else:
+            c.execute("UPDATE history_settings SET desired_state=?,consent_revision=NULL WHERE creator_account_id=?",
+                      (desired, ACCOUNT_ID))
+    value = state(rig)
+    assert (value["status"], value["reason"]) == ("paused", "history_off")
+    result = rig.l.begin(ACCOUNT_ID, request(), now=START)
+    assert (result["result"], result["reason"]) == ("deferred", "not_runnable")
+    assert bridge_freshness(value, SimpleNamespace(capabilities={"state.catchup_freshness.v2"})) == value
+    legacy = bridge_freshness(value, SimpleNamespace(capabilities=set()))
+    assert (legacy["status"], legacy["reason"]) == ("behind", "check_incomplete")
 
 
 def test_expired_capture_reason_does_not_override_current_settings(rig):

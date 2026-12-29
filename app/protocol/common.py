@@ -376,7 +376,7 @@ class LiveFreshness(StrictModel):
 class CatchupFreshness(StrictModel):
     status: Literal["paused", "checking", "never_checked", "behind", "current"]
     reason: Literal[
-        "user_paused", "consent_needed", "extension_offline", "no_onlyfans_tab",
+        "user_paused", "history_off", "consent_needed", "extension_offline", "no_onlyfans_tab",
         "onlyfans_sleeping", "account_changed", "applying_settings", "capture_off",
         "extension_outdated", "catch_up", "canary", "awaiting_check", "daily_cap",
         "check_incomplete", "not_observing", "chats_unreadable",

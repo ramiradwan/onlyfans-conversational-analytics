@@ -30,6 +30,11 @@ export const desktopSetup = {
   failed: { title: 'Connection didn’t finish', body: 'In the desktop app, choose “Connect extension” to try again.' },
 } as const;
 
+export function reconnectAdvice(status: ConsentStatus | null, pairing: PairingView) {
+  return status?.phase === 'identity' && pairing.state === 'paired'
+    ? 'Open OnlyFans in this browser and keep the desktop app running.' : null;
+}
+
 export const CUSTOMER_STATES = Object.freeze({
   ANALYTICS_OFF: 'analytics_off',
   PREVIEW_AVAILABLE: 'preview_available',
@@ -164,7 +169,7 @@ export function deriveCustomerJourney({
       id: CUSTOMER_STATES.DESKTOP_APP_UNAVAILABLE,
       tone: trying ? 'progress' : 'warning',
       title: trying ? desktopSetup.waiting.title : desktopSetup.unconfirmed.title,
-      body: trying ? '' : desktopSetup.unconfirmed.body,
+      body: trying ? '' : reconnectAdvice(status, pairing) ?? desktopSetup.unconfirmed.body,
       primaryAction: trying ? null : 'open_desktop',
       primaryLabel: trying ? null : 'Open desktop app',
       secondaryAction: null,

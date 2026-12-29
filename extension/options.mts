@@ -3,6 +3,7 @@ import {
   DESKTOP_HANDOFF_WINDOW_KEY,
 } from './contracts/browser.mts';
 import { createSurfaceClient, isFullFamilyStatus, NoticeError, openSurface, send, type SurfaceModel } from './ui/surface-client.mts';
+import { reconnectAdvice } from './runtime/customer-journey.mts';
 import { desktopOwnsCapture, isPreview, manualPairingAction, phaseLabel } from './ui/presentation.mts';
 import { element, main, dialog, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mts';
 import { transition, restoreAccess, allowHistory } from './ui/actions.mts';
@@ -102,7 +103,8 @@ function render(model: SurfaceModel) {
   text('history-status', status ? historyNote : '');
   if (!status) return;
   main().dataset.ready = 'true';
-  text('mode-label', phaseLabel(status));
+  const reconnect = reconnectAdvice(status, model.pairing);
+  text('mode-label', reconnect ? 'Not connected' : phaseLabel(status));
   text('site-access', historyOnly ? 'Site access is off. Message history permission is still granted.'
     : status.onlyfans_permission ? 'Allowed' : 'Not allowed');
   const hasAccess = status.onlyfans_permission || status.history_permission;
@@ -114,8 +116,8 @@ function render(model: SurfaceModel) {
     || (status.consent.mode === 'paused' && model.pairing.state === 'paired' && desktopOwnsCapture(model));
   page.lock('open-dashboard', !desktopAvailable);
   page.lock('manage-desktop-data', !desktopAvailable);
-  const guidance = desktopAvailable ? '' : isFullFamilyStatus(status) ? 'Open the desktop app on this computer.'
-    : isPreview(status) ? 'Preview works without the desktop app.' : '';
+  const guidance = desktopAvailable ? '' : reconnect ?? (isFullFamilyStatus(status) ? 'Open the desktop app on this computer.'
+    : isPreview(status) ? 'Preview works without the desktop app.' : '');
   text('brain-status', deliveryNotice(model) || guidance);
   renderReadiness(model);
   // While the desktop app can control this browser, its Disconnect removes both sides.

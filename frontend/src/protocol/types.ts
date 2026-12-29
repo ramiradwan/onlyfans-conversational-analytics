@@ -716,7 +716,7 @@ export interface UpdateHistorySettingsRequest {
 
 export interface CatchupFreshness {
   status: 'paused' | 'checking' | 'never_checked' | 'behind' | 'current';
-  reason: 'user_paused' | 'consent_needed' | 'extension_offline' | 'no_onlyfans_tab' |
+  reason: 'user_paused' | 'history_off' | 'consent_needed' | 'extension_offline' | 'no_onlyfans_tab' |
     'onlyfans_sleeping' | 'account_changed' | 'applying_settings' | 'capture_off' |
     'extension_outdated' | 'catch_up' | 'canary' | 'awaiting_check' | 'daily_cap' | 'check_incomplete' | 'not_observing' | 'chats_unreadable' | null;
   unreadable_chats?: number;

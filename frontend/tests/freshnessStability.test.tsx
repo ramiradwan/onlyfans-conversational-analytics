@@ -15,6 +15,7 @@ import type { CatchupFreshness } from '../src/protocol';
 import { theme } from '../src/theme';
 import { connectionGrace, createConnectionGrace } from '../src/utils/connectionGrace';
 import { formatSlotDateTime, presentFreshness } from '../src/utils/freshnessPresentation';
+import { catchingUp } from '../src/utils/statusCopy';
 
 const now = new Date('2026-10-02T12:00:00Z');
 const fresh = (status: CatchupFreshness['status'], reason: CatchupFreshness['reason'] = null): CatchupFreshness => ({
@@ -25,6 +26,14 @@ const present = (freshness: CatchupFreshness | null) => presentFreshness({ fresh
 afterEach(() => { cleanup(); connectionGrace.dispose(); vi.useRealTimers(); });
 
 describe('freshness evidence', () => {
+  it('distinguishes disabled history from a terms review or work in progress', () => {
+    const off = fresh('paused', 'history_off');
+    expect(present(off).label).toBe('Message history is off');
+    expect(present(off).action).toBeUndefined();
+    expect(present(fresh('paused', 'consent_needed')).action?.destination).toBe('setup');
+    expect(catchingUp({ messagesVerified: false, catchupFreshness: off })).toBe(false);
+    expect(catchingUp({ messagesVerified: false, catchupFreshness: fresh('checking', 'catch_up') })).toBe(true);
+  });
   it('shows at most three detail facts', () => {
     const value = { ...fresh('behind', 'awaiting_check'), last_closed_at: now.toISOString(), observing_since: now.toISOString() };
     const view = render(<ThemeProvider theme={theme}><FreshnessStatus freshness={value} bridge="connected" messages="Behind" snapshotUsable now={now} timeZone="UTC" /></ThemeProvider>);

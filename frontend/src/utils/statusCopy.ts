@@ -1,5 +1,6 @@
 import type {
   AgentStatePayload,
+  CatchupFreshness,
   HistoricalCoverage,
   LiveFreshness,
   ProtocolErrorPayload,
@@ -64,11 +65,15 @@ export function extensionLabel(connection: ExtensionConnection): (typeof EXTENSI
   }
 }
 
-export function browserSummary(connection: ExtensionConnection, browser: AgentStatePayload['browser'], current = true) {
+export function catchingUp(state: { messagesVerified?: boolean; catchupFreshness?: CatchupFreshness | null }) {
+  return !state.messagesVerified && state.catchupFreshness?.reason !== 'history_off';
+}
+
+export function browserSummary(connection: ExtensionConnection, browser: AgentStatePayload['browser'], checkingMessages = false) {
   if (connection !== 'connected') return extensionLabel(connection);
   if (!browser) return 'Checking…';
   if (browser.legal_review_required || browser.site_access !== 'granted') return 'Needs attention';
-  return browser.capture === 'paused' ? 'Paused' : browser.capture === 'off' ? 'Off' : current ? 'Connected' : 'Catching up';
+  return browser.capture === 'paused' ? 'Paused' : browser.capture === 'off' ? 'Off' : checkingMessages ? 'Catching up' : 'Connected';
 }
 
 export const SOFTWARE_UPDATE_REQUIRED_TEXT = 'Update Conversation Analytics to continue.';

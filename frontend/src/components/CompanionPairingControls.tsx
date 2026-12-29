@@ -30,6 +30,7 @@ import {
   EXTENSION_LABELS,
   extensionConnection,
   browserSummary,
+  catchingUp,
   type ExtensionConnection,
 } from '../utils/statusCopy';
 
@@ -212,7 +213,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
   const active = status !== null && !terminal(status);
   const awaiting = active && status.state === 'awaiting_confirmation';
   const starting = active || openingWindow || pendingPairing || opening;
-  const currentMessages = useSyncExternalStore(bridgeTransportStore.subscribe, () => bridgeTransportStore.getState().messagesVerified);
+  const checkingMessages = useSyncExternalStore(bridgeTransportStore.subscribe, () => catchingUp(bridgeTransportStore.getState()));
   const connected = Boolean(connectedCount);
 
   useEffect(() => {
@@ -236,9 +237,9 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
   const sectionStatus: SectionStatus<(typeof BROWSER_STATUS_LABELS)[number]> | null = !appConnected ? null : starting
     ? { label: 'Connecting', tone: 'info' }
     : connected
-      ? { label: browserSummary(connection, browser, currentMessages), tone: connection === 'unknown' || connection === 'applying_settings' ? 'default'
+      ? { label: browserSummary(connection, browser, checkingMessages), tone: connection === 'unknown' || connection === 'applying_settings' ? 'default'
         : connection !== 'connected' || browser?.legal_review_required || browser && browser.site_access !== 'granted' ? 'warning'
-          : browser?.capture === 'active' && currentMessages ? 'success' : 'default' }
+          : browser?.capture === 'active' && !checkingMessages ? 'success' : 'default' }
       : connectedCount === null
         ? !embedded && (lastKnownCount !== null || listFeedback?.failed)
           ? { label: 'Needs attention', tone: 'warning' }

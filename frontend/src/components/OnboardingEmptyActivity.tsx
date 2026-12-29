@@ -14,15 +14,15 @@ const CONNECTION_LABELS = [...EXTENSION_LABELS, 'Paused', 'Off'] as const;
 
 /** Browser extension row for the dashboard. While the app itself is not connected the row shows no status,
  * because the header names that loss and the extension's state is not known. */
-export function DashboardConnection({ browser, connection, desktopConnected, canViewSettings, current, action }: {
+export function DashboardConnection({ browser, connection, desktopConnected, canViewSettings, checkingMessages, action }: {
   browser: BrowserSurfacePayload | null;
   connection: ExtensionConnection;
   desktopConnected: boolean;
-  current: boolean;
+  checkingMessages: boolean;
   action?: ReactNode;
   canViewSettings: boolean;
 }) {
-  const status = desktopConnected ? browserSummary(connection, browser, current) : null;
+  const status = desktopConnected ? browserSummary(connection, browser, checkingMessages) : null;
   return <Panel component="section" aria-labelledby="empty-connection-title"
     sx={{ maxWidth: 560, display: 'grid', alignItems: 'center', columnGap: 2, px: { xs: 2.5, md: 3 }, py: 2,
       // The status follows its name, and the action takes the rest, so neither moves when the other changes.

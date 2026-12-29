@@ -110,6 +110,11 @@ test('returning paired user gets an unconfirmed connection without assuming the 
   assert.equal(result.primaryAction, 'open_desktop');
   assert.equal(result.title, 'Connection not confirmed');
   assert.doesNotMatch(result.title + result.body, /app.*(closed|stopped|unavailable)/i);
+  assert.equal(result.body, 'Open OnlyFans in this browser and keep the desktop app running.');
+  const known = deriveCustomerJourney({
+    status: status({ phase: 'full' }), pairing: pairing('paired'), desktopRuntimeReachable: false,
+  });
+  assert.equal(known.body, 'Open the desktop app to finish connecting.');
 });
 
 test('a confirmed active connection attempt differs from an unconfirmed result', () => {
