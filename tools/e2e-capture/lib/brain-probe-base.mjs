@@ -106,9 +106,10 @@ export async function establishBrowserWebAuthnSession(page, authDatabasePath, { 
   try {
     await locked.goto(BRAIN_ORIGIN, { waitUntil: 'domcontentloaded' });
     await locked.getByRole('button', { name: /create passkey|set up a passkey/i }).waitFor();
-    const connected = locked.waitForEvent('websocket', socket => new URL(socket.url()).pathname === '/ws/bridge');
-    await completeBrowserWebAuthnCeremony(page);
-    await connected;
+    await Promise.all([
+      locked.waitForEvent('websocket', socket => new URL(socket.url()).pathname === '/ws/bridge'),
+      completeBrowserWebAuthnCeremony(page),
+    ]);
     await locked.getByRole('button', { name: /create passkey|set up a passkey/i }).waitFor({ state: 'detached' });
   } finally { await locked.close(); }
 }
