@@ -9,11 +9,12 @@ from app.analytics.factory import create_analytics_stores
 from app.analytics.canonical_source import HistoryAnalyticsSource
 from app.analytics.database import ProjectionsDatabase
 from app.analytics.graph_export import export_account
-from tests.message_analysis_fixture import settle_rows
+from app.analytics.message_analysis.read import MessageAnalysisUnavailable
 from app.persistence.backup import backup_canonical_database, backup_projections_database, verify_backup
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.retention import CreatorVaultRetention
 from app.persistence.retention_restore import restore_backup_pair_with_deletion_barriers
+from tests.message_analysis_fixture import World, settle_rows, stored_rows
 from tests.retired_graph_fixture import earlier_catalog, seed_retired_graph
 
 pytestmark = [pytest.mark.ci_tier('integration')]
@@ -80,6 +81,46 @@ def test_old_projection_cohort_cannot_resurrect_deleted_workspace_data(tmp_path:
     stores.projections.close()
 
 
+@pytest.mark.parametrize("gate,days", [("closed", 90), ("closed", 365), ("open", 90), ("open", 365), ("open", None)])
+def test_restore_rebuilds_only_unexpired_analysis(tmp_path, monkeypatch, gate, days):
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", gate)
+    world = World(tmp_path, now=datetime.now(timezone.utc))
+    account, = world.accounts
+    policy = world.retention.set_policy(
+        account.name, "finite" if days else "indefinite_until_delete",
+        finite_horizon_days=days, creator_action_ref="archive",
+    )
+    assert policy.analysis_days == (days if gate == "open" else 90)
+    # Summary scores end at 90 days even when archive questions can still use the messages.
+    chat = world.add_chat(account)
+    old = world.add_message(account, chat, world.now - timedelta(days=89))
+    recent = world.add_message(account, chat, world.now - timedelta(days=2))
+    world.follow()
+    assert {row.message_id for row in stored_rows(world, account).values()} == {old, recent}
+    messages, analysis = tmp_path / "messages.backup", tmp_path / "analysis.backup"
+    backup_canonical_database(world.messages, messages)
+    backup_projections_database(world.rows, analysis)
+
+    world.now += timedelta(days=1)
+    restore_backup_pair_with_deletion_barriers(
+        messages, world.messages.path, projections_backup=analysis,
+        projections_destination=world.rows.path, now=world.now,
+    )
+    world.open(tmp_path)
+    with pytest.raises(MessageAnalysisUnavailable), world.read(account):
+        pytest.fail("published stale analysis before reconciliation")
+    # Shared periods are enforced during restore. Earlier policies use the ordinary sweep.
+    if gate == "closed":
+        world.retention.enforce(account.name)
+    with world.messages.read() as db:
+        kept = {row[0] for row in db.execute("SELECT message_id FROM account_messages")}
+        assert kept == ({recent} if days == 90 else {old, recent})
+    world.follow()
+    with world.read(account) as state:
+        state.require_filled(None)
+    assert [row.message_id for row in stored_rows(world, account).values()] == [recent]
+
+
 def test_standalone_restore_retires_exempt_generations_and_verifies_staged_store(tmp_path, monkeypatch):
     from app.persistence import backup
 
@@ -138,6 +179,9 @@ def test_retirement_compacts_the_encrypted_file_once(tmp_path: Path, monkeypatch
     monkeypatch.setattr(_TrackedConnection, "execute", observe)
     upgraded = ProjectionsDatabase(path)
     with upgraded.read() as connection:
+        for name in ("projection_generations", "graph_segment_chunks"):
+            assert connection.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (name,)).fetchone() is None
+        assert not connection.execute("SELECT 1 FROM message_analysis").fetchone()
         assert connection.execute("PRAGMA secure_delete").fetchone()[0] == 1
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
