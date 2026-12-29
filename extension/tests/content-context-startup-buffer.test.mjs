@@ -23,7 +23,7 @@ const bundle = (await build({
   bundle: true,
   format: 'iife',
   platform: 'browser',
-  target: ['chrome132'],
+  target: ['chrome138'],
   write: false,
 })).outputFiles[0].text;
 

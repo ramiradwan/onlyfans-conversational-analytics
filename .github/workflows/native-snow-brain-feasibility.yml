@@ -189,21 +189,21 @@ jobs:
           node extension/qualification/companion-popup-browser.mjs playwright tools/native-snow-brain-spike/popup-current.json
           if ($LASTEXITCODE -ne 0) { throw "current browser pairing window qualification failed" }
 
-      - name: Qualify production client, native routes, and hostile origin on Chrome 132
+      - name: Qualify production client, native routes, and hostile origin on Chrome 138
         shell: pwsh
         timeout-minutes: 8
         run: |
-          $root = Join-Path $env:RUNNER_TEMP "production-companion-chrome132"
-          npx --yes @puppeteer/browsers@3.2.2 install chrome@132.0.6834.159 --path $root
+          $root = Join-Path $env:RUNNER_TEMP "production-companion-chrome138"
+          npx --yes @puppeteer/browsers@3.2.2 install chrome@138.0.7204.183 --path $root
           if ($LASTEXITCODE -ne 0) { throw "minimum browser installation failed" }
           $browser = (Get-ChildItem $root -Filter chrome.exe -File -Recurse | Select-Object -First 1).FullName
           if (-not $browser) { throw "minimum browser executable missing" }
           $env:PYTHON = $env:PRODUCTION_PYTHON
-          node extension/qualification/companion-origin-browser.mjs "$browser" tools/native-snow-brain-spike/origin-chrome132.json
+          node extension/qualification/companion-origin-browser.mjs "$browser" tools/native-snow-brain-spike/origin-chrome138.json
           if ($LASTEXITCODE -ne 0) { throw "minimum browser origin qualification failed" }
-          node extension/qualification/companion-production-browser.mjs "$browser" tools/native-snow-brain-spike/production-chrome132.json --readiness-epoch
+          node extension/qualification/companion-production-browser.mjs "$browser" tools/native-snow-brain-spike/production-chrome138.json --readiness-epoch
           if ($LASTEXITCODE -ne 0) { throw "minimum browser production session qualification failed" }
-          node extension/qualification/companion-popup-browser.mjs "$browser" tools/native-snow-brain-spike/popup-chrome132.json
+          node extension/qualification/companion-popup-browser.mjs "$browser" tools/native-snow-brain-spike/popup-chrome138.json
           if ($LASTEXITCODE -ne 0) { throw "minimum browser pairing window qualification failed" }
 
       - name: Record toolchain, hashes, and qualification verdict
@@ -222,9 +222,9 @@ jobs:
           def evidence(name):
               path = root/name
               return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
-          production = {target: evidence(f'production-{target}.json') for target in ('current', 'chrome132')}
-          origins = {target: evidence(f'origin-{target}.json') for target in ('current', 'chrome132')}
-          popup = {target: evidence(f'popup-{target}.json') for target in ('current', 'chrome132')}
+          production = {target: evidence(f'production-{target}.json') for target in ('current', 'chrome138')}
+          origins = {target: evidence(f'origin-{target}.json') for target in ('current', 'chrome138')}
+          popup = {target: evidence(f'popup-{target}.json') for target in ('current', 'chrome138')}
           production_ok = all(value and value.get('result') == 'passed' for value in production.values())
           qualified_native_sha = os.environ.get('NATIVE_MODULE_SHA256')
           production_native_ok = bool(qualified_native_sha) and all(value and value.get('native', {}).get('module_sha256') == qualified_native_sha for value in production.values())

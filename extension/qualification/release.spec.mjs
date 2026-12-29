@@ -213,8 +213,7 @@ test('extracted release starts disabled, records UI choices and deletes without 
     context.on('request', (request) => {
       if (/^(https?:|wss?:)/.test(request.url())) requests.push(new URL(request.url()).origin);
     });
-    // Chromium 132 predates the CDP action command. Check listener registration
-    // and use the packaged Options entry there and in the isolated Edge smoke.
+    // Check listener registration everywhere. Use Options on the minimum version and Edge.
     await expect.poll(() => worker.evaluate(() => chrome.action?.onClicked.hasListeners())).toBe(true);
     const scenarios = ['toolbar_listener_registered'];
     const toolbar = label === 'current';

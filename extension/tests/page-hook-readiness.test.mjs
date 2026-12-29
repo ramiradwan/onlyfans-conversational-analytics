@@ -20,7 +20,7 @@ import { statusLabel } from '../ui/presentation.mts';
 import { browserSurface } from '../runtime/browser-surface.mts';
 
 const bundle = (await build({ entryPoints: [fileURLToPath(new URL('../page-hook.mts', import.meta.url))],
-  bundle: true, format: 'iife', platform: 'browser', target: ['chrome132'], write: false,
+  bundle: true, format: 'iife', platform: 'browser', target: ['chrome138'], write: false,
 })).outputFiles[0].text;
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const chat = { id: 'chat-a', withUser: { id: 'fan-a', name: 'Synthetic' }, updatedAt: '2030-01-01T00:00:00Z' };

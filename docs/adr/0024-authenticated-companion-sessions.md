@@ -89,7 +89,11 @@ Loopback reachability proves nothing about who is listening. The installation ke
 - A process that holds the loopback port without the installation key cannot complete pairing or a session. It receives no Full-mode data before Agent refuses it.
 - Pairing tests reject each of the following: an unknown trust-set key, wrong grant audience or type, expired grants past grace, a mismatch between grant and installation key, an account mismatch, a lower generation, a reused nonce, a second request in one window, and an expired window.
 - Session tests cover replay, reordering, modification, oversize frames, deadlines, cancellation, late completion, grant expiry mid-session, revocation on each side, and standalone Preview.
-- Chrome 132 and current stable Chrome qualify the service-worker WebSocket, WebAssembly loading under the extension CSP, suspension and restart, and persistence of the non-exportable identity.
+- Chrome 138 and current stable Chrome qualify the service-worker WebSocket, WebAssembly loading under the extension CSP, suspension and restart, and persistence of the non-exportable identity.
+
+## Amendment (2026-12-29)
+
+Chrome 138 is the minimum for desktop sign-in. Earlier versions can reject the required `__Host-` cookie at `http://bridge.localhost:17871`. The cookie requirements in [ADR 0009](0009-local-first-topology-and-persistence.md) stay in force.
 
 ## Related
 

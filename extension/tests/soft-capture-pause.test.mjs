@@ -10,7 +10,7 @@ import { createAccountBoundCaptureMessageBridge } from '../transport/account-bou
 
 const bundles = await Promise.all(['page-hook', 'content'].map(async (name) => (
   await build({ entryPoints: [fileURLToPath(new URL(`../${name}.mts`, import.meta.url))],
-    bundle: true, write: false, format: 'iife', platform: 'browser', target: ['chrome132'],
+    bundle: true, write: false, format: 'iife', platform: 'browser', target: ['chrome138'],
   })).outputFiles[0].text));
 const flush = async () => { for (let i = 0; i < 12; i += 1) await new Promise(setImmediate); };
 const event = () => ({ listeners: [], addListener(fn) { this.listeners.push(fn); } });

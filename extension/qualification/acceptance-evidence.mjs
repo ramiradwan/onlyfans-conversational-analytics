@@ -20,7 +20,7 @@ export function validateAcceptanceEvidence(evidence, {
   artifactDigest, sourceRevision, currentMajor, edgeMajor, storeExtensions,
 }) {
   for (const major of [currentMajor, edgeMajor]) {
-    assert.ok(Number.isSafeInteger(major) && major > 132, 'current browser must be newer than the minimum');
+    assert.ok(Number.isSafeInteger(major) && major > 138, 'current browser must be newer than the minimum');
   }
   assert.equal(evidence?.schema, 'ofca-extension-release-acceptance/v3');
   assert.equal(evidence.artifact_sha256, artifactDigest, 'acceptance evidence is for a different ZIP');
@@ -35,7 +35,7 @@ export function validateAcceptanceEvidence(evidence, {
   assert.ok(typeof evidence.companion_version === 'string' && evidence.companion_version.length > 0);
   assert.ok(typeof evidence.tester === 'string' && evidence.tester.trim().length > 0);
   assert.ok(Number.isFinite(Date.parse(evidence.performed_at)));
-  const matrix = [['chrome', 132], ['chrome', currentMajor], ['edge', edgeMajor]];
+  const matrix = [['chrome', 138], ['chrome', currentMajor], ['edge', edgeMajor]];
   assert.equal(evidence.browsers?.length, matrix.length, 'acceptance requires all three store runs');
   for (const [family, major] of matrix) {
     const matches = evidence.browsers.filter(entry => entry.family === family && entry.major === major);

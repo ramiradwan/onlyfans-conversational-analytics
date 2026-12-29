@@ -17,7 +17,7 @@ async function bundle(entry) {
   if (!bundles.has(entry)) bundles.set(entry, build({
     absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
     entryPoints: [entry], bundle: true, write: false, format: 'cjs',
-    platform: 'browser', target: 'chrome132', logLevel: 'silent',
+    platform: 'browser', target: 'chrome138', logLevel: 'silent',
     plugins: [{
       name: 'worker-ports',
       setup(bundler) {

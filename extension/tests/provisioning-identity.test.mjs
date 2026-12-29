@@ -209,7 +209,7 @@ async function bundledSource(relativePath) {
     bundle: true,
     format: 'iife',
     platform: 'browser',
-    target: ['chrome132'],
+    target: ['chrome138'],
     write: false,
   });
   return result.outputFiles[0].text;

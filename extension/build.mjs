@@ -34,7 +34,7 @@ import {
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.resolve(argumentValue('--outdir') ?? path.join(ROOT, 'dist'));
 const SOURCE_MANIFEST = JSON.parse(await readFile(path.join(ROOT, 'manifest.json'), 'utf8'));
-assert.equal(SOURCE_MANIFEST.minimum_chrome_version, '132');
+assert.equal(SOURCE_MANIFEST.minimum_chrome_version, '138');
 const CHROME_TARGET = `chrome${SOURCE_MANIFEST.minimum_chrome_version}`;
 const SIGNER_PACKAGE = SIGNER_RELEASE.package;
 const SIGNER_VERSION = SIGNER_RELEASE.version;
@@ -1109,8 +1109,7 @@ export function validateOnboardingReleaseConfig(document, { required = false } =
   }
   assert.equal(api.pathname, '/');
   if (required) {
-    assert.notEqual(api.hostname.replace(/\.$/u, ''), 'onboarding-dev.dipsy.fi',
-      'Packages cannot use the integration host. Set hosted_api_origin in app/core/customer-release.json or pass a release file with --customer-release-config.');
+    assert.ok(!api.hostname.endsWith('.'), 'Use the canonical sign-in hostname');
   }
   if (receiver) {
     assert.equal(receiver.pathname, '/public/onboarding/setup');

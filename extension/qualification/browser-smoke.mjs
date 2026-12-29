@@ -15,8 +15,8 @@ export function browserIdentity({ product, userAgent }) {
 export function checkSmokeBrowser(label, identity) {
   assert.ok(Object.hasOwn(SMOKE_BROWSERS, label));
   assert.equal(identity.family, SMOKE_BROWSERS[label], 'browser family does not match the requested run');
-  if (label === 'minimum') assert.equal(identity.major, 132);
-  else assert.ok(Number.isSafeInteger(identity.major) && identity.major > 132, 'current browser must be newer than the minimum');
+  if (label === 'minimum') assert.equal(identity.major, 138);
+  else assert.ok(Number.isSafeInteger(identity.major) && identity.major > 138, 'current browser must be newer than the minimum');
 }
 
 export function checkSmokeResults(browsers, { artifactDigest, sourceRevision, extensionId }) {
@@ -28,7 +28,7 @@ export function checkSmokeResults(browsers, { artifactDigest, sourceRevision, ex
     checkSmokeBrowser(label, identity);
     assert.equal(result.family, identity.family);
     assert.equal(result.major, identity.major);
-    assert.equal(result.minimum_chrome_version, '132');
+    assert.equal(result.minimum_chrome_version, '138');
     assert.equal(result.installation, 'unpacked');
     assert.equal(result.permission_prompt, 'synthetic');
     assert.equal(result.artifact_sha256, artifactDigest);

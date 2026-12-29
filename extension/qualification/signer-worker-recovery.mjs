@@ -25,7 +25,7 @@ const installedSigner = { files, root: path.join(extensionRoot, 'node_modules', 
 await auditInstalledSigner(installedSigner);
 const bundlePath = path.join(outdir, 'qa-signer-worker.js');
 await build({ entryPoints: [path.join(extensionRoot, 'qualification/signer-worker-fixture.mjs')],
-  outfile: bundlePath, bundle: true, format: 'iife', platform: 'browser', target: 'chrome132', logLevel: 'silent' });
+  outfile: bundlePath, bundle: true, format: 'iife', platform: 'browser', target: 'chrome138', logLevel: 'silent' });
 await auditInstalledSigner(installedSigner);
 const bundle = await readFile(bundlePath);
 const server = createServer((request, response) => {
