@@ -1,5 +1,5 @@
 import { focusTransition, recoveryTone, setStatus } from '../shared-setup/presentation.js';
-import { browserRecoveryTarget, missingBrowserReasons } from './browser-task.js';
+import { browserRecoveryTarget, missingBrowserReasons, pairingAccessReason } from './browser-task.js';
 import { pickerLabel } from '../shared-setup/picker-label.js';
 import { authorityRecoveryView } from '../shared-setup/authority-recovery.js';
 import { desktopRecovery, passkeyRecovery, recoveryClass } from '../shared-setup/recovery.js';
@@ -19,6 +19,11 @@ const browserInstruction = 'Finish setup in your browser. This window updates by
 const chooseSignIn = 'Choose how to sign in. You’ll confirm the connection here next.';
 const finishSignIn = 'Finish signing in in your browser. This window continues by itself.';
 const pairingDescription = 'New messages show up in your analytics once it’s connected.';
+const accessReview = {
+  browser_needs_consent: 'Review what the extension collects before you turn it on.',
+  browser_needs_permission: 'Allow the extension to access OnlyFans.',
+  browser_needs_account: 'Sign in to your OnlyFans creator account.',
+};
 const pairingProgress = 'Keep the browser open. This window continues by itself.';
 const errors = {
   status_unavailable: 'The setup connection was interrupted. Reconnecting…',
@@ -250,6 +255,7 @@ export function renderSetup(document, state) {
   const inBrowser = task === 'browser-access' && (browserWork || startingBrowser || state.pendingAction === 'browser.access'
     || !allowed.includes('browser.access'));
   const recoveryTarget = missingBrowser ? null : browserRecoveryTarget(value, reason ?? null);
+  const review = pairingAccessReason(value, state.browserNotices, recoveryTarget);
   const terminal = reasonClass === 'invariant_failed';
   const [title, stepLabel, journeyState] = tasks[task] || (loading
     ? ['Loading setup', '', 'setup_loading'] : ['Setup unavailable', 'Desktop setup', 'setup_unavailable']);
@@ -279,6 +285,9 @@ export function renderSetup(document, state) {
   } else if (waitingForAccess) {
     taskTitle = 'Getting ready';
     taskDescription = 'Checking access on this computer…';
+  } else if (review) {
+    taskTitle = 'Set up browser access';
+    taskDescription = accessReview[review];
   } else if (connecting || pairingAvailable) {
     taskTitle = connecting ? 'Connecting the extension' : 'Connect the extension to this app';
     taskDescription = pairingDescription;
@@ -421,7 +430,7 @@ export function renderSetup(document, state) {
     || Boolean(state.browserLaunchPending || state.acting || !localAccessReady);
   browserReopen.disabled = controlsDisabled;
   browserReopen.dataset.operation = browserReopen.hidden ? '' : recoveryTarget;
-  browserReopen.textContent = 'Open browser';
+  browserReopen.textContent = review ? 'Continue in browser' : 'Open browser';
   const reconnectingBrowser = inBrowser && reason === 'status_unavailable';
   const preparingBrowser = inBrowser && browserReopen.hidden && (startingBrowser || state.browserLaunchPending || reason === 'browser_preparing');
   const pendingMessage = terminal ? '' : reconnectingBrowser ? 'Reconnecting…' : preparingBrowser ? 'Getting the browser ready…'
@@ -432,7 +441,7 @@ export function renderSetup(document, state) {
           : connecting && browserReopen.hidden ? pairingProgress : '';
   updateStatus(get('task-pending'), pendingMessage, 'progress');
   get('task-pending').hidden = !pendingMessage;
-  const status = terminal ? '' : lapsed ? reason !== 'authority_unavailable' && reasonMessage
+  const status = terminal || review && reason === review ? '' : lapsed ? reason !== 'authority_unavailable' && reasonMessage
     : reconnectingBrowser || preparingBrowser && reason === 'browser_preparing'
       || confirmingUnknown && (!reason || reason === 'operation_unconfirmed')
       || accepted && task === 'account-connection' && reason === 'operation_unconfirmed' ? ''

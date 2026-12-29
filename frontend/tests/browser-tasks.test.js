@@ -1027,6 +1027,25 @@ describe('scoped browser helper', () => {
         expect(request.mock.calls.filter(([path, options]) => options.method === 'POST' && !path.endsWith('/ended'))).toHaveLength(1);
       } finally { client.stop(); vi.useRealTimers(); }
     });
+  it.each(['needs-permission', 'needs-account', 'needs-consent'])('reports %s to the desktop before closing a blocked pairing', async state => {
+    const value = payload(); value.task.purpose = 'browser.pairing-confirmation'; value.creator_account_id = 'synthetic-creator';
+    const events = [], pair = vi.fn();
+    let publish;
+    const client = new BrowserTaskClient({ generation: id(4), receive: () => {},
+      connect: ({ receive }) => { publish = receive; return { pair, end: () => { events.push('closed'); return true; }, close() {} }; },
+      request: async (path, options) => {
+        if (path.endsWith('/ended')) events.push(JSON.parse(options.body));
+        return { ok: true, text: async () => JSON.stringify(path.endsWith('/session')
+          ? { role: 'browser_task', generation: id(4), task_id: id(1), journey_id: id(2), csrf_token: 'A'.repeat(43) }
+          : path.endsWith('/payload') ? value : { state: 'recorded' }) };
+      } });
+    await client.start();
+    publish({ state }); publish({ state });
+    await client.ending;
+    expect(events).toEqual([{ reason: state.replace('-', '_') }, 'closed']);
+    expect(pair).not.toHaveBeenCalled();
+    client.stop();
+  });
   it.each([false, true])('forwards one pairing code and preserves a lost comparison reply: %s', async lost => {
     const value = payload(); value.task.purpose = 'browser.pairing-confirmation'; value.creator_account_id = 'synthetic-creator';
     let publish;

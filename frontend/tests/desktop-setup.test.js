@@ -1696,6 +1696,55 @@ it.each([
 });
 
 
+it.each(['completed', 'refused', 'expired', 'replaced'])('returns only to the same waiting pairing after access review: %s', async result => {
+  const journey = '33333333-3333-4333-8333-333333333333';
+  const refresh = '44444444-4444-4444-8444-444444444444';
+  const pair = { ...record, action: 'browser.pair', state: 'waiting' };
+  const access = { ...record, operation_id: refresh, state: 'waiting' };
+  const original = { ...initial(), journey_id: journey, next_task: 'finish-setup',
+    facts: { ...initial().facts, account: 'verified', installation: 'verified', configuration: 'verified', enrollment: 'verified' },
+    pending_operations: [pair], allowed_actions: ['browser.access'] };
+  const notices = [{ task_id: journey, operation_id: operationId, admission_generation: generation, reason: 'needs_consent' }];
+  const commands = [], states = [], openBrowser = vi.fn(async () => true);
+  let publish, receipt = access;
+  const subject = new DesktopSetupClient({ generation, openBrowser, storage: storage(), uuid: () => refresh,
+    receive: state => states.push(state), stream: async (_request, _headers, _signal, listener) => {
+      publish = (snapshot, browser_notices = []) => listener(JSON.stringify({ snapshot, browser_notices }), SCOPED_SETUP_EVENT);
+      publish(original, notices);
+    }, request: async (url, options) => {
+      if (url.endsWith('/session')) return response({ ...session, stage: 'runtime' });
+      if (url.endsWith('/commands')) {
+        commands.push(JSON.parse(options.body));
+        return response({ ...access, state: 'accepted' }, 202);
+      }
+      return response(receipt);
+    } });
+  await subject.connect();
+  subject.remember(operationId);
+  expect(states.at(-1).error).toBe('browser_needs_consent');
+  document.documentElement.innerHTML = markup;
+  renderSetup(document, states.at(-1));
+  expect(document.getElementById('task-title').textContent).toBe('Set up browser access');
+  expect(document.getElementById('task-description').textContent).toMatch(/Review what the extension collects/);
+  expect(document.getElementById('task-status').textContent).toBe('');
+  expect(document.getElementById('browser-reopen').textContent).toBe('Continue in browser');
+  expect(document.getElementById('browser-reopen').hidden).toBe(false);
+  expect(openBrowser).not.toHaveBeenCalled();
+  await subject.launchBrowser(true, operationId);
+  expect(commands).toMatchObject([{ action: 'browser.access', operation_id: refresh }]);
+  publish({ ...original, revision: 1, allowed_actions: [], pending_operations: [pair, access] }, notices);
+  await subject.launchBrowser(true, operationId);
+  expect(commands).toHaveLength(1);
+  expect(openBrowser.mock.calls.map(([, id]) => id)).toEqual([refresh, refresh]);
+  const pending = result === 'expired' ? [] : result === 'replaced' ? [{ ...pair, operation_id: journey }] : [pair];
+  receipt = { ...access, state: result === 'refused' ? 'refused' : 'completed', reason: result === 'refused' ? 'operation_refused' : 'none' };
+  publish({ ...original, revision: 2, pending_operations: pending }, notices);
+  await subject.receipt(refresh);
+  expect(openBrowser.mock.calls.map(([, id]) => id)).toEqual(result === 'completed'
+    ? [refresh, refresh, operationId] : [refresh, refresh]);
+  subject.stop();
+});
+
 it('rechecks a changed draft from Open browser before launching one fresh sign-in', async () => {
   const parent = '33333333-3333-4333-8333-333333333333';
   const refresh = '44444444-4444-4444-8444-444444444444';
