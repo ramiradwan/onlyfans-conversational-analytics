@@ -253,6 +253,7 @@ test('worker wake subscriptions retain message and tab wakes plus the minute ala
   const events = [h.chrome.runtime.onStartup, h.chrome.runtime.onInstalled,
     h.chrome.runtime.onMessage, h.chrome.tabs.onUpdated];
   const receive = h.chrome.runtime.onMessage.listeners[0];
+  assert.equal(receive({ type: 'ofca.browser.focus' }), undefined);
   assert.equal(receive({ type: 'ofca.ui.status' }), undefined);
   assert.equal(receive({ type: 'ofca.ui.snapshot' }), undefined);
   assert.equal(wakes, 0);

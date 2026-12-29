@@ -152,7 +152,8 @@ and profile accessors remain available for unconfirmed states and grant no autho
 The extension reserves each automatic attempt in `chrome.storage.local` before
 networking. If the socket reports an error before opening, the extension keeps
 the previous failure count and retries after 1, 2, 4, 8, 16 and then 45 seconds.
-Returning to the browser can bring that retry forward after five seconds.
+Returning to a connected site's tab or an extension page can bring that retry
+forward after five seconds.
 A sleeping worker can retry on the existing minute alarm. Actual timing depends
 on browser scheduling.
 

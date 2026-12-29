@@ -16,6 +16,7 @@ import {
   isPreviewEnvelope,
   isProvisioningIdentityEnvelope,
 } from './capture/envelopes.mts';
+import { reportBrowserFocus } from './runtime/browser-focus.mts';
 import { installContentReports } from './capture/content-reports.mts';
 import { isRecord, oneOf } from './contracts/values.mts';
 import { CaptureDeliveryQueue } from './capture/delivery-queue.mts';
@@ -244,6 +245,7 @@ function failed(response: unknown) {
     deliveryQueue.close('capture_stopped');
     window.removeEventListener('message', pageMessageListener);
     window.removeEventListener('pagehide', stop);
+    window.removeEventListener('focus', reportBrowserFocus);
     delete bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
     delete bridge.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
     try { chrome.runtime?.onMessage.removeListener?.(runtimeMessageListener); } catch { /* Runtime retired. */ }
@@ -299,5 +301,6 @@ function failed(response: unknown) {
   bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__ = Object.freeze({ version: CAPTURE_CONTROLLER_VERSION, resume, stop });
   window.addEventListener('message', pageMessageListener);
   window.addEventListener('pagehide', stop);
+  window.addEventListener('focus', reportBrowserFocus);
   void resume();
 })();

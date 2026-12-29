@@ -1,5 +1,5 @@
 import { exact } from '../../shared/browser-tasks/wire.mts';
-import { UI_SNAPSHOT_MESSAGE_TYPE, UI_STATUS_MESSAGE_TYPE, type CaptureControlOwner } from '../contracts/browser.mts';
+import { FOCUS_MESSAGE_TYPE, UI_SNAPSHOT_MESSAGE_TYPE, UI_STATUS_MESSAGE_TYPE, type CaptureControlOwner } from '../contracts/browser.mts';
 import { isRecord } from '../contracts/values.mts';
 import { isReadiness } from './surface-readiness.mts';
 import { createControlDispatch, type ControlCallbacks } from './companion-controls.mts';
@@ -539,9 +539,10 @@ export function createCompanionClient({
       (await store()).close(); storePromise = null; installationPromise = null;
     },
     onWake(listener: () => void) {
-      // A connection change refreshes the UI. Its status read must not start another connection attempt.
+      // Focus is handled by consent. Status reads must never feed back into connection attempts.
       const message = (value: unknown) => {
-        if (isRecord(value) && (value.type === UI_SNAPSHOT_MESSAGE_TYPE || value.type === UI_STATUS_MESSAGE_TYPE)) return;
+        if (isRecord(value) && (value.type === FOCUS_MESSAGE_TYPE
+          || value.type === UI_SNAPSHOT_MESSAGE_TYPE || value.type === UI_STATUS_MESSAGE_TYPE)) return;
         listener();
       };
       chromeApi.runtime.onMessage.addListener(message);

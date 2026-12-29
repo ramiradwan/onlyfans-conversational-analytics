@@ -10,6 +10,7 @@ export interface PairingState {
 
 export type CaptureControlOwner = 'desktop' | 'offline' | 'unknown';
 export const UI_SNAPSHOT_MESSAGE_TYPE = 'ofca.ui.snapshot';
+export const FOCUS_MESSAGE_TYPE = 'ofca.browser.focus';
 export const UI_STATUS_MESSAGE_TYPE = 'ofca.ui.status';
 export const UI_HISTORY_CHOICE_MESSAGE_TYPE = 'ofca.ui.history-choice';
 export const UI_TRANSITION_MESSAGE_TYPE = 'ofca.ui.transition';

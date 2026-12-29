@@ -87,7 +87,6 @@ function harness({ unregisterFails = false, ...options } = {}) {
         return true;
       },
     },
-    windows: { onFocusChanged: event() },
     alarms: {
       onAlarm: event(),
       async create() {},
@@ -498,18 +497,25 @@ test('focus can advance a pending identity timer, wake Full and only restore con
   h.controller.adapter.loadBrainBinding = async () => {};
   h.controller.adapter.ensureControl = async focused => events.push(focused ? 'focused-control' : 'control');
   h.controller.runtime.wake = async () => events.push('full');
-  const focus = async () => {
-    const [listener] = h.chromeApi.windows.onFocusChanged.listeners;
-    listener(-1);
-    listener(2);
-    listener(3);
+  const { runtime } = h.chromeApi;
+  const [listener] = runtime.onMessage.listeners;
+  const hint = { type: 'ofca.browser.focus' };
+  const site = { id: runtime.id, frameId: 0, url: 'https://onlyfans.com/' };
+  const reject = () => assert.fail('invalid focus sender');
+  listener(hint, { ...site, frameId: 1 }, reject);
+  listener(hint, { ...site, url: 'https://example.com/' }, reject);
+  listener({ ...hint, extra: true }, site, reject);
+  assert.deepEqual(events, []);
+  const focus = async (sender = site) => {
+    listener(hint, sender, () => {});
+    listener(hint, sender, () => {});
     await new Promise(resolve => setImmediate(resolve));
   };
   await focus();
   assert.equal(h.controller.phase, 'full');
   assert.ok(pending && !scheduler.timers.has(pending));
   assert.deepEqual(events, ['eligible']);
-  await focus();
+  await focus({ id: runtime.id, url: runtime.getURL('options.html') });
   assert.deepEqual(events.splice(0), ['eligible', 'eligible', 'full']);
   await h.controller.setMode('pause');
   await focus();

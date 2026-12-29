@@ -1,3 +1,4 @@
+import { reportBrowserFocus } from '../runtime/browser-focus.mts';
 import { affectsSurface } from '../runtime/recovery-backoff.mts';
 import {
   UI_SNAPSHOT_MESSAGE_TYPE,
@@ -272,7 +273,8 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
     return refresh();
   }
   const visible = () => { if (document.visibilityState === 'visible') void refresh(); };
-  const wake = () => {
+  const wake = (event: Event) => {
+    if (event?.type === 'focus') reportBrowserFocus(event);
     if (document.visibilityState !== 'visible' || Date.now() - wakeAt < 1000) return;
     wakeAt = Date.now();
     if (!port && reconnectTimer === undefined) {

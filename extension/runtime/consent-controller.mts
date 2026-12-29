@@ -1,6 +1,7 @@
 import { isRecord } from '../contracts/values.mts';
 import {
   type CaptureControlOwner,
+  FOCUS_MESSAGE_TYPE,
   UI_STATUS_MESSAGE_TYPE,
   UI_HISTORY_CHOICE_MESSAGE_TYPE,
   UI_TRANSITION_MESSAGE_TYPE,
@@ -235,11 +236,6 @@ export class ConsentController {
     // Startup can remain in identity mode longer than the connection cooldown.
     // Register the runtime's existing alarm before authenticated startup succeeds.
     void this.#ensureRecoveryAlarm().catch(() => undefined);
-    this.chromeApi.windows?.onFocusChanged?.addListener(id => {
-      if (id < 0 || this.focusPending) return;
-      this.focusPending = true;
-      void this.#recoverOnFocus().catch(() => undefined).finally(() => { this.focusPending = false; });
-    });
     this.registered = true;
   }
 
@@ -650,6 +646,16 @@ export class ConsentController {
 
   #onMessage(message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (message: unknown) => void) {
     if (!isRecord(message)) return false;
+    if (message.type === FOCUS_MESSAGE_TYPE) {
+      if (Object.keys(message).length !== 1 || (!trustedContentSender(sender, this.chromeApi)
+        && !allowsUiMessage(sender, message, this.chromeApi))) return false;
+      if (!this.focusPending) {
+        this.focusPending = true;
+        void this.#recoverOnFocus().catch(() => undefined).finally(() => { this.focusPending = false; });
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
     if (message.type === OBSERVER_STATE_TYPE) {
       sendResponse({ ok: this.observer.observe(message, sender) });
       return false;
