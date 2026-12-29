@@ -381,7 +381,10 @@ class InProcessProjectionScheduler:
 
         receipt.add_done_callback(finish)
         try:
-            return await anyio.to_thread.run_sync(read, limiter=self._read_capacity)
+            # The caller can leave immediately. The receipt owns the slot until the read exits.
+            return await anyio.to_thread.run_sync(
+                read, limiter=self._read_capacity, abandon_on_cancel=True
+            )
         finally:
             # Cancellation cannot release storage underneath a running read.
             receipt.cancel()
