@@ -263,7 +263,7 @@
         "0052_conversation_totals.sql": "be6f3286fb84342d10535eea9d0062860618962f9f7b3dd9932354bd9aece57e",
         "0053_message_analysis.sql": "f017143ec0d4d609719aaddeac926d06675c1e7f3f82f26068840b36428c9d26",
         "0054_retire_analysis_generations.sql": "4b615acd464cc7b00910e297ad82612951c19078b04308597ba73f2776426c9a",
-        "0055_archive_report.sql": "8851880a0b9cc1b32e64b9a40d1d7bd1f56de5a04bcc1a6ef853aea77ae98e38"
+        "0055_archive_report.sql": "a75e6cae2a96a5deb6a37c7cd8f64b1625b4f1921807f2f5e32f1316c4047eda"
       }
     }
   ],

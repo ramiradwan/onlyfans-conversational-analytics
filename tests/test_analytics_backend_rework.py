@@ -1583,6 +1583,7 @@ async def test_rebuild_rejects_quick_check_ok_missing_index_entry(
 
 
 @pytest.mark.asyncio
+@time_machine.travel(fixture_clock(), tick=False)
 async def test_rebuild_sanitizes_repository_and_validation_failures(
     tmp_path: Path,
 ) -> None:

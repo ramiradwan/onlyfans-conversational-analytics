@@ -2659,7 +2659,7 @@ def _synthetic_subjects(db, size):
                    ((account, f'key-{index:06d}') for index in range(1, 2 + (size - 300 + 2) // 3)))
     db.executemany(
         "INSERT INTO nlp_report_sources VALUES(?,?,'chat',?,'version',?,?,'record','complete',0,'result','digest',"
-        "10000000,'inbound','conversation',1,'complete',1,NULL,NULL)",
+        "'inbound','conversation',1,'complete',1,NULL,NULL,10000000)",
         ((account, f'm-{index:06d}', f'source-{index}', f'fan-{index % 2}', float(index)) for index in range(size)),
     )
     db.execute(
@@ -2787,7 +2787,7 @@ def _check_subject_reads(tmp_path, env, monkeypatch, *, size):
                        ((account, f'key-{index:06d}') for index in range(size)))
         db.executemany(
             "INSERT INTO nlp_report_sources VALUES(?,?,'filler',?,'version','fan-filler',?,'record','complete',0,"
-            "'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL)",
+            "'result','digest','inbound','conversation',1,'complete',1,NULL,NULL,?)",
             ((account, key, key, x.cut - 10, x.cut + 86400) for index in range(size) for key in (f'key-{index:06d}',)))
         db.execute(
             'INSERT INTO nlp_report_findings SELECT s.account_ref,s.message_id,span.n,span.n+1,'
@@ -2868,7 +2868,9 @@ def test_subject_contract_rebuilds_an_invalidated_publication(env, tmp_path):
         state.update(contract='nlp-report.findings.v1', literal_namespace='a' * 32)
         db.execute(f"INSERT INTO nlp_report_state({','.join(state)}) VALUES({','.join('?' for _ in state)})",
                    tuple(state.values()))
-        db.executemany('INSERT INTO nlp_report_sources VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', sources)
+        # Schema 38 stores the expiry immediately before direction.
+        db.executemany('INSERT INTO nlp_report_sources VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                       ((*row[:12], row[-1], *row[12:-1]) for row in sources))
         db.executemany('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?)',
                        ((*row[:8], 'sha256:' + 'b' * 64 if row[6] and row[-1] else None,
                          'a' * 64 if row[6] else None) for row in findings))
@@ -3658,7 +3660,7 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
                 WITH RECURSIVE filler(n) AS (SELECT ? UNION ALL SELECT n+1 FROM filler WHERE n+1<?)
                 INSERT INTO nlp_report_sources
                 SELECT ?,printf('filler-%06d',n),'chat-a',printf('fixture-%06d',n),'version',?,?,
-                       'record','complete',0,'result','digest',?,'inbound','conversation',1,'complete',1,NULL,NULL
+                       'record','complete',0,'result','digest','inbound','conversation',1,'complete',1,NULL,NULL,?
                 FROM filler
                 """, (previous, size, report_account, fan, datetime.fromisoformat(older).timestamp(), (x.now + timedelta(days=28)).timestamp()))
             db.execute("""
@@ -3776,8 +3778,8 @@ def _check_conversation_subjects(tmp_path, env, monkeypatch, sizes):
             for index, subject_id in enumerate((pinned_cursor[1], new_subject)):
                 message_id = f'later-{index}'
                 db.execute("INSERT INTO nlp_report_sources SELECT account_ref,?,conversation_id,?,source_version,"
-                           "speaker_ref,?,status,coverage,unrepresentable,contribution_id,record_sha256,valid_until,"
-                           "direction,conversation_ref,participant,topic_coverage,record_bytes,invalid_reason,invalid_scope_revision "
+                           "speaker_ref,?,status,coverage,unrepresentable,contribution_id,record_sha256,"
+                           "direction,conversation_ref,participant,topic_coverage,record_bytes,invalid_reason,invalid_scope_revision,valid_until "
                            "FROM nlp_report_sources WHERE account_ref=? AND message_id='m-000000'",
                            (message_id, message_id, float(size), account))
                 db.execute("INSERT INTO nlp_report_findings SELECT account_ref,?,span_start,span_end,category_id,task,"

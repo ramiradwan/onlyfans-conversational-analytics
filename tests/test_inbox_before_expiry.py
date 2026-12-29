@@ -22,7 +22,7 @@ from app.persistence.archive_export import CreatorVaultExporter
 from app.persistence.database import retention_utc_us
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import InboxSearch, ProjectionCursorStale, ProjectionReplayPending
-from app.persistence.retention import CreatorVaultRetention
+from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
 from app.services import retention_maintenance
 from app.services.derived_deletion import DerivedDeletionService
 from app.transport.manager import InMemoryTransportManager
@@ -336,8 +336,10 @@ def test_a_clock_set_back_before_the_replay_does_not_show_removed_messages_again
     assert not differences(shown_then, inbox())
 
 
-@pytest.mark.parametrize("change", ["clock", "policy"])
-def test_an_open_search_finds_a_chat_again_that_is_no_longer_due(creator, monkeypatch, change):
+@pytest.mark.parametrize("change", ["clock", "legacy", "shared"])
+def test_an_open_search_follows_current_eligibility_without_reviving_expired_messages(creator, monkeypatch, change):
+    if change == "legacy":
+        monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
     monkeypatch.setattr(module, "EXPIRY_GROUP_SIZE", 1)
     hours = {"a-gone": -4, "b-back": -1, "c-new": 30}
     creator.seed([chat(name) for name in hours], [
@@ -353,11 +355,11 @@ def test_an_open_search_finds_a_chat_again_that_is_no_longer_due(creator, monkey
         assert creator.retention.enforce_within(ACCOUNT, 0) == (["a-gone"], False)
         creator.now = LATER - timedelta(hours=3)
     assert found("open") == {"c-new"}
-    if change == "policy":
+    if change != "clock":
         creator.retention.set_policy(ACCOUNT, "finite", finite_horizon_days=40, creator_action_ref="test")
         creator.capture(dict(raw_message("later", "c-new"), sent_at=LATER.isoformat()))
     creator.replay()
-    kept = {"b-back", "c-new"} if change == "clock" else set(hours)
+    kept = {"clock": {"b-back", "c-new"}, "legacy": set(hours), "shared": {"c-new"}}[change]
     assert found("another") == found("open") == kept
 
 
@@ -537,7 +539,10 @@ def test_a_removal_waits_for_its_replay(three):
 
 
 def test_a_refused_archive_policy_closes_the_inbox(three, monkeypatch):
+    # Enable the archive while every message is still eligible.
+    three.now = START
     three.retention.set_policy(ACCOUNT, "indefinite_until_delete", creator_action_ref="test")
+    three.now = LATER
     three.replay()
     assert three.pages("due")[0][0]
     monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
@@ -554,7 +559,14 @@ def test_a_refused_account_does_not_stop_the_sweep_of_the_others(three, monkeypa
     refused = "a-first-account"
     assert refused < ACCOUNT
     three.retention.set_policy(refused, "indefinite_until_delete", creator_action_ref="test")
-    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
+    enforce = CreatorVaultRetention.enforce_within
+
+    def refuse_one(self, creator_account_id, *args, **kwargs):
+        if creator_account_id == refused:
+            raise RetentionPolicyError("account refused")
+        return enforce(self, creator_account_id, *args, **kwargs)
+
+    monkeypatch.setattr(CreatorVaultRetention, "enforce_within", refuse_one)
     result = retention_maintenance.RetentionMaintenance(three.stores.database, clock=lambda: three.now).run_once()
     assert (result.failed_account_count, result.expired_message_count) == (1, 1)
     assert three.left() == {"kept", "other"}

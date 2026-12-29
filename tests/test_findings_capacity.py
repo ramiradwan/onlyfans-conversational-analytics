@@ -161,7 +161,7 @@ def test_all_tracking_and_immutable_guards_required_on_writer(tmp_path):
 def test_conflict_policy_cannot_hide_overflow_or_underflow(tmp_path):
     with ProjectionsDatabase(tmp_path / 'findings.sqlite3').transaction() as db:
         insert = ("INSERT OR {} INTO nlp_report_sources VALUES('a','m','c','r','v','s',0,'record','complete',"
-                  "0,'id','hash',1,'inbound','chat',1,NULL,1,NULL,NULL)")
+                  "0,'id','hash','inbound','chat',1,NULL,1,NULL,NULL,1)")
         for conflict in ('IGNORE', 'REPLACE'):
             db.execute("UPDATE analytics_capacity SET value=? WHERE name='record_bytes'", (2**63-1,))
             with pytest.raises(sqlite3.IntegrityError, match='capacity_value_invalid'):
@@ -478,6 +478,9 @@ def test_archive_upgrade_rechecks_an_idle_report_and_charges_utf8_locators(tmp_p
     with ProjectionsDatabase(path).transaction() as db:
         assert checked_store_id(db)
         charges = equal(db)
+        assert tuple(db.execute('SELECT valid_until,direction FROM nlp_report_sources').fetchone()) == (2.0, 'inbound')
+        with pytest.raises(sqlite3.IntegrityError, match='capacity_contributor_immutable'):
+            db.execute("UPDATE nlp_report_sources SET valid_until=NULL")
         assert charges['queue_locator_bytes'] == 10 and charges['report_locator_bytes'] == 10
         assert db.execute('SELECT queue_completion_revision FROM nlp_report_state').fetchone()[0] == 0
         db.execute("UPDATE nlp_sources SET message_id='abc'")

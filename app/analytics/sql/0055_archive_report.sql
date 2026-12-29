@@ -1,5 +1,15 @@
 -- A report from sources with no deadline has no scheduled expiry.
-ALTER TABLE nlp_report_sources ALTER COLUMN valid_until DROP NOT NULL;
+-- Replace the column in place so the findings that reference each row stay intact.
+DROP INDEX nlp_report_sources_expiry;
+DROP TRIGGER analytics_capacity_nlp_report_sources_immutable;
+ALTER TABLE nlp_report_sources RENAME COLUMN valid_until TO previous_deadline;
+ALTER TABLE nlp_report_sources ADD COLUMN valid_until REAL;
+UPDATE nlp_report_sources SET valid_until=previous_deadline;
+ALTER TABLE nlp_report_sources DROP COLUMN previous_deadline;
+CREATE TRIGGER analytics_capacity_nlp_report_sources_immutable BEFORE UPDATE ON nlp_report_sources
+BEGIN SELECT RAISE(ABORT,'capacity_contributor_immutable'); END;
+CREATE INDEX nlp_report_sources_expiry ON nlp_report_sources(account_ref,valid_until);
+
 -- Older publications have no policy in their source cut. Ask the scheduler
 -- for a fresh capture even if there is no new message.
 UPDATE nlp_report_state SET queue_completion_revision=0 WHERE queue_completion_revision IS NULL;

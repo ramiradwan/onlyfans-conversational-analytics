@@ -973,7 +973,11 @@ class ReportMaintenance:
                 else:
                     yield (*row[:8], subjects[row[0], key_by_spelling[exact]], *row[8:])
 
-        db.executemany('INSERT INTO nlp_report_sources VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', sources)
+        db.executemany('INSERT INTO nlp_report_sources('
+                       'account_ref,message_id,conversation_id,source_ref,source_version,speaker_ref,sent_at,'
+                       'status,coverage,unrepresentable,contribution_id,record_sha256,valid_until,direction,'
+                       'conversation_ref,participant,topic_coverage,record_bytes,invalid_reason,invalid_scope_revision)'
+                       ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', sources)
         db.executemany('INSERT INTO nlp_report_findings VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', resolved())
 
     def _acknowledge(self, account_id, capture, store_id):
