@@ -14,6 +14,7 @@ from app.persistence.retention import CreatorVaultRetention
 from app.security.saved_data import SavedDataSessions
 from app.security.webauthn import WebAuthnAuthorityPort, WebAuthnService
 from app.startup_state import StartupStates
+from tests.kept_connections import connections_kept
 from test_creator_vault_export import database, seed_message
 import test_creator_vault_export as vault_fixture
 from test_webauthn_routes import (
@@ -185,17 +186,79 @@ def test_one_message_deletion_preserves_neighbor_and_checks_origin(workspace, mo
         projected.append(account)
 
     monkeypatch.setattr(saved_data.creator_vault.transport_manager, "project_committed_state", project_committed_state)
-    target = api + "/messages/delete?message_id=message-1"
-    assert client.post(target, headers={**csrf, "Origin": "https://different.example"}).status_code == 403
-    deletion = client.post(target, headers=csrf)
+    target = api + "/messages/delete"
+    body = {"message_id": "message-1"}
+    assert client.post(target, headers={**csrf, "Origin": "https://different.example"}, json=body).status_code == 403
+    assert client.post(target, headers=csrf, json={"message_id": ""}).status_code == 422
+    assert client.post(target, headers=csrf).status_code == 422
+    deletion = client.post(target, headers=csrf, json=body)
     assert deletion.status_code == 200
     assert deletion.json() == {"deleted": True}
     assert projected == [ACCOUNT_ID]
-    assert client.post(target, headers=csrf).status_code == 404
+    assert client.post(target, headers=csrf, json=body).status_code == 404
     assert [m["text"] for m in client.post(api + "/export", headers=csrf).json()["messages"]] == [
         "OFF-04 neighboring item"]
     assert client.post(api + "/lock", headers=csrf).json() == {"locked": True}
     assert client.post(api + "/view", headers=csrf).status_code == 403
+
+
+@pytest.mark.parametrize("archived,hidden", [(False, False), (False, True), (True, True)])
+def test_offline_owner_can_delete_by_id_without_reading_or_exporting_text(workspace, monkeypatch, archived, hidden):
+    client, _, key, clock = workspace
+    api = saved_data.PREFIX
+    retention = saved_data.creator_vault._retention()
+    if not archived:
+        retention.set_policy(ACCOUNT_ID, "disabled", creator_action_ref="fixture-off")
+    retention.unlink(ACCOUNT_ID, preserve_archive=True)
+    if hidden:
+        # A previous installation marked this message before erasure was automatic.
+        with retention.database.transaction() as db:
+            db.execute("UPDATE account_messages SET is_deleted=1 WHERE message_id='message-1'")
+    monkeypatch.setattr(vault_fixture, "ACCOUNT", "other-owner")
+    seed_message(retention.database, message_id="other-message")
+    clock[0] += timedelta(days=30)
+    assert client.post("/api/v1/webauthn/login/begin").status_code == 403
+    challenge = client.post(api + "/login/begin").json()["challenge"]
+    signed = client.post(api + "/login/finish", json=_authentication_payload(key, challenge, counter=2))
+    csrf = {"x-csrf-token": signed.json()["csrf_token"]}
+
+    visible = client.post(api + "/view", headers=csrf).json()["messages"]
+    assert [row["id"] for row in visible] == (["message-2"] if archived else [])
+    exported = client.post(api + "/export", headers=csrf).json()["messages"]
+    assert [m["message_id"] for m in exported] == (["message-2"] if archived else [])
+    delete = api + "/messages/delete"
+    assert client.post(delete, json={"message_id": "other-message"}, headers=csrf).status_code == 404
+    assert client.post(delete, json={"message_id": "message-1"}, headers=csrf).json() == {"deleted": True}
+    assert client.post(api + "/view", headers=csrf).json()["messages"] == visible
+    with retention.database.read() as db:
+        assert {row[0] for row in db.execute("SELECT message_id FROM account_messages")} == {"message-2", "other-message"}
+
+
+def test_long_message_id_can_end_a_page_and_be_deleted_offline(workspace):
+    client, _, key, _ = workspace
+    api = saved_data.PREFIX
+    retention = saved_data.creator_vault._retention()
+    # 48 earlier IDs and message-1 put the long ID just before message-2.
+    long_id = "message-1" + "7" * 8192
+    with connections_kept():
+        for i in range(48):
+            seed_message(retention.database, message_id=f"earlier-{i}")
+        seed_message(retention.database, message_id=long_id)
+    retention.set_policy(ACCOUNT_ID, "finite", finite_horizon_days=365, creator_action_ref="fixture-refresh")
+    challenge = client.post(api + "/login/begin").json()["challenge"]
+    signed = client.post(api + "/login/finish", json=_authentication_payload(key, challenge, counter=2))
+    csrf = {"x-csrf-token": signed.json()["csrf_token"]}
+
+    first = client.post(api + "/view", headers=csrf).json()
+    assert first["next"] == first["messages"][-1]["id"] == long_id
+    last = client.post(api + "/view", headers=csrf, json={"after": first["next"]}).json()
+    assert [row["id"] for row in last["messages"]] == ["message-2"]
+    assert last["next"] is None
+    deleted = client.post(api + "/messages/delete", headers=csrf, json={"message_id": long_id})
+    assert deleted.json() == {"deleted": True}
+    remaining = client.post(api + "/view", headers=csrf).json()
+    assert remaining["next"] is None
+    assert [row["id"] for row in remaining["messages"][-2:]] == ["message-1", "message-2"]
 
 
 def test_reading_never_extends_saved_session(workspace, monkeypatch):
@@ -248,7 +311,7 @@ def test_only_the_open_archive_session_follows_committed_removals(workspace):
             connection.execute("UPDATE account_heads SET canonical_revision=canonical_revision+1")
             raise RuntimeError
     assert watcher.read() == before
-    assert client.post(api + "/messages/delete?message_id=message-1",
+    assert client.post(api + "/messages/delete", json={"message_id": "message-1"},
                        headers={"x-csrf-token": issued.json()["csrf_token"]}).status_code == 200
     assert watcher.read() != before
     assert watcher.read()[0] == "available"

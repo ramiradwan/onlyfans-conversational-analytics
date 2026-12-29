@@ -223,25 +223,20 @@ def test_unlink_preserves_or_deletes_archive_when_explicitly_requested(tmp_path:
     assert get_message(db) is None
 
 
-def test_explicit_creator_import_is_a_new_lifecycle(tmp_path: Path) -> None:
+def test_explicit_creator_import_cannot_reuse_deleted_id(tmp_path: Path) -> None:
     db = database(tmp_path / "canonical.sqlite3")
     seed_message(db)
     retention = CreatorVaultRetention(db, clock=lambda: NOW)
     retention.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="enable")
     retention.delete_message(ACCOUNT, "message-1")
-    retention.import_message(
-        ACCOUNT,
-        action_ref="import-1",
-        conversation={"chat_id": "chat-1", "platform_user_id": "participant-1"},
-        message={
-            "message_id": "message-1", "chat_id": "chat-1",
-            "sender_platform_user_id": "participant-1", "text": "imported",
-            "sent_at": (NOW - timedelta(days=2)).isoformat(), "direction": "inbound",
-        },
-    )
-    assert get_message(db)["lifecycle_origin"] == "creator_import"
+    conversation = {"chat_id": "chat-1", "platform_user_id": "participant-1"}
+    original = snapshots.raw_message("message-1", sent_at=(NOW - timedelta(days=2)).isoformat())
+    with pytest.raises(RetentionPolicyError, match="message was deleted"):
+        retention.import_message(ACCOUNT, action_ref="retry", conversation=conversation, message=original)
+    retention.import_message(ACCOUNT, action_ref="new", conversation=conversation, message=dict(original, message_id="new"))
+    assert get_message(db, "new")["lifecycle_origin"] == "creator_import"
     assert seed_message(db) == 0
-    assert get_message(db)["text"] == "imported"
+    assert get_message(db) is None
 
 
 def test_delete_queues_projection_reseed(tmp_path: Path) -> None:
@@ -376,11 +371,11 @@ def test_exact_purpose_boundaries(tmp_path, policy, days):
     assert {row["scope_key"] for row in retention.barriers(ACCOUNT)} == expected
 
 
-def _previous_store(root):
+def _previous_store(root, version=31):
     folder = root / "previous"
     folder.mkdir()
     for path in (Path(__file__).parents[1] / "app/persistence/sql").glob("*.sql"):
-        if int(path.name[:4]) <= 31:
+        if int(path.name[:4]) <= version:
             shutil.copyfile(path, folder / path.name)
     db = CanonicalSQLite(root / "previous.db")
     MigrationRunner(db, migrations_dir=folder).run()
@@ -412,7 +407,7 @@ def test_index_install_preserves_verified_safety_history(tmp_path):
             return digest, revision, identity
 
     prior = history()
-    assert MigrationRunner(db).run() == list(range(32, 47))
+    assert MigrationRunner(db).run() == list(range(32, 48))
     assert history() == prior
 
 
@@ -423,7 +418,7 @@ def test_upgrade_expired_deleted_rows_and_missing_membership(tmp_path):
     with db.transaction() as cx:
         cx.execute("UPDATE account_messages SET is_deleted=1")
         _raw(cx, 1, '{"list":[{"message_id":"True"},{"message_id":"False"}]}')
-    assert MigrationRunner(db).run() == list(range(32, 47))
+    assert MigrationRunner(db).run() == list(range(32, 48))
     assert set(CreatorVaultRetention(db, clock=lambda: NOW).enforce(ACCOUNT)) == {"True", "False"}
     with db.read() as cx:
         for table in ("account_messages", "raw_ingest_events", "raw_event_references"):
@@ -615,6 +610,8 @@ def test_deletion_discards_staged_canonical_identity(tmp_path, monkeypatch, scop
 
     if repeat:
         assert remove() == 1
+        retention = CreatorVaultRetention(db, clock=lambda: NOW + timedelta(seconds=1))
+        original["sent_at"] = (NOW + timedelta(seconds=1)).isoformat()
         retention.import_message(snapshots.ACCOUNT_ID, action_ref="import", conversation=snapshots.chat(), message=original)
 
     room = "chat-1" if scope == "sender" else "chat-2"
@@ -821,6 +818,144 @@ def _has_message_marker(db, message_id):
         ).fetchone() is not None
 
 
+@pytest.mark.parametrize("kind,hidden", [("chat", True), ("message", True), ("chat", False)])
+def test_upgrade_erases_old_hidden_bodies_and_queue_copies(tmp_path, kind, hidden):
+    db = _previous_store(tmp_path, 46)
+    repo = history.HistoryRepository(db)
+    account = snapshots.ACCOUNT_ID
+    item = snapshots.raw_message("gone", sent_at=(NOW + timedelta(minutes=1)).isoformat())
+    item["text"] = "obsolete words"
+    snapshots.commit_base_snapshot(repo, messages=[item])
+    pending = _stage_snapshot(repo, uuid4(), [snapshots.chat("other")],
+                              [dict(item, chat_id="other"), snapshots.raw_message("safe", "other")])
+    with db.transaction() as cx:
+        # Schema 46 left all three bodies behind after the marker.
+        _raw(cx, 1, json.dumps({"change": {"type": "message.upsert", "message": item}}), account=account)
+        if hidden:
+            cx.execute("UPDATE account_messages SET is_deleted=1")
+        cx.execute("INSERT INTO entity_tombstones VALUES (?,?,?,'chat-1',1,1,NULL,?)",
+                   (account, kind, "gone" if kind == "message" else "chat-1", NOW.isoformat()))
+    assert MigrationRunner(db).run() == [47]
+    with db.read() as cx:
+        assert not cx.execute("SELECT 1 FROM account_messages").fetchone()
+        assert not cx.execute("SELECT 1 FROM archive_membership").fetchone()
+        assert not cx.execute("SELECT 1 FROM snapshot_message_records WHERE message_id='gone'").fetchone()
+        assert not cx.execute("SELECT 1 FROM raw_ingest_events WHERE instr(event_json,'obsolete words')").fetchone()
+        assert cx.execute("SELECT 1 FROM projection_work WHERE work_kind='reseed' AND erase=1").fetchone()
+    assert repo.commit_snapshot(*pending).status == "accepted"
+    vault = CreatorVaultRetention(db, clock=lambda: NOW + timedelta(hours=1))
+    vault.set_policy(account, "finite", creator_action_ref="test", finite_horizon_days=90)
+    with pytest.raises(RetentionPolicyError, match="message was deleted"):
+        vault.import_message(account, action_ref="retry", message=dict(item, chat_id="other"),
+                             conversation=snapshots.chat("other"))
+    with db.read() as cx:
+        assert [r[0] for r in cx.execute("SELECT message_id FROM account_messages")] == ["safe"]
+
+
+@pytest.mark.parametrize("source", ["snapshot", "delta", "chat"])
+def test_received_deletion_erases_staged_and_restored_messages(tmp_path, source):
+    db = database(tmp_path / "source.db")
+    repo = history.HistoryRepository(db)
+    account = snapshots.ACCOUNT_ID
+    vault = CreatorVaultRetention(db, clock=lambda: NOW)
+    vault.set_policy(account, "finite", creator_action_ref="test", finite_horizon_days=90)
+    key, _ = snapshots.commit_base_snapshot(repo)
+    item = dict(snapshots.raw_message("gone"), text="unique fictional phrase")
+    event = snapshots.delta(1, dict(type="message.upsert", message=item))
+    assert repo.commit_delta(key, event).status == "accepted"
+    altered = snapshots.delta(1, dict(type="message.upsert", message=dict(item, text="another phrase")))
+    altered = altered.model_copy(update={"event_id": event.event_id})
+    assert repo.commit_delta(key, altered).status == "rejected"
+    assert repo.commit_delta(key, event).status == "duplicate"
+    other = dict(item, chat_id="other")
+    staged = _stage_snapshot(repo, uuid4(), [snapshots.chat("other")], [other, snapshots.raw_message("second", "other")])
+    backup = tmp_path / "before.db"
+    backup_canonical_database(db, backup)
+    if source == "snapshot":
+        deletion = _stage_snapshot(repo, uuid4(), [snapshots.chat()], [], tombstones=[("gone", "chat-1")])
+        assert repo.commit_snapshot(*deletion).status == "accepted"
+    else:
+        change = (dict(type="chat.delete", chat_id="chat-1") if source == "chat"
+                  else dict(type="message.delete", message_id="gone", chat_id="chat-1"))
+        marker = snapshots.delta(2, change)
+        assert repo.commit_delta(key, marker).status == "accepted"
+
+    def check():
+        replay = _stage_snapshot(repo, uuid4(), [snapshots.chat("other")], [other])
+        with db.read() as cx:
+            assert not cx.execute("SELECT 1 FROM account_messages WHERE message_id='gone'").fetchone()
+            assert not cx.execute("SELECT 1 FROM archive_membership WHERE message_id='gone'").fetchone()
+            assert not cx.execute("SELECT 1 FROM snapshot_message_records WHERE message_id='gone'").fetchone()
+            assert not cx.execute("SELECT 1 FROM raw_ingest_events WHERE instr(event_json,?)", (item["text"],)).fetchone()
+        assert repo.commit_snapshot(*staged).status == "accepted"
+        assert repo.commit_snapshot(*replay).status == "accepted"
+        retry = snapshots.delta(repo.checkpoint(key) + 1, dict(type="message.upsert", message=other))
+        assert repo.commit_delta(key, retry).status == "accepted"
+        assert repo.commit_delta(key, retry).status == "duplicate"
+        with pytest.raises(RetentionPolicyError, match="message was deleted"):
+            vault.import_message(account, action_ref="retry", message=other, conversation=snapshots.chat("other"))
+        with db.read() as cx:
+            expected = {"second"} if source == "chat" else {"second", "message-1"}
+            assert {r[0] for r in cx.execute("SELECT message_id FROM account_messages")} == expected
+
+    check()
+    restore_canonical_with_deletion_barriers(backup, db.path)
+    check()
+
+
+def test_new_import_does_not_readmit_ordinary_messages_in_a_deleted_chat(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "utc_now", lambda: NOW)
+    db = database(tmp_path / "source.db")
+    repo = history.HistoryRepository(db)
+    account = snapshots.ACCOUNT_ID
+    key, _ = snapshots.commit_base_snapshot(repo)
+    marker = snapshots.delta(1, dict(type="chat.delete", chat_id="other"))
+    assert repo.commit_delta(key, marker).status == "accepted"
+    vault = CreatorVaultRetention(db, clock=lambda: NOW + timedelta(hours=1))
+    vault.set_policy(account, "finite", creator_action_ref="test", finite_horizon_days=90)
+    new = snapshots.raw_message("later", "other", sent_at=(NOW + timedelta(minutes=1)).isoformat())
+    vault.import_message(account, action_ref="new", message=new, conversation=snapshots.chat("other"))
+    old = snapshots.raw_message("old", "other")
+    replay = snapshots.delta(2, dict(type="message.upsert", message=old))
+    assert repo.commit_delta(key, replay).status == "accepted"
+    assert repo.commit_delta(key, replay).status == "duplicate"
+    with db.read() as cx:
+        assert {r[0] for r in cx.execute("SELECT message_id FROM account_messages")} == {"later", "message-1"}
+
+
+def test_import_must_clear_both_clocks_before_and_after_restore(tmp_path):
+    from app.persistence.deletion_scope import covered
+
+    migration = Path(__file__).parents[1] / "app/persistence/sql/0047_erase_deleted_messages.sql"
+    assert covered("m", message=True) in migration.read_text("utf-8")
+    db = _previous_store(tmp_path, 46)
+    seed_message(db)
+    vault = CreatorVaultRetention(db, clock=lambda: NOW)
+    vault.set_policy(ACCOUNT, "finite", creator_action_ref="test", finite_horizon_days=90)
+    vault.delete_conversation(ACCOUNT, "chat-1")
+    later = NOW + timedelta(seconds=1)
+    # An older copy admitted an import at the deletion instant.
+    assert seed_message(db, origin="creator_import", sent_at=later) == 1
+    assert MigrationRunner(db).run() == [47]
+    assert get_message(db) is None
+    fresh = snapshots.raw_message("fresh", sent_at=later.isoformat())
+    with pytest.raises(RetentionPolicyError, match="message was deleted"):
+        vault.import_message(ACCOUNT, action_ref="too-early", message=fresh, conversation=snapshots.chat())
+    vault = CreatorVaultRetention(db, clock=lambda: later)
+    with pytest.raises(RetentionPolicyError, match="message was deleted"):
+        vault.import_message(ACCOUNT, action_ref="too-old", message=dict(fresh, sent_at=NOW.isoformat()),
+                             conversation=snapshots.chat())
+    vault.import_message(ACCOUNT, action_ref="fresh", message=fresh, conversation=snapshots.chat())
+    assert get_message(db, "fresh") is not None
+    seed_message(db, chat_id="different", message_id="other")
+    backup = tmp_path / "before.db"
+    backup_canonical_database(db, backup)
+    vault.delete_message(ACCOUNT, "other")
+    restore_canonical_with_deletion_barriers(backup, db.path)
+    assert get_message(db, "fresh") is not None
+    assert get_message(db, "other") is None
+
+
 @pytest.mark.parametrize("upgrade", [False, True], ids=["insert", "update"])
 def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, upgrade):
     from app.analytics.canonical_source import HistoryAnalyticsSource
@@ -850,7 +985,7 @@ def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, u
     if upgrade:
         # A pending upload can predate both the first barrier and the migration.
         assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1
-        assert MigrationRunner(db).run() == list(range(32, 47))
+        assert MigrationRunner(db).run() == list(range(32, 48))
     backup = tmp_path / "pending.db"
     backup_canonical_database(db, backup)
     assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1 + upgrade
@@ -858,7 +993,7 @@ def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, u
     def check_commit():
         assert repo.commit_snapshot(*pending).status == "accepted"
         with db.read() as cx:
-            assert dict(cx.execute("SELECT message_id,is_deleted FROM account_messages")) == {"prior": 1, "safe": 0}
+            assert dict(cx.execute("SELECT message_id,is_deleted FROM account_messages")) == {"safe": 0}
         assert _has_message_marker(db, "prior")
         assert not readable()
 

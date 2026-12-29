@@ -969,6 +969,10 @@ def test_snapshot_chat_tombstone_cascades_existing_live_messages() -> None:
     observed = harness.adapter.observe_state(stream)
     assert "base" not in observed.active_chats and "cascade-child" not in observed.active_messages
     assert ("chat", "base") in observed.tombstones
+    assert ("message", "cascade-child") in observed.tombstones
+    harness.frame(harness.message("cascade-child", "base"), "commit_delta")
+    harness.frame(harness.message("later-child", "base"), "commit_delta")
+    assert not harness.adapter.observe_state(stream).active_messages
 
 
 def test_snapshot_message_tombstone_rejects_wrong_parent() -> None:

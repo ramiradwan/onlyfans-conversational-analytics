@@ -839,7 +839,7 @@ it.each(['single', 'complete', 'incomplete'])('removes confirmed saved data befo
   });
   let deleted = false;
   let writes = 0;
-  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
     if (path.endsWith('/available')) return Response.json({ available: true, authorization_expired: true });
     if (path.endsWith('/desktop/session')) return Response.json({ role: 'desktop', stage: 'runtime',
       generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
@@ -850,7 +850,8 @@ it.each(['single', 'complete', 'incomplete'])('removes confirmed saved data befo
       return Response.json({ messages: [{ id: 'one', text: 'First fixture', sent_at: '' },
         { id: 'two', text: 'Second fixture', sent_at: '' }], next: 'more', deletion_pending: false });
     }
-    if (path.endsWith(kind === 'single' ? '/messages/delete?message_id=one' : '/delete')) {
+    if (path.endsWith(kind === 'single' ? '/messages/delete' : '/saved-data/delete')) {
+      if (init?.body !== (kind === 'single' ? JSON.stringify({ message_id: 'one' }) : undefined)) throw Error('Wrong deletion target');
       writes++;
       deleted = true;
       return Response.json(kind === 'single' ? { deleted: true } : { status: kind });
@@ -903,9 +904,10 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
     state = next;
     events.dispatchEvent(new MessageEvent('stores', { data: '{}' }));
   };
-  const writes: string[] = [];
+  const longId = '7'.repeat(8192);
+  const writes: (BodyInit | null | undefined)[] = [];
   const failure = (detail: string) => Response.json({ detail }, { status: 503 });
-  const request = vi.fn(async (path: string) => {
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.endsWith('/available')) return Response.json({ available: true, authorization_expired: true });
     if (path.endsWith('/desktop/session')) return Response.json({ role: 'desktop', stage: 'runtime',
       generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
@@ -913,11 +915,11 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
     if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'sample', expires_in: 120 });
     if (path.endsWith('/lock')) return Response.json({});
     if (path.endsWith('/view')) return state === 'ready'
-      ? Response.json({ messages: writes.length === (mode === 'wait' ? 1 : 2) ? [] : [{ id: 'one', text: 'Fixture', sent_at: '' }],
+      ? Response.json({ messages: writes.length === (mode === 'wait' ? 1 : 2) ? [] : [{ id: longId, text: 'Fixture', sent_at: '' }],
         next: null, deletion_pending: false })
       : failure(state);
-    if (path.endsWith(kind === 'single' ? '/messages/delete?message_id=one' : '/delete')) {
-      writes.push(path);
+    if (path.endsWith(kind === 'single' ? '/messages/delete' : '/saved-data/delete')) {
+      writes.push(init?.body);
       if (mode === 'denied') return new Response(null, { status: 403 });
       if ((writes.length === 1 && mode !== 'wait') || mode === 'second') {
         state = 'starting';
@@ -959,7 +961,7 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
   push('ready');
   await advance(30000);
   expect(writes).toHaveLength(mode === 'recover' || mode === 'second' ? 2 : 1);
-  expect(new Set(writes).size).toBe(1);
+  expect(new Set(writes)).toEqual(new Set([kind === 'single' ? JSON.stringify({ message_id: longId }) : undefined]));
   expect(request.mock.calls.every(([path]) => !path.includes('/startup/readiness'))).toBe(true);
 }
 
@@ -1025,9 +1027,14 @@ it.each([true, false])('tracks committed archive changes only under current acce
   expect(screen.queryByText('Example row')).toBeNull();
   act(() => dispatch(archiveFrame('a').data));
   await screen.findByText('Example row');
+  const row = within(screen.getByText('Example row').closest('li')!);
+  fireEvent.click(row.getByRole('button', { name: 'Delete message' }));
+  expect(screen.getByRole('dialog')).toBeTruthy();
   present = false;
   act(() => dispatch(archiveFrame('b').data));
   await waitFor(() => expect(screen.queryByText('Example row')).toBeNull());
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(fetcher.mock.calls.some(([path]) => path.includes('/messages/delete'))).toBe(false);
   expect(screen.getByRole('button', { name: 'Lock saved data' })).toBeTruthy();
   act(() => disconnect());
   await screen.findByRole('button', { name: 'Unlock saved data' });
@@ -1067,6 +1074,7 @@ it('does not refresh the sign-in behind hidden controls while fonts load', async
 
 it('keeps archive pages on an equal repair and clears results before showing a deleted archive', async () => {
   nativeOpen(true);
+  const cursor = '7'.repeat(8192);
   const events = new EventTarget();
   vi.stubGlobal('EventSource', class {
     addEventListener(name: string, receive: EventListener) {
@@ -1076,16 +1084,18 @@ it('keeps archive pages on an equal repair and clears results before showing a d
     close() {}
   });
   let present = true;
-  const fetcher = vi.fn(async (path: string) => {
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.endsWith('/available')) return Response.json({ available: true });
     if (path.endsWith('/desktop/session')) return Response.json({ role: 'desktop', stage: 'runtime',
       generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
     if (path.endsWith('/login/begin')) return Response.json({ windows_hello: true });
     if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'sample', expires_in: 120 });
     const revision = (present ? 'a' : 'b').repeat(64);
-    if (path.includes('/view?')) return Response.json({ revision, messages: [{ id: 'two', text: 'Older row', sent_at: '' }], next: null });
+    if (path.endsWith('/view') && init?.body === JSON.stringify({ after: cursor })) {
+      return Response.json({ revision, messages: [{ id: 'two', text: 'Older row', sent_at: '' }], next: null });
+    }
     if (path.endsWith('/view')) return Response.json({ revision, deletion_pending: !present,
-      messages: present ? [{ id: 'one', text: 'First row', sent_at: '' }] : [], next: present ? 'one' : null });
+      messages: present ? [{ id: cursor, text: 'First row', sent_at: '' }] : [], next: present ? cursor : null });
     if (path.endsWith('/results')) return Response.json({ items: [{ kind: 'Full', contribution_id: 'sample' }], next: null });
     if (path.endsWith('/Full/sample')) return Response.json({ members: [{ record_utf8: '{}' }] });
     if (path.endsWith('/metrics')) return Response.json({ creator_metrics: { message_count: 2 } });
@@ -1098,6 +1108,7 @@ it('keeps archive pages on an equal repair and clears results before showing a d
   </ThemeProvider>);
   fireEvent.click(await screen.findByText('Show more messages'));
   await screen.findByText('Older row');
+  expect(screen.queryByText('Show more messages')).toBeNull();
   fireEvent.click(screen.getByText('Show saved results'));
   fireEvent.click(await screen.findByText('View result'));
   await screen.findByLabelText('Saved analysis result');

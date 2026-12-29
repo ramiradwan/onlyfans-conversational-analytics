@@ -1,4 +1,4 @@
-"""One indexed predicate for creator deletions, also embedded in migration 0041."""
+"""Indexed deletion checks for creator scopes and upstream notices."""
 
 from datetime import datetime, timezone
 
@@ -40,24 +40,30 @@ def _scope_queries(row: str | None, *, message: bool, staged=False, chat_scrub=F
         account, chat, identity = f"{row}.creator_account_id", f"{row}.chat_id", f"{row}.message_id"
         person = f"{row}.sender_platform_user_id" if message else f"{row}.platform_user_id"
         moment = f"{row}.sent_at" if message else f"{row}.upstream_updated_at"
-    if not staged:
+    if not staged and (not message or chat_scrub):
         moment = (f"CASE WHEN {row}.lifecycle_origin='creator_import' THEN {row}.lifecycle_started_at "
                   f"ELSE {moment} END")
+
+    def before(cutoff):
+        test = f"sent_before_deletion({moment},{cutoff})"
+        if staged or not message or chat_scrub:
+            return test
+        # A later import cannot give a deleted source a new send date.
+        return (f"({test} OR ({row}.lifecycle_origin='creator_import' "
+                f"AND sent_before_deletion({row}.lifecycle_started_at,{cutoff})))")
+
     clauses = []
     if message and not chat_scrub:
-        # Only a deliberate new import can outlive a single-message mark.
-        extra = "" if staged else (f" AND ({row}.lifecycle_origin='ordinary' OR "
-                                   f"sent_before_deletion({row}.lifecycle_started_at,b.deleted_at))")
         clauses.append(f"""SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
-        AND b.scope_kind='message' AND b.scope_key={identity}{extra}""")
+        AND b.scope_kind='message' AND b.scope_key={identity}""")
     scopes = [("conversation", chat)]
     if not chat_scrub:
         scopes.extend([("account", "'*'"), ("participant", person)])
     for kind, key in scopes:
         clauses.append(f"""SELECT 1 FROM deletion_barriers b WHERE b.creator_account_id={account}
-        AND b.scope_kind='{kind}' AND b.scope_key={key} AND sent_before_deletion({moment},b.deleted_at)""")
+        AND b.scope_kind='{kind}' AND b.scope_key={key} AND {before('b.deleted_at')}""")
     clauses.append(f"""SELECT 1 FROM participant_deletion_chat_scopes p
-        WHERE p.creator_account_id={account} AND p.chat_id={chat} AND sent_before_deletion({moment},p.deleted_at)""")
+        WHERE p.creator_account_id={account} AND p.chat_id={chat} AND {before('p.deleted_at')}""")
     return clauses
 
 
@@ -77,12 +83,21 @@ def insert_guard(*, message: bool, staged: bool) -> str:
 
 
 # Bind incoming values directly and stop at the first matching scope.
-_MESSAGE = " UNION ALL ".join(_scope_queries(None, message=True)) + " LIMIT 1"
+_MESSAGE = " UNION ALL ".join([
+    *_scope_queries(None, message=True),
+    """SELECT 1 FROM entity_tombstones
+       WHERE creator_account_id=:account AND entity_kind='message' AND entity_id=:message""",
+    """SELECT 1 FROM entity_tombstones
+       WHERE creator_account_id=:account AND entity_kind='chat' AND entity_id=:chat
+         AND (:ordinary OR sent_before_deletion(:at,deleted_at))""",
+]) + " LIMIT 1"
 _CHAT = " UNION ALL ".join(_scope_queries(None, message=False)) + " LIMIT 1"
 
 
-def was_deleted(db, account, chat, *, participant=None, at=None, message=None):
-    """Missing times test whether this scope was ever deleted."""
+def was_deleted(db, account, chat, *, participant=None, at=None, message=None, imported_at=None):
+    """Check original send time. Only an explicit later import can use a retired chat."""
+    if imported_at is not None and retention_utc_us(imported_at) < retention_utc_us(at):
+        at = imported_at
     query = _MESSAGE if message is not None else _CHAT
     return db.execute(query, dict(account=account, chat=chat, participant=participant, at=at,
-                                  message=message)).fetchone() is not None
+                                  message=message, ordinary=imported_at is None)).fetchone() is not None

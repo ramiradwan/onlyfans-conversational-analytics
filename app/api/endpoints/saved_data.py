@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.api.dependencies import require_analytics_account
@@ -265,7 +265,7 @@ def _enforce_retention(account: str) -> None:
 
 
 @router.post("/view")
-def view(request: Request, after: str = Query("", max_length=2048),
+def view(request: Request, after: str = Body("", embed=True),
          store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict:
     with _opened(request, store) as (owner, _):
         account = owner.creator_account_id
@@ -363,8 +363,8 @@ def _delete_saved_message(request: Request, message_id: str, store: SQLiteAuthen
     with _opened(request, store) as (owner, _):
         account = owner.creator_account_id
         with transport_manager.canonical_database.read() as db:
-            exists = db.execute("""SELECT 1 FROM archive_membership WHERE creator_account_id=?
-                                   AND message_id=? AND vault_purpose=1""", (account, message_id)).fetchone()
+            exists = db.execute("""SELECT 1 FROM account_messages WHERE creator_account_id=?
+                                   AND message_id=?""", (account, message_id)).fetchone()
         if not exists:
             raise HTTPException(404, "This saved message is unavailable")
         creator_vault._retention().delete_message(account, message_id)
@@ -374,7 +374,7 @@ def _delete_saved_message(request: Request, message_id: str, store: SQLiteAuthen
 
 
 @router.post("/messages/delete")
-async def delete_message(request: Request, message_id: str = Query(min_length=1, max_length=2048),
+async def delete_message(request: Request, message_id: str = Body(embed=True, min_length=1),
                          store: SQLiteAuthenticationStore = Depends(authentication_store)) -> dict[str, bool]:
     account = await transport_manager.canonical_database.writer.run(_delete_saved_message, request, message_id, store)
     await creator_vault._finish_deletion(account, None, creator_vault._deletions())

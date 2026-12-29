@@ -944,12 +944,9 @@ def test_tombstones_retire_marks_and_later_replays_cannot_restore_them(kind, sna
     else:
         assert history.commit_delta(key, delta(2, {"type": f"{kind}.delete", **ids})).status == "accepted"
     replay = delta(2 if snapshot else 3, edited)
-    if kind == "chat":
-        with pytest.raises(InvariantViolation, match="deleted chat"):
-            history.commit_delta(key, replay)
-    else:
-        assert history.commit_delta(key, replay).status == "accepted"
+    assert history.commit_delta(key, replay).status == "accepted"
     with history.database.read() as db:
+        assert not db.execute("SELECT 1 FROM account_messages").fetchone()
         assert not db.execute("SELECT 1 FROM entity_conflicts").fetchone()
         assert not db.execute("SELECT 1 FROM raw_ingest_events WHERE event_json LIKE '%alternate%'").fetchone()
 

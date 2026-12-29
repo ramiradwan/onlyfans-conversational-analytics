@@ -64,12 +64,13 @@ function received({ type }: Event) {
 }
 
 // A read that a store refuses is asked again when the stores change after the question. A failed one does not wait for that.
-async function readSaved(path: string, signal: AbortSignal, csrf: string, status: (text: string) => void, beforeDelete = false) {
+async function readSaved(path: string, signal: AbortSignal, csrf: string, status: (text: string) => void,
+  { body, beforeDelete }: { body?: object; beforeDelete?: boolean } = {}) {
   const analytics = path === 'metrics' || path.startsWith('results');
   for (;;) {
     signal.throwIfAborted();
     const next = { ...frames };
-    const response = await post(path, signal, csrf, undefined, true);
+    const response = await post(path, signal, csrf, body, true);
     signal.throwIfAborted();
     if (response.status !== 503) {
       status('');
@@ -199,7 +200,7 @@ export function SavedDataView() {
       }
       if (!csrf) throw new Locked();
       const key = csrf;
-      const read = (path: string) => readSaved(path, signal, key, setWaiting);
+      const read = (path: string, body?: object) => readSaved(path, signal, key, setWaiting, { body });
       if (action === 'lock') {
         if (nativePresentation) await passkeyWindow('discard_passkey_unlock');
         await post('lock', signal, csrf);
@@ -208,7 +209,7 @@ export function SavedDataView() {
         await exportSavedJson('creator-vault-export.json', () => read('export'), signal);
         if (!signal.aborted) setNotice('Saved messages exported.');
       } else if (action === 'more' && archive?.next) {
-        const page: Archive = await (await read(`view?after=${encodeURIComponent(archive.next)}`)).json();
+        const page: Archive = await (await read('view', { after: archive.next })).json();
         if (signal.aborted) return;
         if (page.revision !== archive.revision || page.deletion_pending) {
           setArchive(null); setResults(null); setShownResult(null); setMetrics(null);
@@ -240,9 +241,10 @@ export function SavedDataView() {
       } else {
         let result;
         if (action === 'delete' && confirming) {
-          const path = confirming === 'all' ? 'delete' : `messages/delete?message_id=${encodeURIComponent(confirming.message)}`;
-          const response = await inboxCommand(fetch, send => post(path, signal, key, undefined, false, send), signal, async () => {
-            const probe = await readSaved('view', signal, key, setWaiting, true);
+          const path = confirming === 'all' ? 'delete' : 'messages/delete';
+          const body = confirming === 'all' ? undefined : { message_id: confirming.message };
+          const response = await inboxCommand(fetch, send => post(path, signal, key, body, false, send), signal, async () => {
+            const probe = await readSaved('view', signal, key, setWaiting, { beforeDelete: true });
             void probe.body?.cancel().catch(() => undefined);
           });
           result = await response.json();

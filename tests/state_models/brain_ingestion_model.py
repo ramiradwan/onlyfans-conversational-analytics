@@ -54,7 +54,6 @@ class ModelMessage:
     text: str
     sent_at: str
     direction: str
-    is_deleted: bool = False
     stored_version_kept: bool = False
 
     def observe_text(self, text: str) -> bool:
@@ -274,7 +273,11 @@ class PureBrainIngestionModel:
         upload = None if upload_id is None else self.snapshot_uploads.get((key, upload_id))
         return {
             "chats": 0 if upload is None else upload.received_chats,
-            "messages": 0 if upload is None else upload.received_messages,
+            "messages": 0 if upload is None else sum(
+                1 for kind, _, records in upload.chunks.values() if kind == "message"
+                for record in records if record.get("tombstone")
+                or not self._removed(record["message"]["message_id"], record["message"]["chat_id"])
+            ),
             "coverage_evidence": 0 if upload is None else upload.received_coverage,
         }
 
@@ -353,7 +356,23 @@ class PureBrainIngestionModel:
         return {k: v for k, v in self.chats.items() if not v.is_deleted}
 
     def active_messages(self) -> dict[str, ModelMessage]:
-        return {k: v for k, v in self.messages.items() if not v.is_deleted}
+        return self.messages.copy()
+
+    def _removed(self, message_id: str, chat_id: str) -> bool:
+        return ("message", message_id) in self._tombstones or ("chat", chat_id) in self._tombstones
+
+    def _forget_message(self, message_id: str, chat_id: str) -> None:
+        self._tombstones.add(("message", message_id))
+        self._message_tombstone_chats[message_id] = chat_id
+        self.messages.pop(message_id, None)
+
+    def _forget_chat(self, chat_id: str) -> None:
+        self._tombstones.add(("chat", chat_id))
+        if chat_id in self.chats:
+            self.chats[chat_id].is_deleted = True
+        for message in list(self.messages.values()):
+            if message.chat_id == chat_id:
+                self._forget_message(message.message_id, chat_id)
 
     def tombstones(self) -> set[tuple[str, str]]:
         return set(self._tombstones)
@@ -406,6 +425,8 @@ class PureBrainIngestionModel:
                     continue
                 message = record["message"]
                 message_id, chat_id = message["message_id"], message["chat_id"]
+                if self._removed(message_id, chat_id):
+                    continue
                 existing_chat = self.chats.get(chat_id)
                 parent_is_live = chat_id not in tombstoned_snapshot_chats and (
                     (existing_chat is not None and not existing_chat.is_deleted)
@@ -413,10 +434,10 @@ class PureBrainIngestionModel:
                         and existing_chat is None
                         and ("chat", chat_id) not in self._tombstones)
                 )
-                if ("message", message_id) not in self._tombstones and not parent_is_live:
+                if not parent_is_live:
                     return "message references an unknown or deleted chat"
                 existing = self.messages.get(message_id)
-                if existing is not None and not existing.is_deleted and (
+                if existing is not None and (
                     existing.chat_id != chat_id
                     or existing.sender_platform_user_id != message["sender_platform_user_id"]
                     or existing.sent_at != (_canonical_time(message["sent_at"]) or message["sent_at"])
@@ -686,12 +707,7 @@ class PureBrainIngestionModel:
                 for rec in records:
                     if rec.get("tombstone"):
                         chat_id = rec["chat_id"]
-                        self._tombstones.add(("chat", chat_id))
-                        if chat_id in self.chats:
-                            self.chats[chat_id].is_deleted = True
-                        for message in self.messages.values():
-                            if message.chat_id == chat_id:
-                                message.is_deleted = True
+                        self._forget_chat(chat_id)
                         changed = True
                     else:
                         c = rec["chat"]
@@ -732,15 +748,12 @@ class PureBrainIngestionModel:
                 for rec in records:
                     if rec.get("tombstone"):
                         message_id = rec["message_id"]
-                        self._tombstones.add(("message", message_id))
-                        self._message_tombstone_chats[message_id] = rec["chat_id"]
-                        if message_id in self.messages:
-                            self.messages[message_id].is_deleted = True
+                        self._forget_message(message_id, rec["chat_id"])
                         changed = True
                     else:
                         m = rec["message"]
                         message_id = m["message_id"]
-                        if ("message", message_id) in self._tombstones:
+                        if self._removed(message_id, m["chat_id"]):
                             continue
                         existing = self.messages.get(message_id)
                         if existing is None:
@@ -751,10 +764,9 @@ class PureBrainIngestionModel:
                                 text=m["text"],
                                 sent_at=_canonical_time(m["sent_at"]) or m["sent_at"],
                                 direction=m["direction"],
-                                is_deleted=False,
                             )
                             changed = True
-                        elif not existing.is_deleted:
+                        else:
                             changed |= existing.observe_text(m["text"])
             elif kind == "coverage_evidence":
                 for rec in records:
@@ -914,7 +926,7 @@ class PureBrainIngestionModel:
                 )
 
         elif isinstance(cmd, ModelMessageUpsertCommand):
-            if ("message", cmd.message_id) in self._tombstones:
+            if self._removed(cmd.message_id, cmd.chat_id):
                 self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
                 self.checkpoints[key] = cmd.source_seq
                 return ModelTransitionOutcome(
@@ -933,7 +945,7 @@ class PureBrainIngestionModel:
                 )
 
             existing = self.messages.get(cmd.message_id)
-            if existing is not None and not existing.is_deleted:
+            if existing is not None:
                 if (existing.chat_id != cmd.chat_id or existing.sender_platform_user_id != cmd.sender_platform_user_id
                         or existing.sent_at != _canonical_time(cmd.sent_at) or existing.direction != cmd.direction):
                     return ModelTransitionOutcome(
@@ -960,7 +972,6 @@ class PureBrainIngestionModel:
                     text=cmd.text,
                     sent_at=_canonical_time(cmd.sent_at) or cmd.sent_at,
                     direction=cmd.direction,
-                    is_deleted=False,
                 )
                 self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
                 self.checkpoints[key] = cmd.source_seq
@@ -972,12 +983,7 @@ class PureBrainIngestionModel:
                 )
 
         elif isinstance(cmd, ModelChatDeleteCommand):
-            self._tombstones.add(("chat", cmd.chat_id))
-            if cmd.chat_id in self.chats:
-                self.chats[cmd.chat_id].is_deleted = True
-            for msg in self.messages.values():
-                if msg.chat_id == cmd.chat_id:
-                    msg.is_deleted = True
+            self._forget_chat(cmd.chat_id)
             self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
             self.checkpoints[key] = cmd.source_seq
             self.canonical_revision += 1
@@ -1006,10 +1012,7 @@ class PureBrainIngestionModel:
                     code="invariant_failed",
                     error_message="tombstone identity was reused with a different conversation",
                 )
-            self._tombstones.add(("message", cmd.message_id))
-            self._message_tombstone_chats[cmd.message_id] = cmd.chat_id
-            if existing is not None:
-                existing.is_deleted = True
+            self._forget_message(cmd.message_id, cmd.chat_id)
             self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
             self.checkpoints[key] = cmd.source_seq
             self.canonical_revision += 1

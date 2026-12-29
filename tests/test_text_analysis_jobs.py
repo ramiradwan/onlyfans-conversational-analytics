@@ -521,12 +521,15 @@ def test_message_barrier_retires_results_only_from_the_covered_lifecycle(executi
     from app.persistence.retention_restore import _current_authority, _merge_authority
 
     x = _imported_execution(execution)
-    started = x.f.clock.now
+    with x.repo.database.read() as db:
+        sent = datetime.fromisoformat(db.execute(
+            "SELECT sent_at FROM account_messages WHERE message_id='m-0-0'").fetchone()[0])
+    assert sent < x.f.clock.now
     _, parent, child = enrolled_child(x)
     seal_child(x, child)
-    # A live deletion also covers imports already present after a clock rollback.
-    # Replay decisions from a store that had never seen this import.
-    earlier = make_fixture(tmp_path/'earlier', conversations=1, messages=1, now=started - timedelta(days=2))
+    # A different store deleted the scope before this import. The send time
+    # still applies, and an individual ID remains deleted at any send time.
+    earlier = make_fixture(tmp_path/'earlier', conversations=1, messages=1, now=sent - timedelta(days=2))
     try:
         vault = CreatorVaultRetention(earlier.repositories.database, clock=lambda: earlier.clock.now)
         delete = {
@@ -536,15 +539,16 @@ def test_message_barrier_retires_results_only_from_the_covered_lifecycle(executi
             'account': lambda: vault.delete_all(ACCOUNT),
         }[kind]
         for days in (2, 1, 0):
-            earlier.clock.now = started - timedelta(days=days)
+            earlier.clock.now = sent - timedelta(days=days)
             delete()
             authority = _current_authority(earlier.repositories.database)
             with x.repo.database.transaction() as db:
                 _merge_authority(db, authority)
                 kept = db.execute('SELECT 1 FROM knowledge_seals WHERE job_id=?', (child.job_id,)).fetchone()
-                assert (kept is not None) == (days > 0)
+                survives = kind != 'message' and days > 0
+                assert (kept is not None) == survives
                 source = db.execute("SELECT 1 FROM account_messages WHERE message_id='m-0-0'").fetchone()
-                assert (source is not None) == (days > 0)
+                assert (source is not None) == survives
                 if kind == 'account':
                     assert db.execute('SELECT state FROM text_analysis_enrollments WHERE enrollment_id=?',
                                       (parent.enrollment_id,)).fetchone()[0] == 'retired'
@@ -556,10 +560,11 @@ def test_restore_seeks_imports_through_an_existing_offset_cutoff(execution):
     from app.persistence.retention_restore import _Authority, _merge_authority
 
     x = _imported_execution(execution)
-    started = x.f.clock.now.astimezone(timezone(timedelta(hours=-5)))
     with x.repo.database.transaction() as db:
+        sent = datetime.fromisoformat(db.execute(
+            "SELECT sent_at FROM account_messages WHERE message_id='m-0-0'").fetchone()[0])
         for revision, micros in enumerate((1, 0), 1):
-            cutoff = (started - timedelta(microseconds=micros)).isoformat()
+            cutoff = (sent - timedelta(microseconds=micros)).astimezone(timezone(timedelta(hours=-5))).isoformat()
             db.execute("""INSERT INTO deletion_barriers VALUES (?,'conversation','chat-0',?,?,'test')
                           ON CONFLICT DO UPDATE SET deletion_revision=excluded.deletion_revision,
                                                     deleted_at=excluded.deleted_at""", (ACCOUNT, revision, cutoff))
@@ -603,7 +608,7 @@ def test_later_source_cannot_protect_another_stale_source_in_the_same_job(execut
 
     x = _imported_execution(execution) if imported else execution(one=True)
     job = prepare(x)
-    cutoff = (x.f.clock.now - timedelta(days=1 if imported else 9)).isoformat()
+    cutoff = (x.f.clock.now - timedelta(days=9)).isoformat()
     barrier = dict(creator_account_id=ACCOUNT, scope_kind='conversation', scope_key='chat-0',
                    deletion_revision=1, deleted_at=cutoff, provenance='test')
     with x.repo.database.transaction() as db:
@@ -814,9 +819,9 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     with database.read() as db:
         assert snapshot(db) == before
         assert storage_high_water(db) == before_high_water
-    assert MigrationRunner(database).run() == list(range(24, 47))
+    assert MigrationRunner(database).run() == list(range(24, 48))
     with database.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 46
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 47
         assert not db.execute('SELECT 1 FROM knowledge_jobs WHERE terminal_profile IS NOT NULL '
                               'OR retry_sha256 IS NOT NULL').fetchone()
         for table in ('text_analysis_enrollment_capsules', 'text_analysis_account_current', 'text_analysis_enrollment_commands'):

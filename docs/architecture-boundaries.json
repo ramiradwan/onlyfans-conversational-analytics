@@ -1519,6 +1519,7 @@
           "app/persistence/deletion_operations.py",
           "app/persistence/deletion_scope.py",
           "app/persistence/sql/0041_deletion_scope.sql",
+          "app/persistence/sql/0047_erase_deleted_messages.sql",
           "app/persistence/history.py",
           "app/analytics/query_*.py",
           "app/analytics/evidence*.py",

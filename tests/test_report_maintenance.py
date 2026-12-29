@@ -1044,7 +1044,7 @@ def test_expired_rows_leave_without_a_dirty_entry(env):
     assert report_rows(x)[2]['earliest_expiry'] == expiry
 
 
-def test_reimported_message_after_a_barrier_returns_to_the_population(env):
+def test_new_import_after_a_barrier_leaves_the_deleted_message_out(env):
     x = env()
     drain(x)
     maintained(x, x.now.timestamp())
@@ -1057,14 +1057,15 @@ def test_reimported_message_after_a_barrier_returns_to_the_population(env):
     assert differences(report, oracle(x, x.now.timestamp())) == []
     retention.set_policy(ACCOUNT, 'finite', finite_horizon_days=365, creator_action_ref='enable-import')
     x.f.clock.now += timedelta(seconds=1)
-    retention.import_message(ACCOUNT, action_ref='reimport',
+    retention.import_message(ACCOUNT, action_ref='import',
         conversation={'chat_id': 'chat-a', 'platform_user_id': 'fan-1'},
-        message={'message_id': 'a1', 'chat_id': 'chat-a', 'sender_platform_user_id': 'fan-1',
+        message={'message_id': 'new', 'chat_id': 'chat-a', 'sender_platform_user_id': 'fan-1',
                  'text': MESSAGES[0][3], 'sent_at': sent_at(x, 'a1').isoformat(), 'direction': 'inbound'})
-    assert ('message', 'a1') in {row[:2] for row in dirty(x)}
+    assert ('message', 'new') in {row[:2] for row in dirty(x)}
     cut = x.f.clock.now.timestamp()
     report = maintained(x, cut)
-    assert {row[1]: row[7] for row in report_rows(x)[0]}['a1'] == 'pending'
+    states = {row[1]: row[7] for row in report_rows(x)[0]}
+    assert 'a1' not in states and states['new'] == 'pending'
     assert differences(report, oracle(x, cut)) == []
 
 
