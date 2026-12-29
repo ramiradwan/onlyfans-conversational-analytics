@@ -50,7 +50,9 @@ Use Node 22.18 or a newer supported version. From this directory, install with `
 
 Chrome and Edge use one archive. The toolbar opens the persistent setup workspace. Options opens settings and can return to setup. Both pages receive a single status and legal snapshot. Only the worker saves scoped draft changes and authorizes capture transitions.
 
-Use `npm run package:chrome --` with `--customer-release-config`, `--legal-release-bindings` and `--privacy-policy-url`. Public packaging also requires the desktop download URL in `desktop-download.json`. The build writes the ZIP and a separate `technical-review.json` to the output directory. The report lists each script's inputs, its execution environment, permission owners and reasons, reviewer steps, data destinations, storage, dependencies and audit results. Its SHA-256 identifies the exact ZIP.
+Use `npm run package:chrome --` with `--customer-release-config`, `--legal-release-bindings` and `--privacy-policy-url`. Public packages require an HTTPS link to the Windows installer. By default, the build and audit read `desktop-download.json` in this directory. For local checks with an external copy, pass `--desktop-download-config=<file>` to both commands.
+
+The build writes the ZIP and a separate `technical-review.json` to the output directory. The report lists each script's inputs, its execution environment, permission owners and reasons, reviewer steps, data destinations, storage, dependencies and audit results. Its SHA-256 identifies the exact ZIP.
 
 For internal checks, `node build.mjs --package --qualification --review-report` accepts the same release inputs without requiring the desktop download URL. This creates a qualification candidate only. Archive audits never repack a ZIP. Output uses a fixed local ZIP timestamp and sorted file names.
 

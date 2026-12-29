@@ -13,12 +13,23 @@ and release coordinates are pinned in `signer-release.mjs`. The build checks
 the installed connector against that archive. The verifier rejects raw signing
 rule overrides.
 
+Before tagging a Windows release, commit the approved link in
+`extension/desktop-download.json`. Make sure the audit workflow uses the same
+link. External files are for local checks only.
+
+To keep the checkout clean, copy `desktop-download.json` from the extension
+directory to a location outside the checkout.
+Set `desktop_app_download_url` to the HTTPS address of the Windows installer.
+Set `DESKTOP_DOWNLOAD_CONFIG` to the path of that copy. The build and audit
+use the same file. Only internal qualification can omit the link.
+
 Supply the release configuration and all three executable paths. For example,
 with the corresponding environment variables set in PowerShell, run
 
 ```powershell
 npm run verify:release -- `
   "--customer-release-config=$env:CUSTOMER_RELEASE_CONFIG" `
+  "--desktop-download-config=$env:DESKTOP_DOWNLOAD_CONFIG" `
   "--legal-release-bindings=$env:LEGAL_RELEASE_BINDINGS" `
   "--privacy-policy-url=$env:PRIVACY_POLICY_URL" `
   "--chromium-min=$env:CHROMIUM_138" `

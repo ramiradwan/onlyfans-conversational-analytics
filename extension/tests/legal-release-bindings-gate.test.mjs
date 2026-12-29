@@ -187,10 +187,57 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
 
 test('public packaging rejects a missing desktop download with otherwise valid candidate inputs', async () => {
   await withScratchDirectory(async ({ directory }) => {
-    const result = await runBuild(['--package', `--outdir=${directory}/public`,
+    const input = path.join(directory, 'missing.json');
+    await writeFile(input, JSON.stringify({ schema: 'ofca-customer-release/v1', desktop_app_download_url: '' }));
+    const result = await runBuild(['--package', '--desktop-download-config=' + input, `--outdir=${directory}/public`,
       `--legal-release-bindings=${SYNTHETIC_BINDINGS}`, `--privacy-policy-url=${PRIVACY_POLICY_URL}`]);
     assert.notEqual(result.code, 0);
     assert.match(result.output, /desktop_app_download_url_required/);
+  });
+});
+
+test('public packaging binds the UI and review report to the selected desktop download', async () => {
+  await withScratchDirectory(async ({ directory }) => {
+    const input = path.join(directory, 'download.json');
+    const out = path.join(directory, 'public');
+    const select = desktop_app_download_url => writeFile(input,
+      JSON.stringify({ schema: 'ofca-customer-release/v1', desktop_app_download_url }));
+    const build = (...args) => runBuild([`--desktop-download-config=${input}`, `--outdir=${out}`,
+      `--legal-release-bindings=${SYNTHETIC_BINDINGS}`, `--privacy-policy-url=${PRIVACY_POLICY_URL}`, ...args]);
+    await select('http://downloads.example.test/setup');
+    assert.match((await build('--package')).output, /invalid_desktop_app_download_url/);
+    const url = 'https://downloads.example.test/setup';
+    await select(url);
+    const result = await build('--package', '--review-report');
+    assert.equal(result.code, 0, result.output);
+    const report = JSON.parse(await readFile(path.join(out, 'technical-review.json'), 'utf8'));
+    assert.equal(report.qualification_only, false);
+    assert.deepEqual(report.network.filter(item => item.purpose === 'User-opened desktop download'),
+      [{ destination: url, purpose: 'User-opened desktop download' }]);
+    const file = path.join(out, (await readdir(out)).find(name => name.endsWith('.zip')));
+    const entries = unzipSync(await readFile(file));
+    assert.ok(new TextDecoder().decode(entries['setup.js']).includes(url));
+    assert.ok(!new TextDecoder().decode(entries['background.js']).includes(url));
+    const audit = (archive = file) => build('--audit-package', '--artifact=' + archive);
+    assert.equal((await audit()).code, 0);
+    const modified = path.join(directory, 'other-ui.zip');
+    const metadata = JSON.parse(Buffer.from(entries['build-meta.json']));
+    const changeSetup = async source => {
+      entries['setup.js'] = Buffer.from(source);
+      metadata.outputs['setup.js'] = 'sha256:' + fileDigest(entries['setup.js']);
+      entries['build-meta.json'] = Buffer.from(JSON.stringify(metadata));
+      await writeFile(modified, zipSync(entries));
+      return audit(modified);
+    };
+    const setup = new TextDecoder().decode(entries['setup.js']);
+    assert.equal((await changeSetup('// Another UI revision\n' + setup)).code, 0);
+    const changed = await changeSetup(setup.replace(url, url + '/other'));
+    assert.notEqual(changed.code, 0);
+    assert.match(changed.output, /setup\.js desktop download differs/);
+    await select(url + '/other');
+    const mismatch = await audit();
+    assert.notEqual(mismatch.code, 0);
+    assert.match(mismatch.output, /desktop download differs from the release configuration/);
   });
 });
 

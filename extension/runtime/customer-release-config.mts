@@ -30,6 +30,6 @@ export function validateCustomerReleaseConfig(value: unknown, { requireDesktopDo
 
 export const customerReleaseConfig = validateCustomerReleaseConfig(source);
 
-export function requireCustomerRelease() {
-  return validateCustomerReleaseConfig(customerReleaseConfig, { requireDesktopDownload: true });
+export function requireCustomerRelease(value = customerReleaseConfig) {
+  return validateCustomerReleaseConfig(value, { requireDesktopDownload: true });
 }
