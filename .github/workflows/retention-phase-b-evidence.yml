@@ -322,7 +322,7 @@ jobs:
                   elif reference == "Retention Phase-B Evidence workflow":
                       hit = True
                   elif reference.startswith("CreatorVaultControls"):
-                      hit = frontend["tests"] > 0 and frontend["failures_or_errors"] == 0
+                      hit = reference in frontend["identifiers"]
                   else:
                       hit = reference in extension_identifiers
                   observed.append({"identifier": reference, "observed": hit})

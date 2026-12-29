@@ -26,7 +26,10 @@
       "id": "finite-policies",
       "status": "implemented",
       "tests": [
-        "test_finite_expiry_uses_original_source_time_and_stale_replay_is_blocked"
+        "test_finite_expiry_uses_original_source_time_and_stale_replay_is_blocked",
+        "test_shortening_finite_policy_enforces_new_boundary_before_return",
+        "test_shortening_then_extending_across_interrupted_cleanup[30]",
+        "test_shortening_then_extending_across_interrupted_cleanup[90]"
       ]
     },
     {
@@ -40,16 +43,20 @@
       "id": "indefinite-production-gate",
       "status": "implemented",
       "tests": [
-        "test_indefinite_policy_fails_closed_and_can_be_exercised_with_explicit_gate"
+        "test_indefinite_policy_fails_closed_and_can_be_exercised_with_explicit_gate",
+        "test_previous_choice_requires_an_explicit_shared_period",
+        "test_shared_archive_extends_only_unexpired_messages"
       ]
     },
     {
       "id": "workspace-not-second-raw-archive",
       "status": "implemented",
       "tests": [
-        "test_pipeline_excludes_messages_at_or_beyond_ninety_days",
-        "test_sqlite_generation_expires_from_original_source_time_without_clock_reset",
-        "test_mixed_age_generation_rebuild_keeps_recent_source_after_oldest_expires",
+        "test_rows_and_export_exclude_messages_at_or_beyond_ninety_days",
+        "test_exact_source_deadline_survives_indexed_retention[90]",
+        "test_exact_source_deadline_survives_indexed_retention[365]",
+        "test_expiry_blocks_reads_until_only_permitted_rows_remain[False]",
+        "test_expiry_blocks_reads_until_only_permitted_rows_remain[True]",
         "test_analytics_workspace_persists_no_raw_message_text"
       ]
     },
@@ -57,9 +64,11 @@
       "id": "participant-analytics-90d",
       "status": "implemented",
       "tests": [
-        "test_pipeline_excludes_messages_at_or_beyond_ninety_days",
-        "test_sqlite_generation_expires_from_original_source_time_without_clock_reset",
-        "test_pre_bounded_generation_fails_closed_and_is_scrubbed_on_access"
+        "test_rows_and_export_exclude_messages_at_or_beyond_ninety_days",
+        "test_exact_source_deadline_survives_indexed_retention[90]",
+        "test_exact_source_deadline_survives_indexed_retention[365]",
+        "test_retirement_compacts_the_encrypted_file_once",
+        "test_standalone_restore_retires_exempt_generations_and_verifies_staged_store"
       ]
     },
     {
@@ -85,7 +94,8 @@
       "id": "delete-all",
       "status": "implemented",
       "tests": [
-        "test_selective_and_delete_all_scopes"
+        "test_selective_and_delete_all_scopes",
+        "test_delete_all_command_deletes_managed_vault_scope"
       ]
     },
     {
@@ -158,7 +168,10 @@
       "id": "canonical-backup-restore-reconciliation",
       "status": "implemented",
       "tests": [
-        "test_restore_reconciles_current_deletion_barrier_before_publication"
+        "test_restore_reconciles_current_deletion_barrier_before_publication[False]",
+        "test_restore_reconciles_current_deletion_barrier_before_publication[True]",
+        "test_archive_recovery_finishes_partial_shortening",
+        "test_archive_backup_honors_legacy_scope_and_refuses_a_stale_pinned_copy"
       ]
     },
     {
@@ -167,15 +180,22 @@
       "tests": [
         "test_old_projection_cohort_cannot_resurrect_deleted_workspace_data[message]",
         "test_old_projection_cohort_cannot_resurrect_deleted_workspace_data[participant]",
-        "test_projection_restore_rejects_source_time_expired_generation",
-        "test_projection_restore_keeps_matching_unexpired_generation"
+        "test_restore_rebuilds_only_unexpired_analysis[closed-90]",
+        "test_restore_rebuilds_only_unexpired_analysis[closed-365]",
+        "test_restore_rebuilds_only_unexpired_analysis[open-90]",
+        "test_restore_rebuilds_only_unexpired_analysis[open-365]",
+        "test_restore_rebuilds_only_unexpired_analysis[open-None]",
+        "test_analysis_only_removal_survives_restore_without_deleting_text",
+        "test_populated_prior_backup_verifies_restores_and_migrates"
       ]
     },
     {
       "id": "explicit-creator-import",
       "status": "implemented",
       "tests": [
-        "test_explicit_creator_import_is_a_new_lifecycle"
+        "test_explicit_creator_import_cannot_reuse_deleted_id",
+        "test_new_import_does_not_readmit_ordinary_messages_in_a_deleted_chat",
+        "test_import_must_clear_both_clocks_before_and_after_restore"
       ]
     },
     {
@@ -213,8 +233,8 @@
       "id": "unlink-explicit-treatment",
       "status": "implemented",
       "tests": [
-        "test_unlink_preserves_or_deletes_archive_when_explicitly_requested",
-        "test_delete_all_and_unlink_require_explicit_archive_treatment"
+        "test_unlink_deletes_archive_after_confirmation",
+        "test_unlink_rejects_retired_preserve_command_then_deletes"
       ]
     },
     {
@@ -247,11 +267,14 @@
         "test_creator_vault_commands_are_creator_authorized_and_gate_indefinite",
         "test_indefinite_control_appears_only_when_production_gate_is_open",
         "test_selective_delete_commands_call_canonical_retention_authority",
-        "test_delete_all_and_unlink_require_explicit_archive_treatment",
+        "test_unlink_rejects_retired_preserve_command_then_deletes",
         "test_delete_all_command_deletes_managed_vault_scope",
-        "CreatorVaultControls exercises finite enable, deletion, unlink treatment, export, and disable through the API",
-        "CreatorVaultControls shows the indefinite option only when the backend capability permits it",
-        "CreatorVaultControls withholds creator-only Vault state and mutations from operators"
+        "test_shared_period_requires_current_confirmation",
+        "CreatorVaultControls > exercises finite enable, confirmed deletion, export, and confirmed disable through the API",
+        "CreatorVaultControls > shows the indefinite option only when the backend capability permits it",
+        "CreatorVaultControls > withholds creator-only Vault state and mutations from operators",
+        "CreatorVaultControls > shortens the archive directly and previews the loss before saving",
+        "CreatorVaultControls > keeps an existing period until the owner explicitly applies it to analysis"
       ]
     },
     {
