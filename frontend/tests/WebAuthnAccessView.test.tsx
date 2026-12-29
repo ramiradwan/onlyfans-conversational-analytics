@@ -5,7 +5,6 @@ import { mockFeedbackOverflow } from './feedbackGeometry';
 
 import { LoginOutcomeError, EnrollmentOutcomeError, WebAuthnStatusError, type PushedAccess, type WebAuthnApi } from '../shared-setup/webauthn';
 import { theme } from '../src/theme';
-import { formatMessageTime } from '../src/analytics/formatAnalytics';
 import { WebAuthnAccessView } from '../src/views/WebAuthnAccessView';
 import { SavedDataView } from '../src/views/SavedDataView';
 import type { DesktopSnapshot, DesktopState } from '../onboarding/client';
@@ -832,10 +831,7 @@ it('shows the blocked protected recovery result while the original command is pe
   expect(recoveryApi.act).not.toHaveBeenCalled();
 });
 
-it.each(['single', 'by ID', 'complete', 'incomplete'])('removes confirmed saved data before the next view read for %s deletion', async kind => {
-  const single = kind === 'single' || kind === 'by ID';
-  const sent = '2026-08-29T10:21:00Z';
-  const first = kind === 'by ID' ? 'Message ID one' : 'First fixture';
+it.each(['single', 'complete', 'incomplete'])('removes confirmed saved data before the next view read for %s deletion', async kind => {
   nativeOpen(true);
   vi.stubGlobal('EventSource', class {
     addEventListener(_name: string, receive: EventListener) { queueMicrotask(() => receive(archiveFrame('a'))); }
@@ -851,14 +847,14 @@ it.each(['single', 'by ID', 'complete', 'incomplete'])('removes confirmed saved 
     if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'saved-session', expires_in: 60 });
     if (path.endsWith('/view')) {
       if (deleted) return Response.json({ detail: 'starting' }, { status: 503 });
-      return Response.json({ messages: [{ id: 'one', text: kind === 'by ID' ? null : first, sent_at: sent },
-        { id: 'two', text: 'Second fixture', sent_at: '' }, { id: 'three', text: '', sent_at: '' }], next: 'more', deletion_pending: false });
+      return Response.json({ messages: [{ id: 'one', text: 'First fixture', sent_at: '' },
+        { id: 'two', text: 'Second fixture', sent_at: '' }], next: 'more', deletion_pending: false });
     }
-    if (path.endsWith(single ? '/messages/delete' : '/saved-data/delete')) {
-      if (init?.body !== (single ? JSON.stringify({ message_id: 'one' }) : undefined)) throw Error('Wrong deletion target');
+    if (path.endsWith(kind === 'single' ? '/messages/delete' : '/saved-data/delete')) {
+      if (init?.body !== (kind === 'single' ? JSON.stringify({ message_id: 'one' }) : undefined)) throw Error('Wrong deletion target');
       writes++;
       deleted = true;
-      return Response.json(single ? { deleted: true } : { status: kind });
+      return Response.json(kind === 'single' ? { deleted: true } : { status: kind });
     }
     throw Error('Unexpected request');
   }));
@@ -866,21 +862,13 @@ it.each(['single', 'by ID', 'complete', 'incomplete'])('removes confirmed saved 
     <script id="fastapi-config" type="application/json">{JSON.stringify({ ACCOUNT_PASSKEY_ENABLED: true })}</script>
     <SavedDataView />
   </ThemeProvider>);
-  const row = within((await screen.findByText(first)).closest('li')!);
-  expect(row.getByText(formatMessageTime(sent))).toBeTruthy();
-  expect(Boolean(screen.queryByText('You can read and export only archived messages.'))).toBe(kind === 'by ID');
-  expect(screen.getByText('Message without text')).toBeTruthy();
-  fireEvent.click(single ? row.getByRole('button', { name: 'Delete message' })
+  await screen.findByText('First fixture');
+  fireEvent.click(kind === 'single' ? screen.getAllByRole('button', { name: 'Delete message' })[0]
     : screen.getByRole('button', { name: 'Delete saved data' }));
-  const dialog = within(screen.getByRole('dialog'));
-  if (kind === 'by ID') {
-    expect(dialog.getByText(first)).toBeTruthy();
-    expect(dialog.getByText(formatMessageTime(sent))).toBeTruthy();
-  }
-  fireEvent.click(dialog.getByRole('button', { name: single ? 'Delete message' : 'Delete all' }));
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: kind === 'single' ? 'Delete message' : 'Delete all' }));
   expect(await screen.findByText('Opening your inbox…')).toBeTruthy();
-  expect(screen.queryByText(first)).toBeNull();
-  if (single) expect(screen.getByText('Second fixture')).toBeTruthy();
+  expect(screen.queryByText('First fixture')).toBeNull();
+  if (kind === 'single') expect(screen.getByText('Second fixture')).toBeTruthy();
   else {
     expect(screen.queryByText('Second fixture')).toBeNull();
     expect(screen.queryByText('Show more messages')).toBeNull();
@@ -1024,10 +1012,7 @@ it.each([true, false])('tracks committed archive changes only under current acce
       generation: nativeGeneration, csrf_token: 'A'.repeat(43) });
     if (path.endsWith('/login/begin')) return Response.json({ windows_hello: true });
     if (path.endsWith('/login/windows-hello')) return Response.json({ csrf_token: 'sample', expires_in: 120 });
-    if (path.endsWith('/view')) return Response.json({ messages: present ? [
-      { id: 'one', text: 'Example row', sent_at: '' },
-      { id: 'two', text: null, sent_at: '2026-08-29T10:21:00Z' },
-    ] : [], next: null });
+    if (path.endsWith('/view')) return Response.json({ messages: present ? [{ id: 'one', text: 'Example row', sent_at: '' }] : [], next: null });
     throw new Error('Unexpected request');
   });
   vi.stubGlobal('fetch', fetcher);
@@ -1042,14 +1027,13 @@ it.each([true, false])('tracks committed archive changes only under current acce
   expect(screen.queryByText('Example row')).toBeNull();
   act(() => dispatch(archiveFrame('a').data));
   await screen.findByText('Example row');
-  const row = within(screen.getByText('Message ID two').closest('li')!);
+  const row = within(screen.getByText('Example row').closest('li')!);
   fireEvent.click(row.getByRole('button', { name: 'Delete message' }));
   expect(screen.getByRole('dialog')).toBeTruthy();
   present = false;
   act(() => dispatch(archiveFrame('b').data));
   await waitFor(() => expect(screen.queryByText('Example row')).toBeNull());
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-  expect(screen.queryByText(/Message ID two/)).toBeNull();
   expect(fetcher.mock.calls.some(([path]) => path.includes('/messages/delete'))).toBe(false);
   expect(screen.getByRole('button', { name: 'Lock saved data' })).toBeTruthy();
   act(() => disconnect());
@@ -1135,7 +1119,7 @@ it('keeps archive pages on an equal repair and clears results before showing a d
   present = false;
   await act(async () => { events.dispatchEvent(archiveFrame('b')); });
   await screen.findByText('Deleting saved data…');
-  for (const name of ['Finish deletion', 'Export archive', 'View saved metrics', 'Export saved metrics', 'Show saved results']) {
+  for (const name of ['Finish deletion', 'Export saved data', 'View saved metrics', 'Export saved metrics', 'Show saved results']) {
     expect(screen.queryByRole('button', { name })).toBeNull();
   }
   expect(screen.queryByText('Older row')).toBeNull();

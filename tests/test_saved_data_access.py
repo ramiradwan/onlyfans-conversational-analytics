@@ -222,17 +222,14 @@ def test_offline_owner_can_delete_by_id_without_reading_or_exporting_text(worksp
     signed = client.post(api + "/login/finish", json=_authentication_payload(key, challenge, counter=2))
     csrf = {"x-csrf-token": signed.json()["csrf_token"]}
 
-    target, neighbor = client.post(api + "/view", headers=csrf).json()["messages"]
-    assert target == {"id": "message-1", "sent_at": (vault_fixture.NOW - timedelta(days=2)).isoformat(), "text": None}
-    assert neighbor["id"] == "message-2"
-    assert neighbor["text"] == ("OFF-04 neighboring item" if archived else None)
-    assert client.post(api + "/view", json={"after": target["id"]}, headers=csrf).json()["messages"] == [neighbor]
+    visible = client.post(api + "/view", headers=csrf).json()["messages"]
+    assert [row["id"] for row in visible] == (["message-2"] if archived else [])
     exported = client.post(api + "/export", headers=csrf).json()["messages"]
     assert [m["message_id"] for m in exported] == (["message-2"] if archived else [])
     delete = api + "/messages/delete"
     assert client.post(delete, json={"message_id": "other-message"}, headers=csrf).status_code == 404
-    assert client.post(delete, json={"message_id": target["id"]}, headers=csrf).json() == {"deleted": True}
-    assert client.post(api + "/view", headers=csrf).json()["messages"] == [neighbor]
+    assert client.post(delete, json={"message_id": "message-1"}, headers=csrf).json() == {"deleted": True}
+    assert client.post(api + "/view", headers=csrf).json()["messages"] == visible
     with retention.database.read() as db:
         assert {row[0] for row in db.execute("SELECT message_id FROM account_messages")} == {"message-2", "other-message"}
 
@@ -241,13 +238,13 @@ def test_long_message_id_can_end_a_page_and_be_deleted_offline(workspace):
     client, _, key, _ = workspace
     api = saved_data.PREFIX
     retention = saved_data.creator_vault._retention()
-    retention.set_policy(ACCOUNT_ID, "disabled", creator_action_ref="fixture-off")
     # 48 earlier IDs and message-1 put the long ID just before message-2.
     long_id = "message-1" + "7" * 8192
     with connections_kept():
         for i in range(48):
             seed_message(retention.database, message_id=f"earlier-{i}")
         seed_message(retention.database, message_id=long_id)
+    retention.set_policy(ACCOUNT_ID, "finite", finite_horizon_days=365, creator_action_ref="fixture-refresh")
     challenge = client.post(api + "/login/begin").json()["challenge"]
     signed = client.post(api + "/login/finish", json=_authentication_payload(key, challenge, counter=2))
     csrf = {"x-csrf-token": signed.json()["csrf_token"]}

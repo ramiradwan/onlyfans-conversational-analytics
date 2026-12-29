@@ -272,20 +272,16 @@ def view(request: Request, after: str = Body("", embed=True),
         with _stored_policy() as retention, retention.database.transaction(immediate=False) as db:
             # A sweep can take a while, so leave out what it has yet to remove.
             due = due_until(account_kept_days(db, account), retention.now())
-            # Every retained message is a deletion target. Only readable archive rows
-            # have text here, including an empty string for a message without words.
             rows = db.execute("""
-                SELECT m.message_id AS id, m.sent_at,
-                    CASE WHEN m.is_deleted=0 AND a.vault_purpose=1 AND p.vault_enabled=1
-                         THEN m.text END AS text
-                FROM account_messages m
-                LEFT JOIN archive_membership a USING(creator_account_id, message_id)
-                LEFT JOIN archive_policies p USING(creator_account_id)
-                WHERE m.creator_account_id=? AND m.message_id>? AND retention_utc_us(m.sent_at)>?
+                SELECT m.message_id AS id, m.text, m.sent_at FROM account_messages m
+                JOIN archive_membership a USING(creator_account_id, message_id)
+                JOIN archive_policies p USING(creator_account_id)
+                WHERE m.creator_account_id=? AND m.is_deleted=0 AND a.vault_purpose=1
+                  AND p.vault_enabled=1 AND m.message_id>? AND retention_utc_us(m.sent_at)>?
                 ORDER BY m.message_id LIMIT 51
             """, (account, after, due)).fetchall()
             messages = [dict(row) for row in rows[:50]]
-            mark_stored_versions(db, account, [m for m in messages if m["text"] is not None], key="id")
+            mark_stored_versions(db, account, messages, key="id")
             head = _archive_head(db, account)
         from hashlib import sha256
         return {"revision": sha256(repr(head).encode()).hexdigest(), "messages": messages,

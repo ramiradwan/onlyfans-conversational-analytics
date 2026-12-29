@@ -14,16 +14,9 @@ import { startupCopy } from '../services/startupCopy';
 import { inboxCommand, InboxCommandRefused, storeFailure } from '../services/startupReadiness';
 import { usePasskeyOpen } from '../services/usePasskeyOpen';
 
-interface SavedMessage {
-  id: string;
-  text: string | null;
-  sent_at: string;
-  stored_version_kept?: boolean;
-}
-
 interface Archive {
   revision?: string;
-  messages: SavedMessage[];
+  messages: { id: string; text: string | null; sent_at: string; stored_version_kept?: boolean }[];
   next: string | null;
   deletion_pending: boolean;
 }
@@ -103,7 +96,7 @@ export function SavedDataView() {
   const [archive, setArchive] = useState<Archive | null>(null);
   const [session, setSession] = useState<{ csrf: string; deadline: number } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [confirming, setConfirming] = useState<'all' | SavedMessage | null>(null);
+  const [confirming, setConfirming] = useState<'all' | { message: string } | null>(null);
   const [results, setResults] = useState<ResultPage | null>(null);
   const [shownResult, setShownResult] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<SavedMetrics | null>(null);
@@ -214,7 +207,7 @@ export function SavedDataView() {
         lock();
       } else if (action === 'export') {
         await exportSavedJson('creator-vault-export.json', () => read('export'), signal);
-        if (!signal.aborted) setNotice('Archive exported.');
+        if (!signal.aborted) setNotice('Saved messages exported.');
       } else if (action === 'more' && archive?.next) {
         const page: Archive = await (await read('view', { after: archive.next })).json();
         if (signal.aborted) return;
@@ -249,7 +242,7 @@ export function SavedDataView() {
         let result;
         if (action === 'delete' && confirming) {
           const path = confirming === 'all' ? 'delete' : 'messages/delete';
-          const body = confirming === 'all' ? undefined : { message_id: confirming.id };
+          const body = confirming === 'all' ? undefined : { message_id: confirming.message };
           const response = await inboxCommand(fetch, send => post(path, signal, key, body, false, send), signal, async () => {
             const probe = await readSaved('view', signal, key, setWaiting, { beforeDelete: true });
             void probe.body?.cancel().catch(() => undefined);
@@ -260,7 +253,7 @@ export function SavedDataView() {
             setArchive({ messages: [], next: null, deletion_pending: result.status !== 'complete' });
           } else if (result.deleted) {
             setArchive(previous => previous && {
-              ...previous, messages: previous.messages.filter(row => row.id !== confirming.id),
+              ...previous, messages: previous.messages.filter(row => row.id !== confirming.message),
             });
           }
           setResults(null); setShownResult(null); setMetrics(null);
@@ -326,17 +319,12 @@ export function SavedDataView() {
           {lockButton}
         </> : archive ? <>
           <Typography component="h2" variant="h6">Saved messages</Typography>
-          {archive.messages.some(message => message.text === null) &&
-            <Typography variant="body2">You can read and export only archived messages.</Typography>}
           {archive.messages.length ? <List aria-label="Saved messages">
-            {archive.messages.map(message => <ListItem key={message.id} disableGutters divider
-              sx={{ flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'center' } }}>
-              <ListItemText
-                primary={message.text === null ? formatMessageTime(message.sent_at) : message.text || 'Message without text'}
-                secondary={message.text === null ? `Message ID ${message.id}`
-                  : <>{formatMessageTime(message.sent_at)}{message.stored_version_kept === true && <StoredVersionNote />}</>}
+            {archive.messages.map(message => <ListItem key={message.id} disableGutters sx={{ flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'center' } }}>
+              <ListItemText primary={message.text || 'Message without text'}
+                secondary={<>{formatMessageTime(message.sent_at)}{message.stored_version_kept === true && <StoredVersionNote />}</>}
                 sx={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }} />
-              <Button color="error" disabled={busy} onClick={() => setConfirming(message)}>Delete message</Button>
+              <Button color="error" disabled={busy} onClick={() => setConfirming({ message: message.id })}>Delete message</Button>
             </ListItem>)}
           </List> : <Typography>No saved messages.</Typography>}
           {archive.next && <Button disabled={busy} onClick={() => void act('more')}>Show more messages</Button>}
@@ -362,7 +350,7 @@ export function SavedDataView() {
           {shownResult && <Typography component="pre" aria-label="Saved analysis result"
             sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{shownResult}</Typography>}
           <Stack direction={{ xs: 'column', sm: 'row' }} useFlexGap sx={{ flexWrap: 'wrap', gap: 1 }}>
-            <Button variant="outlined" disabled={busy} onClick={() => void act('export')}>Export archive</Button>
+            <Button variant="outlined" disabled={busy} onClick={() => void act('export')}>Export saved data</Button>
             <Button color="error" disabled={busy}
               onClick={() => setConfirming('all')}>Delete saved data</Button>
             {lockButton}
@@ -382,15 +370,9 @@ export function SavedDataView() {
     </Paper>
     <Dialog open={!!confirming} onClose={() => setConfirming(null)} aria-labelledby="saved-delete-title">
       <DialogTitle id="saved-delete-title">{confirming === 'all' ? 'Delete all saved data?' : 'Delete this message?'}</DialogTitle>
-      <DialogContent>
-        {confirming !== 'all' && confirming?.text === null && <Typography sx={{ mb: 1, overflowWrap: 'anywhere' }}>
-          {formatMessageTime(confirming.sent_at)}<br />
-          <span>Message ID {confirming.id}</span>
-        </Typography>}
-        {confirming === 'all'
-          ? 'This deletes all stored messages for this account on this computer and removes the analysis that uses them. This can’t be undone.'
-          : 'This deletes the message and any analysis that uses it from this computer. You can’t undo this.'}
-      </DialogContent>
+      <DialogContent>{confirming === 'all'
+        ? 'This deletes all stored messages for this account on this computer and removes the analysis that uses them. This can’t be undone.'
+        : 'This removes the message and the saved analysis that uses it. This can’t be undone.'}</DialogContent>
       <DialogActions>
         <Button onClick={() => setConfirming(null)}>Cancel</Button>
         <Button color="error" onClick={() => void act('delete')}>{confirming === 'all' ? 'Delete all' : 'Delete message'}</Button>
