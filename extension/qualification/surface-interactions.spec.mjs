@@ -1573,6 +1573,19 @@ test('the history handoff needs both permissions before it can return', async ({
   expect((await calls(page)).filter(item => item.type === 'permission')).toHaveLength(1);
 });
 
+test('settings explain when Preview does not need the desktop and show the connection in Full', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.manage, reachable: false, pairing: 'unavailable' });
+  const connection = page.locator('#delivery-status');
+  await expect(connection).toHaveText('Not needed for Preview');
+  await expect(page.locator('#brain-status')).toBeEmpty();
+  await page.evaluate(() => window.__surfaceFixture.change({ mode: 'paused', resume: 'preview' }));
+  await expect(page.locator('#mode-label')).toHaveText('Analytics paused');
+  await expect(connection).toHaveText('Not needed for Preview');
+  await page.evaluate(state => window.__surfaceFixture.change(state, true), SURFACE_STATES.connection);
+  await expect(connection).toBeVisible();
+  await expect(connection).toHaveText('Connected');
+});
+
 test('settings disconnects the browser without removing site access or deleting data', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.connection, reachable: false });
   await expect(page.locator('#open-dashboard')).toBeHidden();

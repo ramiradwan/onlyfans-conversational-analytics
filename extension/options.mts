@@ -4,7 +4,7 @@ import {
 } from './contracts/browser.mts';
 import { createSurfaceClient, isFullFamilyStatus, NoticeError, openSurface, send, type SurfaceModel } from './ui/surface-client.mts';
 import { reconnectAdvice } from './runtime/customer-journey.mts';
-import { desktopOwnsCapture, isPreview, manualPairingAction, phaseLabel } from './ui/presentation.mts';
+import { desktopOwnsCapture, manualPairingAction, phaseLabel } from './ui/presentation.mts';
 import { element, main, dialog, show, text, renderLoading, renderReadiness, renderLegalLinks, createPageActions } from './ui/dom.mts';
 import { transition, restoreAccess, allowHistory } from './ui/actions.mts';
 import { supportChannelLabels } from './ui/support-channels.mts';
@@ -116,8 +116,7 @@ function render(model: SurfaceModel) {
     || (status.consent.mode === 'paused' && model.pairing.state === 'paired' && desktopOwnsCapture(model));
   page.lock('open-dashboard', !desktopAvailable);
   page.lock('manage-desktop-data', !desktopAvailable);
-  const guidance = desktopAvailable ? '' : reconnect ?? (isFullFamilyStatus(status) ? 'Open the desktop app on this computer.'
-    : isPreview(status) ? 'Preview works without the desktop app.' : '');
+  const guidance = desktopAvailable ? '' : reconnect ?? (isFullFamilyStatus(status) ? 'Open the desktop app on this computer.' : '');
   text('brain-status', deliveryNotice(model) || guidance);
   renderReadiness(model);
   // While the desktop app can control this browser, its Disconnect removes both sides.
