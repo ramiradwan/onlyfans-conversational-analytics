@@ -274,7 +274,7 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
   }
   const visible = () => { if (document.visibilityState === 'visible') void refresh(); };
   const wake = (event: Event) => {
-    if (event?.type === 'focus') reportBrowserFocus(event);
+    if (event) reportBrowserFocus(event);
     if (document.visibilityState !== 'visible' || Date.now() - wakeAt < 1000) return;
     wakeAt = Date.now();
     if (!port && reconnectTimer === undefined) {

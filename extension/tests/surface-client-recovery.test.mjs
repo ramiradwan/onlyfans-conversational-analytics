@@ -10,6 +10,30 @@ import { UI_SNAPSHOT_MESSAGE_TYPE, UI_DELETE_LOCAL_DATA_MESSAGE_TYPE, UI_CLEAR_P
 const status = { consent: { mode: 'full', resume_mode: null, consent_epoch: 1 },
   delivery: { transport_state: 'disconnected' }, phase: 'identity', brain_reachable: false };
 
+test('returning from a covering desktop can deliver focus before visibility', async t => {
+  const { client, chromeApi } = surfaceHarness(t);
+  const events = {};
+  window.addEventListener = document.addEventListener = (name, listener) => { events[name] = listener; };
+  const hints = [];
+  const original = chromeApi.runtime.sendMessage;
+  chromeApi.runtime.sendMessage = async message => {
+    if (message.type === 'ofca.browser.focus') return hints.push(message);
+    return original(message);
+  };
+  await client.start();
+  document.hasFocus = () => true;
+  document.visibilityState = 'hidden';
+  events.focus({ type: 'focus', isTrusted: true });
+  assert.equal(hints.length, 0);
+  document.visibilityState = 'visible';
+  events.visibilitychange({ type: 'visibilitychange', isTrusted: true });
+  events.focus({ type: 'focus', isTrusted: false });
+  document.hasFocus = () => false;
+  events.visibilitychange({ type: 'visibilitychange', isTrusted: true });
+  assert.deepEqual(hints, [{ type: 'ofca.browser.focus' }]);
+  await client.refresh();
+});
+
 test('only a companion reply can confirm the browser is unpaired', async t => {
   const h = surfaceHarness(t);
   assert.equal(h.client.model.pairing.state, 'unavailable');

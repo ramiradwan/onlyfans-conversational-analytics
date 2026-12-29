@@ -1,7 +1,7 @@
 import { FOCUS_MESSAGE_TYPE } from '../contracts/browser.mts';
 
-// Returning to the same browser window does not always change its window ID.
-// Only report an actual foreground document, never a status read.
+// A covered window can regain focus just before it becomes visible.
+// Either event may complete the transition to a focused, visible page.
 export function reportBrowserFocus(event: Event) {
   if (!event.isTrusted || !document.hasFocus() || document.visibilityState !== 'visible') return;
   try {

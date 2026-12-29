@@ -246,6 +246,7 @@ function failed(response: unknown) {
     window.removeEventListener('message', pageMessageListener);
     window.removeEventListener('pagehide', stop);
     window.removeEventListener('focus', reportBrowserFocus);
+    window.removeEventListener('visibilitychange', reportBrowserFocus);
     delete bridge.__OFCA_CAPTURE_BRIDGE_CONTROLLER__;
     delete bridge.__OFCA_CAPTURE_BRIDGE_ACTIVE__;
     try { chrome.runtime?.onMessage.removeListener?.(runtimeMessageListener); } catch { /* Runtime retired. */ }
@@ -302,5 +303,6 @@ function failed(response: unknown) {
   window.addEventListener('message', pageMessageListener);
   window.addEventListener('pagehide', stop);
   window.addEventListener('focus', reportBrowserFocus);
+  window.addEventListener('visibilitychange', reportBrowserFocus);
   void resume();
 })();
