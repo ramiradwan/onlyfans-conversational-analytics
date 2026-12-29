@@ -524,8 +524,18 @@ def test_extension_input_qualification_uses_manifest_package_version() -> None:
         encoding="utf-8"
     )
     assert "Get-Content -LiteralPath extension/manifest.json -Raw | ConvertFrom-Json" in workflow
-    assert '("conversation-analytics-{0}.zip" -f $manifest.version)' in workflow
-    assert "conversation-analytics-2.0.1.zip" not in workflow
+    assert "LEGAL_BINDINGS_PATH=compliance/cws/releases/$($manifest.version)/legal-release-bindings.json" in workflow
+    assert "QUALIFICATION_ARCHIVE=conversation-analytics-$($manifest.version).zip" in workflow
+    assert "Join-Path $env:QUALIFICATION_OUTPUT $env:QUALIFICATION_ARCHIVE" in workflow
+    definition = yaml.load(workflow, Loader=yaml.BaseLoader)
+    inputs = definition["on"]["workflow_dispatch"]["inputs"]
+    steps = definition["jobs"]["authenticated-inputs"]["steps"]
+    gate = next(step for step in steps if "tools/legal-release-bindings/verify.mjs" in step.get("run", ""))
+    assert "LEGAL_BINDINGS_PATH" not in gate["env"]
+    for key in ("legal_repository_revision", "legal_bindings_repository_revision", "legal_bindings_digest"):
+        assert inputs[key]["required"] == "true"
+        assert "default" not in inputs[key]
+        assert gate["env"][key.upper()] == "${{ inputs." + key + " }}"
 
 
 def test_v203_release_tag_accepts_v203_packaged_agent() -> None:

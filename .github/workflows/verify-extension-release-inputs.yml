@@ -3,6 +3,19 @@ name: Verify extension release inputs
 # Qualification only: no publication, release tag, or Store submission.
 on:
   workflow_dispatch:
+    inputs:
+      legal_repository_revision:
+        description: Full commit SHA where the release notices were approved
+        required: true
+        type: string
+      legal_bindings_repository_revision:
+        description: Full commit SHA containing the bindings for this extension version
+        required: true
+        type: string
+      legal_bindings_digest:
+        description: Expected SHA-256 of the canonical bindings document (lowercase hex)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,19 +31,22 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - name: Declare ephemeral paths
+      - name: Select the manifest version and declare temporary paths
         shell: pwsh
         run: |
+          $manifest = Get-Content -LiteralPath extension/manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.version -notmatch '\A[0-9]+(\.[0-9]+){0,3}\z') { throw 'Invalid extension version' }
+          "LEGAL_BINDINGS_PATH=compliance/cws/releases/$($manifest.version)/legal-release-bindings.json" >> $env:GITHUB_ENV
+          "QUALIFICATION_ARCHIVE=conversation-analytics-$($manifest.version).zip" >> $env:GITHUB_ENV
           "LEGAL_BINDINGS_DOCUMENT=$(Join-Path $env:RUNNER_TEMP 'qualification-legal.json')" >> $env:GITHUB_ENV
           "QUALIFICATION_OUTPUT=$(Join-Path $env:RUNNER_TEMP 'qualification-extension')" >> $env:GITHUB_ENV
       - name: Verify approved Legal bindings through authenticated gate
         shell: pwsh
         env:
           PRODUCT_REVISION: ${{ github.sha }}
-          LEGAL_REPOSITORY_REVISION: ad4f38ddd82f55bc054a756212385dd22655270b
-          LEGAL_BINDINGS_REPOSITORY_REVISION: 1af27b19efa1f4701bd6d619530f9d44dc431148
-          LEGAL_BINDINGS_PATH: compliance/cws/releases/2.0.1/legal-release-bindings.json
-          LEGAL_BINDINGS_DIGEST: a42899ee8b86b978ef52dfb473c8b93b297f1fa49d1d4bf00322a72d09f1771f
+          LEGAL_REPOSITORY_REVISION: ${{ inputs.legal_repository_revision }}
+          LEGAL_BINDINGS_REPOSITORY_REVISION: ${{ inputs.legal_bindings_repository_revision }}
+          LEGAL_BINDINGS_DIGEST: ${{ inputs.legal_bindings_digest }}
           LEGAL_BINDINGS_REPOSITORY: ${{ secrets.LEGAL_BINDINGS_REPOSITORY }}
           LEGAL_BINDINGS_APP_ID: ${{ secrets.LEGAL_BINDINGS_APP_ID }}
           LEGAL_BINDINGS_APP_PRIVATE_KEY_B64: ${{ secrets.LEGAL_BINDINGS_APP_PRIVATE_KEY_B64 }}
@@ -47,8 +63,7 @@ jobs:
           $signIn = "extension/tests/fixtures/customer-release.synthetic.json"
           node extension/build.mjs --package --qualification --outdir="$env:QUALIFICATION_OUTPUT" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="$signIn"
           if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
-          $manifest = Get-Content -LiteralPath extension/manifest.json -Raw | ConvertFrom-Json
-          $artifact = Join-Path $env:QUALIFICATION_OUTPUT ("conversation-analytics-{0}.zip" -f $manifest.version)
+          $artifact = Join-Path $env:QUALIFICATION_OUTPUT $env:QUALIFICATION_ARCHIVE
           node extension/build.mjs --audit-package --artifact="$artifact" --legal-release-bindings="$env:LEGAL_BINDINGS_DOCUMENT" --privacy-policy-url="$env:RELEASE_PRIVACY_POLICY_URL" --customer-release-config="$signIn"
           if ($LASTEXITCODE -ne 0) { throw 'Candidate audit failed' }
           # Record build identities. Public origin/trust ship; Legal input stays ephemeral.
