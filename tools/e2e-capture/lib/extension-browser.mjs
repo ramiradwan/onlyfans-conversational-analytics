@@ -21,12 +21,16 @@ export async function launchExtensionBrowser(userDataDir, extensionDirectory = E
     args: [
       `--disable-extensions-except=${extensionDirectory}`,
       `--load-extension=${extensionDirectory}`,
-      '--host-resolver-rules=MAP bridge.localhost 127.0.0.1',
+      // Restored tabs and background requests can start before Playwright installs routes.
+      '--no-proxy-server',
+      '--host-resolver-rules=MAP bridge.localhost 127.0.0.1, EXCLUDE 127.0.0.1, EXCLUDE localhost, MAP * ~NOTFOUND',
       '--disable-background-networking',
       '--disable-component-update',
       '--disable-default-apps',
       '--disable-sync',
       '--metrics-recording-only',
+      // Chrome 132 needs native UI Automation to expose the permission dialog on Windows.
+      ...(process.platform === 'win32' ? ['--enable-features=UiaProvider'] : []),
       '--lang=en-US',
       '--no-default-browser-check',
       '--no-first-run',
