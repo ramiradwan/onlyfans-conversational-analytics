@@ -2,7 +2,7 @@ import test from 'node:test';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import assert from 'node:assert/strict';
 import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
-import { createConnectionRecovery, CONNECTION_COOLDOWN_MS, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mts';
+import { affectsSurface, createConnectionRecovery, CONNECTION_COOLDOWN_MS, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
 import { CompanionOfflineError } from '../transport/companion-channel.mts';
 import { lp, unb64u } from '../transport/pairing-contract.mts';
@@ -131,6 +131,71 @@ test('a clock correction caps the saved connection wait once across polls and re
   }
 });
 
+test('offline retry steps survive worker loss and only focus can advance a long wait', async () => {
+  let time = 10_000;
+  let chromeApi;
+  for (const delay of [1000, 2000, 4000, 8000, 16000, 45000, 45000]) {
+    const h = harness({ offline: true, chromeApi, now: () => time });
+    chromeApi = h.chrome;
+    await assert.rejects(h.client.adapter.loadBrainBinding(), CompanionOfflineError);
+    const saved = h.chrome.storage.local.values[CONNECTION_RECOVERY_KEY];
+    assert.equal(saved.attempts, 0);
+    assert.equal(saved.next_attempt_at, time + delay);
+    await assert.rejects(h.client.adapter.loadBrainBinding(), { code: 'companion_recovery_backoff' });
+    assert.equal(h.stats.networks, 1);
+    time += delay;
+  }
+  time -= 45000;
+  const h = harness({ chromeApi, now: () => time });
+  time += 4999;
+  assert.equal(await h.client.adapter.retryOnFocus(), false);
+  time++;
+  assert.equal(await h.client.adapter.retryOnFocus(), true);
+  await Promise.all([h.client.adapter.loadBrainBinding(), h.client.adapter.loadBrainBinding()]);
+  assert.equal(h.stats.networks, 1);
+  assert.equal(await h.client.adapter.retryOnFocus(), false);
+  h.client.invalidate();
+});
+
+test('offline failures preserve charged attempts and stale completions cannot relax a cooldown', async () => {
+  let time = 10_000;
+  const storage = area();
+  const r = createConnectionRecovery({ storage, now: () => time, random: () => 0.5 });
+  const charge = async () => {
+    time += await r.retryAfterMs();
+    return r.reserve();
+  };
+  for (let i = 0; i < 3; i++) await charge();
+  const offline = await charge();
+  await offline(() => true);
+  assert.equal(storage.values[CONNECTION_RECOVERY_KEY].attempts, 3);
+  const stale = await charge();
+  assert.equal(storage.values[CONNECTION_RECOVERY_KEY].attempts, 4);
+  await charge();
+  const final = await charge();
+  await stale(() => true);
+  await final(() => false);
+  assert.equal(await r.onFocus(() => true), false);
+  assert.equal(await r.retryAfterMs(), CONNECTION_COOLDOWN_MS);
+  const later = await charge();
+  await later(() => true);
+  assert.equal(storage.values[CONNECTION_RECOVERY_KEY].attempts, 0);
+  time -= 50_000;
+  assert.equal(await r.retryAfterMs(), 1000);
+  time += 1000;
+  const superseded = await r.reserve();
+  await r.stable();
+  await superseded(() => true);
+  assert.equal(await r.retryAfterMs(), 0);
+});
+
+test('recovery bookkeeping alone does not refresh surfaces', () => {
+  const internal = { [CONNECTION_RECOVERY_KEY]: {} };
+  assert.equal(affectsSurface(internal, 'local'), false);
+  assert.equal(affectsSurface({ ...internal, consent: {} }, 'local'), true);
+  assert.equal(affectsSurface({ consent: {} }, 'session'), false);
+});
+
 test('an unreadable connection record starts a fresh retry sequence', async () => {
   const storage = area();
   storage.values[CONNECTION_RECOVERY_KEY] = { schema: 'unknown', attempts: 4, next_attempt_at: 'bad' };
@@ -193,7 +258,7 @@ test('worker wake subscriptions retain message and tab wakes plus the minute ala
   assert.equal(wakes, 0);
   for (const source of events) source.listeners[0]({ type: 'activity' });
   assert.equal(wakes, 4);
-  assert.deepEqual(alarms, [{ name: 'ofca-agent-reconcile', options: { delayInMinutes: 1, periodInMinutes: 1 } }]);
+  assert.deepEqual(alarms, [], 'registering a warm runtime must not reset the existing minute alarm');
   h.chrome.alarms.onAlarm.listeners[0]({ name: 'unrelated' });
   assert.equal(wakes, 4);
   h.chrome.alarms.onAlarm.listeners[0]({ name: 'ofca-agent-reconcile' });

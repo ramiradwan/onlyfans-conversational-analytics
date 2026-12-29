@@ -1,3 +1,4 @@
+import { affectsSurface } from '../runtime/recovery-backoff.mts';
 import {
   UI_SNAPSHOT_MESSAGE_TYPE,
   UI_CLEAR_PREVIEW_MESSAGE_TYPE,
@@ -279,8 +280,8 @@ export function createSurfaceClient(onChange: (model: SurfaceModel) => void, onE
     }
     visible();
   };
-  const changed = (_changes: unknown, area: string) => {
-    if (area === 'local') visible();
+  const changed = (changes: object, area: string) => {
+    if (affectsSurface(changes, area)) visible();
   };
   async function start() {
     if (stopped) return;

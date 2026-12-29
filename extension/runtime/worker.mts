@@ -1,3 +1,4 @@
+import { affectsSurface } from './recovery-backoff.mts';
 import { readAgentDiagnosticSnapshot } from './agent-diagnostic-snapshot.mts';
 import { createWorkerParameterOwner } from './signing-parameters.mts';
 import { openCreatorAccount } from './creator-navigation.mts';
@@ -248,7 +249,7 @@ export function startWorker(variant: WorkerVariant) {
   });
   const signalSurfaces = () => { companionClient.notifySurfaces(); surfaceReporter.changed(); };
   consentController.subscribe(signalSurfaces);
-  chrome.storage.onChanged.addListener((_changes, area) => { if (area === 'local') surfaceReporter.changed(); });
+  chrome.storage.onChanged.addListener((changes, area) => { if (affectsSurface(changes, area)) surfaceReporter.changed(); });
   void consentController.initialize().then(() => surfaceReporter.changed(), () => undefined);
   chrome.permissions?.onAdded?.addListener(signalSurfaces);
   chrome.permissions?.onRemoved?.addListener(signalSurfaces);
@@ -278,7 +279,7 @@ export function startWorker(variant: WorkerVariant) {
       Object.assign((changed: () => void) => consentController.subscribe(changed), { label: 'consent' }),
       Object.assign((changed: () => void) => provisioningIdentityBridge.onAccountChange(changed), { label: 'account' }),
       Object.assign((changed: () => void) => {
-        const listener = (_changes: unknown, area: string) => { if (area === 'local') changed(); };
+        const listener = (changes: object, area: string) => { if (affectsSurface(changes, area)) changed(); };
         chrome.storage.onChanged.addListener(listener);
         return () => chrome.storage.onChanged.removeListener(listener);
       }, { label: 'storage' }),

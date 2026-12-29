@@ -22,7 +22,7 @@ import { parseMessage } from '../transport/pairing-contract.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
 import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
 import {
-  createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM, CONNECTION_RECONCILE_PERIOD_MINUTES,
+  createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM,
 } from './recovery-backoff.mts';
 import { PARAMETER_ALARM } from './signing-parameters.mts';
 
@@ -115,7 +115,8 @@ export function createCompanionClient({
 
   // Both Full and paused Full use their existing connection attempts. No
   // extra probes, and no inferred ownership from a desktop tab or delivery.
-  async function openChannel(options: Parameters<typeof channelFactory>[0], version: number) {
+  async function openChannel(options: Parameters<typeof channelFactory>[0], version: number,
+    markUnreachable?: Awaited<ReturnType<typeof recovery.reserve>>) {
     if (generation !== version) throw failure();
     if (offline) {
       offline = null;
@@ -125,6 +126,7 @@ export function createCompanionClient({
     catch (error) {
       if (error instanceof CompanionOfflineError && generation === version && !options.signal?.aborted) {
         offline = 'unreachable';
+        await markUnreachable?.(() => generation === version && !options.signal?.aborted);
       }
       throw error;
     }
@@ -211,7 +213,7 @@ export function createCompanionClient({
       // The persisted circuit limits automatic reconnects. A freshly confirmed
       // pairing is already a single user-owned, deadline-bounded attempt and
       // must not be rejected by a cooldown earned before a pin existed.
-      if (requestId === undefined) await recovery.reserve();
+      const markUnreachable = requestId === undefined ? await recovery.reserve() : undefined;
       current();
       const pairingStore = await store();
       const snow = await loadSnow();
@@ -219,7 +221,7 @@ export function createCompanionClient({
       const channel = await openChannel({
         url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
         accountId, requestId, trust: await trust(), signal: controller.signal,
-      }, version);
+      }, version, markUnreachable);
       try {
         current(); await permitted(accountId);
         if (channel.identity.creator_account_id !== accountId) throw failure();
@@ -346,8 +348,12 @@ export function createCompanionClient({
   // While paused from Full, hold a control-only session: it authenticates the
   // pinned identity, reports browser state, and accepts controls. It unlocks no
   // storage, starts no runtime, and carries no activity.
-  function ensureControl() {
+  function ensureControl(focused = false) {
     if (!allowsControl() || allowsFull?.()) { closeControl(); return Promise.resolve(); }
+    if (focused && controlRetryTimer !== null) {
+      timers.clearTimeout(controlRetryTimer);
+      controlRetryTimer = null;
+    }
     if (control || controlOpening || controlRetryTimer !== null) return controlOpening?.promise ?? Promise.resolve();
     const version = generation;
     const controller = new AbortController();
@@ -358,12 +364,12 @@ export function createCompanionClient({
       pairingKnown(saved.paired);
       const accountId = saved.identity?.creator_account_id;
       if (!saved.paired || typeof accountId !== 'string' || !accountId) return;
-      await recovery.reserve();
+      const markUnreachable = await recovery.reserve();
       const current = () => { if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) throw failure(); };
       current();
       const snow = await loadSnow();
       const channel = await openChannel({ url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
-        accountId, trust: await trust(), signal: controller.signal }, version);
+        accountId, trust: await trust(), signal: controller.signal }, version, markUnreachable);
       try {
         current();
         if (channel.identity.creator_account_id !== accountId) throw failure();
@@ -507,6 +513,14 @@ export function createCompanionClient({
   const { webSocketFactory, configAdapter, saveReconnectAuthTicket } = adapters;
   const adapter = Object.freeze({
     invalidate,
+    ensureControl,
+    async retryOnFocus() {
+      const version = generation;
+      const eligible = () => generation === version && !active && !connecting && !control && !controlOpening
+        && !pairingOwner && (allowsFull() || allowsControl());
+      if (!eligible() || !(await (await store()).status()).paired) return false;
+      return recovery.onFocus(eligible);
+    },
     loadAgentInstallationId: installationId,
     async loadAgentIdentity() { return { agentInstallationId: await installationId() }; },
     async loadBrainBinding(controls: CallControls = {}) {
@@ -535,7 +549,6 @@ export function createCompanionClient({
       for (const event of events) event.addListener(listener);
       const alarm = (value: chrome.alarms.Alarm) => { if ([CONNECTION_RECONCILE_ALARM, PARAMETER_ALARM].includes(value?.name)) listener(); };
       chromeApi.alarms?.onAlarm?.addListener(alarm);
-      void chromeApi.alarms?.create(CONNECTION_RECONCILE_ALARM, { delayInMinutes: 1, periodInMinutes: CONNECTION_RECONCILE_PERIOD_MINUTES });
       return () => {
         chromeApi.runtime.onMessage.removeListener(message);
         for (const event of events) event.removeListener?.(listener);
