@@ -157,6 +157,28 @@ test('three Full worker starts and surface signals reserve only one attempt each
   }
 });
 
+test('reading settings after a disconnect does not wake the connection again', async () => {
+  const h = harness({ offline: true, now: () => 1_000 });
+  await assert.rejects(h.client.adapter.loadBrainBinding(), CompanionOfflineError);
+  let attempts = 0;
+  const remove = h.client.adapter.onWake(() => {
+    attempts++;
+    void h.client.adapter.loadBrainBinding().catch(() => undefined);
+  });
+  const read = () => h.chrome.runtime.onMessage.listeners[0]({ type: 'ofca.ui.snapshot' });
+  let changes = 0;
+  const unsubscribe = h.client.subscribe(() => {
+    if (++changes < 5) read();
+  });
+  read();
+  await tick();
+  unsubscribe();
+  remove();
+  assert.equal(changes, 0);
+  assert.equal(attempts, 0);
+  assert.equal(h.client.captureControlOwner(), 'offline');
+});
+
 test('worker wake subscriptions retain message and tab wakes plus the minute alarm', () => {
   const h = harness();
   let wakes = 0;
@@ -165,7 +187,11 @@ test('worker wake subscriptions retain message and tab wakes plus the minute ala
   const remove = h.client.adapter.onWake(() => { wakes++; });
   const events = [h.chrome.runtime.onStartup, h.chrome.runtime.onInstalled,
     h.chrome.runtime.onMessage, h.chrome.tabs.onUpdated];
-  for (const source of events) source.listeners[0]();
+  const receive = h.chrome.runtime.onMessage.listeners[0];
+  assert.equal(receive({ type: 'ofca.ui.status' }), undefined);
+  assert.equal(receive({ type: 'ofca.ui.snapshot' }), undefined);
+  assert.equal(wakes, 0);
+  for (const source of events) source.listeners[0]({ type: 'activity' });
   assert.equal(wakes, 4);
   assert.deepEqual(alarms, [{ name: 'ofca-agent-reconcile', options: { delayInMinutes: 1, periodInMinutes: 1 } }]);
   h.chrome.alarms.onAlarm.listeners[0]({ name: 'unrelated' });

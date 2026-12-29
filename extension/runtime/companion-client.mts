@@ -1,5 +1,6 @@
 import { exact } from '../../shared/browser-tasks/wire.mts';
-import type { CaptureControlOwner } from '../contracts/browser.mts';
+import { UI_SNAPSHOT_MESSAGE_TYPE, UI_STATUS_MESSAGE_TYPE, type CaptureControlOwner } from '../contracts/browser.mts';
+import { isRecord } from '../contracts/values.mts';
 import { isReadiness } from './surface-readiness.mts';
 import { createControlDispatch, type ControlCallbacks } from './companion-controls.mts';
 import { createCompanionReports, type ReportSources } from './companion-reporting.mts';
@@ -524,13 +525,22 @@ export function createCompanionClient({
       (await store()).close(); storePromise = null; installationPromise = null;
     },
     onWake(listener: () => void) {
-      const events = [chromeApi.runtime.onStartup, chromeApi.runtime.onInstalled, chromeApi.runtime.onMessage,
-        chromeApi.tabs?.onUpdated].filter(Boolean);
+      // A connection change refreshes the UI. Its status read must not start another connection attempt.
+      const message = (value: unknown) => {
+        if (isRecord(value) && (value.type === UI_SNAPSHOT_MESSAGE_TYPE || value.type === UI_STATUS_MESSAGE_TYPE)) return;
+        listener();
+      };
+      chromeApi.runtime.onMessage.addListener(message);
+      const events = [chromeApi.runtime.onStartup, chromeApi.runtime.onInstalled, chromeApi.tabs?.onUpdated].filter(Boolean);
       for (const event of events) event.addListener(listener);
       const alarm = (value: chrome.alarms.Alarm) => { if ([CONNECTION_RECONCILE_ALARM, PARAMETER_ALARM].includes(value?.name)) listener(); };
       chromeApi.alarms?.onAlarm?.addListener(alarm);
       void chromeApi.alarms?.create(CONNECTION_RECONCILE_ALARM, { delayInMinutes: 1, periodInMinutes: CONNECTION_RECONCILE_PERIOD_MINUTES });
-      return () => { for (const event of events) event.removeListener?.(listener); chromeApi.alarms?.onAlarm?.removeListener?.(alarm); };
+      return () => {
+        chromeApi.runtime.onMessage.removeListener(message);
+        for (const event of events) event.removeListener?.(listener);
+        chromeApi.alarms?.onAlarm?.removeListener?.(alarm);
+      };
     },
   });
 
