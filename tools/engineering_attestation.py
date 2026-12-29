@@ -2655,6 +2655,15 @@ def run_package_audit(
             STEP_PACKAGE_AUDIT,
             f"the extension build script is missing at {EXTENSION_BUILD_SCRIPT}",
         )
+    config = CUSTOMER_RELEASE_CONFIG
+    if "AUDIT_CUSTOMER_RELEASE_CONFIG" in os.environ:
+        config = Path(os.environ["AUDIT_CUSTOMER_RELEASE_CONFIG"])
+        source = load_json_strict(CUSTOMER_RELEASE_CONFIG.read_bytes(), label="customer release")
+        staged = load_json_strict(config.read_bytes(), label="staged customer release")
+        if not isinstance(staged, dict) or not staged.get("support_channels") or (
+            staged != {**source, "support_channels": staged["support_channels"]}
+        ):
+            refuse(STEP_PACKAGE_AUDIT, "only public support links may differ from the source")
     completed = subprocess.run(
         [
             "node",
@@ -2662,7 +2671,7 @@ def run_package_audit(
             "--audit-package",
             f"--artifact={artifact}",
             f"--legal-release-bindings={legal_bindings}",
-            f"--customer-release-config={CUSTOMER_RELEASE_CONFIG}",
+            f"--customer-release-config={config}",
         ],
         cwd=str(EXTENSION_ROOT),
         capture_output=True,

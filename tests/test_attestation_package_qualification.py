@@ -479,6 +479,26 @@ def test_the_exact_store_package_qualifies_end_to_end(
     assert release.privacy_policy.url == PRIVACY_POLICY_URL
 
 
+def test_package_audit_rejects_different_support_or_routing(packaged_release, tmp_path, monkeypatch):
+    from tools.stage_customer_release import stage_customer_release
+
+    staged = tmp_path / "customer-release.json"
+    stage_customer_release(producer.CUSTOMER_RELEASE_CONFIG, staged,
+                           '{"whatsapp":"https://help.example.com/contact"}')
+    artifact = tmp_path / packaged_release["filename"]
+    artifact.write_bytes(packaged_release["bytes"])
+    producer.run_package_audit(artifact=artifact, legal_bindings=LEGAL_FIXTURE)
+    monkeypatch.setenv("AUDIT_CUSTOMER_RELEASE_CONFIG", str(staged))
+    with pytest.raises(producer.QualificationError) as refusal:
+        producer.run_package_audit(artifact=artifact, legal_bindings=LEGAL_FIXTURE)
+    assert refusal.value.step == producer.STEP_PACKAGE_AUDIT
+    changed = json.loads(staged.read_bytes())
+    changed["hosted_api_origin"] = "https://other.example.com"
+    staged.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(producer.QualificationError, match="only public support"):
+        producer.run_package_audit(artifact=artifact, legal_bindings=LEGAL_FIXTURE)
+
+
 def test_a_flipped_byte_in_the_store_package_never_reaches_the_chain(
     packaged_release: dict[str, Any],
 ) -> None:
