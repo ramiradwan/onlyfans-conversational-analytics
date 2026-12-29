@@ -1600,6 +1600,19 @@ for (const granted of [true, false]) {
   });
 }
 
+test('settings explains a saved connection waiting for the account after a restart', async ({ page }) => {
+  await renderSurfaceState(page, { ...SURFACE_STATES.connection, phase: 'identity', reachable: false, transport: 'disconnected' });
+  await expect(page.locator('#mode-label')).toHaveText('Not connected');
+  await expect(page.locator('#brain-status')).toHaveText('Open OnlyFans in this browser and keep the desktop app running.');
+  await page.evaluate(() => {
+    window.__surfaceFixture.change({ phase: 'full', reachable: true, transport: 'authenticated' });
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect(page.locator('#delivery-status')).toHaveText('Connected');
+  await expect(page.locator('#mode-label')).toHaveText('Full analytics');
+  await expect(page.locator('#brain-status')).toBeEmpty();
+});
+
 test('settings reports a live desktop control connection while Full is paused', async ({ page }) => {
   await renderSurfaceState(page, { ...SURFACE_STATES.connection_desktop_controlled, mode: 'paused', resume: 'full', transport: 'disconnected' });
   await expect(page.locator('#delivery-status')).toHaveText('Connected');
