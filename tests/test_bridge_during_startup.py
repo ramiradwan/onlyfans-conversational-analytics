@@ -149,11 +149,14 @@ def states(frames):
             if frame["type"] == "system.state" and "startup" in frame["payload"]]
 
 
-def seed(account=DEV_ACCOUNT_ID):
-    """Add a chat whose only message is due, and return its name. The tests of a worker share the store."""
+def seed(account=DEV_ACCOUNT_ID, *, due=True):
+    """Add a chat with one message, due for removal unless the test needs it to stay."""
     name = f"due-{uuid4()}"
+    message = raw_message(f"message-{name}", name)
+    if not due:
+        message["sent_at"] = datetime.now(timezone.utc).isoformat()
     commit_seed(SimpleNamespace(history=transport_manager.history), account_id=account, stream_id=uuid4(),
-                chats=[chat(name)], messages=[raw_message(f"message-{name}", name)])
+                chats=[chat(name)], messages=[message])
     transport_manager.projection.catch_up(account)
     return name
 
@@ -498,7 +501,8 @@ def test_removals_are_told_while_the_list_is_still_being_read(inbox, monkeypatch
 
 @pytest.mark.parametrize("cause,refusals", [("removal", 1), ("removal", 2), ("removal", 5), ("question", 2), ("failure", 2)])
 def test_a_refused_list_comes_later(inbox, monkeypatch, cause, refusals):
-    seed()
+    # Advancing the checkpoint clock can also wake the expiry sweep.
+    seed(due=cause == "removal")
     read, refused = transport_manager.projection.window_snapshot, []
 
     def refuse(*args, **options):
