@@ -47,8 +47,9 @@ function waitForInitialRead(delay, signal) {
   });
 }
 // Reasons a helper reports to Brain before it asks the extension to close it.
-const ENDINGS = ['profile_mismatch', 'account_mismatch', 'task_changed', 'task_expired', 'unavailable', 'auth_access_required', 'extension_disconnected'];
-// Why the extension cannot open a sign-in, as the desktop shows it.
+const ENDINGS = ['profile_mismatch', 'account_mismatch', 'task_changed', 'task_expired', 'unavailable',
+  'auth_access_required', 'pairing_access_required', 'extension_disconnected'];
+// Access review belongs to a separate desktop task, never to sign-in or pairing.
 const ACCESS_REASONS = { 'needs-account': 'needs_account', 'needs-consent': 'needs_consent', 'needs-permission': 'needs_permission' };
 
 export class BrowserTaskClient {
@@ -75,11 +76,12 @@ export class BrowserTaskClient {
     const run = this.run;
     const reason = state === 'extension_disconnected' ? 'unavailable'
       : state === 'unavailable' && !this.extensionSeen ? 'extension_unavailable'
-        : state === 'auth_access_required' ? ACCESS_REASONS[this.extensionState] ?? 'unavailable' : state;
+        : state === 'auth_access_required' || state === 'pairing_access_required'
+          ? ACCESS_REASONS[this.extensionState] ?? 'unavailable' : state;
     let reported = false;
     try { if (this.session) { await this.json('ended', { reason }); reported = true; } } catch { /* not recorded */ }
     // Never close a newer helper after the original ending report settles.
-    if (run !== this.run || reason === 'extension_unavailable') return;
+    if (run !== this.run || reason === 'extension_unavailable' || state === 'pairing_access_required' && this.pairStarted) return;
     // Brain already knows a changed or expired task. Other reasons close only once the desktop has them.
     if (!reported && !['task_changed', 'task_expired'].includes(reason)) return;
     if (this.lastLink?.end?.() === true) return;

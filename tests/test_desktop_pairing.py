@@ -81,6 +81,38 @@ def apply_initial_configuration(setup, pairing_id):
 
 
 @pytest.mark.asyncio
+async def test_runtime_access_review_does_not_replace_or_confirm_waiting_pairing(setup):
+    from test_desktop_browser_tasks import observation
+
+    pairing, original = await begin(setup)
+    tasks, admissions = setup.tasks, setup.admissions
+    snapshot = setup.coordinator.read(setup.native, actor=setup.actor)
+    review = command(snapshot, "browser.access")
+    await setup.coordinator.command(setup.native, review, actor=setup.actor)
+    await setup.coordinator.drain()
+    access, = [task for task in tasks.current_native(setup.native) if task["purpose"] == "browser.access"]
+    assert access["operation_id"] == review["operation_id"]
+
+    def reopen(task_id):
+        entry = admissions.reissue_task_entry(setup.native.identifier, generation=setup.native.generation, task_id=task_id)
+        return admissions.consume(entry, role="browser_task")
+
+    browser = reopen(access["task_id"])
+    tasks.observe(browser, {**observation(browser), "creator_account_id": setup.local.account})
+    with setup.local.store.database.read() as connection:
+        operation = connection.execute("SELECT * FROM desktop_setup_operations WHERE operation_id=?",
+            (review["operation_id"],)).fetchone()
+    assert setup.owner.observe(operation).state == "completed"
+    assert setup.pairing.observe(pairing) is None
+    resumed = reopen(original.task_id)
+    assert resumed.generation != original.generation
+    pairing_id, code = awaiting(setup)
+    assert setup.local.service.persistence.companion_pin(pairing_id) is None
+    await setup.pairing.compare(resumed, pairing, code)
+    assert setup.local.service.persistence.companion_pin(pairing_id).creator_account_id == setup.local.account
+
+
+@pytest.mark.asyncio
 async def test_real_pairing_commits_only_the_independent_code_for_this_operator_task(setup, monkeypatch):
     operation, helper = await begin(setup)
     pairing_id, code = awaiting(setup)

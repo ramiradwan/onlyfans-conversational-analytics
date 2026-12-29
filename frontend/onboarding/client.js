@@ -1,6 +1,6 @@
 import { command, operation, setupFrame, UUID } from './contract.js';
 import { setupEvents } from './events.js';
-import { browserRecoveryTarget, missingBrowserReasons, openProtectedBrowser, presentationGuard } from './browser-task.js';
+import { browserRecoveryTarget, missingBrowserReasons, openProtectedBrowser, pairingAccessReason, presentationGuard } from './browser-task.js';
 
 // A helper tab reports why it ended. The desktop shows it where retry lives.
 const NOTICE_ERRORS = { extension_unavailable: 'extension_unavailable', profile_mismatch: 'profile_mismatch',
@@ -641,7 +641,9 @@ export class DesktopSetupClient {
       && this.value.pending_operations.some(item => item.action === action)
       && this.value.pending_operations.some(item => item.operation_id === this.pending
         && ['activation.review', 'activation.confirm', 'auth.select', 'auth.switch', 'auth.cancel'].includes(item.action));
-    const replacesBrowser = recheckProvider && [authentication.operation_id, continued.recheckOperation].includes(this.pending);
+    const resumePair = action === 'browser.access' ? continued?.resumePair : null;
+    const replacesBrowser = recheckProvider && [authentication.operation_id, continued.recheckOperation].includes(this.pending)
+      || resumePair && this.pending === resumePair;
     if (!this.connected || !this.value || this.protectedOpening
       || (this.pending && !replacesCurrentAuthentication && !replacesReview && !replacesBrowser)) {
       return outcome('not-dispatched', null, 'action_unavailable');
@@ -660,7 +662,7 @@ export class DesktopSetupClient {
     const enrollPasskey = continued?.enrollPasskey === true && this.session?.stage === 'setup'
       && this.value.next_task === 'account-connection' && !this.value.decision
       && this.value.authority_recovery === undefined && !intent.recover_authority;
-    this.intent = { task: this.value.next_task, action, operationId: intent.operation_id, confirmed: false,
+    this.intent = { task: this.value.next_task, action, operationId: intent.operation_id, confirmed: false, resumePair,
       initialAuthentication: action === 'account.connect' && intent.provider !== undefined,
       passkeyParent: enrollPasskey && action === 'account.connect' ? intent.operation_id
         : enrollPasskey && action === 'auth.select' ? authentication?.operation_id : null };
@@ -772,6 +774,13 @@ export class DesktopSetupClient {
         this.operationFeedback(operationId, result.action, result.reason);
       }
       this.notify(null, deliberate);
+      // Only a completed access review can return to this click's original pairing.
+      // The owner checks its own deadline, creator and comparison as before.
+      if (completed && intent?.resumePair && this.value?.pending_operations.some(item =>
+        item.operation_id === intent.resumePair && item.action === 'browser.pair' && item.state === 'waiting')) {
+        this.launchOperation = intent.resumePair;
+        void this.launchBrowser();
+      }
       const continuation = this.providerContinuation;
       if (completed && result.action === 'browser.access' && continuation?.kind === 'browser-recheck'
         && continuation.replaceOperation === operationId) {
@@ -814,6 +823,11 @@ export class DesktopSetupClient {
     if (!operationId) return outcome('not-dispatched', null, 'browser_unavailable');
     if (explicit && this.recheckProvider(operationId)) {
       return this.act('browser.access', {}, { recheckOperation: operationId });
+    }
+    if (explicit && pairingAccessReason(this.value, this.browserNotices, operationId)) {
+      const review = this.value.pending_operations.find(item => item.action === 'browser.access');
+      if (review) return this.launchBrowser(true, review.operation_id);
+      return this.act('browser.access', {}, { resumePair: operationId });
     }
     const epoch = this.launchEpoch, journey = this.value?.journey_id;
     const presented = presentationGuard(this);

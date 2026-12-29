@@ -2,10 +2,21 @@ import { exact, isTask, UUID } from '../../shared/browser-tasks/wire.mts';
 
 const browserActions = { 'browser-access': 'browser.access', 'finish-setup': 'browser.pair' };
 const authenticationActions = ['account.connect', 'auth.select', 'auth.switch'];
+const accessReasons = ['browser_needs_account', 'browser_needs_consent', 'browser_needs_permission'];
+
+/** Reuse the owner's access review only for the pairing that reported the missing step. */
+export function pairingAccessReason(snapshot, notices, operationId) {
+  if (!operationId || !snapshot?.pending_operations.some(item => item.operation_id === operationId
+    && item.action === 'browser.pair' && item.state === 'waiting')) return null;
+  if (!snapshot.allowed_actions.includes('browser.access')
+    && !snapshot.pending_operations.some(item => item.action === 'browser.access')) return null;
+  return notices?.find(notice => notice.operation_id === operationId && accessReasons.includes(notice.reason))?.reason ?? null;
+}
+
 /** The launcher found no browser that this step can use. An extension from Edge's store runs in Edge only. */
 export const missingBrowserReasons = ['browser_not_installed', 'edge_not_installed'];
 const recoverableBrowserReasons = [...missingBrowserReasons, 'browser_unavailable', 'browser_recheck_required', 'extension_unavailable', 'profile_mismatch',
-  'account_mismatch', 'browser_needs_account', 'browser_needs_consent', 'browser_needs_permission'];
+  'account_mismatch', ...accessReasons];
 
 /** Select only the operation that owns the visible setup task. Never guess from pending order. */
 export function browserRecoveryTarget(snapshot, reason = null) {
