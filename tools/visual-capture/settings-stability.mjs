@@ -23,8 +23,9 @@ const contentChanges = new Map([
 ]);
 
 // Auxiliary windows only surround these existing driver operations. They do not
-// extend a tested action's window or change its 268-observation inventory.
+// extend a tested action's window or change its observation inventory.
 const fixtureContentChanges = new Map([
+  ['fixture:archive:closed', 'Load the finite-only archive policy and open its editor before validating the day count.'],
   ['fixture:response-order-reset', 'Synthetic API identity reset before one response permutation.'],
   ['fixture:response-error-reset', 'Synthetic API identity reset before one failed response.'],
   ['fixture:response-error-release', 'Initial responses for the other reset API objects.'],

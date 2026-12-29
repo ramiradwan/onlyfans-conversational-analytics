@@ -24,6 +24,16 @@ describe('Question response contracts', () => {
       expect(() => parseQuestionResult({ ...value, question }, plan)).toThrow();
     }
   });
+  it('accepts a source without a deadline only with an open-ended range', () => {
+    const value = answer();
+    value.question.retention_cutoff_exclusive = null;
+    expect(() => parseQuestionResult(value, plan)).toThrow();
+    value.question.snapshot.retention_due_at = null;
+    value.question.snapshot.source_message_count = null;
+    expect(parseQuestionResult(value, plan).page.rows).toHaveLength(1);
+    value.question.selection_clipped_by_retention = true;
+    expect(() => parseQuestionResult(value, plan)).toThrow();
+  });
   it('validates a source-linked result and exact evidence', () => {
     expect(parseQuestionResult(answer(), plan).page.rows).toHaveLength(1);
     expect(parseEvidenceContext(evidence(), evidence().reference).items[0].text).toContain('Synthetic');

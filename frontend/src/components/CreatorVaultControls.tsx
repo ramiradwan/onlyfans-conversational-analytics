@@ -12,12 +12,12 @@ import {
   Radio,
   RadioGroup,
   Stack,
-  Switch,
   TextField,
 } from '@mui/material';
 import { useLayoutEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 
 import { Panel, quietNoteSx, SectionHeader, SettingRow, useRevealHold } from './ui';
+import { formatDateLabel, formatMessageTime } from '../analytics/formatAnalytics';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
 import { VaultRowsSkeleton } from './ui/Skeletons';
@@ -41,7 +41,7 @@ interface CreatorVaultControlsProps {
 }
 
 type PendingConfirmation = { kind: 'delete_all' } | { kind: 'disable' };
-type ArchiveChoice = 'finite' | 'indefinite';
+type ArchivePolicy = CreatorVaultStatus['policy'];
 
 function defaultDownload(document: CreatorVaultExportDocument): void {
   const blob = new Blob([JSON.stringify(document, null, 2)], { type: 'application/json' });
@@ -53,16 +53,24 @@ function defaultDownload(document: CreatorVaultExportDocument): void {
   URL.revokeObjectURL(url);
 }
 
-// WORKING_RAW_MAX_DAYS in app/persistence/retention.py, which also holds for a shorter archive. The status doesn't carry it.
-const SHORTEST_DAYS = 30;
-const ARCHIVE_PURPOSE = `Messages expire within ${SHORTEST_DAYS} days unless you choose a longer period.`;
+const ARCHIVE_OFF = 'Messages stay for up to 30 days and analysis for up to 90 days.';
+const NO_LIMIT = 'No time limit';
 
-function archiveLabel(policy: CreatorVaultStatus['policy']): string {
-  if (!policy.enabled) return ARCHIVE_PURPOSE;
-  if (policy.policy_type === 'finite' && policy.finite_horizon_days !== null) {
-    return `Keeping messages for ${Math.max(SHORTEST_DAYS, policy.finite_horizon_days)} days.`;
-  }
-  return policy.policy_type === 'indefinite_until_delete' ? 'Keeping messages until you delete them.' : 'On';
+function messageDays(policy: ArchivePolicy) {
+  return policy.policy_type === 'indefinite_until_delete' ? null : Math.max(30, policy.finite_horizon_days ?? 0);
+}
+
+function archiveLabel(policy: ArchivePolicy): string {
+  if (!policy.enabled) return ARCHIVE_OFF;
+  const days = messageDays(policy);
+  if (days === null && !policy.shared) return 'Messages have no time limit. Analysis stays for up to 90 days.';
+  if (days === null) return `Messages and analysis · ${NO_LIMIT}`;
+  if (!policy.shared) return `Messages for ${days} days. Analysis for up to 90 days.`;
+  return `Messages and analysis for ${days === 365 ? '1 year' : `${days} days`}.`;
+}
+
+function cutoff(days: number) {
+  return formatMessageTime(new Date(Date.now() - days * 86_400_000).toISOString());
 }
 
 /** Stored messages section of Settings: archive length, download, and deletion. */
@@ -84,7 +92,6 @@ export function CreatorVaultControls({
   const [pending, setPending] = useState<PendingConfirmation | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [editingArchive, setEditingArchive] = useState(false);
-  const [archiveChoice, setArchiveChoice] = useState<ArchiveChoice>('finite');
   const archiveTitleId = useId();
   const archiveChoiceId = useId();
   const startup = useStartupMessage('inbox');
@@ -141,10 +148,12 @@ export function CreatorVaultControls({
     setError(null);
     setNotice(null);
     try {
-      const result = await api.command(command);
+      const changing = command.action.startsWith('enable_') || command.action === 'disable';
+      const result = await api.command(changing && status
+        ? { ...command, expected_revision: status.policy.revision } : command);
       if (signal.aborted) return;
       setAccepted({ status: result.status, session: transport.session, vault: transport.storage?.vault });
-      if (result.status.deletion_operation) bridgeTransportStore.clearMessageCache();
+      if (changing || result.status.deletion_operation) bridgeTransportStore.clearMessageCache();
       if (command.action.startsWith('enable_')) setEditingArchive(false);
       if (command.action.startsWith('delete_') && (!result.deletion_operation || result.deletion_operation.status === 'complete')) {
         setNotice('Messages deleted.');
@@ -209,22 +218,20 @@ export function CreatorVaultControls({
   }
 
   const waiting = !canSubmit(transport);
-  const days = Number.parseInt(finiteDays, 10);
-  const finiteValid = days >= SHORTEST_DAYS;
-  const indefiniteAvailable = status?.capabilities.indefinite_retention === true;
-  const keepChoice: ArchiveChoice = indefiniteAvailable ? archiveChoice : 'finite';
-  const daysField = (
-    <TextField
-      helperText={`${SHORTEST_DAYS} or more`}
-      label="Days to keep"
-      onChange={(event) => setFiniteDays(event.target.value)}
-      size="small"
-      slotProps={{ htmlInput: { min: SHORTEST_DAYS } }}
-      sx={{ maxWidth: 160, ml: indefiniteAvailable ? 4 : 0, my: indefiniteAvailable ? 1 : 0 }}
-      type="number"
-      value={finiteDays}
-    />
-  );
+  const sharedAvailable = status?.capabilities.indefinite_retention === true;
+  const currentDays = status ? messageDays(status.policy) : 30;
+  const editing = Boolean(status?.policy.enabled);
+  const openArchive = () => {
+    setFiniteDays(editing ? String(currentDays ?? (sharedAvailable ? 'unlimited' : '')) : '365');
+    setEditingArchive(true);
+  };
+  const unlimited = sharedAvailable && finiteDays === 'unlimited';
+  const days = Number(finiteDays);
+  const valid = unlimited || (sharedAvailable ? days === 90 || days === 365
+    : Number.isSafeInteger(days) && days >= 90 && days <= 36500);
+  const unchanged = editing && status?.policy.shared === sharedAvailable && currentDays === (unlimited ? null : days);
+  const shortening = valid && !unlimited && (currentDays === null || days < currentDays);
+  const oldest = status?.policy.oldest_message_at;
 
   return (
     <Panel data-visual="stored-messages" sx={{
@@ -241,19 +248,12 @@ export function CreatorVaultControls({
           <>
             <SettingRow
               action={(
-                // Either change asks first, so the switch moves only once the dialog is confirmed.
-                <Switch
-                  checked={Boolean(status?.policy.enabled)}
-                  disabled={waiting}
-                  onChange={() => {
-                    if (status?.policy.enabled) { setPending({ kind: 'disable' }); setConfirmOpen(true); }
-                    else setEditingArchive(true);
-                  }}
-                  slotProps={{ input: { 'aria-label': 'Archive', 'aria-haspopup': 'dialog' } }}
-                />
+                <Button aria-haspopup="dialog" disabled={waiting} size="small" variant="outlined" onClick={openArchive}>
+                  {editing ? 'Change archive' : 'Set up archive'}
+                </Button>
               )}
               description={status ? archiveLabel(status.policy) : 'Waiting for storage details…'}
-              reserveDescriptions={[ARCHIVE_PURPOSE, 'Keeping messages until you delete them.']}
+              reserveDescriptions={[ARCHIVE_OFF, 'Messages for 3650 days. Analysis for up to 90 days.']}
               title="Archive"
             />
 
@@ -307,59 +307,87 @@ export function CreatorVaultControls({
         fullWidth
         maxWidth="xs"
         onClose={closeArchive}
-        open={editingArchive && status !== null && !status.policy.enabled}
+        open={editingArchive && status !== null}
       >
-        <DialogTitle id={archiveTitleId}>Turn on archive</DialogTitle>
+        <DialogTitle id={archiveTitleId}>{editing ? 'Change archive' : 'Turn on archive'}</DialogTitle>
         <DialogContent>
-          <Stack spacing={2}>
-            <DialogContentText id={archiveChoiceId} variant="body2">
-              Choose how long this computer keeps your messages.
+          <Stack spacing={1.5}>
+            <DialogContentText variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+              {status?.creator_account_id}<br />
+              {oldest ? `Messages saved since ${formatDateLabel(oldest)}` : 'No messages saved yet.'}
             </DialogContentText>
-            {indefiniteAvailable ? (
-              <RadioGroup
-                aria-labelledby={archiveChoiceId}
-                onChange={(event) => setArchiveChoice(event.target.value as ArchiveChoice)}
-                value={keepChoice}
-              >
-                <FormControlLabel control={<Radio />} label="Keep for a set number of days" value="finite" />
-                <Box sx={{ height: '5rem', visibility: keepChoice === 'finite' ? 'visible' : 'hidden' }}>{daysField}</Box>
-                <FormControlLabel control={<Radio />} label="Keep until I delete them" value="indefinite" />
-              </RadioGroup>
+            {sharedAvailable ? (
+              <Box>
+                <DialogContentText color="text.primary" id={archiveChoiceId}>Keep messages and analysis</DialogContentText>
+                {editing && !status?.policy.shared &&
+                  <DialogContentText variant="body2">Analysis now stays for up to 90 days. Saving applies your choice to both.</DialogContentText>}
+                <RadioGroup aria-labelledby={archiveChoiceId} value={finiteDays}
+                  onChange={event => setFiniteDays(event.target.value)}>
+                  <FormControlLabel control={<Radio />} label="90 days" value="90" />
+                  <FormControlLabel control={<Radio />} label="1 year (365 days)" value="365" />
+                  <FormControlLabel control={<Radio />} label={NO_LIMIT} value="unlimited" />
+                </RadioGroup>
+              </Box>
             ) : (
-              daysField
+              <TextField
+                helperText="Enter 90 to 36,500. Analysis stays for up to 90 days."
+                label="Days to keep messages"
+                onChange={event => setFiniteDays(event.target.value)}
+                size="small"
+                slotProps={{ htmlInput: { min: 90, max: 36500 } }}
+                type="number"
+                value={finiteDays}
+              />
             )}
+            {shortening ? <Alert severity="warning" icon={false}>
+              On this computer, the app will delete any messages sent on or before {cutoff(days)}{sharedAvailable && ' and their analysis'}.
+              You can’t undo this.
+            </Alert> : <DialogContentText variant="body2">
+              Time limits start when each message was sent.
+              If you delete a message on the site, a copy may remain on this computer.
+            </DialogContentText>}
+            {editing && <Button sx={{ alignSelf: 'flex-start' }} onClick={() => {
+              closeArchive(); setPending({ kind: 'disable' }); setConfirmOpen(true);
+            }} disabled={waiting}>Turn off archive</Button>}
             {startup ? <StartupStatus message={startup} /> : <StatusLine id="archive-feedback" text={error} tone="error" />}
           </Stack>
         </DialogContent>
         <DialogActions>
           <Button disabled={busy} onClick={closeArchive}>Cancel</Button>
           <Button
-            disabled={waiting || (keepChoice === 'finite' && !finiteValid)}
-            onClick={() => void run(keepChoice === 'finite'
-              ? { action: 'enable_finite', finite_horizon_days: days }
-              : { action: 'enable_indefinite' })}
+            disabled={waiting || !valid || unchanged}
+            onClick={() => void run(unlimited
+              ? { action: 'enable_indefinite' }
+              : { action: 'enable_finite', finite_horizon_days: days })}
             variant="contained"
+            color={shortening ? 'error' : 'primary'}
           >
-            Turn on archive
+            {shortening ? 'Save and delete' : editing ? 'Save' : 'Turn on archive'}
           </Button>
         </DialogActions>
       </Dialog>
 
       <Dialog open={confirmOpen} onClose={() => setConfirmOpen(false)}>
         <DialogTitle>
-          {pending?.kind === 'delete_all' ? 'Delete all messages?' : 'Turn off the archive?'}
+          {pending?.kind === 'delete_all' ? 'Delete all messages?' : 'Turn off archive?'}
         </DialogTitle>
         <DialogContent>
           <DialogContentText>
             {pending?.kind === 'disable'
-              ? 'Older messages kept only by the archive will be removed from this computer.'
+              ? <>
+                  <Box component="strong" sx={{ overflowWrap: 'anywhere' }}>{status?.creator_account_id}</Box><br />
+                  {ARCHIVE_OFF}<br /><br />
+                  On this computer, the app will delete any messages sent on or before {cutoff(30)}.
+                  {status?.policy.shared && (currentDays === null || currentDays > 90) &&
+                    <> <br />It will also delete analysis of messages sent on or before {cutoff(90)}.</>} You can’t undo this.
+                </>
               : 'Every stored message for this account is removed from this computer, and your numbers are updated without them. This can’t be undone.'}
           </DialogContentText>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setConfirmOpen(false)}>Cancel</Button>
           <Button color="error" disabled={waiting} onClick={confirm} variant="contained">
-            {pending?.kind === 'delete_all' ? 'Delete all' : 'Turn off'}
+            {pending?.kind === 'delete_all' ? 'Delete all' : 'Turn off and delete'}
           </Button>
         </DialogActions>
       </Dialog>

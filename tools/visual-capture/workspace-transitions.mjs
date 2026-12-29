@@ -164,10 +164,19 @@ export async function driveWorkspaceDetails(page, view, step, unseen) {
     capabilities: { ...vault.capabilities, export: capable, indefinite_retention: capable },
     deletion_operation: deletion ? { operation_id: 'fixture-operation', status: deletion, deletion_revision: 1 } : null,
   }));
-  await step.fixture('fixture:refresh:vault.get', () => refresh('vault.get', { ...vault, policy: { ...vault.policy, enabled: false, policy_type: 'disabled' } }));
-  await step('archive:open', () => page.getByRole('switch', { name: 'Archive', exact: true }).click());
-  await step('archive:invalid', () => page.getByRole('spinbutton', { name: 'Days to keep' }).fill('0'));
-  await step('archive:indefinite', () => page.getByLabel('Keep until I delete them').check());
+  const off = { ...vault, policy: { ...vault.policy, enabled: false, shared: false, policy_type: 'disabled', finite_horizon_days: null } };
+  await step.fixture('fixture:archive:closed', async () => {
+    await refresh('vault.get', { ...off, capabilities: { ...vault.capabilities, indefinite_retention: false } });
+    await page.getByRole('button', { name: 'Set up archive', exact: true }).click();
+  });
+  await step('archive:invalid', () => page.getByRole('spinbutton', { name: 'Days to keep messages' }).fill('0'));
+  await step.fixture('fixture:refresh:vault.get', async () => {
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await refresh('vault.get', { ...off, capabilities: { ...vault.capabilities, indefinite_retention: true } });
+  });
+  await step('archive:open', () => page.getByRole('button', { name: 'Set up archive', exact: true }).click());
+  await step('archive:finite', () => page.getByRole('radio', { name: '90 days' }).check());
+  await step('archive:indefinite', () => page.getByLabel('No time limit').check());
   await step('archive:cancel', () => page.getByRole('button', { name: 'Cancel', exact: true }).click());
   await step('delete:open', () => page.getByRole('button', { name: 'Delete all messages', exact: true }).click());
   await step('delete:pending', () => page.getByRole('button', { name: 'Delete all', exact: true }).click());

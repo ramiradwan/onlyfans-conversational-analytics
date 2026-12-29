@@ -55,12 +55,11 @@ const readiness: CapabilityLicenseReadiness = {
 
 const vaultStatus: CreatorVaultStatus = {
   creator_account_id: 'creator-1',
-  policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, revision: 0 },
+  policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, oldest_message_at: null, revision: 0 },
   capabilities: {
     finite_retention: true,
     indefinite_retention: false,
     deletion_scopes: ['all'],
-    unlink_archive_treatments: ['preserve'],
     export: true,
   },
 };
@@ -255,7 +254,7 @@ function startSettingsSession() {
 it('keeps the archive confirmation mounted during an inbox repair and a reconnect but closes it for another account', async () => {
   startSettingsSession();
   renderSettings(<SettingsWithVaultView {...apis('pairing')} />);
-  fireEvent.click(await screen.findByRole('switch', { name: 'Archive' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Set up archive' }));
   const confirm = screen.getByRole('button', { name: 'Turn on archive' });
   confirm.focus();
   await act(async () => bridgeTransportStore.beginResync());
@@ -276,7 +275,7 @@ it.each([
   const props = apis('pairing');
   renderSettings(<SettingsWithVaultView {...props} />);
   const archive = action === 'archive';
-  fireEvent.click(await screen.findByRole(archive ? 'switch' : 'button', { name: archive ? 'Archive' : 'Delete all messages' }));
+  fireEvent.click(await screen.findByRole('button', { name: archive ? 'Set up archive' : 'Delete all messages' }));
   const confirm = screen.getByRole<HTMLButtonElement>('button', { name: archive ? 'Turn on archive' : 'Delete all' });
   const blocked = () => {
     expect(confirm.isConnected).toBe(true);
@@ -298,7 +297,7 @@ it.each([
     expect(confirm.disabled).toBe(false);
     await act(async () => fireEvent.click(confirm));
     expect(props.vaultApi.command).toHaveBeenCalledExactlyOnceWith(archive
-      ? { action: 'enable_finite', finite_horizon_days: 365 } : { action: 'delete_all' });
+      ? { action: 'enable_finite', finite_horizon_days: 365, expected_revision: 0 } : { action: 'delete_all' });
   } else {
     await waitFor(() => expect(confirm.isConnected).toBe(false));
     expect(props.vaultApi.command).not.toHaveBeenCalled();

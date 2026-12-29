@@ -425,8 +425,8 @@ return [
   },
   {
     workspace: 'settings', state: 'fresh', variant: 'archive-dialog', viewports: ['narrow'], modes: ['light'],
-    act: (page) => page.getByRole('switch', { name: 'Archive', exact: true }).click(),
-    ready: (page) => page.getByRole('dialog', { name: 'Turn on archive' }).getByRole('spinbutton', { name: 'Days to keep' }),
+    act: (page) => page.getByRole('button', { name: 'Set up archive', exact: true }).click(),
+    ready: (page) => page.getByRole('dialog', { name: 'Turn on archive' }).getByRole('radio', { name: '90 days' }),
   },
   {
     workspace: 'settings', state: 'populated', variant: 'delete-confirmation', viewports: ['narrow'], modes: ['light'],

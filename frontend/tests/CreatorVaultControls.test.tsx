@@ -28,13 +28,14 @@ const disabled: CreatorVaultStatus = {
     enabled: false,
     policy_type: 'disabled',
     finite_horizon_days: null,
+    shared: false,
+    oldest_message_at: null,
     revision: 0,
   },
   capabilities: {
     finite_retention: true,
     indefinite_retention: false,
     deletion_scopes: ['message', 'conversation', 'participant', 'all'],
-    unlink_archive_treatments: ['preserve', 'delete'],
     export: true,
   },
 };
@@ -45,6 +46,8 @@ const enabled: CreatorVaultStatus = {
     enabled: true,
     policy_type: 'finite',
     finite_horizon_days: 365,
+    shared: false,
+    oldest_message_at: null,
     revision: 1,
   },
 };
@@ -81,15 +84,12 @@ function result(
     action: input.action,
     status,
     deletion_revision: input.action.startsWith('delete_') ? 2 : null,
-    unlink_archive_treatment: input.action === 'unlink'
-      ? input.unlink_archive_treatment ?? null
-      : null,
   };
 }
 
-const ARCHIVE_OFF = 'Messages expire within 30 days unless you choose a longer period.';
+const ARCHIVE_OFF = 'Messages stay for up to 30 days and analysis for up to 90 days.';
 // An open dialog hides the page behind it from assistive technology, so checks made then look past that.
-const archiveSwitch = (behindDialog = false) => screen.getByRole<HTMLInputElement>('switch', { name: 'Archive', hidden: behindDialog });
+const archiveButton = () => screen.getByRole('button', { name: /^(Set up|Change) archive$/ });
 
 beforeEach(() => {
   useUserStore.getState().actions.setUserRole('creator-ceo');
@@ -119,33 +119,33 @@ describe('CreatorVaultControls', () => {
     );
 
     expect(await screen.findByText(ARCHIVE_OFF)).toBeTruthy();
-    expect(archiveSwitch().checked).toBe(false);
-    expect(screen.queryByLabelText('Days to keep')).toBeNull();
-    // The switch asks first and moves only once the change is confirmed.
-    fireEvent.click(archiveSwitch());
-    expect(archiveSwitch(true).checked).toBe(false);
+    expect(archiveButton().textContent).toBe('Set up archive');
+    expect(screen.queryByLabelText('Days to keep messages')).toBeNull();
+    // The archive changes only once the change is confirmed.
+    fireEvent.click(archiveButton());
+    expect(screen.getByText(ARCHIVE_OFF)).toBeTruthy();
     const archiveDialog = within(screen.getByRole('dialog'));
     expect(archiveDialog.queryByRole('radio')).toBeNull();
     expect(screen.queryByText(/removed automatically/)).toBeNull();
     expect(screen.queryByLabelText(/ ID$/)).toBeNull();
 
     const submit = archiveDialog.getByRole('button', { name: 'Turn on archive' });
-    const field = archiveDialog.getByRole('spinbutton', { name: 'Days to keep', description: '30 or more' });
-    for (const [value, accepted] of [['0', false], ['', false], ['29', false], ['30', true]] as const) {
+    const field = archiveDialog.getByRole('spinbutton', { name: 'Days to keep messages', description: 'Enter 90 to 36,500. Analysis stays for up to 90 days.' });
+    for (const [value, accepted] of [['0', false], ['', false], ['30', false], ['89', false], ['90', true], ['90.5', false], ['36500', true], ['36501', false]] as const) {
       fireEvent.change(field, { target: { value } });
       expect([value, !submit.hasAttribute('disabled')]).toEqual([value, accepted]);
     }
-    fireEvent.change(archiveDialog.getByLabelText('Days to keep'), {
+    fireEvent.change(archiveDialog.getByLabelText('Days to keep messages'), {
       target: { value: '365' },
     });
     fireEvent.click(submit);
     await waitFor(() => expect(command).toHaveBeenCalledWith({
-      action: 'enable_finite',
+      action: 'enable_finite', expected_revision: 0,
       finite_horizon_days: 365,
     }));
-    await waitFor(() => expect(screen.queryByLabelText('Days to keep')).toBeNull());
-    expect(archiveSwitch().checked).toBe(true);
-    expect(screen.getByText('Keeping messages for 365 days.')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByLabelText('Days to keep messages')).toBeNull());
+    expect(archiveButton().textContent).toBe('Change archive');
+    expect(screen.getByText('Messages for 365 days. Analysis for up to 90 days.')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete all messages' }));
     expect(command).not.toHaveBeenCalledWith({ action: 'delete_all' });
@@ -159,14 +159,15 @@ describe('CreatorVaultControls', () => {
     expect(onDownload).toHaveBeenCalledWith(exportDocument);
     expect(await screen.findByText(/Some backup copies may stay on this computer/)).toBeTruthy();
 
-    fireEvent.click(archiveSwitch());
-    expect(command).not.toHaveBeenCalledWith({ action: 'disable' });
-    expect(archiveSwitch(true).checked).toBe(true);
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Turn off' }));
-    await waitFor(() => expect(command).toHaveBeenCalledWith({ action: 'disable' }));
+    fireEvent.click(archiveButton());
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off archive' }));
+    expect(command).not.toHaveBeenCalledWith({ action: 'disable', expected_revision: 1 });
+    expect(screen.getByText('Messages for 365 days. Analysis for up to 90 days.')).toBeTruthy();
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Turn off and delete' }));
+    await waitFor(() => expect(command).toHaveBeenCalledWith({ action: 'disable', expected_revision: 1 }));
     expect(await screen.findByText(ARCHIVE_OFF)).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(archiveSwitch().checked).toBe(false);
+    expect(archiveButton().textContent).toBe('Set up archive');
   });
 
   it.each([[7, 30], [30, 30], [31, 31]])('says for an archive of %s days that messages stay for %s', async (stored, kept) => {
@@ -174,7 +175,7 @@ describe('CreatorVaultControls', () => {
     render(<ThemeProvider theme={theme} defaultMode="light">
       <CreatorVaultControls api={{ get: async () => status, command: vi.fn(), exportDocument: vi.fn() }} />
     </ThemeProvider>);
-    expect(await screen.findByText(`Keeping messages for ${kept} days.`)).toBeTruthy();
+    expect(await screen.findByText(`Messages for ${kept} days. Analysis for up to 90 days.`)).toBeTruthy();
   });
 
   it('shows deletion progress and blocks downloads during automatic cleanup', async () => {
@@ -208,7 +209,7 @@ describe('CreatorVaultControls', () => {
       </ThemeProvider>,
     );
 
-    expect(await screen.findByText('Keeping messages for 365 days.')).toBeTruthy();
+    expect(await screen.findByText('Messages for 365 days. Analysis for up to 90 days.')).toBeTruthy();
     const feedback = document.querySelector('[data-reserved-region="vault-feedback"]')!;
     const archive = screen.getByRole('heading', { name: 'Archive' });
     const deletion = screen.getByRole('heading', { name: 'Delete messages' });
@@ -240,6 +241,8 @@ describe('CreatorVaultControls', () => {
           enabled: true,
           policy_type: 'indefinite_until_delete',
           finite_horizon_days: null,
+          shared: false,
+          oldest_message_at: null,
           revision: 1,
         },
       })),
@@ -252,15 +255,74 @@ describe('CreatorVaultControls', () => {
       </ThemeProvider>,
     );
 
-    fireEvent.click(await screen.findByRole('switch', { name: 'Archive' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Set up archive' }));
     const archiveDialog = within(screen.getByRole('dialog'));
-    expect(archiveDialog.getByLabelText('Days to keep')).toBeTruthy();
-    fireEvent.click(archiveDialog.getByRole('radio', { name: 'Keep until I delete them' }));
-    expect(archiveDialog.queryByRole('spinbutton', { name: 'Days to keep' })).toBeNull();
+    expect(archiveDialog.getByRole('radio', { name: '90 days' })).toBeTruthy();
+    fireEvent.click(archiveDialog.getByRole('radio', { name: 'No time limit' }));
+    expect(archiveDialog.queryByRole('spinbutton', { name: 'Days to keep messages' })).toBeNull();
     fireEvent.click(archiveDialog.getByRole('button', { name: 'Turn on archive' }));
     await waitFor(() => expect(api.command).toHaveBeenCalledWith({
-      action: 'enable_indefinite',
+      action: 'enable_indefinite', expected_revision: 0,
     }));
+  });
+
+  it('shortens the archive directly and previews the loss before saving', async () => {
+    const current = {
+      ...enabled, policy: { ...enabled.policy, shared: true, oldest_message_at: '2022-01-03T08:13:00Z' },
+      capabilities: { ...enabled.capabilities, indefinite_retention: true },
+    };
+    const command = vi.fn(async (input: CreatorVaultCommand) => result(input, {
+      ...current, policy: { ...current.policy, finite_horizon_days: 90, revision: 2 },
+    }));
+    render(<ThemeProvider theme={theme}>
+      <CreatorVaultControls api={{ get: async () => current, command, exportDocument: vi.fn() }} />
+    </ThemeProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change archive' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByText(/creator-1/)).toBeTruthy();
+    expect(dialog.getByText(/2022/)).toBeTruthy();
+    expect(dialog.getByRole('button', { name: 'Save' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(dialog.getByRole('radio', { name: '90 days' }));
+    expect(dialog.getByText(/on or before/)).toBeTruthy();
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole('button', { name: 'Save and delete' }));
+    await screen.findByText('Messages and analysis for 90 days.');
+    expect(command).toHaveBeenCalledExactlyOnceWith({ action: 'enable_finite', finite_horizon_days: 90, expected_revision: 1 });
+  });
+
+  it('shows the analysis limit on an earlier unlimited archive', async () => {
+    const current: CreatorVaultStatus = {
+      ...enabled, capabilities: { ...enabled.capabilities, indefinite_retention: true },
+      policy: { ...enabled.policy, policy_type: 'indefinite_until_delete', finite_horizon_days: null },
+    };
+    render(<ThemeProvider theme={theme}>
+      <CreatorVaultControls api={{ get: async () => current, command: vi.fn(), exportDocument: vi.fn() }} />
+    </ThemeProvider>);
+    await screen.findByText('Messages have no time limit. Analysis stays for up to 90 days.');
+    fireEvent.click(archiveButton());
+    expect(screen.getByText(/Saving applies your choice to both/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off archive' }));
+    expect(within(screen.getByRole('dialog')).getByText('creator-1')).toBeTruthy();
+    expect(screen.queryByText(/It will also delete analysis/)).toBeNull();
+  });
+
+  it('keeps an existing period until the owner explicitly applies it to analysis', async () => {
+    const current = { ...enabled, capabilities: { ...enabled.capabilities, indefinite_retention: true } };
+    const command = vi.fn(async (input: CreatorVaultCommand) => result(input, {
+      ...current, policy: { ...current.policy, shared: true, revision: 2 },
+    }));
+    render(<ThemeProvider theme={theme}>
+      <CreatorVaultControls api={{ get: async () => current, command, exportDocument: vi.fn() }} />
+    </ThemeProvider>);
+    await screen.findByText('Messages for 365 days. Analysis for up to 90 days.');
+    fireEvent.click(screen.getByRole('button', { name: 'Change archive' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Change archive' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Messages and analysis for 1 year.');
+    expect(command).toHaveBeenCalledExactlyOnceWith({ action: 'enable_finite', finite_horizon_days: 365, expected_revision: 1 });
   });
 
   it('withholds creator-only Vault state and mutations from operators', async () => {
@@ -279,7 +341,7 @@ describe('CreatorVaultControls', () => {
 
     expect(screen.getByText('Only the account owner can manage stored messages.')).toBeTruthy();
     expect(api.get).not.toHaveBeenCalled();
-    expect(screen.queryByRole('switch', { name: 'Archive' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Set up archive' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Turn on archive' })).toBeNull();
   });
 });
@@ -371,7 +433,7 @@ it('shows unavailable in the open archive dialog instead of a generic save failu
       init?.method === 'POST' ? Response.json({ detail: 'storage_unavailable' }, { status: 503 }) : Response.json(disabled) });
     render(<ThemeProvider theme={theme}><CreatorVaultControls api={api} /></ThemeProvider>);
     await screen.findByText(ARCHIVE_OFF);
-    fireEvent.click(archiveSwitch());
+    fireEvent.click(archiveButton());
     const dialog = within(screen.getByRole('dialog'));
     fireEvent.click(dialog.getByRole('button', { name: 'Turn on archive' }));
     expect(await dialog.findByText(/couldn’t open your inbox/)).toBeTruthy();
@@ -400,13 +462,13 @@ it('recovers the initial vault read and follows policy and maintenance without r
     expect(screen.queryByText(/Reload the page|unavailable|couldn’t check stored messages/i)).toBeNull();
     expect(screen.getByText('Waiting for storage details…')).toBeTruthy();
     await act(async () => { storage('a', 'one'); });
-    expect(archiveSwitch().checked).toBe(false);
+    expect(archiveButton().textContent).toBe('Set up archive');
     expect(api.get).toHaveBeenCalledTimes(2);
     await act(async () => { storage('changed', 'one'); });
     expect(api.get).toHaveBeenCalledTimes(2);
     api.get.mockResolvedValueOnce({ ...enabled, deletion_operation: { operation_id: 'job', status: 'pending', deletion_revision: 1 } });
     await act(async () => { storage('a', 'two'); });
-    expect(archiveSwitch().checked).toBe(true);
+    expect(archiveButton().textContent).toBe('Change archive');
     expect(screen.getByText('Deleting messages…')).toBeTruthy();
     api.get.mockResolvedValue(enabled);
     await act(async () => { storage('a', 'three'); });
@@ -430,6 +492,6 @@ it('replaces a hung vault read at repair and drops its late policy', async () =>
     await act(async () => { await vi.advanceTimersByTimeAsync(12000); storage('a', 'one'); });
     expect(api.get).toHaveBeenCalledTimes(2);
     await act(async () => late.resolve(enabled));
-    expect(archiveSwitch().checked).toBe(false);
+    expect(archiveButton().textContent).toBe('Set up archive');
   } finally { cleanup(); bridgeTransportStore.reset(); vi.useRealTimers(); }
 });

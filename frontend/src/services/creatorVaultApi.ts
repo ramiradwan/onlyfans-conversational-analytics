@@ -15,7 +15,6 @@ export type CreatorVaultCommandAction =
   | 'delete_all'
   | 'unlink';
 
-export type UnlinkArchiveTreatment = 'preserve' | 'delete';
 
 export interface CreatorVaultDeletionOperation {
   operation_id: string;
@@ -30,12 +29,13 @@ export interface CreatorVaultStatus {
     policy_type: CreatorVaultPolicyType;
     finite_horizon_days: number | null;
     revision: number;
+    shared: boolean;
+    oldest_message_at: string | null;
   };
   capabilities: {
     finite_retention: boolean;
     indefinite_retention: boolean;
     deletion_scopes: Array<'message' | 'conversation' | 'participant' | 'all'>;
-    unlink_archive_treatments: UnlinkArchiveTreatment[];
     export: boolean;
   };
   deletion_operation?: CreatorVaultDeletionOperation | null;
@@ -45,7 +45,7 @@ export interface CreatorVaultCommand {
   action: CreatorVaultCommandAction;
   finite_horizon_days?: number;
   target_id?: string;
-  unlink_archive_treatment?: UnlinkArchiveTreatment;
+  expected_revision?: number;
 }
 
 export interface CreatorVaultCommandResult {
@@ -53,7 +53,6 @@ export interface CreatorVaultCommandResult {
   status: CreatorVaultStatus;
   deletion_revision: number | null;
   deletion_operation?: CreatorVaultDeletionOperation | null;
-  unlink_archive_treatment: UnlinkArchiveTreatment | null;
 }
 
 export interface CreatorVaultExportDocument {
@@ -137,10 +136,12 @@ function parseStatus(value: unknown): CreatorVaultStatus {
     || typeof policy.policy_type !== 'string'
     || !(policy.finite_horizon_days === null || typeof policy.finite_horizon_days === 'number')
     || typeof policy.revision !== 'number'
+    || typeof policy.shared !== 'boolean'
+    || !(policy.oldest_message_at === null || (typeof policy.oldest_message_at === 'string'
+      && Number.isFinite(Date.parse(policy.oldest_message_at))))
     || typeof capabilities.finite_retention !== 'boolean'
     || typeof capabilities.indefinite_retention !== 'boolean'
     || !Array.isArray(capabilities.deletion_scopes)
-    || !Array.isArray(capabilities.unlink_archive_treatments)
     || typeof capabilities.export !== 'boolean'
     || !(
       root.deletion_operation === undefined

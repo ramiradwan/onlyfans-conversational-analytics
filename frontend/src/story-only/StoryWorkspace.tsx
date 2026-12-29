@@ -524,13 +524,12 @@ function vaultApi(journey: StoryJourneyName): CreatorVaultApi {
   const status: CreatorVaultStatus = {
     creator_account_id: ACCOUNT,
     policy: journey === 'populated'
-      ? { enabled: true, policy_type: 'finite', finite_horizon_days: 365, revision: 2 }
-      : { enabled: false, policy_type: 'disabled', finite_horizon_days: null, revision: 0 },
+      ? { enabled: true, policy_type: 'finite', finite_horizon_days: 365, shared: true, oldest_message_at: '2026-03-15T10:00:00Z', revision: 2 }
+      : { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, oldest_message_at: null, revision: 0 },
     capabilities: {
       finite_retention: true,
       indefinite_retention: true,
       deletion_scopes: ['all'],
-      unlink_archive_treatments: ['preserve'],
       export: true,
     },
   };
@@ -541,7 +540,6 @@ function vaultApi(journey: StoryJourneyName): CreatorVaultApi {
       status,
       deletion_revision: 1,
       deletion_operation: null,
-      unlink_archive_treatment: null,
     }),
     exportDocument: async () => {
       throw new Error('Export is not available in the story harness.');

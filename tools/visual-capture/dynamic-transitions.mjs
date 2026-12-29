@@ -19,14 +19,14 @@ export const REQUIRED_STATES = {
   home: ['loading', 'snapshot:fresh', 'snapshot:syncing', 'snapshot:populated', 'read-model:resyncing', 'read-model:realtime', 'agent:config-mismatch', 'counts:null', 'coverage:blocked'],
   analytics: ['loading', 'loading:model', 'loading:counting', 'counting:model', 'model:disk-full', 'model:error', 'tone:Table', 'tone:Chart', 'dates:invalid'],
   inbox: ['loading', 'message:pending', 'message:error', 'message:empty:success', 'message:populated:error', 'message:populated:prepend', 'message:populated:long'],
-  settings: ['loading', 'control:pending', 'control:9999', 'control:10000', 'control:authoritative', 'disconnect:cancel', 'archive:invalid', 'delete:error', 'redemption:success:readiness', 'redemption:network:readiness', 'export:success:response', 'pairing:expired', 'pairing:confirmed:result'],
+  settings: ['loading', 'control:pending', 'control:9999', 'control:10000', 'control:authoritative', 'disconnect:cancel', 'archive:invalid', 'archive:finite', 'archive:indefinite', 'delete:error', 'redemption:success:readiness', 'redemption:network:readiness', 'export:success:response', 'pairing:expired', 'pairing:confirmed:result'],
   graph: ['loading', 'pending:current', 'current:pending', 'current:unavailable', 'current:degraded'],
   passkey: ['loading', 'Sign in with passkey:NotAllowedError:pending', 'Set up a passkey:NotAllowedError:pending'],
   setup: ['off:preview', 'off:desktop_controlled', 'unknown:phase', 'unknown:pairing', 'unknown:commercial', 'preview-counts:null'],
   options: ['unknown:phase', 'unknown:pairing', 'unknown:commercial'],
   'production-boot': ['delayed-renderer-and-fonts', 'request-error:Sign in with passkey', 'request-error:Create passkey', 'session-status-unavailable'],
 };
-const TRANSITION_COUNTS = { home: { 390: 75, 1440: 73 }, analytics: 21, inbox: { 390: 56, 820: 56, 1440: 55 }, settings: 269, passkey: 17, graph: 9, setup: 84, options: 16, 'production-boot': 4 };
+const TRANSITION_COUNTS = { home: { 390: 75, 1440: 73 }, analytics: 21, inbox: { 390: 56, 820: 56, 1440: 55 }, settings: 270, passkey: 17, graph: 9, setup: 84, options: 16, 'production-boot': 4 };
 export function validateInventory(reports, expected = DYNAMIC_VIEWS) {
   for (const report of reports) {
     assert(DYNAMIC_VIEWS.includes(report.view), `Unknown captured view: ${report.view}`);
