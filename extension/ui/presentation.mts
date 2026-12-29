@@ -102,7 +102,8 @@ export function readinessLabels(model: SurfaceModel) {
     if (isFullFamilyStatus(model.status)) {
       return { connection: connectionLabel(model), activation: 'Not checked', analysis: 'Paused' };
     }
-    return { connection: connectionLabel(model), activation: 'Not checked', analysis: 'Not in use' };
+    return { connection: isPreview(model.status) ? 'Not needed for Preview' : connectionLabel(model),
+      activation: 'Not checked', analysis: 'Not in use' };
   }
   const connected = model.desktopRuntimeReachable && model.pairing.state === 'paired'
     && model.status.delivery?.transport_state === 'authenticated';

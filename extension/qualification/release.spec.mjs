@@ -278,6 +278,7 @@ test('extracted release starts disabled, records UI choices and deletes without 
     scenarios.push('worker_restart_preserves_preview');
     await options.reload();
     await expect(options.locator('#site-access')).toHaveText('Allowed');
+    await expect(options.locator('#delivery-status')).toHaveText('Not needed for Preview');
     await expect(options.locator('#feedback')).toBeEmpty();
     await deleteExtensionData(options);
     await expect(options.locator('#site-access')).toHaveText('Not allowed');
