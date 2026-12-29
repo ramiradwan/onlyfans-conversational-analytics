@@ -77,7 +77,7 @@ async function main() {
   if (qualificationReport && acceptancePath) throw Error('Internal qualification cannot promote a package');
   if (!customerRelease || !legalBindings || !privacyPolicyUrl || Object.keys(SMOKE_BROWSERS).some(label => !executables[label])) {
     throw new Error(
-      'verify:release requires customer release configuration, packaged production signing trust/engine, Legal release bindings, privacy policy URL, Chromium 132 (--chromium-min), current Chromium (--chromium-current), and current Edge (--edge)',
+      'verify:release requires customer release configuration, packaged production signing trust/engine, Legal release bindings, privacy policy URL, Chromium 138 (--chromium-min), current Chromium (--chromium-current), and current Edge (--edge)',
     );
   }
   const npmCli = process.env.npm_execpath;

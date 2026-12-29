@@ -2114,8 +2114,8 @@ def qualify_downloaded_artifact(
         raise ContractError("Chrome ZIP carries the wrong extension identity")
     if (
         manifest.get("manifest_version") != 3
-        or manifest.get("minimum_chrome_version") != "132"
-        or metadata.get("target") != "chrome132"
+        or manifest.get("minimum_chrome_version") != "138"
+        or metadata.get("target") != "chrome138"
     ):
         raise ContractError("Chrome ZIP is not the qualified Manifest V3 Chrome target")
     if (

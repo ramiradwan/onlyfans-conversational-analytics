@@ -150,7 +150,7 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     assert.doesNotMatch(JSON.stringify(report), /"[A-Za-z]:[\\/]|file:\/\//u);
     const sourceRevision = 'a'.repeat(40);
     const smoke = (label, family, major, product) => ({
-      label, family, major, product, minimum_chrome_version: '132', installation: 'unpacked', permission_prompt: 'synthetic',
+      label, family, major, product, minimum_chrome_version: '138', installation: 'unpacked', permission_prompt: 'synthetic',
       extension_id: report.extension_id, artifact_sha256: report.artifact_sha256,
       source_revision: sourceRevision, result: 'passed',
       scenarios: ['toolbar_listener_registered', label === 'current' ? 'toolbar_opens_setup' : 'options_opens_setup',
@@ -158,7 +158,7 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
         'decline_preview', 'enable_preview', 'synthetic_message', 'worker_restart_preserves_preview', 'delete_preview',
         ...(label === 'edge' ? ['worker_restart_preserves_draft'] : [])],
     });
-    const minimum = smoke('minimum', 'chromium', 132, 'Chrome/132.0');
+    const minimum = smoke('minimum', 'chromium', 138, 'Chrome/138.0');
     const current = smoke('current', 'chromium', 145, 'Chromium/145.0');
     const edge = smoke('edge', 'edge', 145, 'Edg/145.0');
     const browsers = { minimum, current, edge };
@@ -169,7 +169,7 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     await assert.rejects(record({ ...browsers, current: { ...minimum, label: 'current' } }));
     for (const change of [
       { artifact_sha256: '0'.repeat(64) }, { result: 'failed' }, { label: 'current' }, { family: 'chromium' },
-      { product: current.product }, { minimum_chrome_version: '133' }, { major: 146 }, { major: 132, product: 'Edg/132' },
+      { product: current.product }, { minimum_chrome_version: '133' }, { major: 146 }, { major: 138, product: 'Edg/138' },
       { source_revision: 'b'.repeat(40) }, { extension_id: 'b'.repeat(32) },
       { permission_prompt: 'native' }, { installation: 'store' },
       { scenarios: edge.scenarios.slice(1) }, { scenarios: [...edge.scenarios, 'enable_preview'] },

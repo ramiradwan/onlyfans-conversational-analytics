@@ -62,7 +62,7 @@ def _chrome_zip(version: str = RELEASE_VERSION) -> tuple[str, bytes]:
         "key": MANIFEST_KEY,
         "manifest_version": 3,
         "version": version,
-        "minimum_chrome_version": "132",
+        "minimum_chrome_version": "138",
         "optional_host_permissions": ["https://onlyfans.com/*"],
         "externally_connectable": {"matches": ["http://bridge.localhost:17871/*"]},
         "web_accessible_resources": [
@@ -85,7 +85,7 @@ def _chrome_zip(version: str = RELEASE_VERSION) -> tuple[str, bytes]:
             name: f"sha256:{hashlib.sha256(data).hexdigest()}"
             for name, data in outputs.items()
         },
-        "target": "chrome132",
+        "target": "chrome138",
     }
     entries = outputs | {
         "build-meta.json": (json.dumps(metadata, sort_keys=True) + "\n").encode()

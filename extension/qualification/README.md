@@ -5,7 +5,7 @@
 Run `npm ci`, `npm test`, and `npm run check:architecture` from `extension/`.
 Install the pinned automation browser with `npx playwright install chromium`.
 
-`build.mjs` owns the Chrome 132 target, output isolation, deterministic compilation,
+`build.mjs` owns the Chrome 138 target, output isolation, deterministic compilation,
 read-only graph, dependency integrity and exact ZIP audits. `--outdir=<directory>`
 selects a fresh candidate directory. A failed candidate is never promoted over an
 existing release. Package and manifest versions must agree. The connector archive
@@ -21,7 +21,7 @@ npm run verify:release -- `
   "--customer-release-config=$env:CUSTOMER_RELEASE_CONFIG" `
   "--legal-release-bindings=$env:LEGAL_RELEASE_BINDINGS" `
   "--privacy-policy-url=$env:PRIVACY_POLICY_URL" `
-  "--chromium-min=$env:CHROMIUM_132" `
+  "--chromium-min=$env:CHROMIUM_138" `
   "--chromium-current=$env:CHROMIUM_CURRENT" `
   "--edge=$env:EDGE" `
   "--acceptance-evidence=$env:ACCEPTANCE_EVIDENCE"
@@ -37,7 +37,7 @@ Failed candidates remain at the printed temporary path for investigation.
 ## Automated checks on the shared ZIP
 
 Each run starts with a fresh, offline profile and checks the toolbar listener.
-Current Chromium opens setup from the toolbar. Chromium 132 and Edge use Options.
+Current Chromium opens setup from the toolbar. Chromium 138 and Edge use Options.
 Edge runs headless. Set `OFCA_HEADLESS=1` to run Chromium headless too.
 
 The test checks that analytics starts off, declining Preview keeps it off and
@@ -57,7 +57,7 @@ unpacked extension ID and record `permission_prompt: "synthetic"`.
 
 ## Installed acceptance
 
-Promotion requires separate results for Chrome 132, current Chrome and current
+Promotion requires separate results for Chrome 138, current Chrome and current
 Edge from their respective stores. Use the same ZIP, revision and measured
 major versions. Exercise native permission prompts and the production companion
 without bypasses. The verifier uses `PYTHON` (default `python`) to load the
@@ -101,7 +101,7 @@ checks code comparison, local approval, encrypted authentication, storage access
 config retrieval, rotation, browser restart, revocation, and 512 KiB records in
 both directions. These test tools
 never enter the shipped artifact or replace exact-ZIP production acceptance.
-Both browser gates run on Chrome 132 and current Chromium. Set `PYTHON` to the
+Both browser gates run on Chrome 138 and current Chromium. Set `PYTHON` to the
 test interpreter with `requirements-dev.txt` installed, then run from `extension/`:
 
 ```powershell

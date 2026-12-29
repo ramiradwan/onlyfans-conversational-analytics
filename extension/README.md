@@ -54,7 +54,7 @@ Use `npm run package:chrome --` with `--customer-release-config`, `--legal-relea
 
 For internal checks, `node build.mjs --package --qualification --review-report` accepts the same release inputs without requiring the desktop download URL. This creates a qualification candidate only. Archive audits never repack a ZIP. Output uses a fixed local ZIP timestamp and sorted file names.
 
-Use `npm run verify:release --` with the public inputs and all three executable paths. Supply Chromium 132 (`--chromium-min`), current Chromium (`--chromium-current`) and current Edge (`--edge`). Each run checks the same unpacked ZIP in a fresh profile. It exercises setup, Preview with fictional messages, worker restart and deletion. The test grants site access through the browser’s extension settings. It cannot certify native permission prompts.
+Use `npm run verify:release --` with the public inputs and all three executable paths. Supply Chromium 138 (`--chromium-min`), current Chromium (`--chromium-current`) and current Edge (`--edge`). Each run checks the same unpacked ZIP in a fresh profile. It exercises setup, Preview with fictional messages, worker restart and deletion. The test grants site access through the browser’s extension settings. It cannot certify native permission prompts.
 
 The verifier records the measured browser versions, unpacked extension ID, source revision and archive digest. Promotion requires [separate acceptance evidence](qualification/README.md) from the Chrome and Edge stores for the same ZIP and revision.
 
@@ -65,7 +65,7 @@ npm run verify:release -- \
   --customer-release-config=tests/fixtures/customer-release.synthetic.json \
   --legal-release-bindings=tests/fixtures/legal-instrument-bindings.synthetic.json \
   --privacy-policy-url=https://legal-evidence.example.com/legal/privacy \
-  --chromium-min="$CHROME_132" --chromium-current="$CHROME_CURRENT" --edge="$EDGE" \
+  --chromium-min="$CHROME_138" --chromium-current="$CHROME_CURRENT" --edge="$EDGE" \
   --qualification-report="$REPORT"
 ```
 

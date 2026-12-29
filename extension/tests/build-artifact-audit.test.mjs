@@ -41,16 +41,11 @@ test('support projection matches the Brain vectors', () => {
   assert.deepEqual(projectSupportChannels({ tiktok: 'https://video.example.com/' + 'x'.repeat(1024) }), {});
 });
 
-test('only development builds accept the integration sign-in host', () => {
-  const source = { schema: 'ofca-customer-release/v2', authentication_providers: ['default'],
-    hosted_api_origin: 'https://onboarding-dev.dipsy.fi',
-    setup_transfer_receiver_url: 'https://onboarding-dev.dipsy.fi/public/onboarding/setup' };
-  assert.equal(validateOnboardingReleaseConfig(source), 'https://onboarding-dev.dipsy.fi');
-  const alternate = { ...source, hosted_api_origin: 'https://ONBOARDING-dev.dipsy.fi.:8443/', setup_transfer_receiver_url: '' };
-  for (const config of [source, alternate]) {
-    assert.throws(() => validateOnboardingReleaseConfig(config, { required: true }),
-      /hosted_api_origin.*app\/core\/customer-release\.json/u);
-  }
+test('packaging uses the selected HTTPS origin and rejects a trailing DNS dot', () => {
+  const source = JSON.parse(readFileSync(new URL('../../app/core/customer-release.json', import.meta.url), 'utf8'));
+  assert.equal(validateOnboardingReleaseConfig(source, { required: true }), source.hosted_api_origin);
+  const alternate = { ...source, hosted_api_origin: 'https://api.example.test./', setup_transfer_receiver_url: '' };
+  assert.throws(() => validateOnboardingReleaseConfig(alternate, { required: true }), /canonical sign-in hostname/u);
 });
 
 test('Agent packaging consumes the current desktop release document and closed provider choices', () => {

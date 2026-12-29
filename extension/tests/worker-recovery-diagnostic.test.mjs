@@ -258,7 +258,7 @@ test('both worker entries ship the shared diagnostic reader and export the snaps
   const { metafile } = await build({
     absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
     entryPoints: workerEntries, outdir: 'dist', bundle: true, write: false,
-    format: 'esm', platform: 'browser', target: 'chrome132', metafile: true,
+    format: 'esm', platform: 'browser', target: 'chrome138', metafile: true,
   });
   const outputs = Object.values(metafile.outputs);
   for (const file of workerEntries) {

@@ -55,7 +55,7 @@ export async function auditReleaseArchive({ artifact, legalBindings }) {
   const archiveBytes = await readFile(artifact);
   const entries = normalizedEntries(archiveBytes);
   const manifest = json(entries, 'manifest.json');
-  assert.equal(manifest.minimum_chrome_version, '132');
+  assert.equal(manifest.minimum_chrome_version, '138');
   assert.deepEqual(manifest.optional_host_permissions, [
     'https://onlyfans.com/*',
   ]);

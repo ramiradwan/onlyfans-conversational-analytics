@@ -85,13 +85,13 @@ def _chrome_zip(
     timestamp=(1980, 1, 1, 0, 0, 0),
     external_attr: int = 0,
     manifest_update: dict | None = None,
-    target: str = "chrome132",
+    target: str = "chrome138",
 ) -> tuple[str, bytes]:
     manifest = {
         "key": MANIFEST_KEY,
         "manifest_version": 3,
         "version": "2.0.0",
-        "minimum_chrome_version": "132",
+        "minimum_chrome_version": "138",
         "optional_host_permissions": ["https://onlyfans.com/*"],
         "externally_connectable": {"matches": ["http://bridge.localhost:17871/*"]},
         "web_accessible_resources": [
@@ -502,16 +502,16 @@ def test_secret_key_files_are_created_once_with_owner_only_permissions(
 @pytest.mark.parametrize(
     "manifest_update,target",
     [
-        ({"minimum_chrome_version": "116"}, "chrome132"),
+        ({"minimum_chrome_version": "116"}, "chrome138"),
         ({}, "chrome116"),
-        ({"optional_host_permissions": ["https://onlyfans.com/*", "http://127.0.0.1:17871/*"]}, "chrome132"),
-        ({"host_permissions": []}, "chrome132"),
-        ({"content_security_policy": {"extension_pages": "script-src 'self'; connect-src *;"}}, "chrome132"),
-        ({"externally_connectable": {"matches": ["http://127.0.0.1:17871/*"]}}, "chrome132"),
-        ({"web_accessible_resources": []}, "chrome132"),
-        ({"web_accessible_resources": [{"resources": ["*"], "matches": ["http://bridge.localhost/*"]}]}, "chrome132"),
-        ({"web_accessible_resources": [{"resources": ["setup.html"], "matches": ["<all_urls>"]}]}, "chrome132"),
-        ({"content_security_policy": {"extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' ws://127.0.0.1:17871;"}}, "chrome132"),
+        ({"optional_host_permissions": ["https://onlyfans.com/*", "http://127.0.0.1:17871/*"]}, "chrome138"),
+        ({"host_permissions": []}, "chrome138"),
+        ({"content_security_policy": {"extension_pages": "script-src 'self'; connect-src *;"}}, "chrome138"),
+        ({"externally_connectable": {"matches": ["http://127.0.0.1:17871/*"]}}, "chrome138"),
+        ({"web_accessible_resources": []}, "chrome138"),
+        ({"web_accessible_resources": [{"resources": ["*"], "matches": ["http://bridge.localhost/*"]}]}, "chrome138"),
+        ({"web_accessible_resources": [{"resources": ["setup.html"], "matches": ["<all_urls>"]}]}, "chrome138"),
+        ({"content_security_policy": {"extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' ws://127.0.0.1:17871;"}}, "chrome138"),
     ],
 )
 def test_attestation_refuses_an_unqualified_companion_transport_policy(manifest_update, target):

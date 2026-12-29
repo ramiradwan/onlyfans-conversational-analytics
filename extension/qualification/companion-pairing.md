@@ -28,7 +28,7 @@ Run from the repository root:
 npm test --prefix extension
 npm run check:architecture --prefix extension
 npm run test:browser:pairing-storage --prefix extension
-# Supply the Chrome 132 executable to repeat the MV3 storage checks:
+# Supply the Chrome 138 executable to repeat the MV3 storage checks:
 npm run test:browser:pairing-storage --prefix extension -- <chrome.exe>
 ```
 

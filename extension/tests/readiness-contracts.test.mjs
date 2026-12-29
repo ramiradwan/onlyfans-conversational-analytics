@@ -12,8 +12,8 @@ import { RELEASE_SCENARIOS, validateAcceptanceEvidence } from '../qualification/
 const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'));
 const packageDocument = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
-test('release manifest and package agree on the frozen-tab compatibility floor and version', () => {
-  assert.equal(manifest.minimum_chrome_version, '132');
+test('release manifest and package agree on the desktop sign-in compatibility floor and version', () => {
+  assert.equal(manifest.minimum_chrome_version, '138');
   assert.equal(manifest.version, packageDocument.version);
   assert.deepEqual(manifest.optional_host_permissions, [
     'https://onlyfans.com/*',
@@ -68,7 +68,7 @@ test('workspace smoke evidence cannot promote a release without exact-ZIP produc
     cryptographic_session: 'Noise_KK_25519_ChaChaPoly_SHA256', pairing: 'verified_grants_and_comparison',
     ambient_credentials: 'absent', authentication: 'verified', permission_prompt: 'native',
     bypasses_used: false, companion_version: 'test-version', tester: 'test reviewer', performed_at: '2026-09-11T00:00:00Z',
-    browsers: [['chrome', 132, chrome], ['chrome', 145, chrome], ['edge', 145, edge]].map(
+    browsers: [['chrome', 138, chrome], ['chrome', 145, chrome], ['edge', 145, edge]].map(
       ([family, major, extension_id]) => ({ family, major, extension_id, installation: 'store',
         scenarios: RELEASE_SCENARIOS.map(id => ({ id, result: 'passed', evidence: `local-report:${family}:${major}:${id}` })) })),
   };
@@ -90,7 +90,7 @@ test('workspace smoke evidence cannot promote a release without exact-ZIP produc
   assert.throws(() => validateAcceptanceEvidence({ ...valid, ambient_credentials: 'present' }, expected));
   assert.throws(() => validateAcceptanceEvidence({ ...valid, cryptographic_session: 'plaintext' }, expected));
   assert.throws(() => validateAcceptanceEvidence({ ...valid, browsers: [...valid.browsers, valid.browsers[0]] }, expected));
-  assert.throws(() => validateAcceptanceEvidence(valid, { ...expected, currentMajor: 132 }));
+  assert.throws(() => validateAcceptanceEvidence(valid, { ...expected, currentMajor: 138 }));
   assert.throws(() => validateAcceptanceEvidence(valid, { ...expected, edgeMajor: 146 }));
   assert.throws(() => validateAcceptanceEvidence({ ...valid, source_revision: 'c'.repeat(40) }, expected));
   assert.throws(() => validateAcceptanceEvidence({ ...valid, permission_prompt: 'synthetic' }, expected));
@@ -98,6 +98,7 @@ test('workspace smoke evidence cannot promote a release without exact-ZIP produc
   assert.throws(() => validateAcceptanceEvidence({ ...valid, browsers: valid.browsers.slice(0, 2) }, expected));
 
   const [minimum, current, installedEdge] = valid.browsers;
+  assert.throws(() => validateAcceptanceEvidence({ ...valid, browsers: [{ ...minimum, major: 137 }, current, installedEdge] }, expected));
   const [first, ...others] = installedEdge.scenarios;
   for (const change of [
     { family: 'chrome' }, { extension_id: chrome }, { extension_id: 'c'.repeat(32) }, { installation: 'unpacked' },
