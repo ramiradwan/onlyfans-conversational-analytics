@@ -221,17 +221,35 @@ def test_wait_eligibility_marks_only_record_value_changes(scheduler_setup, caplo
 
 
 @pytest.mark.asyncio
-async def test_failed_reconciliation_without_a_wait_uses_bounded_backoff(scheduler_setup, monkeypatch):
+@pytest.mark.parametrize("delay_snapshot", [False, True])
+async def test_failed_reconciliation_without_a_wait_uses_bounded_backoff(scheduler_setup, monkeypatch, delay_snapshot):
     from test_desktop_coordinator import command
     coordinator, owner, native, clock = scheduler_setup
     owner.facts["browser_access"] = "verified"
     owner.automatic_recovery = lambda _: True
     owner.result = OSError("read failed")
     virtual = VirtualTime(monkeypatch, clock)
+    if delay_snapshot:
+        # Return the initial empty snapshot only after the first failure has scheduled its retry.
+        captured, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_read(fn, *args, **kwargs):
+            result = await asyncio.to_thread(fn, *args, **kwargs)
+            if fn == coordinator._pass_facts and not captured.is_set():
+                assert not result
+                captured.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(virtual, "to_thread", delayed_read)
     coordinator.start()
     try:
+        if delay_snapshot:
+            await _until(captured.is_set)
         await coordinator.command(native, command(coordinator.read(native), "account.connect"))
         await coordinator.drain()
+        if delay_snapshot:
+            release.set()
         timer = await virtual.wait_for_recovery_timer(coordinator)
         for _ in range(40):
             await virtual.advance(15, coordinator)
