@@ -249,8 +249,8 @@ def _assert_every_coordinate_is_required_and_defaulted_nowhere(
     workflow: dict[str, Any],
 ) -> None:
     inputs = _triggers(workflow)["workflow_dispatch"]["inputs"]
-    assert sorted(inputs) == sorted([*REQUIRED_INPUTS, "desktop_target", "publish_direct"]), sorted(inputs)
-    assert inputs["publish_direct"]["type"] == "boolean" and inputs["publish_direct"]["default"] is False
+    assert sorted(inputs) == sorted([*REQUIRED_INPUTS, "desktop_target"]), sorted(inputs)
+    assert "publish-direct" not in workflow["jobs"]
     # The artifact-route choice is not a release coordinate. It cannot provide
     # defaults for the exact Product/Legal revisions, path or digest below.
     for name in REQUIRED_INPUTS:
@@ -439,7 +439,7 @@ def _prerequisite_route_jobs(workflow: dict[str, Any], target: str) -> set[str]:
     selected = set()
     for name, job in _jobs(workflow).items():
         expression = str(job.get("if", "true"))
-        expression = expression.replace("inputs.desktop_target", repr(target)).replace("inputs.publish_direct", "False")
+        expression = expression.replace("inputs.desktop_target", repr(target))
         expression = expression.replace("&&", " and ").replace("||", " or ")
         expression = re.sub(r"\btrue\b", "True", expression)
         expression = re.sub(r"\bfalse\b", "False", expression)

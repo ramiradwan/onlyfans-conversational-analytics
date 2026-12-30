@@ -3,6 +3,7 @@
 # ADR 0056: Package the complete desktop runtime for Windows managed updates
 
 - Status: Accepted implementation decision; installed qualification and distribution cutover remain release gates.
+- Amended: 2026-12-30 (separate direct publication from signing).
 - Decision authority: Product instruction to implement the reviewed MSIX packaging plan.
 - Supersedes: ADR 0050's Inno-only packaging choice and ADR 0009's executable-update mechanism and managed upgrade-checkpoint policy. Their runtime, authority, user-selected backup and retained-data guarantees remain authoritative.
 - Complements: ADRs 0019, 0046, 0054 and 0055.
@@ -38,6 +39,13 @@ At normal server shutdown, close desktop presentation admission and wake its eve
 Check shared Evergreen WebView2 before constructing the native WebView runtime or creating writable presentation state. Missing or incompatible runtimes use Windows-native recovery with one approved Microsoft acquisition action. Acquisition does not prove installation, and renderer inputs cannot choose its URL or executable. App Installer's external dependency and the native check have distinct responsibilities; qualify actual online/offline routes separately. Direct App Installer may complete package registration offline without acquiring WebView2; its external dependency is optional at installation. The native presence/compatibility check remains mandatory and refuses normal startup before Tauri or Brain when the runtime is missing or incompatible. This replaces M3's initial required-dependency choice after installed qualification exposed failure to recognize a valid machine-wide runtime. Store keeps its separate prerequisite policy. Qualify clean missing-runtime refusal at native startup, actual offline prerequisite recovery, machine-only and per-user installations before claiming this route.
 
 The build owner validates, inventories and packs immutable contents. The protected signing owner signs and verifies without installing tooling or rebuilding. Package signatures, expected identity and the exact installed closure are separate required checks. Serve immutable signed bytes before promoting the direct descriptor. Store-submitted bytes and Store-delivered evidence remain separate.
+
+Direct publication follows a completed package run. This allows installation and
+release checks to finish on the signed bytes before the descriptor can change.
+A separate tag dispatch verifies the approved archive digest, the build and
+signing jobs, and the matching publisher from that attempt. It downloads those
+artifacts by ID and repeats the final package checks before using upload
+credentials. The publication job has no signing authority.
 
 ## Confirmation
 

@@ -80,11 +80,29 @@ def _assert_direct_publication_is_protected(workflow):
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
     assert inputs["publish_direct"] == {"description": "Request approved direct MSIX upload and descriptor promotion",
         "required": False, "type": "boolean", "default": False}
-    job = workflow["jobs"]["publish-direct"]
-    assert job["if"] == "inputs.desktop_target == 'msix-direct' && inputs.publish_direct == true"
-    assert job["needs"] == ["build", "sign"]
-    assert job["environment"] == "release" and job["permissions"] == {"contents": "read"}
+    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert set(workflow["jobs"]) == {"qualify", "publish-direct"}
+    assert workflow["env"]["DESKTOP_RELEASE_TARGET"] == "msix-direct"
+    assert workflow["permissions"] == {"contents": "read", "actions": "read"}
+    for key in ("product_revision", "windows_package_run_id", "signed_archive_sha256"):
+        assert inputs[key]["required"] is True and "default" not in inputs[key]
+    qualify, job = workflow["jobs"]["qualify"], workflow["jobs"]["publish-direct"]
+    for name, stage in workflow["jobs"].items():
+        _assert_every_job_action_is_pinned_to_a_commit(stage, label=name)
+    assert "environment" not in qualify and "secrets." not in str(qualify)
+    assert qualify["if"] == "inputs.publish_direct == true && github.ref_type == 'tag' && github.sha == inputs.product_revision"
+    assert qualify["steps"][-1]["run"] == "python3 -m tools.qualify_direct_publication"
+    assert qualify["steps"][-1]["env"]["SIGNED_ARCHIVE_SHA256"] == "${{ inputs.signed_archive_sha256 }}"
+    assert job["if"] == "inputs.publish_direct == true" and job["needs"] == "qualify"
+    assert job["environment"] == "release" and "permissions" not in job
     steps = job["steps"]
+    downloads = [s["with"] for s in steps if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert len(downloads) == 2
+    for target, key in zip(downloads, ("signed_id", "runtime_id"), strict=True):
+        assert target["artifact-ids"] == "${{ needs.qualify.outputs." + key + " }}"
+        assert target["run-id"] == "${{ inputs.windows_package_run_id }}"
+        assert target["digest-mismatch"] == "error"
+        assert "name" not in target and "pattern" not in target
     admission = next(i for i, step in enumerate(steps) if step["name"] == "Independently admit final direct publication bytes")
     upload = next(i for i, step in enumerate(steps) if "publisher.mjs\"" in step.get("run", ""))
     assert admission < upload
@@ -101,7 +119,7 @@ def _assert_direct_publication_is_protected(workflow):
 
 @pytest.mark.parametrize("mutation", ["default-on", "unguarded", "no-sign", "unprotected", "credential-leak", "no-admission"])
 def test_direct_publication_cannot_bypass_approval_signing_or_independent_admission(mutation):
-    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    workflow = yaml.safe_load(WORKFLOW.with_name("windows-publish.yml").read_text(encoding="utf-8"))
     _assert_direct_publication_is_protected(workflow)
     broken = deepcopy(workflow)
     job = broken["jobs"]["publish-direct"]
@@ -110,7 +128,7 @@ def test_direct_publication_cannot_bypass_approval_signing_or_independent_admiss
     elif mutation == "unguarded":
         job["if"] = "inputs.desktop_target == 'msix-direct'"
     elif mutation == "no-sign":
-        job["needs"].remove("sign")
+        del job["needs"]
     elif mutation == "unprotected":
         del job["environment"]
     elif mutation == "credential-leak":

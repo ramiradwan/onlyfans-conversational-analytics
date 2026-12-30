@@ -24,11 +24,13 @@ def test_prerequisite_guard_refuses_mutable_wrong_source_and_publication(tmp_pat
     guard = workflow['jobs']['prerequisite-check']['steps'][0]['run']
     path = tmp_path / "guard.ps1"
     path.write_text("$ErrorActionPreference='Stop'\n" + guard, encoding="utf-8")
+    # Publication is absent from every package route, including diagnostics.
+    assert "publish_direct" not in workflow[True]["workflow_dispatch"]["inputs"]
+    assert "publish-direct" not in workflow["jobs"]
     valid = {"REF_TYPE": "tag", "REF_NAME": "vmsix-diagnostic-local", "REF_COMMIT": "a" * 40,
-             "PRODUCT_REVISION": "a" * 40, "PUBLICATION_REQUESTED": "false"}
+             "PRODUCT_REVISION": "a" * 40}
     for overrides, accepted in (({}, True), ({"REF_TYPE": "branch"}, False),
-        ({"REF_NAME": "v1.0.0"}, False), ({"PRODUCT_REVISION": "b" * 40}, False),
-        ({"PUBLICATION_REQUESTED": "true"}, False)):
+        ({"REF_NAME": "v1.0.0"}, False), ({"PRODUCT_REVISION": "b" * 40}, False)):
         result = subprocess.run(["pwsh.exe", "-NoProfile", "-NonInteractive", "-File", str(path)],
             env=os.environ | valid | overrides, capture_output=True, text=True, timeout=15,
             creationflags=subprocess.CREATE_NO_WINDOW)
