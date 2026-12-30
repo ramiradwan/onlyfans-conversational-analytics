@@ -103,36 +103,66 @@
       <p>Update the extension to continue.</p>
     </section>
     <section id="mode-choice" class="onboarding-card hidden" aria-labelledby="activation-title" data-composition="trust">
-      <h2 id="activation-title">Turn on Preview</h2>
+      <h2 id="activation-title">Before you enable Preview</h2>
       <div id="start-disclosure">
         <div id="preview-disclosure">
           <div class="points" data-approved-copy="preview">
-<h2>Preview</h2>
-<p>Preview temporarily handles account, chat and message information received by supported OnlyFans pages to measure recent activity. This information can include message text.</p>
-<p>It keeps local tokens (codes derived from account, chat and message identifiers), the key used to create them, activity dates and message direction. This avoids duplicate counts. Saved activity records exclude message text, original identifiers and display names.</p>
-<p>Activity counts cover today and the previous six days. Days start at midnight UTC. Older entries are removed at startup and during maintenance. Cleanup waits while Chrome is stopped.</p>
-<p>The extension may observe an inactive OnlyFans tab that it opens. Pause stops forwarding and saving new observations; observation code already attached to a page can still temporarily process this information.</p>
-<p>Local processing and limited retention do not mean OnlyFans permits Preview. Platform restrictions can apply to collection and put your account and earnings at risk.</p>
-<p>Read the <a href="/legal/extension-privacy">Extension Privacy Notice</a> and <a href="/legal/creator-risk-disclosure">Creator platform and data risks</a>.</p>
+<h3><span class="onboarding-icon" data-icon="insights" aria-hidden="true"></span>What does Preview count?</h3>
+<p>Preview counts chats and messages in this browser without saving names or message text.</p>
+<h3><span class="onboarding-icon" data-icon="browser" aria-hidden="true"></span>How does it read messages?</h3>
+<p>It can open an OnlyFans tab and briefly read messages in the background.</p>
+<h3><span class="onboarding-icon" data-icon="attention" aria-hidden="true"></span>What are the risks?</h3>
+<p>OnlyFans could restrict your account or withhold earnings for this access.</p>
 </div>
         </div>
-
         <div id="full-disclosure" class="hidden">
           <div class="points" data-approved-copy="full">
-<h2>Full</h2>
-<p>Full handles and keeps message text, identifiers, participant details and related conversation information. The extension sends this information to the companion analytics app on the same computer. Both can keep a copy.</p>
-<p>The companion can keep message tone, topic and activity analysis linked to messages and people. It can also keep links between participants, conversations and messages.</p>
-<p>Messages kept for ongoing analysis have no general automatic expiry. Archive copies and analytics have separate retention rules. Deleting extension data does not delete the companion's copies, exported files or every recovery copy.</p>
-<p>Full's collection and history retrieval are subject to OnlyFans restrictions. Your permission, read-only access and local processing do not mean OnlyFans permits them. Enforcement may affect your account, payments and earnings.</p>
-<p>Enabling Full is not consent on anyone else's behalf. Read the <a href="/legal/extension-privacy">Extension Privacy Notice</a> and <a href="/legal/creator-risk-disclosure">Creator platform and data risks</a>.</p>
+<h3><span class="onboarding-icon" data-icon="data" aria-hidden="true"></span>What is collected?</h3>
+<p>The extension can open and read an OnlyFans tab in the background. It sends direct messages, display names and chat details to the desktop app on this computer.</p>
+<h3><span class="onboarding-icon" data-icon="app" aria-hidden="true"></span>Where is it stored?</h3>
+<p>The app saves them to analyze tone, topics and activity. Full analytics also keeps seven-day chat and message counts in this browser. You can see them in Preview.</p>
+<h3><span class="onboarding-icon" data-icon="attention" aria-hidden="true"></span>What are the risks?</h3>
+<p>OnlyFans could restrict your account, pause payments or withhold earnings for this access.</p>
 </div>
         </div>
-        <div id="separate-choices-disclosure" class="points" data-approved-copy="separate-choices">
-<h2>Separate choices</h2>
-<p>Enabling Full does not enable history access; you enable it separately. In the ordinary software workflow, the normal conversation dataset stays on your computer and is not sent to our hosted analytics or storage services.</p>
-<p>Accepting the Software Terms, acknowledging risks and choosing a mode are separate steps. Enabling a mode does not accept OnlyFans' updated terms. Complete any required acceptance directly with OnlyFans.</p>
-  </div>
       </div>
+      <button id="review-details" type="button" aria-haspopup="dialog" aria-controls="mode-details">Data, storage and risks</button>
+      <dialog id="mode-details" aria-labelledby="mode-details-title">
+        <form method="dialog">
+          <h2 id="mode-details-title">Data, storage and risks</h2>
+          <button type="submit" class="text-button" autofocus>Back</button>
+        </form>
+        <div id="preview-details">
+          <div class="points" data-approved-copy="preview-details">
+<h2>Preview</h2>
+<p>Preview reads account and chat details. It can briefly read messages but saves no text, names or original OnlyFans codes.</p>
+<p>OnlyFans may treat this access as a breach of its rules and restrict your account or withhold earnings, even though Preview saves no message text.</p>
+</div>
+        </div>
+        <div id="full-details" class="hidden">
+          <div class="points" data-approved-copy="full-details">
+<h2>Full analytics</h2>
+<p>When you connect your OnlyFans account, the desktop app sends us your creator account number to link it to this computer.</p>
+<p>The extension sends your direct messages, display names and chat details to the desktop app. Chat details include the codes OnlyFans uses for accounts, chats and messages.</p>
+<p>Your browser stores an encrypted copy of the message text. It removes the copy when the desktop app confirms it saved the message or the extension detects that the message or chat was deleted. Without confirmation, the text expires seven days after the browser first saved it.</p>
+<p>The desktop app keeps messages for up to 30 days by default. You can keep them longer in Archive. Results expire within 90 days, even with Archive on. Both periods start when each message was sent. A chat can still be searchable by name after its last message expires.</p>
+<p>Clearing extension data removes pending browser copies. Messages the app hasn’t saved may be lost. Desktop records and exports remain. Recovery copies expire within 30 days of creation. Cleanup can take longer if the browser or app is closed or storage fails.</p>
+<p>OnlyFans may treat reading its pages or requesting older messages as a breach of its rules. It could restrict your account, pause payments or withhold earnings. Your permission, read-only access and local storage don’t mean OnlyFans allows this.</p>
+</div>
+        </div>
+        <div class="points" data-approved-copy="common-details">
+<h2>In both modes</h2>
+<p>The extension creates codes for accounts, chats and messages to avoid counting them twice. These codes can link activity over time. Your browser saves the codes, their key, activity dates and, when known, whether you sent or received each message.</p>
+<p>Counts cover today and the previous six days. Days start at midnight UTC. The extension removes older entries at startup and during regular cleanup. Cleanup waits while the browser is closed.</p>
+<p>The extension can open and read an OnlyFans tab in the background. Pausing stops it from saving or sending new activity. It may still briefly read open pages.</p>
+<p>We don’t send your conversations to our servers for analysis or storage.</p>
+<h2>Separate choices</h2>
+<p>Turning off Full analytics leaves saved records in place.</p>
+<p>Neither checkbox enables a mode. History access is separate. You choose whether the extension can automatically request older chats and messages from OnlyFans.</p>
+<p>You can’t consent for anyone else. Accept any updated OnlyFans terms directly on OnlyFans.</p>
+<p><a href="/legal/terms">Software Terms</a> · <a href="/legal/creator-risk-disclosure">Creator Platform &amp; Data Risk Disclosure</a> · <a href="/legal/extension-privacy">Extension Privacy Notice</a></p>
+</div>
+      </dialog>
       <div id="pre-mode">
         <label class="check-row">
           <input id="terms-accepted" type="checkbox" aria-describedby="terms-recorded">
@@ -141,17 +171,13 @@
         <p id="terms-recorded" class="choice-recorded" role="status"></p>
         <label class="check-row">
           <input id="risk-acknowledged" type="checkbox" aria-describedby="risk-recorded">
-          <span>
-            I have read the <a id="risk-link">Creator Platform &amp; Data Risk Disclosure</a>
-            and acknowledge the platform, account, privacy, data-security, and technical risks
-            described in it.
-          </span>
+          <span>I have read and understand the <a id="risk-link">Creator Platform &amp; Data Risk Disclosure</a>.</span>
         </label>
         <p id="risk-recorded" class="choice-recorded" role="status"></p>
       </div>
       <div class="mode-actions">
         <button id="retry-validation" class="text-button hidden" type="button">Retry setup check</button>
-        <p id="mode-permission-note" class="fine-print hidden">Chrome may ask you to allow site access.</p>
+        <p id="mode-permission-note" class="fine-print hidden">Your browser may ask for site access.</p>
         <button id="enable-preview" class="primary" type="button" disabled>Enable Preview</button>
         <button id="enable-full" class="primary hidden" type="button" disabled>Enable Full analytics</button>
         <button id="not-now-preview" class="text-button" type="button">Not now</button>

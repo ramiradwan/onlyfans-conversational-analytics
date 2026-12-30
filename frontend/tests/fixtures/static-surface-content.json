@@ -1,7 +1,7 @@
 {
   "revision": "c15b5815cb4fc9809b978b7d74af7d160c87d843",
   "sha256": {
-    "app/provisioning/creator-platform-data-risk-disclosure.html": "e72b5efe378723f53a071f7b576db22c801520e5df6448ed611e89f8c2664572"
+    "app/provisioning/creator-platform-data-risk-disclosure.html": "72fb0bfe4866323659551b507dc00e6725fe0f9815f5b4be62a13b816ca233ca"
   },
-  "risk_disclosure_revision": "d6175bc23086d2d78e8b953c5bad2130792ce6a2"
+  "risk_disclosure_revision": "34d18b758435b810be169cf2a499cd96f5a2f3d4"
 }

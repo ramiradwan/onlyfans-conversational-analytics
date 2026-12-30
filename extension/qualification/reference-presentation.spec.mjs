@@ -30,13 +30,15 @@ for (const request of ['ofca.ui.snapshot', 'ofca.workspace.v1']) {
     await page.evaluate(() => window.__releaseInitialRequest());
     await rendering;
     await expect(page.locator('main')).toBeVisible();
-    await expect(page.locator('#full-disclosure').getByRole('heading', { name: 'Full', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Before you enable Full analytics', exact: true })).toBeVisible();
+    await expect(page.locator('#full-disclosure')).toBeVisible();
     await expect(page.locator('#setup-progress')).toHaveCount(0);
     await expect(page.locator('#loading')).toBeHidden();
     expect(await page.locator('.onboarding-header').boundingBox()).toEqual(header);
     await expect(page.locator('main')).toHaveAttribute('data-task', 'consent:full');
     await page.locator('#full-secondary').click();
-    await expect(page.locator('#preview-disclosure').getByRole('heading', { name: 'Preview', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Before you enable Preview', exact: true })).toBeVisible();
+    await expect(page.locator('#preview-disclosure')).toBeVisible();
     await expect(page.locator('#setup-progress')).toBeHidden();
     await expect(page.locator('main')).toHaveAttribute('data-task', 'consent:preview');
   });
@@ -166,7 +168,7 @@ test('updated consent identifies a new review while preserving the exact task an
   await expect(page.locator('main')).toHaveAttribute('data-requirement', 'consent:initial:full');
   await expect(page.locator('#review-notice')).toBeHidden();
   const disclosure = await page.locator('#start-disclosure').textContent();
-  const copy = page.locator('#full-disclosure .points p, #separate-choices-disclosure p');
+  const copy = page.locator('#full-disclosure p');
   const measureCopy = () => copy.evaluateAll((paragraphs) => paragraphs.map((paragraph) => ({
     font: getComputedStyle(paragraph).fontSize, height: paragraph.getBoundingClientRect().height,
   })));
@@ -384,7 +386,13 @@ for (const width of [800, 640]) {
     const brandHeight = await page.locator('.onboarding-header .product-name').evaluate((element) => element.getBoundingClientRect().height);
     expect(brandHeight).toBeLessThan(130);
     await expect(page.locator('#pre-mode')).toBeVisible();
-    await expect(page.locator('#start-disclosure')).toContainText('no general automatic expiry');
+    await page.locator('#review-details').click();
+    const details = page.getByRole('dialog');
+    await expect(details).toContainText('Results expire within 90 days, even with Archive on.');
+    await expect(details.locator('#full-details')).toBeVisible();
+    expect(await details.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await details.getByRole('button', { name: 'Back' }).click();
+    await expect(page.locator('#review-details')).toBeFocused();
     await page.locator('#terms-accepted').check();
     await page.locator('#risk-acknowledged').check();
     const action = page.locator('#enable-full');

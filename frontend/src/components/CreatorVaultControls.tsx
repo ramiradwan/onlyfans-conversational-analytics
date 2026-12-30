@@ -53,6 +53,7 @@ function defaultDownload(document: CreatorVaultExportDocument): void {
   URL.revokeObjectURL(url);
 }
 
+const FINITE_ARCHIVE_WARNING = 'Shortening the period or turning Archive off can permanently delete older records.';
 const ARCHIVE_OFF = 'Messages stay for up to 30 days and analysis for up to 90 days.';
 const NO_LIMIT = 'No time limit';
 
@@ -329,20 +330,32 @@ export function CreatorVaultControls({
                 </RadioGroup>
               </Box>
             ) : (
-              <TextField
-                helperText="Enter 90 to 36,500. Analysis stays for up to 90 days."
-                label="Days to keep messages"
-                onChange={event => setFiniteDays(event.target.value)}
-                size="small"
-                slotProps={{ htmlInput: { min: 90, max: 36500 } }}
-                type="number"
-                value={finiteDays}
-              />
+              <>
+                <DialogContentText>Choose how long to keep messages on this computer.</DialogContentText>
+                <DialogContentText variant="body2">With Archive off, the app keeps messages for up to 30 days.</DialogContentText>
+                <TextField
+                  helperText="Enter 90 to 36,500."
+                  label="Days to keep messages"
+                  onChange={event => setFiniteDays(event.target.value)}
+                  size="small"
+                  slotProps={{ htmlInput: { min: 90, max: 36500 } }}
+                  type="number"
+                  value={finiteDays}
+                />
+                <DialogContentText variant="body2">
+                  Analysis expires within 90 days, even with Archive on. Both periods start when each message was sent, including for messages already saved.
+                </DialogContentText>
+                <DialogContentText variant="body2">
+                  {FINITE_ARCHIVE_WARNING} Unlinking your creator account in the desktop app starts deleting its archive.
+                  Deleting a message on OnlyFans may leave a copy here.
+                </DialogContentText>
+                <DialogContentText variant="body2">Read the Extension Privacy Notice in extension settings.</DialogContentText>
+              </>
             )}
             {shortening ? <Alert severity="warning" icon={false}>
               On this computer, the app will delete any messages sent on or before {cutoff(days)}{sharedAvailable && ' and their analysis'}.
               You can’t undo this.
-            </Alert> : <DialogContentText variant="body2">
+            </Alert> : sharedAvailable && <DialogContentText variant="body2">
               Time limits start when each message was sent.
               If you delete a message on the site, a copy may remain on this computer.
             </DialogContentText>}

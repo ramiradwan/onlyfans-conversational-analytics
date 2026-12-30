@@ -34,7 +34,7 @@ const stubs = {
     connectionLabel=fixture.connectionLabel,helperClosed=fixture.helperClosed,canControlCapture=()=>true,
     isPreview=model=>model?.consent.mode==='preview',
     needsAgreement=()=>false, modeChoiceAvailable=()=>false;`,
-  'dom.mts': `export const element=fixture.element, input=element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
+  'dom.mts': `export const element=fixture.element, input=element, dialog=element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
     export const renderLoading=()=>{},renderLegalLinks=()=>{};
     export const createPageActions=()=>({busy:false,lock(){},feedback(){},bind(id,fn){fixture.actions[id]=fn}});`,
   'actions.mts': 'export const requestAnalyticsAccess=async()=>{},transition=()=>{},restoreAccess=()=>{};',
@@ -60,7 +60,7 @@ async function initialize(saved, admitted = record, intent = null, options = {})
   const nodes = new Map(), actions = {}, visibility = [], calls = [];
   const element = (id) => {
     if (!nodes.has(id)) nodes.set(id, { hidden: initiallyHidden.has(id), dataset: {}, classList: { toggle() {} },
-      setAttribute() {}, removeAttribute() {}, addEventListener() {}, insertBefore() {}, querySelector: () => null });
+      setAttribute() {}, removeAttribute() {}, close() {}, addEventListener() {}, insertBefore() {}, querySelector: () => null });
     return nodes.get(id);
   };
   let admit;

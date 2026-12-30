@@ -369,10 +369,13 @@ test('Full disclosure stays in the setup tab while a legal document is reviewed'
     await admitSyntheticBrowserAccess(setup);
     await expect(setup.locator('#full-disclosure')).toBeVisible();
     await expect(setup.locator('#full-secondary')).toHaveText('Keep Preview');
-    await setup.locator('#full-disclosure').getByRole('link', { name: 'Extension Privacy Notice' }).click();
+    await setup.locator('#review-details').click();
+    await setup.getByRole('dialog').getByRole('link', { name: 'Extension Privacy Notice' }).click();
     await expect.poll(() => desktop.pages).toContain('/extension-privacy');
     expect(setup.isClosed()).toBe(false);
     await setup.bringToFront();
+    await setup.getByRole('button', { name: 'Back', exact: true }).click();
+    await expect(setup.locator('#review-details')).toBeFocused();
     await expect(setup.locator('#enable-full')).toBeVisible();
     await options.bringToFront();
     expect(await openSetupFromOptions(options)).toBe(setup);

@@ -130,7 +130,11 @@ describe('CreatorVaultControls', () => {
     expect(screen.queryByLabelText(/ ID$/)).toBeNull();
 
     const submit = archiveDialog.getByRole('button', { name: 'Turn on archive' });
-    const field = archiveDialog.getByRole('spinbutton', { name: 'Days to keep messages', description: 'Enter 90 to 36,500. Analysis stays for up to 90 days.' });
+    const field = archiveDialog.getByRole('spinbutton', { name: 'Days to keep messages', description: 'Enter 90 to 36,500.' });
+    expect(archiveDialog.getByText(/Analysis expires within 90 days, even with Archive on/)).toBeTruthy();
+    expect(archiveDialog.getByText(/Both periods start when each message was sent/)).toBeTruthy();
+    expect(archiveDialog.getByText(/turning Archive off can permanently delete older records/)).toBeTruthy();
+    expect(archiveDialog.getByText(/Extension Privacy Notice in extension settings/)).toBeTruthy();
     for (const [value, accepted] of [['0', false], ['', false], ['30', false], ['89', false], ['90', true], ['90.5', false], ['36500', true], ['36501', false]] as const) {
       fireEvent.change(field, { target: { value } });
       expect([value, !submit.hasAttribute('disabled')]).toEqual([value, accepted]);

@@ -16,7 +16,7 @@ const tasks = {
 const actions = { 'browser.access': 'Continue in browser', 'account.connect': 'Sign in', 'account.confirm': 'Connect account', 'browser.pair': 'Connect extension' };
 const namedProviders = new Map([['google', 'Google'], ['microsoft-personal', 'Microsoft'], ['telegram', 'Telegram'], ['tiktok', 'TikTok']]);
 const browserInstruction = 'Finish setup in your browser. This window updates by itself.';
-const chooseSignIn = 'Choose how to sign in. You’ll confirm the connection here next.';
+const accountLink = 'When you connect your OnlyFans account, the desktop app sends us your creator account number to link it to this computer.';
 const finishSignIn = 'Finish signing in in your browser. This window continues by itself.';
 const pairingDescription = 'New messages show up in your analytics once it’s connected.';
 const accessReview = {
@@ -299,11 +299,11 @@ export function renderSetup(document, state) {
   } else if (paused) {
     taskTitle = 'Setup paused';
     taskDescription = 'Your progress is saved. Continue setup when you’re ready.';
-  } else if (showingProviders || ['selected', 'retired', 'expired'].includes(signIn?.state)) taskDescription = chooseSignIn;
-  else if (canReplace) taskDescription = 'Sign in to connect your account.';
+  } else if (showingProviders || ['selected', 'retired', 'expired'].includes(signIn?.state)) taskDescription = accountLink;
+  else if (canReplace) taskDescription = accountLink;
   else if (!accepted && !confirmingUnknown) {
     if (decision) taskDescription = 'Connect your OnlyFans account to this computer';
-    else if (task === 'account-connection') taskDescription = 'Sign in, then confirm the account connection here.';
+    else if (task === 'account-connection') taskDescription = accountLink;
     else if (task === 'finish-setup') taskDescription = 'Set up access to this computer and connect the browser.';
   }
   if (state.explainsPasskey && !terminal && !unavailable && !paused && !choosingAccount && taskDescription) {

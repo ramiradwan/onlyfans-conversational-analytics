@@ -994,7 +994,7 @@
         {
           "kind": "unit",
           "file": "extension/tests/legal-activation-ui.test.mjs",
-          "name": "mode choice keeps every required point visible without a collapsed section"
+          "name": "mode choice keeps its summary open and offers details before either checkbox"
         },
         {
           "kind": "unit",

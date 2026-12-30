@@ -13,7 +13,7 @@ import { FULL_REVIEW_INTENT_KEY } from './runtime/onboarding-full-intent.mts';
 import type { ActiveMode } from './runtime/consent-state.mts';
 import { createSurfaceClient, openSurface, send, secureExternalUrl, NoticeError } from './ui/surface-client.mts';
 import { hasModeAccess, manualPairingAction, canControlCapture } from './ui/presentation.mts';
-import { element, input, createPageActions } from './ui/dom.mts';
+import { dialog, element, input, createPageActions } from './ui/dom.mts';
 import { requestAnalyticsAccess, transition, restoreAccess } from './ui/actions.mts';
 import { openCreatorAccount } from './runtime/creator-navigation.mts';
 import { createDesktopLaunch } from './ui/desktop-launch.mts';
@@ -249,6 +249,12 @@ for (const mode of ['preview', 'full'] as const) {
   page.bind(`start-${mode}`, () => navigate(mode));
   page.bind(`enable-${mode}`, () => enableMode(mode));
 }
+element('review-details').addEventListener('click', () => {
+  const details = dialog('mode-details');
+  details.showModal();
+  details.scrollTop = 0;
+});
+
 page.bind('review-full', () => navigate('full'));
 page.bind('desktop-back', () => navigate('back'));
 page.bind('not-now-preview', () => navigate('dismiss'));

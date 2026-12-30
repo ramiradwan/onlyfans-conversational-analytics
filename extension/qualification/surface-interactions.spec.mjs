@@ -453,16 +453,35 @@ for (const { width, height, theme, mode } of [
   const disclosure = page.locator(`#${mode}-disclosure`);
   await expect(disclosure).toBeVisible();
   const { transaction_id: transactionId } = (await reviewSnapshot(page)).flow;
+  await expect(disclosure.getByRole('heading')).toHaveText(mode === 'full'
+    ? ['What is collected?', 'Where is it stored?', 'What are the risks?']
+    : ['What does Preview count?', 'How does it read messages?', 'What are the risks?']);
+  await expect(disclosure.locator('.onboarding-icon')).toHaveCount(3);
+  const open = page.locator('#review-details');
+  const dialog = page.getByRole('dialog', { name: 'Data, storage and risks' });
+  await expect(page.locator('#activation-title')).toHaveText(mode === 'full'
+    ? 'Before you enable Full analytics' : 'Before you enable Preview');
+  await open.focus();
+  await page.keyboard.press('Enter');
+  const back = dialog.getByRole('button', { name: 'Back' });
+  await expect(back).toBeFocused();
+  await expect(dialog.locator(`#${mode}-details`)).toBeVisible();
+  await expect(dialog.locator(mode === 'full' ? '#preview-details' : '#full-details')).toBeHidden();
+  await expect(dialog.getByRole('heading', { name: 'In both modes' })).toBeVisible();
+  await expect(dialog.getByRole('heading', { name: 'Separate choices' })).toBeVisible();
   for (const [link, route] of [
-    [disclosure.getByRole('link', { name: 'Extension Privacy Notice' }), 'privacy'],
-    [disclosure.getByRole('link', { name: 'Creator platform and data risks' }), 'risk'],
+    [dialog.getByRole('link', { name: 'Extension Privacy Notice' }), 'privacy'],
+    [dialog.getByRole('link', { name: 'Creator Platform & Data Risk Disclosure' }), 'risk'],
+    [dialog.getByRole('link', { name: 'Software Terms' }), 'terms'],
     [page.locator('#terms-link'), 'terms'], [page.locator('#risk-link'), 'risk'], [page.locator('#privacy-link'), 'privacy'],
   ]) {
     await expect(link).toHaveAttribute('href', `https://legal.example.test/${route}`);
     await expect(link).toHaveAttribute('target', '_blank');
     await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
   }
-  await disclosure.getByRole('link', { name: 'Creator platform and data risks' }).focus();
+  await page.screenshot({ path: info.outputPath(`${width}-${theme}-${mode}-details.png`) });
+  await back.click();
+  await expect(open).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.locator('#terms-accepted')).toBeFocused();
   await page.keyboard.press('Space');
@@ -474,6 +493,10 @@ for (const { width, height, theme, mode } of [
   ]);
   await page.reload();
   await expect(page.locator('#terms-recorded')).toHaveText('Recorded');
+  expect(await reviewSnapshot(page)).toEqual(first);
+  await open.click();
+  await page.keyboard.press('Escape');
+  await expect(open).toBeFocused();
   expect(await reviewSnapshot(page)).toEqual(first);
   await expect(page.locator('#terms-accepted')).toBeChecked();
   await expect(page.locator('#risk-acknowledged')).not.toBeChecked();
@@ -498,7 +521,7 @@ for (const { width, height, theme, mode } of [
     await page.keyboard.press('Tab');
     await expect(page.locator(`#${id}`)).toBeFocused();
   }
-  const boxes = await Promise.all([disclosure, page.locator('#separate-choices-disclosure'),
+  const boxes = await Promise.all([disclosure, open,
     page.locator('#pre-mode'), page.locator('#mode-permission-note'), enable].map((locator) => locator.boundingBox()));
   expect(boxes.every((box, index) => box.width > 0 && box.height > 0
     && (index === 0 || boxes[index - 1].y + boxes[index - 1].height <= box.y))).toBe(true);

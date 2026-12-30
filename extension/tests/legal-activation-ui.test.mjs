@@ -19,9 +19,11 @@ const modeChoice = requireFragment(/<section id="mode-choice"[\s\S]*?<\/section>
 
 // Exact adopted customer-render sections; UI containers/actions stay outside these bytes.
 const APPROVED_SECTION_HASHES = {
-  preview: '92642f8a5c46c5026de0b6845dbfdb0c4adbedaa5612d2d634c4d796a02f4fa2',
-  full: '5527bb2a4b92d4a3381c77ccbd944ac73379ec4f2b1d01c73e6538b9f7a38151',
-  'separate-choices': 'd9b04f4a0f4e015e99092f3d89af1cce0af430fb823b4d97e10a497cbc833837',
+  preview: 'c15c0ed8de0ba369905cb9eefa7f44b63755b022f2d37493b24743b310af6fb7',
+  full: '99424b198b93470ab740deddea4f45edc2f85e8f64a1970be01041ea8ada7aaa',
+  'preview-details': '2ae9d12193a087e0391ca475c99797635554cb1eec05b7c379c4d98e1fa35a72',
+  'full-details': '163368786ecb407e0f633238ec97987ccb46d4af36fce551436f5a2393b8716a',
+  'common-details': '1f5a06cb6820f08b55ced8a1b6f2d44c54bf9838ed97c12ee71b069c89bf2698',
 };
 
 function approvedSection(name) {
@@ -47,34 +49,38 @@ test('Full disclosure retains the adopted section and separate Full action', () 
   assert.match(script, /LEGAL_CHOOSE_MODE_MESSAGE_TYPE/);
 });
 
-test('the distinct separate-choices section retains its adopted bytes', () => {
-  approvedSection('separate-choices');
+test('details retain both distinct modes and their common choices', () => {
+  for (const name of ['preview-details', 'full-details', 'common-details']) approvedSection(name);
 });
 
 test('the package copy audit refuses changed, missing and duplicate disclosures', () => {
   auditActivationDisclosures(html);
-  assert.throws(() => auditActivationDisclosures(html.replace('local tokens', 'local counts')));
-  assert.throws(() => auditActivationDisclosures(html.replace('data-approved-copy="full"', 'data-removed-copy="full"')));
-  assert.throws(() => auditActivationDisclosures(`${html}<div data-approved-copy="preview">\n${approvedSection('preview')}</div>`));
+  for (const name of Object.keys(APPROVED_SECTION_HASHES)) {
+    const body = approvedSection(name);
+    const section = `<div class="points" data-approved-copy="${name}">\n${body}</div>`;
+    assert.throws(() => auditActivationDisclosures(html.replace(body, body + 'changed')), /differs/);
+    assert.throws(() => auditActivationDisclosures(html.replace(section, '')), /expected one/);
+    assert.throws(() => auditActivationDisclosures(html + section), /expected one/);
+  }
 });
 
 test('the package copy audit refuses mutations of the reviewed composition', () => {
   assert.throws(() => auditActivationDisclosures(html.replace('I agree to the', 'I reviewed the')), /reviewed composition/);
-  assert.throws(() => auditActivationDisclosures(html.replace('Chrome may ask', 'Chrome always asks')), /reviewed composition/);
-  const choice = modeChoice.match(/<div id="separate-choices-disclosure"[\s\S]*?<\/div>/)[0];
+  assert.throws(() => auditActivationDisclosures(html.replace('Your browser may ask', 'Your browser always asks')), /reviewed composition/);
+  const choice = modeChoice.match(/<button id="review-details"[\s\S]*?<\/button>/)[0];
   assert.throws(() => auditActivationDisclosures(html.replace(choice, '').replace('</label>', `</label>\n${choice}`)), /reviewed composition/);
 });
 
-test('mode choice keeps every required point visible without a collapsed section', () => {
+test('mode choice keeps its summary open and offers details before either checkbox', () => {
   assert.doesNotMatch(modeChoice, /<details|<summary/);
   assert.doesNotMatch(modeChoice, /\shidden[\s=>]/);
   const hiddenByDefault = [...modeChoice.matchAll(/<[^>]*\bclass="[^"]*\bhidden\b[^"]*"[^>]*>/g)]
     .map(([tag]) => tag.match(/id="([^"]+)"/)?.[1]);
-  assert.deepEqual(hiddenByDefault, ['mode-choice', 'full-disclosure', 'retry-validation', 'mode-permission-note', 'enable-full', 'full-secondary']);
+  assert.deepEqual(hiddenByDefault, ['mode-choice', 'full-disclosure', 'full-details', 'retry-validation', 'mode-permission-note', 'enable-full', 'full-secondary']);
 });
 
 test('combined mode review retains separate software activation and consent commands', () => {
-  assert.match(modeChoice, /id="separate-choices-disclosure"[\s\S]*id="terms-accepted"[\s\S]*id="risk-acknowledged"[\s\S]*id="mode-permission-note"[\s\S]*id="enable-preview"[\s\S]*id="enable-full"/);
+  assert.match(modeChoice, /id="review-details"[\s\S]*id="terms-accepted"[\s\S]*id="risk-acknowledged"[\s\S]*id="mode-permission-note"[\s\S]*id="enable-preview"[\s\S]*id="enable-full"/);
   assert.doesNotMatch(modeChoice, /id="activate-software"/);
   assert.match(script, /type: LEGAL_ACTIVATE_SOFTWARE_MESSAGE_TYPE/);
   assert.match(script, /type: LEGAL_CHOOSE_MODE_MESSAGE_TYPE/);

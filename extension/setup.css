@@ -837,8 +837,34 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 
 .setup-code-secondary { margin-block-start: 1.5rem; text-align: start; }
 
-/* Approved copy sections sit one level under the task or choice title. */
-:is(#start-disclosure .points, #separate-choices-disclosure) > h2 { margin: calc(2.5 * var(--dipsy-space-unit)) 0 var(--dipsy-space-unit); font-size: var(--dipsy-static-nested-task-heading-size); }
+#activation-title { margin: 0 0 24px; text-wrap: balance; }
+#start-disclosure { --answer-indent: 32px; }
+#start-disclosure h3 {
+  display: flex; gap: 12px; align-items: flex-start; margin: 20px 0 4px;
+  font-size: var(--dipsy-static-body-size); font-weight: 650; line-height: 1.4;
+}
+#start-disclosure .onboarding-icon {
+  width: 20px; height: 20px; flex: none; margin-block-start: 1px; color: var(--dipsy-color-primary);
+}
+#start-disclosure p { margin: 0 0 0 var(--answer-indent); }
+#review-details {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; margin-top: 20px; padding: 14px 4px;
+  border: 0; border-block: var(--dipsy-border-thin) solid var(--dipsy-color-divider);
+  border-radius: 0; background-color: transparent; color: var(--accent); text-align: start;
+}
+#review-details::after {
+  content: ""; flex: none; width: 7px; height: 7px; margin-right: 4px;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg);
+}
+#mode-details { width: min(600px, calc(100vw - 24px)); padding: 0 20px 12px; overscroll-behavior: contain; }
+#mode-details form {
+  position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: var(--dipsy-space-unit); padding-block: 12px;
+  background: var(--dipsy-color-paper); border-bottom: var(--dipsy-border-thin) solid var(--dipsy-intent-surface-dominant-border);
+}
+#mode-details form > * { margin: 0; }
+#mode-details .points > h2 { margin: calc(2.5 * var(--dipsy-space-unit)) 0 var(--dipsy-space-unit); font-size: var(--dipsy-static-nested-task-heading-size); }
 
 #pre-mode { margin-block: calc(2 * var(--dipsy-space-unit)); }
 #pre-mode .check-row { color: var(--dipsy-color-text); }

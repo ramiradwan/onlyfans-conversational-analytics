@@ -1,20 +1,25 @@
 {
   "blocks": {
     "pre-mode": {
-      "element_sha256": "3078ea6e6712c6cd815413c32d7501932d492ac6a95087a4df892024ebee77d8"
+      "element_sha256": "8df1d266c9761783da1564b17ded22ae779999e42e04926852efb8d34a3f3ffc"
     },
     "preview-disclosure": {
-      "element_sha256": "48fa83e62b4e10c5f3f7b07ad1d588b9b531372bb7481de5e2545f110894a330"
+      "element_sha256": "f7c840e9598b48e7334654bf6d600a1e35a2ac110f59d0512ea3d123908eb423"
     },
     "full-disclosure": {
-      "element_sha256": "89274e37deafc8704bfaeb5d95b024dbb4d546a5847b831eb7329d25a4d2fd0f"
+      "element_sha256": "dfe8d5ecfae198d96fdf0975c782e0e716abed6806e3667c4f27c35e0d0eea40"
+    },
+    "mode-details": {
+      "element_sha256": "c3dc3705db24b9c1b3197f047f4e71e77d68af28ac8372b58eb3e38140262026"
     }
   },
-  "element_baseline_source": "9ce04c5796bb0b88500ab67b8d0f83dc429f6b0c:extension/setup.html",
-  "acknowledgements_sha256": "3439558519daa54e726b24980c278f411bc64f9782f8eed0179e6f604344dea6",
+  "element_baseline_source": "extension/setup.html",
+  "acknowledgements_sha256": "e27ebb2078559324e15dd67297a2ba58d14269c35fdebef7c6e7400a15ed05e2",
   "activation_sections": {
-    "preview": "92642f8a5c46c5026de0b6845dbfdb0c4adbedaa5612d2d634c4d796a02f4fa2",
-    "full": "5527bb2a4b92d4a3381c77ccbd944ac73379ec4f2b1d01c73e6538b9f7a38151",
-    "separate-choices": "d9b04f4a0f4e015e99092f3d89af1cce0af430fb823b4d97e10a497cbc833837"
+    "preview": "c15c0ed8de0ba369905cb9eefa7f44b63755b022f2d37493b24743b310af6fb7",
+    "full": "99424b198b93470ab740deddea4f45edc2f85e8f64a1970be01041ea8ada7aaa",
+    "preview-details": "2ae9d12193a087e0391ca475c99797635554cb1eec05b7c379c4d98e1fa35a72",
+    "full-details": "163368786ecb407e0f633238ec97987ccb46d4af36fce551436f5a2393b8716a",
+    "common-details": "1f5a06cb6820f08b55ced8a1b6f2d44c54bf9838ed97c12ee71b069c89bf2698"
   }
 }
