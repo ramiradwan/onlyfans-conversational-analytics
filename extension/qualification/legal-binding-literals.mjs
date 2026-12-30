@@ -3,11 +3,13 @@ import { createHash } from 'node:crypto';
 
 // Approved customer-render sections; surrounding UI controls are separately qualified.
 const ACTIVATION_DISCLOSURES = {
-  preview: '92642f8a5c46c5026de0b6845dbfdb0c4adbedaa5612d2d634c4d796a02f4fa2',
-  full: '5527bb2a4b92d4a3381c77ccbd944ac73379ec4f2b1d01c73e6538b9f7a38151',
-  'separate-choices': 'd9b04f4a0f4e015e99092f3d89af1cce0af430fb823b4d97e10a497cbc833837',
+  preview: 'c15c0ed8de0ba369905cb9eefa7f44b63755b022f2d37493b24743b310af6fb7',
+  full: '99424b198b93470ab740deddea4f45edc2f85e8f64a1970be01041ea8ada7aaa',
+  'preview-details': '2ae9d12193a087e0391ca475c99797635554cb1eec05b7c379c4d98e1fa35a72',
+  'full-details': '163368786ecb407e0f633238ec97987ccb46d4af36fce551436f5a2393b8716a',
+  'common-details': '1f5a06cb6820f08b55ced8a1b6f2d44c54bf9838ed97c12ee71b069c89bf2698',
 };
-const MODE_REVIEW_SHA256 = '717015cab4d6b68e78b44fbf35d4b25b8834979081031c3691f75a202c421285';
+const MODE_REVIEW_SHA256 = '2f2b2a73e42b5182a8d2db82fe53897eb0974a1ebf997fcdf21d7722b99f7fdf';
 
 export function auditActivationDisclosures(html) {
   for (const [name, digest] of Object.entries(ACTIVATION_DISCLOSURES)) {

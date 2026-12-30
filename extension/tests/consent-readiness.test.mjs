@@ -35,11 +35,13 @@ async function renderSetup(model) {
     draft: { terms_checked: false, risk_checked: false, choice: null } };
   class HTMLInputElement {}
   class HTMLButtonElement {}
+  class HTMLDialogElement { close() { this.open = false; } }
   const nodes = new Map();
   const node = (id) => {
     if (!nodes.has(id)) {
       const classes = new Set();
-      const control = ['terms-accepted', 'risk-acknowledged'].includes(id) ? new HTMLInputElement() : new HTMLButtonElement();
+      const control = id === 'mode-details' ? new HTMLDialogElement()
+        : ['terms-accepted', 'risk-acknowledged'].includes(id) ? new HTMLInputElement() : new HTMLButtonElement();
       nodes.set(id, Object.assign(control, { dataset: {}, disabled: false, checked: false, textContent: '',
         classList: { toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
           contains: (name) => classes.has(name) },
@@ -64,7 +66,7 @@ async function renderSetup(model) {
     },
   }, storage: { onChanged: event(), session: { async get() { return {}; }, async remove() {} } } };
   runInNewContext(setupBundle.outputFiles[0].text, {
-    HTMLButtonElement, HTMLInputElement,
+    HTMLDialogElement, HTMLButtonElement, HTMLInputElement,
     chrome, URL, TextEncoder, AbortController, setTimeout: (callback, ms) => { const timer = setTimeout(callback, ms); timer.unref(); return timer; },
     clearTimeout, setInterval: () => 0, clearInterval() {},
     location: { hash: browserTask ? '#journey=' + record.journey_id : '' }, sessionStorage: { getItem: () => null },

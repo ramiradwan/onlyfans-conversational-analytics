@@ -44,11 +44,12 @@ export function renderReadiness(model: SurfaceModel) {
 export function renderLegalLinks(legal: SurfaceModel['legal']) {
   const bindings = legal?.configured ? legal.bindings : null;
   const instruments = bindings?.instruments;
-  for (const [route, name] of [['/legal/extension-privacy', 'extension_privacy_notice'],
+  for (const [route, name] of [['/legal/terms', 'terms_of_service'],
+    ['/legal/extension-privacy', 'extension_privacy_notice'],
     ['/legal/creator-risk-disclosure', 'risk_disclosure']] as const) {
     for (const link of document.querySelectorAll<HTMLAnchorElement>(`a[href="${route}"]`)) link.dataset.legalInstrument = name;
   }
-  for (const [selector, name] of [['#terms-link', 'terms_of_service'],
+  for (const [selector, name] of [['#terms-link, [data-legal-instrument="terms_of_service"]', 'terms_of_service'],
     ['#risk-link, [data-legal-instrument="risk_disclosure"]', 'risk_disclosure'],
     ['#privacy-link, .extension-privacy-link, [data-legal-instrument="extension_privacy_notice"]', 'extension_privacy_notice']] as const) {
     let url = null;

@@ -18,11 +18,13 @@ async function surface(t, entry, mode = 'off', { unavailable = false } = {}) {
   class HTMLElement {}
   class HTMLInputElement extends HTMLElement {}
   class HTMLButtonElement extends HTMLElement {}
+  class HTMLDialogElement { close() { this.open = false; } }
   const nodes = new Map();
   const node = (id) => {
     if (!nodes.has(id)) {
       const listeners = new Map();
-      const control = ['terms-accepted', 'risk-acknowledged'].includes(id) ? new HTMLInputElement() : new HTMLButtonElement();
+      const control = id === 'mode-details' ? new HTMLDialogElement()
+        : ['terms-accepted', 'risk-acknowledged'].includes(id) ? new HTMLInputElement() : new HTMLButtonElement();
       nodes.set(id, Object.assign(control, { dataset: {}, disabled: false, checked: false, textContent: '',
         classList: { toggle(name, value) { if (name === 'hidden') nodes.get(id).hidden = value; } },
         attributes: {}, setAttribute(name, value) { this.attributes[name] = value; },
@@ -51,7 +53,7 @@ async function surface(t, entry, mode = 'off', { unavailable = false } = {}) {
       if (action) return action(message);
       throw new Error('unexpected_command');
     } }, storage: { onChanged: storageChanged, session: { async get() { return {}; } } } },
-    URL, TextEncoder, AbortController, setTimeout, clearTimeout, requestAnimationFrame: setImmediate, HTMLElement, HTMLInputElement, HTMLButtonElement,
+    URL, TextEncoder, AbortController, setTimeout, clearTimeout, requestAnimationFrame: setImmediate, HTMLElement, HTMLDialogElement, HTMLButtonElement, HTMLInputElement,
     location: { hash: '' }, sessionStorage: { getItem() { return null; } },
     window: { addEventListener(name, fn) { if (name === 'pagehide') pagehide.addListener(fn); }, removeEventListener() {} },
     document: { visibilityState: 'visible', getElementById: node, querySelector: node, activeElement: null, body: null,

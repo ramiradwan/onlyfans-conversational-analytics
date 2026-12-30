@@ -226,10 +226,10 @@ export async function completePreModeLegalActions(setup, mode = 'preview', proof
   if (mode === 'full') await assertFullProminentDisclosure(setup, { initial: true });
   else {
     const preview = setup.locator('#preview-disclosure');
-    await expect(preview).toContainText('It keeps local tokens');
-    await expect(preview).toContainText('the key used to create them');
-    await expect(preview).toContainText('today and the previous six days');
-    await expect(preview).toContainText('observation code already attached to a page can still temporarily process');
+    await expect(preview).toContainText('without saving names or message text');
+    await expect(preview).toContainText('briefly read messages in the background');
+    await expect(preview).toContainText('restrict your account or withhold earnings');
+    await checkDetails(setup, 'preview');
   }
   const initial = await reviewEvidence(setup);
   expect(initial.transaction_id).toMatch(UUID);
@@ -317,29 +317,54 @@ export async function enablePreviewAnalytics(context, setup, worker) {
   await setup.bringToFront();
 }
 
+async function checkDetails(setup, mode) {
+  const button = setup.locator('#review-details');
+  await expect(button).toBeVisible();
+  const summary = setup.locator(`#${mode}-disclosure`);
+  await expect.poll(async () => {
+    const boxes = await Promise.all([summary, button, setup.locator('#pre-mode'),
+      setup.locator(`#enable-${mode}`)].map(locator => locator.boundingBox()));
+    return boxes.every((box, i) => box && (!i || boxes[i - 1].y + boxes[i - 1].height <= box.y));
+  }, { message: 'Summary and details access must precede both acknowledgments and the mode action' }).toBe(true);
+  await button.click();
+  const dialog = setup.getByRole('dialog', { name: 'Data, storage and risks' });
+  const selected = dialog.locator(`#${mode}-details`);
+  await expect(selected).toBeVisible();
+  await expect(dialog.locator(mode === 'full' ? '#preview-details' : '#full-details')).toBeHidden();
+  if (mode === 'full') {
+    await expect(selected).toContainText('sends us your creator account number');
+    await expect(selected).toContainText('text expires seven days after the browser first saved it');
+    await expect(selected).toContainText('messages for up to 30 days by default');
+    await expect(selected).toContainText('Results expire within 90 days, even with Archive on');
+    await expect(selected).toContainText('Desktop records and exports remain');
+  } else {
+    await expect(selected).toContainText('saves no text, names or original OnlyFans codes');
+  }
+  await expect(dialog).toContainText('The extension creates codes');
+  await expect(dialog).toContainText('the codes, their key');
+  await expect(dialog).toContainText('today and the previous six days');
+  await expect(dialog).toContainText('may still briefly read open pages');
+  await expect(dialog).toContainText('You can’t consent for anyone else');
+  await expect(dialog).toContainText('History access is separate');
+  for (const id of ['terms', 'risk', 'privacy']) {
+    const direct = setup.locator(`#${id}-link`);
+    const link = dialog.getByRole('link', { name: await direct.innerText(), exact: true });
+    await expect(link).toBeVisible();
+    await expect(direct).toHaveAttribute('href', /^https:\/\//);
+    await expect(link).toHaveAttribute('href', await direct.getAttribute('href'));
+  }
+  await dialog.getByRole('button', { name: 'Back' }).click();
+  await expect(button).toBeFocused();
+}
+
 export async function assertFullProminentDisclosure(setup, { initial = false } = {}) {
   const full = setup.locator('#full-disclosure');
   await expect(full).toBeVisible();
-  if (initial) await expect(setup.locator('#activation-title')).toHaveText('Turn on Full analytics');
-  await expect(full).toContainText('Full handles and keeps message text, identifiers, participant details');
-  await expect(full).toContainText('companion analytics app on the same computer');
-  await expect(full).toContainText('no general automatic expiry');
-  await expect(full).toContainText("Deleting extension data does not delete the companion's copies");
-  await expect(full).toContainText("Enabling Full is not consent on anyone else's behalf");
-  const notice = full.getByRole('link', { name: 'Extension Privacy Notice' });
-  const risk = full.getByRole('link', { name: 'Creator platform and data risks' });
-  await expect(notice).toBeVisible();
-  await expect(risk).toBeVisible();
-  await expect(notice).toHaveAttribute('href', /^https:\/\//);
-  await expect(risk).toHaveAttribute('href', /^https:\/\//);
-  const choices = setup.locator('#separate-choices-disclosure');
-  await expect(choices).toBeVisible();
-  await expect(choices).toContainText('Enabling Full does not enable history access');
-  await expect.poll(async () => {
-    const [copy, action] = await Promise.all([choices.boundingBox(),
-      setup.locator('#enable-full').boundingBox()]);
-    return copy !== null && action !== null && copy.y + copy.height <= action.y;
-  }, { message: 'Separate choices must appear before the action' }).toBe(true);
+  if (initial) await expect(setup.locator('#activation-title')).toHaveText('Before you enable Full analytics');
+  await expect(full).toContainText('direct messages, display names and chat details');
+  await expect(full).toContainText('desktop app on this computer');
+  await expect(full).toContainText('restrict your account, pause payments or withhold earnings');
+  await checkDetails(setup, 'full');
   await expect(setup.getByRole('button', { name: 'Enable Full analytics' })).toBeVisible();
 }
 

@@ -1,5 +1,5 @@
 import {
-  element, input, show, text, renderLoading, renderLegalLinks, type PageActions,
+  dialog, element, input, show, text, renderLoading, renderLegalLinks, type PageActions,
 } from './dom.mts';
 import { secureExternalUrl, type SurfaceModel } from './surface-client.mts';
 import {
@@ -23,9 +23,11 @@ function renderModeReview(model: ReadyModel, task: SetupTask, review: ReviewStat
   const mode = task.reviewMode;
   const ready = confirmedChoices(flow) && flow.stage === 'mode_selection';
   const full = mode === 'full';
-  text('activation-title', full ? 'Turn on Full analytics' : 'Turn on Preview');
+  text('activation-title', full ? 'Before you enable Full analytics' : 'Before you enable Preview');
   show('preview-disclosure', !full);
   show('full-disclosure', full);
+  show('preview-details', !full);
+  show('full-details', full);
   show('enable-preview', !full);
   show('enable-full', full);
   show('not-now-preview', !full);
@@ -256,6 +258,7 @@ export function renderSetup(model: SurfaceModel, workspace: SetupWorkspace, task
   if (model.deletionIncomplete) text('runtime-body', 'Open Settings to retry deletion.');
   show('runtime-retry', unavailable && !model.deletionIncomplete);
   renderLegalLinks(model.legal);
+  if (task?.view !== 'consent') dialog('mode-details').close();
   if (!loaded || !hasSetupStatus(model)) {
     if (failed || unavailable) {
       main.dataset.task = 'unavailable';

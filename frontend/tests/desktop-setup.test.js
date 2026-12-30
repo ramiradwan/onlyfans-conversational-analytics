@@ -1089,6 +1089,7 @@ describe('desktop setup presentation', () => {
     expect(document.getElementById('task-action').textContent).toBe('Continue setup');
     expect(document.getElementById('task-action').hidden).toBe(false);
     expect(document.getElementById('sign-in-options').hidden).toBe(true);
+    expect(document.getElementById('task-description').textContent).toContain('sends us your creator account number');
     const request = vi.fn(async () => response({ ...record, action: 'account.connect', state: 'accepted' }));
     const openBrowser = vi.fn(async () => true);
     const client = new DesktopSetupClient({ generation, request, openBrowser, storage: storage(), uuid: () => operationId, receive: vi.fn() });

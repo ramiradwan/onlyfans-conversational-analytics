@@ -61,7 +61,7 @@ describe('task-focused static copy', () => {
     const doc = parse(file);
     doc.querySelectorAll('style,script').forEach((node) => node.remove());
     // Formatting rules cannot rewrite exact adopted text. Verify those bytes
-    // before excluding only the three named sections from this copy-style rule.
+    // before excluding only the named sections from this copy-style rule.
     if (file === 'extension/setup.html') {
       for (const name of approvedSectionNames()) {
         const sections = doc.querySelectorAll(`[data-approved-copy="${name}"]`);
