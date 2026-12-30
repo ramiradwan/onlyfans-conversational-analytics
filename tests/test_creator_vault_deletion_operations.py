@@ -227,32 +227,34 @@ def test_delete_all_reports_incomplete_and_retries_after_restart(
 ) -> None:
     seed_message()
     csrf = csrf_token(policy())
-    original_projection = transport_manager.project_committed_state
+    failed_accounts = []
 
-    async def fail_projection(account_id: str):
-        del account_id
+    def fail_projection(account_id: str):
+        failed_accounts.append(account_id)
         raise RuntimeError("injected projection failure")
 
-    with TestClient(app) as client:
+    with monkeypatch.context() as failure, TestClient(app) as client:
         assert client.post(
             "/api/v1/settings/creator-vault/commands",
             headers={"X-CSRF-Token": csrf},
             json={"action": "enable_finite", "finite_horizon_days": 365},
         ).status_code == 200
-        monkeypatch.setattr(transport_manager, "project_committed_state", fail_projection)
+        # Drain the policy change, then fail the worker shared by requests and background retries.
+        client.portal.call(transport_manager.project_committed_state, DEV_ACCOUNT_ID)
+        failure.setattr(transport_manager.projection, "catch_up", fail_projection)
         deletion = client.post(
             "/api/v1/settings/creator-vault/commands",
             headers={"X-CSRF-Token": csrf},
             json={"action": "delete_all"},
         )
         assert deletion.status_code == 200
+        assert DEV_ACCOUNT_ID in failed_accounts
         operation = deletion.json()["deletion_operation"]
         assert operation["status"] == "incomplete"
         assert deletion.json()["status"]["deletion_operation"] == operation
         assert message_exists() is False
         operation_id = operation["operation_id"]
 
-    monkeypatch.setattr(transport_manager, "project_committed_state", original_projection)
     with TestClient(app) as client:
         retry = client.post(
             f"/api/v1/settings/creator-vault/deletions/{operation_id}/retry",
