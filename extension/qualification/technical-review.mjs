@@ -32,7 +32,7 @@ const permissionDetails = {
   },
   storage: {
     owners: ['runtime/consent-controller.mts', 'runtime/preview-metrics.mts', 'runtime/onboarding-workspace-store.mts'],
-    reason: 'Saves setup choices and Preview counts in this browser profile.',
+    reason: 'Saves setup choices in this browser profile and removes old copies of Preview counts after encryption.',
   },
   unlimitedStorage: {
     owners: ['transport/read-only-indexeddb-ingestion-storage.mts'],
@@ -110,7 +110,7 @@ export async function writeTechnicalReview({ path, filename, digest: expected, e
       ...Object.values(config.support_channels ?? {}).map(url => ({ destination: url, purpose: 'User-opened support link' })),
     ],
     persistence: [
-      { owner: 'runtime/preview-metrics.mts', data: 'Local seven-day activity tokens and direction counts', removal: 'Expiry, clear Preview or delete extension data' },
+      { owner: 'runtime/preview-storage.mts', data: 'Seven-day activity records and their matching key, encrypted together', removal: 'Expiry, clear Preview or delete extension data' },
       { owner: 'runtime/onboarding-workspace-store.mts', data: 'Scoped setup draft and workspace', removal: 'Workspace reset or deletion' },
       { owner: 'runtime/activation-evidence.mts', data: 'Local activation evidence', removal: 'Delete extension data' },
       {

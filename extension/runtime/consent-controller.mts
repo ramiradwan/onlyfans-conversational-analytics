@@ -729,10 +729,15 @@ export class ConsentController {
       return true;
     }
     if (message.type === UI_CLEAR_PREVIEW_MESSAGE_TYPE && Object.keys(message).length === 1) {
-      void this.runLegalOperation(async ({ status }) => {
+      // A damaged snapshot can block initialization. Clear under the same
+      // control queue before asking initialization to read the counts again.
+      const generation = this.controlGeneration;
+      void this.controlQueue.run(async () => {
+        if (this.deletionPending) throw new Error('delete_incomplete');
+        await this.#loadStateLocked();
+        this.#assertGeneration(generation);
         await this.previewMetrics.clear();
-        return status();
-      }).then(
+      }).then(() => this.runLegalOperation(({ status }) => status())).then(
         (status) => sendResponse({ ok: true, status }),
         () => sendResponse({ ok: false, code: 'clear_failed' }),
       );

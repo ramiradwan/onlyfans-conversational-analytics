@@ -824,6 +824,10 @@ test('options keeps its unavailable heading without offering a retry action', as
   await renderSurfaceState(page, { ...SURFACE_STATES.connection, surface: 'options', runtimeUnavailable: true });
   await expect(page.locator('#runtime-unavailable')).toBeVisible();
   await expect(page.locator('#runtime-title')).toHaveText('Extension status is unavailable');
+  for (const id of ['clear-preview', 'delete-local-data']) {
+    await expect(page.locator('#' + id)).toBeVisible();
+    await expect(page.locator('#' + id)).toBeEnabled();
+  }
   await expect(page.locator('#runtime-unavailable button, #runtime-unavailable p')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Try again', exact: true })).toHaveCount(0);
 });

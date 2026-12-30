@@ -1,6 +1,6 @@
 import { DELETE_INTENT_KEY } from './deletion-state.mts';
 
-function deleteDatabase(indexedDb: IDBFactory, databaseName: string) {
+export function deleteDatabase(indexedDb: IDBFactory, databaseName: string) {
   return new Promise<void>((resolve, reject) => {
     const request = indexedDb.deleteDatabase(databaseName);
     request.onsuccess = () => resolve();

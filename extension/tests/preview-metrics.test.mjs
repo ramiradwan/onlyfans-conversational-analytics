@@ -3,6 +3,8 @@ import test from 'node:test';
 import { PREVIEW_METRICS_STORAGE_KEY, LEGACY_PREVIEW_METRICS_STORAGE_KEY,
   PreviewMetricsStore, PREVIEW_MAX_ENTRIES } from '../runtime/preview-metrics.mts';
 
+import { FakeIndexedDb } from './fake-indexeddb.mjs';
+
 const NOW = '2030-01-08T12:00:00.000Z';
 function observation(id = 'message-synthetic', overrides = {}) {
   return { kind: 'message', creator_id: 'creator-synthetic', chat_id: 'chat-synthetic',
@@ -12,13 +14,14 @@ function storageArea() {
   const values = {};
   return { values, async get(keys) { return structuredClone(Object.fromEntries(keys
     .filter((key) => Object.hasOwn(values, key)).map((key) => [key, values[key]]))); },
-  async set(update) { Object.assign(values, structuredClone(update)); },
   async remove(keys) { for (const key of keys) delete values[key]; } };
 }
 function harness() {
   const storage = storageArea(); let clock = new Date(NOW);
-  return { storage, setNow: (value) => { clock = new Date(value); },
-    reopen: () => new PreviewMetricsStore({ storage, now: () => clock }) };
+  const indexedDb = new FakeIndexedDb();
+  const row = () => indexedDb.databaseStates.get('ofca-preview')?.stores.get('activity').records.get('current');
+  return { storage, indexedDb, row, setNow: (value) => { clock = new Date(value); },
+    reopen: () => new PreviewMetricsStore({ storage, indexedDb, now: () => clock }) };
 }
 
 test('reload, pagination overlap, multiple tabs and store restart count each source entity once', async () => {
@@ -43,16 +46,16 @@ test('activity date, not read date, defines the seven UTC day window', async () 
   assert.equal((await store.summary()).message_observations, 1);
   h.setNow('2030-01-09T00:00:00Z');
   assert.equal((await store.prune()).message_observations, 0);
-  assert.equal(h.storage.values[PREVIEW_METRICS_STORAGE_KEY], undefined);
+  assert.equal(await store.encrypted.read(), undefined);
 });
 
 test('persisted state and summary contain no raw IDs, message text, URLs or exact timestamps', async () => {
   const h = harness(); const store = h.reopen(); await store.record(observation());
-  const saved = JSON.stringify(h.storage.values);
+  const saved = JSON.stringify(await store.encrypted.read());
   for (const value of ['creator-synthetic', 'chat-synthetic', 'message-synthetic', NOW, '11:00:00', 'http']) {
     assert.equal(saved.includes(value), false, value);
   }
-  const state = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  const state = await store.encrypted.read();
   assert.match(state.key, /^[a-f0-9]{64}$/);
   const summary = JSON.stringify(await store.summary());
   assert.equal(summary.includes(state.key), false);
@@ -77,11 +80,12 @@ test('creator, chat and record kind namespace deduplication; direction correctio
 test('clear removes counts and tokens and rotates the secret on the next observation', async () => {
   const h = harness(); const store = h.reopen(); await store.record(observation());
   await store.record(observation('other', { creator_id: 'second' }));
-  assert.equal(Object.keys(h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts).length, 2);
-  const key = h.storage.values[PREVIEW_METRICS_STORAGE_KEY].key;
+  assert.equal(Object.keys((await store.encrypted.read()).accounts).length, 2);
+  const key = (await store.encrypted.read()).key;
   await store.clear(); assert.deepEqual(h.storage.values, {});
+  assert.equal(h.row(), undefined);
   await store.record(observation());
-  assert.notEqual(h.storage.values[PREVIEW_METRICS_STORAGE_KEY].key, key);
+  assert.notEqual((await store.encrypted.read()).key, key);
   assert.equal((await store.summary()).message_observations, 1);
 });
 
@@ -89,25 +93,28 @@ test('legacy additive counts are discarded rather than relabeled as unique count
   const h = harness(); h.storage.values[LEGACY_PREVIEW_METRICS_STORAGE_KEY] = { days: [{ message_observations: 200 }] };
   assert.equal((await h.reopen().prune()).message_observations, 0);
   assert.deepEqual(h.storage.values, {});
+  assert.equal(h.row(), undefined);
 });
 
 test('failed commits and cancelled admission do not poison retry deduplication', async () => {
-  const h = harness(); const store = h.reopen(); const set = h.storage.set;
-  h.storage.set = async () => { throw new Error('storage unavailable'); };
+  const h = harness(); const store = h.reopen(); const set = store.encrypted.write;
+  store.encrypted.write = async () => { throw new Error('storage unavailable'); };
   await assert.rejects(store.record(observation()), /storage unavailable/);
-  h.storage.set = set;
+  store.encrypted.write = set;
   await assert.rejects(store.record(observation(), { assertCurrent() { throw new Error('stale'); } }), /stale/);
   await store.record(observation()); await store.record(observation());
   assert.equal((await store.summary()).message_observations, 1);
 });
 
 async function fillPreview(h, day = '2030-01-07') {
-  await h.reopen().record(observation('message-synthetic', { activity_at: day + 'T11:00:00Z' }));
-  const state = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  const store = h.reopen();
+  await store.record(observation('message-synthetic', { activity_at: day + 'T11:00:00Z' }));
+  const state = await store.encrypted.read();
   const account = state.accounts[state.active_account];
   for (let index = 0; index < PREVIEW_MAX_ENTRIES - 2; index += 1) {
     account.entries[index.toString(16).padStart(64, '0')] = { day, direction: 'inbound' };
   }
+  await store.encrypted.write(state);
   return state.active_account;
 }
 
@@ -116,7 +123,7 @@ test('bounded storage never evicts tokens and silently recounts; saturation is d
   const first = await fillPreview(h);
   await store.record(observation('new-after-limit'));
   assert.equal((await store.summary()).limited, true);
-  assert.equal(Object.keys(h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts[first].entries).length, PREVIEW_MAX_ENTRIES);
+  assert.equal(Object.keys((await store.encrypted.read()).accounts[first].entries).length, PREVIEW_MAX_ENTRIES);
 });
 
 test('a second account keeps its warning when the shared limit leaves it with no entries', async () => {
@@ -129,12 +136,12 @@ test('a second account keeps its warning when the shared limit leaves it with no
   assert.equal(result.message_observations, 0);
   assert.equal(result.limited, true);
   assert.deepEqual(await h.reopen().summary(), result);
-  const before = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  const before = h.row();
   assert.deepEqual(await store.prune(), result);
   await store.record(second);
   await store.record(older);
-  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
-  assert.ok(saved === before, 'a clean prune or repeated or older omission should not write');
+  const saved = await store.encrypted.read();
+  assert.ok(h.row() === before, 'a clean prune or repeated or older omission should not write');
   assert.equal(Object.keys(saved.accounts[first].entries).length, PREVIEW_MAX_ENTRIES);
   assert.equal(saved.accounts[first].limited, false);
   assert.deepEqual(saved.accounts[saved.active_account], { entries: {}, limited: true, limited_day: '2030-01-08' });
@@ -144,6 +151,7 @@ test('a second account keeps its warning when the shared limit leaves it with no
   h.setNow('2030-01-15T00:00:00Z');
   assert.equal((await store.prune()).limited, false);
   assert.deepEqual(h.storage.values, {});
+  assert.equal(h.row(), undefined);
 });
 
 test('switches in a full batch preserve warnings until the missed activity expires', async () => {
@@ -162,7 +170,7 @@ test('switches in a full batch preserve warnings until the missed activity expir
   const pruned = await store.prune();
   assert.equal(pruned.limited, false);
   assert.equal(pruned.message_observations, 1);
-  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  const saved = await store.encrypted.read();
   assert.equal(Object.keys(saved.accounts).length, 1);
   assert.equal(Object.hasOwn(saved.accounts[saved.active_account], 'limited_day'), false);
 });
@@ -170,44 +178,50 @@ test('switches in a full batch preserve warnings until the missed activity expir
 test('empty warnings are bounded without losing the active account or evicting live tokens', async () => {
   const h = harness(), store = h.reopen();
   const first = await fillPreview(h);
-  const accounts = h.storage.values[PREVIEW_METRICS_STORAGE_KEY].accounts;
+  const state = await store.encrypted.read();
+  const accounts = state.accounts;
   for (let index = 0; index < 128; index++) {
     accounts[index.toString(16).padStart(64, '0')] = { entries: {}, limited: true, limited_day: '2030-01-07' };
   }
   const oldest = '1'.padStart(64, '0');
   accounts[oldest].limited_day = '2030-01-03';
+  await store.encrypted.write(state);
   await store.record(observation('old', { creator_id: 'second', activity_at: '2030-01-02T11:00:00Z' }));
   assert.equal((await h.reopen().summary()).limited, true);
-  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  const saved = await store.encrypted.read();
   assert.equal(Object.keys(saved.accounts).length, 129);
   assert.equal(saved.accounts[oldest], undefined);
   assert.equal(Object.keys(saved.accounts[first].entries).length, PREVIEW_MAX_ENTRIES);
   assert.equal(saved.accounts[saved.active_account].limited_day, '2030-01-02');
   await store.clear();
   assert.deepEqual(h.storage.values, {});
+  assert.equal(h.row(), undefined);
 });
 
 test('undated warnings stay with their existing live entries without inventing a day', async () => {
   const h = harness(), store = h.reopen();
   await store.record(observation());
-  const saved = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  const saved = await store.encrypted.read();
   saved.accounts[saved.active_account].limited = true;
+  await store.encrypted.write(saved);
+  const before = h.row();
   assert.equal((await h.reopen().prune()).limited, true);
-  assert.equal(h.storage.values[PREVIEW_METRICS_STORAGE_KEY], saved);
+  assert.equal(h.row(), before);
   h.setNow('2030-01-14T00:00:00Z');
   assert.equal((await store.prune()).limited, false);
   assert.deepEqual(h.storage.values, {});
+  assert.equal(h.row(), undefined);
 });
 
 test('a burst commits once before acknowledgement and a repeat or clean prune does not write', async () => {
-  const h = harness(), store = h.reopen(), original = h.storage.set;
+  const h = harness(), store = h.reopen(), original = store.encrypted.write.bind(store.encrypted);
   const started = Promise.withResolvers(), release = Promise.withResolvers();
   let writes = 0, acknowledged = false;
-  h.storage.set = async update => {
+  store.encrypted.write = async (...args) => {
     writes++;
     started.resolve();
     await release.promise;
-    await original(update);
+    return original(...args);
   };
   const observations = [observation(), observation('second'), observation('third', { creator_id: 'other' })];
   const pending = Promise.all(observations.map(value => store.record(value))).then(results => {
@@ -238,6 +252,7 @@ for (const retained of [PREVIEW_METRICS_STORAGE_KEY, LEGACY_PREVIEW_METRICS_STOR
     const h = harness(), store = h.reopen();
     await store.record(observation());
     await store.record(observation('other', { creator_id: 'second' }));
+    h.storage.values[PREVIEW_METRICS_STORAGE_KEY] = await store.encrypted.read();
     h.storage.values[LEGACY_PREVIEW_METRICS_STORAGE_KEY] = { obsolete: true };
     const remove = h.storage.remove;
     h.storage.remove = keys => remove(keys.filter(key => key !== retained));
@@ -246,15 +261,17 @@ for (const retained of [PREVIEW_METRICS_STORAGE_KEY, LEGACY_PREVIEW_METRICS_STOR
     h.storage.remove = remove;
     await store.clear();
     assert.deepEqual(h.storage.values, {});
+    assert.equal(h.row(), undefined);
   });
 }
 
 test('batch failures reject every acknowledgement and a clear separates queued batches', async () => {
-  const h = harness(), store = h.reopen(), original = h.storage.set;
-  h.storage.set = async () => { throw Error('offline'); };
+  const h = harness(), store = h.reopen(), original = store.encrypted.write;
+  store.encrypted.write = async () => { throw Error('offline'); };
   await Promise.all(['one', 'two'].map(id => assert.rejects(store.record(observation(id)), /offline/)));
   assert.deepEqual(h.storage.values, {});
-  h.storage.set = original;
+  assert.equal(h.row(), undefined);
+  store.encrypted.write = original;
   const before = store.record(observation('one'));
   const clear = store.clear();
   const after = store.record(observation('two'));
@@ -269,7 +286,93 @@ test('a repeated observation still persists expiry cleanup and direction correct
   await store.record(observation('new'));
   h.setNow('2030-01-09T00:00:00Z');
   await store.record(observation('new', { direction: 'unknown' }));
-  const state = h.storage.values[PREVIEW_METRICS_STORAGE_KEY];
+  const state = await store.encrypted.read();
   assert.equal(Object.keys(state.accounts[state.active_account].entries).length, 2);
   assert.equal((await h.reopen().summary()).inbound_observations, 1);
+});
+
+test('only an encrypted snapshot and a non-exportable key persist across restarts', async () => {
+  const h = harness(), store = h.reopen();
+  await store.record(observation());
+  const first = h.row();
+  assert.deepEqual(Object.keys(first).sort(), ['ciphertext', 'iv', 'key']);
+  assert.deepEqual(first.key.algorithm, { name: 'AES-GCM', length: 256 });
+  assert.equal(first.key.extractable, false);
+  await assert.rejects(crypto.subtle.exportKey('raw', first.key));
+  assert.equal(first.iv.byteLength, 12);
+  const state = await store.encrypted.read();
+  const raw = Buffer.from(first.ciphertext);
+  for (const value of [state.key, state.active_account, ...Object.keys(state.accounts[state.active_account].entries),
+    '2030-01-07', 'inbound']) assert.equal(raw.includes(value), false);
+  assert.deepEqual(h.storage.values, {});
+  await h.reopen().record(observation('second'));
+  assert.notDeepEqual(h.row().iv, first.iv);
+  assert.equal((await store.encrypted.read()).key, state.key);
+});
+
+test('upgrade commits before removing plaintext and resumes cleanup without restoring stale counts', async () => {
+  const h = harness(), store = h.reopen();
+  await store.record(observation());
+  const previous = await store.encrypted.read();
+  await store.clear();
+  h.storage.values[PREVIEW_METRICS_STORAGE_KEY] = previous;
+  store.encrypted.write = async () => { throw Error('interrupted'); };
+  await assert.rejects(store.prune(), /interrupted/);
+  assert.equal(h.row(), undefined);
+  assert.deepEqual(h.storage.values[PREVIEW_METRICS_STORAGE_KEY], previous);
+  const remove = h.storage.remove;
+  h.storage.remove = async () => {};
+  await assert.rejects(h.reopen().prune(), /preview_clear_failed/);
+  assert.deepEqual(await store.encrypted.read(), previous);
+  h.storage.remove = remove;
+  previous.accounts = {};
+  const restarted = h.reopen();
+  assert.equal((await restarted.record(observation())).message_observations, 1);
+  assert.equal((await restarted.encrypted.read()).key, previous.key);
+  assert.deepEqual(h.storage.values, {});
+});
+
+test('unreadable ciphertext cannot fall back to plaintext or overwrite counts and can still be deleted', async () => {
+  const h = harness(), store = h.reopen();
+  await store.record(observation());
+  h.storage.values[PREVIEW_METRICS_STORAGE_KEY] = await store.encrypted.read();
+  const row = h.row();
+  new Uint8Array(row.ciphertext)[0] ^= 1;
+  await assert.rejects(h.reopen().record(observation('new')), { name: 'OperationError' });
+  assert.equal(h.row(), row);
+  await store.clear();
+  assert.deepEqual(h.storage.values, {});
+  assert.deepEqual(await h.indexedDb.databases(), []);
+});
+
+test('withdrawal during encryption excludes only the revoked observation', async () => {
+  const h = harness(), store = h.reopen();
+  let checks = 0;
+  const stale = store.record(observation(), { assertCurrent() { if (++checks === 3) throw Error('revoked'); } });
+  await Promise.all([assert.rejects(stale, /revoked/), store.record(observation('second'))]);
+  assert.equal((await h.reopen().summary()).message_observations, 1);
+});
+
+test('expiry removes both keys even if a stale observation arrives before the alarm', async () => {
+  const h = harness(), store = h.reopen();
+  await store.record(observation());
+  const old = await store.encrypted.read();
+  h.setNow('2030-01-14T00:00:00Z');
+  await store.record(observation());
+  assert.deepEqual(await h.indexedDb.databases(), []);
+  await store.record(observation('current', { activity_at: '2030-01-14T00:00:00Z' }));
+  assert.notEqual((await store.encrypted.read()).key, old.key);
+});
+
+test('expiry removes the active account code even while a different account still has entries', async () => {
+  const h = harness(), store = h.reopen();
+  await store.record(observation('new', { creator_id: 'other', activity_at: NOW }));
+  await store.record(observation());
+  const previous = await store.encrypted.read();
+  h.setNow('2030-01-14T00:00:00Z');
+  assert.equal((await store.prune()).message_observations, 0);
+  const state = await store.encrypted.read();
+  assert.equal(state.active_account, null);
+  assert.equal(state.accounts[previous.active_account], undefined);
+  assert.equal(Object.keys(state.accounts).length, 1);
 });

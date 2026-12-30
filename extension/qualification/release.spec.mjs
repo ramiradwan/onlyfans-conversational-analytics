@@ -148,6 +148,33 @@ async function expectOnlyBridgeAccess(page) {
   expect(permissions).not.toContain('webRequest');
 }
 
+async function expectPreviewStorage(page, present) {
+  const stored = await page.evaluate(async () => {
+    const old = await chrome.storage.local.get(['ofca_preview_metrics_v1', 'ofca_preview_metrics_v2']);
+    const exists = (await indexedDB.databases()).some(db => db.name === 'ofca-preview');
+    if (!exists) return { legacy: Object.keys(old).length, encrypted: false };
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('ofca-preview');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      const row = await new Promise((resolve, reject) => {
+        const get = db.transaction('activity').objectStore('activity').get('current');
+        get.onsuccess = () => resolve(get.result);
+        get.onerror = () => reject(get.error);
+      });
+      return { legacy: Object.keys(old).length, encrypted: true, fields: Object.keys(row).sort(),
+        algorithm: row.key.algorithm.name, extractable: row.key.extractable, bytes: row.ciphertext.byteLength };
+    } finally { db.close(); }
+  });
+  expect(stored).toEqual(present
+    ? { legacy: 0, encrypted: true, fields: ['ciphertext', 'iv', 'key'], algorithm: 'AES-GCM',
+      extractable: false, bytes: expect.any(Number) }
+    : { legacy: 0, encrypted: false });
+  if (present) expect(stored.bytes).toBeGreaterThan(16);
+}
+
 async function previewStatus(page) {
   return page.evaluate(async () => {
     const { status } = await chrome.runtime.sendMessage({ type: 'ofca.ui.status' });
@@ -275,6 +302,7 @@ test('extracted release starts disabled, records UI choices and deletes without 
     await reconstructWorker(context, setup, worker);
     await expect(setup.locator('#messages-count')).toHaveText('3');
     expect(await previewStatus(setup)).toEqual({ mode: 'preview', phase: 'preview', authorization, messages: 3, chats: 1 });
+    await expectPreviewStorage(setup, true);
     scenarios.push('worker_restart_preserves_preview');
     await options.reload();
     await expect(options.locator('#site-access')).toHaveText('Allowed');
@@ -286,6 +314,7 @@ test('extracted release starts disabled, records UI choices and deletes without 
     expect(await previewStatus(options)).toEqual({ mode: 'off', phase: 'off', authorization: null, messages: 0, chats: 0 });
     expect(platform.mutationAttempts).toEqual([]);
     expect(platform.unexpectedRequests).toEqual([]);
+    await expectPreviewStorage(options, false);
     scenarios.push('delete_preview');
     const report = {
       label, artifact_sha256: process.env.OFCA_ARTIFACT_SHA256,

@@ -352,7 +352,9 @@ test('standalone preview survives pause, deletion, and restart without a local s
         await chrome.storage.session.set({ standalone_e2e_session: true });
       });
       const beforeDelete = await extensionSnapshot(worker);
+      expect(beforeDelete.local).not.toHaveProperty('ofca_preview_metrics_v2');
       expect(beforeDelete.databaseNames).toEqual([
+        'ofca-preview',
         'ofca_legal_evidence_v1',
         'standalone-e2e-a',
         'standalone-e2e-b',

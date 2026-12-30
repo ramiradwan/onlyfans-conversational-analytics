@@ -1,5 +1,6 @@
 import { type PreviewObservation, isPreviewObservation } from '../capture/envelopes.mts';
 import { isRecord, oneOf } from '../contracts/values.mts';
+import { PreviewStorage } from './preview-storage.mts';
 import { SerialExecutor } from './operation-scope.mts';
 
 export const PREVIEW_METRICS_STORAGE_KEY = 'ofca_preview_metrics_v2';
@@ -17,7 +18,7 @@ const DIRECTIONS = ['chat', 'inbound', 'outbound', 'unknown'] as const;
 type Entry = { day: string; direction: typeof DIRECTIONS[number] };
 type Account = { entries: Record<string, Entry>; limited: boolean; limited_day?: string };
 type Metrics = { schema: typeof SCHEMA; key: string; active_account: string | null; accounts: Record<string, Account> };
-type Storage = Pick<chrome.storage.StorageArea, 'get' | 'set' | 'remove'> & Partial<Pick<chrome.storage.StorageArea, 'setAccessLevel'>>;
+type Storage = Pick<chrome.storage.StorageArea, 'get' | 'remove'> & Partial<Pick<chrome.storage.StorageArea, 'setAccessLevel'>>;
 const hex = (bytes: Uint8Array) => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 const unhex = (value: string) => Uint8Array.from(value.match(/../g) ?? [], (byte) => Number.parseInt(byte, 16));
 const dayNumber = (day: string) => Date.parse(`${day}T00:00:00Z`) / DAY_MS;
@@ -83,6 +84,10 @@ function parse(value: unknown, now: Date) {
     else if (count > before) metrics.accounts[id] = { entries, limited };
     else dirty = true;
   }
+  if (active && !metrics.accounts[active]) {
+    metrics.active_account = null;
+    dirty = true;
+  }
   const bounded = boundEmptyWarnings(metrics);
   return { metrics: bounded, dirty: dirty || bounded !== metrics, count };
 }
@@ -144,8 +149,9 @@ async function prepare(key: CryptoKey, observation: PreviewObservation, now: Dat
 }
 
 function apply(metrics: Metrics, change: Change, state: { dirty: boolean; count: number }) {
-  if (metrics.active_account !== change.account) {
-    metrics.active_account = change.account;
+  const active = change.entries.length || metrics.accounts[change.account] ? change.account : null;
+  if (metrics.active_account !== active) {
+    metrics.active_account = active;
     state.dirty = true;
   }
   if (!change.entries.length) return;
@@ -180,21 +186,41 @@ const KEYS = [PREVIEW_METRICS_STORAGE_KEY, LEGACY_PREVIEW_METRICS_STORAGE_KEY];
 
 export class PreviewMetricsStore {
   readonly storage;
+  readonly encrypted;
   readonly now;
   #queue = new SerialExecutor();
   #pending: Request[] | null = null;
 
-  constructor({ storage, now = () => new Date() }: { storage: Storage; now?: () => Date }) {
-    if (!storage?.get || !storage?.set || !storage?.remove) throw new Error('Preview metrics require a Chrome storage area');
+  constructor({ storage, indexedDb = globalThis.indexedDB, now = () => new Date() }: {
+    storage: Storage; indexedDb?: IDBFactory; now?: () => Date;
+  }) {
     this.storage = storage;
+    this.encrypted = new PreviewStorage(indexedDb);
     this.now = now;
+  }
+
+  async #removeLegacy() {
+    await this.storage.remove(KEYS);
+    const saved = await this.storage.get(KEYS);
+    if (KEYS.some(key => Object.hasOwn(saved, key))) throw new Error('preview_clear_failed');
   }
 
   async #load() {
     await this.storage.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
     const saved = await this.storage.get(KEYS);
+    const encrypted = await this.encrypted.read();
     const now = this.now();
-    return { ...parse(saved[PREVIEW_METRICS_STORAGE_KEY], now), now, saved };
+    const state = parse(encrypted === undefined ? saved[PREVIEW_METRICS_STORAGE_KEY] : encrypted, now);
+    if (encrypted !== undefined && !state.metrics) throw new Error('Invalid Preview snapshot');
+    const metrics = state.metrics && Object.keys(state.metrics.accounts).length ? state.metrics : null;
+    // Commit before removing the old copy. After interruption the encrypted
+    // snapshot wins, even when all of its entries have since expired.
+    if (KEYS.some(key => Object.hasOwn(saved, key))) {
+      if (encrypted === undefined && metrics) await this.encrypted.write(metrics);
+      await this.#removeLegacy();
+    }
+    if (encrypted !== undefined && !metrics) await this.encrypted.clear();
+    return { ...state, metrics, now, dirty: encrypted !== undefined && state.dirty };
   }
 
   record(observation: unknown, { assertCurrent = () => {} }: { assertCurrent?: () => void } = {}): Promise<PreviewSummary> {
@@ -222,7 +248,6 @@ export class PreviewMetricsStore {
     const changes = await Promise.all(batch.filter(current).map(async request => {
       return { request, change: await prepare(key, request.observation, state.now) };
     }));
-    // No await between the final admission checks and the one durable commit.
     const accepted = changes.filter(({ request }) => current(request));
     function current(request: Request) {
       try { request.assertCurrent(); return true; }
@@ -230,7 +255,18 @@ export class PreviewMetricsStore {
     }
     if (!accepted.length) return;
     for (const { change } of accepted) apply(metrics, change, state);
-    if (state.dirty) await this.storage.set({ [PREVIEW_METRICS_STORAGE_KEY]: boundEmptyWarnings(metrics) });
+    if (state.dirty && Object.keys(metrics.accounts).length) {
+      let remaining: Request[] = [];
+      const written = await this.encrypted.write(boundEmptyWarnings(metrics), () => {
+        remaining = accepted.map(item => item.request).filter(current);
+        return remaining.length === accepted.length;
+      });
+      // Rebuild from committed data without any observations withdrawn while encrypting.
+      if (!written) {
+        if (remaining.length) await this.#commit(remaining);
+        return;
+      }
+    }
     const summaries = new Map<string, PreviewSummary>();
     for (const { request, change } of accepted) {
       const result = summaries.get(change.account) ?? summarize(metrics.accounts[change.account]);
@@ -249,20 +285,15 @@ export class PreviewMetricsStore {
   summary() { return this.#barrier(async () => activeSummary((await this.#load()).metrics)); }
   clear() {
     return this.#barrier(async () => {
-      await this.storage.remove(KEYS);
-      // Check both generations before later observations can create fresh counts.
-      const saved = await this.storage.get(KEYS);
-      if (KEYS.some(key => Object.hasOwn(saved, key))) throw new Error('preview_clear_failed');
+      await this.#removeLegacy();
+      await this.encrypted.clear();
     });
   }
 
   prune() {
     return this.#barrier(async () => {
-      const { saved, metrics, dirty } = await this.#load();
-      const keep = metrics && Object.keys(metrics.accounts).length > 0;
-      const obsolete = KEYS.filter(key => Object.hasOwn(saved, key) && (key === LEGACY_PREVIEW_METRICS_STORAGE_KEY || !keep));
-      if (obsolete.length) await this.storage.remove(obsolete);
-      if (keep && dirty) await this.storage.set({ [PREVIEW_METRICS_STORAGE_KEY]: metrics });
+      const { metrics, dirty } = await this.#load();
+      if (metrics && dirty) await this.encrypted.write(metrics);
       return activeSummary(metrics);
     });
   }
