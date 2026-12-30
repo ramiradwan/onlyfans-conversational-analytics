@@ -190,7 +190,7 @@ function harness({ local = {}, indexedDb = evidenceDatabase(), bindingRef = { cu
   };
   const evidenceStore = new ActivationEvidenceStore({ indexedDb, softwareVersion: '2.0.1', now });
   const authorization = new LegalConsentAuthorization({ evidenceStore, bindings: () => bindingRef.current });
-  const preview = new PreviewMetricsStore({ storage: chromeApi.storage.local, now });
+  const preview = new PreviewMetricsStore({ storage: chromeApi.storage.local, indexedDb, now });
   const runtime = new AgentRuntime({
     registerWakeListeners: () => () => {},
     initialize: async () => ({ transport: {
@@ -628,12 +628,14 @@ test('deletion waits for an admitted legal write and prevents its late flow save
 });
 
 test('deletion drains a Preview storage write already in progress before clearing storage', { timeout: 2000 }, async () => {
-  const h = harness(); await h.activate();
+  const h = harness({ indexedDb: new FakeIndexedDb() }); await h.activate();
   const entered = deferred(); const release = deferred();
-  const original = h.chromeApi.storage.local.set;
-  h.chromeApi.storage.local.set = async (update) => {
-    if (Object.hasOwn(update, PREVIEW_METRICS_STORAGE_KEY)) { entered.resolve(); await release.promise; }
-    await original(update);
+  const write = h.preview.encrypted.write.bind(h.preview.encrypted);
+  h.preview.encrypted.write = async (...args) => {
+    const committed = await write(...args);
+    entered.resolve();
+    await release.promise;
+    return committed;
   };
   const recording = h.consent.captureScope.run(({ assertCurrent }) => h.preview.record({
     kind: 'message', direction: 'inbound', observed_at: now().toISOString(),
@@ -645,6 +647,7 @@ test('deletion drains a Preview storage write already in progress before clearin
   release.resolve();
   await rejected; await deleting;
   assert.deepEqual(h.local, {});
+  assert.deepEqual(await h.indexedDb.databases(), []);
 });
 
 test('failed permission removal preserves intent and blocks activation until restart recovery succeeds', { timeout: 2000 }, async () => {
@@ -1197,4 +1200,22 @@ test('authorization snapshots reconcile missing evidence before projecting conse
   assert.equal('preview' in snapshot.consent, false);
   assert.deepEqual(await h.consent.authorizationStatus(), snapshot.consent);
   assert.equal(previewReads, 1, 'desktop status and evidence recovery skip Preview');
+});
+
+test('Settings can clear unreadable counts after restart without deleting consent', async () => {
+  const h = harness({ indexedDb: new FakeIndexedDb() });
+  await h.activate();
+  await h.preview.record({
+    kind: 'message', direction: 'inbound', observed_at: now().toISOString(),
+    activity_at: now().toISOString(), creator_id: 'creator-synthetic', record_id: 'message-synthetic', chat_id: 'chat-synthetic',
+  });
+  const row = h.indexedDb.databaseStates.get('ofca-preview').stores.get('activity').records.get('current');
+  new Uint8Array(row.ciphertext)[0] ^= 1;
+  const restarted = harness({ local: h.local, indexedDb: h.indexedDb });
+  await assert.rejects(restarted.consent.initialize(), { name: 'OperationError' });
+  const cleared = await settingsRequest(restarted, { type: 'ofca.ui.clear-preview' });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.status.consent.mode, 'preview');
+  assert.equal(cleared.status.preview.message_observations, 0);
+  assert.equal(await restarted.preview.encrypted.read(), undefined);
 });

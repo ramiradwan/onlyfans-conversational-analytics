@@ -85,8 +85,12 @@ function render(model: SurfaceModel) {
     show('loading', false);
     historyStatusRegion.setAttribute('aria-busy', 'true');
   } else historyStatusRegion.removeAttribute('aria-busy');
-  for (const id of ['capture', 'connection', 'data']) show(id, status !== null || id === 'connection' && historyHandoff && !failed);
-  for (const id of mutations) page.lock(id, !status);
+  show('capture', status !== null);
+  show('connection', status !== null || historyHandoff && !failed);
+  // Clearing doesn't need readable counts. Keep it available after a failed load.
+  const canClear = status !== null || (failed && !historyHandoff && !model.deletionIncomplete && model.connectionRecovery !== 'retrying');
+  show('data', canClear);
+  for (const id of mutations) page.lock(id, id === 'clear-preview' || id === 'delete-local-data' ? !canClear : !status);
   show('open-code-comparison', canOpenCodeComparison(model));
   renderLegalLinks(legal);
   const historyChosen = status !== null && Boolean(status.history_choice_revision) && model.pairing.state === 'paired';

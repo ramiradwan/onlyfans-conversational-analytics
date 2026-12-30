@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-09-19
 - Amended: 2026-12-27 (keep the incomplete count warning across account changes).
+- Amended: 2026-12-30 (encrypt the activity records and matching key together).
 
 ## Context
 
@@ -13,7 +14,7 @@ inflated chat counts. Grouping by the read date also counted old activity as rec
 ## Decision
 
 Preview keeps a locally generated 256-bit HMAC key and keyed SHA-256 tokens in
-trusted-context extension local storage. The token input is an unambiguous tuple
+an encrypted snapshot in extension IndexedDB. The token input is an unambiguous tuple
 of record kind, creator identity, conversation identity and, for messages, message
 identity. Account tokens partition the counts. The popup reports the most recently
 observed account, never a sum of different accounts.
@@ -24,6 +25,18 @@ Preview. Raw identifiers, source URLs and exact timestamps are not written to th
 Preview store or its diagnostics. The key and token records commit together through
 the existing serialized capture scope. Worker and browser restarts retain the same
 deduplication state. The key stays in the extension; it is not exposed to page code.
+
+Each changed batch writes one AES-256-GCM snapshot with a fresh nonce and a
+new non-extractable Web Crypto key. IndexedDB commits the key and ciphertext
+in one row. The ciphertext includes the HMAC key, account codes, activity
+tokens, dates, directions and warnings. Extension code with access to this
+profile can use the key. This does not protect against control of the profile.
+
+On upgrade, the worker commits live data before removing the previous local
+storage entries. An interrupted migration resumes from the encrypted copy.
+The worker checks admission again after encryption. Clear and final expiry
+remove the database, including the key. A warning can outlive the last entry
+until the missed activity expires.
 
 The window is today and the preceding six UTC calendar days. Messages use their
 source sent time. Active chats use observed message activity or the chat's latest
