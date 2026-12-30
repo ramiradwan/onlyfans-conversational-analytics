@@ -82,8 +82,12 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     });
   }
 
+  function currentCapture(ownership: Ownership) {
+    return active && forwarding && ownership.forwarding && ownership.captureGeneration === captureGeneration;
+  }
+
   function canReadMessages(ownership: Ownership) {
-    if (!active || !forwarding || !ownership.forwarding || ownership.captureGeneration !== captureGeneration) return false;
+    if (!currentCapture(ownership)) return false;
     // Preview may receive the first counts before the initial account response.
     if (mode === 'preview') return ownership.previewGeneration === previewGeneration;
     return mode === 'full' && creatorPlatformUserId !== null
@@ -127,17 +131,23 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     replaceCreatorIdentity(null, false);
   }
 
-  function updateCreatorIdentity(pathname: string, body: unknown, requestSequence: number | null) {
-    if (requestSequence !== identityRequestSequence) return;
+  function currentIdentityRead(sequence: number | null) {
+    return active && sequence === identityRequestSequence;
+  }
+
+  function updateCreatorIdentity(pathname: string, body: unknown, requestSequence: number | null, ownership: Ownership) {
+    if (!currentIdentityRead(requestSequence)) return;
     const candidate = /^\/api2\/v2\/users\/me\/?$/.test(pathname) ? body : isRecord(body) ? body.user : null;
     const profile = isRecord(candidate) ? candidate : null;
     const accountId = identifier(profile?.id);
-    replaceCreatorIdentity(accountId, accountId !== null,
-      { display_name: profile?.name, username: profile?.username });
+    // Account switches still matter while paused. Only an uninterrupted Full setup or Full read owns labels.
+    const labels = mode !== 'preview' && currentCapture(ownership)
+      ? { display_name: profile?.name, username: profile?.username } : {};
+    replaceCreatorIdentity(accountId, accountId !== null, labels);
   }
 
   function failIdentity(sequence: number | null, status?: number) {
-    if (sequence === identityRequestSequence) replaceCreatorIdentity(null, status === 401 || status === 403);
+    if (currentIdentityRead(sequence)) replaceCreatorIdentity(null, status === 401 || status === 403);
   }
 
   function refreshIdentity() {
@@ -169,6 +179,7 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
 
   function pause() {
     forwarding = false;
+    creatorLabels = {};
     captureGeneration += 1;
     previewGeneration += 1;
     pendingPreview.length = 0;
@@ -180,6 +191,7 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     get forwarding() { return forwarding; },
     get previewCreatorId() { return previewCreatorId; },
     startIdentityRead() { return ++identityRequestSequence; },
+    currentIdentityRead,
     requestOwnership,
     canReadMessages,
     postPageMessage,
@@ -204,13 +216,11 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
       creatorPlatformUserId = null;
       previewCreatorId = null;
       lastConfirmedCreatorId = null;
-      creatorLabels = {};
       pageEpoch = crypto.randomUUID();
     },
     stop() {
+      pause();
       active = false;
-      forwarding = false;
-      pendingPreview.length = 0;
       previewCreatorId = null;
     },
   };

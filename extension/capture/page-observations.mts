@@ -150,7 +150,7 @@ export function createPageObservations(identity: PageIdentity) {
     shouldRead(scope: RequestScope, status?: number) {
       if (!identity.active) return false;
       // Account changes during pause still determine who owns the next responses.
-      if (scope.resource === 'identity') return true;
+      if (scope.resource === 'identity') return identity.currentIdentityRead(scope.identitySequence);
       if (status === 401) identity.withdrawIdentity();
       return scope.resource !== null && identity.canReadMessages(scope.ownership);
     },
@@ -162,7 +162,7 @@ export function createPageObservations(identity: PageIdentity) {
     response(scope: RequestScope, body: unknown, status: number, contentType: string | null) {
       if (!identity.active) return;
       const { url, resource, ownership, identitySequence, method } = scope;
-      if (resource === 'identity') identity.updateCreatorIdentity(url.pathname, body, identitySequence);
+      if (resource === 'identity') identity.updateCreatorIdentity(url.pathname, body, identitySequence, ownership);
       else if (resource) emitRecords(resource, body, ownership, { url, method, status, contentType });
     },
   };
