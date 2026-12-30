@@ -851,13 +851,12 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   width: 100%; margin-top: 20px; padding: 14px 4px;
   border: 0; border-block: var(--dipsy-border-thin) solid var(--dipsy-color-divider);
-  border-radius: 0; background: transparent; color: var(--dipsy-color-primary); text-align: start;
+  border-radius: 0; background-color: transparent; color: var(--accent); text-align: start;
 }
 #review-details::after {
   content: ""; flex: none; width: 7px; height: 7px; margin-right: 4px;
   border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg);
 }
-#review-details:hover { background: var(--dipsy-intent-surface-subtle); }
 #mode-details { width: min(600px, calc(100vw - 24px)); padding: 0 20px 12px; overscroll-behavior: contain; }
 #mode-details form {
   position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center;
