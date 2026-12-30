@@ -68,9 +68,8 @@ export function createPageObservations(identity: PageIdentity) {
   }
 
   function emitRecords(resource: 'chats' | 'messages', body: unknown, ownership: Ownership, request: ObservedRequest) {
-    if (!identity.canForward(ownership) || identity.mode === 'identity') return;
+    if (!identity.canReadMessages(ownership)) return;
     const creatorId = ownership.creatorPlatformUserId;
-    if (identity.mode === 'full' && (!identity.ownershipIsCurrent(ownership) || creatorId === null)) return;
     const { pathname } = request.url;
     const extraction = resource === 'chats' ? chatRecords(body) : messageRecords(body);
     if (!extraction.recognized) {
@@ -148,14 +147,16 @@ export function createPageObservations(identity: PageIdentity) {
       return { resource, url, method, ownership: identity.requestOwnership(),
         identitySequence: resource === 'identity' ? identity.startIdentityRead() : null };
     },
-    shouldRead(scope: RequestScope, status: number) {
+    shouldRead(scope: RequestScope, status?: number) {
       if (!identity.active) return false;
-      if (scope.resource !== 'identity' && status === 401) identity.withdrawIdentity();
-      return scope.resource !== null && (identity.mode !== 'identity' || scope.resource === 'identity');
+      // Account changes during pause still determine who owns the next responses.
+      if (scope.resource === 'identity') return true;
+      if (status === 401) identity.withdrawIdentity();
+      return scope.resource !== null && identity.canReadMessages(scope.ownership);
     },
     failure(scope: RequestScope, status: number, error: unknown) {
       identity.failIdentity(scope.identitySequence, status);
-      if (!identity.canForward(scope.ownership)) return;
+      if (!identity.canReadMessages(scope.ownership)) return;
       postDiagnostic('http.response', diagnosticCode(error), scope.url.pathname);
     },
     response(scope: RequestScope, body: unknown, status: number, contentType: string | null) {

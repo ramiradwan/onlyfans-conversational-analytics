@@ -273,6 +273,58 @@ test('soft pause drops delayed HTTP responses and paused socket frames across re
   assert.equal(h.captures().length, 1);
 });
 
+for (const mode of ['preview', 'full']) {
+  test(`${mode} skips responses requested while paused but follows an account switch`, async () => {
+    const h = harness(mode);
+    await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+    h.control('pause');
+    let clones = 0, reads = 0, release;
+    const response = new Response(JSON.stringify({ list: [chat] }));
+    const clone = response.clone.bind(response);
+    response.clone = () => { clones++; return clone(); };
+    h.setFetch(() => new Promise(resolve => { release = resolve; }));
+    const pending = h.window.fetch('/api2/v2/chats');
+    const xhr = new h.Xhr();
+    Object.defineProperty(xhr, 'responseText', { get() { reads++; return '{}'; }, set() {} });
+    xhr.open('GET', '/api2/v2/chats/chat-a/messages');
+    xhr.send();
+    h.control('resume');
+    release(response);
+    xhr.complete({});
+    assert.deepEqual(await (await pending).json(), { list: [chat] });
+    await flush();
+    assert.deepEqual({ clones, reads }, { clones: 0, reads: 0 });
+
+    h.control('pause');
+    await h.respond('/api2/v2/users/me', { id: 'creator-b' });
+    h.control('resume');
+    await h.respond('/api2/v2/chats', { list: [chat] });
+    assert.equal(h.posts.findLast(p => p.observation?.kind === 'chat').observation.creator_id, 'creator-b');
+  });
+
+  test(`${mode} cancels the extension copy when pause interrupts a body read`, async () => {
+    const h = harness(mode);
+    await h.respond('/api2/v2/users/me', { id: 'creator-a' });
+    let stream, cancelled = false;
+    const copy = new Response(new ReadableStream({
+      start(controller) { stream = controller; },
+      cancel() { cancelled = true; },
+    }));
+    const original = new Response('{}');
+    original.clone = () => copy;
+    h.setFetch(() => original);
+    assert.equal(await h.window.fetch('/api2/v2/chats'), original);
+    assert.equal(copy.body.locked, true);
+    h.control('pause');
+    h.control('resume');
+    stream.enqueue(new TextEncoder().encode('{}'));
+    await flush();
+    assert.equal(cancelled, true);
+    assert.equal(copy.body.locked, false);
+    assert.deepEqual(await original.json(), {});
+  });
+}
+
 test('a delayed stop from the previous bridge cannot retire the new page hook', async () => {
   const h = harness();
   await h.respond('/api2/v2/users/me', { id: 'creator-a' });
@@ -285,10 +337,12 @@ test('a delayed stop from the previous bridge cannot retire the new page hook', 
   assert.equal(h.captures().length, 1);
 });
 
-test('a hook with the current capture format but obsolete controls is retired', () => {
-  let stopped = 0;
-  harness('full', false, false, { version: '3', stop() { stopped++; }, configure() {} });
-  assert.equal(stopped, 1);
+test('a hook with obsolete controls or an obsolete response reader is retired', () => {
+  for (const version of ['3', '3:3']) {
+    let stopped = 0;
+    harness('full', false, false, { version, stop() { stopped++; }, configure() {} });
+    assert.equal(stopped, 1);
+  }
 });
 
 test('a delayed resume from a version 2 bridge cannot undo pause', async () => {
@@ -497,7 +551,7 @@ test('oversized bodies are cancelled and oversized normalized fields are reporte
 test('a stalled response body releases its reader at the capture deadline', async () => {
   let cancelled = false;
   const stream = new ReadableStream({ cancel() { cancelled = true; } });
-  await assert.rejects(readBoundedJson(new Response(stream), 1024, 5), /timeout/);
+  await assert.rejects(readBoundedJson(new Response(stream), 1024, { timeoutMs: 5 }), /timeout/);
   assert.equal(cancelled, true);
 });
 

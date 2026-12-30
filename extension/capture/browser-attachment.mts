@@ -45,7 +45,9 @@ export function attachBrowser(identity: PageIdentity, targetOrigin: string, post
     try {
       if (response.ok === false) throw new Error('capture_http_error');
       if (scope.resource === 'messages' && response.url && response.url !== scope.url.href) return;
-      const body = await readBoundedJson(response.clone(), CAPTURE_LIMITS.responseBytes);
+      const body = await readBoundedJson(response.clone(), CAPTURE_LIMITS.responseBytes, {
+        canRead: () => observations.shouldRead(scope),
+      });
       observations.response(scope, body, response.status, response.headers?.get?.('content-type'));
     } catch (error) {
       observations.failure(scope, response.status, error);

@@ -12,7 +12,8 @@ export const PREVIEW_PROTOCOL_VERSION = 2;
 export const PAGE_CONTROL_MESSAGE_TYPE = 'ofca.capture.control';
 // Older bridges can answer a paused status with a delayed resume.
 export const PAGE_CONTROL_VERSION = 3;
-export const CAPTURE_CONTROLLER_VERSION = `${CAPTURE_PROTOCOL_VERSION}:${PAGE_CONTROL_VERSION}`;
+// Replace readers that only checked pause after parsing. Both wire formats stay the same.
+export const CAPTURE_CONTROLLER_VERSION = `${CAPTURE_PROTOCOL_VERSION}:${PAGE_CONTROL_VERSION}:2`;
 export const PAGE_CONTROL_STATUS_TYPE = 'ofca.capture.control.status';
 export const CAPTURE_STATE_QUERY_TYPE = 'ofca.capture.state.query';
 export const PROVISIONING_IDENTITY_MESSAGE_TYPE = 'ofca.provisioning.identity.update';

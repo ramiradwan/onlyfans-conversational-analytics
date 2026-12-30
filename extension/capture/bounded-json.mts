@@ -5,7 +5,9 @@ export function parseBoundedJson(text: unknown, maxBytes: number): unknown {
   return JSON.parse(text);
 }
 
-export async function readBoundedJson(response: Response, maxBytes: number, timeoutMs = 5_000): Promise<unknown> {
+export async function readBoundedJson(response: Response, maxBytes: number, {
+  timeoutMs = 5_000, canRead = () => true,
+}: { timeoutMs?: number; canRead?: () => boolean } = {}): Promise<unknown> {
   const length = Number(response.headers?.get('content-length'));
   if (Number.isFinite(length) && length > maxBytes) {
     void response.body?.cancel().catch(() => undefined);
@@ -24,6 +26,7 @@ export async function readBoundedJson(response: Response, maxBytes: number, time
   try {
     while (true) {
       const part = await Promise.race([reader.read(), timeout]);
+      if (!canRead()) return;
       if (part.done) break;
       bytes += part.value.byteLength;
       if (bytes > maxBytes) throw new Error('capture_response_too_large');

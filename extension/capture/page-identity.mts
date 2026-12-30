@@ -82,11 +82,12 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     });
   }
 
-  function ownershipIsCurrent(ownership: Ownership) {
-    return ownership.creatorPlatformUserId === creatorPlatformUserId
-      && ownership.pageEpoch === pageEpoch
-      && ownership.forwarding === true
-      && ownership.captureGeneration === captureGeneration;
+  function canReadMessages(ownership: Ownership) {
+    if (!active || !forwarding || !ownership.forwarding || ownership.captureGeneration !== captureGeneration) return false;
+    // Preview may receive the first counts before the initial account response.
+    if (mode === 'preview') return ownership.previewGeneration === previewGeneration;
+    return mode === 'full' && creatorPlatformUserId !== null
+      && ownership.creatorPlatformUserId === creatorPlatformUserId && ownership.pageEpoch === pageEpoch;
   }
 
   function replaceCreatorIdentity(nextId: string | null, confirmed: boolean, labels: unknown = {}) {
@@ -180,10 +181,7 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     get previewCreatorId() { return previewCreatorId; },
     startIdentityRead() { return ++identityRequestSequence; },
     requestOwnership,
-    ownershipIsCurrent,
-    canForward(ownership: Ownership) {
-      return active && forwarding && ownership.forwarding && ownership.captureGeneration === captureGeneration;
-    },
+    canReadMessages,
     postPageMessage,
     postPreview,
     updateCreatorIdentity,
