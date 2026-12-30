@@ -252,9 +252,12 @@ def test_windows_support_channels_bind_one_snapshot(tmp_path, case):
     completed = subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
          str(ROOT / "tests/fixtures/customer-release-forwarding.ps1"),
-         "-Wrapper", str(ROOT / "packaging/build-windows.ps1"), "-Python", sys.executable,
+         "-Wrapper", str(ROOT / "packaging/build-windows.ps1"),
+         "-Python", f".\\{Path(sys.executable).name}" if case == "override" else sys.executable,
          "-Project", str(project), "-Output", str(output), "-Selected", str(selected),
          "-Bindings", str(bindings), "-Case", case],
+        # The release workflow passes a relative interpreter before the wrapper changes directories.
+        cwd=Path(sys.executable).parent if case == "override" else ROOT,
         capture_output=True, text=True, timeout=45,
     )
     if case in {"authority", "prebuilt", "changed-brain"}:

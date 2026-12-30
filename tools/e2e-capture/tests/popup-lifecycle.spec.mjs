@@ -101,8 +101,11 @@ function pairingHandlers() {
         desktop.requests += 1;
         if (JSON.parse(text).type !== 'pair.request') return peer.close(1008, 'pairing_protocol_refused');
         if (!desktop.pairingWindowOpen) {
-          desktop.refusals += 1;
-          return peer.close(1008, 'pairing_state_refused');
+          const refuse = () => {
+            desktop.refusals += 1;
+            peer.close(1008, 'pairing_state_refused');
+          };
+          return desktop.beforeRefusal ? desktop.beforeRefusal.then(refuse) : refuse();
         }
         return peer.sendText(JSON.stringify({ type: 'pair.offer' }));
       }
@@ -392,9 +395,15 @@ test('companion client pairs only after an explicit command and recovers from th
     const setup = await openComparison(browser);
     await expect(setup.locator('#desktop-comparison-code')).toBeHidden();
     expect(desktop.requests).toBe(0);
+    // The retry button has the same label as the initial button. Observe the intervening action first.
+    const refusal = Promise.withResolvers();
+    desktop.beforeRefusal = refusal.promise;
     await startComparison(setup);
+    await expect(setup.locator('#open-desktop')).toHaveAttribute('data-action', 'cancel');
+    refusal.resolve();
     await expect.poll(async () => (await browser.pairing()).state).toBe('desktop_not_ready');
     expect(desktop.refusals).toBe(1);
+    await expect(setup.locator('#open-desktop')).toHaveAttribute('data-action', 'pair');
     desktop.pairingWindowOpen = true;
     await startComparison(setup);
     await expect.poll(async () => (await browser.pairing()).comparison_code).toBe('483217');
