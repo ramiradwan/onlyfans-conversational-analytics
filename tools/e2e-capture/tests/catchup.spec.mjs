@@ -83,21 +83,31 @@ async function enableHistory(page) {
   });
 }
 
-function observeFreshness(page) {
-  const states = [], windows = [];
+function observeBridge(page) {
+  const states = [], windows = [], live = {};
   page.on('websocket', socket => {
     if (socket.url() !== BRAIN_ORIGIN.replace('http:', 'ws:') + '/ws/bridge') return;
     socket.on('framereceived', ({ payload }) => {
       const value = JSON.parse(String(payload));
       if (value.type === 'state.snapshot') {
         windows.push({ total: value.payload.window?.total, rows: value.payload.conversations.length });
+        live.conversationCount = value.payload.window.total;
+        live.messageCount = value.payload.analytics.total_messages.value;
+        live.coverage = value.payload.coverage;
+        live.projection = value.payload.projection;
+      } else if (value.type === 'agent.state') {
+        live.agentStatus = value.payload.status;
+        live.connectionToken = value.payload.connection_id;
       }
       const freshness = value.payload?.catchup_freshness
         ?? value.payload?.changes?.find(change => change.type === 'catchup_freshness.replace')?.catchup_freshness;
-      if (freshness) states.push(freshness.status);
+      if (freshness) {
+        states.push(freshness.status);
+        live.catchupFreshness = freshness;
+      }
     });
   });
-  return { states, windows };
+  return { states, windows, live };
 }
 
 test.describe.configure({ retries: 0 });
@@ -139,12 +149,22 @@ for (const enabled of [true, false]) {
       const bridge = context.pages()[0] ?? await context.newPage();
       await establishBrowserWebAuthnSession(bridge, auth);
       await pairCompanionForCapture(context);
-      let lastSummary = null;
-      const summary = async () => (lastSummary = await readBrainSummary(context, { catchup: true }));
-      const poll = (read, expected, timeout = 180_000, checkpoint = null) => withCatchupDiagnostics(
+      const summary = () => readBrainSummary(context, { catchup: true });
+      const poll = (read, expected, timeout = 180_000) => withCatchupDiagnostics(
         () => expect.poll(read, { timeout }).toBe(expected),
-        { summary: () => lastSummary ?? summary(), platform, context, brain, checkpoint },
+        { summary, platform, context, brain },
       );
+      // Wait on updates the app receives. Confirm each result with one
+      // independent snapshot instead of opening a new socket on every poll.
+      const waitForSummary = (live, read, expected, timeout = 180_000, checkpoint = null) => {
+        let snapshot;
+        return withCatchupDiagnostics(async () => {
+          await expect.poll(() => read(live), { timeout }).toBe(expected);
+          snapshot = await summary();
+          expect(read(snapshot)).toBe(expected);
+          return snapshot;
+        }, { summary: () => snapshot ?? summary(), platform, context, brain, checkpoint });
+      };
       const reopen = async () => {
         const page = await context.newPage();
         await page.goto('https://onlyfans.com/');
@@ -154,8 +174,9 @@ for (const enabled of [true, false]) {
         return page;
       };
       let page = await reopen();
+      const historyView = await context.newPage();
+      const historyUpdates = observeBridge(historyView);
       await withCatchupDiagnostics(async () => {
-        const historyView = await context.newPage();
         await historyView.goto(BRAIN_ORIGIN + '/settings');
         const history = historyView.getByRole('switch', { name: 'Add older messages' });
         await expect(history).toBeVisible();
@@ -167,13 +188,13 @@ for (const enabled of [true, false]) {
         const historySetup = await openSetup(context, id, []);
         await grantHistoryPermission(context, historySetup, worker);
         await expect(history).toBeChecked();
-        await historyView.close();
         await historySetup.close();
       }, { summary, platform, context, brain, failureContext: 'capture' });
-      await poll(async () => (await summary()).coverage.status, 'complete', 60_000, 'initial_history');
-      if (enabled) await poll(async () => (await summary()).catchupFreshness?.status, 'current');
+      await waitForSummary(historyUpdates.live, s => s.coverage?.status, 'complete', 60_000, 'initial_history');
+      if (enabled) await waitForSummary(historyUpdates.live, s => s.catchupFreshness?.status, 'current');
+      await historyView.close();
       const paging = await context.newPage();
-      const { states, windows } = observeFreshness(paging);
+      const { states, windows, live } = observeBridge(paging);
       let reads = 0;
       if (enabled) {
         await paging.route('**/api/v1/conversations/*/messages?*', async route => {
@@ -199,6 +220,7 @@ for (const enabled of [true, false]) {
       const before = { ...structuredClone(platform.requestCounts), grants: grants(),
         connectionToken: initial.connectionToken, generation: initial.coverage.generation_id };
       expect(before.generation).toBeTruthy();
+      const beforeDowntime = states.length;
       await page.close();
       await terminateExtensionWorker(context, worker);
       const now = new Date().toISOString();
@@ -212,8 +234,8 @@ for (const enabled of [true, false]) {
       if (enabled) {
         const view = await context.newPage();
         try {
-          await poll(async () => (await summary()).catchupFreshness?.status, 'checking');
-          expect((await summary()).catchupFreshness.last_closed_at).toBeTruthy();
+          const checking = await waitForSummary(live, s => s.catchupFreshness?.status, 'checking');
+          expect(checking.catchupFreshness.last_closed_at).toBeTruthy();
           await expect(paging.locator('[data-reserved-region="freshness-status"]:visible')).toHaveText('Checking messages');
           expect(reads).toBe(readsBeforeHold);
           await view.goto(BRAIN_ORIGIN + '/');
@@ -228,9 +250,9 @@ for (const enabled of [true, false]) {
           }
           expect(reads).toBe(readsBeforeHold);
         } finally { release(); await view.close(); }
-        await poll(async () => (await summary()).messageCount, 5, 240_000);
+        await waitForSummary(live, s => s.messageCount, 5, 240_000);
         await poll(() => {
-          const behind = states.indexOf('behind');
+          const behind = states.indexOf('behind', beforeDowntime);
           const checking = states.indexOf('checking', behind + 1);
           return behind >= 0 && checking > behind && states.indexOf('current', checking + 1) > checking;
         }, true);
@@ -242,12 +264,10 @@ for (const enabled of [true, false]) {
           expect(platform.requestCounts.history_messages - before.history_messages).toBe(1);
           expect(platform.requestCounts.history_list - before.history_list).toBe(0);
         }, { summary, platform, context, brain });
-        await poll(async () => {
-          const state = await summary();
-          return state.coverage.status === 'complete' && state.projection.status === 'current'
-            && state.conversationCount === 3 && state.messageCount === 5;
-        }, true, 60_000);
-        expect((await summary()).coverage.generation_id).toBe(before.generation);
+        const final = await waitForSummary(live, state =>
+          state.coverage?.status === 'complete' && state.projection?.status === 'current'
+            && state.conversationCount === 3 && state.messageCount === 5, true, 60_000);
+        expect(final.coverage.generation_id).toBe(before.generation);
         expect(windows.length).toBeGreaterThan(1);
         for (const sample of windows) expect(sample.rows).toBe(Math.min(50, sample.total));
         await expect(paging.getByRole('article').first()).toBeVisible();
@@ -256,14 +276,14 @@ for (const enabled of [true, false]) {
           expect(ids).toContain('missing' + chat);
         }
       } else {
-        await poll(async () => {
-          const { agentStatus, connectionToken } = await summary();
-          return agentStatus === 'connected' && connectionToken !== null && connectionToken !== before.connectionToken;
-        }, true, 90_000);
+        const reconnected = ({ agentStatus, connectionToken }) =>
+          agentStatus === 'connected' && connectionToken != null && connectionToken !== before.connectionToken;
+        await waitForSummary(live, reconnected, true, 90_000);
         await page.waitForTimeout(70_000);
         await withCatchupDiagnostics(async () => {
-          expect((await summary()).messageCount).toBe(2);
-          expect((await summary()).catchupFreshness.status).not.toBe('current');
+          const final = await summary();
+          expect(final.messageCount).toBe(2);
+          expect(final.catchupFreshness.status).not.toBe('current');
           expect(grants() - before.grants).toBe(0);
           expect(platform.requestCounts.catchup_list - before.catchup_list).toBe(0);
           expect(platform.requestCounts.catchup_messages - before.catchup_messages).toBe(0);

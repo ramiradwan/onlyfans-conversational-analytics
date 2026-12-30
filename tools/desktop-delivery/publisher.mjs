@@ -122,15 +122,14 @@ async function small(path, maximum = 32768) {
 async function digest(stream, expectedSize, maximum) {
   const h = createHash('sha256');
   let size = 0, prefix = Buffer.alloc(0);
-  try {
-    for await (const chunk of stream) {
-      const bytes = Buffer.from(chunk);
-      size += bytes.length;
-      requireValue(size <= maximum, 'response_too_large');
-      h.update(bytes);
-      if (prefix.length < 1024) prefix = Buffer.concat([prefix, bytes.subarray(0, 1024 - prefix.length)]);
-    }
-  } finally { stream.destroy?.(); }
+  // The caller owns the stream. Destroying a file stream also closes the handle needed for upload.
+  for await (const chunk of stream) {
+    const bytes = Buffer.from(chunk);
+    size += bytes.length;
+    requireValue(size <= maximum, 'response_too_large');
+    h.update(bytes);
+    if (prefix.length < 1024) prefix = Buffer.concat([prefix, bytes.subarray(0, 1024 - prefix.length)]);
+  }
   requireValue(size === expectedSize, 'byte_count_mismatch');
   return { size, sha256: h.digest('hex'), prefix };
 }

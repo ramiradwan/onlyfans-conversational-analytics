@@ -302,8 +302,12 @@ def test_agent_and_bridge_complete_role_specific_handshakes() -> None:
                 "lease_timeout_seconds": LEASE_TIMEOUT_SECONDS,
             }
 
-        # The socket's end doesn't wait for the change that retires its agent.
-        client.portal.call(transport_manager.canonical_database.writer.run, lambda: None)
+            # TestClient cancels the handler on context exit. Let it process
+            # the disconnect and retire this lease before cancellation.
+            lease = transport_manager.active_agents[DEV_ACCOUNT_ID]
+            agent.close()
+            client.portal.call(wait_for_test_state, lambda: lease.status == "disconnected")
+
         with client.websocket_connect("/ws/bridge") as bridge:
             _, bridge_session, initial = bridge_handshake(bridge)
             assert (
