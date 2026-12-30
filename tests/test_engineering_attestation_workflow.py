@@ -262,3 +262,21 @@ def test_every_action_is_commit_pinned_and_checkout_is_credentialless() -> None:
             if owner_name == "actions/checkout":
                 assert step.get("with", {}).get("persist-credentials") is False
                 assert step.get("with", {}).get("ref") == "${{ github.workflow_sha }}"
+
+
+def test_windows_build_and_package_audit_stage_the_same_public_support_variable():
+    windows = yaml.safe_load(WINDOWS_PACKAGE_WORKFLOW.read_text(encoding="utf-8"))
+    build = _steps(windows["jobs"]["build"])
+    audit = _steps(_jobs()["qualify-package"])
+
+    def staged_consumer(steps, command):
+        stage, = [step for step in steps if step.get("run") == "python -m tools.stage_customer_release"]
+        assert stage["env"] == {"SUPPORT_CHANNELS_JSON": "${{ vars.SUPPORT_CHANNELS_JSON }}"}
+        consumer, = [step for step in steps if command in step.get("run", "")]
+        assert steps.index(stage) < steps.index(consumer)
+        return consumer
+
+    package = staged_consumer(build, "build-windows.ps1")
+    qualify = staged_consumer(audit, "qualify-package")
+    assert r'-CustomerReleaseConfig "$env:RUNNER_TEMP\customer-release.json"' in package["run"]
+    assert qualify["env"]["AUDIT_CUSTOMER_RELEASE_CONFIG"] == "${{ runner.temp }}/customer-release.json"

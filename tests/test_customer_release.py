@@ -153,6 +153,26 @@ def test_passkey_descriptor_uses_a_contract_revision_without_embedded_schemas(
             })
 
 
+def test_stage_release_confines_the_variable_to_support_links(tmp_path):
+    from tools.stage_customer_release import stage_customer_release
+
+    source = tmp_path / "source.json"
+    original = document(api="https://api.example.com")
+    source.write_text(json.dumps(original), encoding="utf-8")
+    staged = tmp_path / "release.json"
+    links = {"whatsapp": "https://help.example.com/contact"}
+    for invalid in ("", "null", "{}", "[]", '{"hosted_api_origin":"https://other.example.com"}',
+                    json.dumps({**links, "tiktok": "http://insecure.example.com/"})):
+        with pytest.raises(ValueError):
+            stage_customer_release(source, staged, invalid)
+        assert not staged.exists()
+    stage_customer_release(source, staged, json.dumps(links))
+    assert json.loads(staged.read_bytes()) == {**original, "support_channels": links}
+    assert json.loads(source.read_bytes()) == original
+    with pytest.raises(FileExistsError):
+        stage_customer_release(source, staged, json.dumps(links))
+
+
 def test_support_channels_match_the_agent_vectors():
     vectors = json.loads((ROOT / "extension/tests/fixtures/support-channels.json").read_text(encoding="utf-8"))
     for vector in vectors:

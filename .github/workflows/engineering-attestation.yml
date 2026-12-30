@@ -110,9 +110,15 @@ jobs:
       - name: Install the extension audit dependencies
         run: npm ci --prefix extension
 
+      - name: Stage public support links
+        env:
+          SUPPORT_CHANNELS_JSON: ${{ vars.SUPPORT_CHANNELS_JSON }}
+        run: python -m tools.stage_customer_release
+
       - name: Audit the exact Store package against the exact bindings
         id: qualify
         env:
+          AUDIT_CUSTOMER_RELEASE_CONFIG: ${{ runner.temp }}/customer-release.json
           GITHUB_TOKEN: ${{ github.token }}
           PRODUCER_CONTROL_BASELINE_SHA: ${{ vars.PRODUCER_CONTROL_BASELINE_SHA }}
           PRODUCER_WORKFLOW_SHA: ${{ github.workflow_sha }}
