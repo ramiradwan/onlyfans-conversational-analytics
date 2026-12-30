@@ -113,6 +113,8 @@ $webView2MinimumVersion = Get-WebView2MinimumVersion -Path (Join-Path $ProjectRo
 if (-not (Test-Path -LiteralPath $BuildPython -PathType Leaf)) {
     throw "Build Python does not exist: $BuildPython"
 }
+# Keep using the validated interpreter when a build step changes its working directory.
+$BuildPython = (Resolve-Path -LiteralPath $BuildPython).ProviderPath
 if (-not (Test-Path -LiteralPath $SpecPath -PathType Leaf)) {
     throw "PyInstaller spec does not exist: $SpecPath"
 }
