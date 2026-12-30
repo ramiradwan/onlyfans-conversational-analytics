@@ -699,17 +699,18 @@ def message(message_id, chat, days, **fields):
 
 
 def replace_store(s, tmp_path):
-    current = s.projections.database
     replacement_path = tmp_path / "replacement.sqlite3"
     replacement = ProjectionsDatabase(replacement_path)
-    for database in (current, replacement):
-        with database.read() as connection:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        assert database.open_connection_count(database.path) == 0
-    for path in (s.path, replacement_path):
-        for suffix in ("-wal", "-shm"):
-            Path(f"{path}{suffix}").unlink(missing_ok=True)
-    os.replace(replacement_path, s.path)
+    # The follower is paused, but report maintenance uses the same file on another thread.
+    with s.projections.lifecycle_store() as current:
+        for database in (current, replacement):
+            with database.read() as connection:
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            assert database.open_connection_count(database.path) == 0
+        for path in (s.path, replacement_path):
+            for suffix in ("-wal", "-shm"):
+                Path(f"{path}{suffix}").unlink(missing_ok=True)
+        os.replace(replacement_path, s.path)
 
 
 async def test_ready_summary_refuses_until_the_rows_match_the_commit(tmp_path, monkeypatch):
