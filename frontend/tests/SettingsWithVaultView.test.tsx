@@ -55,7 +55,7 @@ const readiness: CapabilityLicenseReadiness = {
 
 const vaultStatus: CreatorVaultStatus = {
   creator_account_id: 'creator-1',
-  policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, oldest_message_at: null, revision: 0 },
+  policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, working_days: 90, oldest_message_at: null, revision: 0 },
   capabilities: {
     finite_retention: true,
     indefinite_retention: false,

@@ -30,6 +30,7 @@ export interface CreatorVaultStatus {
     finite_horizon_days: number | null;
     revision: number;
     shared: boolean;
+    working_days: 30 | 90;
     oldest_message_at: string | null;
   };
   capabilities: {
@@ -137,6 +138,7 @@ function parseStatus(value: unknown): CreatorVaultStatus {
     || !(policy.finite_horizon_days === null || typeof policy.finite_horizon_days === 'number')
     || typeof policy.revision !== 'number'
     || typeof policy.shared !== 'boolean'
+    || (policy.working_days !== 30 && policy.working_days !== 90)
     || !(policy.oldest_message_at === null || (typeof policy.oldest_message_at === 'string'
       && Number.isFinite(Date.parse(policy.oldest_message_at))))
     || typeof capabilities.finite_retention !== 'boolean'

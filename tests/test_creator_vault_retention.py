@@ -76,10 +76,38 @@ def get_message(db: CanonicalSQLite, message_id: str = "message-1"):
         ).fetchone()
 
 
+def legacy_account(db, account=ACCOUNT):
+    """Model the working period preserved for an account present at upgrade."""
+    with db.transaction() as cx:
+        cx.execute("INSERT OR IGNORE INTO account_heads(creator_account_id,updated_at) VALUES (?,?)",
+                   (account, NOW.isoformat()))
+        assert cx.execute("UPDATE archive_policies SET working_days=30 WHERE creator_account_id=?", (account,)).rowcount == 1
+
+
+def test_upgrading_keeps_existing_periods_and_only_new_accounts_get_ninety_days(tmp_path):
+    db = _previous_store(tmp_path, 49)
+    old = CreatorVaultRetention(db, clock=lambda: NOW)
+    assert old.policy(ACCOUNT).working_days == 30
+    saved = old.set_policy("long", "finite", finite_horizon_days=365, creator_action_ref="old")
+    assert seed_message(db, sent_at=NOW - timedelta(days=30))
+    assert MigrationRunner(db).run() == [50]
+    vault = CreatorVaultRetention(db, clock=lambda: NOW)
+    assert vault.policy("long") == saved
+    assert vault.policy(ACCOUNT).working_days == 30
+    assert vault.enforce(ACCOUNT) == ["message-1"]
+    fresh = vault.policy("new")
+    assert fresh.working_days == fresh.source_days == 90
+    assert not fresh.enabled
+    assert vault.set_policy("new", "finite", finite_horizon_days=365, creator_action_ref="long").source_days == 90
+    assert vault.set_policy("new", "disabled", creator_action_ref="off").working_days == 90
+    assert vault.set_policy("long", "disabled", creator_action_ref="off").working_days == 30
+
+
 def test_export_excludes_records_expiring_between_sweeps(tmp_path: Path) -> None:
     from app.persistence.archive_export import CreatorVaultExporter
 
     db = database(tmp_path / "canonical.sqlite3")
+    legacy_account(db)
     seed_message(db, sent_at=NOW)
     seed_message(db, message_id="surviving", chat_id="chat-2", sent_at=NOW + timedelta(hours=12))
     retention = CreatorVaultRetention(db, clock=lambda: NOW)
@@ -93,6 +121,7 @@ def test_vault_disabled_by_default(tmp_path: Path) -> None:
     retention = CreatorVaultRetention(database(tmp_path / "canonical.sqlite3"), clock=lambda: NOW)
     policy = retention.policy(ACCOUNT)
     assert policy.enabled is False
+    assert policy.working_days == policy.source_days == 90
     assert policy.policy_type == "disabled"
 
 
@@ -115,6 +144,74 @@ def test_existing_rows_are_working_purpose_until_explicit_vault_enable(tmp_path:
     assert tuple(after) == (1, 1)
 
 
+@pytest.mark.parametrize("working,days", [(30, None), (30, 30), (90, None), (90, 90)])
+def test_extension_finishes_old_deadlines_across_restart(tmp_path, monkeypatch, working, days):
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
+    monkeypatch.setattr("app.persistence.retention.EXPIRY_GROUP_SIZE", 1)
+    path = tmp_path / "deadline.db"
+    db = database(path)
+    vault = CreatorVaultRetention(db, clock=lambda: NOW)
+    if working == 30:
+        legacy_account(db)
+    if days:
+        vault.set_policy(ACCOUNT, "finite", finite_horizon_days=days, creator_action_ref="first")
+    before = vault.policy(ACCOUNT)
+    cut = NOW - timedelta(days=days or working)
+    for offset in (-1, 0, 1):
+        assert seed_message(db, message_id=str(offset), sent_at=cut + timedelta(microseconds=offset))
+    change = dict(finite_horizon_days=365, creator_action_ref="extend",
+                  expected_revision=before.revision, sweep_seconds=0)
+    assert vault.set_policy(ACCOUNT, "finite", **change) is None
+    assert {row["scope_key"] for row in vault.barriers(ACCOUNT)} == {"-1"}
+
+    reopened = CanonicalSQLite(path)
+    vault = CreatorVaultRetention(reopened, clock=lambda: NOW)
+    assert vault.policy(ACCOUNT) == before
+    if days:
+        with pytest.raises(RetentionPolicyError, match="outside the archive period"):
+            vault.import_message(ACCOUNT, action_ref="late", conversation=snapshots.chat(),
+                                 message=snapshots.raw_message("late", sent_at=cut.isoformat()))
+    saved = vault.set_policy(ACCOUNT, "finite", **change)
+    assert not saved.shared and saved.source_days == 90
+    assert {row["scope_key"] for row in vault.barriers(ACCOUNT)} == {"-1", "0"}
+    assert get_message(reopened, "1") is not None
+    assert not seed_message(reopened, message_id="0", sent_at=cut)
+
+
+def test_extension_waits_for_an_import_and_uses_the_old_deadline(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
+    db = database(tmp_path / "import.db")
+    vault = CreatorVaultRetention(db, clock=lambda: NOW)
+    before = vault.set_policy(ACCOUNT, "finite", finite_horizon_days=90, creator_action_ref="first")
+    started, extending = Event(), Event()
+
+    def import_clock():
+        # The import already owns the writer. Its message expires while the change waits.
+        started.set()
+        assert extending.wait(5)
+        return NOW - timedelta(microseconds=1)
+
+    def extend():
+        extending.set()
+        return vault.set_policy(ACCOUNT, "finite", finite_horizon_days=365,
+                                expected_revision=before.revision, creator_action_ref="extend")
+
+    importer = CreatorVaultRetention(db, clock=import_clock)
+    cut = NOW - timedelta(days=90)
+    with ThreadPoolExecutor(2) as pool:
+        importing = pool.submit(importer.import_message, ACCOUNT, action_ref="first", conversation=snapshots.chat(),
+                                message=snapshots.raw_message("incoming", sent_at=cut.isoformat()))
+        assert started.wait(5)
+        changing = pool.submit(extend)
+        importing.result()
+        assert changing.result().finite_horizon_days == 365
+    assert get_message(db, "incoming") is None
+    assert {row["scope_key"] for row in vault.barriers(ACCOUNT)} == {"incoming"}
+
+
 def test_indefinite_policy_fails_closed_and_can_be_exercised_with_explicit_gate(tmp_path: Path) -> None:
     db = database(tmp_path / "canonical.sqlite3")
     with pytest.raises(RetentionPolicyError, match="gate is closed"):
@@ -129,6 +226,7 @@ def test_indefinite_policy_fails_closed_and_can_be_exercised_with_explicit_gate(
 
 def test_finite_expiry_uses_original_source_time_and_stale_replay_is_blocked(tmp_path: Path) -> None:
     db = database(tmp_path / "canonical.sqlite3")
+    legacy_account(db)
     source_time = NOW - timedelta(days=45)
     seed_message(db, sent_at=source_time)
     retention = CreatorVaultRetention(db, clock=lambda: NOW)
@@ -142,10 +240,12 @@ def test_finite_expiry_uses_original_source_time_and_stale_replay_is_blocked(tmp
 
 def test_shortening_finite_policy_enforces_new_boundary_before_return(tmp_path: Path) -> None:
     db = database(tmp_path / "canonical.sqlite3")
-    seed_message(db, message_id="old", chat_id="old-chat", sent_at=NOW - timedelta(days=120))
-    seed_message(db, message_id="young", chat_id="young-chat", sent_at=NOW - timedelta(days=10))
+    legacy_account(db)
     retention = CreatorVaultRetention(db, clock=lambda: NOW)
     retention.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="long")
+    seed_message(db, message_id="old", chat_id="old-chat", sent_at=NOW - timedelta(days=120))
+    seed_message(db, message_id="young", chat_id="young-chat", sent_at=NOW - timedelta(days=10))
+    assert get_message(db, "old") is not None
 
     retention.set_policy(ACCOUNT, "finite", finite_horizon_days=30, creator_action_ref="short")
 
@@ -305,6 +405,7 @@ def test_deletion_fence_follows_transaction_outcome(tmp_path: Path, monkeypatch)
 def test_restore_reconciles_current_deletion_barrier_before_publication(tmp_path: Path, expiry) -> None:
     path = tmp_path / "canonical.sqlite3"
     db = database(path)
+    legacy_account(db)
     seed_message(db)
     with db.transaction() as cx:
         cx.execute("""INSERT INTO entity_conflicts(
@@ -348,14 +449,17 @@ def test_managed_recovery_helper_prunes_complete_cohort_after_thirty_days(tmp_pa
     ("disabled", None), ("finite", 7), ("finite", 365),
     ("export_and_delete", None), ("indefinite_until_delete", None),
 ])
-def test_exact_purpose_boundaries(tmp_path, policy, days):
+@pytest.mark.parametrize("baseline", [30, 90])
+def test_exact_purpose_boundaries(tmp_path, policy, days, baseline):
     db = database(tmp_path / "clock.db")
+    if baseline == 30:
+        legacy_account(db)
     clock = NOW + timedelta(microseconds=543210)
     retention = CreatorVaultRetention(db, clock=lambda: clock, indefinite_gate=lambda: True)
     retention.set_policy(ACCOUNT, policy, finite_horizon_days=days, creator_action_ref="choose")
     expected = set()
     for working, vault in ((0, 0), (0, 1), (1, 0), (1, 1)):
-        horizon = max(30 * working, (days or 0) * vault)
+        horizon = max(baseline * working, (days or 0) * vault)
         for offset in (-8, 5):
             for us in (-1, 0, 1):
                 key = f"{working}-{vault}-{offset}-{us}"
@@ -409,7 +513,7 @@ def test_index_install_preserves_verified_safety_history(tmp_path):
             return digest, revision, identity
 
     prior = history()
-    assert MigrationRunner(db).run() == list(range(32, 50))
+    assert MigrationRunner(db).run() == list(range(32, 51))
     assert history() == prior
 
 
@@ -420,7 +524,7 @@ def test_upgrade_expired_deleted_rows_and_missing_membership(tmp_path):
     with db.transaction() as cx:
         cx.execute("UPDATE account_messages SET is_deleted=1")
         _raw(cx, 1, '{"list":[{"message_id":"True"},{"message_id":"False"}]}')
-    assert MigrationRunner(db).run() == list(range(32, 50))
+    assert MigrationRunner(db).run() == list(range(32, 51))
     assert set(CreatorVaultRetention(db, clock=lambda: NOW).enforce(ACCOUNT)) == {"True", "False"}
     with db.read() as cx:
         for table in ("account_messages", "raw_ingest_events", "raw_event_references"):
@@ -678,7 +782,7 @@ def test_staged_only_participant_keeps_unrelated_work(tmp_path, monkeypatch, sco
 def test_expiry_revision_order_uses_source_instant_and_message_id(tmp_path, monkeypatch):
     monkeypatch.setattr(history, "utc_now", lambda: NOW)
     db = database(tmp_path / "order.db")
-    due = NOW - timedelta(days=30)
+    due = NOW - timedelta(days=90)
     tied = due.astimezone(timezone(timedelta(hours=3)))
     messages = [snapshots.raw_message("b", sent_at=due.isoformat()),
                 snapshots.raw_message("z", sent_at=(due - timedelta(microseconds=1)).isoformat()),
@@ -829,7 +933,7 @@ def test_upgrade_erases_old_hidden_bodies_and_queue_copies(tmp_path, kind, hidde
     item["text"] = "obsolete words"
     snapshots.commit_base_snapshot(repo, messages=[item])
     pending = _stage_snapshot(repo, uuid4(), [snapshots.chat("other")],
-                              [dict(item, chat_id="other"), snapshots.raw_message("safe", "other")])
+                              [dict(item, chat_id="other"), snapshots.raw_message("safe", "other", sent_at=NOW.isoformat())])
     with db.transaction() as cx:
         # Schema 46 left all three bodies behind after the marker.
         _raw(cx, 1, json.dumps({"change": {"type": "message.upsert", "message": item}}), account=account)
@@ -837,7 +941,7 @@ def test_upgrade_erases_old_hidden_bodies_and_queue_copies(tmp_path, kind, hidde
             cx.execute("UPDATE account_messages SET is_deleted=1")
         cx.execute("INSERT INTO entity_tombstones VALUES (?,?,?,'chat-1',1,1,NULL,?)",
                    (account, kind, "gone" if kind == "message" else "chat-1", NOW.isoformat()))
-    assert MigrationRunner(db).run() == [47, 48, 49]
+    assert MigrationRunner(db).run() == [47, 48, 49, 50]
     with db.read() as cx:
         assert not cx.execute("SELECT 1 FROM account_messages").fetchone()
         assert not cx.execute("SELECT 1 FROM archive_membership").fetchone()
@@ -910,7 +1014,8 @@ def test_new_import_does_not_readmit_ordinary_messages_in_a_deleted_chat(tmp_pat
     db = database(tmp_path / "source.db")
     repo = history.HistoryRepository(db)
     account = snapshots.ACCOUNT_ID
-    key, _ = snapshots.commit_base_snapshot(repo)
+    active = snapshots.raw_message("message-1", sent_at=NOW.isoformat())
+    key, _ = snapshots.commit_base_snapshot(repo, messages=[active])
     marker = snapshots.delta(1, dict(type="chat.delete", chat_id="other"))
     assert repo.commit_delta(key, marker).status == "accepted"
     vault = CreatorVaultRetention(db, clock=lambda: NOW + timedelta(hours=1))
@@ -938,7 +1043,7 @@ def test_import_must_clear_both_clocks_before_and_after_restore(tmp_path):
     later = NOW + timedelta(seconds=1)
     # An older copy admitted an import at the deletion instant.
     assert seed_message(db, origin="creator_import", sent_at=later) == 1
-    assert MigrationRunner(db).run() == [47, 48, 49]
+    assert MigrationRunner(db).run() == [47, 48, 49, 50]
     assert get_message(db) is None
     fresh = snapshots.raw_message("fresh", sent_at=later.isoformat())
     with pytest.raises(RetentionPolicyError, match="message was deleted"):
@@ -970,7 +1075,9 @@ def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, u
     retention = CreatorVaultRetention(db, clock=lambda: NOW)
     stub = {"chat_id": "chat-1", "record_kind": "placeholder", "platform_user_id": None,
             "display_name": None, "updated_at": None}
-    outbound = snapshots.raw_message("prior") | {"direction": "outbound", "sender_platform_user_id": "author"}
+    outbound = snapshots.raw_message("prior", sent_at=NOW.isoformat()) | {
+        "direction": "outbound", "sender_platform_user_id": "author",
+    }
     snapshots.commit_base_snapshot(repo, chats=[stub], messages=[outbound])
 
     def readable():
@@ -987,7 +1094,7 @@ def test_staged_participant_preserves_message_tombstone(tmp_path, monkeypatch, u
     if upgrade:
         # A pending upload can predate both the first barrier and the migration.
         assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1
-        assert MigrationRunner(db).run() == list(range(32, 50))
+        assert MigrationRunner(db).run() == list(range(32, 51))
     backup = tmp_path / "pending.db"
     backup_canonical_database(db, backup)
     assert retention.delete_participant(snapshots.ACCOUNT_ID, "fan-chat-1") == 1 + upgrade
@@ -1092,7 +1199,7 @@ def test_previous_choice_requires_an_explicit_shared_period(tmp_path, monkeypatc
     old = vault.set_policy(ACCOUNT, "finite", finite_horizon_days=old_days, creator_action_ref="previous")
     assert seed_message(db, sent_at=NOW - timedelta(days=old_days // 2))
     monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
-    assert MigrationRunner(db).run() == [48, 49]
+    assert MigrationRunner(db).run() == [48, 49, 50]
     with db.read() as c:
         policy = account_retention(c, ACCOUNT)
         assert policy == old and policy.finite_horizon_days == old_days
@@ -1160,6 +1267,7 @@ def test_shortening_then_extending_across_interrupted_cleanup(tmp_path, monkeypa
     monkeypatch.setattr(retention, "monotonic", count().__next__)
     path = tmp_path / "policy.db"
     db = database(path)
+    legacy_account(db)
     vault = CreatorVaultRetention(db, clock=lambda: NOW)
     vault.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="start")
     for age in (365, days):
@@ -1212,6 +1320,8 @@ def test_archive_recovery_finishes_partial_shortening(tmp_path, monkeypatch, ope
     monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
     path = tmp_path / "live.db"
     db = _previous_store(tmp_path, 47) if operation == "migration" else database(path)
+    if operation != "migration" and short_days == 30:
+        legacy_account(db)
     vault = CreatorVaultRetention(db, clock=lambda: now)
     vault.set_policy(ACCOUNT, "finite", finite_horizon_days=365, creator_action_ref="start")
     cutoff = now - timedelta(days=short_days)
@@ -1246,6 +1356,7 @@ def test_archive_recovery_finishes_partial_shortening(tmp_path, monkeypatch, ope
         restore_canonical_with_deletion_barriers(backup, db.path)
     reopened = CanonicalSQLite(db.path)
     vault = CreatorVaultRetention(reopened)
+    assert vault.policy(ACCOUNT).working_days == (30 if operation == "migration" else short_days)
     assert {row["scope_key"] for row in vault.barriers(ACCOUNT)} == {"first", "due", "late"}
     assert get_message(reopened, "due") is None and get_message(reopened, "kept") is not None
     vault.set_policy(ACCOUNT, "indefinite_until_delete", creator_action_ref="long")

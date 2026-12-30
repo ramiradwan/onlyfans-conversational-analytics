@@ -819,9 +819,9 @@ def test_populated_v14_upgrade_preserves_exact_rows_and_rolls_back_failure(contr
     with database.read() as db:
         assert snapshot(db) == before
         assert storage_high_water(db) == before_high_water
-    assert MigrationRunner(database).run() == list(range(24, 50))
+    assert MigrationRunner(database).run() == list(range(24, 51))
     with database.read() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 49
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 50
         assert not db.execute('SELECT 1 FROM knowledge_jobs WHERE terminal_profile IS NOT NULL '
                               'OR retry_sha256 IS NOT NULL').fetchone()
         for table in ('text_analysis_enrollment_capsules', 'text_analysis_account_current', 'text_analysis_enrollment_commands'):

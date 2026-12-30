@@ -52,7 +52,7 @@ UNLUCKY = " #weekend"
 @pytest.mark.parametrize("days", [30, 90, 365, None], ids=["off", "quarter", "year", "unlimited"])
 def test_follow_matches_fresh_archive_rebuild(tmp_path, monkeypatch, days):
     monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "open")
-    world = World(tmp_path)
+    world = World(tmp_path, working_days=30 if days == 30 else 90)
     account, = world.accounts
     if days != 30:
         world.retention.set_policy(account.name, "indefinite_until_delete" if days is None else "finite",
@@ -71,6 +71,68 @@ def test_follow_matches_fresh_archive_rebuild(tmp_path, monkeypatch, days):
     world.open(fresh)
     world.follow()
     assert (stored_rows(world), stored_sums(world)) == incremental
+
+
+def test_new_account_can_compare_two_complete_months_without_archive(tmp_path):
+    world = World(tmp_path)
+    world.now = world.now.replace(month=3, day=1, hour=0)
+    account, = world.accounts
+    assert not world.retention.policy(account.name).enabled
+    chat = world.add_chat(account)
+    current = {world.add_message(account, chat, world.now.replace(month=month, day=day))
+               for month, day in ((1, 1), (1, 31), (2, 1), (2, 28))}
+    boundary = world.add_message(account, chat, world.now - timedelta(days=90))
+    world.follow()
+    assert {row.message_id for row in stored_rows(world, account).values()} == current
+    assert world.retention.enforce(account.name) == [boundary]
+    world.follow()
+    assert {row.message_id for row in stored_rows(world, account).values()} == current
+
+
+def test_daily_check_skips_expired_text_and_repairs_current_score_before_cleanup(tmp_path):
+    world = World(tmp_path, working_days=30)
+    world.now = world.now.replace(hour=0, minute=0, second=0, microsecond=0)
+    world.now -= timedelta(microseconds=1)
+    account, = world.accounts
+    chat = world.add_chat(account)
+    old = world.add_message(account, chat, world.now - timedelta(days=30) + timedelta(microseconds=1))
+    current = world.add_message(account, chat, world.now)
+    world.follow()
+    assert len(stored_rows(world)) == 2
+    assert change_rows(world, "UPDATE message_analysis SET score=score+1 WHERE message_id=?", (current,)) == 1
+
+    world.now += timedelta(microseconds=1)
+    assert reason(world, account) == "expired"
+    with patch.object(Analyzer, "__call__", wraps=world.analyzer.__call__) as analyze:
+        world.follow()
+    assert [call.args[1]["message_id"] for call in analyze.call_args_list] == [current]
+    assert value(world, "SELECT count(*) FROM message_analysis WHERE message_id=?", old) == 0
+    assert value(world, "SELECT repairs FROM message_analysis_accounts") == 1
+    with world.read(account) as state:
+        assert state.creator_metrics.message_count == 1
+
+
+def test_worker_rechecks_the_deadline_after_analysis_before_saving(tmp_path):
+    world = World(tmp_path, working_days=30)
+    account, = world.accounts
+    chat = world.add_chat(account)
+    old = world.add_message(account, chat, world.now - timedelta(days=30) + timedelta(seconds=1))
+    current = world.add_message(account, chat, world.now)
+    write = world.worker._write
+
+    def cross_deadline(group):
+        if any(getattr(row, "message_id", None) == old for _, row in group.outcomes):
+            world.now += timedelta(seconds=1)
+            write(group)
+            assert not stored_rows(world)
+            world.worker._write = write
+        else:
+            write(group)
+
+    world.worker._write = cross_deadline
+    world.follow()
+    assert world.worker._write == write
+    assert value(world, "SELECT message_id FROM message_analysis") == current
 
 
 def test_gate_rollback_does_not_stall_a_second_account(tmp_path, monkeypatch):
@@ -160,7 +222,7 @@ def test_random_changes_leave_the_rows_equal_to_a_new_analysis(template, tmp_pat
         world.rows.path.unlink()
         world.open(world.folder)
     else:
-        world = World(tmp_path, ("first", "second"), seed=seed, unlucky=UNLUCKY)
+        world = World(tmp_path, ("first", "second"), seed=seed, unlucky=UNLUCKY, working_days=30)
         for account in world.accounts:
             world.fill(account, 40, 6)
     world.follow()

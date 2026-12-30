@@ -113,7 +113,7 @@ def test_deleted_locator_ages_out_independently_of_the_follower(tmp_path, analyt
     database = f.repositories.database
     try:
         with database.transaction() as db:
-            insert_message(db, "chat-0", "due", NOW - timedelta(days=30))
+            insert_message(db, "chat-0", "due", NOW - timedelta(days=90))
             locator, = db.execute("SELECT rowid FROM account_messages WHERE message_id='due'").fetchone()
         f.follow()
         with database.read() as db:

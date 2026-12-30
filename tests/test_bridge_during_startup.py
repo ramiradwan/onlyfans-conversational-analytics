@@ -445,23 +445,19 @@ def test_an_activation_waits_for_the_state_that_names_a_removal(inbox, monkeypat
         assert [item["removals"] for item in lists(frames)] == [count]
 
 
-def test_a_removal_right_after_the_first_list_brings_another_one(inbox, monkeypatch):
+def test_a_removal_right_after_the_first_list_brings_another_one(inbox):
     seed()
-    removals, snapshot = transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID), transport_manager.send_snapshot
-    calls = []
-
-    async def listed(*args, **kwargs):
-        await snapshot(*args, **kwargs)
-        calls.append(None)
-        if len(calls) == 1:
-            await asyncio.to_thread(expire)
-
-    monkeypatch.setattr(transport_manager, "send_snapshot", listed)
+    removals = transport_manager.canonical_database.deletion_count(DEV_ACCOUNT_ID)
     inbox.become("ready")
     with inbox.client.websocket_connect("/ws/bridge") as socket:
         page = connect(socket)
         assert startup(socket)["removals"] == removals
-        frames = until_companion(socket) + the_rest(inbox.client, page, socket)
+        # A queued list can still be superseded. Expire only after the page receives it.
+        frames = until(socket, lambda frame: frame["type"] == "state.snapshot")
+        assert frames[-1]["payload"]["removals"] == removals
+        assert expire() == removals + 1
+        frames += until(socket, lambda frame: frame["type"] == "state.snapshot")
+        frames += the_rest(inbox.client, page, socket)
     assert [item["removals"] for item in lists(frames)] == [removals, removals + 1]
 
 

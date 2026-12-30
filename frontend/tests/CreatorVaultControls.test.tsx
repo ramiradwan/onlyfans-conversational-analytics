@@ -29,6 +29,7 @@ const disabled: CreatorVaultStatus = {
     policy_type: 'disabled',
     finite_horizon_days: null,
     shared: false,
+    working_days: 30,
     oldest_message_at: null,
     revision: 0,
   },
@@ -47,6 +48,7 @@ const enabled: CreatorVaultStatus = {
     policy_type: 'finite',
     finite_horizon_days: 365,
     shared: false,
+    working_days: 30,
     oldest_message_at: null,
     revision: 1,
   },
@@ -87,7 +89,7 @@ function result(
   };
 }
 
-const ARCHIVE_OFF = 'Messages stay for up to 30 days and analysis for up to 90 days.';
+const ARCHIVE_OFF = 'Messages stay for up to 30 days and results for up to 90 days.';
 // An open dialog hides the page behind it from assistive technology, so checks made then look past that.
 const archiveButton = () => screen.getByRole('button', { name: /^(Set up|Change) archive$/ });
 
@@ -131,7 +133,7 @@ describe('CreatorVaultControls', () => {
 
     const submit = archiveDialog.getByRole('button', { name: 'Turn on archive' });
     const field = archiveDialog.getByRole('spinbutton', { name: 'Days to keep messages', description: 'Enter 90 to 36,500.' });
-    expect(archiveDialog.getByText(/Analysis expires within 90 days, even with Archive on/)).toBeTruthy();
+    expect(archiveDialog.getByText(/Results expire within 90 days, even with Archive on/)).toBeTruthy();
     expect(archiveDialog.getByText(/Both periods start when each message was sent/)).toBeTruthy();
     expect(archiveDialog.getByText(/turning Archive off can permanently delete older records/)).toBeTruthy();
     expect(archiveDialog.getByText(/Extension Privacy Notice in extension settings/)).toBeTruthy();
@@ -172,6 +174,25 @@ describe('CreatorVaultControls', () => {
     expect(await screen.findByText(ARCHIVE_OFF)).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(archiveButton().textContent).toBe('Set up archive');
+  });
+
+  it('shows the 90-day default before setup and when turning Archive off for a new account', async () => {
+    const initial: CreatorVaultStatus = { ...disabled, policy: { ...disabled.policy, working_days: 90 } };
+    const saved: CreatorVaultStatus = { ...enabled, policy: { ...enabled.policy, working_days: 90 } };
+    const command: CreatorVaultApi['command'] = async (input) => result(input, saved);
+    render(<ThemeProvider theme={theme} defaultMode="light">
+      <CreatorVaultControls api={{ get: async () => initial, command, exportDocument: vi.fn() }} />
+    </ThemeProvider>);
+    const label = 'Messages and results stay for up to 90 days.';
+    expect(await screen.findByText(label)).toBeTruthy();
+    fireEvent.click(archiveButton());
+    expect(screen.getByText('With Archive off, the app keeps messages for up to 90 days.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Turn on archive' }));
+    await screen.findByText('Messages for 365 days. Analysis for up to 90 days.');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.click(archiveButton());
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off archive' }));
+    expect(screen.getByRole('dialog').textContent).toContain(label);
   });
 
   it.each([[7, 30], [30, 30], [31, 31]])('says for an archive of %s days that messages stay for %s', async (stored, kept) => {
@@ -246,6 +267,7 @@ describe('CreatorVaultControls', () => {
           policy_type: 'indefinite_until_delete',
           finite_horizon_days: null,
           shared: false,
+          working_days: 30,
           oldest_message_at: null,
           revision: 1,
         },

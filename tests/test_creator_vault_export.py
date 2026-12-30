@@ -136,8 +136,8 @@ def test_a_short_archive_exports_what_the_working_time_keeps(tmp_path: Path) -> 
     def exported(now):
         return [message["message_id"] for message in CreatorVaultExporter(db, clock=lambda: now).build(ACCOUNT).messages]
 
-    assert exported(NOW + timedelta(days=27)) == ["message-1"]
-    assert exported(NOW + timedelta(days=28)) == []
+    assert exported(NOW + timedelta(days=87)) == ["message-1"]
+    assert exported(NOW + timedelta(days=88)) == []
 
 
 def test_export_after_creator_deletion_reports_empty_live_vault_without_external_delete_claim(tmp_path: Path) -> None:

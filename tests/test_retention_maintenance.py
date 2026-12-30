@@ -67,7 +67,7 @@ def seed_message(db: CanonicalSQLite, *, sent_at: datetime) -> None:
 
 def test_runtime_maintenance_expires_idle_working_content(tmp_path: Path) -> None:
     db = database(tmp_path / "canonical.sqlite3")
-    seed_message(db, sent_at=NOW - timedelta(days=31))
+    seed_message(db, sent_at=NOW - timedelta(days=91))
 
     result = RetentionMaintenance(db, clock=lambda: NOW).run_once()
 
@@ -118,7 +118,7 @@ def test_a_backup_in_use_does_not_make_the_sweep_incomplete(tmp_path: Path, monk
     from app.services import retention_maintenance
 
     db = database(tmp_path / "canonical.sqlite3")
-    seed_message(db, sent_at=NOW - timedelta(days=31))
+    seed_message(db, sent_at=NOW - timedelta(days=91))
 
     def in_use(root, *, now):
         raise PermissionError(str(root))

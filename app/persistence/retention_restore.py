@@ -199,7 +199,7 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority, *, n
             (installation, request, digest),
         )
     from app.persistence.contributions import retire_scope
-    from app.persistence.retention import CreatorVaultRetention
+    from app.persistence.retention import CreatorVaultRetention, LEGACY_WORKING_DAYS
 
     for row in authority.policies:
         account = row["creator_account_id"]
@@ -212,16 +212,16 @@ def _merge_authority(connection: sqlite3.Connection, authority: _Authority, *, n
         connection.execute(
             """INSERT INTO archive_policies(
                    creator_account_id,vault_enabled,policy_type,finite_horizon_days,activated_at,
-                   creator_action_ref,policy_revision,indefinite_gate_state,updated_at,shared_archive)
+                   creator_action_ref,policy_revision,indefinite_gate_state,updated_at,shared_archive,working_days)
                VALUES (:creator_account_id,:vault_enabled,:policy_type,:finite_horizon_days,:activated_at,
-                   :creator_action_ref,:policy_revision,:indefinite_gate_state,:updated_at,:shared_archive)
+                   :creator_action_ref,:policy_revision,:indefinite_gate_state,:updated_at,:shared_archive,:working_days)
                ON CONFLICT(creator_account_id) DO UPDATE SET
                    vault_enabled=excluded.vault_enabled,policy_type=excluded.policy_type,
                    finite_horizon_days=excluded.finite_horizon_days,activated_at=excluded.activated_at,
                    creator_action_ref=excluded.creator_action_ref,policy_revision=excluded.policy_revision,
                    indefinite_gate_state=excluded.indefinite_gate_state,updated_at=excluded.updated_at,
-                   shared_archive=excluded.shared_archive""",
-            {"shared_archive": 0, **dict(row)},
+                   shared_archive=excluded.shared_archive,working_days=excluded.working_days""",
+            {"shared_archive": 0, "working_days": LEGACY_WORKING_DAYS, **dict(row)},
         )
         if old is None or old["vault_enabled"] != row["vault_enabled"]:
             CreatorVaultRetention._update_membership(

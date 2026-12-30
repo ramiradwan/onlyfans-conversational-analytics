@@ -628,7 +628,7 @@ def test_snapshot_replays_a_replaced_head_before_history_and_both_views_keep_the
     check_views("head_not_reconciled")
     history.commit_delta(key, delta(4, {"type": "coverage.observed", "evidence": evidence[3]}))
     check_views("chat_unreadable")
-    now += timedelta(days=31)
+    now += timedelta(days=91)
     expired = projection.window_snapshot(ACCOUNT_ID)["conversations"][0]["coverage"]
     assert expired["boundary"] is None and expired["reason_code"] == "chat_unreadable"
     check_views("chat_unreadable")

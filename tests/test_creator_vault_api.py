@@ -905,6 +905,7 @@ def test_creator_vault_commands_are_creator_authorized_and_gate_indefinite() -> 
             "finite_horizon_days": None,
             "revision": 0,
             "shared": False,
+            "working_days": 90,
             "oldest_message_at": None,
         }
         assert initial.json()["capabilities"]["indefinite_retention"] is False
@@ -927,6 +928,7 @@ def test_creator_vault_commands_are_creator_authorized_and_gate_indefinite() -> 
             "finite_horizon_days": 365,
             "revision": 1,
             "shared": False,
+            "working_days": 90,
             "oldest_message_at": None,
         }
 
@@ -975,7 +977,7 @@ def test_shared_period_requires_current_confirmation(monkeypatch):
         monkeypatch.setattr("app.persistence.retention.EXPIRY_GROUP_SIZE", 1)
         monkeypatch.setattr("app.api.endpoints.creator_vault.SWEEP_TRANSACTION_SECONDS", 0)
         for key in ("late-1", "late-2"):
-            seed_message(message_id=key, sent_at=NOW - timedelta(days=31))
+            seed_message(message_id=key, sent_at=NOW - timedelta(days=91))
         changed = post_command(client, command, csrf=creator_csrf())
         assert changed.status_code == 200 and changed.json()["status"]["policy"]["shared"]
         assert changed.json()["status"]["policy"]["revision"] == command["expected_revision"] + 1
@@ -1013,7 +1015,7 @@ def test_every_policy_command_starts_the_replay_that_opens_the_inbox(monkeypatch
     with TestClient(app) as client:
         with database.transaction() as connection:
             connection.execute("UPDATE archive_membership SET source_event_at=? WHERE message_id='message-1'",
-                               ((NOW - timedelta(days=31)).isoformat(),))
+                               ((NOW - timedelta(days=91)).isoformat(),))
         assert CreatorVaultRetention(database).enforce(DEV_ACCOUNT_ID) == ["message-1"]
         revision = CreatorVaultRetention(database).policy(DEV_ACCOUNT_ID).revision
         assert post_command(client, dict(command, expected_revision=revision), csrf=creator_csrf()).status_code == 200

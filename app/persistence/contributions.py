@@ -20,7 +20,7 @@ from app.persistence.committed_results import (
     MAX_MEMBERS, CommittedValidation, ResultReader, load as _load, origin_scope, sha as _sha, validate_committed,
 )
 from app.persistence.database import capacity_values, retention_utc_us
-from app.persistence.retention import account_retention
+from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS, account_retention
 from app.persistence.findings_selection import remove_in
 from app.persistence.seal_integrity import SealDigestInput, SealMember, seal_digest, verify_profile
 from app.security.runtime_policy import RuntimePolicy, authorized_account
@@ -510,6 +510,10 @@ class ContributionRepository:
             return None
         retention = account_retention(db, row[0])
         days = retention.preview_days if preview else retention.source_days
+        # Before migration 49 the signed manifest always used a 90-day
+        # issue period. Reading it still requires a live source.
+        if not preview and db.execute("PRAGMA user_version").fetchone()[0] < 49:
+            days = PARTICIPANT_ANALYTICS_MAX_DAYS
         return None if days is None else row[1] / 1_000_000 + days * 86_400
 
     def stage_member(self, token, ordinal, frame, *, policy):
@@ -930,7 +934,6 @@ def retire_expired(connection, now, account_id=None, *, source_sweep=False):
                               (account_id,)).fetchone():
             _retire_archive_results(connection, now, account_id, source_sweep)
             return
-    from app.persistence.retention import PARTICIPANT_ANALYTICS_MAX_DAYS
     retention_period = timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
     cutoff_time = now - retention_period
     cutoff = cutoff_time.isoformat()

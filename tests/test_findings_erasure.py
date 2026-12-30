@@ -1101,7 +1101,7 @@ def one_message(x, retention, service, build):
 
 
 def expired_messages(x, retention, service, build):
-    x.f.clock.now += timedelta(days=20, minutes=5)
+    x.f.clock.now += timedelta(days=80, minutes=5)
     assert set(retention.enforce(ACCOUNT)) == {'a1', 'a3'}
     finish(service)
     return {'a1', 'a3'}

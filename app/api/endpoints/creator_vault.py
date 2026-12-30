@@ -60,6 +60,7 @@ class VaultPolicyResponse(BaseModel):
     finite_horizon_days: int | None
     revision: int
     shared: bool
+    working_days: Literal[30, 90]
     oldest_message_at: datetime | None
 
 
@@ -138,6 +139,7 @@ def _status(account_id: str) -> VaultStatusResponse:
             finite_horizon_days=policy.finite_horizon_days,
             revision=policy.revision,
             shared=policy.shared,
+            working_days=policy.working_days,
             oldest_message_at=oldest,
         ),
         capabilities=VaultCapabilitiesResponse(

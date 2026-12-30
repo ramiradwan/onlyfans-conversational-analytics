@@ -275,7 +275,11 @@ def samples(tmp_path_factory):
         root = tmp_path_factory.mktemp(f"expiry-{size}")
         db = _store(root / "seed.db")
         spacing = (END - START) / size
+        from tests.test_creator_vault_retention import legacy_account
+
         _seed(db, size, spacing)
+        # Keep the 30-day workload and its measured budgets comparable across upgrades.
+        legacy_account(db, ACCOUNT_ID)
         record = os.environ.get("RETENTION_COST_TRACE") == "1"
         if record:
             with db.read() as cx:

@@ -482,7 +482,7 @@ def test_retention_cleanup_notifies_only_accounts_with_expired_sources(tmp_path)
     from tests.test_retention_maintenance import database, seed_message, NOW as RETENTION_NOW, ACCOUNT as RETENTION_ACCOUNT
     from app.services.retention_maintenance import RetentionMaintenance
     db = database(tmp_path / "retained.sqlite3")
-    seed_message(db, sent_at=RETENTION_NOW-timedelta(days=31))
+    seed_message(db, sent_at=RETENTION_NOW-timedelta(days=91))
     calls = []
     maintenance = RetentionMaintenance(db, clock=lambda: RETENTION_NOW, on_source_change=calls.append)
     assert maintenance.run_once().expired_message_count == 1
@@ -547,7 +547,7 @@ def test_cache_notification_failure_does_not_stop_retention(stored):
     from app.services.retention_maintenance import RetentionMaintenance
     def failed(account):
         raise RuntimeError("synthetic private notification failure")
-    result = RetentionMaintenance(stored.database, clock=lambda: FIXTURE_NOW+timedelta(days=31),
+    result = RetentionMaintenance(stored.database, clock=lambda: FIXTURE_NOW+timedelta(days=91),
                                   on_source_change=failed).run_once()
     assert result.expired_message_count == 4
 

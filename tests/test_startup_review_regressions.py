@@ -469,7 +469,7 @@ async def watched(monkeypatch):
     projection = InMemoryTransportManager(repositories).projection
     async with connected(database, "first") as connection:
         connection.delete = lambda: retention.delete_message("first", "message-1")
-        connection.expire = lambda: retention.enforce("first", now=vault.NOW + timedelta(days=30))
+        connection.expire = lambda: retention.enforce("first", now=vault.NOW + timedelta(days=90))
         connection.finish = lambda: projection.catch_up("first")
         yield connection
 
