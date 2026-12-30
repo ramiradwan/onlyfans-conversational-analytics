@@ -77,7 +77,7 @@ function harness(mode = 'full', confirmed = true, prerendering = false, previous
     event(name, value = {}) { listeners.get(name)?.(value); },
     activate() { document.prerendering = false; documentListeners.get('prerenderingchange')?.(); },
     requests: () => requests,
-    reinstall() { context.__OFCA_CAPTURE_MODE__ = mode; vm.runInContext(bundle, context); },
+    reinstall(nextMode = mode) { context.__OFCA_CAPTURE_MODE__ = nextMode; vm.runInContext(bundle, context); },
     control(action) { listeners.get('message')?.({ source: window, origin: window.location.origin,
       data: { type: 'ofca.capture.control', version: PAGE_CONTROL_VERSION, action } }); },
     rawControl(data) { listeners.get('message')?.({ source: window, origin: window.location.origin, data }); },
@@ -96,6 +96,70 @@ test('current identity response carries bounded display labels and never reuses 
   assert.deepEqual(latest(), { creator_account_id: 'creator-two' });
   await h.respond('/api2/v2/users/me', { id: 'creator-three', name: '\u202eevil', username: ' next_handle ' });
   assert.deepEqual(latest(), { creator_account_id: 'creator-three', username: 'next_handle' });
+});
+
+const accountPath = '/api2/v2/users/me';
+const profile = { id: 'creator-a', name: 'Synthetic', username: 'synthetic_a' };
+const profiles = h => h.posts.filter(post => post.authenticated_profile).map(post => post.authenticated_profile);
+
+test('changing capture mode keeps the account number and requires a fresh profile for labels', async () => {
+  for (const [before, after] of [['preview', 'identity'], ['preview', 'full'], ['identity', 'full']]) {
+    const h = harness(before);
+    await h.respond(accountPath, profile);
+    h.posts.length = 0;
+    h.reinstall(after);
+    h.control('resume');
+    h.control('refresh_identity');
+    assert.deepEqual(profiles(h), [{ creator_account_id: profile.id }]);
+    await h.respond('/api2/v2/init', { user: profile });
+    assert.deepEqual(profiles(h).at(-1), {
+      creator_account_id: profile.id, display_name: profile.name, username: profile.username,
+    });
+    assert.equal(h.requests(), 2);
+  }
+});
+
+test('a pause clears labels even if a profile request crosses pause or starts while paused', async () => {
+  for (const start of ['before', 'during']) {
+    const h = harness();
+    await h.respond(accountPath, profile);
+    h.posts.length = 0;
+    if (start === 'during') h.control('pause');
+    let release;
+    h.setFetch(() => new Promise(resolve => { release = resolve; }));
+    const pending = h.window.fetch(accountPath);
+    if (start === 'before') h.control('pause');
+    h.control('resume');
+    h.control('refresh_identity');
+    release(new Response(JSON.stringify({ ...profile, id: 'creator-b' })));
+    await pending;
+    await flush();
+    assert.deepEqual(profiles(h), [{ creator_account_id: profile.id }, { creator_account_id: 'creator-b' }]);
+    h.control('reset_identity');
+    h.control('resume');
+    h.control('refresh_identity');
+    assert.equal(profiles(h).length, 2);
+  }
+});
+
+test('skip superseded account responses before copying fetch or reading XHR', async () => {
+  const h = harness();
+  let clones = 0, reads = 0, release;
+  const response = new Response('{}');
+  response.clone = () => { clones++; return new Response('{}'); };
+  h.setFetch(() => new Promise(resolve => { release = resolve; }));
+  const pending = h.window.fetch(accountPath);
+  const xhr = new h.Xhr();
+  Object.defineProperty(xhr, 'responseText', { get() { reads++; return '{}'; }, set() {} });
+  xhr.open('GET', '/api2/v2/init');
+  xhr.send();
+  await h.respond(accountPath, profile);
+  release(response);
+  xhr.complete({});
+  assert.equal(await pending, response);
+  await flush();
+  assert.deepEqual({ clones, reads }, { clones: 0, reads: 0 });
+  assert.equal(profiles(h).at(-1).display_name, profile.name);
 });
 
 const ownEcho = Object.freeze({
@@ -338,7 +402,7 @@ test('a delayed stop from the previous bridge cannot retire the new page hook', 
 });
 
 test('a hook with obsolete controls or an obsolete response reader is retired', () => {
-  for (const version of ['3', '3:3']) {
+  for (const version of ['3', '3:3', '3:3:2']) {
     let stopped = 0;
     harness('full', false, false, { version, stop() { stopped++; }, configure() {} });
     assert.equal(stopped, 1);
