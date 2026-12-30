@@ -16,7 +16,8 @@ from app.persistence import sqlite_api as sqlite3
 from app.persistence.database import EXPIRY_WORK, CanonicalSQLite, canonical_validation_cache, retention_utc_us
 from app.persistence.deletion_scope import DAY_US, was_deleted
 
-WORKING_RAW_MAX_DAYS = 30
+LEGACY_WORKING_DAYS = 30
+WORKING_RAW_MAX_DAYS = 90
 PARTICIPANT_ANALYTICS_MAX_DAYS = 90
 MANAGED_RECOVERY_MAX_DAYS = 30
 EXPIRY_GROUP_SIZE = 50
@@ -39,6 +40,7 @@ class ArchivePolicy:
     revision: int
     indefinite_gate_open: bool
     shared: bool = False
+    working_days: int = WORKING_RAW_MAX_DAYS
 
     @property
     def analysis_days(self) -> int | None:
@@ -48,10 +50,13 @@ class ArchivePolicy:
     def source_days(self) -> int | None:
         """A result requiring the message ends when either purpose ends.
 
-        A confirmed switch back to working storage has a 90-day analysis
-        ceiling but its source expires at 30, even during a partial sweep.
+        Cleanup can lag behind expiry. The analysis limit never extends
+        the time available to use the message itself.
         """
-        return kept_days(self) if self.shared else self.analysis_days
+        limit = self.analysis_days
+        if limit is None:
+            return kept_days(self)
+        return min(kept_days(self) or limit, limit)
 
     @property
     def preview_days(self) -> int:
@@ -105,14 +110,14 @@ def kept_days(policy: ArchivePolicy, working: int = 1, vault: int = 1) -> int | 
     if vault and policy.policy_type == "indefinite_until_delete":
         return None
     # Only a finite policy has a horizon.
-    return max(WORKING_RAW_MAX_DAYS * working, (policy.finite_horizon_days or 0) * vault)
+    return max(policy.working_days * working, (policy.finite_horizon_days or 0) * vault)
 
 
 def account_retention(connection: sqlite3.Connection, account: str) -> ArchivePolicy:
     """Resolve the current period in the same snapshot as the messages it governs."""
     row = connection.execute("SELECT * FROM archive_policies WHERE creator_account_id=?", (account,)).fetchone()
     if row is None:
-        return ArchivePolicy(account, False, "disabled", None, 0, False)
+        return ArchivePolicy(account, False, "disabled", None, 0, False, working_days=LEGACY_WORKING_DAYS)
     # A closed gate restores the working analysis limit for this account.
     # Other accounts must still be able to advance and erase results.
     return CreatorVaultRetention._policy(row)
@@ -262,19 +267,18 @@ class CreatorVaultRetention:
             supports_shared = gate_open and "shared_archive" in row.keys()
             new = ArchivePolicy(account, enabled, policy_type, finite_horizon_days,
                                 old.revision + 1, policy_type == "indefinite_until_delete",
-                                supports_shared and policy_type != "export_and_delete")
+                                supports_shared and policy_type != "export_and_delete", old.working_days)
             # Retire expired sources under the old decision. The final check and
             # change share the write lock, including against a concurrent import.
-            if supports_shared:
-                if due_until(kept_days(new), current) < due_until(kept_days(old), current):
-                    due = self._due_messages(connection, account, old, current)
-                    with canonical_validation_cache(connection):
-                        _, finished = self._expire_messages(connection, account, due, now, monotonic() + sweep_seconds)
-                    if not finished:
-                        return None
-                if due_until(new.source_days, current) < due_until(old.source_days, current):
-                    from app.persistence.contributions import retire_expired
-                    retire_expired(connection, current, account)
+            if due_until(kept_days(new), current) < due_until(kept_days(old), current):
+                due = self._due_messages(connection, account, old, current)
+                with canonical_validation_cache(connection):
+                    _, finished = self._expire_messages(connection, account, due, now, monotonic() + sweep_seconds)
+                if not finished:
+                    return None
+            if due_until(new.source_days, current) < due_until(old.source_days, current):
+                from app.persistence.contributions import retire_expired
+                retire_expired(connection, current, account)
             if connection.execute("PRAGMA user_version").fetchone()[0] >= 33:
                 # An earlier sweep may still be waiting for inbox replay.
                 connection.execute(
@@ -514,7 +518,7 @@ class CreatorVaultRetention:
                            participant=message["sender_platform_user_id"], at=message["sent_at"], imported_at=now):
                 raise RetentionPolicyError("message was deleted")
             days = account_kept_days(connection, creator_account_id)
-            if policy.shared and retention_utc_us(message["sent_at"]) <= due_until(days, current):
+            if retention_utc_us(message["sent_at"]) <= due_until(days, current):
                 raise RetentionPolicyError("message is outside the archive period")
             chat = {
                 "chat_id": chat_id,
@@ -844,6 +848,7 @@ class CreatorVaultRetention:
                                  else int(row["finite_horizon_days"])),
             revision=int(row["policy_revision"]),
             indefinite_gate_open=row["indefinite_gate_state"] == "open",
+            working_days=row["working_days"] if "working_days" in row.keys() else LEGACY_WORKING_DAYS,
             shared=("shared_archive" in row.keys() and bool(row["shared_archive"])
                     and (production_indefinite_gate_open() if gate_open is None else gate_open)),
         )

@@ -526,6 +526,7 @@ describe('critical accessibility gates', () => {
           policy_type: 'finite',
           finite_horizon_days: 365,
           shared: false,
+          working_days: 90,
           oldest_message_at: null,
           revision: 1,
         },

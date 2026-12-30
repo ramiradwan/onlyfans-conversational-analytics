@@ -524,8 +524,8 @@ function vaultApi(journey: StoryJourneyName): CreatorVaultApi {
   const status: CreatorVaultStatus = {
     creator_account_id: ACCOUNT,
     policy: journey === 'populated'
-      ? { enabled: true, policy_type: 'finite', finite_horizon_days: 365, shared: true, oldest_message_at: '2026-03-15T10:00:00Z', revision: 2 }
-      : { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, oldest_message_at: null, revision: 0 },
+      ? { enabled: true, policy_type: 'finite', finite_horizon_days: 365, shared: true, working_days: 90, oldest_message_at: '2026-03-15T10:00:00Z', revision: 2 }
+      : { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, working_days: 90, oldest_message_at: null, revision: 0 },
     capabilities: {
       finite_retention: true,
       indefinite_retention: true,

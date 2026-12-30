@@ -99,8 +99,10 @@ class Analyzer(MessageAnalyzer):
 class World:
     """The two files, the app's writers, a clock and the worker under test."""
 
-    def __init__(self, folder, accounts=("first",), *, seed=1, archive=False, now=NOW, catalogs=(None, None), unlucky=None) -> None:
+    def __init__(self, folder, accounts=("first",), *, seed=1, archive=False, working_days=90,
+                 now=NOW, catalogs=(None, None), unlucky=None) -> None:
         self.random, self.now, self.archive, self.catalogs = Random(seed), now, archive, catalogs
+        self.working_days = working_days
         self.analyzer = Analyzer(unlucky)
         self.accounts = [Account(name) for name in accounts]
         self.number, self.admitted = 0, True
@@ -164,6 +166,10 @@ class World:
                 (self.history.commit_snapshot, dict(frame_kind="commit", chunk_count=0))):
             result = write(account.key, account.frame("ingest.snapshot", {**snapshot, **document}))
             assert result.status == "accepted", result
+        if self.working_days == 30:
+            with self.messages.transaction() as db:
+                assert db.execute("UPDATE archive_policies SET working_days=30 WHERE creator_account_id=?",
+                                  (account.name,)).rowcount == 1
         if self.archive:
             self.retention.set_policy(account.name, "finite", finite_horizon_days=365, creator_action_ref="archive")
 
@@ -216,6 +222,8 @@ class World:
                        (20_000 - keep, account.name))
 
     def cut(self) -> int:
+        if not self.archive and self.working_days == 30:
+            return microseconds(self.now - timedelta(days=30))
         return microseconds(self.now - RESULT_RETENTION) + EXPIRY_MARGIN_US
 
     @contextmanager
@@ -586,7 +594,7 @@ def _check_equal(world: World) -> None:
 
 def check_nothing_removed_is_shown(world: World) -> int:
     """Whatever the reader hands out belongs to a message that is there now, and a complete answer counts each of them."""
-    shown, oldest = 0, microseconds(world.now - RESULT_RETENTION)
+    shown, oldest = 0, microseconds(world.now - (RESULT_RETENTION if world.archive else timedelta(days=world.working_days)))
     with world.opened():
         for account in world.accounts:
             try:

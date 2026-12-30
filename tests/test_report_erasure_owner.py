@@ -328,6 +328,12 @@ def sweep(f):
     return RetentionMaintenance(f.repositories.database, clock=lambda: f.clock.now).run_once().expired_message_count
 
 
+def expire_oldest(f):
+    # The oldest messages in the report fixtures are 80 days old.
+    f.clock.now += timedelta(days=10)
+    return sweep(f)
+
+
 def rows(f, table):
     with f.stores.projections.database.read() as db:
         return db.execute(f'SELECT count(*) FROM {table} WHERE account_ref=?', (REF,)).fetchone()[0]
@@ -343,7 +349,7 @@ def expire_one_per_sweep(tmp_path, schema, chats, projection):
         assert rows(f, 'nlp_report_state') == 1 and not rows(f, 'nlp_accounts')
         operations, service, work = erasure_service(f, projection)
         # The oldest message is eight days old and the next is a minute younger.
-        f.clock.now += timedelta(days=22, seconds=30)
+        f.clock.now += timedelta(days=82, seconds=30)
         released = []
         for _ in range(3):
             assert sweep(f) == 1
@@ -369,7 +375,7 @@ def test_enrolled_account_without_queued_sources_finishes_in_one_step(env, proje
     with f.stores.projections.database.read() as db:
         before = tuple(db.execute('SELECT admission_epoch,queue_epoch FROM nlp_accounts').fetchone())
     operations, service, work = erasure_service(f, projection)
-    assert sweep(f) == 1
+    assert expire_oldest(f) == 1
     assert erase(operations, service)
     assert work == dict(steps=1, pages=0, messages=0)
     with f.stores.projections.database.read() as db:
@@ -408,7 +414,7 @@ async def _deletion_worker(monkeypatch, tmp_path, erase=None, places=dict.fromke
         db.execute("""INSERT INTO account_messages(creator_account_id,message_id,chat_id,sender_platform_user_id,text,
             sent_at,direction,content_hash,winning_stream_epoch,winning_source_seq,is_deleted,updated_at)
             VALUES (?,'old','chat','fan','synthetic',?,'inbound','message-hash',1,1,0,?)""",
-            (ACCOUNT, (now - timedelta(days=31)).isoformat(), stamp))
+            (ACCOUNT, (now - timedelta(days=91)).isoformat(), stamp))
     operations = ManagedDeletionOperations(database)
 
     async def project(account_id):
@@ -702,7 +708,7 @@ def test_expired_message_is_erased_by_key_in_every_consumer_state(env, case, pro
         kept = {table: db.execute(f"SELECT count(*) FROM {table} WHERE message_id!='a1'").fetchone()[0]
                 for table in ('nlp_sources', 'nlp_report_sources', 'nlp_report_findings')}
     operations, service, work = erasure_service(f, projection)
-    assert sweep(f) == 1
+    assert expire_oldest(f) == 1
     for consumer in first:
         if consumer == 'queue':
             x.runner.reconcile(ACCOUNT)
@@ -738,7 +744,7 @@ def test_erasure_by_key_leaves_discovery_in_its_place(env, projection):
     (started, _), epoch = position()
     assert started[3] == 'a1'
     operations, service, work = erasure_service(f, projection)
-    assert sweep(f) == 1
+    assert expire_oldest(f) == 1
     assert erase(operations, service)
     assert work == dict(steps=2, pages=0, messages=0)
     (moved, receipts), _ = position()
@@ -1050,7 +1056,7 @@ def test_backlog_larger_than_a_pass_moves_forward_in_every_pass(env, monkeypatch
         limited.setattr(nlp_erasure, 'KEY_PAGE', 3, raising=False)
         operations, service, work = erasure_service(f)
         service.monotonic, service.budget_seconds = clock, 8
-        assert sweep(f) == len(BACKLOG)
+        assert expire_oldest(f) == len(BACKLOG)
         left = [len(_derived_messages(f)['nlp_sources'])]
         try:
             for number in range(12):
@@ -1079,7 +1085,7 @@ def test_backlog_larger_than_a_pass_moves_forward_in_every_pass(env, monkeypatch
     monkeypatch.setattr(nlp_erasure, '_has_source_rows', lambda *_: True)
     monkeypatch.setattr(FindingsErasure, '_erase_keys', lambda *_: None)
     operations, service, work = erasure_service(scanned.f)
-    assert sweep(scanned.f) == len(BACKLOG)
+    assert expire_oldest(scanned.f) == len(BACKLOG)
     for message in ('a2', 'b1'):
         CreatorVaultRetention(scanned.repository.database, clock=lambda: scanned.f.clock.now).delete_message(
             ACCOUNT, message)
@@ -1101,7 +1107,7 @@ def test_erasure_by_key_goes_to_the_scan_when_its_earlier_part_belongs_to_anothe
         limited.setattr(nlp_erasure, 'KEY_PAGE', 3, raising=False)
         operations, service, _ = erasure_service(f)
         service.monotonic, service.budget_seconds = clock, 8
-        assert sweep(f) == len(BACKLOG)
+        assert expire_oldest(f) == len(BACKLOG)
         assert not erase(operations, service)
         before = erasure_state(f)
         assert before['cursor'].startswith('{"after":')
@@ -1156,7 +1162,7 @@ def test_receipt_waits_for_a_source_row_that_a_delete_left(env, monkeypatch, tab
             yield _DeleteLeavesRow(db, table, left)
 
     operations, service, _ = erasure_service(f)
-    assert sweep(f) == 2
+    assert expire_oldest(f) == 2
     with monkeypatch.context() as fault:
         fault.setattr(FindingsErasure, '_write', leaving)
         for _ in range(2):
@@ -1190,7 +1196,7 @@ def test_last_page_at_the_deadline_is_kept_and_the_next_pass_only_finishes(env, 
     x = _backlog(env)
     f = x.f
     operations, _, _ = erasure_service(f)
-    assert sweep(f) == len(BACKLOG)
+    assert expire_oldest(f) == len(BACKLOG)
     target = operations.target(ACCOUNT)[0]
     erasure = FindingsErasure(f.source, f.stores.projections.database, clock=lambda: f.clock.now)
     with monkeypatch.context() as limited:

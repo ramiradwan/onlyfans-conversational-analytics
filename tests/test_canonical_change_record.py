@@ -1017,7 +1017,7 @@ def test_removal_gap_scope(database, case):
     with database.transaction() as connection:
         seed_activity_inbox(connection, ACCOUNT, CLOCK)
         if case == "retention":
-            _message(connection, "meadow", "expired", at=(CLOCK - timedelta(days=40)).isoformat())
+            _message(connection, "meadow", "expired", at=(CLOCK - timedelta(days=100)).isoformat())
         if case in {"unlocated_time", "known_time", "locate", "known_fallback", "remove_fallback"}:
             at = CLOCK if case in {"locate", "remove_fallback"} else CLOCK - timedelta(days=15)
             located = case in {"known_time", "known_fallback", "remove_fallback"}

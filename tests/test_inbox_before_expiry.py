@@ -91,7 +91,10 @@ class Creator:
         self.texts, self.searches = {}, {}
 
     def seed(self, chats, messages):
+        from tests.test_creator_vault_retention import legacy_account
+
         self.key = commit_seed(self.stores, chats=chats, messages=messages)
+        legacy_account(self.stores.database, ACCOUNT)
         self.texts.update((message["message_id"], message) for message in messages)
 
     def capture(self, message):
@@ -359,7 +362,7 @@ def test_an_open_search_follows_current_eligibility_without_reviving_expired_mes
         creator.retention.set_policy(ACCOUNT, "finite", finite_horizon_days=40, creator_action_ref="test")
         creator.capture(dict(raw_message("later", "c-new"), sent_at=LATER.isoformat()))
     creator.replay()
-    kept = {"clock": {"b-back", "c-new"}, "legacy": set(hours), "shared": {"c-new"}}[change]
+    kept = {"b-back", "c-new"} if change == "clock" else {"c-new"}
     assert found("another") == found("open") == kept
 
 

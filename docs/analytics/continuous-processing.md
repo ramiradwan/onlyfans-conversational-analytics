@@ -14,7 +14,7 @@ The follower saves its position in the same transaction as its updates. When rep
 
 After a file replacement or a gap beyond the retained marks, the follower retires unverified rows in bounded groups before counting again. Two copies of a file can reach identical revision numbers and message positions with different content. A matching count alone cannot establish that the rows belong to the current messages.
 
-The message store decides when a source and its analysis expire. By default analysis lasts at most 90 days from sending. After an explicit shared archive choice, source links can follow a longer period or have no time limit. Working scores still cover at most 90 days. The follower can erase data without permission to analyze new messages. The application waits for erasure before acknowledging deletion.
+The message store decides when a source and its analysis expire. With Archive off, new accounts keep messages for up to 90 days from sending. Existing accounts keep their 30-day working period. Analysis that needs a source ends when that source expires or after 90 days, whichever comes first. After an explicit shared archive choice, source links can follow a longer period or have no time limit. Working scores still cover at most 90 days. The follower can erase data without permission to analyze new messages. The application waits for erasure before acknowledging deletion.
 
 ## Independent findings
 

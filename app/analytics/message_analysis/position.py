@@ -18,9 +18,12 @@ RESULT_RETENTION = timedelta(days=PARTICIPANT_ANALYTICS_MAX_DAYS)
 EXPIRY_MARGIN_US = 60 * MILLION
 
 
-def score_cutoff(policy: ArchivePolicy, now: datetime) -> datetime:
+def score_cutoff(policy: ArchivePolicy, now: datetime, *, early: bool = False) -> datetime:
     cutoff = policy.analysis_cutoff(now)
     recent = now - RESULT_RETENTION
+    if early:
+        # The score maintenance margin must not shorten a message's own lifetime.
+        recent += timedelta(microseconds=EXPIRY_MARGIN_US)
     return max(recent, cutoff) if cutoff is not None else recent
 
 
@@ -88,7 +91,7 @@ class Work:
         """Messages sent up to this moment have no row."""
         if self.head is None:
             return self.position["expired_at"]
-        return microseconds(score_cutoff(self.head.policy, moment(self.now))) + EXPIRY_MARGIN_US
+        return microseconds(score_cutoff(self.head.policy, moment(self.now), early=True))
 
 
 @dataclass

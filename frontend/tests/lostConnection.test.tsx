@@ -85,7 +85,7 @@ const answers: Record<string, (url: URL, init?: RequestInit) => object | Promise
     can_process, can_preview: false, can_acquire_preview: false, can_purchase: false }),
   '/api/v1/nlp/previews/saved': () => ({ items: [], next_after: null }),
   '/api/v1/settings/creator-vault': () => ({ creator_account_id: account,
-    policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, oldest_message_at: null, revision: 0 },
+    policy: { enabled: false, policy_type: 'disabled', finite_horizon_days: null, shared: false, working_days: 90, oldest_message_at: null, revision: 0 },
     capabilities: { finite_retention: true, indefinite_retention: false, deletion_scopes: [], export: true } }),
   '/api/v1/settings/history': () => ({ creator_account_id: account, settings_revision: 1, consent_policy_version: 'history-consent-v1',
     consent_revision: null, authorized_platform_creator_id: null, desired_state: 'not_started', effective_state: 'not_applied',

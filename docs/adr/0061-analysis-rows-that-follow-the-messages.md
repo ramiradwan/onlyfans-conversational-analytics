@@ -8,6 +8,7 @@
 - Amended: 2026-12-28 (read bounded questions from the rows).
 - Amended: 2026-12-28 (use revision marks to retire old message locations).
 - Amended: 2026-12-28 (retire analytics generations).
+- Amended: 2026-12-30 (preserve account working periods and enforce deadlines before cleanup).
 - Amended: 2026-12-29 (apply the account archive to source-linked analysis).
 - Amends: [ADR 0020](0020-projection-store-topology-and-activation.md), analytics reads and storage
 
@@ -88,9 +89,9 @@ The last applied revision can lie between marks when a writer skips revision num
 
 ### 2026-12-29 One archive for messages and analysis
 
-The canonical account policy in `app/persistence/retention.py` decides source eligibility. With the archive off, messages have a 30-day working period and analysis has a 90-day ceiling. A missing source can end a result earlier. Existing message archives keep their chosen period and the same analysis ceiling. The release gate stays closed by default. Opening it makes a shared choice available. Installing an update or opening the gate alone never enrolls an account.
+The canonical account policy in `app/persistence/retention.py` decides source eligibility. With the archive off, new accounts keep up to 90 days of messages for month-to-month comparisons. Accounts created before migration 0050 retain their 30-day working period, including after restore or turning the archive off. Analysis has a 90-day ceiling. A missing source can end a result earlier. Existing message archives keep their chosen period and the same analysis ceiling. The release gate stays closed by default. Opening it makes a shared choice available. Installing an update or opening the gate alone never enrolls an account.
 
-A confirmed shared choice applies to both the source and its eligible analysis. A year is 365 elapsed days. A finite period excludes the exact boundary, measured from the UTC send instant. No time limit means no scheduled expiry. Readers must still enforce deletions, analysis exclusions and the current policy before serving a result. A longer choice cannot revive expired data.
+A confirmed shared choice applies to both the source and its eligible analysis. A year is 365 elapsed days. A finite period excludes the exact boundary, measured from the UTC send instant. No time limit means no scheduled expiry. Readers must still enforce deletions, analysis exclusions and the current policy before serving a result. A longer choice cannot revive expired data. Under the account write lock, finish retiring overdue sources under the old period before applying the longer one. Imports, reads and analysis enforce the earlier of the message and result deadlines even between cleanup passes.
 
 Keep the links needed to find a subject and its sources. Working scores, preview inputs and temporary results can end sooner. A question can read retained evidence beyond the score window. This avoids keeping a score for every old message or running the full analyzer at question time. The policy revision participates in read validity. It does not identify a different analyzer.
 

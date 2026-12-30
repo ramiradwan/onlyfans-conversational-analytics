@@ -20,9 +20,9 @@ const modeChoice = requireFragment(/<section id="mode-choice"[\s\S]*?<\/section>
 // Exact adopted customer-render sections; UI containers/actions stay outside these bytes.
 const APPROVED_SECTION_HASHES = {
   preview: 'c15c0ed8de0ba369905cb9eefa7f44b63755b022f2d37493b24743b310af6fb7',
-  full: '99424b198b93470ab740deddea4f45edc2f85e8f64a1970be01041ea8ada7aaa',
+  full: 'e3e12b5a791757b07e04933b96490189066acff699420d277a79b646b058a311',
   'preview-details': '2ae9d12193a087e0391ca475c99797635554cb1eec05b7c379c4d98e1fa35a72',
-  'full-details': '163368786ecb407e0f633238ec97987ccb46d4af36fce551436f5a2393b8716a',
+  'full-details': '28cb6808832f92a1ad3b90ad1b2de7e5d6c0fd32c04b83f1942fa839f23038a9',
   'common-details': '1f5a06cb6820f08b55ced8a1b6f2d44c54bf9838ed97c12ee71b069c89bf2698',
 };
 

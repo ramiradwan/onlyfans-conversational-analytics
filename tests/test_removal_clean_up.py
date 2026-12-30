@@ -33,7 +33,7 @@ COMMANDS = "/api/v1/settings/creator-vault/commands"
 @pytest.fixture(scope="module")
 def template(tmp_path_factory):
     """An account without an archive. Its oldest message is the only one of its day, and expires in ten minutes."""
-    world = World(tmp_path_factory.mktemp("template"), now=datetime.now(timezone.utc).replace(microsecond=0))
+    world = World(tmp_path_factory.mktemp("template"), working_days=30, now=datetime.now(timezone.utc).replace(microsecond=0))
     first, world.oldest = world.accounts[0], world.now - timedelta(days=30) + timedelta(minutes=10)
     world.fill(first, 40, 5, days=20)
     world.add_message(first, world.pick(first)["chat_id"], world.oldest, message_id="oldest")

@@ -7,19 +7,19 @@
       "element_sha256": "f7c840e9598b48e7334654bf6d600a1e35a2ac110f59d0512ea3d123908eb423"
     },
     "full-disclosure": {
-      "element_sha256": "dfe8d5ecfae198d96fdf0975c782e0e716abed6806e3667c4f27c35e0d0eea40"
+      "element_sha256": "47d284611d04286b830273b48fd1ae9ba8f7355bbebd21ebbf63566a24c569b8"
     },
     "mode-details": {
-      "element_sha256": "c3dc3705db24b9c1b3197f047f4e71e77d68af28ac8372b58eb3e38140262026"
+      "element_sha256": "ed77ed31b3ff2a54b4941713178feb93020551cf82da40e2494fd713018f06b8"
     }
   },
   "element_baseline_source": "extension/setup.html",
   "acknowledgements_sha256": "e27ebb2078559324e15dd67297a2ba58d14269c35fdebef7c6e7400a15ed05e2",
   "activation_sections": {
     "preview": "c15c0ed8de0ba369905cb9eefa7f44b63755b022f2d37493b24743b310af6fb7",
-    "full": "99424b198b93470ab740deddea4f45edc2f85e8f64a1970be01041ea8ada7aaa",
+    "full": "e3e12b5a791757b07e04933b96490189066acff699420d277a79b646b058a311",
     "preview-details": "2ae9d12193a087e0391ca475c99797635554cb1eec05b7c379c4d98e1fa35a72",
-    "full-details": "163368786ecb407e0f633238ec97987ccb46d4af36fce551436f5a2393b8716a",
+    "full-details": "28cb6808832f92a1ad3b90ad1b2de7e5d6c0fd32c04b83f1942fa839f23038a9",
     "common-details": "1f5a06cb6820f08b55ced8a1b6f2d44c54bf9838ed97c12ee71b069c89bf2698"
   }
 }

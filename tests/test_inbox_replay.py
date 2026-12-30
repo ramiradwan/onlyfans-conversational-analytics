@@ -403,7 +403,7 @@ def test_random_replay_matches_full_build(tmp_path, seed):
     rng = random.Random(seed)
     repo = _open(tmp_path)
     records = [raw_message(f"m{i}", f"chat-{i}") for i in range(1, 8)]
-    records[5].update(sent_at="2026-06-01T10:00:00Z")
+    records[5].update(sent_at=(NOW - timedelta(days=91)).isoformat())
     records.append(dict(raw_message("guest"), sender_platform_user_id="guest"))
     key = commit_seed(repo, chats=[chat(f"chat-{i}") for i in range(1, 8)], messages=records)
     repo.projection.catch_up(ACCOUNT)

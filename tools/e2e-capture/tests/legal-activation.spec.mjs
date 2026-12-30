@@ -126,7 +126,7 @@ test('runtime Legal flow proves Preview activation then distinct Full upgrade ev
       disclosure_assertions: [
         'message content',
         'same-computer transfer',
-        'seven-day pending expiry, 30-day default message limit and 90-day analysis limit',
+        'seven-day pending expiry, 90-day default, existing 30-day message limits and 90-day analysis limit',
         'companion deletion boundary',
         'other people information',
         'Extension Privacy Notice link',

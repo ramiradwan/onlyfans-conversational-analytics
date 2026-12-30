@@ -125,7 +125,8 @@
         "0046_retire_analytics_activation.sql": "0f5242c1ef30538e082e44512de54e63b9ab0583d23c8fabe0374f42db3a380d",
         "0047_erase_deleted_messages.sql": "daf53ed9b170aadc1ad919e42a00313f298999694a041f4d54a7af2a796b2d53",
         "0048_shared_archive.sql": "4afdeff816182655b68f3b141ff1452eaeec3a585f05fca6d63b2988775d2e2d",
-        "0049_archive_results.sql": "06215f1d341f232102188a9ad0024b438fd4a45ecd658fe5d9ff43369c5d628e"
+        "0049_archive_results.sql": "06215f1d341f232102188a9ad0024b438fd4a45ecd658fe5d9ff43369c5d628e",
+        "0050_account_working_period.sql": "96a089b7f041fcaf412cc9a0c0fc4d14049feefc0beb9efa188012651c3f60ba"
       }
     },
     {

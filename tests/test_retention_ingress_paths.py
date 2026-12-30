@@ -430,7 +430,7 @@ def test_removal_scrubs_every_copy_and_fences_replay(marked, expire):
             cx.execute("UPDATE account_messages SET is_deleted=1")
         for table in ("account_messages", "snapshot_message_records", "raw_ingest_events"):
             assert cx.execute(f"SELECT 1 FROM {table}").fetchone()
-    now = datetime.fromisoformat(message()["sent_at"]) + timedelta(days=30)
+    now = datetime.fromisoformat(message()["sent_at"]) + timedelta(days=90)
     retention = CreatorVaultRetention(db, clock=lambda: now)
     assert retention.enforce(ACCOUNT, now=now - timedelta(microseconds=1)) == []
     if expire:

@@ -334,7 +334,8 @@ async function checkDetails(setup, mode) {
   if (mode === 'full') {
     await expect(selected).toContainText('sends us your creator account number');
     await expect(selected).toContainText('text expires seven days after the browser first saved it');
-    await expect(selected).toContainText('messages for up to 30 days by default');
+    await expect(selected).toContainText('With Archive off, the desktop app keeps messages for up to 90 days.');
+    await expect(selected).toContainText('If your account already has a 30-day limit, it still applies.');
     await expect(selected).toContainText('Results expire within 90 days, even with Archive on');
     await expect(selected).toContainText('Desktop records and exports remain');
   } else {
@@ -363,6 +364,8 @@ export async function assertFullProminentDisclosure(setup, { initial = false } =
   if (initial) await expect(setup.locator('#activation-title')).toHaveText('Before you enable Full analytics');
   await expect(full).toContainText('direct messages, display names and chat details');
   await expect(full).toContainText('desktop app on this computer');
+  await expect(full).toContainText('keeps messages and results for up to 90 days after each message was sent');
+  await expect(full).toContainText('Existing 30-day message limits still apply.');
   await expect(full).toContainText('restrict your account, pause payments or withhold earnings');
   await checkDetails(setup, 'full');
   await expect(setup.getByRole('button', { name: 'Enable Full analytics' })).toBeVisible();

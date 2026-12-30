@@ -16,7 +16,9 @@ from time import perf_counter
 from typing import NamedTuple
 
 from app.analytics.message_analysis.check import plan_check
-from app.analytics.message_analysis.position import EXPIRY_MARGIN_US, Group, Head, Outcome, Work, continues, places_of, read_heads
+from app.analytics.message_analysis.position import (
+    EXPIRY_MARGIN_US, Group, Head, Outcome, Work, continues, places_of, read_heads, score_cutoff,
+)
 from app.persistence.deletion_scope import DAY_US, microseconds, moment
 from app.analytics.message_analysis.rows import (
     MessageAnalyzer, Missing, Row, counts, digest, mark_missing, person, put, read_messages, remove,
@@ -108,6 +110,12 @@ class MessageAnalysisWorker:
             position = db.execute("SELECT * FROM message_analysis_accounts WHERE account_no=?", (work.account_no,)).fetchone()
             if position is None or tuple(position) != tuple(work.position):
                 return
+            # A message can expire during analysis or while waiting for the writer.
+            # Retry from the same position so the rest of the batch is still applied.
+            if work.head is not None:
+                cutoff = microseconds(score_cutoff(work.head.policy, self._clock()))
+                if any(row is not None and row.at <= cutoff for _, row in group.outcomes):
+                    return
             began = perf_counter()
             until = began + min(self._write_seconds, WRITE_SECONDS)
             for place, outcome in group.outcomes:
@@ -148,7 +156,8 @@ class MessageAnalysisWorker:
     def _analyze(self, source, work: Work, places: Iterable[int]) -> dict[int, Outcome]:
         """What these row numbers should have now."""
         outcomes: dict[int, Outcome] = dict.fromkeys(places)
-        account, cut = work.head.account, work.cut
+        account = work.head.account
+        cut = max(work.cut, microseconds(score_cutoff(work.head.policy, self._clock())))
         errors: list[str] = []
         for place, message in read_messages(source, account, outcomes, cut).items():
             failed = False

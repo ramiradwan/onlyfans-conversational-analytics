@@ -285,7 +285,7 @@ def test_named_target_must_be_accounted_for_before_advancing_proof(rig, target):
     r = rig
     advance(r, 3600)
     check = grant(r, include_owed_chats=True)
-    sent = START - timedelta(days=31) if target == "expired" else START
+    sent = START - timedelta(days=91) if target == "expired" else START
     if target in {"stored", "deleted"}:
         r.h.commit_delta(r.key, delta(1, {"type": "message.upsert",
                                          "message": raw_message("target", sent_at=sent.isoformat())}))
@@ -623,7 +623,7 @@ def test_stale_report_opens_gap_at_last_observing_report(rig):
     ({"chat_id": "chat-1", "head_message_id": "message-1"}, False),
     ({"chat_id": "chat-1", "head_message_id": "missing"}, True),
     ({"chat_id": "chat-1", "head_sent_at": "2026-09-28T12:00:00Z"}, True),
-    ({"chat_id": "chat-1", "head_message_id": "expired", "head_sent_at": "2026-07-28T12:00:00Z"}, False),
+    ({"chat_id": "chat-1", "head_message_id": "expired", "head_sent_at": "2026-06-28T12:00:00Z"}, False),
     ({"chat_id": "chat-1", "head_message_id": "missing", "head_sent_at": "2026-09-29T00:00:00Z"}, False),
 ])
 def test_canary_head_evaluation(rig, head, mismatch):
@@ -1340,6 +1340,9 @@ def test_removed_head_does_not_reopen_the_gap_on_each_canary(rig, scope):
     check = canary(rig)
     retention = CreatorVaultRetention(rig.h.database, clock=lambda: rig.clock.now)
     if scope == "expiry":
+        from tests.test_creator_vault_retention import legacy_account
+
+        legacy_account(rig.h.database, ACCOUNT_ID)
         assert retention.enforce(ACCOUNT_ID) == ["message-1"]
     else:
         retention.delete_all(ACCOUNT_ID)

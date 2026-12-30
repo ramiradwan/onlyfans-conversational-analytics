@@ -52,6 +52,7 @@ SEVERAL = {
 
 def history(x, rng, archive):
     """One chat loses every message, one none and two some, each with saved results. Return what is due LATER."""
+    vault.legacy_account(x.repository.database, ACCOUNT)
     chosen, horizon = ARCHIVES[archive]
     with x.repository.database.transaction() as db:
         for chat in CHATS:
@@ -212,6 +213,7 @@ def test_messages_expiring_together_leave_what_one_at_a_time_leaves(env, tmp_pat
 def due_messages(tmp_path, monkeypatch):
     """Seven messages that are due in two chats, and one that is not."""
     db = vault.database(tmp_path / "canonical.sqlite3")
+    vault.legacy_account(db)
     for n in range(8):
         vault.seed_message(db, message_id=f"message-{n}", chat_id=f"chat-{n % 2}", sender_id=f"fan-{n % 2}",
                            sent_at=vault.NOW - timedelta(days=0 if n == 7 else 40 - n))
@@ -263,13 +265,16 @@ def test_an_import_during_a_sweep_is_older_than_the_barrier_that_removes_it(due_
                 vault.ACCOUNT, action_ref="import",
                 conversation={"chat_id": "chat-1", "platform_user_id": "fan-1"},
                 message={"message_id": "imported", "chat_id": "chat-1", "sender_platform_user_id": "fan-1",
-                         "text": "imported", "sent_at": _iso(vault.NOW - timedelta(days=45)), "direction": "inbound"})
+                         "text": "imported", "sent_at": _iso(clock.now - timedelta(days=30) + timedelta(microseconds=1)), "direction": "inbound"})
         return False
 
     RetentionMaintenance(due_messages.db, clock=lambda: clock.now, transaction_seconds=0,
                          stopping=SimpleNamespace(wait=rest)).run_once()
+    # The import was still eligible when saved. The next sweep sees its deadline.
+    clock.now += timedelta(seconds=1)
+    RetentionMaintenance(due_messages.db, clock=lambda: clock.now).run_once()
     barriers = {row["scope_key"]: row["deleted_at"] for row in retention.barriers(vault.ACCOUNT)}
-    assert barriers["imported"] >= _iso(vault.NOW + timedelta(seconds=1))
+    assert barriers["imported"] > _iso(vault.NOW + timedelta(seconds=1))
 
 
 def test_stopping_ends_the_sweep_after_a_transaction_and_the_next_one_goes_on(due_messages):
@@ -285,7 +290,7 @@ def test_expiry_ties_cross_query_and_transaction_boundaries(tmp_path, monkeypatc
     db = vault.database(tmp_path / "ties.sqlite3")
     for index in reversed(range(7)):
         vault.seed_message(db, message_id=f"message-{index}", chat_id=f"chat-{index % 2}",
-                           sender_id=f"fan-{index % 2}", sent_at=vault.NOW - timedelta(days=30))
+                           sender_id=f"fan-{index % 2}", sent_at=vault.NOW - timedelta(days=90))
     monkeypatch.setattr(module, "EXPIRY_GROUP_SIZE", 2)
     retention = CreatorVaultRetention(db, clock=lambda: vault.NOW)
     first, finished = retention.enforce_within(vault.ACCOUNT, 0)

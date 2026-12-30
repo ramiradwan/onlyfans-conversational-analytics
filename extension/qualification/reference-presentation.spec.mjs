@@ -388,6 +388,8 @@ for (const width of [800, 640]) {
     await expect(page.locator('#pre-mode')).toBeVisible();
     await page.locator('#review-details').click();
     const details = page.getByRole('dialog');
+    await expect(details).toContainText('With Archive off, the desktop app keeps messages for up to 90 days.');
+    await expect(details).toContainText('If your account already has a 30-day limit, it still applies.');
     await expect(details).toContainText('Results expire within 90 days, even with Archive on.');
     await expect(details.locator('#full-details')).toBeVisible();
     expect(await details.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);

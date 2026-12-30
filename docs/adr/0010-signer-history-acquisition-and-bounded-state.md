@@ -1,6 +1,7 @@
 # ADR 0010: Integrate signer history acquisition with bounded account-scoped state
 
 - Status: accepted
+- Amended: 2026-12-30 (keep each account’s working period on upgrade).
 - Amended: 2026-12-29 (erase messages on deletion and retain delivery receipts without message text).
 - Amended: 2026-12-27 (keep the saved chat name on activity time ties).
 - Amended: 2026-12-27 (remove browser text on durable confirmation and preserve restore gaps).
@@ -121,7 +122,7 @@ Projection rows are account-scoped and stored in exactly two slots. Canonical ac
 
 ### Message expiry and deletion
 
-The retention pass uses the original source instant in UTC, including microseconds. The working purpose lasts 30 days. A finite archive purpose lasts for its configured period. A valid indefinite purpose remains active until deletion. A message expires as soon as no purpose remains valid, including at the exact limit. An explicit deletion in a delta or snapshot removes the saved words immediately. The same transaction removes staged copies and invalidates dependent results. An omitted message is not a deletion. Migration 0047 removes previously hidden messages and strips message bodies from earlier delivery receipts.
+The retention pass uses the original source instant in UTC, including microseconds. The working purpose lasts 90 days for new accounts. Migration 0050 preserves the 30-day period for existing accounts. A finite archive purpose lasts for its configured period. A valid indefinite purpose remains active until deletion. A message expires as soon as no purpose remains valid, including at the exact limit. An explicit deletion in a delta or snapshot removes the saved words immediately. The same transaction removes staged copies and invalidates dependent results. An omitted message is not a deletion. Migration 0047 removes previously hidden messages and strips message bodies from earlier delivery receipts.
 
 From that instant the inbox, its search, saved data and the archive export leave the message out, whether or not the pass has removed it. While the replay of a pass waits, the time of that pass counts instead of an earlier clock. An expiry therefore does not withhold the inbox, and an inbox that only waits for the replay of expired messages counts as current. Creator and upstream deletions withhold it until the activated generation has applied the erasure. A pass that fails for one account goes on with the others and is not complete. Analytics starts after the first complete pass and is unavailable after an incomplete one.
 

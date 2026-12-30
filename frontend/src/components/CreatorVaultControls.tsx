@@ -54,15 +54,20 @@ function defaultDownload(document: CreatorVaultExportDocument): void {
 }
 
 const FINITE_ARCHIVE_WARNING = 'Shortening the period or turning Archive off can permanently delete older records.';
-const ARCHIVE_OFF = 'Messages stay for up to 30 days and analysis for up to 90 days.';
 const NO_LIMIT = 'No time limit';
 
+function archiveOff(workingDays: ArchivePolicy['working_days']) {
+  return workingDays === 30
+    ? 'Messages stay for up to 30 days and results for up to 90 days.'
+    : 'Messages and results stay for up to 90 days.';
+}
+
 function messageDays(policy: ArchivePolicy) {
-  return policy.policy_type === 'indefinite_until_delete' ? null : Math.max(30, policy.finite_horizon_days ?? 0);
+  return policy.policy_type === 'indefinite_until_delete' ? null : Math.max(policy.working_days, policy.finite_horizon_days ?? 0);
 }
 
 function archiveLabel(policy: ArchivePolicy): string {
-  if (!policy.enabled) return ARCHIVE_OFF;
+  if (!policy.enabled) return archiveOff(policy.working_days);
   const days = messageDays(policy);
   if (days === null && !policy.shared) return 'Messages have no time limit. Analysis stays for up to 90 days.';
   if (days === null) return `Messages and analysis · ${NO_LIMIT}`;
@@ -220,7 +225,8 @@ export function CreatorVaultControls({
 
   const waiting = !canSubmit(transport);
   const sharedAvailable = status?.capabilities.indefinite_retention === true;
-  const currentDays = status ? messageDays(status.policy) : 30;
+  const workingDays = status?.policy.working_days ?? 90;
+  const currentDays = status ? messageDays(status.policy) : workingDays;
   const editing = Boolean(status?.policy.enabled);
   const openArchive = () => {
     setFiniteDays(editing ? String(currentDays ?? (sharedAvailable ? 'unlimited' : '')) : '365');
@@ -254,7 +260,7 @@ export function CreatorVaultControls({
                 </Button>
               )}
               description={status ? archiveLabel(status.policy) : 'Waiting for storage details…'}
-              reserveDescriptions={[ARCHIVE_OFF, 'Messages for 3650 days. Analysis for up to 90 days.']}
+              reserveDescriptions={[archiveOff(30), 'Messages for 3650 days. Analysis for up to 90 days.']}
               title="Archive"
             />
 
@@ -332,7 +338,7 @@ export function CreatorVaultControls({
             ) : (
               <>
                 <DialogContentText>Choose how long to keep messages on this computer.</DialogContentText>
-                <DialogContentText variant="body2">With Archive off, the app keeps messages for up to 30 days.</DialogContentText>
+                <DialogContentText variant="body2">With Archive off, the app keeps messages for up to {workingDays} days.</DialogContentText>
                 <TextField
                   helperText="Enter 90 to 36,500."
                   label="Days to keep messages"
@@ -343,7 +349,7 @@ export function CreatorVaultControls({
                   value={finiteDays}
                 />
                 <DialogContentText variant="body2">
-                  Analysis expires within 90 days, even with Archive on. Both periods start when each message was sent, including for messages already saved.
+                  Both periods start when each message was sent. Results expire within 90 days, even with Archive on. A longer period can’t bring back expired or deleted messages.
                 </DialogContentText>
                 <DialogContentText variant="body2">
                   {FINITE_ARCHIVE_WARNING} Unlinking your creator account in the desktop app starts deleting its archive.
@@ -389,8 +395,8 @@ export function CreatorVaultControls({
             {pending?.kind === 'disable'
               ? <>
                   <Box component="strong" sx={{ overflowWrap: 'anywhere' }}>{status?.creator_account_id}</Box><br />
-                  {ARCHIVE_OFF}<br /><br />
-                  On this computer, the app will delete any messages sent on or before {cutoff(30)}.
+                  {archiveOff(workingDays)}<br /><br />
+                  On this computer, the app will delete any messages sent on or before {cutoff(workingDays)}.
                   {status?.policy.shared && (currentDays === null || currentDays > 90) &&
                     <> <br />It will also delete analysis of messages sent on or before {cutoff(90)}.</>} You can’t undo this.
                 </>

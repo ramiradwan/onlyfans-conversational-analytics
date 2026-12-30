@@ -587,6 +587,7 @@ def test_retention_receipt_binds_the_target_barrier(processed, action):
             "USING(creator_account_id,chat_id) WHERE m.creator_account_id=? AND m.message_id='a1'",
             (ACCOUNT,)).fetchone()
     if action == 'expiry':
+        x.f.clock.now += timedelta(days=10)
         assert retention.enforce(ACCOUNT) == ['a1']
     elif action == 'message':
         retention.delete_message(ACCOUNT, 'a1')
@@ -635,6 +636,7 @@ def test_retention_receipt_binds_the_target_barrier(processed, action):
 
 def test_expiry_receipt_waits_for_canonical_and_derived_removal(processed, monkeypatch):
     x, retention = processed
+    x.f.clock.now += timedelta(days=10)
     erasure, operations, service = resources(x.f, max_steps=2)
     database = x.repository.database
     with database.transaction() as db:
