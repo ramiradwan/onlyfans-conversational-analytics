@@ -877,14 +877,18 @@ class DesktopOnboardingCoordinator:
                 if finalized is not None and not self._closed:
                     events.publish(journey_id=finalized["journey_id"])
                     self._start(finalized, reconcile=False, actor=None)
+                # A worker can schedule its first retry while the store read is in flight.
+                # This snapshot can retire only retries that existed when the read began.
+                scheduled = set(self._retry_at)
                 facts = await asyncio.to_thread(self._pass_facts)
                 passkey_deadline = (None if self.account_passkeys is None else
                                     await asyncio.to_thread(self.account_passkeys.expire_retained))
                 if self._closed:
                     break
                 pending_ids = {operation["operation_id"] for operation, *_ in facts}
-                self._retry_at = {key: value for key, value in self._retry_at.items() if key in pending_ids}
-                self._retry_failures = {key: value for key, value in self._retry_failures.items() if key in pending_ids}
+                for operation_id in scheduled - pending_ids:
+                    self._retry_at.pop(operation_id)
+                    self._retry_failures.pop(operation_id, None)
                 self._probe_at = {key: value for key, value in self._probe_at.items() if key in pending_ids}
                 self._hint_frames = {key: value for key, value in self._hint_frames.items() if key in pending_ids}
                 self._closed_on = {key: value for key, value in self._closed_on.items() if key in pending_ids}
