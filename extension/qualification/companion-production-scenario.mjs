@@ -44,6 +44,7 @@ export async function startReadiness() {
       authorizeTransition: async () => true, authorizeResume: async () => true, reconcileActiveMode: async () => true,
     },
     runtimeSummary: () => ({ transport_state: client.connected ? 'authenticated' : 'disconnected' }),
+    isConnected: () => client.connected,
     captureControlOwner: () => client.captureControlOwner(),
   });
   await advanceReadinessConsent();
