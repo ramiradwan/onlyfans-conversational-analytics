@@ -1264,3 +1264,36 @@ def test_v11_release_requires_the_sixth_platform_job():
     api.product_ci_jobs = [row for row in api.product_ci_jobs if row["name"] != "windows-platform-contract-6"]
     with pytest.raises(producer.ContractError):
         _qualify_source(api)
+
+
+def test_direct_publication_requires_approved_signed_bytes_and_same_attempt_runtime():
+    from tools.qualify_direct_publication import publication_artifacts
+
+    api = QualificationApi()
+    env = {
+        "GITHUB_REPOSITORY": producer.PRODUCT_REPOSITORY, "GITHUB_REF_TYPE": "tag",
+        "GITHUB_REF_NAME": RELEASE_TAG, "PRODUCT_REVISION": SOURCE_COMMIT, "GITHUB_SHA": SOURCE_COMMIT,
+        "PRODUCER_CONTROL_BASELINE_SHA": BASELINE_COMMIT, "PACKAGE_RUN_ID": "42",
+        "SIGNED_ARCHIVE_SHA256": api.artifacts[0]["digest"].removeprefix("sha256:"),
+    }
+    with pytest.raises(producer.ContractError, match="matching direct publisher"):
+        publication_artifacts(api, env)
+    runtime = _artifact(f"desktop-publisher-runtime-{SOURCE_COMMIT}-42-2", identifier=93)
+    api.artifacts.append(runtime)
+    assert publication_artifacts(api, env) == (91, 93)
+    for field, value in (("GITHUB_REF_TYPE", "branch"), ("GITHUB_REF_NAME", "vmsix-diagnostic-local"),
+                         ("GITHUB_SHA", BASELINE_COMMIT),
+                         ("SIGNED_ARCHIVE_SHA256", "0" * 64), ("PACKAGE_RUN_ID", "42/../43")):
+        with pytest.raises(producer.ContractError):
+            publication_artifacts(api, {**env, field: value})
+    runtime["expired"] = True
+    with pytest.raises(producer.ContractError, match="matching direct publisher"):
+        publication_artifacts(api, env)
+    runtime["expired"] = False
+    api.run["status"] = "waiting"
+    with pytest.raises(producer.ContractError, match="status"):
+        publication_artifacts(api, env)
+    api.run["status"] = "completed"
+    next(job for job in api.windows_jobs if job["name"] == "Sign and publish the package")["conclusion"] = "skipped"
+    with pytest.raises(producer.ContractError, match="required Windows package job"):
+        publication_artifacts(api, env)
