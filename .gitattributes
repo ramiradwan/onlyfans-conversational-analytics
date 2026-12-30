@@ -33,7 +33,11 @@ packaging/msix/fixtures/*.json text eol=lf
 packaging/msix/MSIX.AppInstaller.Data/MSIXAppInstallerData.xml text eol=lf
 shared/desktop-release/*.json text eol=lf
 shared/bootstrap-status/** text eol=lf
+
+# The setup theme generator writes these tracked files with LF on every platform.
 frontend/public/setup-theme-init.js text eol=lf
+app/onboarding/entry.html text eol=lf
+desktop/src-tauri/src/appearance_colors.rs text eol=lf
 
 # Onboarding fixtures and their qualification source hashes are byte-stable.
 shared/onboarding/** text eol=lf
