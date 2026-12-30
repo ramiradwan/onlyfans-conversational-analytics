@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
-import { mkdtemp, open, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
@@ -29,7 +29,7 @@ async function intake(t, mutation) {
   const root=await mkdtemp(join(tmpdir(),'desktop-intake-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const context=contextFromEnvironment(environment()), version='1.0.9.0';
-  const body=Buffer.from('deliberately unsigned synthetic bytes'), sha=digest(body);
+  const body=packageBytes(), sha=digest(body);
   const xml=descriptor(version,sha), packageFile=`ConversationAnalytics_${version}_x64.msix`;
   const deliveryPath=join(root,'delivery.json');
   const deliveryBytes=await readFile(new URL('../../packaging/msix/direct-delivery.json',import.meta.url));
@@ -116,19 +116,18 @@ for(const mutation of ['related','size','alias','extra-verification','duplicate-
   });
 }
 
+function packageBytes() {
+  return Buffer.from('synthetic nonshipping package data '.repeat(100));
+}
+
 async function fixture(t, options = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'desktop-publication-'));
-  const bytes = Buffer.from('synthetic nonshipping package data '.repeat(100));
-  const version = '1.0.9.0', sha = digest(bytes);
-  const path = join(root, 'package.bin'); await writeFile(path, bytes);
-  const file = await open(path, 'r');
-  t.after(async () => { await file.close(); await rm(root,{recursive:true,force:true}); });
-  const release = { file, size:bytes.length, sha256:sha, prefix:bytes.subarray(0,1024), sequence:9,
-    descriptor:descriptor(version,sha), key:`packages/${sha}/ConversationAnalytics_${version}_x64.msix` };
+  const f = await intake(t);
+  const release = await loadRelease(f.root, f.admissionPath, f.verificationPath, f.deliveryPath, f.context);
+  t.after(() => release.file.close());
   const state = new Map(), calls = [], events = [];
   function object(body, metadata = {}) { return {body,metadata,etag:etag(body)}; }
   if (options.previous) state.set(FEED_KEY,object(options.previous));
-  if (options.existingPackage) state.set(release.key,object(options.existingPackage,{'release-sha256':sha}));
+  if (options.existingPackage) state.set(release.key,object(options.existingPackage,{'release-sha256':release.sha256}));
   const client = { async send(command) {
     const {Bucket,Key,Body,IfMatch,IfNoneMatch,Metadata}=command.input;
     assert.equal(Bucket,BUCKET); assert.ok(Key===FEED_KEY || Key===release.key);
@@ -173,7 +172,7 @@ async function fixture(t, options = {}) {
     Object.defineProperty(response,'url',{value:altered.url??url}); return response;
   };
   const event=async receipt=>{events.push(structuredClone(receipt));await options.event?.(receipt);};
-  return {release,state,calls,events,client,fetcher,event,context:contextFromEnvironment(environment()),bytes};
+  return {release,state,calls,events,client,fetcher,event,context:f.context};
 }
 
 test('fresh publication verifies package before conditional descriptor promotion',async t=>{
@@ -185,13 +184,13 @@ test('fresh publication verifies package before conditional descriptor promotion
   assert.equal(f.calls[feed].ifNoneMatch,'*'); assert.equal(f.events[0].stages.length,0);
 });
 test('existing exact package requires a real read/hash and is reused without overwrite',async t=>{
-  const f=await fixture(t,{existingPackage:Buffer.from('synthetic nonshipping package data '.repeat(100))});
+  const f=await fixture(t,{existingPackage:packageBytes()});
   const result=await publish(f.client,f.release,f.context,f.fetcher,f.event);
   assert.equal(result.stages[0],'identical_package_reused');
   assert.ok(f.calls.some(c=>c.name==='GetObjectCommand' && c.key===f.release.key));
 });
 test('matching metadata cannot substitute for existing immutable bytes',async t=>{
-  const bad=Buffer.from('synthetic nonshipping package data '.repeat(100));bad[0]^=1;
+  const bad=packageBytes();bad[0]^=1;
   const f=await fixture(t,{existingPackage:bad});
   await assert.rejects(publish(f.client,f.release,f.context,f.fetcher,f.event),/immutable_object_conflict/);
   assert.ok(!f.calls.some(c=>c.name==='PutObjectCommand' && c.key===FEED_KEY));
@@ -216,7 +215,19 @@ test('exact same descriptor rerun is idempotent and never rewrites the feed',asy
   assert.equal((await publish(f.client,f.release,f.context,f.fetcher,f.event)).success,true);
   assert.ok(!f.calls.some(c=>c.name==='PutObjectCommand' && c.key===FEED_KEY));
 });
-for(const mutation of ['hash','length','type','compression','ranges','transform','redirect','range-bytes','range-header']) {
+const deliveryFailures = {
+  hash: 'served_hash_mismatch',
+  length: 'served_headers',
+  type: 'served_headers',
+  compression: 'served_headers',
+  ranges: 'served_headers',
+  transform: 'served_headers',
+  cache: 'served_cache_policy',
+  redirect: 'served_status_or_uri',
+  'range-bytes': 'served_range_bytes',
+  'range-header': 'served_range_headers',
+};
+for (const [mutation, reason] of Object.entries(deliveryFailures)) {
   test(`served ${mutation} failure prevents descriptor promotion`,async t=>{
     const f=await fixture(t,{corruptPackage:mutation==='hash',corruptRange:mutation==='range-bytes',alterResponse:({key,headers,url,request})=>{
       if(key===FEED_KEY)return {};
@@ -225,10 +236,11 @@ for(const mutation of ['hash','length','type','compression','ranges','transform'
       if(mutation==='compression')headers['Content-Encoding']='gzip';
       if(mutation==='ranges')delete headers['Accept-Ranges'];
       if(mutation==='transform')headers['Cache-Control']='public';
+      if(mutation==='cache')headers['Cache-Control']='public, no-transform';
       if(mutation==='range-header' && request.headers.Range)headers['Content-Range']='bytes 0-1/2';
       return mutation==='redirect'?{url:url+'/'}:{};
     }});
-    await assert.rejects(publish(f.client,f.release,f.context,f.fetcher,f.event));
+    await assert.rejects(publish(f.client,f.release,f.context,f.fetcher,f.event), { message: reason });
     assert.ok(!f.calls.some(c=>c.name==='PutObjectCommand' && c.key===FEED_KEY));
     assert.equal(f.events.at(-1).success,false);
   });
