@@ -1933,3 +1933,51 @@ contracts:
     openapi_operations:
     - issueTextAnalysisPaidAcquisitionProofChallengeV1
     governing_adr: docs/adr/0063-test-paid-text-analysis-acquisition.md
+  - id: text-analysis-grant-acquisition-v1
+    owner: commercial
+    producer: local-product
+    consumer: commercial-control-plane
+    purpose: Acquire an approved text-analysis licence for the original installation.
+    profile: urn:bridge-clean:text-analysis-grant-acquisition:v1
+    classification: commercial-confidential
+    retention_class: commercial-authority-durable
+    max_request_bytes: 8192
+    max_response_bytes: 16384
+    schema_paths:
+    - schemas/grant-text-analysis-acquisition/v1/availability-request.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/availability-response.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/definitions.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/prepare-request.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/prepare-response.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/read-request.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/read-response.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/submit-request.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/submit-response.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/admit-request.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/admit-response.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/error.schema.json
+    openapi_operations:
+    - checkTextAnalysisGrantAvailability
+    - prepareTextAnalysisGrantAcquisition
+    - readTextAnalysisGrantAcquisition
+    - submitTextAnalysisGrantAcquisition
+    - openTextAnalysisGrantAcquisition
+    - admitTextAnalysisGrantAcquisition
+    governing_adr: docs/adr/0041-amendments/2026-12-05-operator-approved-text-analysis-acquisition.md
+  - id: text-analysis-grant-acquisition-proof-v1
+    owner: commercial
+    producer: local-product
+    consumer: commercial-control-plane
+    purpose: Prove the original enrolled key for grant acquisition.
+    profile: urn:bridge-clean:text-analysis-grant-acquisition-proof:v1
+    classification: cross-plane-security
+    retention_class: onboarding-working-state
+    max_request_bytes: 12288
+    max_response_bytes: 4096
+    schema_paths:
+    - schemas/grant-text-analysis-acquisition/v1/proof-challenge-request.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/proof-challenge-response.schema.json
+    - schemas/grant-text-analysis-acquisition/v1/proof-error.schema.json
+    openapi_operations:
+    - issueTextAnalysisGrantAcquisitionProofChallenge
+    governing_adr: docs/adr/0041-amendments/2026-12-05-operator-approved-text-analysis-acquisition.md

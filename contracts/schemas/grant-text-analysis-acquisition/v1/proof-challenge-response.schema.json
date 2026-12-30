@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/proof-challenge-response.schema.json",
+  "title": "text-analysis-grant-acquisition-proof proof-challenge-response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "purpose",
+    "challenge_id",
+    "challenge",
+    "audience",
+    "request_digest",
+    "issued_at",
+    "expires_at"
+  ],
+  "properties": {
+    "profile": {
+      "const": "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1"
+    },
+    "purpose": {
+      "enum": [
+        "text-analysis-grant-acquisition-availability",
+        "text-analysis-grant-acquisition-prepare",
+        "text-analysis-grant-acquisition-read",
+        "text-analysis-grant-acquisition-submit"
+      ]
+    },
+    "challenge_id": {
+      "$ref": "https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/uuidV7"
+    },
+    "challenge": {
+      "$ref": "https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/base64url32"
+    },
+    "audience": {
+      "const": "urn:bridge-clean:commercial-control-plane:text-analysis-grant-acquisition"
+    },
+    "request_digest": {
+      "$ref": "https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/sha256Hex"
+    },
+    "issued_at": {
+      "$ref": "https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/timestamp"
+    },
+    "expires_at": {
+      "$ref": "https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/timestamp"
+    }
+  }
+}

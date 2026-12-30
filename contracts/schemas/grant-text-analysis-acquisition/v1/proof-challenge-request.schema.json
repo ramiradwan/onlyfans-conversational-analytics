@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/proof-challenge-request.schema.json",
+  "title": "text-analysis-grant-acquisition-proof proof-challenge-request v1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "purpose",
+        "request"
+      ],
+      "properties": {
+        "profile": {
+          "const": "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1"
+        },
+        "purpose": {
+          "const": "text-analysis-grant-acquisition-availability"
+        },
+        "request": {
+          "$ref": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/definitions.schema.json#/$defs/availabilityRequest"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "purpose",
+        "request"
+      ],
+      "properties": {
+        "profile": {
+          "const": "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1"
+        },
+        "purpose": {
+          "const": "text-analysis-grant-acquisition-prepare"
+        },
+        "request": {
+          "$ref": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/definitions.schema.json#/$defs/prepareRequest"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "purpose",
+        "request"
+      ],
+      "properties": {
+        "profile": {
+          "const": "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1"
+        },
+        "purpose": {
+          "const": "text-analysis-grant-acquisition-read"
+        },
+        "request": {
+          "$ref": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/definitions.schema.json#/$defs/readRequest"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "purpose",
+        "request"
+      ],
+      "properties": {
+        "profile": {
+          "const": "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1"
+        },
+        "purpose": {
+          "const": "text-analysis-grant-acquisition-submit"
+        },
+        "request": {
+          "$ref": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/definitions.schema.json#/$defs/submitRequest"
+        }
+      }
+    }
+  ]
+}

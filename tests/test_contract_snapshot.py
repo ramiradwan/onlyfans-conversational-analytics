@@ -132,8 +132,8 @@ def test_consumer_pin_names_exact_published_contract_authority() -> None:
     assert pin["source_tree"] == APPROVED_SOURCE_TREE
     assert pin["source_contract_manifest_path"] == SOURCE_MANIFEST_TARGET
     assert pin["source_contract_manifest_sha256"] == APPROVED_SOURCE_MANIFEST_SHA256
-    assert pin["aggregate_bundle_sha256"] == "ac1650e17a239a472216276c7a82c7b7d7ef446b73dd7ec7673ee9c71a7724c8"
-    assert pin["contract_manifest_sha256"] == "2bec6ab790fb310951850232cbd01d1e6f386971ca5ca0450895ffccd4449dc8"
+    assert pin["aggregate_bundle_sha256"] == "d8f8e419a8cbdfc969ec542959d2e2f4f5912a8551eb385fee867d825d116baa"
+    assert pin["contract_manifest_sha256"] == "d561763f5bf923670f64419985da672e8a781ba9add3d89f0591c5c4ee54cab8"
     assert {record["export"]: record["sha256"] for record in pin["conformance_manifests"]} == {
         "text-analysis-license-reissue-v2": "b8d059dcdfedebad1da79eb649970b4cb28abd474b80eb3b731cf586032d0e80",
         "text-analysis-license-reissue-response-conformance-v1": "caefdad92b2ef29058b2bb9876b28df16756280658e5010ca9725af55a1b08c5",

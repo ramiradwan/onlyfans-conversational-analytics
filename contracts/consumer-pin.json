@@ -1,5 +1,5 @@
 {
-  "aggregate_bundle_sha256": "ac1650e17a239a472216276c7a82c7b7d7ef446b73dd7ec7673ee9c71a7724c8",
+  "aggregate_bundle_sha256": "d8f8e419a8cbdfc969ec542959d2e2f4f5912a8551eb385fee867d825d116baa",
   "conformance_manifests": [
     {
       "export": "installation-setup-continuation-v1",
@@ -149,7 +149,7 @@
   ],
   "consumer_pin_version": 4,
   "contract_manifest_path": "manifest.json",
-  "contract_manifest_sha256": "2bec6ab790fb310951850232cbd01d1e6f386971ca5ca0450895ffccd4449dc8",
+  "contract_manifest_sha256": "d561763f5bf923670f64419985da672e8a781ba9add3d89f0591c5c4ee54cab8",
   "export_set": [
     "grant-profile-v1",
     "capability-permit-v1",
@@ -236,11 +236,11 @@
       "sha256": "58d266fcee4f987091b67ee3adf6e517531606a226d35b75c5870b748908e504"
     }
   ],
-  "source_commit": "44e0b486a01057034eb7e9f8788c1a4659757469",
+  "source_commit": "85a308d72ba29ca9ce58b30d972bf9f65f353b85",
   "source_contract_manifest_path": "source-contract-manifest/contract-manifest.json",
-  "source_contract_manifest_sha256": "750d74c4d2d8cf3887e49de0da29640607f812c67dbc784dcf4f07a44267c5f6",
+  "source_contract_manifest_sha256": "5b05c14be6998618ae635ec70653dd086a6a31fba4ca70437270f5c53dcabaef",
   "source_repository": "ramiradwan/creator-platform-contracts",
-  "source_tree": "9a1cb133e231334706ffad8b2d08c03ae9c98542",
+  "source_tree": "e4a4df096e706a863fbe23630b6104b7f8112d7f",
   "supported_profiles": [
     "urn:bridge-clean:account-passkey-action-evidence:v1",
     "urn:bridge-clean:account-passkey-enrollment:v1",
@@ -326,6 +326,8 @@
     "urn:bridge-clean:text-analysis-authority-delivery-proof:v1",
     "urn:bridge-clean:text-analysis-authority-delivery:v1",
     "urn:bridge-clean:text-analysis-authority-issuance:v1",
+    "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1",
+    "urn:bridge-clean:text-analysis-grant-acquisition:v1",
     "urn:bridge-clean:text-analysis-license-issuance-proof:v1",
     "urn:bridge-clean:text-analysis-license-reissue-authorization:v1",
     "urn:bridge-clean:text-analysis-license-reissue-authorization:v2",

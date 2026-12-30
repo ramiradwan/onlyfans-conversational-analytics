@@ -14,9 +14,9 @@ from typing import Any
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS_ROOT = REPOSITORY_ROOT / "contracts"
 APPROVED_SOURCE_REPOSITORY = "ramiradwan/creator-platform-contracts"
-APPROVED_SOURCE_COMMIT = "44e0b486a01057034eb7e9f8788c1a4659757469"
-APPROVED_SOURCE_TREE = "9a1cb133e231334706ffad8b2d08c03ae9c98542"
-APPROVED_SOURCE_MANIFEST_SHA256 = "750d74c4d2d8cf3887e49de0da29640607f812c67dbc784dcf4f07a44267c5f6"
+APPROVED_SOURCE_COMMIT = "85a308d72ba29ca9ce58b30d972bf9f65f353b85"
+APPROVED_SOURCE_TREE = "e4a4df096e706a863fbe23630b6104b7f8112d7f"
+APPROVED_SOURCE_MANIFEST_SHA256 = "5b05c14be6998618ae635ec70653dd086a6a31fba4ca70437270f5c53dcabaef"
 SOURCE_MANIFEST = "contract-manifest.json"
 SOURCE_MANIFEST_EXPORT = "source-contract-manifest"
 SOURCE_MANIFEST_TARGET = f"{SOURCE_MANIFEST_EXPORT}/contract-manifest.json"
@@ -25,8 +25,8 @@ PUBLISHED_ROOTS = ("catalog", "openapi", "profiles", "schemas")
 # Only these additive inventories may replace reviewed previous bytes during
 # this pin migration. All released schemas, profiles and fixtures remain immutable.
 APPROVED_PREVIOUS_INVENTORIES = {
-    "catalog/contracts.yaml": "32457ab5d541f21fe140da0fc4715c159e186c831a8a740a9f18458131477ede",
-    "contract-manifest.json": "257b470e66a8ee922aac2dbd86bcb6f01a3f90e77a88aed533e6199d5de20263"
+    "catalog/contracts.yaml": "ecc769cbe65fc28c8c44d813807a62fe08cfdb4eb87da7cff367ddb0e563ef85",
+    "contract-manifest.json": "750d74c4d2d8cf3887e49de0da29640607f812c67dbc784dcf4f07a44267c5f6"
 }
 
 EXPORT_SET = [
@@ -179,8 +179,8 @@ EXPECTED_PAIRING_VECTOR_FILES = frozenset(
         "vector.json",
     }
 )
-EXPECTED_FILE_COUNT = 1394
-EXPECTED_PUBLISHED_FILE_COUNT = 547
+EXPECTED_FILE_COUNT = 1412
+EXPECTED_PUBLISHED_FILE_COUNT = 565
 EXPECTED_PUBLISHED_PROFILES = (
     "urn:bridge-clean:account-passkey-action-evidence:v1",
     "urn:bridge-clean:account-passkey-enrollment:v1",
@@ -266,6 +266,8 @@ EXPECTED_PUBLISHED_PROFILES = (
     "urn:bridge-clean:text-analysis-authority-delivery-proof:v1",
     "urn:bridge-clean:text-analysis-authority-delivery:v1",
     "urn:bridge-clean:text-analysis-authority-issuance:v1",
+    "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1",
+    "urn:bridge-clean:text-analysis-grant-acquisition:v1",
     "urn:bridge-clean:text-analysis-license-issuance-proof:v1",
     "urn:bridge-clean:text-analysis-license-reissue-authorization:v1",
     "urn:bridge-clean:text-analysis-license-reissue-authorization:v2",

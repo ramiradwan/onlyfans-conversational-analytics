@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/error.schema.json",
+  "title": "text-analysis-grant-acquisition error v1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "reason"
+      ],
+      "properties": {
+        "profile": {
+          "const": "urn:bridge-clean:text-analysis-grant-acquisition:v1"
+        },
+        "reason": {
+          "enum": [
+            "authentication_required",
+            "authority_unavailable",
+            "authorization_denied",
+            "decision_conflict",
+            "expired",
+            "invalid",
+            "proof_invalid",
+            "request_conflict",
+            "temporarily_unavailable",
+            "unsupported_profile",
+            "unsupported_release"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "reason",
+        "retry_at"
+      ],
+      "properties": {
+        "profile": {
+          "const": "urn:bridge-clean:text-analysis-grant-acquisition:v1"
+        },
+        "reason": {
+          "const": "rate_limited"
+        },
+        "retry_at": {
+          "$ref": "https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/timestamp"
+        }
+      }
+    }
+  ]
+}
