@@ -1,5 +1,5 @@
 {
-  "content_digest": "ac1650e17a239a472216276c7a82c7b7d7ef446b73dd7ec7673ee9c71a7724c8",
+  "content_digest": "d8f8e419a8cbdfc969ec542959d2e2f4f5912a8551eb385fee867d825d116baa",
   "export_set": [
     "grant-profile-v1",
     "capability-permit-v1",
@@ -1243,8 +1243,8 @@
     },
     {
       "path": "catalog/contracts.yaml",
-      "sha256": "ecc769cbe65fc28c8c44d813807a62fe08cfdb4eb87da7cff367ddb0e563ef85",
-      "size": 96310
+      "sha256": "e1321e0235615c2aab854985e8e97124e3b3c6c1e8ffe1271533cdd91142703b",
+      "size": 98908
     },
     {
       "path": "catalog/deferred-setup-preparation-policy-v1.json",
@@ -4217,6 +4217,11 @@
       "size": 9115
     },
     {
+      "path": "openapi/grant-text-analysis-acquisition-v1.openapi.yaml",
+      "sha256": "2b52bbb97b56cd2fd872b9d952d171c0da45c7099569927cc605043ff32f3b34",
+      "size": 23088
+    },
+    {
       "path": "openapi/initial-handoff-replacement-v1.openapi.yaml",
       "sha256": "353697dea927a1a4ed1f3019abc08f77aa89f079471190d06e66e863e3afce54",
       "size": 7688
@@ -4605,6 +4610,16 @@
       "path": "profiles/desktop-decision/v1/profile.json",
       "sha256": "e9535164b9d56a0524519349ec1ed10229af9d3da48e7d000c26f6f13f9bce6d",
       "size": 4781
+    },
+    {
+      "path": "profiles/grant-text-analysis-acquisition-proof/v1/profile.json",
+      "sha256": "b50cb8ad7a9e37f3852d6ecdcc3bfd47b1415e288e6d10cb2cc4906ab5e7a643",
+      "size": 2721
+    },
+    {
+      "path": "profiles/grant-text-analysis-acquisition/v1/profile.json",
+      "sha256": "3d074f6af2c5bd93e4dd01df3e0696a8c66bccaa145205c5f2abe1a4dffa2d23",
+      "size": 4618
     },
     {
       "path": "profiles/hosted-onboarding/v1/profile.json",
@@ -5897,6 +5912,81 @@
       "size": 832
     },
     {
+      "path": "schemas/grant-text-analysis-acquisition/v1/admit-request.schema.json",
+      "sha256": "5cb44ccd6c918aa24465fcf4110101b267b763bc01f628f67d9c356082918e16",
+      "size": 450
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/admit-response.schema.json",
+      "sha256": "b934fa7c4fb06880eeb83fb51412e771bb388cb83cdaa42e9a804a8c02fe32c7",
+      "size": 452
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/availability-request.schema.json",
+      "sha256": "f6bd76cd5d50e1fd545db86ef35ae3c320660778f9df0eda4ca440be005852c6",
+      "size": 715
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/availability-response.schema.json",
+      "sha256": "367a6349651b61cf6eefce3e6a7cb86a796cc9914fd05e397968db90ad35bb58",
+      "size": 745
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/definitions.schema.json",
+      "sha256": "996e04ba064c4671c86e87b33976403012053258beb615ea347e3eaf02540b68",
+      "size": 6914
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/error.schema.json",
+      "sha256": "018a535ccb996a7071c7329b191132364546830b7a78d100e8d0245590f31fc5",
+      "size": 1453
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/prepare-request.schema.json",
+      "sha256": "d159b8c825af9adb0757bd67e21c1e6a5b14b5aad5c5ac1c1b28c8a070b68047",
+      "size": 700
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/prepare-response.schema.json",
+      "sha256": "7069029242e992abe58c9740b2cd7c07243336730683f4db0085508511a08b26",
+      "size": 1199
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/proof-challenge-request.schema.json",
+      "sha256": "6ff489e9b0f3541be44d492f53933088f7659ac602fe67e4ed8d19796fe362c0",
+      "size": 2580
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/proof-challenge-response.schema.json",
+      "sha256": "47adff7af20d9c64d39ea96f4eda163317d665171d778bc0c52419d4d2bb2b6c",
+      "size": 1685
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/proof-error.schema.json",
+      "sha256": "33dbb8b5b90036525eb7ca6220ec904a1b77c75b6c8327064ab280894755bbe2",
+      "size": 1184
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/read-request.schema.json",
+      "sha256": "81c6e0d8bcf7fc5374911ad8091f3c38f10e227941bdfbf6422011e3face4167",
+      "size": 691
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/read-response.schema.json",
+      "sha256": "0009a899b9309e7d224a3ad8d026a14d5f748c9be3063918652446ef6b67501d",
+      "size": 4757
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/submit-request.schema.json",
+      "sha256": "88d19ef6f66601be8da8b6d9c6ee9ddc37e68a597325bf0b77be149f44f469d1",
+      "size": 697
+    },
+    {
+      "path": "schemas/grant-text-analysis-acquisition/v1/submit-response.schema.json",
+      "sha256": "5fff22a37b5ccea9ea72d5a1a579a129413ee63597e1ad03f2fd30c6f744d122",
+      "size": 388
+    },
+    {
       "path": "schemas/initial-handoff-replacement/v1/definitions.schema.json",
       "sha256": "49dbd807302837ff6270a941dcedc191a1d2e081af4ea9e6900c5d78f9ff136d",
       "size": 1141
@@ -6888,8 +6978,8 @@
     },
     {
       "path": "source-contract-manifest/contract-manifest.json",
-      "sha256": "750d74c4d2d8cf3887e49de0da29640607f812c67dbc784dcf4f07a44267c5f6",
-      "size": 113630
+      "sha256": "5b05c14be6998618ae635ec70653dd086a6a31fba4ca70437270f5c53dcabaef",
+      "size": 117384
     },
     {
       "path": "text-analysis-authority-v1/admission-cases.json",
@@ -7103,6 +7193,8 @@
     "urn:bridge-clean:text-analysis-authority-delivery-proof:v1",
     "urn:bridge-clean:text-analysis-authority-delivery:v1",
     "urn:bridge-clean:text-analysis-authority-issuance:v1",
+    "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1",
+    "urn:bridge-clean:text-analysis-grant-acquisition:v1",
     "urn:bridge-clean:text-analysis-license-issuance-proof:v1",
     "urn:bridge-clean:text-analysis-license-reissue-authorization:v1",
     "urn:bridge-clean:text-analysis-license-reissue-authorization:v2",

@@ -1,0 +1,712 @@
+openapi: 3.1.0
+info:
+  title: Text-analysis grant acquisition
+  version: 1.0.0
+paths:
+  /v1/text-analysis-grant-acquisitions:availability:
+    post:
+      operationId: checkTextAnalysisGrantAvailability
+      summary: Check current grant availability for the qualified release and binding
+      description: Consumes one fresh challenge and creates no grant state. Qualify supported profiles
+        and release before checking source eligibility. Every source refusal uses the same unavailable
+        body.
+      x-query-forbidden: true
+      x-cache-control: no-store
+      x-request-max-bytes: 8192
+      x-response-max-bytes: 16384
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/grant-text-analysis-acquisition/v1/availability-request.schema.json
+      responses:
+        '200':
+          description: Exact bounded result
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/availability-response.schema.json
+        '400':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '401':
+          description: proof_invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - proof_invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '409':
+          description: unsupported_profile, unsupported_release
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - unsupported_profile
+          - unsupported_release
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '413':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '429':
+          description: rate_limited
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - rate_limited
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '503':
+          description: temporarily_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - temporarily_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+      security: []
+      x-browser-cors: false
+      x-installation-proof:
+        profile: urn:bridge-clean:text-analysis-grant-acquisition-proof:v1
+        purpose: text-analysis-grant-acquisition-availability
+  /v1/text-analysis-grant-acquisition-proof-challenges:
+    post:
+      operationId: issueTextAnalysisGrantAcquisitionProofChallenge
+      summary: Create a bounded nonauthorizing challenge for the exact inner request
+      description: Maximum 60 seconds, one use, at most 8192 outstanding challenges.
+      x-query-forbidden: true
+      x-cache-control: no-store
+      x-request-max-bytes: 12288
+      x-response-max-bytes: 4096
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/grant-text-analysis-acquisition/v1/proof-challenge-request.schema.json
+      responses:
+        '200':
+          description: Exact bounded result
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/proof-challenge-response.schema.json
+        '400':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/proof-error.schema.json
+        '413':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/proof-error.schema.json
+        '429':
+          description: rate_limited
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - rate_limited
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/proof-error.schema.json
+        '503':
+          description: temporarily_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - temporarily_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/proof-error.schema.json
+      security: []
+      x-browser-cors: false
+      x-proof-challenge-profile: urn:bridge-clean:text-analysis-grant-acquisition-proof:v1
+  /v1/text-analysis-grant-acquisitions:prepare:
+    post:
+      operationId: prepareTextAnalysisGrantAcquisition
+      summary: Retain the original presentation and reconcile exact retries
+      description: Fresh proof on every call. An exact owned retry returns the original retained body.
+      x-query-forbidden: true
+      x-cache-control: no-store
+      x-request-max-bytes: 8192
+      x-response-max-bytes: 16384
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/grant-text-analysis-acquisition/v1/prepare-request.schema.json
+      responses:
+        '200':
+          description: Exact bounded result
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/prepare-response.schema.json
+        '400':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '401':
+          description: proof_invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - proof_invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '403':
+          description: authority_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - authority_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '409':
+          description: request_conflict, unsupported_profile, unsupported_release
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - request_conflict
+          - unsupported_profile
+          - unsupported_release
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '410':
+          description: expired
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - expired
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '413':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '429':
+          description: rate_limited
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - rate_limited
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '503':
+          description: temporarily_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - temporarily_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+      security: []
+      x-browser-cors: false
+      x-installation-proof:
+        profile: urn:bridge-clean:text-analysis-grant-acquisition-proof:v1
+        purpose: text-analysis-grant-acquisition-prepare
+  /v1/text-analysis-grant-acquisitions:read:
+    post:
+      operationId: readTextAnalysisGrantAcquisition
+      summary: Read the original operation without creating consent or authorization
+      description: Fresh proof on every call. Reconcile a lost submit without creating consent.
+      x-query-forbidden: true
+      x-cache-control: no-store
+      x-request-max-bytes: 8192
+      x-response-max-bytes: 16384
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/grant-text-analysis-acquisition/v1/read-request.schema.json
+      responses:
+        '200':
+          description: Exact bounded result
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/read-response.schema.json
+        '400':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '401':
+          description: proof_invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - proof_invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '413':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '429':
+          description: rate_limited
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - rate_limited
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '503':
+          description: temporarily_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - temporarily_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+      security: []
+      x-browser-cors: false
+      x-installation-proof:
+        profile: urn:bridge-clean:text-analysis-grant-acquisition-proof:v1
+        purpose: text-analysis-grant-acquisition-read
+  /v1/text-analysis-grant-acquisitions:submit:
+    post:
+      operationId: submitTextAnalysisGrantAcquisition
+      summary: Record exact native consent and return the original authorization
+      description: Fresh proof on every call. Only authorized succeeds. Changed accepted consent conflicts.
+      x-query-forbidden: true
+      x-cache-control: no-store
+      x-request-max-bytes: 8192
+      x-response-max-bytes: 16384
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/grant-text-analysis-acquisition/v1/submit-request.schema.json
+      responses:
+        '200':
+          description: Exact bounded result
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/submit-response.schema.json
+        '400':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '401':
+          description: proof_invalid, authentication_required
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - proof_invalid
+          - authentication_required
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '403':
+          description: authority_unavailable, authorization_denied
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - authority_unavailable
+          - authorization_denied
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '409':
+          description: request_conflict, decision_conflict, unsupported_profile, unsupported_release
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - request_conflict
+          - decision_conflict
+          - unsupported_profile
+          - unsupported_release
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '410':
+          description: expired
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - expired
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '413':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '429':
+          description: rate_limited
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - rate_limited
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '503':
+          description: temporarily_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - temporarily_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+      security: []
+      x-browser-cors: false
+      x-installation-proof:
+        profile: urn:bridge-clean:text-analysis-grant-acquisition-proof:v1
+        purpose: text-analysis-grant-acquisition-submit
+  /onboarding/text-analysis-grant-acquisitions/{entry_reference}:
+    get:
+      operationId: openTextAnalysisGrantAcquisition
+      summary: Open first-party navigation without admitting a session
+      x-query-forbidden: true
+      x-cache-control: no-store
+      x-response-max-bytes: 16384
+      parameters:
+      - name: entry_reference
+        in: path
+        required: true
+        schema:
+          $ref: https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/base64url32
+      responses:
+        '200':
+          description: Bounded navigation or generic unavailable page
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            text/html:
+              schema:
+                type: string
+                maxLength: 16384
+  /onboarding/text-analysis-grant-acquisitions/{entry_reference}:admit:
+    post:
+      operationId: admitTextAnalysisGrantAcquisition
+      summary: Admit the current owner or administrator and prepare one confirmation
+      description: Reconcile the same original current session and retained admission.
+      x-query-forbidden: true
+      x-cache-control: no-store
+      x-request-max-bytes: 2048
+      x-response-max-bytes: 4096
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/grant-text-analysis-acquisition/v1/admit-request.schema.json
+      responses:
+        '200':
+          description: Exact bounded result
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/admit-response.schema.json
+        '400':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '401':
+          description: authentication_required
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - authentication_required
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '403':
+          description: authorization_denied
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - authorization_denied
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '409':
+          description: request_conflict
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - request_conflict
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '410':
+          description: expired
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - expired
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '413':
+          description: invalid
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - invalid
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '429':
+          description: rate_limited
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - rate_limited
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+        '503':
+          description: temporarily_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          x-error-reasons:
+          - temporarily_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/grant-text-analysis-acquisition/v1/error.schema.json
+      security:
+      - CustomerSession: []
+      x-origin-csrf-required: true
+      parameters:
+      - name: entry_reference
+        in: path
+        required: true
+        schema:
+          $ref: https://contracts.bridge-clean.invalid/schemas/common/v1/definitions.schema.json#/$defs/base64url32
+      - name: Origin
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: X-Customer-CSRF
+        in: header
+        required: true
+        schema:
+          type: string
+components:
+  securitySchemes:
+    CustomerSession:
+      type: apiKey
+      in: cookie
+      name: __Host-cccp-customer

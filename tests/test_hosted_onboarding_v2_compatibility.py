@@ -23,7 +23,7 @@ HOSTED_API_VECTORS = (
     / "capability-license-hosted-api-v1"
     / "provisioning-quote-exchange.json"
 )
-IMPORTED_SNAPSHOT_COMMIT = "44e0b486a01057034eb7e9f8788c1a4659757469"
+IMPORTED_SNAPSHOT_COMMIT = "85a308d72ba29ca9ce58b30d972bf9f65f353b85"
 HOSTED_ISSUE_CASE = "claim-v2-issue-positive"
 
 

@@ -1,0 +1,75 @@
+{
+  "profile": "urn:bridge-clean:text-analysis-grant-acquisition-proof:v1",
+  "governing_adr": "docs/adr/0041-amendments/2026-12-05-operator-approved-text-analysis-acquisition.md",
+  "messages": {
+    "proof-challenge-request": "schemas/grant-text-analysis-acquisition/v1/proof-challenge-request.schema.json",
+    "proof-challenge-response": "schemas/grant-text-analysis-acquisition/v1/proof-challenge-response.schema.json",
+    "proof-error": "schemas/grant-text-analysis-acquisition/v1/proof-error.schema.json"
+  },
+  "request_max_bytes": 12288,
+  "response_max_bytes": 4096,
+  "unknown_json_members": "reject",
+  "duplicate_json_members": "reject",
+  "classification": "cross-plane-security",
+  "retention_class": "onboarding-working-state",
+  "audit_days": 400,
+  "audit_retention_class": "security-audit",
+  "error_max_bytes": 4096,
+  "request_response_logging": false,
+  "error_reasons": [
+    "invalid",
+    "rate_limited",
+    "temporarily_unavailable"
+  ],
+  "response_cache_control": "no-store",
+  "domain": "BRIDGE-CLEAN-TEXT-ANALYSIS-GRANT-ACQUISITION-PROOF-V1\u0000",
+  "audience": "urn:bridge-clean:commercial-control-plane:text-analysis-grant-acquisition",
+  "purposes": {
+    "text-analysis-grant-acquisition-availability": {
+      "method": "POST",
+      "path": "/v1/text-analysis-grant-acquisitions:availability"
+    },
+    "text-analysis-grant-acquisition-prepare": {
+      "method": "POST",
+      "path": "/v1/text-analysis-grant-acquisitions:prepare"
+    },
+    "text-analysis-grant-acquisition-read": {
+      "method": "POST",
+      "path": "/v1/text-analysis-grant-acquisitions:read"
+    },
+    "text-analysis-grant-acquisition-submit": {
+      "method": "POST",
+      "path": "/v1/text-analysis-grant-acquisitions:submit"
+    }
+  },
+  "algorithm": "ES256",
+  "signature_encoding": "ieee-p1363-low-s",
+  "canonical_request": "RFC8785(request)",
+  "request_digest": "SHA-256",
+  "field_encoding": "uint32be-length-prefixed",
+  "fields": [
+    "challenge-id-utf8",
+    "challenge-raw32",
+    "method-utf8",
+    "path-utf8",
+    "request-digest-raw32",
+    "purpose-utf8",
+    "installation-id-utf8",
+    "organization-id-utf8",
+    "installation-key-id-utf8",
+    "audience-utf8"
+  ],
+  "challenge_ttl_seconds": 60,
+  "challenge_single_use": true,
+  "challenge_max_outstanding": 8192,
+  "key_resolution": "exact-original-active-registered-key-only",
+  "proof_replay_allowed": false,
+  "challenge_disclosure": "uniform-nonauthorizing-unknown-revoked-wrong-scope",
+  "tombstone": "through-original-challenge-deadline",
+  "automatic_polling": {
+    "scope": "per-installation",
+    "pending_read_interval_seconds": 2,
+    "availability_interval_seconds": 30,
+    "fresh_challenge_per_call": true
+  }
+}

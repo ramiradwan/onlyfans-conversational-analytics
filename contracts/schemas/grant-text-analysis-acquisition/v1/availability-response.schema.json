@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.bridge-clean.invalid/schemas/grant-text-analysis-acquisition/v1/availability-response.schema.json",
+  "title": "text-analysis-grant-acquisition availability-response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "binding",
+    "state"
+  ],
+  "properties": {
+    "profile": {
+      "const": "urn:bridge-clean:text-analysis-grant-acquisition:v1"
+    },
+    "binding": {
+      "$ref": "https://contracts.bridge-clean.invalid/schemas/text-analysis-authority-issuance/v1/definitions.schema.json#/$defs/binding"
+    },
+    "state": {
+      "enum": [
+        "available",
+        "unavailable"
+      ]
+    }
+  }
+}
