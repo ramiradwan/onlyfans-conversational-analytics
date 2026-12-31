@@ -1040,6 +1040,12 @@ def _assert_web_feedback_keeps_its_checks(workflow: dict[str, Any]) -> None:
         ("", "node --test tools/legal-release-bindings/verify.test.mjs"),
         ("", "node --test tools/packaged-signing-rule/verify.test.mjs"),
         ("", "npm run build --prefix extension\nnpm run audit --prefix extension"),
+        ("", "{\n"
+             "  echo '### Extension package: this change'\n"
+             "  npm run --silent compare:package --prefix extension -- --from=\"$(git merge-base origin/main $(git rev-parse HEAD^@))\" || true\n"
+             "  echo '### Extension package: since the released version'\n"
+             "  npm run --silent compare:package --prefix extension || true\n"
+             "} 2>&1 | tee -a \"$GITHUB_STEP_SUMMARY\""),
         ("", "npm run qualify:snapshot:ci --prefix extension"),
     }
     assert {(step.get("working-directory", ""), step["run"].strip()) for step in runs} == expected, (

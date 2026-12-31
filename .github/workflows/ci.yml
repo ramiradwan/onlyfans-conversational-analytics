@@ -146,6 +146,16 @@ jobs:
         run: |
           npm run build --prefix extension
           npm run audit --prefix extension
+      # A report, not a check. A comparison that can't be made says why and blocks nothing.
+      # A change starts at the newest commit of main before it, also when it is on main itself.
+      - name: Report extension package changes
+        run: |
+          {
+            echo '### Extension package: this change'
+            npm run --silent compare:package --prefix extension -- --from="$(git merge-base origin/main $(git rev-parse HEAD^@))" || true
+            echo '### Extension package: since the released version'
+            npm run --silent compare:package --prefix extension || true
+          } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Qualify bounded 10k-message snapshot repair
         run: npm run qualify:snapshot:ci --prefix extension
       - name: Upload frontend build

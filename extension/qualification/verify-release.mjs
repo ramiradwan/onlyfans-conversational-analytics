@@ -1,28 +1,24 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   copyFile,
   mkdir,
   mkdtemp,
   readFile,
-  readdir,
   rename,
   rm,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { auditReleaseArchive } from './artifact-contract.mjs';
 import { extractAuditedArchive } from './archive-entries.mjs';
 import { SMOKE_BROWSERS } from './browser-smoke.mjs';
+import { buildPackage, EXTENSION_ROOT, run } from './build-package.mjs';
 import { recordBrowserResults } from './technical-review.mjs';
 import { validateAcceptanceEvidence } from './acceptance-evidence.mjs';
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const EXTENSION_ROOT = path.dirname(ROOT);
 const RELEASE_ROOT = path.join(EXTENSION_ROOT, 'dist', 'release');
 
 function argumentValue(name, argv = process.argv.slice(2)) {
@@ -34,31 +30,6 @@ function argumentValue(name, argv = process.argv.slice(2)) {
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
-}
-
-async function run(executable, args, { cwd = EXTENSION_ROOT, env = process.env, capture = false } = {}) {
-  const child = spawn(executable, args, {
-    cwd,
-    env,
-    shell: false,
-    windowsHide: true,
-    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
-  });
-  let stdout = '';
-  let stderr = '';
-  if (capture) {
-    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-  }
-  const code = await new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', (value, signal) => {
-      if (signal !== null) reject(new Error(`${executable} terminated by ${signal}`));
-      else resolve(value ?? 1);
-    });
-  });
-  if (code !== 0) throw new Error(`${executable} exited ${code}${capture ? `: ${stderr}` : ''}`);
-  return stdout.trim();
 }
 
 async function main() {
@@ -91,13 +62,10 @@ async function main() {
   const extractedDir = path.join(candidateRoot, 'artifact');
   const review = path.join(candidateRoot, 'technical-review.json');
   const buildArgs = [
-    path.join(EXTENSION_ROOT, 'build.mjs'),
-    '--package',
     ...downloadArgs,
     ...(qualificationReport ? ['--qualification'] : []),
     `--review-report=${review}`,
     `--customer-release-config=${path.resolve(customerRelease)}`,
-    `--outdir=${buildDir}`,
     `--legal-release-bindings=${path.resolve(legalBindings)}`,
     `--privacy-policy-url=${privacyPolicyUrl}`,
   ];
@@ -109,11 +77,7 @@ async function main() {
       'release verification requires a clean source revision');
     await run(process.execPath, [npmCli, 'test']);
     await run(process.execPath, [npmCli, 'run', 'check:architecture']);
-    await run(process.execPath, buildArgs);
-
-    const archives = (await readdir(buildDir)).filter((name) => name.endsWith('.zip'));
-    assert.equal(archives.length, 1, 'release build must produce exactly one shared ZIP');
-    const artifact = path.join(buildDir, archives[0]);
+    const artifact = await buildPackage(EXTENSION_ROOT, buildDir, buildArgs);
     const before = sha256(await readFile(artifact));
 
     await run(process.execPath, [
