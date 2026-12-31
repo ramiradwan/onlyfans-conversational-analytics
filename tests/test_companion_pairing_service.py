@@ -10,6 +10,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from app.persistence.auth import (
     AuthorizedAccountBinding,
@@ -136,10 +137,21 @@ def local(_collect_test_resource_cycles, tmp_path, contract, grant_references):
     )
 
 
-def _agent_confirmation(local, window):
-    label = local.contract["vector"]["fixture_labels"]["agent_identity_key"]
+def _fixture_material(local, name):
+    label = local.contract["vector"]["fixture_labels"][name]
     prefix = local.contract["profile"]["test_fixture_derivation"]["label_prefix"]
-    material = hashlib.sha256((prefix + label).encode()).digest()
+    return hashlib.sha256((prefix + label).encode()).digest()
+
+
+def _agent_noise_key(local):
+    """The private half of the Noise key that the contract's request names."""
+    return X25519PrivateKey.from_private_bytes(
+        _fixture_material(local, "agent_noise_key")
+    )
+
+
+def _agent_confirmation(local, window):
+    material = _fixture_material(local, "agent_identity_key")
     key = ec.derive_private_key(
         int.from_bytes(material, "big") % (ORDER - 1) + 1, ec.SECP256R1()
     )

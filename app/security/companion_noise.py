@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from app.security.companion_pairing import NOISE_KEY_PURPOSE
-from app.security.companion_pairing_proof import session_prologue
+from app.security.companion_pairing_proof import (
+    PAIRING_CHANNEL_DIGEST,
+    session_prologue,
+)
 from app.security.local_data_key import unprotect_local_secret
 
 
 class _PinnedMaterial(Protocol):
     wrapped_brain_noise_private_key: bytes
+    agent_noise_public_key: bytes
+    pairing_digest: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _UnpinnedMaterial:
+    """The same inputs for a responder that no saved pin stands behind."""
+
+    wrapped_brain_noise_private_key: bytes = field(repr=False)
     agent_noise_public_key: bytes
     pairing_digest: bytes
 
@@ -43,11 +56,23 @@ def create_noise_responder(pin: _PinnedMaterial):
         private[:] = b"\x00" * len(private)
 
 
+def create_pairing_channel_responder(
+    wrapped_brain_noise_private_key: bytes, agent_noise_public_key: bytes
+):
+    """Open a claimed window's key for the channel that carries its exchange."""
+    return create_noise_responder(
+        _UnpinnedMaterial(
+            wrapped_brain_noise_private_key,
+            agent_noise_public_key,
+            PAIRING_CHANNEL_DIGEST,
+        )
+    )
+
+
 def qualification_report() -> dict[str, object]:
     """Probe the production factory with ephemeral keys and payload-free results."""
     import hashlib
     import importlib
-    from dataclasses import dataclass, field
     from importlib.machinery import EXTENSION_SUFFIXES
     from pathlib import Path
     import secrets
@@ -55,12 +80,6 @@ def qualification_report() -> dict[str, object]:
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
     from app.security.local_data_key import protect_local_secret
-
-    @dataclass(frozen=True, slots=True)
-    class ProbePin:
-        wrapped_brain_noise_private_key: bytes = field(repr=False)
-        agent_noise_public_key: bytes
-        pairing_digest: bytes
 
     native = importlib.import_module("ofca_native_snow.ofca_native_snow")
     module_file = Path(native.__file__)
@@ -71,7 +90,7 @@ def qualification_report() -> dict[str, object]:
         wrapped = protect_local_secret(bytes(private), purpose=NOISE_KEY_PURPOSE)
     finally:
         private[:] = b"\x00" * len(private)
-    pin = ProbePin(
+    pin = _UnpinnedMaterial(
         wrapped,
         X25519PrivateKey.generate().public_key().public_bytes_raw(),
         secrets.token_bytes(32),

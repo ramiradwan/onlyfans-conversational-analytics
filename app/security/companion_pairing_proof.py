@@ -32,6 +32,8 @@ from app.security.installation_key import (
 
 SUITE = "Noise_KK_25519_ChaChaPoly_SHA256"
 SESSION_PROFILE = b"ofca-companion-session/v1;agent-to-brain;no-early-data"
+# Takes the pairing digest's place in the prologue while a pairing has no digest yet.
+PAIRING_CHANNEL_DIGEST = hashlib.sha256(b"ofca-companion-pairing-channel/v1").digest()
 _GRANTS_DOMAIN = b"OFCA-LOCAL-PAIRING-GRANTS-V1\x00"
 _TRANSCRIPT_DOMAIN = b"OFCA-LOCAL-PAIRING-TRANSCRIPT-V1\x00"
 _PROOF_DOMAIN = b"OFCA-LOCAL-PAIRING-PROOF-V1\x00"
@@ -117,7 +119,7 @@ class PairingTranscript:
         _decode(self.installation_key_jkt, 32)
         _decode(self.agent_identity_key_jkt, 32)
         for value in (self.agent_noise_key, self.brain_noise_key):
-            if value[:31] + bytes([value[31] & 0x7F]) in _SMALL_ORDER_POINTS:
+            if is_small_order(value):
                 raise CompanionPairingProofError("pairing_key_refused")
         if self.agent_noise_key == self.brain_noise_key:
             raise CompanionPairingProofError("pairing_key_refused")
@@ -247,6 +249,11 @@ def comparison_code(digest: bytes) -> str:
     _require_bytes32(digest)
     hashed = hashlib.sha256(_frame(_CODE_DOMAIN, (digest,))).digest()
     return f"{int.from_bytes(hashed[:4], 'big') % 1_000_000:06d}"
+
+
+def is_small_order(key: bytes) -> bool:
+    """Compare a 32-byte X25519 key with the refused points, ignoring its top bit."""
+    return key[:31] + bytes([key[31] & 0x7F]) in _SMALL_ORDER_POINTS
 
 
 def session_prologue(digest: bytes) -> bytes:

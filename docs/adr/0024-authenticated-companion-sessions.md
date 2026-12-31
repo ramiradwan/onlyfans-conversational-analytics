@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/api/endpoints/companion_session.py app/transport/companion_channel.py app/transport/companion_origin.py extension/transport/companion-channel.mts extension/runtime/companion-client.mts extension/manifest.json native/companion-snow/src/lib.rs extension/crypto/snow/src/lib.rs -->
+<!-- CODE-VERIFY: app/api/endpoints/companion_pairing.py app/api/endpoints/companion_session.py app/transport/companion_channel.py app/transport/companion_origin.py extension/transport/companion-channel.mts extension/runtime/companion-client.mts extension/manifest.json native/companion-snow/src/lib.rs extension/crypto/snow/src/lib.rs -->
 
 # ADR 0024: Protect Full-mode communication with locally paired sessions
 
@@ -94,6 +94,17 @@ Loopback reachability proves nothing about who is listening. The installation ke
 ## Amendment (2026-12-29)
 
 Chrome 138 is the minimum for desktop sign-in. Earlier versions can reject the required `__Host-` cookie at `http://bridge.localhost:17871`. The cookie requirements in [ADR 0009](0009-local-first-topology-and-persistence.md) stay in force.
+
+## Amendment (2026-12-31)
+
+The pairing messages of steps 2 to 4 and the result cross the loopback connection inside a Noise channel. A process that watches the connection sees two public keys made for that pairing, the handshake, and record lengths. It can't read the creator account, organization, installation ID, identity keys, or grants.
+
+- Agent and Brain first exchange the fresh Noise static public keys of this pairing. They then run the session's KK suite on those keys, and carry each message as one encrypted record. The prologue has the session's format, with a fixed channel digest in place of the pairing digest.
+- The channel authenticates nobody on its own, since both keys arrive unproven. Each endpoint requires the key it met in the channel to equal the key in the peer's message. The signed transcript covers both keys, so the installation-key proof, the Agent proof, and the comparison code vouch for the channel too. A process in the middle can't complete a pairing.
+- The messages, their order and checks, the transcript, the proofs, and the comparison code are unchanged.
+- Brain still accepts the exchange without the channel from Chrome extensions that predate it. An extension that has the channel never falls back. The [companion pairing contract](../companion-pairing-contract.md#exchange) says which versions use which exchange and when the older one ends.
+
+The first requester in an open window still receives the offer, as step 3 describes. Programs of the same user stay outside the local security boundary.
 
 ## Related
 

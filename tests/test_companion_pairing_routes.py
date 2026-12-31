@@ -4,20 +4,29 @@ from __future__ import annotations
 
 import base64
 import asyncio
+import hashlib
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from noise.connection import Keypair, NoiseConnection
 from starlette.websockets import WebSocketDisconnect
 
 from app.api.endpoints import companion_pairing as routes
 from app.api.security import csrf_token
 from app.core import packaged_extension_identity
 from app.core.trusted_extensions import STORE_EXTENSIONS
-from app.security.companion_pairing import CompanionPairingError
+from app.security.companion_pairing import (
+    NOISE_KEY_PURPOSE,
+    CompanionPairingError,
+    encode_pairing_id,
+)
+from app.security.local_data_key import protect_local_secret
 from app.security.runtime_policy import AuthContext, AuthorizationEpoch, RuntimePolicy
 from app.security import companion_pairing_proof as proof
 from test_companion_pairing_service import (
@@ -25,6 +34,7 @@ from test_companion_pairing_service import (
     contract,
     grant_references,
     _agent_confirmation,
+    _agent_noise_key,
 )
 
 from tests.wait_support import TEST_WAIT_SECONDS
@@ -33,24 +43,121 @@ pytestmark = [pytest.mark.ci_tier('fast')]
 
 ORIGIN = "http://bridge.localhost:17871"
 EXTENSION = "a" * 32
+CHROME, EDGE = (
+    next(identity for identity, browser in STORE_EXTENSIONS.items() if browser == name)
+    for name in ("chrome", "edge")
+)
 PAIRING_BYTES = b"p" * 32
 PAIRING_ID = base64.urlsafe_b64encode(PAIRING_BYTES).rstrip(b"=").decode("ascii")
 POLICY = RuntimePolicy(
     AuthContext("operator", "account", "creator", session_id="durable-session"),
     AuthorizationEpoch(1),
 )
+AGENT_NOISE = X25519PrivateKey.from_private_bytes(b"a" * 32)
+BRAIN_NOISE = X25519PrivateKey.from_private_bytes(b"b" * 32)
 REQUEST = {
     "type": "pair.request",
     "agent_installation_id": "agent",
     "agent_identity_jwk": {},
-    "agent_noise_key": "key",
+    "agent_noise_key": encode_pairing_id(AGENT_NOISE.public_key().public_bytes_raw()),
     "agent_nonce": "nonce",
 }
 CONFIRM = {"type": "pair.confirm", "pairing_id": PAIRING_ID, "agent_proof": "proof"}
+CHANNEL_PROLOGUE = bytes.fromhex(
+    json.loads(
+        (
+            Path(__file__).parents[1]
+            / "shared/fixtures/protocol/companion-pairing-channel.json"
+        ).read_bytes()
+    )["prologue_hex"]
+)
+
+
+class ClearAgent:
+    """The exchange of an extension that sends its messages as text frames."""
+
+    steps = ("service", "claim", "offer")
+
+    def __init__(self, socket, key=AGENT_NOISE):
+        self.socket = socket
+        self.frames = []
+
+    def send(self, document):
+        self.frames.append(json.dumps(document).encode())
+        self.socket.send_text(self.frames[-1].decode())
+
+    def receive(self):
+        document = self.socket.receive_json()
+        self.frames.append(json.dumps(document).encode())
+        return document
+
+
+class ChannelAgent:
+    """The same exchange inside the channel, driven by an independent Noise peer."""
+
+    steps = ("service", "claim", "handshake", "request", "offer")
+
+    def __init__(self, socket, key=AGENT_NOISE, prologue=CHANNEL_PROLOGUE):
+        self.socket = socket
+        self.key = key
+        self.prologue = prologue
+        self.noise = None
+        self.frames = []
+
+    def send_frame(self, frame):
+        self.frames.append(bytes(frame))
+        self.socket.send_bytes(self.frames[-1])
+
+    def receive_frame(self):
+        self.frames.append(self.socket.receive_bytes())
+        return self.frames[-1]
+
+    def initiate(self, payload=b""):
+        """Exchange the two keys and return the first handshake frame, not yet sent."""
+        self.send_frame(self.key.public_key().public_bytes_raw())
+        brain_noise_key = self.receive_frame()
+        self.noise = NoiseConnection.from_name(b"Noise_KK_25519_ChaChaPoly_SHA256")
+        self.noise.set_as_initiator()
+        self.noise.set_keypair_from_private_bytes(
+            Keypair.STATIC, self.key.private_bytes_raw()
+        )
+        self.noise.set_keypair_from_public_bytes(Keypair.REMOTE_STATIC, brain_noise_key)
+        self.noise.set_prologue(self.prologue)
+        self.noise.start_handshake()
+        return bytes(self.noise.write_message(payload))
+
+    def connect(self):
+        self.send_frame(self.initiate())
+        assert bytes(self.noise.read_message(self.receive_frame())) == b""
+        assert self.noise.handshake_finished
+
+    def seal(self, message):
+        return bytes(self.noise.encrypt(message))
+
+    def send(self, document):
+        if self.noise is None:
+            self.connect()
+        self.send_frame(self.seal(json.dumps(document).encode()))
+
+    def receive(self):
+        return json.loads(bytes(self.noise.decrypt(self.receive_frame())))
+
+
+@pytest.fixture(params=[ClearAgent, ChannelAgent], ids=["clear", "channel"])
+def agent_type(request):
+    """Run one behaviour over both carriers of the exchange."""
+    return request.param
 
 
 class FakeService:
     def __init__(self):
+        self.window = SimpleNamespace(
+            pairing_id=PAIRING_BYTES,
+            brain_noise_public_key=BRAIN_NOISE.public_key().public_bytes_raw(),
+            wrapped_brain_noise_private_key=protect_local_secret(
+                BRAIN_NOISE.private_bytes_raw(), purpose=NOISE_KEY_PURPOSE
+            ),
+        )
         self.state = None
         self.calls = []
         self.claims = 0
@@ -100,7 +207,7 @@ class FakeService:
         if self.claims > 1:
             self.state = "cancelled"
             raise CompanionPairingError()
-        return SimpleNamespace(pairing_id=PAIRING_BYTES)
+        return self.window
 
     def offer(self, window, request):
         self.offer_entered.set()
@@ -463,6 +570,275 @@ def test_websocket_frame_limits_and_closed_first_type(application, case):
     assert service.claims == 0
 
 
+def refusal(receive):
+    with pytest.raises(WebSocketDisconnect) as caught:
+        receive()
+    assert caught.value.code == 1008
+    return caught.value.reason
+
+
+def test_clear_exchange_is_refused_for_the_edge_extension(application):
+    app, service = application
+    headers = socket_headers(Origin=f"chrome-extension://{EDGE}")
+    with client_for(app) as client:
+        with client.websocket_connect("/ws/agent/pairing", headers=headers) as websocket:
+            agent = ClearAgent(websocket)
+            agent.send(REQUEST)
+            assert refusal(agent.receive) == "pairing_message_invalid"
+    assert service.claims == 0
+
+
+@pytest.mark.parametrize("length", [0, 31, 33, 48])
+def test_channel_refuses_a_first_frame_of_the_wrong_length(application, length):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            websocket.send_bytes(b"k" * length)
+            assert refusal(websocket.receive_bytes) == "pairing_message_invalid"
+    assert service.claims == 0
+
+
+def test_channel_refuses_every_small_order_key_before_a_claim(application, contract):
+    app, service = application
+    points = [
+        bytes.fromhex(point)
+        for point in contract["profile"]["small_order_noise_keys"]["keys"]
+    ]
+    with client_for(app) as client:
+        for point in points:
+            for key in (point, point[:31] + bytes([point[31] | 0x80])):
+                with client.websocket_connect(
+                    "/ws/agent/pairing", headers=socket_headers()
+                ) as websocket:
+                    websocket.send_bytes(key)
+                    assert refusal(websocket.receive_bytes) == "pairing_key_refused"
+    assert service.claims == 0
+
+
+def test_a_refused_first_frame_leaves_a_running_pairing_alone(application):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as first:
+            agent = ChannelAgent(first)
+            agent.send(REQUEST)
+            agent.receive()
+            with client.websocket_connect(
+                "/ws/agent/pairing", headers=socket_headers()
+            ) as second:
+                second.send_bytes(bytes(32))
+                assert refusal(second.receive_bytes) == "pairing_key_refused"
+            agent.send(CONFIRM)
+            assert service.agent_confirmed.wait(TEST_WAIT_SECONDS)
+            service.state = "confirmed"
+            assert agent.receive()["outcome"] == "confirmed"
+    assert service.claims == 1
+
+
+@pytest.fixture
+def responders(monkeypatch):
+    """Every native handle that the route opened."""
+    opened = []
+    create = routes.create_pairing_channel_responder
+
+    def record(*args):
+        opened.append(create(*args))
+        return opened[-1]
+
+    monkeypatch.setattr(routes, "create_pairing_channel_responder", record)
+    return opened
+
+
+def changed(frame):
+    return frame[:-1] + bytes([frame[-1] ^ 1])
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("changed", "pairing_key_refused"),
+        ("short", "pairing_key_refused"),
+        ("long", "pairing_key_refused"),
+        ("empty", "pairing_key_refused"),
+        ("with-payload", "pairing_key_refused"),
+        ("session-prologue", "pairing_key_refused"),
+        ("text", "pairing_key_refused"),
+    ],
+)
+def test_channel_refuses_a_handshake_that_is_not_its_own(
+    application, responders, case, reason
+):
+    app, service = application
+    prologue = CHANNEL_PROLOGUE
+    if case == "session-prologue":
+        prologue = proof.session_prologue(b"d" * 32)
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            agent = ChannelAgent(websocket, prologue=prologue)
+            frame = agent.initiate(b"early" if case == "with-payload" else b"")
+            if case == "text":
+                websocket.send_json(REQUEST)
+            else:
+                websocket.send_bytes(
+                    {
+                        "changed": changed(frame),
+                        "short": frame[:-1],
+                        "long": frame + b"x",
+                        "empty": b"",
+                    }.get(case, frame)
+                )
+            assert refusal(websocket.receive_bytes) == reason
+        assert service.aborted.wait(TEST_WAIT_SECONDS)
+    assert not service.offered.is_set()
+    assert [responder.closed() for responder in responders] == [True]
+
+
+def test_channel_refuses_a_handshake_sent_before_the_brain_key(application):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            websocket.send_bytes(AGENT_NOISE.public_key().public_bytes_raw())
+            websocket.send_bytes(b"h" * 48)
+            assert refusal(websocket.receive_bytes) == "pairing_state_refused"
+    assert not service.offered.is_set()
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("other-noise-key", "pairing_key_refused"),
+        ("text", "pairing_message_invalid"),
+        ("changed", "pairing_message_invalid"),
+        ("empty", "pairing_message_invalid"),
+        ("shorter-than-a-tag", "pairing_message_invalid"),
+        ("oversize", "pairing_message_invalid"),
+        ("not-json", "pairing_message_invalid"),
+        ("duplicate-field", "pairing_message_invalid"),
+    ],
+)
+def test_channel_refuses_a_request_it_cannot_trust(
+    application, responders, case, reason
+):
+    app, service = application
+    other = encode_pairing_id(BRAIN_NOISE.public_key().public_bytes_raw())
+    messages = {
+        "other-noise-key": json.dumps({**REQUEST, "agent_noise_key": other}).encode(),
+        "oversize": json.dumps(REQUEST).encode().ljust(36_849),
+        "not-json": b"\xff",
+        "duplicate-field": b'{"type":"pair.request","type":"pair.request"}',
+    }
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            agent = ChannelAgent(websocket)
+            agent.connect()
+            if case == "text":
+                websocket.send_json(REQUEST)
+            elif case == "empty":
+                websocket.send_bytes(b"")
+            elif case == "shorter-than-a-tag":
+                websocket.send_bytes(b"s" * 15)
+            elif case == "changed":
+                websocket.send_bytes(changed(agent.seal(json.dumps(REQUEST).encode())))
+            else:
+                websocket.send_bytes(agent.seal(messages[case]))
+            assert refusal(websocket.receive_bytes) == reason
+        assert service.aborted.wait(TEST_WAIT_SECONDS)
+    assert not service.offered.is_set()
+    assert [responder.closed() for responder in responders] == [True]
+
+
+def test_channel_accepts_a_request_of_the_largest_size(application):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            agent = ChannelAgent(websocket)
+            agent.connect()
+            frame = agent.seal(json.dumps(REQUEST).encode().ljust(36_848))
+            assert len(frame) == routes.FRAME_MAX_BYTES
+            websocket.send_bytes(frame)
+            assert agent.receive()["type"] == "pair.offer"
+
+
+@pytest.mark.parametrize("case", ["text", "changed", "replayed"])
+def test_channel_refuses_a_confirmation_it_cannot_trust(application, case):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            agent = ChannelAgent(websocket)
+            agent.send(REQUEST)
+            request = agent.frames[-1]
+            agent.receive()
+            if case == "text":
+                websocket.send_json(CONFIRM)
+            elif case == "changed":
+                websocket.send_bytes(changed(agent.seal(json.dumps(CONFIRM).encode())))
+            else:
+                websocket.send_bytes(request)
+            assert refusal(websocket.receive_bytes) == "pairing_message_invalid"
+        assert service.aborted.wait(TEST_WAIT_SECONDS)
+    assert not service.agent_confirmed.is_set()
+
+
+def test_clear_exchange_refuses_a_binary_frame_after_its_first(application):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            agent = ClearAgent(websocket)
+            agent.send(REQUEST)
+            agent.receive()
+            websocket.send_bytes(json.dumps(CONFIRM).encode())
+            assert service.aborted.wait(TEST_WAIT_SECONDS)
+            assert refusal(websocket.receive_bytes) == "pairing_message_invalid"
+    assert not service.agent_confirmed.is_set()
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "expired"])
+def test_a_window_that_ends_before_the_handshake_sends_nothing_in_clear(
+    application, outcome
+):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            ChannelAgent(websocket).initiate()
+            service.state = outcome
+            assert refusal(websocket.receive_bytes) == "pairing_state_refused"
+    assert not service.offered.is_set()
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "declined", "expired"])
+def test_a_window_that_ends_later_reports_its_outcome(
+    application, agent_type, outcome
+):
+    app, service = application
+    with client_for(app) as client:
+        with client.websocket_connect(
+            "/ws/agent/pairing", headers=socket_headers()
+        ) as websocket:
+            agent = agent_type(websocket)
+            agent.send(REQUEST)
+            agent.receive()
+            service.state = outcome
+            assert agent.receive()["outcome"] == outcome
+    assert not service.agent_confirmed.is_set()
+
+
 def test_websocket_first_frame_deadline_does_not_claim_a_window(
     application, monkeypatch
 ):
@@ -478,11 +854,15 @@ def test_websocket_first_frame_deadline_does_not_claim_a_window(
     assert service.claims == 0
 
 
-def test_websocket_confirmation_deadline_aborts_window(application, monkeypatch):
+def test_websocket_confirmation_deadline_aborts_window(
+    application, monkeypatch, agent_type
+):
     app, service = application
     input_step = routes._input_step
 
     async def await_confirmation(*args):
+        if not service.offered.is_set():
+            return await input_step(*args)
         with monkeypatch.context() as step:
             step.setattr(routes, "STEP_TIMEOUT_SECONDS", 0.05)
             return await input_step(*args)
@@ -492,25 +872,27 @@ def test_websocket_confirmation_deadline_aborts_window(application, monkeypatch)
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers()
         ) as websocket:
-            websocket.send_json(REQUEST)
-            assert websocket.receive_json()["type"] == "pair.offer"
+            agent = agent_type(websocket)
+            agent.send(REQUEST)
+            assert agent.receive()["type"] == "pair.offer"
             with pytest.raises(WebSocketDisconnect):
-                websocket.receive_json()
+                agent.receive()
         assert service.aborted.wait(TEST_WAIT_SECONDS)
 
 
-def test_websocket_result_wait_preserves_confirmed_pairing(application):
+def test_websocket_result_wait_preserves_confirmed_pairing(application, agent_type):
     app, service = application
     with client_for(app) as client:
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers()
         ) as websocket:
-            websocket.send_json(REQUEST)
-            assert websocket.receive_json()["type"] == "pair.offer"
-            websocket.send_json(CONFIRM)
+            agent = agent_type(websocket)
+            agent.send(REQUEST)
+            assert agent.receive()["type"] == "pair.offer"
+            agent.send(CONFIRM)
             assert service.agent_confirmed.wait(TEST_WAIT_SECONDS)
             service.state = "confirmed"
-            assert websocket.receive_json() == {
+            assert agent.receive() == {
                 "type": "pair.result",
                 "pairing_id": PAIRING_ID,
                 "outcome": "confirmed",
@@ -522,41 +904,44 @@ def test_websocket_result_wait_preserves_confirmed_pairing(application):
     "extra_frame", [False, True], ids=["disconnect", "extra-frame"]
 )
 def test_waiting_for_operator_aborts_on_disconnect_or_unexpected_frame(
-    application, extra_frame
+    application, agent_type, extra_frame
 ):
     app, service = application
     with client_for(app) as client:
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers()
         ) as websocket:
-            websocket.send_json(REQUEST)
-            websocket.receive_json()
-            websocket.send_json(CONFIRM)
+            agent = agent_type(websocket)
+            agent.send(REQUEST)
+            agent.receive()
+            agent.send(CONFIRM)
             assert service.agent_confirmed.wait(TEST_WAIT_SECONDS)
             if extra_frame:
-                websocket.send_json(CONFIRM)
+                agent.send(CONFIRM)
                 with pytest.raises(WebSocketDisconnect):
-                    websocket.receive_json()
+                    agent.receive()
             else:
                 websocket.close()
         assert service.aborted.wait(TEST_WAIT_SECONDS)
 
 
-def test_second_connection_cancels_window_and_first_socket(application):
+def test_second_connection_cancels_window_and_first_socket(application, agent_type):
     app, service = application
     with client_for(app) as client:
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers()
         ) as first:
-            first.send_json(REQUEST)
-            first.receive_json()
+            agent = agent_type(first)
+            agent.send(REQUEST)
+            agent.receive()
             with client.websocket_connect(
                 "/ws/agent/pairing", headers=socket_headers()
             ) as second:
-                second.send_json(REQUEST)
                 with pytest.raises(WebSocketDisconnect):
-                    second.receive_json()
-            result = first.receive_json()
+                    late = agent_type(second)
+                    late.send(REQUEST)
+                    late.receive()
+            result = agent.receive()
             assert result["type"] == "pair.result"
             assert result["outcome"] == "cancelled"
         assert service.state == "cancelled"
@@ -564,12 +949,14 @@ def test_second_connection_cancels_window_and_first_socket(application):
 
 
 @pytest.mark.parametrize("phase", ["claim", "offer"])
-def test_timeout_fences_late_thread_completion(application, monkeypatch, phase):
+def test_timeout_fences_late_thread_completion(
+    application, monkeypatch, agent_type, phase
+):
     app, service = application
     release = threading.Event()
     entered = getattr(service, f"{phase}_entered")
     setattr(service, f"{phase}_release", release)
-    steps = iter(("service", "claim", "offer"))
+    steps = iter(agent_type.steps)
 
     async def wait_for_step(tasks, *, timeout=None, return_when):
         if timeout is not None and next(steps) == phase:
@@ -583,10 +970,11 @@ def test_timeout_fences_late_thread_completion(application, monkeypatch, phase):
             with client.websocket_connect(
                 "/ws/agent/pairing", headers=socket_headers()
             ) as websocket:
-                websocket.send_json(REQUEST)
-                assert entered.wait(5)
                 with pytest.raises(WebSocketDisconnect):
-                    websocket.receive_json()
+                    agent = agent_type(websocket)
+                    agent.send(REQUEST)
+                    agent.receive()
+                assert entered.is_set()
                 if phase == "offer":
                     assert service.aborted.wait(TEST_WAIT_SECONDS)
                 release.set()
@@ -598,7 +986,9 @@ def test_timeout_fences_late_thread_completion(application, monkeypatch, phase):
         release.set()
 
 
-def test_disconnect_aborts_while_signing_thread_is_still_working(application, monkeypatch):
+def test_disconnect_aborts_while_signing_thread_is_still_working(
+    application, monkeypatch, agent_type
+):
     app, service = application
     monkeypatch.setattr(routes, "STEP_TIMEOUT_SECONDS", 3600)
     service.offer_release = threading.Event()
@@ -607,7 +997,7 @@ def test_disconnect_aborts_while_signing_thread_is_still_working(application, mo
             with client.websocket_connect(
                 "/ws/agent/pairing", headers=socket_headers()
             ) as websocket:
-                websocket.send_json(REQUEST)
+                agent_type(websocket).send(REQUEST)
                 assert service.offer_entered.wait(TEST_WAIT_SECONDS)
                 websocket.close()
                 assert service.aborted.wait(TEST_WAIT_SECONDS)
@@ -702,7 +1092,9 @@ async def test_http_disconnect_fences_late_open_worker(monkeypatch):
         release.set()
 
 
-def test_whole_window_deadline_bounds_operator_wait(application, monkeypatch):
+def test_whole_window_deadline_bounds_operator_wait(
+    application, monkeypatch, agent_type
+):
     app, service = application
     expire = defer_route_timeout(monkeypatch, routes.WINDOW_TIMEOUT_SECONDS)
     operator_wait_started = threading.Event()
@@ -718,19 +1110,24 @@ def test_whole_window_deadline_bounds_operator_wait(application, monkeypatch):
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers()
         ) as websocket:
-            websocket.send_json(REQUEST)
-            websocket.receive_json()
-            websocket.send_json(CONFIRM)
+            agent = agent_type(websocket)
+            agent.send(REQUEST)
+            agent.receive()
+            agent.send(CONFIRM)
             assert service.agent_confirmed.wait(TEST_WAIT_SECONDS)
             with pytest.raises(WebSocketDisconnect):
-                websocket.receive_json()
+                agent.receive()
         assert operator_wait_started.is_set()
         assert service.aborted.wait(TEST_WAIT_SECONDS)
 
 
-@pytest.mark.parametrize("identity", STORE_EXTENSIONS)
+@pytest.mark.parametrize(
+    ("identity", "agent_type"),
+    [(CHROME, ClearAgent), (CHROME, ChannelAgent), (EDGE, ChannelAgent)],
+    ids=["chrome-clear", "chrome-channel", "edge-channel"],
+)
 def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmation(
-    local, application, monkeypatch, identity
+    local, application, monkeypatch, identity, agent_type
 ):
     app, _ = application
     monkeypatch.setattr(routes, "companion_pairing_service", lambda: local.service)
@@ -756,8 +1153,9 @@ def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmatio
         with client.websocket_connect(
             "/ws/agent/pairing", headers=socket_headers(Origin=f"chrome-extension://{identity}")
         ) as websocket:
-            websocket.send_json(local.request)
-            offer = websocket.receive_json()
+            agent = agent_type(websocket, _agent_noise_key(local))
+            agent.send(local.request)
+            offer = agent.receive()
             assert offer["type"] == "pair.offer"
             window = local.service.persistence.window(raw_id)
             assert proof.verify_pairing_proof(
@@ -766,7 +1164,7 @@ def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmatio
                 window.pairing_digest,
                 offer["brain_proof"],
             )
-            websocket.send_json(_agent_confirmation(local, window))
+            agent.send(_agent_confirmation(local, window))
             assert verified.wait(TEST_WAIT_SECONDS)
             status = client.get(f"/api/v1/companion/pairings/{public_id}")
             assert status.status_code == 200
@@ -782,14 +1180,31 @@ def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmatio
             )
             assert admitted.status_code == 200
             assert admitted.json()["state"] == "admitted"
-            assert websocket.receive_json() == {
+            assert agent.receive() == {
                 "type": "pair.result",
                 "pairing_id": public_id,
                 "outcome": "confirmed",
             }
             with pytest.raises(WebSocketDisconnect) as closed:
-                websocket.receive_json()
+                agent.receive()
             assert closed.value.code == 1000
+        # What a listener on the connection can read, by name only if this fails.
+        readable = {
+            name
+            for name, value in {
+                "account": offer["creator_account_id"],
+                "pairing": public_id,
+                "installation grant": offer["installation_grant"],
+                "account binding": offer["creator_account_binding"],
+                "installation key": offer["installation_jwk"]["x"],
+                "agent installation": local.request["agent_installation_id"],
+                "agent identity key": local.request["agent_identity_jwk"]["x"],
+                "nonce": local.request["agent_nonce"],
+                "message type": "pair.",
+            }.items()
+            if any(value.encode() in frame for frame in agent.frames)
+        }
+        assert len(readable) == (9 if agent_type is ClearAgent else 0), readable
         assert local.service.persistence.companion_pin(raw_id).extension_id == identity
         assert local.service.persistence.window(raw_id) is None
         rendered = opened.text + status.text + admitted.text
@@ -801,7 +1216,7 @@ def test_real_routes_bind_signed_pairing_and_admit_only_after_bridge_confirmatio
 
 
 def test_confirmed_outcome_racing_worker_completion_preserves_delivered_pairing(
-    application, monkeypatch
+    application, monkeypatch, agent_type
 ):
     app, service = application
     release = threading.Event()
@@ -816,12 +1231,13 @@ def test_confirmed_outcome_racing_worker_completion_preserves_delivered_pairing(
             with client.websocket_connect(
                 "/ws/agent/pairing", headers=socket_headers()
             ) as websocket:
-                websocket.send_json(REQUEST)
-                websocket.receive_json()
-                websocket.send_json(CONFIRM)
-                assert websocket.receive_json()["outcome"] == "confirmed"
+                agent = agent_type(websocket)
+                agent.send(REQUEST)
+                agent.receive()
+                agent.send(CONFIRM)
+                assert agent.receive()["outcome"] == "confirmed"
                 with pytest.raises(WebSocketDisconnect) as caught:
-                    websocket.receive_json()
+                    agent.receive()
                 assert caught.value.code == 1000
                 assert not service.aborted.is_set()
                 release.set()
@@ -859,6 +1275,7 @@ async def test_disconnect_during_result_delivery_aborts_pending_pin(monkeypatch)
 
     socket = Socket()
     monkeypatch.setattr(routes, "_socket_origin", lambda websocket: EXTENSION)
+    monkeypatch.setattr(routes.settings, "extension_id", EXTENSION)
     monkeypatch.setattr(routes, "companion_pairing_service", lambda: service)
     monkeypatch.setattr(
         service, "confirm_agent", lambda *args: setattr(service, "state", "confirmed")
@@ -867,6 +1284,95 @@ async def test_disconnect_during_result_delivery_aborts_pending_pin(monkeypatch)
     await asyncio.wait_for(routes.companion_pairing_socket(socket), timeout=TEST_WAIT_SECONDS)
     assert service.aborted.is_set()
     assert socket.closed == [{"code": 1008, "reason": "pairing_state_refused"}]
+
+
+class SilentPeer:
+    """A socket whose peer sends its channel key and then nothing more."""
+
+    def __init__(self):
+        self.key_sent = False
+        self.answered = asyncio.Event()
+
+    async def accept(self):
+        pass
+
+    async def receive(self):
+        if self.key_sent:
+            await asyncio.Event().wait()
+        self.key_sent = True
+        key = AGENT_NOISE.public_key().public_bytes_raw()
+        return {"type": "websocket.receive", "bytes": key}
+
+    async def send_bytes(self, frame):
+        self.answered.set()
+
+    async def close(self, **kwargs):
+        pass
+
+
+async def test_a_second_cancel_still_closes_the_channel_and_aborts_the_window(
+    application, monkeypatch
+):
+    _, service = application
+    create, abort = routes.create_pairing_channel_responder, service.abort
+    entered, release = threading.Event(), threading.Event()
+    channels = []
+
+    def recorded(*keys):
+        channels.append(create(*keys))
+        return channels[-1]
+
+    def slow_abort(pairing_id):
+        entered.set()
+        release.wait(TEST_WAIT_SECONDS)
+        abort(pairing_id)
+
+    monkeypatch.setattr(routes, "_socket_origin", lambda websocket: EXTENSION)
+    monkeypatch.setattr(routes, "create_pairing_channel_responder", recorded)
+    monkeypatch.setattr(service, "abort", slow_abort)
+    peer = SilentPeer()
+    task = asyncio.create_task(routes.companion_pairing_socket(peer))
+    try:
+        await asyncio.wait_for(peer.answered.wait(), TEST_WAIT_SECONDS)
+        assert not channels[0].closed()
+        task.cancel()
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert channels[0].closed()
+    finally:
+        release.set()
+    assert await asyncio.to_thread(service.aborted.wait, TEST_WAIT_SECONDS)
+
+
+async def test_a_channel_that_opens_after_a_cancel_is_closed(application, monkeypatch):
+    _, service = application
+    create = routes.create_pairing_channel_responder
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    channels = []
+
+    def delayed(*keys):
+        entered.set()
+        release.wait(TEST_WAIT_SECONDS)
+        channels.append(create(*keys))
+        returned.set()
+        return channels[-1]
+
+    monkeypatch.setattr(routes, "_socket_origin", lambda websocket: EXTENSION)
+    monkeypatch.setattr(routes, "create_pairing_channel_responder", delayed)
+    task = asyncio.create_task(routes.companion_pairing_socket(SilentPeer()))
+    try:
+        assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
+        task.cancel()
+        await task
+        assert service.aborted.is_set()
+    finally:
+        release.set()
+    assert await asyncio.to_thread(returned.wait, TEST_WAIT_SECONDS)
+    async with asyncio.timeout(TEST_WAIT_SECONDS):
+        while not channels[0].closed():
+            await asyncio.sleep(0.005)
 
 
 def test_confirm_forwards_a_browser_verified_code_without_adapter_notices(

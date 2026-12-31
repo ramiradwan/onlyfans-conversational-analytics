@@ -24,7 +24,7 @@ from app.api.security import csrf_token
 from app.core.trusted_extensions import STORE_EXTENSIONS
 from app.persistence.auth import RevocationKey, RevocationScopeType
 from app.persistence.factory import create_canonical_repositories
-from app.security.companion_pairing_proof import session_prologue
+from app.security.companion_pairing_proof import PAIRING_CHANNEL_DIGEST, session_prologue
 from app.security.companion_session_authority import CompanionSessionAuthority
 from app.security.companion_session_authority import CompanionSessionError
 from app.security.extension_storage import extension_storage_key_base64
@@ -33,7 +33,7 @@ from app.transport.companion_records import Assembly, CompanionRecordError, docu
 from app.transport.manager import InMemoryTransportManager
 from app.protocol.payloads import AgentCapability
 from test_companion_session_authority import admitted, _sign
-from test_companion_pairing_service import local, _awaiting
+from test_companion_pairing_service import local, _agent_noise_key, _awaiting
 from test_companion_pairing_proof import contract, grant_references
 
 from tests.wait_support import TEST_WAIT_SECONDS
@@ -94,10 +94,8 @@ def _client(route):
     )
 
 
-def _oracle(route, *, wrong_pin=False):
-    label = route.local.contract["vector"]["fixture_labels"]["agent_noise_key"]
-    prefix = route.local.contract["profile"]["test_fixture_derivation"]["label_prefix"]
-    private = hashlib.sha256((prefix + label).encode()).digest()
+def _oracle(route, *, wrong_pin=False, prologue_digest=None):
+    private = _agent_noise_key(route.local).private_bytes_raw()
     oracle = NoiseConnection.from_name(b"Noise_KK_25519_ChaChaPoly_SHA256")
     oracle.set_as_initiator()
     oracle.set_keypair_from_private_bytes(Keypair.STATIC, private)
@@ -105,7 +103,9 @@ def _oracle(route, *, wrong_pin=False):
         Keypair.REMOTE_STATIC,
         b"q" * 32 if wrong_pin else route.snapshot.pin.brain_noise_public_key,
     )
-    oracle.set_prologue(session_prologue(route.snapshot.pin.pairing_digest))
+    oracle.set_prologue(
+        session_prologue(prologue_digest or route.snapshot.pin.pairing_digest)
+    )
     oracle.start_handshake()
     return oracle
 
@@ -533,7 +533,8 @@ def test_application_has_no_plaintext_agent_http_routes(path, method):
 
 
 @pytest.mark.parametrize(
-    "mode", ["unknown-pin", "wrong-noise-pin", "early-data", "plaintext"]
+    "mode",
+    ["unknown-pin", "wrong-noise-pin", "pairing-prologue", "early-data", "plaintext"],
 )
 def test_production_route_refuses_untrusted_handshakes_without_application_response(
     route, mode
@@ -541,7 +542,11 @@ def test_production_route_refuses_untrusted_handshakes_without_application_respo
     with _client(route) as client, client.websocket_connect(
         "/ws/agent", headers={"Host": "127.0.0.1:17871", "Origin": ORIGIN}
     ) as socket:
-        oracle = _oracle(route, wrong_pin=mode == "wrong-noise-pin")
+        oracle = _oracle(
+            route,
+            wrong_pin=mode == "wrong-noise-pin",
+            prologue_digest=PAIRING_CHANNEL_DIGEST if mode == "pairing-prologue" else None,
+        )
         if mode == "plaintext":
             socket.send_text('{"type":"agent.hello"}')
         else:

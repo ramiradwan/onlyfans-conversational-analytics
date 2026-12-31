@@ -1,6 +1,6 @@
 # Brain companion-pairing implementation map
 
-<!-- CODE-VERIFY: Check app/persistence/auth.py, app/persistence/companion_pairing.py, auth_sql/0010_companion_grant_retention.sql, auth_sql/0011_companion_pairing_persistence.sql, auth_sql/0012_companion_pin_admission.sql, app/security/companion_pairing.py, app/security/companion_pairing_proof.py, app/api/endpoints/companion_pairing.py, frontend/src/components/CompanionPairingControls.tsx, and the vendored companion profile. -->
+<!-- CODE-VERIFY: Check app/persistence/auth.py, app/persistence/companion_pairing.py, auth_sql/0010_companion_grant_retention.sql, auth_sql/0011_companion_pairing_persistence.sql, auth_sql/0012_companion_pin_admission.sql, app/security/companion_pairing.py, app/security/companion_pairing_proof.py, app/security/companion_noise.py, app/api/endpoints/companion_pairing.py, frontend/src/components/CompanionPairingControls.tsx, and the vendored companion profile. -->
 
 This note maps ADR 0024 and the vendored `urn:bridge-clean:companion-pairing:v1` profile onto Brain security and persistence owners.
 
@@ -39,7 +39,7 @@ The four failure states (`declined`, `cancelled`, `expired`, `revoked`) require 
 
 `confirm_and_admit()` rechecks the session, account, grant references, deadline, and version. One transaction revokes any previous pin for the same Agent installation and account, writes the new pin, and consumes the staging row. The generation high-water mark survives cancellation and revocation. Agent activation and challenges require a completed authenticated Noise session using the admitted pin.
 
-`app/security/companion_pairing.py` generates and protects candidate Noise keys, constructs and signs offers, verifies Agent proofs, and delegates state changes to persistence. The pairing WebSocket adapter enforces origin, frame bounds, message deadlines, and cancellation, including late signing completion. Bridge uses `/api/v1/companion/pairings` to open and inspect a window and the versioned `confirm`, `decline`, and `cancel` actions. Its settings panel requires explicit code and account comparison; approval is not reported as an encrypted connection.
+`app/security/companion_pairing.py` generates and protects candidate Noise keys, constructs and signs offers, verifies Agent proofs, and delegates state changes to persistence. The pairing WebSocket adapter enforces origin, frame bounds, message deadlines, and cancellation, including late signing completion. It runs one exchange over a carrier that the first frame selects. `_ChannelCarrier` runs the Noise channel on the claimed window's key and closes its native handle when the socket ends. `_ClearCarrier` serves the Chrome extensions that predate the channel. Bridge uses `/api/v1/companion/pairings` to open and inspect a window and the versioned `confirm`, `decline`, and `cancel` actions. Its settings panel requires explicit code and account comparison; approval is not reported as an encrypted connection.
 
 ## Transport qualification
 
@@ -47,7 +47,7 @@ The four failure states (`declined`, `cancelled`, `expired`, `revoked`) require 
 
 `tests/test_companion_pairing_proof.py` verifies the vendored snapshot before reading its vectors and exercises the production proof module through the existing installation-key authority with a test provider. Grant currentness, revocation, account approval, and the commit fence remain the persistence and orchestration callers' responsibility.
 
-The native responder is built from `native/companion-snow`; the packaged Agent WASM is built from `extension/crypto/snow`. `app/security/companion_noise.py` constructs the native responder from an admitted pin and a purpose-bound unwrapped key. `app/api/endpoints/companion_session.py` admits the encrypted stream and routes session RPCs. Existing protocol v2 messages enter the transport manager through an adapter whose writes recheck the current session authority.
+The native responder is built from `native/companion-snow`; the packaged Agent WASM is built from `extension/crypto/snow`. `app/security/companion_noise.py` constructs the native responder from a purpose-bound unwrapped key: from an admitted pin for a session, or from a claimed window for the pairing channel. `app/api/endpoints/companion_session.py` admits the encrypted stream and routes session RPCs. Existing protocol v2 messages enter the transport manager through an adapter whose writes recheck the current session authority.
 
 `app/security/companion_session_authority.py` binds fresh challenges and tickets to one Noise session. Migration 0013 records that binding in authentication rows. Each operation rechecks the pinned installation, creator account, grants, generation and revocation state. Canonical writes hold an authentication transaction across their synchronous commit, so revocation and data admission are serialized. Session closure invalidates outstanding credentials; every reconnect performs a new handshake and identity proof.
 
