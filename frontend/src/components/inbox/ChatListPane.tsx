@@ -261,6 +261,7 @@ export function ChatListPane({
                 color: 'text.primary',
                 flex: 1,
                 fontSize: '0.875rem',
+                '&.Mui-focused': { outline: 'none' },
                 '& input::placeholder': {
                   color: 'text.secondary',
                   opacity: 1,

@@ -89,7 +89,8 @@ def test_supervisor_death_kills_its_entire_tree(tmp_path):
     child = tmp_path / "child.py"
     child.write_text("import subprocess,sys,time,json,os; from pathlib import Path\n"
         "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\n"
-        f"Path({str(pid_file)!r}).write_text(json.dumps([os.getpid(),p.pid]))\n"
+        f"Path({str(pid_file.with_suffix('.tmp'))!r}).write_text(json.dumps([os.getpid(),p.pid]))\n"
+        f"Path({str(pid_file.with_suffix('.tmp'))!r}).replace({str(pid_file)!r})\n"
         "time.sleep(60)\n")
     supervisor = ("from pathlib import Path; from tools.analytics_qualification_process import supervise; "
         f"supervise({[sys.executable, str(child)]!r},Path({str(ROOT)!r}),Path({str(tmp_path)!r}),60)")

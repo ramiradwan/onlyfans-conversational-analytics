@@ -10,8 +10,8 @@ test('the synthetic probe admits exactly the approved locked Playwright', async 
   const installed = JSON.parse(await readFile(new URL('node_modules/playwright/package.json', root), 'utf8'));
   const probe = await readFile(new URL('ci/sentinels.mjs', root), 'utf8');
 
-  assert.equal(manifest.devDependencies.playwright, '1.64.1');
-  assert.equal(lock.packages['node_modules/playwright'].version, '1.64.1');
-  assert.equal(installed.version, '1.64.1');
-  assert.ok(probe.includes("assert.equal(packageInfo.version, '1.64.1')"), 'probe keeps the approved version admission');
+  assert.equal(manifest.devDependencies.playwright, '1.66.1');
+  assert.equal(lock.packages['node_modules/playwright'].version, '1.66.1');
+  assert.equal(installed.version, '1.66.1');
+  assert.ok(probe.includes("assert.equal(packageInfo.version, '1.66.1')"), 'probe keeps the approved version admission');
 });

@@ -9,8 +9,7 @@ import {
   ListItemAvatar,  
   ListItemText,  
   Stack,  
-} from '@mui/material';  
-import React from 'react';  
+} from '@mui/material';
   
 /**  
  * ChartPlaceholder  

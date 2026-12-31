@@ -1,4 +1,4 @@
-import React, { Suspense } from 'react';
+import { Suspense } from 'react';
 import { useRoutes, RouteObject } from 'react-router-dom';
 import { useAppRoutes } from './useAppRoutes';
 import { GlobalLoader } from '../common/GlobalLoader';
