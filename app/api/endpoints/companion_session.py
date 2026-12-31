@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 import re
 from contextlib import suppress
 from uuid import UUID
@@ -11,7 +10,7 @@ from uuid import UUID
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
-from app.api.endpoints.companion_pairing import _socket_origin
+from app.api.endpoints.companion_pairing import _owned, _socket_origin
 from app.bootstrap import transport_manager
 from app.core.config import settings
 from app.persistence.auth import SQLiteAuthenticationStore
@@ -44,48 +43,6 @@ def _signing_parameter_owner():
     import app.services.signing_parameters as owner
 
     return owner
-
-
-_BACKGROUND = set()
-
-
-async def _owned(factory):
-    """Dispose a native state/authority handle if its worker returns after cancel."""
-    abandoned = threading.Event()
-    lock = threading.Lock()
-    values = []
-
-    def work():
-        value = factory()
-        with lock:
-            values.append(value)
-            stop = abandoned.is_set()
-        if stop:
-            value.close()
-        return value
-
-    task = asyncio.create_task(asyncio.to_thread(work))
-    _BACKGROUND.add(task)
-
-    def completed(done):
-        _BACKGROUND.discard(done)
-        with suppress(BaseException):
-            done.result()
-
-    task.add_done_callback(completed)
-    try:
-        return await asyncio.shield(task)
-    except BaseException:
-        with lock:
-            abandoned.set()
-            value = values[0] if values else None
-        if value is not None:
-            cleanup = asyncio.create_task(asyncio.to_thread(value.close))
-            _BACKGROUND.add(cleanup)
-            cleanup.add_done_callback(completed)
-            with suppress(Exception):
-                await asyncio.shield(cleanup)
-        raise
 
 
 def _exact(value, fields):

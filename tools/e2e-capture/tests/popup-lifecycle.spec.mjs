@@ -30,7 +30,7 @@ function resetDesktop(port) {
       const peer = desktop.compare;
       desktop.compare = null;
       desktop.results += 1;
-      peer.sendText(JSON.stringify({ type: 'pair.result', pairing_id: PAIRING_ID, outcome: 'confirmed' }));
+      peer.sendRecord({ type: 'pair.result', pairing_id: PAIRING_ID, outcome: 'confirmed' });
     },
   };
 }
@@ -49,7 +49,9 @@ function acceptWebSocket(request, socket, handlers) {
     socket.write(Buffer.concat([header, payload]));
   };
   const peer = {
-    sendText: (text) => frame(0x1, Buffer.from(text, 'utf8')),
+    send: (bytes) => frame(0x2, bytes),
+    // The worker's stand-in cipher passes records through, so this peer reads and writes them as they are.
+    sendRecord: (message) => frame(0x2, Buffer.from(JSON.stringify(message), 'utf8')),
     close(code, reason) {
       if (closing) return;
       closing = true;
@@ -79,7 +81,7 @@ function acceptWebSocket(request, socket, handlers) {
       const payload = Buffer.alloc(length);
       for (let index = 0; index < length; index += 1) payload[index] = buffered[offset + 4 + index] ^ mask[index % 4];
       buffered = buffered.subarray(offset + 4 + length);
-      if (opcode === 0x1) handlers.onText(payload.toString('utf8'), peer);
+      if (opcode === 0x1 || opcode === 0x2) handlers.onFrame(payload, opcode === 0x2, peer);
       else if (opcode === 0x8) {
         if (closing) socket.end();
         else { peer.close(1000, ''); socket.end(); }
@@ -90,16 +92,16 @@ function acceptWebSocket(request, socket, handlers) {
   socket.on('close', () => handlers.onEnd(peer));
 }
 
-// Mirrors the desktop pairing endpoint: a request without an open desktop
-// pairing window is refused before any offer.
+// Mirrors the desktop pairing endpoint: a key without an open desktop pairing
+// window is refused before the desktop's key. An older desktop reads only text.
 function pairingHandlers() {
   let step = 0;
   return {
-    onText(text, peer) {
+    onFrame(payload, binary, peer) {
       step += 1;
       if (step === 1) {
         desktop.requests += 1;
-        if (JSON.parse(text).type !== 'pair.request') return peer.close(1008, 'pairing_protocol_refused');
+        if (desktop.outdated || !binary || payload.length !== 32) return peer.close(1008, 'pairing_message_invalid');
         if (!desktop.pairingWindowOpen) {
           const refuse = () => {
             desktop.refusals += 1;
@@ -107,9 +109,11 @@ function pairingHandlers() {
           };
           return desktop.beforeRefusal ? desktop.beforeRefusal.then(refuse) : refuse();
         }
-        return peer.sendText(JSON.stringify({ type: 'pair.offer' }));
+        return peer.send(Buffer.alloc(32, 7));
       }
-      if (step === 2) desktop.compare = peer;
+      if (step === 2) return peer.send(Buffer.alloc(48));
+      if (step === 3) return peer.sendRecord({ type: 'pair.offer' });
+      if (step === 4) desktop.compare = peer;
       return undefined;
     },
     onEnd(peer) {
@@ -138,6 +142,7 @@ const workerSource = () => `
   import { createCompanionClient } from './runtime/companion-client.mts';
   import { createSurfaceOpener, registerSurfaceNavigation } from './runtime/ui-surfaces.mts';
   import { registerOnboardingWorkspace } from './runtime/onboarding-entry.mts';
+  import { PlainNoise } from './test-fixtures/pairing/plain-noise.mjs';
   // This peer's consent state is already in memory; satisfy the initialization
   // boundary before the production workspace reads the current identity.
   const onboarding = registerOnboardingWorkspace({ chromeApi: chrome, consentController: { initialize: async () => {} },
@@ -180,10 +185,12 @@ const workerSource = () => `
     detectedAccountId: async () => 'synthetic-creator',
     accountDatabaseName: async () => 'unused',
     loadTrust: async () => ({}),
-    loadSnow: async () => ({ generateStaticKeypair: () => new Uint8Array(64) }),
+    loadSnow: async () => ({ SnowSession: PlainNoise, generateStaticKeypair: () => new Uint8Array(64) }),
     storeFactory: async () => ({
       status: async () => ({ paired: state.paired }),
-      begin: async ({ deadline }) => ({ requestId: 'synthetic-request', deadline, request: { type: 'pair.request' } }),
+      begin: async ({ deadline }) => ({ requestId: 'synthetic-request', deadline,
+        request: { type: 'pair.request', agent_noise_key: CHALLENGE } }),
+      channelKey: async () => new Uint8Array(32),
       acceptOffer: async () => ({ confirm: { type: 'pair.confirm', pairing_id: PAIRING_ID }, comparisonCode: '483217' }),
       cancel: async () => { state.cancelled += 1; },
       identity: async () => identity,
@@ -408,6 +415,26 @@ test('companion client pairs only after an explicit command and recovers from th
     await startComparison(setup);
     await expect.poll(async () => (await browser.pairing()).comparison_code).toBe('483217');
     await expect(setup.locator('#desktop-entry')).toBeVisible();
+    expect(desktop.requests).toBe(2);
+  } finally { await browser.close(); }
+});
+
+test('companion client names an older desktop app and pairs once it is updated', async () => {
+  const browser = await launchBrowser();
+  try {
+    const setup = await openComparison(browser);
+    Object.assign(desktop, { outdated: true, pairingWindowOpen: true });
+    await startComparison(setup);
+    await expect.poll(async () => (await browser.pairing()).state).toBe('desktop_update_needed');
+    await expect(setup.locator('#desktop-entry')).toHaveAttribute('data-journey-state', 'desktop_update_needed');
+    await expect(setup.locator('#desktop-entry-title')).toHaveText('Update the desktop app');
+    await expect(setup.locator('#desktop-entry-body')).toHaveText('Install the update, then choose “Connect extension” in the app.');
+    await expect(setup.locator('#open-desktop')).toHaveAttribute('data-action', 'install_desktop');
+    await expect(setup.locator('#download-desktop')).toHaveAttribute('data-action', 'pair');
+    expect(desktop.requests).toBe(1);
+    desktop.outdated = false;
+    await startComparison(setup);
+    await expect.poll(async () => (await browser.pairing()).comparison_code).toBe('483217');
     expect(desktop.requests).toBe(2);
   } finally { await browser.close(); }
 });

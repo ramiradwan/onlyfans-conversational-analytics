@@ -16,6 +16,7 @@
     {"id":"popup-options","file":"tests/popup-lifecycle.spec.mjs","title_path":["connection details open in Options and repeated entry reuses that tab"],"shard":"core","retry_override":null},
     {"id":"popup-disclosure","file":"tests/popup-lifecycle.spec.mjs","title_path":["Full disclosure stays in the setup tab while a legal document is reviewed"],"shard":"core","retry_override":null},
     {"id":"popup-explicit-pairing","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client pairs only after an explicit command and recovers from the desktop not being ready"],"shard":"core","retry_override":null},
+    {"id":"popup-desktop-update","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client names an older desktop app and pairs once it is updated"],"shard":"core","retry_override":null},
     {"id":"popup-pairing-ownership","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client ownership survives focus and observer closure; owner closure cancels pairing"],"shard":"core","retry_override":null},
     {"id":"popup-confirmed-readiness","file":"tests/popup-lifecycle.spec.mjs","title_path":["companion client confirmation preserves setup and readiness comes from the desktop result"],"shard":"core","retry_override":null},
     {"id":"standalone-preview","file":"tests/standalone-preview.spec.mjs","title_path":["standalone preview survives pause, deletion, and restart without a local service"],"shard":"core","retry_override":null},

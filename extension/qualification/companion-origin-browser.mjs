@@ -63,9 +63,10 @@ try {
       resolveDir: root,
       contents: `import {loadPackagedSnow} from './runtime/packaged-snow.mts';
         import {openCompanionChannel,openLoopbackSocket} from './transport/companion-channel.mts';
+        import {exchangeChannelKeys} from './transport/pairing-channel.mts';
         globalThis.qualifyOrigin=async()=>{
           const snow=await loadPackagedSnow();
-          let refused=false;
+          let refused=false, pairingRefused=false;
           const local=snow.generateStaticKeypair(), peer=snow.generateStaticKeypair();
           const store={onInvalidate:()=>()=>{},sessionMaterial:async()=>({
             identity:{creator_account_id:${JSON.stringify(sentinel)}},
@@ -75,11 +76,11 @@ try {
           try { await openCompanionChannel({url:'ws://127.0.0.1:17871/ws/agent',store,
             SnowSession:snow.SnowSession,accountId:${JSON.stringify(sentinel)},trust:{}}); }
           catch { refused=true; }
-          local.fill(0);peer.fill(0);
-          const wire=await openLoopbackSocket('ws://127.0.0.1:17871/ws/agent/pairing',{text:true});
-          await wire.send(JSON.stringify({type:'pair.request',public:true}));
-          await wire.receive();wire.close();
-          return {refused,wasm:true};
+          const wire=await openLoopbackSocket('ws://127.0.0.1:17871/ws/agent/pairing');
+          try { await exchangeChannelKeys(wire,local.slice(32)); }
+          catch { pairingRefused=wire.closed; }
+          local.fill(0);peer.fill(0);wire.close();
+          return {refused,pairingRefused,wasm:true};
         }; chrome.runtime.onMessage.addListener(()=>{});`,
     }, bundle: true, format: 'esm', outfile: path.join(extension, 'origin-qualification.mjs'),
   });
@@ -102,12 +103,14 @@ try {
   }
   const result = await worker.evaluate(() => globalThis.qualifyOrigin());
   assert.equal(result.refused, true);
+  assert.equal(result.pairingRefused, true);
   assert.equal(seen.length, 2);
   assert.deepEqual(seen.map((entry) => entry.path).sort(), ['/ws/agent', '/ws/agent/pairing']);
   for (const entry of seen) {
     assert.equal(entry.host, '127.0.0.1:17871');
     assert.equal(entry.cookie || entry.authorization || entry.subprotocol || entry.leaked, false);
     assert.ok(entry.bytes > 0);
+    if (entry.path === '/ws/agent/pairing') assert.equal(entry.bytes, 32, 'only a public key precedes the desktop key');
   }
   const resultDocument = { schema: 'ofca-companion-origin-qualification/v1',
     browser: context.browser().version(), manifest_sha256: createHash('sha256').update(originalManifest).digest('hex'),

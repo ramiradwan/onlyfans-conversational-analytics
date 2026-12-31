@@ -28,7 +28,7 @@ function harness({ mode = 'paused', openChannel = null, onBrowserTask = null, be
   const channels = [], controls = [], stats = { forget: 0, revoked: 0 };
   const pairingStore = {
     async identity() { return { privateKey: key }; },
-    async status() { return { paired, identity: paired ? { creator_account_id: ACCOUNT } : null }; },
+    async status() { return { paired }; }, async savedAccount() { return paired ? ACCOUNT : null; },
     async forget() { paired = false; stats.forget++; }, async cancel() {}, close() {},
   };
   const client = createCompanionClient({

@@ -353,7 +353,7 @@ function validateMessage<T extends MessageType>(
   }
 }
 
-/** Parse one pairing text frame under its closed schema. */
+/** Parse one pairing message under its closed schema. */
 export function parseMessage<T extends MessageType>(frame: string | Uint8Array, type: T): PairingMessage<T> {
   try {
     requirePairing(typeof frame !== "string" || frame.isWellFormed());
@@ -439,18 +439,14 @@ export async function transcriptOf(
   };
 }
 
-export function generationFloor(highWater: Record<string, number>, installationId: string): number {
-  return highWater && Object.hasOwn(highWater, installationId) ? highWater[installationId] ?? 0 : 0;
-}
-
 /**
- * Agent checks for pair.offer, in contract order. highWater maps installation_id
- * to the highest admitted generation.
+ * Agent checks for pair.offer, in contract order. generationFloor returns the
+ * highest admitted generation of an installation_id, or 0.
  */
 export async function verifyOffer(
   request: PairingMessage<"pair.request">, frame: string | Uint8Array,
-  { trust, detectedAccountId, highWater, now }: GrantVerification & {
-    detectedAccountId: string; highWater: Record<string, number>;
+  { trust, detectedAccountId, generationFloor, now }: GrantVerification & {
+    detectedAccountId: string; generationFloor: (installationId: string) => Promise<number>;
   },
 ) {
   const offer = parseMessage(frame, "pair.offer");
@@ -476,7 +472,7 @@ export async function verifyOffer(
   );
   if (offer.creator_account_id !== detectedAccountId)
     throw new PairingFailure("pairing_account_refused");
-  if (offer.generation <= generationFloor(highWater, identity.installation_id))
+  if (offer.generation <= await generationFloor(identity.installation_id))
     throw new PairingFailure("pairing_generation_refused");
   const grants = await grantDigest(offer.creator_account_binding, offer.installation_grant);
   const pairing = await pairingDigest(await transcriptOf(request, offer, identity, grants));

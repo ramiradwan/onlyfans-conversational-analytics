@@ -1,4 +1,4 @@
-<!-- CODE-VERIFY: app/security/companion_pairing.py app/security/installation_key.py app/security/grant_verifier.py app/security/hosted_grants.py contracts/grant-profile-v1 contracts/production/grant-profile-v1/trust-set.json extension/runtime/companion-agent-identity.mts extension/runtime/companion-pairing-store.mts extension/transport/pairing-contract.mts extension/transport/companion-noise-session.mts extension/qualification/snow-wasm-spike/src/lib.rs -->
+<!-- CODE-VERIFY: app/api/endpoints/companion_pairing.py app/security/companion_noise.py app/security/companion_pairing.py app/security/installation_key.py app/security/grant_verifier.py app/security/hosted_grants.py contracts/grant-profile-v1 contracts/production/grant-profile-v1/trust-set.json extension/runtime/companion-agent-identity.mts extension/runtime/companion-pairing-store.mts extension/transport/pairing-contract.mts extension/transport/companion-noise-session.mts extension/qualification/snow-wasm-spike/src/lib.rs -->
 
 # Companion pairing contract
 
@@ -10,7 +10,7 @@ The normative definition is the versioned contract profile `urn:bridge-clean:com
 
 A loopback listener is untrusted until it proves possession of the installation key bound by valid grants, and then possession of the Noise static key that key signed. A key learned from the loopback port, a health response, a sender URL, a local page, or an extension message never establishes identity.
 
-Before a session is established, loopback carries only the pairing messages below and Noise handshake messages. No auth ticket, storage key, bootstrap value, reconnect credential, rotation secret, or conversation data crosses it.
+Before a session is established, loopback carries only the pairing exchange below and Noise handshake messages. No auth ticket, storage key, bootstrap value, reconnect credential, rotation secret, or conversation data crosses it. The channel under "Exchange" encrypts every pairing message, so the connection shows no account, organization, installation ID, identity key, grant, or signature. The exchange of older Chrome extensions, also described there, lacks this protection.
 
 ## Keys and identities
 
@@ -76,7 +76,35 @@ Take the first four bytes of SHA-256 over the code domain followed by `pairing_d
 
 ## Exchange
 
-Pairing uses the WebSocket path `/ws/agent/pairing` on the local Brain origin. Messages are UTF-8 JSON text frames with closed schemas: each is an object whose `type` member names the message, and unknown, duplicate, or missing members are rejected. A frame is at most 36,864 bytes, and each compact grant at most 16,384 characters. Any violation closes the socket with a fixed error code and no detail.
+Pairing uses the WebSocket path `/ws/agent/pairing` on the local Brain origin. Messages are UTF-8 JSON with closed schemas: each is an object whose `type` member names the message, and unknown, duplicate, or missing members are rejected. A frame is at most 36,864 bytes, and each compact grant at most 16,384 characters. Any violation closes the socket with a fixed error code and no detail.
+
+### Channel
+
+The messages travel inside a Noise channel. Every frame is binary:
+
+| Frame | Direction | Content |
+| --- | --- | --- |
+| 1 | Agent → Brain | Agent's fresh Noise static public key, exactly 32 bytes |
+| 2 | Brain → Agent | the Noise static public key of the window Brain just claimed, exactly 32 bytes |
+| 3, 4 | Agent → Brain, then back | the KK handshake with an empty payload, 48 bytes each |
+| 5 to 8 | alternating, Agent first | the four messages below, each as one encrypted record |
+
+The suite is the session's. The prologue has the session's format under "Session binding", with SHA-256 of `ofca-companion-pairing-channel/v1` in place of `pairing_digest`. A pairing handshake therefore fails on the session path, and a session handshake on the pairing path. `shared/fixtures/protocol/companion-pairing-channel.json` holds the vector that both implementations test. A record holds exactly the bytes of one message and adds a 16-byte tag, so a message is at most 36,848 bytes.
+
+Brain checks frame 1 for its type, its length, and small order before it claims a window. A malformed first frame neither uses up an open window nor cancels a claimed one. Agent refuses frame 2 when it is small-order or Agent's own key.
+
+The channel's keys count only because the messages repeat them. Brain compares `agent_noise_key` in the request with frame 1 before it builds or signs an offer. Agent compares `brain_noise_key` in the offer with frame 2 before it shows a code, signs, or saves. Both keys are in the transcript that both proofs cover.
+
+A wrong key or a failed handshake closes the socket with `pairing_key_refused`, and a record that doesn't decrypt or parse with `pairing_message_invalid`. A window that ends before the handshake completes closes it with `pairing_state_refused`, because its outcome is never sent in clear.
+
+| Extension | Exchange |
+| --- | --- |
+| Chrome, up to version 2.0.7 | The same messages as text frames without the channel. Brain chooses this when the first frame is text, and only for the Chrome extension's identity. |
+| Every other version and identity | The channel. The extension has no other mode, so a listener can't talk it down to clear text. |
+
+The exchange in clear text ends with the first Brain release at least 30 days after the Chrome extension with the channel is published. A Brain that predates the channel refuses frame 1 with `pairing_message_invalid` before it claims a window. The extension then says that the desktop app needs its update.
+
+### Messages
 
 1. An authenticated Bridge operator opens a pairing window for one approved creator account. Brain allocates the next generation for the installation, a random `pairing_id`, a fresh Noise static key pair, and a fresh `brain_nonce`. The window lasts at most 300 seconds, and one installation has at most one open window.
 2. Agent → Brain `pair.request`: `agent_installation_id`, `agent_identity_jwk`, `agent_noise_key`, `agent_nonce`. Agent generates a fresh Noise key pair and nonce for every attempt.
@@ -86,7 +114,7 @@ Pairing uses the WebSocket path `/ws/agent/pairing` on the local Brain origin. M
 6. The operator confirms or declines in Bridge before the window expires. When Bridge reads the extension's code through the desktop port ([ADR 0045](adr/0045-desktop-led-extension-setup.md)), it confirms with `agent_comparison_code`. Brain compares that code with its own in constant time, declines the window on a mismatch, and records `browser_verified` on the pin. Otherwise the pin records `operator_compared`. Brain → Agent `pair.result`: `pairing_id` and `outcome`, where `outcome` is `confirmed`, `declined`, `expired`, or `cancelled`. This message is a hint only. Agent treats a pairing as complete only after the session step below.
 7. On `confirmed`, Agent opens a session using the pending pins. Brain admits a KK handshake only from the confirmed Agent Noise key. Agent commits its pin once the handshake, both fixed session confirmations, and the session authorization succeed.
 
-Each message step has a 10-second deadline. The wait for the operator is bounded by the window. An attempt is owned by the extension setup page or the desktop port that started it, and closing the owner cancels the pending pairing.
+Each message and handshake step has a 10-second deadline. The wait for the operator is bounded by the window. An attempt is owned by the extension setup page or the desktop port that started it, and closing the owner cancels the pending pairing.
 
 ## Agent checks
 
@@ -116,10 +144,16 @@ Agent uses one IndexedDB transaction for each state change. Brain uses one `auth
 
 Agent keeps:
 
-- at most one pending pairing: its request, the wrapped candidate Noise key, the deadline, and, once the offer verifies, `pairing_id`, `generation`, the verified identities, the Brain Noise public key, `pairing_digest`, and `grant_digest`;
+- at most one pending pairing: its request, the wrapped candidate Noise key, the deadline, and, once the offer verifies, `pairing_id`, `generation`, the sealed identity, the SHA-256 of `installation_id`, the Brain Noise public key, `pairing_digest`, `grant_digest`, and the comparison code;
 - at most one pin: the same fields, `agent_installation_id`, and the wrapped Noise key;
 - an epoch that forgetting the companion advances, which fences every pending commit;
-- the highest admitted generation per `installation_id`, which survives forgetting a pin.
+- the highest admitted generation per SHA-256 of `installation_id`, which survives forgetting a pin.
+
+The identity is one record: organization, installation, installation key, and creator account. Agent seals it with AES-256-GCM under the wrapping key of its Noise key, with a new random 96-bit IV for each record and `ofca-companion-pairing-identity/v1`, a zero byte, and `pairing_id` as additional data. The pin takes over the sealed bytes of the pending pairing. The stored state has no other copy of these values, except the SHA-256 of `installation_id`.
+
+Sealing keeps the values out of a stored record that is read on its own. It doesn't protect against a copied browser profile or disk, which also holds the wrapping key, against code that runs in the extension, or against other programs of the same user.
+
+Agent seals a pairing that an earlier version saved in clear when it opens the store, and drops an unfinished one. The browser can keep the earlier bytes in its database files until it cleans them up.
 
 Agent refuses to start a pairing while it holds a pin. Pairing again requires forgetting the companion first.
 

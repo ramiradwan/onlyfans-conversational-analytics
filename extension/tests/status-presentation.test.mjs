@@ -47,8 +47,10 @@ test('only confirmed pairing and transport establish the desktop connection', ()
   assert.equal(presentation.connectionLabel(m), 'Connection not confirmed');
   m.pairing.state = 'unavailable';
   assert.equal(presentation.connectionLabel(m), 'Can’t check the connection right now.');
-  m.pairing.state = 'unpaired';
-  assert.equal(presentation.connectionLabel(m), 'Not connected');
+  for (const state of ['unpaired', 'desktop_update_needed']) {
+    m.pairing.state = state;
+    assert.equal(presentation.connectionLabel(m), 'Not connected');
+  }
 });
 
 test('paused Full reports the desktop connection independently of activation and analysis', () => {

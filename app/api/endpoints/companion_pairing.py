@@ -30,10 +30,13 @@ from app.api.security import (
 from app.core.config import settings
 from app.core.trusted_extensions import trusted_extensions
 from app.persistence.auth import SQLiteAuthenticationStore
+from app.security.companion_noise import create_pairing_channel_responder
 from app.security.companion_pairing import (
     CompanionPairingError,
     CompanionPairingService,
+    encode_pairing_id,
 )
+from app.security.companion_pairing_proof import is_small_order
 from app.security.installation_key import (
     InstallationKeyAuthority,
     WindowsCNGInstallationKeyProvider,
@@ -45,6 +48,7 @@ WINDOW_TIMEOUT_SECONDS = 300.0
 OUTCOME_POLL_SECONDS = 0.1
 HTTP_MAX_BODY_BYTES = 2_048
 FRAME_MAX_BYTES = 36_864
+NOISE_TAG_BYTES = 16
 _NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
 _COMPARISON_CODE = re.compile(r"[0-9]{6}")
@@ -495,14 +499,6 @@ def _socket_origin(websocket: WebSocket) -> str:
     return extension_id
 
 
-def _event_document(event: dict[str, Any]) -> dict[str, Any]:
-    if event["type"] == "websocket.disconnect":
-        raise WebSocketDisconnect(event.get("code", 1000))
-    if event.get("text") is None:
-        raise _Refusal()
-    return _document(event["text"], FRAME_MAX_BYTES)
-
-
 class _SocketInput:
     """One pending ASGI receive survives every protocol-stage transition."""
 
@@ -510,10 +506,13 @@ class _SocketInput:
         self.websocket = websocket
         self.task = asyncio.create_task(websocket.receive())
 
-    def take(self):
+    def take(self) -> str | bytes | None:
         event = self.task.result()
         self.task = asyncio.create_task(self.websocket.receive())
-        return _event_document(event)
+        if event["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(event.get("code", 1000))
+        text = event.get("text")
+        return event.get("bytes") if text is None else text
 
 
 async def _terminal_outcome(service, pairing_id: bytes) -> str:
@@ -542,6 +541,37 @@ async def _stop(task: asyncio.Task | None) -> None:
         task.cancel()
         with suppress(BaseException):
             await task
+
+
+async def _owned(factory):
+    """Dispose a native state/authority handle if its worker returns after cancel."""
+    abandoned = threading.Event()
+    lock = threading.Lock()
+    values = []
+
+    def work():
+        value = factory()
+        with lock:
+            values.append(value)
+            stop = abandoned.is_set()
+        if stop:
+            value.close()
+        return value
+
+    task = asyncio.create_task(asyncio.to_thread(work))
+    _detach(task)
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        with lock:
+            abandoned.set()
+            value = values[0] if values else None
+        if value is not None:
+            cleanup = asyncio.create_task(asyncio.to_thread(value.close))
+            _detach(cleanup)
+            with suppress(Exception):
+                await asyncio.shield(cleanup)
+        raise
 
 
 async def _abort(service, pairing_id: bytes) -> None:
@@ -633,16 +663,110 @@ async def _input_step(incoming: _SocketInput, service, pairing_id: bytes):
         await _stop(terminal)
 
 
-async def _send(websocket: WebSocket, document: dict[str, Any]) -> None:
+class _ClearCarrier:
+    """Messages as text frames, for a Chrome extension older than the channel.
+
+    The clear exchange ends by deleting this class and its line in `_carrier`.
+    """
+
+    message_max = FRAME_MAX_BYTES
+
+    def __init__(self, websocket: WebSocket, first: str):
+        self.websocket = websocket
+        self.request = self.read(first)
+        if self.request.get("type") != "pair.request":
+            raise _Refusal()
+
+    async def open(self, incoming: _SocketInput, service, window) -> dict[str, Any]:
+        return self.request
+
+    def read(self, frame: str | bytes | None) -> dict[str, Any]:
+        if not isinstance(frame, str):
+            raise _Refusal()
+        return _document(frame, self.message_max)
+
+    async def write(self, message: str) -> None:
+        await self.websocket.send_text(message)
+
+    def close(self) -> None:
+        pass
+
+
+class _ChannelCarrier:
+    """Messages as encrypted records, on Noise keys made for this pairing alone."""
+
+    message_max = FRAME_MAX_BYTES - NOISE_TAG_BYTES
+
+    def __init__(self, websocket: WebSocket, first: str | bytes | None):
+        if not isinstance(first, bytes) or len(first) != 32:
+            raise _Refusal()
+        if is_small_order(first):
+            raise _Refusal("pairing_key_refused")
+        self.websocket = websocket
+        self.agent_noise_key = first
+        self.noise = None
+
+    async def open(self, incoming: _SocketInput, service, window) -> dict[str, Any]:
+        """Answer with the claimed window's key, shake hands and take the request."""
+        async with asyncio.timeout(STEP_TIMEOUT_SECONDS):
+            self.noise = await _owned(
+                lambda: create_pairing_channel_responder(
+                    window.wrapped_brain_noise_private_key, self.agent_noise_key
+                )
+            )
+            await self.websocket.send_bytes(window.brain_noise_public_key)
+        first = await _input_step(incoming, service, window.pairing_id)
+        # The native responder refuses text as it refuses a wrong length or key.
+        try:
+            self.noise.consume_first_handshake(first)
+            answer = self.noise.produce_responder_handshake()
+            self.noise.enter_transport()
+        except Exception:
+            raise _Refusal("pairing_key_refused") from None
+        async with asyncio.timeout(STEP_TIMEOUT_SECONDS):
+            await self.websocket.send_bytes(answer)
+        request = self.read(await _input_step(incoming, service, window.pairing_id))
+        # The signed transcript covers the request's key, so the channel must use it too.
+        if request.get("agent_noise_key") != encode_pairing_id(self.agent_noise_key):
+            raise _Refusal("pairing_key_refused")
+        return request
+
+    def read(self, frame: str | bytes | None) -> dict[str, Any]:
+        try:
+            message = self.noise.decrypt_transport(frame)
+        except Exception:
+            raise _Refusal() from None
+        return _document(message, self.message_max)
+
+    async def write(self, message: str) -> None:
+        # Refuses until the handshake is complete, so nothing leaves in clear.
+        record = self.noise.encrypt_transport(message.encode("ascii"))
+        await self.websocket.send_bytes(record)
+
+    def close(self) -> None:
+        if self.noise is not None:
+            self.noise.close()
+
+
+def _carrier(websocket: WebSocket, first: str | bytes | None, extension_id: str):
+    """Let the first frame choose, and refuse a malformed one before any claim."""
+    if isinstance(first, str) and trusted_extensions().get(extension_id) == "chrome":
+        return _ClearCarrier(websocket, first)
+    return _ChannelCarrier(websocket, first)
+
+
+async def _send(
+    carrier: _ClearCarrier | _ChannelCarrier, document: dict[str, Any]
+) -> None:
     if not isinstance(document, dict) or set(document) != _WIRE_FIELDS.get(
         document.get("type")
     ):
         raise _Refusal("pairing_state_refused")
     encoded = json.dumps(document, ensure_ascii=True, separators=(",", ":"))
-    if len(encoded.encode("utf-8")) > FRAME_MAX_BYTES:
+    if len(encoded) > carrier.message_max:
         raise _Refusal("pairing_state_refused")
     async with asyncio.timeout(STEP_TIMEOUT_SECONDS):
-        await websocket.send_text(encoded)
+        await carrier.write(encoded)
 
 
 @router.websocket("/ws/agent/pairing")
@@ -651,6 +775,7 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
     pairing_id = None
     complete = False
     incoming = None
+    carrier = None
     try:
         extension_id = _socket_origin(websocket)
         await websocket.accept()
@@ -658,22 +783,21 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
         async with asyncio.timeout(WINDOW_TIMEOUT_SECONDS):
             async with asyncio.timeout(STEP_TIMEOUT_SECONDS):
                 await asyncio.shield(incoming.task)
-                request = incoming.take()
-            if request.get("type") != "pair.request":
-                raise _Refusal()
+                carrier = _carrier(websocket, incoming.take(), extension_id)
             service = await _work_step(incoming, companion_pairing_service)
             window = await _work_step(
                 incoming, lambda: service.claim(extension_id), service=service, claim=True
             )
             pairing_id = window.pairing_id
+            request = await carrier.open(incoming, service, window)
             offer = await _work_step(
                 incoming,
                 lambda: service.offer(window, request),
                 service=service,
                 pairing_id=pairing_id,
             )
-            await _send(websocket, offer)
-            confirm = await _input_step(incoming, service, pairing_id)
+            await _send(carrier, offer)
+            confirm = carrier.read(await _input_step(incoming, service, pairing_id))
             await _work_step(
                 incoming,
                 lambda: service.confirm_agent(pairing_id, confirm),
@@ -696,12 +820,10 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
             if inbound.done():
                 raise _Refusal("pairing_state_refused")
             await _send(
-                websocket,
+                carrier,
                 {
                     "type": "pair.result",
-                    "pairing_id": base64.urlsafe_b64encode(pairing_id)
-                    .rstrip(b"=")
-                    .decode("ascii"),
+                    "pairing_id": encode_pairing_id(pairing_id),
                     "outcome": outcome,
                 },
             )
@@ -714,12 +836,10 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
             if incoming.task.done():
                 raise _Refusal("pairing_state_refused")
             await _send(
-                websocket,
+                carrier,
                 {
                     "type": "pair.result",
-                    "pairing_id": base64.urlsafe_b64encode(pairing_id)
-                    .rstrip(b"=")
-                    .decode("ascii"),
+                    "pairing_id": encode_pairing_id(pairing_id),
                     "outcome": ended.outcome,
                 },
             )
@@ -744,6 +864,9 @@ async def companion_pairing_socket(websocket: WebSocket) -> None:
         with suppress(Exception):
             await websocket.close(code=1011, reason="pairing_storage_refused")
     finally:
+        # Before the first await: a second cancel skips whatever follows one.
+        if carrier is not None:
+            carrier.close()
         if incoming is not None:
             await _stop(incoming.task)
         if service is not None and pairing_id is not None and not complete:

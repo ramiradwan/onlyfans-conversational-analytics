@@ -17,7 +17,7 @@ try {
   await build({
     stdin: {
       contents:
-        "import {runStorageScenario,runRaceScenario} from './pairing-storage-scenario.mjs'; globalThis.runStorageScenario=runStorageScenario; globalThis.runRaceScenario=runRaceScenario; chrome.runtime.onMessage.addListener(()=>{});",
+        "import * as scenarios from './pairing-storage-scenario.mjs'; Object.assign(globalThis, scenarios); chrome.runtime.onMessage.addListener(()=>{});",
       resolveDir: here,
     },
     bundle: true,
@@ -62,12 +62,14 @@ try {
     seed.identity,
   );
   const races = await worker.evaluate(() => globalThis.runRaceScenario());
+  const previous = await worker.evaluate(() => globalThis.runPreviousFormatScenario());
   console.log(
     JSON.stringify({
       browser: context.browser()?.version(),
       mv3: true,
       ...restart,
       ...races,
+      ...previous,
     }),
   );
 } finally {

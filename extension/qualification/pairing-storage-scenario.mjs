@@ -3,6 +3,7 @@ import { loadGrantTrustSet } from "../transport/grant-verifier.mts";
 import {
   PairingFailure,
   b64u,
+  digest,
   encodeMessage,
   grantDigest,
   normalizeSignature,
@@ -67,6 +68,7 @@ async function brain() {
     ["sign"],
   );
   const trust = await loadGrantTrustSet(trustSet, { allowNonProduction: true });
+  const channelPeerKey = crypto.getRandomValues(new Uint8Array(32));
   async function offer(request, generation) {
     const random = () => b64u(crypto.getRandomValues(new Uint8Array(32)));
     const body = {
@@ -74,26 +76,26 @@ async function brain() {
       pairing_id: random(),
       generation,
       creator_account_id: ACCOUNT,
-      brain_noise_key: random(),
+      brain_noise_key: b64u(channelPeerKey),
       brain_nonce: random(),
       installation_jwk: vector.offer.installation_jwk,
       installation_grant: vector.offer.installation_grant,
       creator_account_binding: vector.offer.creator_account_binding,
     };
     const grants = await grantDigest(body.creator_account_binding, body.installation_grant);
-    const digest = await pairingDigest(
+    const pairing = await pairingDigest(
       await transcriptOf(request, body, vector.expected.identity, grants),
     );
     const signature = new Uint8Array(
       await crypto.subtle.sign(
         { name: "ECDSA", hash: "SHA-256" },
         key,
-        proofMessage("brain", digest),
+        proofMessage("brain", pairing),
       ),
     );
     return encoder.encode(encodeMessage({ ...body, brain_proof: b64u(normalizeSignature(signature)) }));
   }
-  return { trust, offer };
+  return { trust, channelPeerKey, offer };
 }
 async function pairOnce(store, peer, generation) {
   const pending = await store.begin({
@@ -104,7 +106,7 @@ async function pairOnce(store, peer, generation) {
   const accepted = await store.acceptOffer(
     pending.requestId,
     await peer.offer(pending.request, generation),
-    { trust: peer.trust, detectedAccountId: ACCOUNT },
+    { trust: peer.trust, detectedAccountId: ACCOUNT, channelPeerKey: peer.channelPeerKey },
   );
   return { pending, accepted };
 }
@@ -162,8 +164,9 @@ export async function runStorageScenario(stage, expectedIdentity) {
     await store.forget();
     check(closed, "forget_did_not_close");
     await refused(() => store.sessionMaterial({ accountId: ACCOUNT }), "pairing_state_refused");
-    const status = await store.status();
-    check(!status.paired && status.highWater[INSTALLATION] === 7, "high_water_after_forget");
+    const status = await store.status(),
+      installation = b64u(await digest(encoder.encode(INSTALLATION)));
+    check(!status.paired && status.highWater[installation] === 7, "high_water_after_forget");
     return { restart: true, noPairingLease: true, accountBound: true, singlePin: true, forget: true };
   } finally {
     store.close();
@@ -191,6 +194,7 @@ export async function runRaceScenario() {
         store.acceptOffer(a.requestId, await peer.offer(a.request, 1), {
           trust: racingTrust,
           detectedAccountId: ACCOUNT,
+          channelPeerKey: peer.channelPeerKey,
         }),
       "pairing_state_refused",
     );
@@ -211,6 +215,7 @@ export async function runRaceScenario() {
         store.acceptOffer(old.requestId, await peer.offer(old.request, 4), {
           trust: peer.trust,
           detectedAccountId: ACCOUNT,
+          channelPeerKey: peer.channelPeerKey,
         }),
       "pairing_state_refused",
     );
@@ -247,6 +252,48 @@ export async function runRaceScenario() {
       generationHighWaterSurvivesForget: true,
       unsupportedFormatRefused: true,
     };
+  } finally {
+    store.close();
+  }
+}
+
+/** Names of the identity's values that are readable in a stored root. */
+const exposed = (root) => {
+  const text = JSON.stringify(root);
+  return Object.keys(vector.expected.identity).filter((name) => text.includes(vector.expected.identity[name]));
+};
+
+// Version 2.0.7 saved the identity in clear. Opening its record seals it and
+// keeps the pairing and the generation high-water.
+export async function runPreviousFormatScenario() {
+  const name = "pairing-previous-format",
+    open = () => openPairingStore({ name, clock: () => NOW }),
+    peer = await brain();
+  let store = await open();
+  const { pending } = await pairOnce(store, peer, 5);
+  const saved = await store.sessionMaterial({ accountId: ACCOUNT, requestId: pending.requestId });
+  await store.commit(saved.commit);
+  store.close();
+  const sealed = await getRoot(name);
+  const { sealedIdentity: _sealed, installationDigest: _digest, ...pin } = sealed.pin;
+  await putRoot(name, {
+    ...sealed,
+    format: "ofca-companion-pairing/v1",
+    pin: { ...pin, identity: vector.expected.identity },
+    highWater: { [INSTALLATION]: 5 },
+  });
+  check(exposed(await getRoot(name)).length === 5, "previous_format_fixture");
+  store = await open();
+  try {
+    const root = await getRoot(name);
+    check(root.format === "ofca-companion-pairing/v2" && exposed(root).length === 0, "identity_not_sealed");
+    const material = await store.sessionMaterial({ accountId: ACCOUNT });
+    check(material.pairingId === saved.pairingId && material.privateKey.every((x) => x === 9), "pairing_not_kept");
+    check(material.identity.installation_id === INSTALLATION, "identity_not_kept");
+    check((await store.savedAccount()) === ACCOUNT, "account_not_kept");
+    await store.forget();
+    await refused(() => pairOnce(store, peer, 5), "pairing_generation_refused");
+    return { previousFormatSealed: true };
   } finally {
     store.close();
   }

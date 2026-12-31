@@ -22,6 +22,7 @@ export const SURFACE_STATES = Object.freeze({
   permission_required: Object.freeze(make('setup', 'preview', { phase: 'permission_required' })),
   reload_required: Object.freeze(make('setup', 'preview', { reload: true })),
   desktop_app_needed: Object.freeze(make('setup', 'full', { reachable: false, download: true })),
+  desktop_update_needed: Object.freeze(make('setup', 'full', { pairing: 'desktop_update_needed', reachable: false, download: true })),
   desktop_app_unavailable: Object.freeze(make('setup', 'full', { paired: true, reachable: false })),
   extension_connection_unknown: Object.freeze(make('setup', 'full', { pairing: 'unavailable', reachable: false })),
   full_tab_sleeping: Object.freeze(make('setup', 'full', { paired: true, ready: true, sleeping: true })),

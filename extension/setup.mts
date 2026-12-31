@@ -215,6 +215,7 @@ function controlCapture(action: 'pause' | 'resume') {
 }
 
 async function runJourneyAction(action: string | undefined) {
+  if (action === 'install_desktop') return downloadDesktop();
   if (!workspaceReady()) return;
   if (action === 'review_full') return navigate('full');
   if (action === 'choose_mode') return navigate('choose');
@@ -226,12 +227,13 @@ async function runJourneyAction(action: string | undefined) {
   if (action === 'open_creator_account') return openCreatorAccount();
   if (action === 'restore_access') return restoreAccess(client.model);
   if (action === 'resume') return controlCapture('resume');
-  if (action === 'install_desktop') {
-    const url = secureExternalUrl(client.model.config.desktop_app_download_url);
-    if (!url) throw new NoticeError('The desktop download is unavailable in this version.');
-    await chrome.tabs.create({ url });
-  }
   return undefined;
+}
+
+async function downloadDesktop() {
+  const url = secureExternalUrl(client.model.config.desktop_app_download_url);
+  if (!url) throw new NoticeError('The desktop download is unavailable in this version.');
+  await chrome.tabs.create({ url });
 }
 
 for (const ack of acknowledgments) {
@@ -259,10 +261,9 @@ page.bind('review-full', () => navigate('full'));
 page.bind('desktop-back', () => navigate('back'));
 page.bind('not-now-preview', () => navigate('dismiss'));
 page.bind('full-secondary', () => navigate('decline'));
-for (const id of ['open-desktop', 'journey-primary', 'journey-secondary']) {
+for (const id of ['open-desktop', 'download-desktop', 'journey-primary', 'journey-secondary']) {
   page.bind(id, () => runJourneyAction(element(id).dataset.action));
 }
-page.bind('download-desktop', () => runJourneyAction('install_desktop'));
 page.bind('restore-access', () => restoreAccess(client.model));
 page.bind('open-creator', () => openCreatorAccount());
 for (const id of ['reopen-background-tab', 'reopen-full-tab']) {

@@ -5,6 +5,7 @@ import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-c
 import { createFragmentReceiver, fragmentMessage } from '../transport/companion-fragments.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
 import { fixturePrivateJwk, vector, trustSet } from '../test-fixtures/pairing/vendored-vector.mjs';
+import { PlainNoise, desktopWire } from '../test-fixtures/pairing/channel-desktop.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
@@ -17,17 +18,6 @@ const key = await crypto.subtle.importKey('jwk', fixturePrivateJwk(vector.fixtur
 const readiness = { schema: 'ofca-analysis-readiness/v1', commercial_authority: 'active', analysis_admission: 'admitted' };
 const event = () => { const listeners = new Set(); return { addListener: (fn) => listeners.add(fn), emit: (value) => { for (const fn of listeners) fn(value); } }; };
 const area = () => { const values = {}; return { async get() { return { ...values }; }, async set(update) { Object.assign(values, update); }, async remove() {} }; };
-
-class FakeSnow {
-  write_handshake() { return new Uint8Array([1]); }
-  read_handshake() {}
-  handshake_finished() { return true; }
-  enter_transport() {}
-  encrypt_transport(value) { return value; }
-  decrypt_transport(value) { return value; }
-  close() {}
-  free() {}
-}
 
 function peer({ auto = false } = {}) {
   const requests = [], fragments = createFragmentReceiver();
@@ -59,7 +49,7 @@ function peer({ auto = false } = {}) {
     queueMicrotask(() => socket.onopen());
     return socket;
   }
-  return { requests, application, reply, open: (options = {}) => openCompanionChannel({ ...options, url: 'fake:', store, SnowSession: FakeSnow,
+  return { requests, application, reply, open: (options = {}) => openCompanionChannel({ ...options, url: 'fake:', store, SnowSession: PlainNoise,
     accountId: vector.detected_account_id, trust, clock: () => vector.now, webSocketFactory: factory }) };
 }
 
@@ -68,19 +58,20 @@ function harness(t, { gate = null, paired = true } = {}) {
   let account = vector.detected_account_id, cancelled = 0, wireClosed = false, pairingWaiting = false;
   const chromeApi = { runtime: { id: 'a'.repeat(32), getURL: (path) => `chrome-extension://${'a'.repeat(32)}/${path}`, onConnect: event() }, storage: { local: area(), session: area() } };
   const client = createCompanionClient({ chromeApi, allowsFull: () => true, detectedAccountId: async () => account,
-    accountDatabaseName: async () => 'test', loadSnow: async () => ({}), loadTrust: async () => trust,
+    accountDatabaseName: async () => 'test', loadSnow: async () => ({ SnowSession: PlainNoise }), loadTrust: async () => trust,
     storeFactory: async () => ({ async identity() { return { privateKey: key }; }, async status() { return { paired }; },
       async begin() { return { requestId: 'test', request: vector.request, deadline: Math.floor(Date.now() / 1000) + 300 }; },
+      async channelKey() { return new Uint8Array(32); },
       async acceptOffer() { return { confirm: vector.confirm, comparisonCode: vector.expected.comparison_code }; },
       async cancel() { cancelled++; }, async forget() { paired = false; } }),
     wireFactory: async (_url, { signal }) => {
-      signal.addEventListener('abort', () => { wireClosed = true; pairingResult.resolve('cancelled'); }, { once: true });
-      let receives = 0;
-      return { async send() {}, close() { wireClosed = true; }, async receive() {
-        if (++receives === 1) return JSON.stringify(vector.offer);
+      const wire = desktopWire({ signal, answer: (message) => {
+        if (message.type === 'pair.request') return vector.offer;
         pairingWaiting = true;
         return pairingResult.promise;
-      } };
+      } });
+      wire.onClose(() => { wireClosed = true; });
+      return wire;
     },
     channelFactory: async (options) => {
       const p = peer({ auto: true }); peers.push(p);

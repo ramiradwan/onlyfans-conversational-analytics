@@ -202,6 +202,21 @@ def test_production_transcript_matches_pinned_cross_runtime_vectors(
     )
 
 
+def test_pairing_channel_prologue_matches_the_shared_vector():
+    shared = json.loads(
+        (
+            Path(__file__).parents[1]
+            / "shared/fixtures/protocol/companion-pairing-channel.json"
+        ).read_bytes()
+    )
+    assert hashlib.sha256(shared["label"].encode()).hexdigest() == shared["digest_hex"]
+    assert pairing.PAIRING_CHANNEL_DIGEST.hex() == shared["digest_hex"]
+    assert (
+        pairing.session_prologue(pairing.PAIRING_CHANNEL_DIGEST).hex()
+        == shared["prologue_hex"]
+    )
+
+
 def test_signed_provider_proof_matches_contract_and_separates_purposes(
     contract,
     transcript_arguments,

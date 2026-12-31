@@ -18,7 +18,8 @@ import { openPairingStore, type PairingStore } from './companion-pairing-store.m
 import { loadPackagedSnow } from './packaged-snow.mts';
 import { signAgentSessionProof, snowKeypairGenerator } from './companion-agent-identity.mts';
 import { openCompanionChannel, openLoopbackSocket, CompanionChannelError, CompanionOfflineError, safeCompanionCloseReason, safeCompanionChannelDiagnostic } from '../transport/companion-channel.mts';
-import { parseMessage } from '../transport/pairing-contract.mts';
+import { key32, parseMessage } from '../transport/pairing-contract.mts';
+import { exchangeChannelKeys, openPairingChannel } from '../transport/pairing-channel.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
 import { LOCAL_SERVICE_WS, LOCAL_PAIRING_WS } from '../transport/local-service-endpoints.mts';
 import {
@@ -51,6 +52,12 @@ type ControlSession = { channel: CompanionChannel; controller: AbortController; 
 const INSTALLATION_KEY = 'agent_installation_id';
 const ACTIVE_PARTITION_KEY = 'active_account_partition_v5';
 const ANALYSIS_READINESS_SCHEMA = 'ofca-analysis-readiness/v1';
+// Refusals before the desktop sends its key: it has no open pairing window, or
+// its version predates the pairing channel and cannot read the first frame.
+const DESKTOP_REFUSALS = new Map<string | null | undefined, PairingState['state']>([
+  ['pairing_state_refused', 'desktop_not_ready'],
+  ['pairing_message_invalid', 'desktop_update_needed'],
+]);
 const failure = () => new CompanionChannelError();
 function abortable<T>(operation: Promise<T>, signal: AbortSignal) {
   return new Promise<T>((resolve, reject) => {
@@ -359,11 +366,10 @@ export function createCompanionClient({
     const controller = new AbortController();
     const opening = (async () => {
       const pairingStore = await store();
-      const saved = await pairingStore.status();
+      const accountId = await pairingStore.savedAccount();
       if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) return;
-      pairingKnown(saved.paired);
-      const accountId = saved.identity?.creator_account_id;
-      if (!saved.paired || typeof accountId !== 'string' || !accountId) return;
+      pairingKnown(accountId !== null);
+      if (accountId === null) return;
       const markUnreachable = await recovery.reserve();
       const current = () => { if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) throw failure(); };
       current();
@@ -417,7 +423,7 @@ export function createCompanionClient({
       return { state: 'unavailable', comparison_code: null };
     }
     if (await hasSavedPairing()) return { state: 'paired', comparison_code: null };
-    if (['pairing', 'compare', 'pairing_failed', 'desktop_not_ready'].includes(state.state)) return { ...state };
+    if (['pairing', 'compare', 'pairing_failed', 'desktop_not_ready', 'desktop_update_needed'].includes(state.state)) return { ...state };
     let account = null;
     try { account = await detectedAccountId(); } catch {}
     if (typeof account !== 'string' || account.length === 0) {
@@ -454,7 +460,7 @@ export function createCompanionClient({
     const version = generation;
     let wire: LoopbackSocket | undefined;
     let pending: Awaited<ReturnType<PairingStore['begin']>> | undefined;
-    let committed = false, offered = false;
+    let committed = false, answered = false;
     const check = async (account: string) => {
       combined.throwIfAborted();
       if (generation !== version) throw failure();
@@ -469,29 +475,32 @@ export function createCompanionClient({
       pending = await wait(pairingStore.begin({ agentInstallationId: await wait(installationId()),
         generateNoiseKeypair: snowKeypairGenerator(snow.generateStaticKeypair),
         deadline: Math.floor(Date.now() / 1000) + 300, signal: combined }));
-      wire = await wait(wireFactory(LOCAL_PAIRING_WS, { text: true, signal: combined }));
-      await wire.send(JSON.stringify(pending.request));
-      const offer = await wire.receive();
-      offered = true;
-      const accepted = await wait(pairingStore.acceptOffer(pending.requestId, offer, {
-        trust: await wait(trust()), detectedAccountId: account, signal: combined,
+      const { requestId, request } = pending;
+      wire = await wait(wireFactory(LOCAL_PAIRING_WS, { signal: combined }));
+      const peerKey = await exchangeChannelKeys(wire, key32(request.agent_noise_key));
+      answered = true;
+      const channel = await openPairingChannel({ wire, SnowSession: snow.SnowSession, peerKey,
+        loadPrivateKey: () => pairingStore.channelKey(requestId, { signal: combined }) });
+      await channel.send(request);
+      const accepted = await wait(pairingStore.acceptOffer(requestId, await channel.receive(), {
+        trust: await wait(trust()), detectedAccountId: account, channelPeerKey: peerKey, signal: combined,
       }));
       await check(account);
-      await wire.send(JSON.stringify(accepted.confirm));
+      await channel.send(accepted.confirm);
       announce({ state: 'compare', comparison_code: accepted.comparisonCode });
       const remaining = Math.max(0, pending.deadline * 1000 - Date.now());
-      const result = parseMessage(await wire.receive(remaining), 'pair.result');
+      const result = parseMessage(await channel.receive(remaining), 'pair.result');
+      channel.close();
       if (result.pairing_id !== accepted.confirm.pairing_id || result.outcome !== 'confirmed') throw failure();
       await check(account);
-      await connect({ signal: combined }, pending.requestId);
+      await connect({ signal: combined }, requestId);
       committed = true;
       announce({ state: 'paired', comparison_code: null });
       return { ...state };
     } catch {
-      // A state refusal before any offer means Brain has no open pairing window.
-      const notReady = !offered && !combined.aborted && wire?.closeReason === 'pairing_state_refused';
       const cancelled = combined.aborted && !expired;
-      announce({ state: notReady ? 'desktop_not_ready' : cancelled ? 'unpaired' : 'pairing_failed', comparison_code: null });
+      const refusal = !answered && !combined.aborted ? DESKTOP_REFUSALS.get(wire?.closeReason) : undefined;
+      announce({ state: refusal ?? (cancelled ? 'unpaired' : 'pairing_failed'), comparison_code: null });
       throw failure();
     } finally {
       clearTimeout(timer);

@@ -1,7 +1,8 @@
 // Names shared by the worker and extension pages. Admission belongs to the worker.
 export const PAIRING_PORT_NAME = 'ofca.companion.pairing';
 export const PAIRING_STATES = [
-  'unpaired', 'paired', 'pairing', 'compare', 'pairing_failed', 'desktop_not_ready', 'unavailable', 'setup_incomplete',
+  'unpaired', 'paired', 'pairing', 'compare', 'pairing_failed', 'desktop_not_ready', 'desktop_update_needed',
+  'unavailable', 'setup_incomplete',
 ] as const;
 export interface PairingState {
   state: typeof PAIRING_STATES[number];

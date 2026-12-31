@@ -7,9 +7,10 @@ import { openPairingStore } from '../runtime/companion-pairing-store.mts';
 import { DESKTOP_PORT_NAME, registerDesktopPort } from '../runtime/desktop-port.mts';
 import { openCompanionChannel } from '../transport/companion-channel.mts';
 import { createFragmentReceiver, fragmentMessage } from '../transport/companion-fragments.mts';
-import { b64u, grantDigest, normalizeSignature, pairingDigest, proofMessage, transcriptOf, unb64u } from '../transport/pairing-contract.mts';
+import { b64u, unb64u } from '../transport/pairing-contract.mts';
 import { loadGrantTrustSet } from '../transport/grant-verifier.mts';
-import { fixtureMaterial, fixturePrivateJwk, vector, trustSet } from '../test-fixtures/pairing/vendored-vector.mjs';
+import { PlainNoise, desktopWire, signedOffer } from '../test-fixtures/pairing/channel-desktop.mjs';
+import { fixtureMaterial, vector, trustSet } from '../test-fixtures/pairing/vendored-vector.mjs';
 import { payload, observation } from '../test-fixtures/browser-task.mjs';
 import { FakeIndexedDb } from './fake-indexeddb.mjs';
 
@@ -28,23 +29,10 @@ const area = () => { const values = {}; return {
   async get() { return { ...values }; }, async set(update) { Object.assign(values, update); }, async remove() {},
 }; };
 const trust = await loadGrantTrustSet(trustSet, { allowNonProduction: true });
-const installationKey = await crypto.subtle.importKey('jwk',
-  fixturePrivateJwk(vector.fixture_labels.installation_key, vector.offer.installation_jwk),
-  { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
 
 // This suite exercises the real store, grant/proof validation, session state
 // machine, client, port and helper. Only the Noise primitive and wire peer are
 // controlled; the independent cryptographic suites qualify that boundary.
-class FakeSnow {
-  write_handshake() { return new Uint8Array([1]); }
-  read_handshake() {}
-  handshake_finished() { return true; }
-  enter_transport() {}
-  encrypt_transport(value) { return value; }
-  decrypt_transport(value) { return value; }
-  close() {}
-  free() {}
-}
 
 async function harness(t) {
   t.mock.method(Date, 'now', () => vector.now * 1000);
@@ -70,23 +58,14 @@ async function harness(t) {
   let wireClosed = false, brainCompleted = false, comparisonPosted = false, portClosed = false, socket;
   const companion = createCompanionClient({ chromeApi, allowsFull: () => true, detectedAccountId: async () => vector.detected_account_id,
     accountDatabaseName: async () => 'synthetic-account', storeFactory: async () => store, loadTrust: async () => trust,
-    loadSnow: async () => ({ SnowSession: FakeSnow, generateStaticKeypair: () => new Uint8Array([
+    loadSnow: async () => ({ SnowSession: PlainNoise, generateStaticKeypair: () => new Uint8Array([
       ...fixtureMaterial(vector.fixture_labels.agent_noise_key), ...unb64u(vector.request.agent_noise_key),
     ]) }),
     wireFactory: async (_url, { signal }) => {
-      let request, receives = 0;
-      signal.addEventListener('abort', () => { wireClosed = true; result.resolve('cancelled'); }, { once: true });
-      return { close() { wireClosed = true; }, async send(frame) {
-        const message = JSON.parse(frame); if (message.type === 'pair.request') request = message;
-      }, async receive() {
-        if (++receives > 1) return result.promise;
-        const offer = structuredClone(vector.offer);
-        const digest = await pairingDigest(await transcriptOf(request, offer, vector.expected.identity,
-          await grantDigest(offer.creator_account_binding, offer.installation_grant)));
-        offer.brain_proof = b64u(normalizeSignature(new Uint8Array(await crypto.subtle.sign(
-          { name: 'ECDSA', hash: 'SHA-256' }, installationKey, proofMessage('brain', digest)))));
-        return JSON.stringify(offer);
-      } };
+      const wire = desktopWire({ signal,
+        answer: message => message.type === 'pair.request' ? signedOffer(message) : result.promise });
+      wire.onClose(() => { wireClosed = true; });
+      return wire;
     },
     channelFactory: options => {
       let phase = 0;

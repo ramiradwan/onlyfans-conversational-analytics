@@ -20,24 +20,28 @@ try {
   await build({ stdin: { resolveDir: root, contents: `
     import { createCompanionClient } from './runtime/companion-client.mts';
     import { registerSurfaceNavigation } from './runtime/ui-surfaces.mts';
+    import { PlainNoise } from './test-fixtures/pairing/plain-noise.mjs';
+    import { b64u } from './transport/pairing-contract.mts';
     registerSurfaceNavigation();
     const state = { cancelled: 0, receivedPair: 0, senders: [] };
     globalThis.popupQualificationState = () => structuredClone(state);
     chrome.runtime.onConnect.addListener((port) => state.senders.push(port.sender.url));
     const client = createCompanionClient({ allowsFull: () => true, detectedAccountId: async () => 'synthetic-creator',
       accountDatabaseName: async () => 'unused', loadTrust: async () => ({}),
-      loadSnow: async () => ({ generateStaticKeypair: () => new Uint8Array(64) }),
+      loadSnow: async () => ({ SnowSession: PlainNoise, generateStaticKeypair: () => new Uint8Array(64) }),
       storeFactory: async () => ({ status: async () => ({ paired: false }),
-        begin: async () => ({ requestId: 'synthetic', deadline: Math.floor(Date.now() / 1000) + 300, request: { type: 'pair.request' } }),
+        begin: async () => ({ requestId: 'synthetic', deadline: Math.floor(Date.now() / 1000) + 300,
+          request: { type: 'pair.request', agent_noise_key: b64u(new Uint8Array(32).fill(9)) } }),
+        channelKey: async () => new Uint8Array(32),
         acceptOffer: async () => ({ confirm: { type: 'pair.confirm' }, comparisonCode: '123456' }),
         cancel: async () => { state.cancelled++; },
       }),
       wireFactory: async (_url, { signal }) => {
-        state.receivedPair++; let phase = 0;
-        return { close() {}, send: async () => {}, receive: async () => {
-          if (++phase === 1) return '{}';
-          return new Promise((resolve) => signal.addEventListener('abort', () => resolve('cancelled'), { once: true }));
-        } };
+        state.receivedPair++;
+        const replies = [new Uint8Array(32).fill(7), new Uint8Array(48), new TextEncoder().encode('{}')];
+        return { close() {}, onClose: () => () => {}, send: async () => {},
+          receive: async () => replies.shift() ?? new Promise((_resolve, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })) };
       },
     });
     client.registerPopup();

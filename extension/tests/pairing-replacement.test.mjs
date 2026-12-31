@@ -7,10 +7,10 @@ test('explicit pairing replacement can forget only the exact saved pin presented
   const indexedDB = new FakeIndexedDb();
   const store = await openPairingStore({ indexedDB, name: 'replacement-fixture' });
   const root = indexedDB.databaseStates.get('replacement-fixture').stores.get('state').records.get('root');
-  root.pin = { pairingId: 'first', identity: { installation_id: 'installation-one' } };
+  root.pin = { pairingId: 'first' };
   root.highWater['installation-one'] = 3;
   const expectedToken = await store.savedPairing();
-  root.pin = { pairingId: 'second', identity: { installation_id: 'installation-two' } };
+  root.pin = { pairingId: 'second' };
   await assert.rejects(store.forget({ expectedToken }), { code: 'pairing_state_refused' });
   assert.equal((await store.status()).paired, true);
   const current = await store.savedPairing();
