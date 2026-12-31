@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from collections import Counter
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -605,15 +606,33 @@ def test_a_page_that_the_program_drops_hears_of_it_and_gets_a_list_again(inbox, 
         page = connect(socket)
         until_companion(socket)
         the_rest(inbox.client, page, socket)
+        # A repair can reach the client before the checkpoint fails. Exercise that ordering.
+        def pending():
+            return socket._send_rx.statistics().current_buffer_used
+
+        if fails == "the pairing read":
+            inbox.client.portal.call(transport_manager.broadcast_system_state, DEV_ACCOUNT_ID)
+            inbox.client.portal.call(wait_for_test_state, pending)
+
+        queued = Future()
+
+        def fail(*args, **kwargs):
+            queued.set_result(pending())
+            raise LookupError
+
         with monkeypatch.context() as patched:
-            patched.setattr(transport_manager, "send_bridge" if fails == "a send" else "_send_pairing_head",
-                            AsyncMock(side_effect=LookupError))
+            fault = AsyncMock(side_effect=fail)
+            patched.setattr(transport_manager, "send_bridge" if fails == "a send" else "_send_pairing_head", fault)
             if fails == "a send":
                 inbox.client.portal.call(transport_manager.broadcast_agent_state, DEV_ACCOUNT_ID)
             else:
                 inbox.forward(5)
+            # Only status frames already delivered when the fault occurred may precede the close.
+            for _ in range(queued.result(timeout=TEST_WAIT_SECONDS)):
+                assert socket.receive_json()["type"] == "system.state"
             with pytest.raises(WebSocketDisconnect) as ended:
                 socket.receive_json()
+            fault.assert_awaited_once()
         assert ended.value.code == 1013 and not transport_manager.bridges
     with inbox.client.websocket_connect("/ws/bridge") as socket:
         connect(socket)
