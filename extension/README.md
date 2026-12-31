@@ -73,6 +73,10 @@ npm run verify:release -- \
 
 This mode runs headless, writes the report and discards the temporary package on success. It refuses acceptance evidence and cannot promote an archive.
 
+Run `npm run compare:package` to see how the package from this checkout differs from the released one, or add `-- --from=<revision>` to start from another revision. Both packages use the same synthetic release inputs, so a difference comes from the code. CI writes both comparisons to the log and the summary of `web-build-and-test`.
+
+Changes collect on `main` under the released version number. Raise the number only for a package that will be sent for review. After a store has accepted that package, set `released-package.json` to its version and source revision.
+
 ## Security boundaries
 
 - The manifest requires access to `http://bridge.localhost/*`. The user chooses whether to grant access to OnlyFans and the optional `webRequest` permission.

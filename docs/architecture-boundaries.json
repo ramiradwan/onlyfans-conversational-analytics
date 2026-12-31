@@ -260,6 +260,7 @@
         "extension/extension-config.json",
         "extension/desktop-download.json",
         "extension/package*.json",
+        "extension/released-package.json",
         "extension/tests/**",
         "extension/qa/**",
         "extension/qualification/**",
