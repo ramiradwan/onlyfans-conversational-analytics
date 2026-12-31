@@ -1659,13 +1659,13 @@ def _parse_sha256sums(data: bytes) -> dict[str, str]:
 
 def extension_id_from_manifest_key(value: Any) -> str:
     if not isinstance(value, str) or not value:
-        raise ContractError("Chrome manifest has no extension public key")
+        raise ContractError("Extension build metadata has no development public key")
     try:
         public_key = base64.b64decode(value, validate=True)
     except ValueError as exc:
-        raise ContractError("Chrome manifest extension public key is not strict Base64") from exc
+        raise ContractError("Extension development public key is not strict Base64") from exc
     if not public_key or base64.b64encode(public_key).decode("ascii") != value:
-        raise ContractError("Chrome manifest extension public key is not canonical Base64")
+        raise ContractError("Extension development public key is not canonical Base64")
     alphabet = "abcdefghijklmnop"
     return "".join(
         alphabet[nibble]
@@ -2106,7 +2106,9 @@ def qualify_downloaded_artifact(
         )
     if metadata.get("determinism_verified") is not True:
         raise ContractError("extension build metadata does not assert determinism")
-    derived_extension_id = extension_id_from_manifest_key(manifest.get("key"))
+    if "key" in manifest:
+        raise ContractError("Store manifest must omit key")
+    derived_extension_id = extension_id_from_manifest_key(metadata.get("development_key"))
     if (
         derived_extension_id != EXPECTED_EXTENSION_ID
         or metadata.get("extension_id") != derived_extension_id

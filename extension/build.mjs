@@ -21,6 +21,7 @@ import { signingPublicationTrust, SIGNING_PUBLICATION_TRUST_SHA256, SIGNING_PUBL
 import { SIGNER_RELEASE, signerReleaseFiles, auditInstalledSigner, auditSignerMetadata } from './qualification/signer-release.mjs';
 import { auditPackagedSnow, SNOW_WASM_FILE } from './qualification/companion-snow-release.mjs';
 import { customerReleaseConfig, requireCustomerRelease, validateCustomerReleaseConfig } from './runtime/customer-release-config.mts';
+import { deriveExtensionId } from './qualification/extension-id.mjs';
 import { writeTechnicalReview } from './qualification/technical-review.mjs';
 import { projectSupportChannels } from './ui/support-channels.mts';
 
@@ -130,18 +131,7 @@ function stableJson(value) {
  * Canonical serialization for a Legal instrument bindings document, shared
  * with the release gate that verifies a fetched document before packaging.
  */
-export { canonicalLegalBindingsJson, projectSupportChannels };
-
-export function deriveExtensionId(manifestKey) {
-  if (typeof manifestKey !== 'string' || manifestKey.length === 0) {
-    throw new TypeError('manifest.key must contain a base64-encoded public key');
-  }
-  const digest = createHash('sha256').update(Buffer.from(manifestKey, 'base64')).digest();
-  const alphabet = 'abcdefghijklmnop';
-  return [...digest.subarray(0, 16)]
-    .map((byte) => `${alphabet[byte >>> 4]}${alphabet[byte & 0x0f]}`)
-    .join('');
-}
+export { canonicalLegalBindingsJson, deriveExtensionId, projectSupportChannels };
 
 function outputBytes(result, filename) {
   const suffix = `/${filename}`;
@@ -697,11 +687,26 @@ async function auditArtifactView(view, {
   requirePrivacyPolicy = false,
   requireSigningRule = false,
   requireLegalBindings = false,
+  storeArchive = false,
 }) {
   const manifest = await jsonFromView(view, 'manifest.json');
-  auditManifest(manifest);
-
   const metadata = await jsonFromView(view, BUILD_METADATA_FILE);
+  if (requireLegalBindings) {
+    assert.notEqual(
+      metadata.legal_bindings,
+      null,
+      `${LEGAL_RELEASE_BINDINGS_RULE} The artifact records none.`,
+    );
+  }
+  if (storeArchive || Object.hasOwn(metadata, 'development_key')) {
+    assert.ok(!Object.hasOwn(manifest, 'key'), 'store manifest must omit key');
+    assert.equal(metadata.development_key, SOURCE_MANIFEST.key, 'development key differs');
+    assert.deepEqual({ ...manifest, key: metadata.development_key }, SOURCE_MANIFEST);
+    auditManifest(SOURCE_MANIFEST);
+  } else {
+    auditManifest(manifest);
+  }
+
   assert.equal(metadata.schema, BUILD_METADATA_SCHEMA);
   auditSignerMetadata(metadata);
   assert.equal(metadata.extension_id, EXPECTED_EXTENSION_ID);
@@ -776,13 +781,6 @@ async function auditArtifactView(view, {
       metadata.legal_bindings.legal_bindings_digest,
       /^[0-9a-f]{64}$/,
       'the recorded Legal bindings digest must be bare lowercase hexadecimal',
-    );
-  }
-  if (requireLegalBindings) {
-    assert.notEqual(
-      metadata.legal_bindings,
-      null,
-      `${LEGAL_RELEASE_BINDINGS_RULE} The artifact records none.`,
     );
   }
   if (expectedLegalBindings !== null) {
@@ -917,6 +915,7 @@ export async function auditChromeArchive(
   const bytes = await readFile(filename);
   const view = archiveView(readArchiveEntries(bytes));
   const metadata = await auditArtifactView(view, {
+    storeArchive: true,
     expectedSigningRule,
     expectedLegalBindings,
     expectedSupportChannels,
@@ -929,7 +928,7 @@ export async function auditChromeArchive(
   return { metadata, digest: sha256(bytes) };
 }
 
-async function writeArtifact(compiled, signingRule, extensionConfig, legalBindings) {
+async function writeArtifact(compiled, signingRule, extensionConfig, legalBindings, storePackage) {
   const sourceManifest = await readJson(path.join(ROOT, 'manifest.json'));
   auditManifest(sourceManifest);
   // An output option must never turn a build into deletion of an arbitrary tree.
@@ -979,7 +978,9 @@ async function writeArtifact(compiled, signingRule, extensionConfig, legalBindin
     stableJson(extensionConfig),
     'utf8',
   );
-  await writeFile(path.join(DIST, 'manifest.json'), stableJson(sourceManifest), 'utf8');
+  // Edge rejects a development key in the store manifest. Keep the unpacked build and ZIP identical.
+  const { key, ...storeManifest } = sourceManifest;
+  await writeFile(path.join(DIST, 'manifest.json'), stableJson(storePackage ? storeManifest : sourceManifest), 'utf8');
   for (const filename of ICON_FILES) {
     await copyFile(path.join(ROOT, filename), path.join(DIST, filename));
     const details = await stat(path.join(DIST, filename));
@@ -1022,7 +1023,8 @@ async function writeArtifact(compiled, signingRule, extensionConfig, legalBindin
   const metadata = {
     schema: BUILD_METADATA_SCHEMA,
     extension_version: sourceManifest.version,
-    extension_id: deriveExtensionId(sourceManifest.key),
+    extension_id: deriveExtensionId(key),
+    ...(storePackage ? { development_key: key } : {}),
     signer: `${SIGNER_PACKAGE}@${SIGNER_VERSION}`,
     signer_tarball: sha256(await readFile(SIGNER_TARBALL)),
     signer_release: SIGNER_RELEASE,
@@ -1086,12 +1088,12 @@ async function buildArtifact(
   signingRule,
   extensionConfig,
   legalBindings,
-  { requirePrivacyPolicy, expectedSupportChannels },
+  { storePackage, expectedSupportChannels },
 ) {
   const compiled = await compileBrowserBundles(signingRule, legalBindings);
-  const metadata = await writeArtifact(compiled, signingRule, extensionConfig, legalBindings);
+  const metadata = await writeArtifact(compiled, signingRule, extensionConfig, legalBindings, storePackage);
   await auditDirectory(signingRule, {
-    requirePrivacyPolicy,
+    requirePrivacyPolicy: storePackage,
     expectedLegalBindings: legalBindings,
     expectedSupportChannels,
   });
@@ -1175,7 +1177,7 @@ async function main() {
     supportChannels: expectedSupportChannels,
   });
   const { metadata, compiled } = await buildArtifact(signingRule, extensionConfig, legalBindings, {
-    requirePrivacyPolicy: packageRequested,
+    storePackage: packageRequested,
     expectedSupportChannels,
   });
   if (packageRequested) {

@@ -149,7 +149,7 @@ async function main() {
       assert.equal(browsers[label].result, 'passed');
     }
 
-    await recordBrowserResults({ path: review, artifact, browsers, sourceRevision });
+    await recordBrowserResults({ path: review, artifact, browsers, sourceRevision, extractedDir });
     const after = sha256(await readFile(artifact));
     assert.equal(after, before, 'audited shared ZIP changed during browser qualification');
     assert.equal(await run('git', ['rev-parse', 'HEAD'], { capture: true }), sourceRevision);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
+import { deriveExtensionId, unpackedExtensionId } from './extension-id.mjs';
 import { checkSmokeResults } from './browser-smoke.mjs';
 import { readArchiveEntries } from './archive-entries.mjs';
 import { LOCAL_PAIRING_WS, LOCAL_SERVICE_WS, LOCAL_SIGN_IN_TIMING_WS } from '../transport/local-service-endpoints.mts';
@@ -140,11 +141,14 @@ export async function writeTechnicalReview({ path, filename, digest: expected, e
   await writeFile(path, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
 }
 
-export async function recordBrowserResults({ path, artifact, browsers, sourceRevision }) {
+export async function recordBrowserResults({ path, artifact, browsers, sourceRevision, extractedDir }) {
   const report = JSON.parse(await readFile(path, 'utf8'));
-  const sha256 = hash(await readFile(artifact));
+  const bytes = await readFile(artifact);
+  const sha256 = hash(bytes);
+  const metadata = document(readArchiveEntries(bytes), 'build-meta.json');
+  assert.equal(report.extension_id, deriveExtensionId(metadata.development_key));
   assert.equal(report.artifact_sha256, sha256, 'browser evidence belongs to another archive');
-  checkSmokeResults(browsers, { artifactDigest: sha256, sourceRevision, extensionId: report.extension_id });
+  checkSmokeResults(browsers, { artifactDigest: sha256, sourceRevision, extensionId: unpackedExtensionId(extractedDir) });
   report.source_revision = sourceRevision;
   report.browser_results = browsers;
   await writeFile(path, JSON.stringify(report, null, 2) + '\n');
