@@ -21,6 +21,7 @@ import { signingPublicationTrust, SIGNING_PUBLICATION_TRUST_SHA256, SIGNING_PUBL
 import { SIGNER_RELEASE, signerReleaseFiles, auditInstalledSigner, auditSignerMetadata } from './qualification/signer-release.mjs';
 import { auditPackagedSnow, SNOW_WASM_FILE } from './qualification/companion-snow-release.mjs';
 import { customerReleaseConfig, requireCustomerRelease, validateCustomerReleaseConfig } from './runtime/customer-release-config.mts';
+import { deriveExtensionId } from './qualification/extension-id.mjs';
 import { writeTechnicalReview } from './qualification/technical-review.mjs';
 import { projectSupportChannels } from './ui/support-channels.mts';
 
@@ -130,18 +131,7 @@ function stableJson(value) {
  * Canonical serialization for a Legal instrument bindings document, shared
  * with the release gate that verifies a fetched document before packaging.
  */
-export { canonicalLegalBindingsJson, projectSupportChannels };
-
-export function deriveExtensionId(manifestKey) {
-  if (typeof manifestKey !== 'string' || manifestKey.length === 0) {
-    throw new TypeError('manifest.key must contain a base64-encoded public key');
-  }
-  const digest = createHash('sha256').update(Buffer.from(manifestKey, 'base64')).digest();
-  const alphabet = 'abcdefghijklmnop';
-  return [...digest.subarray(0, 16)]
-    .map((byte) => `${alphabet[byte >>> 4]}${alphabet[byte & 0x0f]}`)
-    .join('');
-}
+export { canonicalLegalBindingsJson, deriveExtensionId, projectSupportChannels };
 
 function outputBytes(result, filename) {
   const suffix = `/${filename}`;
@@ -697,11 +687,17 @@ async function auditArtifactView(view, {
   requirePrivacyPolicy = false,
   requireSigningRule = false,
   requireLegalBindings = false,
+  storeArchive = false,
 }) {
   const manifest = await jsonFromView(view, 'manifest.json');
-  auditManifest(manifest);
-
   const metadata = await jsonFromView(view, BUILD_METADATA_FILE);
+  if (storeArchive) {
+    assert.ok(!Object.hasOwn(manifest, 'key'), 'store manifest must omit key');
+    assert.equal(metadata.development_key, SOURCE_MANIFEST.key, 'development key differs');
+    assert.deepEqual({ ...manifest, key: metadata.development_key }, SOURCE_MANIFEST);
+  }
+  auditManifest(storeArchive ? SOURCE_MANIFEST : manifest);
+
   assert.equal(metadata.schema, BUILD_METADATA_SCHEMA);
   auditSignerMetadata(metadata);
   assert.equal(metadata.extension_id, EXPECTED_EXTENSION_ID);
@@ -917,6 +913,7 @@ export async function auditChromeArchive(
   const bytes = await readFile(filename);
   const view = archiveView(readArchiveEntries(bytes));
   const metadata = await auditArtifactView(view, {
+    storeArchive: true,
     expectedSigningRule,
     expectedLegalBindings,
     expectedSupportChannels,
@@ -1054,6 +1051,15 @@ async function writeChromeArchive(metadata) {
   for (const name of names) {
     archive[name] = [await readFile(path.join(DIST, name)), { mtime: ZIP_TIMESTAMP }];
   }
+  // Stores assign their own IDs. Edge rejects a development key in the manifest.
+  const { key, ...manifest } = JSON.parse(TEXT_DECODER.decode(archive['manifest.json'][0]));
+  const storeManifest = Buffer.from(stableJson(manifest));
+  archive['manifest.json'][0] = storeManifest;
+  archive[BUILD_METADATA_FILE][0] = Buffer.from(stableJson({
+    ...metadata,
+    development_key: key,
+    outputs: { ...metadata.outputs, 'manifest.json': sha256(storeManifest) },
+  }));
   await writeFile(filename, zipSync(archive, { level: 9 }));
   return filename;
 }

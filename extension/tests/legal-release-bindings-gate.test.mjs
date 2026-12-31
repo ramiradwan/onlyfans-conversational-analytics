@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { unzipSync, zipSync } from 'fflate';
+import { unpackedExtensionId } from '../qualification/extension-id.mjs';
 import { recordBrowserResults } from '../qualification/technical-review.mjs';
 import { auditLegalBindingLiterals } from '../qualification/legal-binding-literals.mjs';
 
@@ -135,6 +136,14 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     assert.ok(report.bundles['setup.js'].inputs.includes('ui/setup-render.mts'));
     assert.ok(!report.bundles['background.js'].inputs.some(name => name.startsWith('ui/')));
     const manifest = JSON.parse(new TextDecoder().decode(files['manifest.json']));
+    const source = JSON.parse(await readFile(path.join(EXTENSION_ROOT, 'manifest.json'), 'utf8'));
+    const metadata = JSON.parse(Buffer.from(files['build-meta.json']));
+    assert.ok(!Object.hasOwn(manifest, 'key'));
+    assert.deepEqual({ ...manifest, key: metadata.development_key }, source);
+    assert.deepEqual(JSON.parse(await readFile(path.join(directory, 'negative', 'manifest.json'), 'utf8')), source);
+    const extractedDir = path.join(directory, 'unpacked');
+    const unpackedId = unpackedExtensionId(extractedDir);
+    assert.notEqual(unpackedId, report.extension_id);
     for (const group of ['permissions', 'optional_permissions', 'host_permissions', 'optional_host_permissions']) {
       assert.deepEqual(report.permissions.filter(p => p.group === group).map(p => p.permission), manifest[group]);
     }
@@ -151,7 +160,7 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     const sourceRevision = 'a'.repeat(40);
     const smoke = (label, family, major, product) => ({
       label, family, major, product, minimum_chrome_version: '138', installation: 'unpacked', permission_prompt: 'synthetic',
-      extension_id: report.extension_id, artifact_sha256: report.artifact_sha256,
+      extension_id: unpackedId, artifact_sha256: report.artifact_sha256,
       source_revision: sourceRevision, result: 'passed',
       scenarios: ['toolbar_listener_registered', label === 'current' ? 'toolbar_opens_setup' : 'options_opens_setup',
         'fresh_install_off', 'legal_ui_choices', 'no_http_during_setup_actions', 'delete_reaccept_same_worker',
@@ -162,7 +171,7 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     const current = smoke('current', 'chromium', 145, 'Chromium/145.0');
     const edge = smoke('edge', 'edge', 145, 'Edg/145.0');
     const browsers = { minimum, current, edge };
-    const record = results => recordBrowserResults({ path: first.review, artifact: first.archive, browsers: results, sourceRevision });
+    const record = results => recordBrowserResults({ path: first.review, artifact: first.archive, browsers: results, sourceRevision, extractedDir });
     await assert.rejects(record({ minimum, current }));
     await assert.rejects(record({ ...browsers, extra: edge }));
     await assert.rejects(record({ ...browsers, minimum: { ...current, label: 'minimum' } }));
@@ -170,7 +179,7 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     for (const change of [
       { artifact_sha256: '0'.repeat(64) }, { result: 'failed' }, { label: 'current' }, { family: 'chromium' },
       { product: current.product }, { minimum_chrome_version: '133' }, { major: 146 }, { major: 138, product: 'Edg/138' },
-      { source_revision: 'b'.repeat(40) }, { extension_id: 'b'.repeat(32) },
+      { source_revision: 'b'.repeat(40) }, { extension_id: 'b'.repeat(32) }, { extension_id: report.extension_id },
       { permission_prompt: 'native' }, { installation: 'store' },
       { scenarios: edge.scenarios.slice(1) }, { scenarios: [...edge.scenarios, 'enable_preview'] },
     ]) {
@@ -262,6 +271,17 @@ test('support archive audit binds independently supplied channels including an e
     const audit = (input, file = archive) => invoke(input, '--audit-package', `--artifact=${file}`);
     assert.match((await audit(selected)).stdout, /Chrome archive audit passed/);
     const entries = unzipSync(await readFile(archive));
+    const manifest = JSON.parse(Buffer.from(entries['manifest.json']));
+    const build = JSON.parse(Buffer.from(entries['build-meta.json']));
+    const keyed = Buffer.from(JSON.stringify({ ...manifest, key: build.development_key }));
+    const changed = { ...build, outputs: { ...build.outputs, 'manifest.json': 'sha256:' + fileDigest(keyed) } };
+    const disallowed = path.join(directory, 'keyed.zip');
+    await writeFile(disallowed, zipSync({ ...entries, 'manifest.json': keyed,
+      'build-meta.json': Buffer.from(JSON.stringify(changed)) }));
+    await assert.rejects(audit(selected, disallowed), /store manifest must omit key/);
+    const wrongKey = { ...build, development_key: Buffer.from('different key').toString('base64') };
+    await writeFile(disallowed, zipSync({ ...entries, 'build-meta.json': Buffer.from(JSON.stringify(wrongKey)) }));
+    await assert.rejects(audit(selected, disallowed), /development key differs/);
     const config = JSON.parse(Buffer.from(entries['extension-config.json']));
     assert.deepEqual(config.support_channels, { telegram: originalChannels.telegram });
     await assert.rejects(audit(empty), /support projection differs/);

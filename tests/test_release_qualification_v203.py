@@ -59,7 +59,6 @@ def _zip_bytes(entries: dict[str, bytes]) -> bytes:
 
 def _chrome_zip(version: str = RELEASE_VERSION) -> tuple[str, bytes]:
     manifest = {
-        "key": MANIFEST_KEY,
         "manifest_version": 3,
         "version": version,
         "minimum_chrome_version": "138",
@@ -80,6 +79,7 @@ def _chrome_zip(version: str = RELEASE_VERSION) -> tuple[str, bytes]:
         "schema": producer.EXTENSION_BUILD_SCHEMA,
         "extension_version": version,
         "extension_id": producer.EXPECTED_EXTENSION_ID,
+        "development_key": MANIFEST_KEY,
         "determinism_verified": True,
         "outputs": {
             name: f"sha256:{hashlib.sha256(data).hexdigest()}"

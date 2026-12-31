@@ -63,8 +63,12 @@ the extension data. The test verifies that the counts and optional access are go
 The ZIP and its manifest stay unchanged.
 
 The technical report records `minimum`, `current` and `edge` results with their
-browser families, measured versions and source revision. All three use the
-unpacked extension ID and record `permission_prompt: "synthetic"`.
+browser families, measured versions and source revision. The shared store
+manifest omits the development public key because Edge rejects it. The ZIP
+retains that key in build metadata to check the pinned Chrome ID. Each browser
+loads the exact extracted ZIP, so its unpacked ID must match the extraction
+path. These runs record `permission_prompt: "synthetic"`. Store installations
+use the IDs assigned by the stores.
 
 ## Installed acceptance
 

@@ -88,7 +88,6 @@ def _chrome_zip(
     target: str = "chrome138",
 ) -> tuple[str, bytes]:
     manifest = {
-        "key": MANIFEST_KEY,
         "manifest_version": 3,
         "version": "2.0.0",
         "minimum_chrome_version": "138",
@@ -110,6 +109,7 @@ def _chrome_zip(
         "schema": producer.EXTENSION_BUILD_SCHEMA,
         "extension_version": "2.0.0",
         "extension_id": producer.EXPECTED_EXTENSION_ID,
+        "development_key": MANIFEST_KEY,
         "determinism_verified": True,
         "outputs": {
             name: f"sha256:{hashlib.sha256(data).hexdigest()}"
@@ -605,6 +605,15 @@ def test_actions_artifact_rejects_server_digest_zip_metadata_and_inner_tampering
     with zipfile.ZipFile(io.BytesIO(chrome_zip)) as source:
         entries = {entry: source.read(entry) for entry in source.namelist()}
 
+    metadata = json.loads(entries["build-meta.json"])
+    metadata["development_key"] = base64.b64encode(b"another key").decode("ascii")
+    changed = _zip_bytes(entries | {"build-meta.json": json.dumps(metadata).encode()})
+    changed_archive, digest = _actions_artifact(chrome_zip=changed)
+    with pytest.raises(producer.ContractError, match="wrong extension identity"):
+        producer.qualify_downloaded_artifact(
+            changed_archive, expected_server_digest=digest, release_tag="v2.0.0"
+        )
+
     wrong_manifest = json.loads(entries["manifest.json"])
     wrong_manifest["key"] = base64.b64encode(b"different extension key").decode(
         "ascii"
@@ -623,7 +632,7 @@ def test_actions_artifact_rejects_server_digest_zip_metadata_and_inner_tampering
     wrong_identity_archive, wrong_identity_server_digest = _actions_artifact(
         chrome_zip=wrong_identity_zip
     )
-    with pytest.raises(producer.ContractError, match="wrong extension identity"):
+    with pytest.raises(producer.ContractError, match="Store manifest must omit key"):
         producer.qualify_downloaded_artifact(
             wrong_identity_archive,
             expected_server_digest=wrong_identity_server_digest,
