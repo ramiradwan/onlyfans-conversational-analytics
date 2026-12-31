@@ -98,6 +98,25 @@ for (const [name, Outbox] of variants) {
     assert.equal((await other.outbox.historyJobs())[0].cursor, null);
   });
 
+  test(`${name}: an unknown label keeps the stored one through newer activity, and a known label replaces it`, async () => {
+    const h = await fixture();
+    const committed = async () => {
+      const upserts = (await h.outbox.entries()).filter((entry) => entry.change.type === 'chat.upsert');
+      return [h.storage.stores.get(INGESTION_STORES.chats).get('chat-1'), upserts.at(-1).change.chat]
+        .map(({ display_name, updated_at }) => [display_name, updated_at]);
+    };
+    for (const [incoming, kept, updated_at] of [
+      [null, 'Legacy label', '2026-07-20T08:00:00.000Z'],
+      ['Newer label', 'Newer label', '2026-07-21T08:00:00.000Z'],
+      [null, 'Newer label', '2026-07-22T08:00:00.000Z'],
+    ]) {
+      await h.commit([chat({ display_name: incoming, updated_at })], { nextCursor: updated_at });
+      assert.deepEqual(await committed(), [[kept, updated_at], [kept, updated_at]]);
+    }
+    await assert.rejects(h.commit([chat({ platform_user_id: 'another-fan', display_name: null,
+      updated_at: '2026-07-23T08:00:00.000Z' })]), { code: 'identity_conflict' });
+  });
+
   test(`${name}: failed inventory transaction leaves old label, evidence and cursor intact`, async () => {
     const h = await fixture();
     const before = await h.outbox.entries();
