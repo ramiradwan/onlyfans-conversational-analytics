@@ -698,16 +698,27 @@ def test_channel_refuses_a_handshake_that_is_not_its_own(
     assert [responder.closed() for responder in responders] == [True]
 
 
-def test_channel_refuses_a_handshake_sent_before_the_brain_key(application):
+def test_channel_refuses_a_handshake_sent_before_the_brain_key(
+    application, monkeypatch
+):
     app, service = application
-    with client_for(app) as client:
-        with client.websocket_connect(
-            "/ws/agent/pairing", headers=socket_headers()
-        ) as websocket:
-            websocket.send_bytes(AGENT_NOISE.public_key().public_bytes_raw())
-            websocket.send_bytes(b"h" * 48)
-            assert refusal(websocket.receive_bytes) == "pairing_state_refused"
-    assert not service.offered.is_set()
+    # The early frame alone may end the step, so its timeout is out of reach.
+    monkeypatch.setattr(routes, "STEP_TIMEOUT_SECONDS", 3600)
+    service.claim_release = threading.Event()
+    try:
+        with client_for(app) as client:
+            with client.websocket_connect(
+                "/ws/agent/pairing", headers=socket_headers()
+            ) as websocket:
+                websocket.send_bytes(AGENT_NOISE.public_key().public_bytes_raw())
+                assert service.claim_entered.wait(TEST_WAIT_SECONDS)
+                websocket.send_bytes(b"h" * 48)
+                assert refusal(websocket.receive_bytes) == "pairing_state_refused"
+                service.claim_release.set()
+                assert service.aborted.wait(TEST_WAIT_SECONDS)
+        assert not service.offered.is_set()
+    finally:
+        service.claim_release.set()
 
 
 @pytest.mark.parametrize(
