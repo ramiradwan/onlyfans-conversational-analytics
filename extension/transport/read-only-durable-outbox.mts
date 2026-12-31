@@ -436,6 +436,35 @@ function retryDeadline(job: HistoryJob) {
   return Math.max(wait, Date.parse(job.next_attempt_at ?? '') || 0);
 }
 
+// A refused version outlives the job that recorded it.
+async function keepRefusedVersion(tx: IngestionTransaction, job: HistoryJob) {
+  if (job.kind !== 'conversation' || !job.refused_version) return;
+  const chat_id = job.conversation_id;
+  const gap = await tx.get(INGESTION_STORES.recoveryGaps, chat_id);
+  await tx.put(INGESTION_STORES.recoveryGaps, {
+    chat_id, missing_count: gap?.missing_count ?? 0, refused_version: job.refused_version,
+  });
+}
+
+// The next reading spawns its own conversation jobs, so none are left behind
+// when an inventory closes before its end.
+async function dropConversationJobs(tx: IngestionTransaction, generationId: string) {
+  const prefix = `${generationId}:conversation:`;
+  let afterKey = prefix;
+  while (true) {
+    const page: { key: string; value: HistoryJob }[] = await tx.getPage(
+      INGESTION_STORES.historyJobs, { afterKey, limit: 100 },
+    );
+    for (const { key, value } of page) {
+      if (!key.startsWith(prefix)) return;
+      await keepRefusedVersion(tx, value);
+      await tx.delete(INGESTION_STORES.historyJobs, key);
+    }
+    if (page.length < 100) return;
+    afterKey = last(page).key;
+  }
+}
+
 async function resetHistory(tx: IngestionTransaction, meta: IngestionMeta) {
   const state = await acquisitionControl(tx, meta);
   let afterKey: string | null = null;
@@ -447,13 +476,7 @@ async function resetHistory(tx: IngestionTransaction, meta: IngestionMeta) {
     for (const { value } of page) {
       if (value.account_epoch !== meta.account_epoch) continue;
       deadline = Math.max(deadline, retryDeadline(value));
-      if (value.kind === 'conversation' && value.refused_version) {
-        const chat_id = value.conversation_id;
-        const gap = await tx.get(INGESTION_STORES.recoveryGaps, chat_id);
-        await tx.put(INGESTION_STORES.recoveryGaps, {
-          chat_id, missing_count: gap?.missing_count ?? 0, refused_version: value.refused_version,
-        });
-      }
+      await keepRefusedVersion(tx, value);
     }
     if (page.length < 100) break;
     afterKey = last(page).key;
@@ -1074,6 +1097,9 @@ export class DurableIngestOutbox {
             updated_at: new Date().toISOString(),
           });
           await tx.put(INGESTION_STORES.historyJobs, nextJob);
+          if (nextJob.kind === 'inventory' && nextJob.phase === 'closed' && nextJob.boundary !== 'inventory_end') {
+            await dropConversationJobs(tx, nextJob.generation_id);
+          }
           if (nextJob.kind === 'inventory' && nextJob.phase === 'closed' && nextJob.boundary === 'inventory_end') {
             const control = await tx.get(INGESTION_STORES.historyJobs, 'catchup:control');
             if (control?.kind === 'catchup_control' && control.recovering) {

@@ -1266,9 +1266,10 @@ test('429 retry timing is durable, bounded, body-free, and stops at retry_limit'
   assert.equal(inventory.retry_count, 2);
   assert.equal(inventory.phase, 'closed');
   // The generation never froze its inventory, so it closes as blocked coverage
-  // and carries a bounded rediscovery delay. Waking inside that delay performs
-  // no signer read at all, including the identity read a new generation needs.
-  assert.equal(Date.parse(inventory.next_attempt_at) - clock, 2_000);
+  // and keeps the wait the last answer asked for, which is longer than the
+  // rediscovery delay. Waking inside that wait performs no signer read at all,
+  // including the identity read a new generation needs.
+  assert.equal(Date.parse(inventory.next_attempt_at) - clock, 3_600_000);
   assert.equal(coordinator.historyErrorCode(), 'history_unavailable');
   await coordinator.wake();
   assert.equal(pageReads, 2);
@@ -1346,6 +1347,174 @@ test('an inventory that never freezes closes as blocked coverage and rediscovers
   await assert.rejects(coordinator.wake(), (error) => error.code === 'identity_conflict');
   jobs = await inventoryJobs();
   assert.equal(jobs.length, 2, 'rediscovery resumes once the bounded delay elapses');
+});
+
+test('a list that fails on a later page closes before any chat is read and starts again after the delay', async () => {
+  const durable = outbox();
+  const state = await durable.initialize();
+  let clock = Date.parse('2026-07-19T09:00:00Z');
+  let pageFails = true;
+  const calls = [];
+  const entries = [1, 2, 3].map((number) => ({
+    id: `chat-${number}`, platform_user_id: `fan-${number}`, display_name: `Fan ${number}`,
+    updated_at: '2026-07-19T08:00:00Z',
+  }));
+  const signer = {
+    async read(request) {
+      const ok = (data) => ({ operation: request.operation, success: true, data });
+      if (request.operation === 'identity') return ok({ id: 'creator-platform-1' });
+      if (request.operation === 'message-page') {
+        const chatId = request.parameters.conversationId;
+        calls.push(chatId);
+        return ok({ items: [{ id: `message-${chatId}`, chat_id: chatId, direction: 'inbound', text: 'Hello',
+          sender_platform_user_id: chatId.replace('chat', 'fan'), sent_at: '2026-07-19T08:00:00Z' }],
+        continuation: null, boundary: 'history_start' });
+      }
+      const { cursor } = request.parameters.query;
+      calls.push(cursor ?? 'first');
+      if (cursor === null) return ok({ items: entries.slice(0, 2), continuation: 'second', boundary: null });
+      return pageFails ? { operation: 'conversations', success: false, data: null,
+        response: { status: 503, failure_code: 'upstream_unavailable' } }
+        : ok({ items: entries.slice(2), continuation: null, boundary: 'inventory_end' });
+    },
+  };
+  const coordinator = new HistoryAcquisitionCoordinator({
+    outbox: durable, signer, idFactory: id, now: () => new Date(clock).toISOString(), clock: () => clock,
+    delay: async () => {},
+    configuration: () => authorizedConfiguration(true, { retry_limit: 3 }),
+    session: () => ({ creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch: state.account_epoch }),
+  });
+  const inventories = async () => (await durable.historyJobs()).filter((job) => job.kind === 'inventory');
+  const evidence = async (generation) => (await durable.entries())
+    .map((entry) => entry.change.evidence)
+    .filter((item) => item?.generation_id === generation);
+
+  for (let attempt = 1; attempt < 4; attempt += 1) {
+    await assert.rejects(coordinator.wake(), { code: 'upstream_unavailable' });
+    clock += 60_000;
+  }
+  await coordinator.wake();
+  const [failed] = await inventories();
+  assert.deepEqual(calls, ['first', 'second', 'second', 'second', 'second'], 'no chat is read');
+  assert.equal(failed.phase, 'closed');
+  assert.equal(failed.boundary, null);
+  assert.equal(failed.last_error_code, 'upstream_unavailable');
+  assert.deepEqual((await evidence(failed.generation_id)).map((item) => item.type),
+    ['generation.started', 'inventory.member', 'inventory.member', 'generation.closed']);
+  assert.equal((await durable.historyJobs()).some((job) => job.kind === 'conversation'), false,
+    'the closed reading leaves no conversation job behind');
+
+  assert.equal(Date.parse(failed.next_attempt_at) - clock, 8_000);
+  clock += 7_999;
+  await coordinator.wake();
+  assert.equal((await inventories()).length, 1);
+  pageFails = false;
+  clock += 1;
+  for (let wake = 0; wake < 3; wake += 1) {
+    await coordinator.wake();
+    clock += 60_000;
+  }
+  const next = (await inventories()).find((job) => job.generation_id !== failed.generation_id);
+  assert.equal(next.phase, 'closed');
+  assert.equal(next.boundary, 'inventory_end');
+  assert.deepEqual(calls.slice(5, 7), ['first', 'second']);
+  assert.deepEqual(calls.slice(7).sort(), ['chat-1', 'chat-2', 'chat-3']);
+  const sent = (await evidence(next.generation_id)).map((item) => item.type);
+  assert.deepEqual(sent.slice(0, 5),
+    ['generation.started', 'inventory.member', 'inventory.member', 'inventory.member', 'inventory.ended']);
+  assert.equal(sent.at(-1), 'generation.closed');
+  assert.equal(coordinator.historyErrorCode(), null);
+  coordinator.stop();
+});
+
+test('lists that fail in a row double the wait up to its maximum, across a restart, until one ends', async () => {
+  const storage = new InMemoryIngestionStorage();
+  let clock = Date.parse('2026-07-19T09:00:00Z');
+  let consent = 'consent-1';
+  let fails = true;
+  let reads = 0;
+  const signer = { async read({ operation }) {
+    reads += 1;
+    if (operation === 'identity') return { operation, success: true, data: { id: 'creator-platform-1' } };
+    return fails ? { operation, success: false, data: null, response: { status: 503, failure_code: 'upstream_unavailable' } }
+      : { operation, success: true, data: { items: [], continuation: null, boundary: 'inventory_end' } };
+  } };
+  const start = async () => {
+    const durable = outbox(storage);
+    const { account_epoch } = await durable.initialize();
+    const coordinator = new HistoryAcquisitionCoordinator({
+      outbox: durable, signer, idFactory: id, now: () => new Date(clock).toISOString(), clock: () => clock,
+      delay: async () => {},
+      configuration: () => authorizedConfiguration(true, { retry_limit: 0, consent_revision: consent }),
+      session: () => ({ creator_account_id: ACCOUNT, applied_config_revision: 'config-1', account_epoch }),
+    });
+    return { durable, coordinator };
+  };
+  let running = await start();
+  const lists = async () => (await running.durable.historyJobs()).filter((job) => job.kind === 'inventory');
+  // One wake reads the identity and one refused page, then closes the list.
+  const failingList = async () => {
+    const known = new Set((await lists()).map((job) => job.job_id));
+    const before = reads;
+    await running.coordinator.wake();
+    const [list, ...others] = (await lists()).filter((job) => !known.has(job.job_id));
+    assert.deepEqual([list.phase, others.length, reads], ['closed', 0, before + 2]);
+    const wait = Date.parse(list.next_attempt_at) - clock;
+    clock += wait - 1;
+    await running.coordinator.wake();
+    assert.equal(reads, before + 2, 'nothing is read inside the wait');
+    clock += 1;
+    return wait / 1_000;
+  };
+
+  const waits = [];
+  while (waits.length < 6) waits.push(await failingList());
+  running.coordinator.stop();
+  running = await start();
+  while (waits.length < 14) waits.push(await failingList());
+  assert.deepEqual(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1_024, 2_048, 3_600, 3_600]);
+
+  fails = false;
+  await running.coordinator.wake();
+  assert.equal((await lists()).filter((job) => job.boundary === 'inventory_end').length, 1);
+  assert.equal(running.coordinator.historyErrorCode(), null);
+  clock += 86_400_000;
+  const settled = reads;
+  await running.coordinator.wake();
+  assert.equal(reads, settled, 'a list that ended is not read again');
+
+  // Another consent reads a new list, which starts a new row.
+  fails = true;
+  consent = 'consent-2';
+  assert.deepEqual([await failingList(), await failingList()], [1, 2]);
+  running.coordinator.stop();
+});
+
+test('closing a reading before its end removes only its own chat jobs and keeps a refused version', async () => {
+  const storage = new InMemoryIngestionStorage();
+  const durable = outbox(storage);
+  const { account_epoch } = await durable.initialize();
+  const save = (generation, kind, extra) => durable.saveHistoryJob({
+    job_id: kind === 'inventory' ? `${generation}:inventory` : `${generation}:conversation:${extra.conversation_id}`,
+    generation_id: generation, kind, phase: 'queued', account_epoch, lease_token: 'lease', cursor: null,
+    boundary: null, committed_pages: 0, ...extra,
+  });
+  const [failed, other] = [id(), id()];
+  await save(failed, 'inventory', { phase: 'failed' });
+  for (let number = 0; number < 150; number += 1) {
+    await save(failed, 'conversation', { conversation_id: `chat-${number}`,
+      ...(number === 120 ? { phase: 'failed', refused_version: '1' } : {}) });
+  }
+  await save(other, 'conversation', { conversation_id: 'chat-0' });
+
+  await durable.commitPage({ jobId: `${failed}:inventory`, expectedAccountEpoch: account_epoch,
+    expectedLeaseToken: 'lease', evidence: [{ type: 'generation.closed', generation_id: failed }],
+    boundary: null, jobPatch: { phase: 'closed' } });
+
+  assert.deepEqual((await durable.historyJobs()).map((job) => job.job_id).sort(),
+    [`${failed}:inventory`, `${other}:conversation:chat-0`].sort());
+  assert.deepEqual([...storage.stores.get(INGESTION_STORES.recoveryGaps).values()],
+    [{ chat_id: 'chat-120', missing_count: 0, refused_version: '1' }]);
 });
 
 test('recent_window_days prioritizes recent conversations and a named arrival joins the same generation', async () => {
