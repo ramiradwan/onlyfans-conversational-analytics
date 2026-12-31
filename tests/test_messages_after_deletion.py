@@ -88,17 +88,14 @@ def test_delivery_after_deletion(history, kind, via_snapshot, with_chat):
 
 
 EARLIER, LATER = ({"createdAt": at} for at in (BEFORE, AFTER))
-# The last message in a chat's list entry, by how the extension reads the list.
-LAST_MESSAGES = {
-    "signer": {"1": None, "4": EARLIER, "5": LATER},
-    "passive": {"1": None, "2": "not an object", "3": {"createdAt": "not a time"}, "4": EARLIER, "5": LATER},
-}
+# The last message in a chat's list entry.
+LAST_MESSAGES = {"1": None, "2": "not an object", "3": {"createdAt": "not a time"}, "4": EARLIER, "5": LATER}
 
 
-@pytest.fixture(scope="module", params=LAST_MESSAGES)
+@pytest.fixture(scope="module", params=["signer", "passive"])
 def extension(request):
     """The extension's own updates for chats that are new to it (1x) and that it has delivered before (2x)."""
-    listed = {group + number: last for group in "12" for number, last in LAST_MESSAGES[request.param].items()}
+    listed = {group + number: last for group in "12" for number, last in LAST_MESSAGES.items()}
     chats = [dict(frames.chat(cid), platform_user_id=cid, display_name=f"Synthetic {cid}") for cid in listed]
     entries = [{"withUser": {"id": cid, "name": f"Synthetic {cid}"},
                 "lastMessage": {"id": cid, **last} if isinstance(last, dict) else last} for cid, last in listed.items()]

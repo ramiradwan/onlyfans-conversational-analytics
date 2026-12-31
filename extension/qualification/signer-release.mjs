@@ -8,15 +8,15 @@ import { gunzipSync } from 'fflate';
 // different archive bytes, even when the package keeps the same version string.
 export const SIGNER_RELEASE = Object.freeze({
   package: 'local-authenticated-read-connector',
-  version: '0.6.0-rc.6',
+  version: '0.6.0-rc.7',
   repository: 'ramiradwan/local-of-signer',
-  tag: 'v0.6.0-rc.6',
-  release_id: 490107734,
-  asset_id: 911092903,
-  archive: 'local-authenticated-read-connector-0.6.0-rc.6.tgz',
-  sha256: '8674c145e7af33422409a66b09faf7a7a773e8df3e69da5daa2025aa1b2774c8',
-  source_revision: 'b6117810635bd2d99f7c886c8059e10ffe7a6a6f',
-  source_tree: '5631e7956d73b970c1574caf932d4640a760d200',
+  tag: 'v0.6.0-rc.7',
+  release_id: 505863151,
+  asset_id: 980368178,
+  archive: 'local-authenticated-read-connector-0.6.0-rc.7.tgz',
+  sha256: '71316e1ac0d7e411b61981a0fd9ca98896e6c939835c7ea8ef0faaef3013c9b5',
+  source_revision: 'f265e9e31a78003e05e1ce9de207f3e5bc46dd17',
+  source_tree: '060d68818cd91cf9206927174068a7a62072d272',
 });
 
 export function auditSignerArchive(bytes) {

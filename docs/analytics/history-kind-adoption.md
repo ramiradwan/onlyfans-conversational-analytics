@@ -2,7 +2,7 @@
 
 <!-- CODE-VERIFY: extension/qualification/signer-release.mjs SIGNER_RELEASE, extension/transport/read-only-history-coordinator.mts -->
 
-The product pins connector `0.6.0-rc.6`. The Agent uses observe-only capture and
+The product pins connector `0.6.0-rc.7`. The Agent uses observe-only capture and
 one independently verified parameter source per worker. Its publication
 authority is separate from account proof and the versioned history-kind mapping.
 

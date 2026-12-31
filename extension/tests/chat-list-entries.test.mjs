@@ -26,13 +26,22 @@ const withLast = (id, day, lastMessage) => ({ ...entry(id, day), lastMessage });
 
 const UNKNOWN_NAMES = [
   ['no name', (id, day) => named(id, day, null)],
+  ['a name that is not text', (id, day) => named(id, day, 42)],
+  ['a name with an unpaired surrogate', (id, day) => named(id, day, 'Synthetic \ud83d')],
 ];
 const UNKNOWN_LAST_MESSAGES = [
   ['no last message', (id, day) => withLast(id, day, null)],
+  ['a last message that is not an object', (id, day) => withLast(id, day, 'synthetic')],
+  ['a last message without a readable ID or time', (id, day) => withLast(id, day, { id: {}, createdAt: 'not-a-time' })],
 ];
 const UNKNOWN_FIELDS = [
   ...UNKNOWN_NAMES,
   ...UNKNOWN_LAST_MESSAGES,
+  ['a last message without a readable ID', (id, day) => withLast(id, day, { ...entry(id, day).lastMessage, id: {} })],
+  ['a last message without a readable time', (id, day) => withLast(id, day, { ...entry(id, day).lastMessage, createdAt: 'not-a-time' })],
+  ['a last message before the year 1', (id, day) => withLast(id, day, { ...entry(id, day).lastMessage, createdAt: '0000-12-31T00:00:00Z' })],
+  ['a last message after the year 9999', (id, day) => withLast(id, day, { ...entry(id, day).lastMessage, createdAt: 253_402_300_800 })],
+  ['an update time that is not a time', (id, day) => ({ ...entry(id, day), updatedAt: 'not-a-time' })],
 ];
 
 /** A synthetic site serving the day's list page by page and every chat's messages. */
