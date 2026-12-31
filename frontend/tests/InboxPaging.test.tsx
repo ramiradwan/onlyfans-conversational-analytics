@@ -1199,6 +1199,17 @@ it('keeps search results through a drop and an update, until the view empties', 
   } finally { vi.useRealTimers(); cleanup(); stop(); store.reset(); vi.unstubAllGlobals(); }
 });
 
+it('leaves the focus ring of the search field to the box around it', () => {
+  paging();
+  const input = screen.getByRole('textbox', { name: 'Search conversations' });
+  act(() => input.focus());
+  const field = input.closest('.MuiInputBase-root')!;
+  expect(field.classList.contains('Mui-focused')).toBe(true);
+  // jsdom doesn't apply the outline shorthand to outline-style, so either may say none.
+  const { outline, outlineStyle } = getComputedStyle(field);
+  expect([outline, outlineStyle]).toContain('none');
+});
+
 it('shows an empty later page as loading, with the search field, while the list moves to an earlier page', () => {
   const { change, ui, view } = paging();
   view.rerender(ui({ ...liveWindow, start: 'b1', previous: 'a1' }, 0));

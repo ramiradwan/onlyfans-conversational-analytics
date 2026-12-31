@@ -338,7 +338,7 @@ Apache License
 
 ## Inter font
 
-The app interface bundles the Inter variable font as WOFF2 files from `@fontsource-variable/inter` 5.3.0, licensed under the SIL Open Font License 1.1.
+The app interface bundles the Inter variable font as WOFF2 files from `@fontsource-variable/inter` 5.3.2, licensed under the SIL Open Font License 1.1.
 
 ```text
 Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter) Inter-Italic[opsz,wght].ttf: Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
@@ -464,7 +464,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Space Grotesk (@fontsource-variable/space-grotesk 5.3.0)
+## Space Grotesk (@fontsource-variable/space-grotesk 5.3.1)
 
 Bundled for numeric display roles.
 
