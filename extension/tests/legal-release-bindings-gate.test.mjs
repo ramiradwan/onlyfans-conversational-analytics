@@ -140,7 +140,9 @@ test('one audited Chrome and Edge ZIP and review report reproduce across directo
     const metadata = JSON.parse(Buffer.from(files['build-meta.json']));
     assert.ok(!Object.hasOwn(manifest, 'key'));
     assert.deepEqual({ ...manifest, key: metadata.development_key }, source);
-    assert.deepEqual(JSON.parse(await readFile(path.join(directory, 'negative', 'manifest.json'), 'utf8')), source);
+    for (const [name, bytes] of Object.entries(files)) {
+      assert.ok((await readFile(path.join(directory, 'negative', name))).equals(bytes), name);
+    }
     const extractedDir = path.join(directory, 'unpacked');
     const unpackedId = unpackedExtensionId(extractedDir);
     assert.notEqual(unpackedId, report.extension_id);

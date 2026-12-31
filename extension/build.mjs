@@ -691,12 +691,21 @@ async function auditArtifactView(view, {
 }) {
   const manifest = await jsonFromView(view, 'manifest.json');
   const metadata = await jsonFromView(view, BUILD_METADATA_FILE);
-  if (storeArchive) {
+  if (requireLegalBindings) {
+    assert.notEqual(
+      metadata.legal_bindings,
+      null,
+      `${LEGAL_RELEASE_BINDINGS_RULE} The artifact records none.`,
+    );
+  }
+  if (storeArchive || Object.hasOwn(metadata, 'development_key')) {
     assert.ok(!Object.hasOwn(manifest, 'key'), 'store manifest must omit key');
     assert.equal(metadata.development_key, SOURCE_MANIFEST.key, 'development key differs');
     assert.deepEqual({ ...manifest, key: metadata.development_key }, SOURCE_MANIFEST);
+    auditManifest(SOURCE_MANIFEST);
+  } else {
+    auditManifest(manifest);
   }
-  auditManifest(storeArchive ? SOURCE_MANIFEST : manifest);
 
   assert.equal(metadata.schema, BUILD_METADATA_SCHEMA);
   auditSignerMetadata(metadata);
@@ -772,13 +781,6 @@ async function auditArtifactView(view, {
       metadata.legal_bindings.legal_bindings_digest,
       /^[0-9a-f]{64}$/,
       'the recorded Legal bindings digest must be bare lowercase hexadecimal',
-    );
-  }
-  if (requireLegalBindings) {
-    assert.notEqual(
-      metadata.legal_bindings,
-      null,
-      `${LEGAL_RELEASE_BINDINGS_RULE} The artifact records none.`,
     );
   }
   if (expectedLegalBindings !== null) {
@@ -926,7 +928,7 @@ export async function auditChromeArchive(
   return { metadata, digest: sha256(bytes) };
 }
 
-async function writeArtifact(compiled, signingRule, extensionConfig, legalBindings) {
+async function writeArtifact(compiled, signingRule, extensionConfig, legalBindings, storePackage) {
   const sourceManifest = await readJson(path.join(ROOT, 'manifest.json'));
   auditManifest(sourceManifest);
   // An output option must never turn a build into deletion of an arbitrary tree.
@@ -976,7 +978,9 @@ async function writeArtifact(compiled, signingRule, extensionConfig, legalBindin
     stableJson(extensionConfig),
     'utf8',
   );
-  await writeFile(path.join(DIST, 'manifest.json'), stableJson(sourceManifest), 'utf8');
+  // Edge rejects a development key in the store manifest. Keep the unpacked build and ZIP identical.
+  const { key, ...storeManifest } = sourceManifest;
+  await writeFile(path.join(DIST, 'manifest.json'), stableJson(storePackage ? storeManifest : sourceManifest), 'utf8');
   for (const filename of ICON_FILES) {
     await copyFile(path.join(ROOT, filename), path.join(DIST, filename));
     const details = await stat(path.join(DIST, filename));
@@ -1019,7 +1023,8 @@ async function writeArtifact(compiled, signingRule, extensionConfig, legalBindin
   const metadata = {
     schema: BUILD_METADATA_SCHEMA,
     extension_version: sourceManifest.version,
-    extension_id: deriveExtensionId(sourceManifest.key),
+    extension_id: deriveExtensionId(key),
+    ...(storePackage ? { development_key: key } : {}),
     signer: `${SIGNER_PACKAGE}@${SIGNER_VERSION}`,
     signer_tarball: sha256(await readFile(SIGNER_TARBALL)),
     signer_release: SIGNER_RELEASE,
@@ -1051,15 +1056,6 @@ async function writeChromeArchive(metadata) {
   for (const name of names) {
     archive[name] = [await readFile(path.join(DIST, name)), { mtime: ZIP_TIMESTAMP }];
   }
-  // Stores assign their own IDs. Edge rejects a development key in the manifest.
-  const { key, ...manifest } = JSON.parse(TEXT_DECODER.decode(archive['manifest.json'][0]));
-  const storeManifest = Buffer.from(stableJson(manifest));
-  archive['manifest.json'][0] = storeManifest;
-  archive[BUILD_METADATA_FILE][0] = Buffer.from(stableJson({
-    ...metadata,
-    development_key: key,
-    outputs: { ...metadata.outputs, 'manifest.json': sha256(storeManifest) },
-  }));
   await writeFile(filename, zipSync(archive, { level: 9 }));
   return filename;
 }
@@ -1092,12 +1088,12 @@ async function buildArtifact(
   signingRule,
   extensionConfig,
   legalBindings,
-  { requirePrivacyPolicy, expectedSupportChannels },
+  { storePackage, expectedSupportChannels },
 ) {
   const compiled = await compileBrowserBundles(signingRule, legalBindings);
-  const metadata = await writeArtifact(compiled, signingRule, extensionConfig, legalBindings);
+  const metadata = await writeArtifact(compiled, signingRule, extensionConfig, legalBindings, storePackage);
   await auditDirectory(signingRule, {
-    requirePrivacyPolicy,
+    requirePrivacyPolicy: storePackage,
     expectedLegalBindings: legalBindings,
     expectedSupportChannels,
   });
@@ -1181,7 +1177,7 @@ async function main() {
     supportChannels: expectedSupportChannels,
   });
   const { metadata, compiled } = await buildArtifact(signingRule, extensionConfig, legalBindings, {
-    requirePrivacyPolicy: packageRequested,
+    storePackage: packageRequested,
     expectedSupportChannels,
   });
   if (packageRequested) {
