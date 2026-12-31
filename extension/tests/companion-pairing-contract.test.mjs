@@ -55,7 +55,7 @@ const offerCheck = (c) =>
   verifyOffer(vector.request, frameOf(c), {
     trust,
     detectedAccountId: vector.detected_account_id,
-    highWater: c.high_water ?? {},
+    generationFloor: async (installationId) => c.high_water?.[installationId] ?? 0,
     now: vector.now,
   });
 const refusal = (code, detail = null) => (error) =>

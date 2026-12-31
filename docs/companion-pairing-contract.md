@@ -144,10 +144,16 @@ Agent uses one IndexedDB transaction for each state change. Brain uses one `auth
 
 Agent keeps:
 
-- at most one pending pairing: its request, the wrapped candidate Noise key, the deadline, and, once the offer verifies, `pairing_id`, `generation`, the verified identities, the Brain Noise public key, `pairing_digest`, and `grant_digest`;
+- at most one pending pairing: its request, the wrapped candidate Noise key, the deadline, and, once the offer verifies, `pairing_id`, `generation`, the sealed identity, the SHA-256 of `installation_id`, the Brain Noise public key, `pairing_digest`, `grant_digest`, and the comparison code;
 - at most one pin: the same fields, `agent_installation_id`, and the wrapped Noise key;
 - an epoch that forgetting the companion advances, which fences every pending commit;
-- the highest admitted generation per `installation_id`, which survives forgetting a pin.
+- the highest admitted generation per SHA-256 of `installation_id`, which survives forgetting a pin.
+
+The identity is one record: organization, installation, installation key, and creator account. Agent seals it with AES-256-GCM under the wrapping key of its Noise key, with a new random 96-bit IV for each record and `ofca-companion-pairing-identity/v1`, a zero byte, and `pairing_id` as additional data. The pin takes over the sealed bytes of the pending pairing. The stored state has no other copy of these values, except the SHA-256 of `installation_id`.
+
+Sealing keeps the values out of a stored record that is read on its own. It doesn't protect against a copied browser profile or disk, which also holds the wrapping key, against code that runs in the extension, or against other programs of the same user.
+
+Agent seals a pairing that an earlier version saved in clear when it opens the store, and drops an unfinished one. The browser can keep the earlier bytes in its database files until it cleans them up.
 
 Agent refuses to start a pairing while it holds a pin. Pairing again requires forgetting the companion first.
 

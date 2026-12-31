@@ -262,7 +262,8 @@ test('delayed replacement transaction cannot forget a pin after the task deadlin
   const indexedDB = new FakeIndexedDb(), store = await openPairingStore({ indexedDB, name: 'desktop-replacement-expiry' });
   t.after(() => store.close());
   const root = indexedDB.databaseStates.get('desktop-replacement-expiry').stores.get('state').records.get('root');
-  root.pin = { pairingId: 'saved-pin', identity: { installation_id: 'saved-installation' } };
+  root.pin = { pairingId: 'saved-pin' };
+  const saved = await store.savedPairing();
   const h = harness(t); h.value.task.purpose = 'browser.pairing-confirmation';
   h.value.creator_account_id = h.next.creator_account_id = 'creator-test'; h.next.state = 'ready';
   h.companion.savedPairing = () => store.savedPairing();
@@ -278,7 +279,7 @@ test('delayed replacement transaction cannot forget a pin after the task deadlin
   h.advance(31000);
   await assert.rejects(mutation);
   assert.equal((await store.status()).paired, true);
-  assert.equal((await store.status()).identity.installation_id, 'saved-installation');
+  assert.equal(await store.savedPairing(), saved);
 });
 
 test('an owner check rechecks the deadline after the asynchronous tab lookup', async t => {

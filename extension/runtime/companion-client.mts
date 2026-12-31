@@ -366,11 +366,10 @@ export function createCompanionClient({
     const controller = new AbortController();
     const opening = (async () => {
       const pairingStore = await store();
-      const saved = await pairingStore.status();
+      const accountId = await pairingStore.savedAccount();
       if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) return;
-      pairingKnown(saved.paired);
-      const accountId = saved.identity?.creator_account_id;
-      if (!saved.paired || typeof accountId !== 'string' || !accountId) return;
+      pairingKnown(accountId !== null);
+      if (accountId === null) return;
       const markUnreachable = await recovery.reserve();
       const current = () => { if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) throw failure(); };
       current();
