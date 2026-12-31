@@ -87,28 +87,30 @@ export function mergeChat(existing: ChatMaterial | null | undefined, incoming: C
   if (!['placeholder', 'full'].includes(existingKind) || !['placeholder', 'full'].includes(incomingKind)) {
     throw new InvariantViolation('invalid_entity', 'Chat record_kind must be placeholder or full');
   }
+  if (existing.platform_user_id !== null && incoming.platform_user_id !== null
+    && existing.platform_user_id !== incoming.platform_user_id) {
+    throw new InvariantViolation(
+      'identity_conflict',
+      `Chat ${incomingId} has conflicting platform identity`,
+    );
+  }
   if (existingKind === 'full' && incomingKind === 'placeholder') {
     return { action: 'noop', value: clone(existing) };
   }
   if (existingKind === 'placeholder' && incomingKind === 'full') {
     return { action: 'replace', value: clone(incoming) };
   }
-  if (existingKind === 'placeholder' && incomingKind === 'placeholder') {
-    if (!normalizedMaterialEqual(existing, incoming)) {
-      throw new InvariantViolation(
-        'material_conflict',
-        `Placeholder chat ${incomingId} has conflicting material`,
-      );
-    }
-    return { action: 'noop', value: clone(existing) };
+  if (existing.record_kind === 'placeholder') {
+    // A placeholder only fills in what is still unknown.
+    const value = {
+      ...existing,
+      platform_user_id: existing.platform_user_id ?? incoming.platform_user_id,
+      display_name: existing.display_name ?? incoming.display_name,
+      updated_at: existing.updated_at ?? incoming.updated_at,
+    };
+    return { action: normalizedMaterialEqual(existing, value) ? 'noop' : 'replace', value: clone(value) };
   }
 
-  if (existing.platform_user_id !== incoming.platform_user_id) {
-    throw new InvariantViolation(
-      'identity_conflict',
-      `Chat ${incomingId} has conflicting platform identity`,
-    );
-  }
   const existingTime = Date.parse(existing.updated_at ?? '');
   const incomingTime = Date.parse(incoming.updated_at ?? '');
   if (!Number.isFinite(existingTime) || !Number.isFinite(incomingTime)) {

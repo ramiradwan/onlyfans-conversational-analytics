@@ -45,7 +45,8 @@ async function installed(list) {
     configuration: traversalConfiguration({ page_size: PAGE_SIZE, pages_per_wake: 50 }),
     evidence: async type => (await outbox.entries()).map(item => item.change.evidence).filter(item => item?.type === type),
     messages: () => [...storage.stores.get('messages').keys()].sort(),
-    name: id => storage.stores.get('chats').get(id).display_name };
+    name: id => storage.stores.get('chats').get(id).display_name,
+    sent: async id => (await outbox.entries()).map(item => item.change.chat).filter(chat => chat?.chat_id === id) };
   fixture.reply = request => {
     if (request.operation === 'identity') return fixture.response({ id: TRAVERSAL_CREATOR });
     const url = new URL(request.url);
@@ -153,6 +154,45 @@ for (const [fault, odd] of UNKNOWN_LAST_MESSAGES) {
     assert.deepEqual(await catchUp(await installed(list)), { ...DONE, read: IDS });
     assert.deepEqual(await hourlyCheck(await installed(list)), { ...DONE, read: IDS.slice(0, 3), confirmed: IDS.slice(0, 3) });
   });
+}
+
+const chat = (id, fields) => ({ chat_id: id, record_kind: 'placeholder', platform_user_id: id,
+  display_name: `Synthetic ${id}`, updated_at: null, ...fields });
+const unnamed = id => chat(id, { platform_user_id: null, display_name: null });
+const known = id => chat(id, { record_kind: 'full', updated_at: stamp(START - DAY) });
+const deliver = async (r, chats) => {
+  for (const value of chats) await r.outbox.enqueue({ type: 'chat.upsert', chat: value });
+  await r.outbox.acknowledge(r.outbox.identityState().last_source_seq);
+};
+const arrive = (r, id) => r.outbox.enqueueMessageWithParent({ type: 'message.upsert', message: {
+  message_id: `${id}99`, chat_id: id, sender_platform_user_id: id, text: 'Synthetic', sent_at: headAt(0), direction: 'inbound',
+} }, { type: 'chat.upsert', chat: unnamed(id) });
+
+for (const [fault, odd] of UNKNOWN_LAST_MESSAGES) {
+  for (const [run, read] of RUNS) {
+    test(`${run}: an entry with ${fault} gives a chat its name and never an activity time`, async () => {
+      const [fresh, started, stored] = IDS;
+      const r = await installed(IDS.map(id => [fresh, started, stored].includes(id) ? odd(id) : entry(id)));
+      await deliver(r, [unnamed(started), known(stored)]);
+      assert.equal((await read(r)).finished, true);
+      assert.deepEqual(await r.sent(fresh), [chat(fresh)]);
+      assert.deepEqual(await r.sent(started), [chat(started)], 'a chat known from a message gets its name');
+      assert.deepEqual(await r.sent(stored), [], 'a chat with a known time stays as it is');
+      assert.equal(r.name(stored), `Synthetic ${stored}`);
+
+      await deliver(r, []);
+      for (const id of [fresh, started, stored]) assert.equal((await arrive(r, id)).items.length, 1, 'only the message is sent');
+      Object.assign(r, { list: r.list.map(({ withUser: { id }, ...item }) => id === fresh ? named(id, 0, null)
+        : { ...item, withUser: { id, name: null } }) });
+      assert.equal((await catchUp(r)).finished, true);
+      assert.deepEqual(await r.sent(fresh), [chat(fresh, { record_kind: 'full', updated_at: headAt(0) })],
+        'a known time without a name keeps the stored name');
+      for (const id of [started, stored]) {
+        assert.deepEqual(await r.sent(id), []);
+        assert.equal(r.name(id), `Synthetic ${id}`);
+      }
+    });
+  }
 }
 
 for (const [fault, odd] of UNKNOWN_NAMES) {

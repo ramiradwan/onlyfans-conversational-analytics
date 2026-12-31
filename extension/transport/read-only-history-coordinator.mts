@@ -586,7 +586,7 @@ export class HistoryAcquisitionCoordinator {
       if (inspectChats && inventory.boundary === 'inventory_end') {
         const missing = await this.outbox.chatsOutsideHistoryGeneration(inventory.generation_id);
         this.#assertActive(signal, authorization, inventory);
-        const direct = missing.filter(chat => inventory.lookup_exhausted || chat.record_kind === 'full');
+        const direct = missing.filter(chat => inventory.lookup_exhausted || chat.platform_user_id !== null);
         lookup = direct.length !== missing.length;
         if (direct.length || (!lookup && (inventory.cursor !== null || inventory.lookup_exhausted || inventory.retry_count))) {
           await this.#claimAndCommit(inventory, {

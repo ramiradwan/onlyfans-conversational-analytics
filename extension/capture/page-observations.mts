@@ -88,7 +88,7 @@ export function createPageObservations(identity: PageIdentity) {
         : previewMessageObservation(raw, observedAt, previewId, routeChatId), ownership);
       if (identity.mode !== 'full') continue;
       if (resource === 'chats') {
-        const record = normalizeChatRecord(raw, observedAt);
+        const record = normalizeChatRecord(raw);
         if (record === null) continue;
         postObservation({
           event_type: 'chat.observed',

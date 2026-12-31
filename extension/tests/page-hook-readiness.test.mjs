@@ -402,7 +402,7 @@ test('a delayed stop from the previous bridge cannot retire the new page hook', 
 });
 
 test('a hook with obsolete controls or an obsolete response reader is retired', () => {
-  for (const version of ['3', '3:3', '3:3:2']) {
+  for (const version of ['3', '3:3', '3:3:2', '3:3:3']) {
     let stopped = 0;
     harness('full', false, false, { version, stop() { stopped++; }, configure() {} });
     assert.equal(stopped, 1);

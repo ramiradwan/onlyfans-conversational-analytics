@@ -12,8 +12,9 @@ export const PREVIEW_PROTOCOL_VERSION = 2;
 export const PAGE_CONTROL_MESSAGE_TYPE = 'ofca.capture.control';
 // Older bridges can answer a paused status with a delayed resume.
 export const PAGE_CONTROL_VERSION = 3;
-// Replace readers that kept profile labels across mode changes. Both wire formats stay the same.
-export const CAPTURE_CONTROLLER_VERSION = `${CAPTURE_PROTOCOL_VERSION}:${PAGE_CONTROL_VERSION}:3`;
+// Replace readers that kept profile labels across mode changes or sent the reading time as a chat's
+// activity time. Both wire formats keep their version.
+export const CAPTURE_CONTROLLER_VERSION = `${CAPTURE_PROTOCOL_VERSION}:${PAGE_CONTROL_VERSION}:4`;
 export const PAGE_CONTROL_STATUS_TYPE = 'ofca.capture.control.status';
 export const CAPTURE_STATE_QUERY_TYPE = 'ofca.capture.state.query';
 export const PROVISIONING_IDENTITY_MESSAGE_TYPE = 'ofca.provisioning.identity.update';
@@ -35,7 +36,7 @@ export interface ChatRecord {
   chat_id: string;
   platform_user_id: string;
   display_name: string | null;
-  updated_at: string;
+  updated_at: string | null;
 }
 
 export interface MessageRecord {
@@ -141,7 +142,7 @@ function isChatRecord(value: unknown): value is ChatRecord {
     && isIdentifier(value.chat_id)
     && isIdentifier(value.platform_user_id)
     && (value.display_name === null || fitsUtf8(value.display_name, CAPTURE_LIMITS.displayNameBytes))
-    && isTimestamp(value.updated_at);
+    && (value.updated_at === null || isTimestamp(value.updated_at));
 }
 
 function isMessageRecord(value: unknown): value is MessageRecord {

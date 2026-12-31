@@ -72,7 +72,7 @@ export const CHAT_DISPLAY_NAME_ALIASES = Object.freeze([
 ]);
 
 /** Reduce a platform chat record to the only fields allowed across the page boundary. */
-export function normalizeChatRecord(record: unknown, observedAt: string): ChatRecord | null {
+export function normalizeChatRecord(record: unknown): ChatRecord | null {
   if (!isRecord(record)) return null;
   const chatId = identifier(firstDefined(record, [
     ['chat_id'],
@@ -98,8 +98,8 @@ export function normalizeChatRecord(record: unknown, observedAt: string): ChatRe
     ['changedAt'],
     ['lastMessage', 'createdAt'],
     ['last_message', 'created_at'],
-  ])) ?? normalizedTimestamp(observedAt);
-  if (chatId === null || platformUserId === null || updatedAt === null) return null;
+  ]));
+  if (chatId === null || platformUserId === null) return null;
   return {
     chat_id: chatId,
     platform_user_id: platformUserId,

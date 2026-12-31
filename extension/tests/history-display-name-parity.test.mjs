@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { parseTypedResponse } from 'local-authenticated-read-connector/browser-signing';
 
+import { isCaptureObservation } from '../capture/envelopes.mts';
 import { normalizeChatRecord } from '../capture/normalization.mts';
 import { mapPlatformObservation } from '../transport/read-only-capture-ingestion.mts';
 import { mergeChat } from '../transport/entity-merge.mts';
@@ -26,17 +27,19 @@ const upstreamConversation = () => ({
 });
 
 function passiveChat(record) {
-  // page-hook.js reduces the record at the page boundary, then the worker maps it.
-  const reduced = normalizeChatRecord(record, OBSERVED_AT);
+  // page-hook.js reduces the record at the page boundary, content.js checks it, then the worker maps it.
+  const reduced = normalizeChatRecord(record);
   assert.notEqual(reduced, null);
-  const mapped = mapPlatformObservation({
+  const observation = {
     event_type: 'chat.observed',
     observed_at: OBSERVED_AT,
     source_path: '/api2/v2/chats',
     creator_platform_user_id: CREATOR,
     context_chat_id: null,
     record: reduced,
-  });
+  };
+  assert.equal(isCaptureObservation({ ...observation, page_epoch: '10000000-0000-4000-8000-000000000001' }), true);
+  const mapped = mapPlatformObservation(observation);
   assert.equal(mapped.ok, true);
   return mapped.change.chat;
 }
@@ -75,6 +78,14 @@ test('the same conversation seen twice does not raise material_conflict', () => 
   // exact real-account sequence that closed 22 inventory jobs.
   assert.deepEqual(mergeChat(passive, signer), { action: 'noop', value: passive });
   assert.deepEqual(mergeChat(signer, passive), { action: 'noop', value: signer });
+});
+
+test('a conversation without a last message has no activity time in either path', () => {
+  const record = { ...upstreamConversation(), lastMessage: null };
+  const unknown = { chat_id: '77001', record_kind: 'placeholder', platform_user_id: '77001',
+    display_name: 'fan.account', updated_at: null };
+  assert.deepEqual(passiveChat(record), unknown);
+  assert.deepEqual(signerChat(record), unknown);
 });
 
 test('every nested user alias the connector accepts resolves identically', () => {

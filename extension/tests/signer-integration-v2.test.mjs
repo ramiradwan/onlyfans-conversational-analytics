@@ -1517,7 +1517,7 @@ test('closing a reading before its end removes only its own chat jobs and keeps 
     [{ chat_id: 'chat-120', missing_count: 0, refused_version: '1' }]);
 });
 
-test('recent_window_days prioritizes recent conversations and a named arrival joins the same generation', async () => {
+test('recent_window_days prioritizes recent conversations and named arrivals join the same generation', async () => {
   const durable = outbox();
   const state = await durable.initialize();
   let inventoryReads = 0;
@@ -1581,19 +1581,26 @@ test('recent_window_days prioritizes recent conversations and a named arrival jo
     display_name: 'new-chat',
     updated_at: '2026-07-19T00:00:00.000Z',
   }), id(), 'passive');
+  await durable.enqueue(chat({
+    chat_id: 'no-time',
+    record_kind: 'placeholder',
+    platform_user_id: 'fan-no-time',
+    display_name: 'no-time',
+    updated_at: null,
+  }), id(), 'passive');
   await coordinator.wake();
   const starts = (await durable.entries())
     .filter((entry) => entry.change.evidence?.type === 'generation.started');
   assert.equal(starts.length, 1);
   assert.equal(inventoryReads, 1);
-  assert.deepEqual(messageOrder, ['z-recent', 'a-old', 'new-chat']);
+  assert.deepEqual(messageOrder, ['z-recent', 'a-old', 'new-chat', 'no-time']);
 });
 
 test('nullable conversation timestamps and message directions preserve the canonical contract', () => {
   // The platform omits the last message on some conversations, leaving no
   // conversation-scoped timestamp, and a page whose messages all come from the
   // creator carries no counterparty to derive direction from. Both arrive as
-  // null and are resolved by the extension rather than by the connector.
+  // null. The extension derives the direction, and the timestamp stays unknown.
   const conversationPage = parseTypedResponse({
     operation: 'conversations',
     status: 200,
@@ -1610,7 +1617,7 @@ test('nullable conversation timestamps and message directions preserve the canon
     observedAt: '2026-07-19T09:00:00Z',
     creatorPlatformId: 'creator-platform-1',
   };
-  const observedChat = chat({ updated_at: '2026-07-19T09:00:00.000Z' });
+  const observedChat = chat({ record_kind: 'placeholder', updated_at: null });
   assert.deepEqual(
     normalizeSignerConversation(conversationPage.data.items[0], conversationContext),
     observedChat,
