@@ -8,6 +8,7 @@ import {
   key32,
   publicJwk,
   requirePairing,
+  sameBytes,
   thumbprint,
   verifyOffer,
 } from "../transport/pairing-contract.mts";
@@ -286,12 +287,45 @@ async function openPairingStoreImpl({
     return { requestId: pending.requestId, request: structuredClone(request), deadline };
   }
 
+  // Unwrap a Noise key only while its pairing still stands; the caller zeroes it.
+  async function unwrapNoiseKey(
+    state: PairingState, { iv, encrypted }: WrappedKey, stands: (after: PairingState) => unknown, signal?: AbortSignal,
+  ) {
+    let privateKey: Uint8Array;
+    try {
+      privateKey = new Uint8Array(
+        await crypto.subtle.decrypt({ name: "AES-GCM", iv }, state.wrapping, encrypted),
+      );
+    } catch {
+      throw new PairingFailure("pairing_key_refused");
+    }
+    try {
+      const after = await read();
+      requirePairing(!signal?.aborted && after.epoch === state.epoch && stands(after), "pairing_state_refused");
+    } catch (error) {
+      privateKey.fill(0);
+      throw error;
+    }
+    return privateKey;
+  }
+
+  /** The pending attempt's Noise key, for its pairing channel. */
+  async function channelKey(requestId: string, { signal }: Controls = {}) {
+    const state = await read(),
+      p = state.pending;
+    requirePairing(
+      p && p.requestId === requestId && !p.offer && p.epoch === state.epoch && now() < p.deadline,
+      "pairing_state_refused",
+    );
+    return unwrapNoiseKey(state, p, (after) => after.pending?.requestId === requestId, signal);
+  }
+
   /**
    * Verify pair.offer for the pending attempt and record it; returns pair.confirm
-   * and the comparison code.
+   * and the comparison code. The offer must name the key its channel was opened with.
    */
-  async function acceptOffer(requestId: string, frame: string | Uint8Array, { trust, detectedAccountId, signal }:
-    Controls & { trust: GrantTrust; detectedAccountId: string }) {
+  async function acceptOffer(requestId: string, frame: string | Uint8Array, { trust, detectedAccountId, channelPeerKey, signal }:
+    Controls & { trust: GrantTrust; detectedAccountId: string; channelPeerKey: Uint8Array }) {
     const before = await read(),
       p = before.pending;
     requirePairing(
@@ -304,6 +338,7 @@ async function openPairingStoreImpl({
       highWater: before.highWater,
       now: now(),
     });
+    requirePairing(sameBytes(verified.brainNoiseKey, channelPeerKey), "pairing_key_refused");
     const agentProof = await signPairingProof(
       { privateKey: before.identity.privateKey },
       verified.pairingDigest,
@@ -366,27 +401,10 @@ async function openPairingStoreImpl({
       source = { ...state.pin, commit: null };
     }
     requirePairing(source.identity.creator_account_id === accountId, "pairing_account_refused");
-    let privateKey;
-    try {
-      privateKey = new Uint8Array(
-        await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: source.iv },
-          state.wrapping,
-          source.encrypted,
-        ),
-      );
-    } catch {
-      throw new PairingFailure("pairing_key_refused");
-    }
-    const after = await read(),
-      still =
-        requestId !== undefined
-          ? after.pending?.requestId === requestId && after.pending.offer
-          : after.pin?.pairingId === source.pairingId && after.pin.generation === source.generation;
-    if (signal?.aborted || after.epoch !== state.epoch || !still) {
-      privateKey.fill(0);
-      throw new PairingFailure("pairing_state_refused");
-    }
+    const privateKey = await unwrapNoiseKey(state, { iv: source.iv, encrypted: source.encrypted }, (after) =>
+      requestId !== undefined
+        ? after.pending?.requestId === requestId && after.pending.offer
+        : after.pin?.pairingId === source.pairingId && after.pin.generation === source.generation, signal);
     return {
       privateKey,
       peerKey: key32(source.brainNoiseKey),
@@ -471,6 +489,7 @@ async function openPairingStoreImpl({
   return Object.freeze({
     identity: payloadFree(identity),
     begin: payloadFree(begin),
+    channelKey: payloadFree(channelKey),
     acceptOffer: payloadFree(acceptOffer),
     sessionMaterial: payloadFree(sessionMaterial),
     commit: payloadFree(commit),

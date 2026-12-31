@@ -4,10 +4,17 @@ import assert from 'node:assert/strict';
 import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
 import { affectsSurface, createConnectionRecovery, CONNECTION_COOLDOWN_MS, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
+import { DESKTOP_NOISE_KEY, PlainNoise, desktopWire } from '../test-fixtures/pairing/channel-desktop.mjs';
 import { CompanionOfflineError } from '../transport/companion-channel.mts';
 import { lp, unb64u } from '../transport/pairing-contract.mts';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+// Key digests finish off the event loop, so wait for the state and not a number of turns.
+async function until(predicate) {
+  const deadline = performance.now() + 5000;
+  while (!await predicate() && performance.now() < deadline) await tick();
+  assert.ok(await predicate(), 'controlled phase reached');
+}
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const key = await crypto.subtle.importKey('jwk', fixturePrivateJwk(vector.fixture_labels.agent_identity_key, vector.request.agent_identity_jwk), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
 const publicKey = await crypto.subtle.importKey('jwk', vector.request.agent_identity_jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
@@ -278,7 +285,11 @@ function harness({ offline = false, detectedAccountId = null, full = true, accou
     async identity() { return { privateKey: key }; }, async status() { return { paired }; },
     async savedPairing() { return paired ? 'fixture-pin' : null; },
     async begin() { return { requestId: 'request-one', deadline: Math.floor(Date.now() / 1000) + 300, request: vector.request }; },
-    async acceptOffer() { return { confirm: vector.confirm, comparisonCode: vector.expected.comparison_code }; },
+    async channelKey() { return new Uint8Array(32); },
+    async acceptOffer(_requestId, _frame, { channelPeerKey }) {
+      assert.deepEqual(channelPeerKey, DESKTOP_NOISE_KEY);
+      return { confirm: vector.confirm, comparisonCode: vector.expected.comparison_code };
+    },
     async cancel() { stats.cancel++; }, async forget({ expectedToken, signal, assertCurrent } = {}) {
       signal?.throwIfAborted(); assertCurrent?.();
       if (expectedToken !== undefined && (expectedToken !== 'fixture-pin' || !paired)) throw Error('pairing_changed');
@@ -291,19 +302,20 @@ function harness({ offline = false, detectedAccountId = null, full = true, accou
   },
     now, scheduler, random: () => 0.5, readFullPresentationIntent, readCaptureControlStatus, onCaptureControl,
     accountDatabaseName: async (id) => `encrypted-account-${id}`, storeFactory: async () => { stats.stores++; return pairingStore; },
-    loadSnow: async () => { stats.snow++; return { SnowSession: class {}, generateStaticKeypair() { return new Uint8Array(64); } }; },
+    loadSnow: async () => { stats.snow++; return { SnowSession: PlainNoise, generateStaticKeypair() { return new Uint8Array(64); } }; },
     loadTrust: async () => ({}),
-    wireFactory: async (url, options) => {
+    wireFactory: async (url, { signal }) => {
       assert.equal(url, 'ws://127.0.0.1:17871/ws/agent/pairing');
       if (refusal === 'unreachable') throw new Error('companion_session_refused');
-      let receives = 0, closeReason = null;
-      return { send: async () => {}, close() {}, get closeReason() { return closeReason; }, receive: async () => {
-        if (++receives === (refusal === 'before' ? 1 : 2) && refusal) { closeReason = 'pairing_state_refused'; throw new Error('companion_session_refused'); }
-        if (receives === 1) return JSON.stringify(vector.offer);
+      return desktopWire({ signal, answer: (message) => {
+        if (message.type === 'pair.request') return vector.offer;
+        if (refusal) return vector.result;
         pairingWait = deferred();
-        options.signal.addEventListener('abort', () => pairingWait.resolve('cancelled'), { once: true });
         return pairingWait.promise;
-      } };
+      }, frame: (number, bytes, wire) => {
+        if (number === refusal?.frame) wire.close(refusal.reason);
+        return bytes;
+      } });
     },
     channelFactory: async (options) => {
       stats.networks++; assert.equal(options.url, 'ws://127.0.0.1:17871/ws/agent');
@@ -613,7 +625,7 @@ test('explicit confirmed pairing is not blocked by automatic reconnect cooldown'
   assert.equal(h.chrome.storage.local.values.companion_recovery_v1.attempts, 1);
 
   const pairing = h.client.pair();
-  for (let i = 0; i < 20 && (await h.client.status()).state !== 'compare'; i += 1) await tick();
+  await until(async () => (await h.client.status()).state === 'compare');
   assert.equal((await h.client.status()).state, 'compare');
   h.pairingResult();
 
@@ -631,7 +643,7 @@ test('desktop replacement closes the saved channel and completes a fresh confirm
   const owner = { desktop: true }, replacement = await h.client.savedPairing();
   const pairing = h.client.pairFor(owner, { replacement,
     authorize: async () => { authorized++; }, onPaired: async () => { completed++; } });
-  for (let i = 0; i < 20 && (await h.client.status()).state !== 'compare'; i++) await tick();
+  await until(async () => (await h.client.status()).state === 'compare');
   assert.equal((await h.client.status()).state, 'compare');
   assert.equal(h.channels[0].closed, true);
   assert.equal(h.stats.forget, 1);
@@ -781,7 +793,7 @@ test('setup pairing is restricted to its packaged page and disconnect cancels co
   listener(foreign); assert.equal(h.stats.stores, 0);
   const states = [], port = { name: PAIRING_PORT_NAME, sender: { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('setup.html') }, onMessage: event(), onDisconnect: event(), postMessage(state) { states.push(state); } };
   listener(port); await tick(); port.onMessage.listeners[0]({ type: 'pair' });
-  for (let i = 0; i < 10 && !states.some((state) => state.state === 'compare'); i++) await tick();
+  await until(() => states.some((state) => state.state === 'compare'));
   assert.equal(states.find((state) => state.state === 'compare').comparison_code, vector.expected.comparison_code);
   port.onDisconnect.listeners[0](); await tick(); assert.equal(h.stats.cancel, 1); assert.equal(h.stats.networks, 0);
   for (const state of states) {
@@ -798,12 +810,26 @@ test('Options can inspect status but cannot start a comparison', async () => {
   assert.equal(h.stats.snow, 0); assert.equal(h.stats.networks, 0);
 });
 
-test('a refusal before any offer reports that the desktop app is not ready for pairing', async () => {
-  for (const [refusal, expected] of [['before', 'desktop_not_ready'], ['after', 'pairing_failed'], ['unreachable', 'pairing_failed']]) {
-    const h = harness({ refusal }); h.unpair();
-    await assert.rejects(h.client.pair(), { message: 'companion_session_refused' });
-    assert.deepEqual(await h.client.status(), { state: expected, comparison_code: null }, refusal);
-    assert.equal(h.stats.cancel, 1); assert.equal(h.stats.networks, 0);
+async function refusedPairing(refusal) {
+  const h = harness({ refusal }); h.unpair();
+  await assert.rejects(h.client.pair(), { message: 'companion_session_refused' });
+  assert.equal(h.stats.cancel, 1); assert.equal(h.stats.networks, 0);
+  assert.equal((await h.client.status()).comparison_code, null);
+  return (await h.client.status()).state;
+}
+
+test('a refusal before the desktop key reports that the desktop app is not ready for pairing', async () => {
+  assert.equal(await refusedPairing({ frame: 2, reason: 'pairing_state_refused' }), 'desktop_not_ready');
+});
+
+test('a desktop that refuses the channel key reports that it needs its update', async () => {
+  assert.equal(await refusedPairing({ frame: 2, reason: 'pairing_message_invalid' }), 'desktop_update_needed');
+});
+
+test('any other refusal reports a failed pairing', async () => {
+  for (const refusal of ['unreachable', { frame: 2, reason: null }, { frame: 2, reason: 'pairing_key_refused' },
+    ...[4, 6, 8].flatMap((frame) => ['pairing_state_refused', 'pairing_message_invalid'].map((reason) => ({ frame, reason })))]) {
+    assert.equal(await refusedPairing(refusal), 'pairing_failed', JSON.stringify(refusal));
   }
 });
 
@@ -811,13 +837,13 @@ test('cancelling a comparison returns to unpaired and expiry reports a failure',
   const cancelled = harness(); cancelled.unpair();
   const controller = new AbortController(), operation = cancelled.client.pair({ signal: controller.signal });
   const rejected = assert.rejects(operation);
-  for (let i = 0; i < 20 && (await cancelled.client.status()).state !== 'compare'; i++) await tick();
+  await until(async () => (await cancelled.client.status()).state === 'compare');
   controller.abort(); await rejected;
   assert.deepEqual(await cancelled.client.status(), { state: 'unpaired', comparison_code: null });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const expiring = harness(); expiring.unpair();
   const expiry = assert.rejects(expiring.client.pair());
-  for (let i = 0; i < 20 && (await expiring.client.status()).state !== 'compare'; i++) await tick();
+  await until(async () => (await expiring.client.status()).state === 'compare');
   t.mock.timers.tick(300_000); await expiry;
   assert.deepEqual(await expiring.client.status(), { state: 'pairing_failed', comparison_code: null });
 });
@@ -848,7 +874,7 @@ test('only the owning setup page can cancel a comparison and observers receive n
   const h = harness(); h.unpair(); h.client.registerPopup();
   const owner = uiPort(h, 'setup.html'), observer = uiPort(h, 'options.html'), second = uiPort(h, 'setup.html#full');
   await tick(); owner.send('pair');
-  for (let i = 0; i < 20 && !owner.values.some((value) => value.state === 'compare'); i++) await tick();
+  await until(() => owner.values.some((value) => value.state === 'compare'));
   assert.equal(owner.values.at(-1).owns_attempt, true);
   assert.equal(observer.values.at(-1).comparison_code, null);
   assert.equal(observer.values.at(-1).owns_attempt, false);

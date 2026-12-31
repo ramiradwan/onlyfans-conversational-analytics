@@ -100,6 +100,20 @@ test('first Full attempt explains that the desktop app is required', () => {
   assert.doesNotMatch(noDownload.body, /Preview/);
 });
 
+test('an older desktop app offers the download first and opening the app second', () => {
+  // Without a session the extension can't confirm that the desktop is reachable, so both readings count.
+  for (const desktopRuntimeReachable of [false, true]) {
+    const input = { status: status(), pairing: pairing('desktop_update_needed'), desktopRuntimeReachable };
+    const wording = { id: CUSTOMER_STATES.DESKTOP_UPDATE_NEEDED, tone: 'warning',
+      title: 'Update the desktop app', body: 'Install the update, then choose “Connect extension” in the app.' };
+    assert.deepEqual(deriveCustomerJourney({ ...input, desktopDownloadAvailable: true }), { ...wording,
+      primaryAction: 'install_desktop', primaryLabel: 'Download update',
+      secondaryAction: 'open_desktop', secondaryLabel: 'Open desktop app' });
+    assert.deepEqual(deriveCustomerJourney(input), { ...wording,
+      primaryAction: 'open_desktop', primaryLabel: 'Open desktop app', secondaryAction: null, secondaryLabel: null });
+  }
+});
+
 test('returning paired user gets an unconfirmed connection without assuming the app stopped', () => {
   const result = deriveCustomerJourney({
     status: status(),

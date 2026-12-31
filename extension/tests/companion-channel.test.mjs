@@ -198,8 +198,8 @@ test('abort closes a late or stalled handshake without releasing Full data', asy
   assert.equal(peer.received.length, 0); assert.equal(peer.socket.readyState, 3);
 });
 
-test('raw socket rejects text, oversize frames and queue overflow with fixed errors', async () => {
-  for (const bad of ['credential', new ArrayBuffer(36865), 'overflow']) {
+test('raw socket rejects text, empty and oversize frames and queue overflow with fixed errors', async () => {
+  for (const bad of ['credential', new ArrayBuffer(0), new ArrayBuffer(36865), 'overflow']) {
     let socket;
     const wire = await openLoopbackSocket('ws://127.0.0.1:17871/ws/agent', { webSocketFactory() {
       socket = { readyState: 1, bufferedAmount: 0, close() {} }; queueMicrotask(() => socket.onopen()); return socket;
@@ -214,7 +214,7 @@ test('raw socket rejects text, oversize frames and queue overflow with fixed err
 test('raw socket keeps a well-formed peer close reason and ignores malformed ones', async () => {
   const open = async () => {
     let socket;
-    const wire = await openLoopbackSocket('ws://127.0.0.1:17871/ws/agent/pairing', { text: true, webSocketFactory() {
+    const wire = await openLoopbackSocket('ws://127.0.0.1:17871/ws/agent/pairing', { webSocketFactory() {
       socket = { readyState: 1, bufferedAmount: 0, close() {} }; queueMicrotask(() => socket.onopen()); return socket;
     } });
     return { wire, socket };
@@ -236,7 +236,7 @@ test('raw socket keeps a well-formed peer close reason and ignores malformed one
 
 test('raw socket never keeps unknown peer close text', async () => {
   let socket;
-  const wire = await openLoopbackSocket('ws://127.0.0.1:17871/ws/agent/pairing', { text: true, webSocketFactory() {
+  const wire = await openLoopbackSocket('ws://127.0.0.1:17871/ws/agent/pairing', { webSocketFactory() {
     socket = { readyState: 1, bufferedAmount: 0, close() {} };
     queueMicrotask(() => socket.onopen());
     return socket;

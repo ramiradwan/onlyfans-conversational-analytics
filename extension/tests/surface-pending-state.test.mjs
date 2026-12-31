@@ -10,7 +10,7 @@ function event() {
   return { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn),
     emit: (...args) => { for (const fn of listeners) fn(...args); } };
 }
-async function surface(t, entry, mode = 'off', { unavailable = false } = {}) {
+async function surface(t, entry, mode = 'off', { unavailable = false, pairing = 'unavailable' } = {}) {
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL(`../${entry}.mts`, import.meta.url))],
     bundle: true, write: false, format: 'iife',
@@ -41,7 +41,7 @@ async function surface(t, entry, mode = 'off', { unavailable = false } = {}) {
   let action = null;
   const pagehide = event(), storageChanged = event();
   const port = { onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage(message) {
-    if (message.type === 'status') queueMicrotask(() => port.onMessage.emit({ state: 'unavailable', desktop_control: model.status.capture_control_owner === 'desktop' }));
+    if (message.type === 'status') queueMicrotask(() => port.onMessage.emit({ state: pairing, desktop_control: model.status.capture_control_owner === 'desktop' }));
   } };
   const sandbox = {
     chrome: { runtime: { getURL: () => 'fixture', getManifest: () => ({ version: '1' }), connect() {
@@ -175,6 +175,17 @@ test('setup reconnecting hides desktop actions and the setup-code hint', async (
   assert.equal(h.node('desktop-icon-mark').dataset.icon, 'pending');
   for (const id of ['open-desktop', 'download-desktop', 'desktop-setup-code']) {
     assert.equal(h.node(id).hidden, true, id);
+  }
+});
+
+test('Settings asks for the update when the desktop app refused to pair because it is older', async t => {
+  for (const [pairing, guidance, connection] of [
+    ['desktop_update_needed', 'Update the desktop app on this computer.', 'Not connected'],
+    ['pairing_failed', 'Open the desktop app on this computer.', 'Connection not confirmed'],
+  ]) {
+    const h = await surface(t, 'options', 'full', { pairing });
+    assert.equal(h.node('brain-status').textContent, guidance);
+    assert.equal(h.node('delivery-status').textContent, connection);
   }
 });
 

@@ -1146,6 +1146,42 @@
       ]
     },
     {
+      "id": "extension.desktop_update_needed",
+      "surface": "extension.setup",
+      "anchor": {
+        "file": "extension/runtime/customer-journey.mts",
+        "text": "DESKTOP_UPDATE_NEEDED: 'desktop_update_needed'"
+      },
+      "transitions": [
+        {
+          "to": "extension.full_handoff",
+          "by": "user",
+          "action": "open_desktop"
+        },
+        {
+          "to": "extension.pairing_in_progress",
+          "by": "system"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "unit",
+          "file": "extension/tests/customer-journey.test.mjs",
+          "name": "an older desktop app offers the download first and opening the app second"
+        },
+        {
+          "kind": "unit",
+          "file": "extension/tests/companion-client.test.mjs",
+          "name": "a desktop that refuses the channel key reports that it needs its update"
+        },
+        {
+          "kind": "visual",
+          "file": "extension/qualification/surface-states.mjs",
+          "name": "desktop_update_needed"
+        }
+      ]
+    },
+    {
       "id": "extension.setup_incomplete",
       "surface": "extension.setup",
       "anchor": {
@@ -1233,6 +1269,10 @@
           "by": "system"
         },
         {
+          "to": "extension.desktop_update_needed",
+          "by": "system"
+        },
+        {
           "to": "extension.pairing_failed",
           "by": "system"
         },
@@ -1286,7 +1326,7 @@
         {
           "kind": "unit",
           "file": "extension/tests/companion-client.test.mjs",
-          "name": "a refusal before any offer reports that the desktop app is not ready for pairing"
+          "name": "a refusal before the desktop key reports that the desktop app is not ready for pairing"
         }
       ]
     },
@@ -1317,7 +1357,7 @@
         {
           "kind": "unit",
           "file": "extension/tests/companion-client.test.mjs",
-          "name": "a refusal before any offer reports that the desktop app is not ready for pairing"
+          "name": "any other refusal reports a failed pairing"
         }
       ]
     },

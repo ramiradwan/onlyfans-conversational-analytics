@@ -120,7 +120,8 @@ function render(model: SurfaceModel) {
     || (status.consent.mode === 'paused' && model.pairing.state === 'paired' && desktopOwnsCapture(model));
   page.lock('open-dashboard', !desktopAvailable);
   page.lock('manage-desktop-data', !desktopAvailable);
-  const guidance = desktopAvailable ? '' : reconnect ?? (isFullFamilyStatus(status) ? 'Open the desktop app on this computer.' : '');
+  const guidance = desktopAvailable ? '' : reconnect ?? (!isFullFamilyStatus(status) ? ''
+    : model.pairing.state === 'desktop_update_needed' ? 'Update the desktop app on this computer.' : 'Open the desktop app on this computer.');
   text('brain-status', deliveryNotice(model) || guidance);
   renderReadiness(model);
   // While the desktop app can control this browser, its Disconnect removes both sides.

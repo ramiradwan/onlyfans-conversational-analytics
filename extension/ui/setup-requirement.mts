@@ -19,6 +19,7 @@ export function setupRequirement({ model, view, selected, journey }: {
   const { status, pairing } = model;
   switch (journey.id) {
     case 'desktop_app_needed':
+    case 'desktop_update_needed':
     case 'desktop_app_unavailable': return 'desktop-connection';
     case 'setup_incomplete':
       if (status?.phase === 'permission_required') return 'site-access';

@@ -23,10 +23,11 @@ test('activation status changes keep one requirement while the confirmed journey
 
 test('desktop reachability and transport loss share a connection requirement', () => {
   const readings = [requirement({ desktopRuntimeReachable: false, pairing: { state: 'unpaired' } }),
+    requirement({ desktopRuntimeReachable: false, pairing: { state: 'desktop_update_needed' } }),
     requirement({ desktopRuntimeReachable: false }),
     requirement({ status: { consent: { mode: 'full' }, delivery: { transport_state: 'disconnected' } } })];
-  assert.deepEqual(readings.map(({ journey }) => journey), ['desktop_app_needed', 'desktop_app_unavailable', 'full_unavailable']);
-  assert.deepEqual(readings.map(({ requirement }) => requirement), Array(3).fill('desktop-connection'));
+  assert.deepEqual(readings.map(({ journey }) => journey), ['desktop_app_needed', 'desktop_update_needed', 'desktop_app_unavailable', 'full_unavailable']);
+  assert.deepEqual(readings.map(({ requirement }) => requirement), Array(4).fill('desktop-connection'));
 });
 
 test('pairing comparison is a new requirement; waiting and retry keep the connection requirement', () => {

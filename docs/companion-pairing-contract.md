@@ -102,7 +102,7 @@ A wrong key or a failed handshake closes the socket with `pairing_key_refused`, 
 | Chrome, up to version 2.0.7 | The same messages as text frames without the channel. Brain chooses this when the first frame is text, and only for the Chrome extension's identity. |
 | Every other version and identity | The channel. The extension has no other mode, so a listener can't talk it down to clear text. |
 
-The exchange in clear text ends with the first Brain release at least 30 days after the Chrome extension with the channel is published. A Brain that predates the channel refuses frame 1 with `pairing_message_invalid` before it claims a window.
+The exchange in clear text ends with the first Brain release at least 30 days after the Chrome extension with the channel is published. A Brain that predates the channel refuses frame 1 with `pairing_message_invalid` before it claims a window. The extension then says that the desktop app needs its update.
 
 ### Messages
 

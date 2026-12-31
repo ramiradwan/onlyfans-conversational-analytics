@@ -28,6 +28,7 @@ export const desktopSetup = {
   unconfirmed: { title: 'Connection not confirmed', body: 'Open the desktop app to finish connecting.' },
   waiting: { title: 'Connecting to the desktop app', body: 'Keep this page open.' },
   failed: { title: 'Connection didn’t finish', body: 'In the desktop app, choose “Connect extension” to try again.' },
+  outdated: { title: 'Update the desktop app', body: 'Install the update, then choose “Connect extension” in the app.' },
 } as const;
 
 export function reconnectAdvice(status: ConsentStatus | null, pairing: PairingView) {
@@ -41,6 +42,7 @@ export const CUSTOMER_STATES = Object.freeze({
   PAUSED: 'paused',
   DESKTOP_APP_NEEDED: 'desktop_app_needed',
   DESKTOP_APP_UNAVAILABLE: 'desktop_app_unavailable',
+  DESKTOP_UPDATE_NEEDED: 'desktop_update_needed',
   SETUP_INCOMPLETE: 'setup_incomplete',
   PAIRING_REQUIRED: 'pairing_required',
   PAIRING_IN_PROGRESS: 'pairing_in_progress',
@@ -188,6 +190,18 @@ export function deriveCustomerJourney({
       primaryLabel: null,
       secondaryAction: null,
       secondaryLabel: null,
+    });
+  }
+
+  if (pairing?.state === 'desktop_update_needed') {
+    return Object.freeze({
+      id: CUSTOMER_STATES.DESKTOP_UPDATE_NEEDED,
+      tone: 'warning',
+      ...desktopSetup.outdated,
+      primaryAction: desktopDownloadAvailable ? 'install_desktop' : 'open_desktop',
+      primaryLabel: desktopDownloadAvailable ? 'Download update' : 'Open desktop app',
+      secondaryAction: desktopDownloadAvailable ? 'open_desktop' : null,
+      secondaryLabel: desktopDownloadAvailable ? 'Open desktop app' : null,
     });
   }
 

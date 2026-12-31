@@ -3,6 +3,7 @@ import test from 'node:test';
 import { SCREENS } from './capture.mjs';
 import * as freshness from './freshness-transitions.mjs';
 import * as dynamic from './dynamic-transitions.mjs';
+import { dynamicCases, dynamicSequence } from './dynamic-matrix.mjs';
 import { staticFixtures } from './static-fixtures.mjs';
 import { runInNewContext } from 'node:vm';
 import { installSurfaceFixture } from '../../extension/qualification/surface-runtime-fixture.mjs';
@@ -52,6 +53,13 @@ test('serialized capture fixtures publish storage changes and return the request
 test('every dynamic view requires its reservations on the first surface frame', () => {
   assert.deepEqual(dynamic.DYNAMIC_VIEWS, ['home', 'analytics', 'inbox', 'settings', 'passkey', 'graph', 'setup', 'options', 'production-boot']);
   for (const view of dynamic.DYNAMIC_VIEWS) assert(dynamic.REQUIRED_REGIONS?.[view]?.length, `${view} has no reservation inventory`);
+});
+
+test('each pinned transition count matches the listed steps of its view', () => {
+  for (const { view, width } of dynamicCases(dynamic.DYNAMIC_VIEWS)) {
+    const states = dynamicSequence(view, width);
+    dynamic.validateInventory([{ view, width, transitions: states.length, states }], [view]);
+  }
 });
 
 test('dynamic inventory rejects a skipped trace and an unknown view', () => {

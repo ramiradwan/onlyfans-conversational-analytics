@@ -70,7 +70,6 @@ type SocketFactory = (url: string) => WebSocket;
 interface SocketOptions {
   webSocketFactory?: SocketFactory | undefined;
   signal?: AbortSignal | undefined;
-  text?: boolean;
 }
 interface ChannelOptions extends SessionOptions {
   url: string;
@@ -80,7 +79,6 @@ interface Waiter<T> {
   resolve(value: T): void;
   reject(error: Error): void;
 }
-type Frame = Uint8Array | string;
 export type CompanionChannel = Awaited<ReturnType<typeof openCompanionChannel>>;
 export type LoopbackSocket = Awaited<ReturnType<typeof openLoopbackSocket>>;
 
@@ -127,12 +125,12 @@ export function safeCompanionCloseReason(reason: unknown) {
   return LOCAL_CLOSE_REASONS.get(reason) ?? (CLOSE_REASONS.has(reason) ? reason : 'other');
 }
 
-export async function openLoopbackSocket(url: string, { webSocketFactory = (value) => new WebSocket(value), signal, text = false }: SocketOptions = {}) {
+export async function openLoopbackSocket(url: string, { webSocketFactory = (value) => new WebSocket(value), signal }: SocketOptions = {}) {
   const socket = webSocketFactory(url);
   socket.binaryType = 'arraybuffer';
-  let pending: Waiter<Frame> | null = null, stopped = false;
+  let pending: Waiter<Uint8Array> | null = null, stopped = false;
   let closeReason: string | null = null, closeCode: number | null = null;
-  const queue: Frame[] = [];
+  const queue: Uint8Array[] = [];
   const listeners = new Set<() => void>();
   let openedResolve: () => void, openedReject: (error: Error) => void;
   const opened = new Promise<void>((resolve, reject) => { openedResolve = resolve; openedReject = reject; });
@@ -163,14 +161,8 @@ export async function openLoopbackSocket(url: string, { webSocketFactory = (valu
   };
   socket.onmessage = ({ data }: MessageEvent<unknown>) => {
     if (stopped) return;
-    let value;
-    if (text) {
-      if (typeof data !== 'string' || !data.isWellFormed() || new TextEncoder().encode(data).length > 36_864) return close();
-      value = data;
-    } else {
-      if (!(data instanceof ArrayBuffer) || data.byteLength < 1 || data.byteLength > 36_864) return close();
-      value = new Uint8Array(data);
-    }
+    if (!(data instanceof ArrayBuffer) || data.byteLength < 1 || data.byteLength > 36_864) return close();
+    const value = new Uint8Array(data);
     if (pending) { const waiter = pending; pending = null; waiter.resolve(value); }
     else if (queue.length < 4) queue.push(value);
     else close();
@@ -184,7 +176,7 @@ export async function openLoopbackSocket(url: string, { webSocketFactory = (valu
     get closeCode() { return closeCode; },
     close,
     onClose(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
-    async send(value: Frame, deadline = performance.now() + 10_000) {
+    async send(value: Uint8Array, deadline = performance.now() + 10_000) {
       while (!stopped && socket.bufferedAmount > MAX_BUFFERED) {
         if (performance.now() >= deadline) { close(); throw refused(); }
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -198,7 +190,7 @@ export async function openLoopbackSocket(url: string, { webSocketFactory = (valu
       if (queued !== undefined) return queued;
       let timer: number | undefined;
       try {
-        return await new Promise<Frame>((resolve, reject) => {
+        return await new Promise<Uint8Array>((resolve, reject) => {
           pending = { resolve, reject };
           timer = setTimeout(() => { close(); reject(refused()); }, timeoutMs);
         });

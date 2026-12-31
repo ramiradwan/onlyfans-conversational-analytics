@@ -110,7 +110,7 @@ for (const painted of [false, true]) test(`the region watcher ${painted ? 'rejec
 
 for (const width of [320, 390, 1440]) for (const fontScale of [1, 2]) for (const group of [
   { requirement: 'activation', states: ['activation_checking', 'activation_required', 'activation_unavailable', 'activation_checking'] },
-  { requirement: 'pairing', states: ['pairing_waiting', 'pairing_failed', 'pairing_waiting'] },
+  { requirement: 'pairing', states: ['pairing_waiting', 'pairing_failed', 'pairing_waiting', 'desktop_update_needed', 'pairing_waiting'] },
   { requirement: 'desktop-connection', states: ['desktop_app_needed', 'desktop_app_unavailable', 'full_disconnected', 'desktop_app_needed'] },
 ]) test(`passive ${group.requirement} updates preserve setup at ${width} and ${fontScale}x text`, async () => {
   const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
@@ -133,6 +133,29 @@ for (const width of [320, 390, 1440]) for (const fontScale of [1, 2]) for (const
     assert.deepEqual((await readWatcher(page)).failures, []);
   } finally { await page.close(); }
 });
+
+for (const width of [320, 390, 1440]) for (const fontScale of [1, 2]) {
+  test(`the desktop card keeps its buttons in place when the app needs an update at ${width} and ${fontScale}x text`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
+    try {
+      const state = pairing => ({ ...SURFACE_STATES.desktop_update_needed, pairing });
+      await renderSurfaceState(page, state('pairing'));
+      await page.evaluate(size => { document.documentElement.style.fontSize = size; }, `${16 * fontScale}px`);
+      const buttons = [];
+      for (const pairing of ['pairing', 'pairing_failed', 'desktop_update_needed']) {
+        await page.evaluate(next => window.__surfaceFixture.change(next, true), state(pairing));
+        await settle(page);
+        buttons.push(await page.locator('#desktop-entry button:visible').evaluateAll(nodes => nodes.map(node => {
+          const { x, y, width, height } = node.getBoundingClientRect();
+          return [node.id, x + scrollX, y + scrollY, width, height];
+        })));
+      }
+      assert(buttons[0].length > 2, 'The rows below the two actions must be measured as well');
+      assert.deepEqual(buttons[1], buttons[0]);
+      assert.deepEqual(buttons[2], buttons[0]);
+    } finally { await page.close(); }
+  });
+}
 
 for (const width of [320, 1280]) for (const [state, review] of [
   [{ ...SURFACE_STATES.software_activation, fullIntent: true, browserTask: true }, 'initial review'],

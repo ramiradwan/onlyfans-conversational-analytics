@@ -353,7 +353,7 @@ function validateMessage<T extends MessageType>(
   }
 }
 
-/** Parse one pairing text frame under its closed schema. */
+/** Parse one pairing message under its closed schema. */
 export function parseMessage<T extends MessageType>(frame: string | Uint8Array, type: T): PairingMessage<T> {
   try {
     requirePairing(typeof frame !== "string" || frame.isWellFormed());

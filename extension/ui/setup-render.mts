@@ -60,6 +60,9 @@ function toneIcon(tone: string, fallback: string) {
 function alternateDesktopMessage(journey: Journey | null) {
   if (journey?.id === 'pairing_in_progress') return { ...desktopSetup.failed, connection: desktopSetup.unconfirmed.title };
   if (journey?.id === 'pairing_failed') return { ...desktopSetup.waiting, connection: 'Connecting…' };
+  if (journey?.id === 'desktop_update_needed') {
+    return { title: desktopSetup.waiting.title, body: desktopSetup.failed.body, connection: desktopSetup.unconfirmed.title };
+  }
   if (journey?.id === 'desktop_app_needed') return { ...desktopSetup.unconfirmed, connection: '' };
   if ((journey?.id === 'desktop_app_unavailable' || journey?.id === 'full_unavailable')
     && journey.body && journey.primaryAction !== 'open_creator_account') {
@@ -96,7 +99,7 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
   element('desktop-instruction').dataset.alternate = alternate?.body ?? '';
   element('desktop-connection').dataset.alternate = alternate?.connection ?? '';
   text('desktop-entry-title', journey?.title ?? desktopSetup.needed.title);
-  text('desktop-entry-body', manualAction === 'pair'
+  text('desktop-entry-body', manualAction === 'pair' && model.pairing.state !== 'desktop_update_needed'
     ? 'In the desktop app, choose “Compare connection codes” first.'
     : journey?.body ?? desktopSetup.needed.body);
   text('desktop-launch-message', status);
@@ -108,11 +111,29 @@ function renderDesktop(model: ReadyModel, journey: Journey | null, launch: Launc
   show('desktop-comparison-code', Boolean(compare));
   const desktopLabel = (fullReady || openOnlyFans) && journey.primaryLabel ? journey.primaryLabel : 'Open desktop app';
   const manualLabels = { pair: 'Compare connection codes', cancel: 'Cancel comparison' };
-  element('open-desktop').dataset.action = manualAction ?? (openOnlyFans ? 'open_creator_account' : 'open_desktop');
-  text('open-desktop', manualAction ? manualLabels[manualAction] : desktopLabel);
-  show('open-desktop', !passiveConnection);
-  page.lock('open-desktop', opening || (!manualAction && !openOnlyFans && !workspace.snapshot));
-  show('download-desktop', desktopResources && secureExternalUrl(model.config.desktop_app_download_url) !== null);
+  const updateFirst = journey?.primaryAction === 'install_desktop';
+  const connect = {
+    action: manualAction ?? (openOnlyFans ? 'open_creator_account' : 'open_desktop'),
+    label: manualAction ? manualLabels[manualAction] : desktopLabel,
+    visible: !passiveConnection,
+    locked: opening || (!manualAction && !openOnlyFans && !workspace.snapshot),
+  };
+  const download = {
+    action: 'install_desktop',
+    label: updateFirst ? journey.primaryLabel : 'Download for Windows',
+    visible: updateFirst || desktopResources && secureExternalUrl(model.config.desktop_app_download_url) !== null,
+    locked: false,
+  };
+  // Measure the labels these buttons have in the neighbouring states, like the texts above.
+  const usual = updateFirst && alternate ? [connect.label, 'Download for Windows'] : ['', ''];
+  for (const [id, button, other] of [['open-desktop', updateFirst ? download : connect, usual[0]],
+    ['download-desktop', updateFirst ? connect : download, usual[1]]] as const) {
+    element(id).dataset.action = button.action;
+    element(id).dataset.alternate = other;
+    text(id, button.label);
+    show(id, button.visible);
+    page.lock(id, button.locked);
+  }
 }
 
 function renderFullStatus(model: ReadyModel, task: SetupTask) {

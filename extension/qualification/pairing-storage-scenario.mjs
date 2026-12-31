@@ -67,6 +67,7 @@ async function brain() {
     ["sign"],
   );
   const trust = await loadGrantTrustSet(trustSet, { allowNonProduction: true });
+  const channelPeerKey = crypto.getRandomValues(new Uint8Array(32));
   async function offer(request, generation) {
     const random = () => b64u(crypto.getRandomValues(new Uint8Array(32)));
     const body = {
@@ -74,7 +75,7 @@ async function brain() {
       pairing_id: random(),
       generation,
       creator_account_id: ACCOUNT,
-      brain_noise_key: random(),
+      brain_noise_key: b64u(channelPeerKey),
       brain_nonce: random(),
       installation_jwk: vector.offer.installation_jwk,
       installation_grant: vector.offer.installation_grant,
@@ -93,7 +94,7 @@ async function brain() {
     );
     return encoder.encode(encodeMessage({ ...body, brain_proof: b64u(normalizeSignature(signature)) }));
   }
-  return { trust, offer };
+  return { trust, channelPeerKey, offer };
 }
 async function pairOnce(store, peer, generation) {
   const pending = await store.begin({
@@ -104,7 +105,7 @@ async function pairOnce(store, peer, generation) {
   const accepted = await store.acceptOffer(
     pending.requestId,
     await peer.offer(pending.request, generation),
-    { trust: peer.trust, detectedAccountId: ACCOUNT },
+    { trust: peer.trust, detectedAccountId: ACCOUNT, channelPeerKey: peer.channelPeerKey },
   );
   return { pending, accepted };
 }
@@ -191,6 +192,7 @@ export async function runRaceScenario() {
         store.acceptOffer(a.requestId, await peer.offer(a.request, 1), {
           trust: racingTrust,
           detectedAccountId: ACCOUNT,
+          channelPeerKey: peer.channelPeerKey,
         }),
       "pairing_state_refused",
     );
@@ -211,6 +213,7 @@ export async function runRaceScenario() {
         store.acceptOffer(old.requestId, await peer.offer(old.request, 4), {
           trust: peer.trust,
           detectedAccountId: ACCOUNT,
+          channelPeerKey: peer.channelPeerKey,
         }),
       "pairing_state_refused",
     );

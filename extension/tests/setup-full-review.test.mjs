@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { payload } from '../test-fixtures/browser-task.mjs';
 import { connectionLabel, helperClosed, hasModeAccess, manualPairingAction } from '../ui/presentation.mts';
+import { deriveCustomerJourney } from '../runtime/customer-journey.mts';
 import { fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mts';
 
 const record = { version: 1, route: 'extension', journey_id: '11111111-1111-4111-8111-111111111111',
@@ -23,8 +24,9 @@ const initiallyHidden = new Set([...readFileSync(new URL('../setup.html', import
 // workspace read, storage notifications and rendering. Only platform/UI ports
 // are replaced; Full-review state and intent code stay in the production bundle.
 const stubs = {
-  'surface-client.mts': `export function createSurfaceClient(render) { return { model: fixture.model, async start() { render(this.model); } }; }
-    export const send=fixture.send, openSurface=fixture.openSurface, secureExternalUrl=()=>null;
+  'surface-client.mts': `export function createSurfaceClient(render) { fixture.render=()=>render(fixture.model);
+      return { model: fixture.model, post: fixture.post, async start() { render(this.model); } }; }
+    export const send=fixture.send, openSurface=fixture.openSurface, secureExternalUrl=()=>fixture.download;
     export class NoticeError extends Error {}`,
   'presentation.mts': `export const customerJourney=()=>fixture.journey,
     desktopOwnsCapture=(model)=>(model.status?.consent.mode==='full'
@@ -36,7 +38,7 @@ const stubs = {
     needsAgreement=()=>false, modeChoiceAvailable=()=>false;`,
   'dom.mts': `export const element=fixture.element, input=element, dialog=element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
     export const renderLoading=()=>{},renderLegalLinks=()=>{};
-    export const createPageActions=()=>({busy:false,lock(){},feedback(){},bind(id,fn){fixture.actions[id]=fn}});`,
+    export const createPageActions=()=>({busy:false,lock(id,locked){element(id).disabled=locked},feedback(){},bind(id,fn){fixture.actions[id]=fn}});`,
   'actions.mts': 'export const requestAnalyticsAccess=async()=>{},transition=()=>{},restoreAccess=()=>{};',
   'creator-navigation.mts': 'export const openCreatorAccount=()=>{};',
   'handoff.mts': 'export const createHandoffFinisher=()=>()=>{},returnToDesktop=()=>{};',
@@ -72,7 +74,8 @@ async function initialize(saved, admitted = record, intent = null, options = {})
       desktop_adopted: options.adopted === true, full_review_intent: state.intent });
   }
   const fixture = { model: structuredClone(options.model ?? model), element, actions, hasModeAccess, manualPairingAction,
-    connectionLabel, helperClosed,
+    connectionLabel, helperClosed, download: options.download ?? null,
+    post(command) { calls.push({ action: command }); },
     journey: options.journey ?? { id: 'preview_available', title: 'Preview' },
     show(id, visible) { element(id).hidden = !visible; visibility.push([id, visible]); },
     openSurface(surface) { calls.push({ action: 'open', surface }); },
@@ -82,6 +85,8 @@ async function initialize(saved, admitted = record, intent = null, options = {})
       await admittedRead;
       if (message.action === 'snapshot') return snapshot();
       if (message.action === 'dismiss_browser_task') { state.task = null; return {}; }
+      // The desktop app takes the launch and the worker takes the draft, but neither has answered yet.
+      if (options.unanswered?.includes(message.action)) return new Promise(() => {});
       if (message.action === 'save_draft') {
         assert.equal(message.generation, state.generation);
         assert.equal(message.scope_id, state.record.draft_scope.scope_id);
@@ -92,13 +97,14 @@ async function initialize(saved, admitted = record, intent = null, options = {})
       throw Error('unexpected command');
     } };
   runInNewContext(bundle.outputFiles[0].text, { fixture, sessionStorage: saved,
-    location: { hash: `#journey=${admitted.journey_id}` },
+    location: { hash: options.byHand ? '' : `#journey=${admitted.journey_id}` },
     document: { querySelector: element, querySelectorAll: () => [] }, window: { addEventListener() {} },
-    chrome: { storage: { onChanged: { addListener: (listener) => listeners.push(listener) },
-      session: { get: async () => ({ [FULL_REVIEW_INTENT_KEY]: state.intent }) } } },
+    chrome: { tabs: { async create({ url }) { calls.push({ action: 'tab', url }); } },
+      storage: { onChanged: { addListener: (listener) => listeners.push(listener) },
+        session: { get: async () => ({ [FULL_REVIEW_INTENT_KEY]: state.intent }) } } },
     setTimeout: (callback, ms) => { const timer = setTimeout(callback, ms); timer.unref(); return timer; }, clearTimeout, console });
   await settle();
-  assert.notEqual(element('main').dataset.presentationReady, 'true', 'the task remains unrevealed before worker admission');
+  if (!options.byHand) assert.notEqual(element('main').dataset.presentationReady, 'true', 'the task remains unrevealed before worker admission');
   assert.equal(element('full-disclosure').hidden, true, 'nothing is restored before worker admission');
   admit(structuredClone(admitted));
   await settle(); await settle();
@@ -114,7 +120,7 @@ async function initialize(saved, admitted = record, intent = null, options = {})
 }
 
 
-for (const id of ['pairing_required', 'activation_required', 'full_ready', 'desktop_app_needed']) {
+for (const id of ['pairing_required', 'activation_required', 'full_ready', 'desktop_app_needed', 'desktop_update_needed']) {
   test(`Full ${id} has one desktop handoff instead of a competing setup workflow`, async () => {
     const full = structuredClone(model); full.status.consent.mode = 'full';
     const run = await initialize(storage(), record, null, { model: full, journey: { id, title: id, body: 'State-specific description', primaryLabel: 'Open analysis', tone: id === 'full_ready' ? 'success' : 'warning' } });
@@ -126,6 +132,67 @@ for (const id of ['pairing_required', 'activation_required', 'full_ready', 'desk
     assert.ok(run.calls.every(call => ['snapshot'].includes(call.action)));
   });
 }
+
+// Both buttons of the desktop card, driven by the journey that the page derives for a pairing state.
+async function desktopButtons(options) {
+  const full = structuredClone(model);
+  full.status = { consent: { mode: 'full' }, phase: 'identity', onlyfans_permission: true, local_service_permission: true };
+  const input = { status: full.status, desktopRuntimeReachable: false, desktopDownloadAvailable: Boolean(options.download) };
+  const journey = state => deriveCustomerJourney({ ...input, pairing: { state } }, { setup: true });
+  const run = await initialize(storage(), record, null, { ...options, model: full, journey: journey('unpaired') });
+  const ids = ['open-desktop', 'download-desktop'];
+  return { calls: run.calls, actions: run.fixture.actions,
+    show(state) {
+      run.fixture.model.pairing = { state, owns_attempt: true };
+      run.fixture.journey = journey(state);
+      run.fixture.render();
+      return ids.map(id => run.element(id)).filter(node => !node.hidden)
+        .map(node => [node.textContent, node.dataset.action, ...(node.disabled ? ['locked'] : [])]);
+    } };
+}
+const download = 'https://downloads.example.test/desktop';
+const openApp = ['Open desktop app', 'open_desktop'], compareCodes = ['Compare connection codes', 'pair'];
+const firstDownload = ['Download for Windows', 'install_desktop'], update = ['Download update', 'install_desktop'];
+
+test('only a desktop app that needs its update puts the download first', async () => {
+  for (const [byHand, usual] of [[false, openApp], [true, compareCodes]]) {
+    const waiting = byHand ? ['Cancel comparison', 'cancel'] : openApp;
+    const page = await desktopButtons({ byHand, download });
+    assert.deepEqual(page.show('pairing'), [waiting, firstDownload]);
+    assert.deepEqual(page.show('pairing_failed'), [usual, firstDownload]);
+    assert.deepEqual(page.show('desktop_update_needed'), [update, usual]);
+    await page.actions['open-desktop']();
+    assert.deepEqual(page.calls.at(-1), { action: 'tab', url: download });
+    if (byHand) {
+      await page.actions['download-desktop']();
+      assert.deepEqual(page.calls.at(-1), { action: 'pair' });
+    }
+    assert.deepEqual(page.show('pairing'), [waiting, firstDownload]);
+    const without = await desktopButtons({ byHand });
+    assert.deepEqual(without.show('desktop_update_needed'), [usual]);
+  }
+});
+
+test('a pending launch locks the button that opens the desktop app wherever it stands', async () => {
+  const page = await desktopButtons({ download, unanswered: ['prepare_launch'] });
+  page.show('desktop_update_needed');
+  void page.actions['download-desktop']();
+  assert.equal(page.calls.at(-1).action, 'prepare_launch');
+  assert.deepEqual(page.show('desktop_update_needed'), [update, [...openApp, 'locked']]);
+  assert.deepEqual(page.show('pairing_failed'), [[...openApp, 'locked'], firstDownload]);
+  assert.deepEqual(page.show('desktop_update_needed'), [update, [...openApp, 'locked']]);
+});
+
+test('the desktop download does not wait for the state of the setup page', async () => {
+  const page = await desktopButtons({ download, unanswered: ['save_draft'] });
+  page.show('desktop_update_needed');
+  void page.actions['desktop-back']();
+  assert.equal(page.calls.at(-1).action, 'save_draft');
+  await page.actions['download-desktop']();
+  assert.equal(page.calls.at(-1).action, 'save_draft', 'opening the app waits');
+  await page.actions['open-desktop']();
+  assert.deepEqual(page.calls.at(-1), { action: 'tab', url: download });
+});
 
 test('a deleted setup is registered again only on an explicit retry', async () => {
   const run = await initialize(storage());

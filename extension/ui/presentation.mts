@@ -12,7 +12,7 @@ export function manualPairingAction({ status, legal, pairing }: SurfaceModel) {
     || status?.consent.mode !== 'full' || !hasModeAccess(status, 'full')
     || pairing.desktop_attempt || pairing.desktop_control) return null;
   if (pairing.owns_attempt && ['pairing', 'compare'].includes(pairing.state)) return 'cancel';
-  return ['unpaired', 'desktop_not_ready', 'pairing_failed'].includes(pairing.state) ? 'pair' : null;
+  return ['unpaired', 'desktop_not_ready', 'desktop_update_needed', 'pairing_failed'].includes(pairing.state) ? 'pair' : null;
 }
 
 export function phaseLabel(status: ConsentStatus) {
@@ -56,15 +56,16 @@ export function canControlCapture(model: SurfaceModel) {
   return isPreview(model.status) || (isFullFamilyStatus(model.status)
     && model.connectionRecovery === 'idle' && model.status?.capture_control_owner === 'offline');
 }
-/** A missing delivery report also defaults to "disconnected". Only a
- * confirmed unpaired state establishes that there is no connection. */
+/** A missing delivery report also defaults to "disconnected". Only a confirmed
+ * unpaired state, or a desktop that refused to pair, establishes that there is
+ * no connection. */
 export function connectionLabel(model: SurfaceModel) {
   const { status, pairing, connectionRecovery, desktopRuntimeReachable } = model;
   if (!status) return 'Checking…';
   if (connectionRecovery === 'retrying') return 'Connecting…';
   if (pairing.state === 'unavailable') return 'Can’t check the connection right now.';
   if (pairing.state === 'compare' || pairing.state === 'pairing') return 'Connecting…';
-  if (pairing.state === 'unpaired') return 'Not connected';
+  if (pairing.state === 'unpaired' || pairing.state === 'desktop_update_needed') return 'Not connected';
   if (pairing.state === 'paired') {
     if (desktopRuntimeReachable && status.delivery?.transport_state === 'authenticated') return 'Connected';
     if (['authenticating', 'connecting'].includes(status.delivery?.transport_state)) return 'Connecting…';

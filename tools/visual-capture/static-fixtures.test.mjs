@@ -23,10 +23,10 @@ test('static capture covers extension surfaces, desktop onboarding, and every br
   const browserTaskFixtures = fixtures.filter((item) => item.surface === 'browser-task');
 
   assert.deepEqual(extensionFixtures.map((item) => item.name).sort(), Object.keys(SURFACE_STATES).sort());
-  assert.equal(fixtures.filter((item) => item.surface === 'setup').length, 39);
+  assert.equal(fixtures.filter((item) => item.surface === 'setup').length, 40);
   assert.equal(fixtures.filter((item) => item.surface === 'options').length, 4);
   for (const name of ['off', 'preview', 'paused', 'connect', 'comparing', 'full_ready', 'desktop_controlled', 'desktop_controlled_paused',
-    'start_choice', 'software_activation', 'software_activation_ready', 'mode_choice', 'mode_choice_full', 'full_review', 'desktop_app_needed', 'desktop_app_unavailable', 'pairing_compare']) {
+    'start_choice', 'software_activation', 'software_activation_ready', 'mode_choice', 'mode_choice_full', 'full_review', 'desktop_app_needed', 'desktop_update_needed', 'desktop_app_unavailable', 'pairing_compare']) {
     assert.equal(extensionFixtures.find((item) => item.name === name).surface, 'setup');
   }
   for (const name of ['software_activation', 'software_activation_ready']) assert.equal(extensionFixtures.find(item => item.name === name).state.fullIntent, true);
