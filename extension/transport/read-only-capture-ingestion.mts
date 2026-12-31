@@ -144,7 +144,7 @@ function messageDirection(record: Record<string, unknown>, senderId: string, cre
   return null;
 }
 
-function mapChat(observation: Observation, observedAt: string): ChatChange | null {
+function mapChat(observation: Observation): ChatChange | null {
   const { record } = observation;
   const chatId = identifier(firstDefined(record, [
     ['chat_id'],
@@ -170,17 +170,15 @@ function mapChat(observation: Observation, observedAt: string): ChatChange | nul
     ['changedAt'],
     ['lastMessage', 'createdAt'],
     ['last_message', 'created_at'],
-  ])) ?? observedAt;
-  if (chatId === null || platformUserId === null || updatedAt === null) return null;
+  ]));
+  if (chatId === null || platformUserId === null) return null;
+  const chat = { chat_id: chatId, platform_user_id: platformUserId, display_name: displayName };
+  // The time decides whether a chat is newer than a deletion, so an unknown one stays unknown.
   return {
     type: 'chat.upsert',
-    chat: {
-      chat_id: chatId,
-      record_kind: 'full',
-      platform_user_id: platformUserId,
-      display_name: displayName,
-      updated_at: updatedAt,
-    },
+    chat: updatedAt === null
+      ? { ...chat, record_kind: 'placeholder', updated_at: null }
+      : { ...chat, record_kind: 'full', updated_at: updatedAt },
   };
 }
 
@@ -299,8 +297,7 @@ export function mapPlatformObservation(observation: unknown): Mapping {
     )
   ) return invalid('malformed_observation', observation.event_type);
 
-  const observedAt = timestamp(observation.observed_at);
-  if (observedAt === null) return invalid('malformed_observation', observation.event_type);
+  if (timestamp(observation.observed_at) === null) return invalid('malformed_observation', observation.event_type);
   const input = {
     record: observation.record,
     source_path: observation.source_path,
@@ -308,7 +305,7 @@ export function mapPlatformObservation(observation: unknown): Mapping {
     context_chat_id: observation.context_chat_id,
   };
   const change = observation.event_type === 'chat.observed'
-    ? mapChat(input, observedAt)
+    ? mapChat(input)
     : mapMessage(input);
   if (change === null) {
     return invalid(

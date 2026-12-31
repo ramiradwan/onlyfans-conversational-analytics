@@ -336,7 +336,7 @@ test('canonical normalization never repairs malformed signer scalar types', () =
     assert.throws(() => normalizeSignerConversation({ ...conversation, ...changed }, context), { code: 'invalid_response' });
   }
   assert.equal(normalizeSignerMessage(message, context).message.direction, 'inbound');
-  assert.equal(normalizeSignerConversation(conversation, context).chat.updated_at, TRAVERSAL_TIME);
+  assert.equal(normalizeSignerConversation(conversation, context).chat.updated_at, null);
 });
 
 for (const variant of variants) {

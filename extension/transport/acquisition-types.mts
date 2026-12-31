@@ -149,6 +149,8 @@ export interface InventoryJob extends GenerationJob {
   phase: 'start' | 'inventory' | 'conversations' | 'closed' | 'failed';
   recent_window_days: number;
   lookup_exhausted?: boolean;
+  /** Lists in a row before this one that closed without reaching their end. */
+  unfinished_before?: number;
 }
 
 export interface ConversationJob extends GenerationJob {

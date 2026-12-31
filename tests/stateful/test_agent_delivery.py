@@ -27,6 +27,10 @@ def chat(number: int = 1, *, updated: int = 1, name: str | None = None, placehol
     return {"type": "chat.upsert", "chat": {"chat_id": f"chat-{number}", "record_kind": "placeholder" if placeholder else "full", "platform_user_id": None if placeholder else f"fan-{number}", "display_name": None if placeholder else name or f"Fan {number}", "updated_at": None if placeholder else f"2026-01-01T00:00:{updated:02d}Z"}}
 
 
+def chat_without_time(number: int = 1, *, person: str | None = None, name: str | None = None) -> dict:
+    return {"type": "chat.upsert", "chat": {"chat_id": f"chat-{number}", "record_kind": "placeholder", "platform_user_id": person or f"fan-{number}", "display_name": name, "updated_at": None}}
+
+
 def message(number: int = 1, *, chat_number: int | None = None, text: str | None = None) -> dict:
     return {"type": "message.upsert", "message": {"message_id": f"message-{number}", "chat_id": f"chat-{chat_number or number}", "sender_platform_user_id": f"fan-{chat_number or number}", "text": text or f"hi {number}", "sent_at": f"2026-01-01T00:01:{number:02d}Z", "direction": "inbound"}}
 
@@ -111,8 +115,8 @@ def model_error_code(error: ModelError) -> str:
     if "Unknown coverage" in detail: return "invalid_evidence"
     if "Coverage evidence" in detail: return "evidence_conflict"
     if "resurrected" in detail: return "tombstone_revive"
-    if "conflict" in detail: return "material_conflict"
     if "platform identity" in detail: return "identity_conflict"
+    if "conflict" in detail: return "material_conflict"
     if "Unsupported" in detail or "invalid" in detail: return "invalid_entity"
     return "invariant_failed"
 
@@ -464,6 +468,37 @@ def test_ag01_to_ag04_capture_noop_atomic_ack_and_restart_replay() -> None:
         replies = replay.replay(trace)
         assert replies[-1]["state"]["identity"]["acknowledged_source_seq"] == 2
         assert all({"request_id", "command", "before", "after", "result", "error", "model", "context", "requirements"} <= item.keys() for item in trace)
+
+
+def test_ag02_ag03_a_chat_without_a_time_only_fills_in_what_is_unknown() -> None:
+    driver = Driver()
+    try:
+        # A parent created by a message gains its person and name, and keeps them.
+        driver.parent_message(message(), chat(1, placeholder=True))
+        assert driver.capture(chat_without_time(1))["result"]["source_seq"] == 3
+        assert driver.capture(chat_without_time(1, name="Fan 1"))["result"]["source_seq"] == 4
+        for later in (chat_without_time(1), chat_without_time(1, name="Other"), chat(1, placeholder=True)):
+            assert driver.capture(later)["result"] is None
+        assert driver.parent_message(message(2, chat_number=1), chat(1, placeholder=True))["result"]["parentCreated"] is False
+        # A known time replaces it, and an unknown one never replaces a known one.
+        assert driver.capture(chat(1))["result"]["source_seq"] == 6
+        assert driver.capture(chat_without_time(1, name="Other"))["result"] is None
+        driver.capture(chat_without_time(2, name="Fan 2"))
+        for number, change in (
+            (1, chat_without_time(1, person="fan-3")),
+            (2, chat_without_time(2, person="fan-3")),
+            (2, {"type": "chat.upsert", "chat": chat(3)["chat"] | {"chat_id": "chat-2"}}),
+        ):
+            reply = driver.capture(change)
+            assert (reply["error"]["code"], reply["error"]["message"]) == (
+                "identity_conflict", f"Chat chat-{number} has conflicting platform identity")
+        # The confirmed baseline carries the record as it was sent.
+        driver.acknowledge(driver.model.last_source_seq)
+        build_ready_snapshot(driver)
+        state = driver.harness.command("read")["state"]
+        assert {"tombstone": False, "chat": chat_without_time(2, name="Fan 2")["chat"]} in state["chunks"][0]["records"]
+    finally:
+        driver.close()
 
 
 def test_ag04_ag08_replay_refills_only_acknowledged_slots_and_resumes_after_restart() -> None:
@@ -848,6 +883,10 @@ class General(RuleBasedStateMachine):
     @rule(number=st.integers(min_value=1, max_value=3))
     def dependency_closed_message(self, number: int) -> None:
         self.driver.parent_message(message(number), chat(number, placeholder=True))
+
+    @rule(number=st.integers(min_value=1, max_value=4), name=st.sampled_from((None, "Named", "Other")))
+    def chat_without_a_time(self, number: int, name: str | None) -> None:
+        self.driver.capture(chat_without_time(number, name=name))
 
     @rule(kind=st.sampled_from(("generation.started", "inventory.member", "inventory.ended", "conversation.history_started", "conversation.head_reconciled", "generation.closed")))
     def coverage_progression(self, kind: str) -> None:

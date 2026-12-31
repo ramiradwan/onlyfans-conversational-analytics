@@ -76,16 +76,16 @@ def decide_chat_update(existing: dict[str, Any] | None, incoming: dict[str, Any]
     old_kind, new_kind = existing.get("record_kind", "full"), incoming.get("record_kind", "full")
     if old_kind not in {"placeholder", "full"} or new_kind not in {"placeholder", "full"}:
         raise ModelError("Chat record_kind must be placeholder or full")
+    old_person, new_person = existing.get("platform_user_id"), incoming.get("platform_user_id")
+    if old_person is not None and new_person is not None and old_person != new_person:
+        raise ModelError(f"Chat {chat_id} has conflicting platform identity")
     if old_kind == "full" and new_kind == "placeholder":
         return "noop", clone(existing)
     if old_kind == "placeholder" and new_kind == "full":
         return "replace", incoming
     if old_kind == "placeholder":
-        if material_equal(existing, incoming):
-            return "noop", clone(existing)
-        raise ModelError("Placeholder chat has conflicting material")
-    if existing.get("platform_user_id") != incoming.get("platform_user_id"):
-        raise ModelError("Chat has conflicting platform identity")
+        filled = {key: incoming.get(key) if value is None else value for key, value in existing.items()}
+        return ("noop" if material_equal(existing, filled) else "replace"), filled
     old_time, new_time = existing.get("updated_at"), incoming.get("updated_at")
     if not isinstance(old_time, str) or not isinstance(new_time, str):
         raise ModelError("Chat has an invalid updated_at")

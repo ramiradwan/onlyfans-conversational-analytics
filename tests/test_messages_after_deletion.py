@@ -1,6 +1,8 @@
 """Ordinary delivery and deliberate imports on either side of a creator deletion."""
 import json
+import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -85,6 +87,73 @@ def test_delivery_after_deletion(history, kind, via_snapshot, with_chat):
         assert db.execute("SELECT display_name FROM account_chats").fetchone()[0] == CHAT
 
 
+EARLIER, LATER = ({"createdAt": at} for at in (BEFORE, AFTER))
+# The last message in a chat's list entry.
+LAST_MESSAGES = {"1": None, "2": "not an object", "3": {"createdAt": "not a time"}, "4": EARLIER, "5": LATER}
+
+
+@pytest.fixture(scope="module", params=["signer", "passive"])
+def extension(request):
+    """The extension's own updates for chats that are new to it (1x) and that it has delivered before (2x)."""
+    listed = {group + number: last for group in "12" for number, last in LAST_MESSAGES.items()}
+    chats = [dict(frames.chat(cid), platform_user_id=cid, display_name=f"Synthetic {cid}") for cid in listed]
+    entries = [{"withUser": {"id": cid, "name": f"Synthetic {cid}"},
+                "lastMessage": {"id": cid, **last} if isinstance(last, dict) else last} for cid, last in listed.items()]
+    program = """
+import { chatUpdates } from './extension/tests/chat-list-scenario.mjs';
+console.log(JSON.stringify(await chatUpdates(...JSON.parse(process.argv[2]))));
+"""
+    arguments = [request.param, entries, [chat for chat in chats if chat["chat_id"].startswith("2")]]
+    produced = subprocess.run(["node", "--input-type=module", "-", json.dumps(arguments)], input=program, text=True,
+                              capture_output=True, check=True, timeout=20, cwd=Path(__file__).resolve().parents[1])
+    return request.param, chats, json.loads(produced.stdout)
+
+
+def send_chats(history, key, origin, chats):
+    for seq, chat in enumerate(chats, 1):
+        event = frames.delta(seq, {"type": "chat.upsert", "chat": chat}, origin=origin)
+        assert history.commit_delta(key, event).status == "accepted"
+
+
+@pytest.mark.parametrize("kind", ["account", "conversation", "participant"])
+@pytest.mark.parametrize("via_snapshot", [False, True])
+def test_only_a_known_later_time_brings_a_deleted_chat_back(history, extension, kind, via_snapshot):
+    origin, chats, updates = extension
+    old = [frames.raw_message("old", "11")]
+    key, _ = frames.commit_base_snapshot(history, chats=chats, messages=old)
+    retention = CreatorVaultRetention(history.database, clock=lambda: CUT)
+    for cid in (chat["chat_id"] for chat in chats):
+        if kind == "conversation":
+            retention.delete_conversation(ACCOUNT, cid)
+        elif kind == "participant":
+            retention.delete_participant(ACCOUNT, cid)
+    if kind == "account":
+        retention.delete_all(ACCOUNT)
+    if via_snapshot:
+        frames.commit_base_snapshot(history, stream_id=uuid4(), chats=updates["snapshot"], messages=old)
+    else:
+        send_chats(history, key, origin, updates["sent"])
+    with history.database.read() as db:
+        assert dict(db.execute("SELECT chat_id,display_name FROM account_chats")) == {
+            "15": "Synthetic 15", "25": "Synthetic 25"}
+
+
+def test_a_new_chat_without_a_time_is_listed_like_a_chat_without_messages(tmp_path, extension):
+    origin, chats, updates = extension
+    repositories = create_canonical_repositories("sqlite", canonical_path=tmp_path / "store.db")
+    key, _ = frames.commit_base_snapshot(repositories.history)
+    send_chats(repositories.history, key, origin, updates["sent"])
+    new = [cid for cid in (chat["chat_id"] for chat in chats) if cid.startswith("1")]
+    with repositories.history.database.read() as db:
+        stored = db.execute("""SELECT chat_id,platform_user_id,display_name,upstream_updated_at IS NULL
+                               FROM account_chats WHERE chat_id<'2' ORDER BY chat_id""").fetchall()
+        assert [tuple(row) for row in stored] == [(cid, cid, f"Synthetic {cid}", cid < "14") for cid in new]
+    repositories.projection.catch_up(ACCOUNT)
+    shown = {item.pop("conversation_id"): item for item in repositories.projection.window_snapshot(ACCOUNT)["conversations"]}
+    for cid in new:
+        assert shown[cid] == {**shown["14"], "platform_user_id": cid, "display_name": f"Synthetic {cid}"}
+
+
 def test_unexpected_ignored_message_rolls_back_checkpoint(history):
     key, _ = frames.commit_base_snapshot(history)
     with history.database.transaction() as db:
@@ -105,7 +174,6 @@ def test_clock_rollback_never_reopens_a_removed_interval(history):
 
 
 def test_delete_all_fences_a_page_already_read_and_last_reader_clears_the_log(tmp_path, monkeypatch):
-    from pathlib import Path
     from app.persistence.backup import _pinned_read_snapshot
     from app.persistence.history import ProjectionReplayPending
     from tests.kept_connections import connections_kept

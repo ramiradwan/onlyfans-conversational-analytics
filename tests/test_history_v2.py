@@ -686,6 +686,34 @@ def test_conversation_coverage_requires_inventory_end() -> None:
     assert history.coverage(ACCOUNT_ID)["phase"] == "backfilling"
 
 
+def test_reading_closed_before_its_inventory_ended_gives_way_to_a_new_one() -> None:
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    key, _ = commit_base_snapshot(history)
+    authorize_history(history)
+    at = "2026-07-19T10:01:00Z"
+
+    def observe(generation, kind, **fields):
+        result = history.commit_delta(key, delta(history.checkpoint(key) + 1, {
+            "type": "coverage.observed", "evidence": {"type": kind, "generation_id": generation, **fields},
+        }))
+        assert result.status == "accepted"
+        return history.coverage(ACCOUNT_ID)
+
+    failed, following = str(uuid4()), str(uuid4())
+    for generation in (failed, following):
+        observe(generation, "generation.started", as_of=at, authorization_revision="consent-1")
+        assert observe(generation, "inventory.member", conversation_id="chat-1")["phase"] == "discovering"
+        if generation == failed:
+            closed = observe(generation, "generation.closed", closed_at=at)
+            assert (closed["status"], closed["reason"]) == ("partial", "inventory_not_frozen")
+    observe(following, "inventory.ended", observed_at=at)
+    observe(following, "conversation.head_reconciled", conversation_id="chat-1", reconciled_through=at)
+    observe(following, "conversation.history_started", conversation_id="chat-1", earliest_observed_at=None, observed_at=at)
+    complete = observe(following, "generation.closed", closed_at=at)
+    assert (complete["status"], complete["reason"]) == ("complete", None)
+
+
 def test_new_nonmember_chat_invalidates_complete_coverage_but_retains_complete_as_of() -> None:
     repositories = create_canonical_repositories("memory")
     history = repositories.history

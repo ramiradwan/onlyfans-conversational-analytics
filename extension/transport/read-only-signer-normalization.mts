@@ -80,7 +80,7 @@ export function normalizeSignerConversation(record: unknown, context: Observatio
     creatorPlatformId: context.creatorPlatformId,
     conversationId: null,
   });
-  if (change.type !== 'chat.upsert' || change.chat.record_kind !== 'full') invalidCanonical();
+  if (change.type !== 'chat.upsert') invalidCanonical();
   return { type: change.type, chat: change.chat };
 }
 

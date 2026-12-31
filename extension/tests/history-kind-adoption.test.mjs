@@ -32,14 +32,14 @@ test('optional conversation head fields retain the canonical boundary', () => {
 });
 
 test('reviewed prerelease pin binds all release coordinates', () => {
-  assert.equal(SIGNER_RELEASE.version, '0.6.0-rc.6');
-  assert.equal(SIGNER_RELEASE.tag, 'v0.6.0-rc.6');
-  assert.equal(SIGNER_RELEASE.release_id, 490107734);
-  assert.equal(SIGNER_RELEASE.asset_id, 911092903);
-  assert.equal(SIGNER_RELEASE.archive, 'local-authenticated-read-connector-0.6.0-rc.6.tgz');
-  assert.equal(SIGNER_RELEASE.sha256, '8674c145e7af33422409a66b09faf7a7a773e8df3e69da5daa2025aa1b2774c8');
-  assert.equal(SIGNER_RELEASE.source_revision, 'b6117810635bd2d99f7c886c8059e10ffe7a6a6f');
-  assert.equal(SIGNER_RELEASE.source_tree, '5631e7956d73b970c1574caf932d4640a760d200');
+  assert.equal(SIGNER_RELEASE.version, '0.6.0-rc.7');
+  assert.equal(SIGNER_RELEASE.tag, 'v0.6.0-rc.7');
+  assert.equal(SIGNER_RELEASE.release_id, 505863151);
+  assert.equal(SIGNER_RELEASE.asset_id, 980368178);
+  assert.equal(SIGNER_RELEASE.archive, 'local-authenticated-read-connector-0.6.0-rc.7.tgz');
+  assert.equal(SIGNER_RELEASE.sha256, '71316e1ac0d7e411b61981a0fd9ca98896e6c939835c7ea8ef0faaef3013c9b5');
+  assert.equal(SIGNER_RELEASE.source_revision, 'f265e9e31a78003e05e1ce9de207f3e5bc46dd17');
+  assert.equal(SIGNER_RELEASE.source_tree, '060d68818cd91cf9206927174068a7a62072d272');
 });
 
 test('archive tampering retains version but never acquires byte authorization', async () => {

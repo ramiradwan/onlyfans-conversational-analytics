@@ -55,17 +55,31 @@ test('full chats upgrade placeholders and placeholders never downgrade full reco
   assert.equal(mergeChat(fullChat(), placeholder()).action, 'noop');
 });
 
-test('equal-version chat conflict and platform identity conflict fail explicitly', () => {
+test('a placeholder only fills in what is unknown', () => {
+  const named = placeholder({ platform_user_id: 'fan-1', display_name: 'Alex' });
+  assert.deepEqual(mergeChat(placeholder(), named), { action: 'replace', value: named });
+  for (const incoming of [named, placeholder(), { ...named, display_name: null }, { ...named, display_name: 'Different' }]) {
+    assert.deepEqual(mergeChat(named, incoming), { action: 'noop', value: named });
+  }
+  const timed = { ...named, updated_at: '2026-07-18T10:00:00Z' };
+  assert.deepEqual(mergeChat(named, timed), { action: 'replace', value: timed });
+  assert.deepEqual(mergeChat(timed, { ...named, updated_at: '2026-07-18T11:00:00Z' }), { action: 'noop', value: timed });
+});
+
+test('two different persons conflict for every record kind', () => {
+  const other = { platform_user_id: 'fan-2', updated_at: '2026-07-18T11:00:00Z' };
+  for (const existing of [fullChat(), placeholder({ platform_user_id: 'fan-1' })]) {
+    for (const incoming of [fullChat(other), placeholder(other)]) {
+      assert.throws(() => mergeChat(existing, incoming),
+        (error) => error instanceof InvariantViolation && error.code === 'identity_conflict');
+    }
+  }
+});
+
+test('equal-version chat conflict fails explicitly', () => {
   assert.throws(
     () => mergeChat(fullChat(), fullChat({ display_name: 'Different' })),
     (error) => error instanceof InvariantViolation && error.code === 'material_conflict',
-  );
-  assert.throws(
-    () => mergeChat(fullChat(), fullChat({
-      platform_user_id: 'fan-2',
-      updated_at: '2026-07-18T11:00:00Z',
-    })),
-    (error) => error instanceof InvariantViolation && error.code === 'identity_conflict',
   );
 });
 
