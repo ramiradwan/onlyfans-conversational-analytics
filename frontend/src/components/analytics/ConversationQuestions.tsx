@@ -8,16 +8,17 @@ import { formatMessageTime } from '../../analytics/formatAnalytics';
 import { activityWeekMs, type QuestionId } from '../../analytics/questionContract';
 import { initialQuestionDates, localDate, localMinute, makeActivityPlan, makeQuestionPlan } from '../../analytics/questionWindow';
 import { useInterrupted } from '../../hooks/useInterrupted';
-import { usePageStatus } from '../../hooks/usePageStatus';
+import { quiet, usePageStatus } from '../../hooks/usePageStatus';
 import { useQuietReturn, useSavedResults } from '../../hooks/useStartupMessage';
-import { isFailure } from '../../services/startupCopy';
+import { appError, asFailure } from '../../services/startupCopy';
 import { createQuestionStore, type QuestionStore } from '../../store/questionStore';
 import { bridgeTransportStore, type BridgeTransportStore, type TransportListener } from '../../store/transportStore';
 import { Panel, VisuallyHidden } from '../ui';
 import { Covered, useOpenUncovered } from '../ui/Covered';
+import { Missing, ReadSign } from '../ui/Missing';
+import { ReadShape } from '../ui/ReadShape';
 import { ResultSlot } from '../ui/ResultSlot';
 import { WaitingWords } from '../ui/StartupStatus';
-import { StartupCard } from '../ui/StateCard';
 
 const labels: Record<QuestionId, string> = {
   'no_later_creator_reply.v1': 'No later reply from you',
@@ -59,17 +60,19 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
     return () => { unsubscribe(); questions.actions.dispose(); };
   }, [questions, transport]);
   const enabled = state.catalog?.questions.find((item) => item.question === question)?.enabled === true;
-  const busy = state.status === 'running' || state.status === 'loading';
+  const listing = state.canRun && !state.catalog;
+  const busy = state.status === 'running' || listing;
   const interrupted = useInterrupted(transport);
   const choices = (Object.keys(labels) as QuestionId[]).filter(id => id === question
     || state.catalog?.questions.some(item => item.question === id && item.enabled));
-  const { startup, renewing } = useSavedResults('analytics', Boolean(state.result), busy || !state.canRun);
-  const failure = startup !== null && isFailure(startup) ? startup : null;
-  usePageStatus(startup && !failure ? { label: startup, sentence: 'You can run a question after that.', waiting: true } : null);
+  const { startup, renewing } = useSavedResults('questions', Boolean(state.result), busy || !state.canRun);
+  const failure = asFailure(startup) ?? (state.failure && { missing: 'questions' as const, ...state.failure });
+  usePageStatus(typeof startup === 'string' ? { label: startup, sentence: 'You can run a question after that.', waiting: true } : failure ? quiet : null);
+  const missing = state.answerFailure ? { missing: 'answer' as const, ...state.answerFailure } : failure;
   const feedback = renewing || startup ? null : (!state.canRun ? state.message : validation ?? (busy
-    ? state.status === 'running' ? 'Checking saved conversations…' : 'Loading available questions…'
+    ? listing ? 'Loading available questions…' : 'Checking saved conversations…'
     : state.message));
-  const feedbackError = state.canRun && !startup && (Boolean(validation) || state.status === 'error');
+  const feedbackError = state.canRun && !startup && Boolean(validation);
   const result = state.result;
   const resultsLive = useQuietReturn(renewing, result && String(state.pageNumber));
   const activityResult = result?.question.plan.question === 'participant_activity_decline.v1';
@@ -82,28 +85,30 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
       if (activity) setChosenTime({ account: creatorAccountId, value: through });
       setValidation(null);
       void questions.actions.run(plan);
-    } catch (error) { setValidation(error instanceof Error ? error.message : 'Choose a valid date range.'); }
+    } catch (error) { setValidation(error instanceof Error ? error.message : appError); }
   }
   function changeDates(field: 'start' | 'end', value: string) {
     setDates((previous) => ({ ...previous, [field]: value }));
     setValidation(null);
     questions.actions.invalidate('Dates changed. Run the question again.');
   }
+  const blocked = interrupted || Boolean(failure);
   return <>
-    <Covered cover={failure && <StartupCard message={failure} />}>
     <Panel component="section" aria-labelledby="conversation-questions-title" sx={{ p: { xs: 2, sm: 3 }, minWidth: 0 }}
       data-journey-state="questions.controls">
       <Stack spacing={2}>
-        <Box>
+        <Stack direction="row" sx={{ alignItems: 'center' }}>
           <VisuallyHidden as="h2" id="conversation-questions-title">Conversation questions</VisuallyHidden>
           <Typography variant="body2" color="text.secondary">
             Find saved conversations and inspect the messages behind each result.
           </Typography>
-        </Box>
+          <ReadSign failure={missing} />
+        </Stack>
+        <Covered cover={asFailure(startup) && <Missing failure={failure}><ReadShape kind="text" width="70%" /></Missing>}>
         <Stack component="form" onSubmit={submit} spacing={2}>
           <QuestionField
             value={question}
-            disabled={interrupted}
+            disabled={blocked}
             onChange={(id) => {
               setQuestion(id);
               setValidation(null);
@@ -115,7 +120,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             </MenuItem>)}
           </QuestionField>
           {activity ? (
-            <TextField size="small" type="datetime-local" label="Compare through" value={through} disabled={interrupted} sx={{ maxWidth: 440 }}
+            <TextField size="small" type="datetime-local" label="Compare through" value={through} disabled={blocked} sx={{ maxWidth: 440 }}
               onChange={(event) => {
                 setChosenTime({ account: creatorAccountId, value: event.target.value });
                 setValidation(null);
@@ -124,32 +129,33 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
               slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: localMinute(new Date()) } }} />
           ) : (
             <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ maxWidth: 440 }}>
-              <TextField size="small" type="date" label="Start date" value={dates.start} disabled={interrupted} onChange={(event) => changeDates('start', event.target.value)}
+              <TextField size="small" type="date" label="Start date" value={dates.start} disabled={blocked} onChange={(event) => changeDates('start', event.target.value)}
                 slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: localDate(new Date()) } }} fullWidth />
-              <TextField size="small" type="date" label="End date" value={dates.end} disabled={interrupted} onChange={(event) => changeDates('end', event.target.value)}
+              <TextField size="small" type="date" label="End date" value={dates.end} disabled={blocked} onChange={(event) => changeDates('end', event.target.value)}
                 slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: localDate(new Date()) } }} fullWidth />
             </Stack>
           )}
           <Typography variant="caption" color="text.secondary">
             Dates use {Intl.DateTimeFormat().resolvedOptions().timeZone}.
           </Typography>
-          <Stack direction="row" spacing={1}>
-            <Button size="small" type="submit" variant="contained" aria-busy={busy} disabled={!enabled || !state.canRun || (busy && !renewing)} aria-disabled={renewing}>Run question</Button>
-            {!state.catalog && state.canRun && !busy && <Button size="small" variant="outlined" onClick={() => void questions.actions.catalog()}>Try again</Button>}
-          </Stack>
           <Box>
-            <WaitingWords renewing={renewing} color="text.secondary">Checking saved conversations…</WaitingWords>
-            <Typography
-              variant="body2"
-              role={feedbackError ? 'alert' : 'status'}
-              aria-live={feedbackError ? 'assertive' : 'polite'}
-              color={feedbackError ? 'error.main' : 'text.secondary'}
-              tabIndex={feedback ? 0 : undefined}
-              data-question-status="feedback"
-              sx={{ lineHeight: '1.25rem', height: { xs: '3.75rem', sm: '2.5rem' }, overflow: 'clip' }}
-            >
-              {state.message && feedback ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
-            </Typography>
+            <Button size="small" type="submit" variant="contained" aria-busy={busy} disabled={blocked || !enabled || !state.canRun || (busy && !renewing)} aria-disabled={renewing}>Run question</Button>
+          </Box>
+          <Box data-question-status="feedback" sx={{ height: { xs: '3.75rem', sm: '2.5rem' }, overflow: 'clip' }}>
+            <Missing failure={asFailure(startup) ? null : missing}>
+              <WaitingWords renewing={renewing} color="text.secondary">Checking saved conversations…</WaitingWords>
+              <Typography
+                variant="body2"
+                role={feedbackError ? 'alert' : 'status'}
+                aria-live={feedbackError ? 'assertive' : 'polite'}
+                color={feedbackError ? 'error.main' : 'text.secondary'}
+                tabIndex={feedback ? 0 : undefined}
+                sx={{ lineHeight: '1.25rem' }}
+              >
+                {busy || missing ? <><ReadShape kind="text" width="min(90%, 320px)" />
+                  {!missing && <VisuallyHidden>{feedback}</VisuallyHidden>}</> : state.message && feedback ? <span data-journey-state="questions.unavailable">{feedback}</span> : feedback}
+              </Typography>
+            </Missing>
           </Box>
         </Stack>
         <Typography variant="caption" color="text.secondary">
@@ -186,7 +192,7 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
                 {row.reason === 'participant_activity_decline'
                   ? <><TableCell align="right">{row.earlier_messages}</TableCell><TableCell align="right">{row.recent_messages}</TableCell></>
                   : <TableCell>{formatMessageTime(row.latest_evidence_at)}</TableCell>}
-                <TableCell>{row.evidence.map((reference, n) => <Button key={reference.message_ref} size="small" variant="outlined" disabled={interrupted}
+                <TableCell>{row.evidence.map((reference, n) => <Button key={reference.message_ref} size="small" variant="outlined" disabled={blocked}
                   data-result-key={JSON.stringify([reference.conversation_ref, reference.message_ref])} aria-label={activityResult ? undefined : `View source ${n + 1} for conversation ${index + 1}`} onClick={() => void questions.actions.openSource(reference)}>
                   {activityResult
                     ? Date.parse(reference.sent_at) < Date.parse(result.question.cutoff) - activityWeekMs ? 'Earlier week message' : 'Recent week message'
@@ -201,9 +207,9 @@ export function ConversationQuestions({ controller, transport = bridgeTransportS
             <Button size="small" variant="outlined" disabled={interrupted || !result.next_cursor || state.pageNumber >= 50} onClick={() => void questions.actions.next()}>Next page</Button>
           </Stack>
         </Stack>}</ResultSlot></Box>}
+        </Covered>
       </Stack>
     </Panel>
-    </Covered>
     <MessageCard origin="questions" state={state} actions={questions.actions} />
   </>;
 }

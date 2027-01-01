@@ -127,7 +127,7 @@ describe('navigation policy lifecycle', () => {
     await vi.waitFor(() => expect(store!.getState().status).toBe('ready'));
     return read;
   }
-  it('retains the exact pin across filters/pages and clears it on explicit reload', async () => {
+  it('retains the exact pin across filters and pages', async () => {
     const read = await setup(); const pin = `sha256:${(store!.getState().result as FindingsResponse).navigation.policy!.sha256}`;
     for (const [direction, category] of [
       ['inbound', null],
@@ -139,8 +139,6 @@ describe('navigation policy lifecycle', () => {
     }
     await store!.actions.read(0);
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: pin }), expect.any(AbortSignal));
-    await store!.actions.reload();
-    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ expected_navigation_sha256: null }), expect.any(AbortSignal));
   });
   it('clears the pin for a different baseline or session', async () => {
     const read = await setup();

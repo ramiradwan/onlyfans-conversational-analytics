@@ -8,6 +8,7 @@ import type {
 } from './analyticsContract';
 import type { AnalyticsDateRange } from './analyticsRange';
 import type { Counting } from '../protocol/types';
+import type { ReadFailure } from '../utils/failure';
 
 export interface AnalyticsTopicMetric {
   id: string;
@@ -103,24 +104,22 @@ export interface AnalyticsCountingState {
   counting: Counting | null;
 }
 
-/** What follows a failed read: the app asks again by itself, asking again can help, or it can't. */
-export type AnalyticsRecovery = 'repeats' | 'retry' | 'none';
-
 export type AnalyticsReadState =
   | { status: 'renewing'; data: null; isRefreshing: false; message: null }
   | { status: 'loading'; data: null; isRefreshing: false; message: string }
   | { status: 'building'; data: AnalyticsReadModel; isRefreshing: false; message: string; previousStatus: AnalyticsFrameStatus }
   | AnalyticsCountingState
-  | { status: 'unavailable'; data: null; isRefreshing: false; message: string }
+  | { status: 'unavailable'; data: null; isRefreshing: false }
   /** `repeating` means that the refresh failed and the app tries again. */
   | { status: AnalyticsFrameStatus; data: AnalyticsReadModel; isRefreshing: boolean; repeating?: boolean; message: string | null }
   | {
       status: 'error';
       data: AnalyticsReadModel | null;
       isRefreshing: false;
-      /** What is wrong or what happens next, where more is known than that the read failed. */
+      /** What is wrong, where more is known than that the read failed. */
       message: string | null;
-      recovery: AnalyticsRecovery;
+      /** Null when nothing was read. */
+      failure: ReadFailure | null;
       previousStatus: AnalyticsFrameStatus | null;
     };
 

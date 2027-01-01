@@ -7,7 +7,7 @@ import PauseCircleOutline from '@mui/icons-material/PauseCircleOutlined';
 import PersonOutline from '@mui/icons-material/PersonOutlined';
 import PieChartOutline from '@mui/icons-material/PieChartOutlined';
 import Schedule from '@mui/icons-material/Schedule';
-import { Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, Popover, Skeleton, Stack,
+import { Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, Popover, Stack,
   ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
 import { visuallyHidden } from '@mui/utils';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
@@ -22,20 +22,22 @@ import { CARD_ROWS, MESSAGES_PER_PAGE, closeMessages, compareNote, countBasis, c
 import type { FindingsScope } from '../../analytics/findingsPublication';
 import { formatCount, formatMessageTime } from '../../analytics/formatAnalytics';
 import { evidenceKey } from '../../analytics/questionContract';
-import { useInterrupted } from '../../hooks/useInterrupted';
-import { usePageStatus } from '../../hooks/usePageStatus';
+import { useInterrupted, useResultsConnection } from '../../hooks/useInterrupted';
+import { quiet, usePageStatus } from '../../hooks/usePageStatus';
 import { useFindingSource, useLongGap, useResultLayout, useSavedResults, useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
-import { isFailure } from '../../services/startupCopy';
+import { asFailure } from '../../services/startupCopy';
 import { createFindingsStore, findingsBinding, type createFindingsPresentation, type FindingsState, type FindingsStore } from '../../store/findingsStore';
 import type { LiteralsStore } from '../../store/literalsStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
 import { effectTokens } from '../../theme';
+import type { ReadFailure } from '../../utils/failure';
 import { Covered, useOpenUncovered } from '../ui/Covered';
+import { Missing, ReadSign } from '../ui/Missing';
 import { OnboardingSpot, OnboardingStatus } from '../ui/OnboardingCard';
 import { Panel } from '../ui/Panel';
+import { ReadShape } from '../ui/ReadShape';
 import { ResultSlot } from '../ui/ResultSlot';
 import { LoadingCaption } from '../ui/Skeletons';
-import { StartupCard } from '../ui/StateCard';
 
 const initialDirection: FindingsDirection = 'inbound';
 const findingBarArrival = keyframes(effectTokens.motion.keyframes.barArrival);
@@ -60,7 +62,7 @@ function Switch<T extends string>({ label, value, options, change, chips = false
       change(options[index].id);
     }} sx={{ flexWrap: 'wrap', maxWidth: '100%', width: 'fit-content', minWidth: 0, gap: chips ? 0.75 : 0,
       ...(chips && { bgcolor: 'transparent', border: 0, boxShadow: 'none', p: 0 }),
-      '&& .MuiToggleButton-root': { m: 0, px: 1.75, minWidth: 0, minHeight: 40, whiteSpace: 'normal', overflowWrap: 'anywhere',
+      '&& .MuiToggleButton-root': { m: 0, px: chips ? 1.75 : 1, minWidth: 0, minHeight: 40, whiteSpace: 'normal', overflowWrap: 'anywhere',
         ...(chips && { borderRadius: '999px', border: 1, borderColor: 'divider',
           // Without a track, the chosen one has the fill and the tints of any other chosen thing.
           '&.Mui-selected': { bgcolor: 'action.selected', color: 'action.selectedForeground', boxShadow: 'none', '--bridge-palette-action-hover': 'inherit' } }) } }}>
@@ -240,56 +242,61 @@ function CardLabel({ text, short }: { text: string; short: string }) {
 
 const twoColumns = { '@container (min-width: 798px)': { gridTemplateColumns: 'minmax(0,1fr) minmax(0,1.15fr)', gap: '40px' } };
 
-// Hidden shapes only hold their space, so an error in place of the results keeps the size of the card. Without a message, the header says what goes on.
-function CardShapes({ message, hidden = false }: { message: string | null; hidden?: boolean }) {
-  return <Box aria-hidden={hidden || !message || undefined} sx={{ ...grid, ...cell, gap: '20px', ...twoColumns, visibility: hidden ? 'hidden' : undefined }}>
+function FindingsHead({ children, sign }: { children: ReactNode; sign?: ReactNode }) {
+  return <Box className="onboarding-surface-head" sx={{ containerType: 'inline-size', position: 'relative', pr: '30px' }}>
+    <OnboardingSpot icon="insights" />
+    {children}
+    <Box sx={{ position: 'absolute', right: -14, top: 10, height: 20, display: 'flex' }}>{sign}</Box>
+  </Box>;
+}
+
+// The same columns hold the title, loading shapes and results.
+function CardShapes({ message, title, sign, hidden = false }: { message: string | null; title: string; sign?: ReactNode; hidden?: boolean }) {
+  return <Box aria-hidden={hidden || undefined} sx={{ ...grid, ...cell, gap: '20px', ...twoColumns, visibility: hidden ? 'hidden' : undefined }}>
     <Box sx={{ minWidth: 0 }}>
-      <Box className="onboarding-surface-head" aria-hidden="true">
-        <Skeleton animation={false} variant="rounded" width={40} height={40} sx={{ flexShrink: 0 }} />
-        <Skeleton animation={false} variant="rounded" width="60%" height="1em" />
-      </Box>
+      <FindingsHead sign={sign}>{title}</FindingsHead>
       <Stack spacing={1}>
-        <Skeleton animation={false} variant="rounded" className="onboarding-surface-title" width="92%" height="1em" />
-        <Skeleton animation={false} variant="rounded" width="58%" height="1.5rem" />
-        <Skeleton animation={false} variant="rounded" width="85%" height="1rem" />
+        <ReadShape kind="text" width="92%" />
+        <ReadShape kind="number" width="58%" step={1} />
+        <ReadShape kind="text" width="85%" step={2} />
         <Box role="status" aria-live="polite" sx={{ visibility: message ? undefined : 'hidden' }}><LoadingCaption variant="caption">{message ?? '\u00a0'}</LoadingCaption></Box>
       </Stack>
     </Box>
     <Stack spacing={1}>
-      {[72, 72, 100].map((height, i) => <Skeleton key={i} animation={false} variant="rounded" height={height} sx={{ borderRadius: '16px' }} />)}
-      <Box sx={{ pt: '12px' }}><Skeleton animation={false} variant="rounded" width="45%" height={44} /></Box>
+      {[72, 72, 100].map((height, i) => <Stack key={i} spacing={1.5} sx={{ height, py: 1.5 }}>
+        <ReadShape kind="text" width="46%" step={i} /><ReadShape kind="bar" step={i} />
+      </Stack>)}
+      <Box sx={{ pt: '12px', height: 56 }}><ReadShape kind="text" width="45%" step={4} /></Box>
     </Stack>
   </Box>;
 }
 
-function FindingsCard({ title, first = false, busy = false, silent = false, updating, 'data-journey-state': journeyState, children, rows }: {
-  title: string; first?: boolean; busy?: boolean; silent?: boolean; updating?: boolean; 'data-journey-state'?: 'findings.unavailable'; children?: ReactNode; rows?: ReactNode;
+function FindingsCard({ sign, title, first = false, busy = false, silent = false, updating, 'data-journey-state': journeyState, children, rows }: {
+  sign?: ReactNode; title: string; first?: boolean; busy?: boolean; silent?: boolean; updating?: boolean;
+  'data-journey-state'?: 'findings.unavailable'; children?: ReactNode; rows?: ReactNode;
 }) {
   const titleId = useId();
   return <Box component="section" className="onboarding-surface" data-composition="first-value"
     aria-label={busy ? title : undefined} aria-labelledby={busy ? undefined : titleId} aria-busy={busy || undefined}
-    data-visual="findings-summary" data-journey-state={journeyState}
+    data-read-glow={busy || undefined} data-visual="findings-summary" data-journey-state={journeyState}
     sx={theme => ({ width: '100%', maxWidth: '68rem', fontFamily: theme.typography.fontFamily, containerType: 'inline-size',
       '&.onboarding-surface': { py: '20px', px: { xs: '24px', md: '40px' }, ...(first && theme.effects.ambientGlow(theme)) } })}>
-    <Box sx={grid}>
-      {(busy || journeyState) && <CardShapes message={busy && !silent ? labels.checking : null} hidden={!busy} />}
+    <Box sx={{ ...grid, position: 'relative' }}>
+      {(busy || journeyState) && <CardShapes sign={busy && sign} title={title} message={busy && !silent ? labels.checking : null} hidden={!busy} />}
       {!busy && <Box sx={{ ...grid, ...cell, gap: '20px', ...(rows && twoColumns) }}>
-        <Box sx={{ minWidth: 0, ...(journeyState && { display: 'flex', flexDirection: 'column' }) }}>
-          <Box className="onboarding-surface-head" sx={{ containerType: 'inline-size' }}>
-            <OnboardingSpot icon="insights" />
+        <Box sx={{ minWidth: 0 }}>
+          <FindingsHead sign={sign}>
             <Box sx={{ ...grid, minWidth: 0 }}>
               <Box component="h2" id={titleId} aria-label={title} sx={{ ...cell, m: 0, font: 'inherit', letterSpacing: 'inherit',
-                '@container (max-width: 18rem)': { textTransform: 'none', letterSpacing: 'normal' }, ...(updating && visuallyHidden) }}>
+                '@container (max-width: 18rem)': { textTransform: 'none', letterSpacing: 'normal' }, ...((updating) && visuallyHidden) }}>
                 {first ? <CardLabel text={title} short="First insights" /> : title}
               </Box>
               <Box aria-live="polite" sx={{ ...cell, textTransform: 'none' }}>
                 {updating && <LoadingCaption variant="caption"><CardLabel text={labels.checking} short="Checking…" /></LoadingCaption>}
               </Box>
             </Box>
-          </Box>
-          {/* The sentence and its button sit in the middle of the space that the results would take. */}
-          {journeyState ? <Box sx={{ flex: 1, display: 'grid', placeContent: 'center', justifyItems: 'center' }}>{children}</Box>
-            : children}
+          </FindingsHead>
+          {children}
         </Box>
         {rows}
       </Box>}
@@ -302,8 +309,8 @@ const loadingBlock = {
   '& *': { visibility: 'hidden' },
 };
 
-function FindingsSummary({ result, title, first, updating, changing, selected, choose }: Choices & {
-  result: FindingsResponse | null; title: string; first: boolean; updating: boolean; changing: boolean;
+function FindingsSummary({ result, sign, title, first, updating, changing, selected, choose }: Choices & {
+  result: FindingsResponse | null; sign: ReactNode; title: string; first: boolean; updating: boolean; changing: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const actionRef = useRef<HTMLButtonElement>(null);
@@ -327,7 +334,7 @@ function FindingsSummary({ result, title, first, updating, changing, selected, c
     '@container (max-width: 20rem)': { maxWidth: 'max(4em, 70%)' },
   } : {};
   return <>
-    <FindingsCard title={title} first={first} updating={updating || waiting} rows={(hasRows || action) && <Stack spacing={2.5} aria-hidden={changing} inert={changing}
+    <FindingsCard sign={sign} title={title} first={first} updating={updating || waiting} rows={(hasRows || action) && <Stack spacing={2.5} aria-hidden={changing} inert={changing}
       sx={{ minWidth: 0, ...(changing && { '&& button': loadingBlock }) }}>
       {hasRows && <ResultSlot empty={!result}>{result && task && <Stack component="ul" sx={list} aria-label={words.list}>
         {rows.map((row, index) => <TopicRow key={row.category_id} {...{ result, task, row, index, first, selected, choose }} />)}
@@ -368,44 +375,44 @@ function TopicMessages({ renewing, category, heading, state, changing, actions, 
   const headingId = useId();
   const interrupted = useInterrupted();
   const entry = { minHeight: 48, borderRadius: '12px' };
+  const entries = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 17rem), 1fr))', gap: 1 };
+  const problem = failed && state.failure ? { missing: 'topicMessages' as const, ...state.failure } : null;
+  const placeholders = <Box sx={entries}>{Array.from({ length: MESSAGES_PER_PAGE }, (_, i) =>
+    <Box key={i} data-testid="message-placeholder" sx={{ ...entry, display: 'flex', alignItems: 'center' }}>
+      <ReadShape kind="text" width="75%" step={i} />
+    </Box>)}</Box>;
   return <Panel component="section" aria-labelledby={headingId}>
     <Stack spacing={2}>
       <Stack direction="row" sx={{ alignItems: 'start', gap: 1, flexWrap: 'wrap' }}>
         <Typography id={headingId} component="h2" variant="h6" ref={heading} tabIndex={-1} sx={{ flex: '1 1 12rem' }}>
           <ResultSlot empty={renewing}>{messageTitle(filter.task, label)}</ResultSlot>
         </Typography>
+        <ReadSign failure={problem} />
         {/* Clearing the topic filter also requests all phrases again. */}
         <Button disabled={interrupted} sx={{ minHeight: 40 }} size="small" variant="outlined" aria-label={renewing ? undefined : closeMessages(label)} onClick={close}>{labels.close}</Button>
       </Stack>
       <ResultSlot empty={renewing}><Stack spacing={2} inert={changing} aria-hidden={changing} sx={changing ? { '&& button, && .MuiTypography-root': loadingBlock } : {}}>
         {task && row && <Typography>{messagesSentence(task, row)} {trend?.sentence}</Typography>}
-        {failed ? <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
-          <Typography role="status">{labels.failed}</Typography>
-          <Button variant="outlined" sx={{ minHeight: 44 }} disabled={interrupted} onClick={() => void actions.retryPage()}>{labels.retry}</Button>
-        </Stack> : <>
-          {loading && <Box role="status" sx={visuallyHidden}>{labels.opening}</Box>}
-          {!loading && !items.length && <Typography>{labels.noMessages}</Typography>}
-          <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 17rem), 1fr))', gap: 1 }}>
-            {loading ? Array.from({ length: MESSAGES_PER_PAGE }, (_, i) =>
-              <Skeleton key={i} data-testid="message-placeholder" variant="rounded" animation={false} sx={entry} />)
-              : items.map(({ reference, assessment }, i) => {
-                const repeat = task?.task === 'concept_mentions' && items[i - 1]?.reference.message_ref === reference.message_ref;
-                const tags = [assessment === 'partial' && labels.partial, repeat && labels.repeat].filter(Boolean);
-                return <Button key={evidenceKey(reference)} data-result-key={JSON.stringify([reference.conversation_ref, reference.message_ref, reference.span])} variant="outlined" aria-label={[openMessage(reference.sent_at), ...tags].join(' ')}
-                  disabled={interrupted} onClick={() => void actions.openSource(reference)} sx={{ ...entry, gap: 1, flexWrap: 'wrap' }}>
-                  {formatMessageTime(reference.sent_at)}
-                  {tags.map(tag => <Typography key={String(tag)} variant="caption">{tag}</Typography>)}
-                </Button>;
-              })}
-          </Box>
-          {page && page.total > page.limit && <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.previousMessages} disabled={interrupted || !page.offset || !state.result}
-              onClick={() => void actions.read(Math.max(0, page.offset - page.limit))}>{labels.previous}</Button>
-            <Typography variant="numericBody">{pageRange(page)}</Typography>
-            <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.nextMessages} disabled={interrupted || !page.has_more || !state.result || page.offset + page.limit > 1_000_000}
-              onClick={() => void actions.read(page.offset + page.limit)}>{labels.next}</Button>
-          </Stack>}
-        </>}
+        {loading && <Box role="status" sx={visuallyHidden}>{labels.opening}</Box>}
+        {!loading && !failed && !items.length && <Typography>{labels.noMessages}</Typography>}
+        {failed || loading ? <Missing failure={problem}>{placeholders}</Missing> : <Box sx={entries}>
+            {items.map(({ reference, assessment }, i) => {
+              const repeat = task?.task === 'concept_mentions' && items[i - 1]?.reference.message_ref === reference.message_ref;
+              const tags = [assessment === 'partial' && labels.partial, repeat && labels.repeat].filter(Boolean);
+              return <Button key={evidenceKey(reference)} data-result-key={JSON.stringify([reference.conversation_ref, reference.message_ref, reference.span])} variant="outlined" aria-label={[openMessage(reference.sent_at), ...tags].join(' ')}
+                disabled={interrupted} onClick={() => void actions.openSource(reference)} sx={{ ...entry, gap: 1, flexWrap: 'wrap' }}>
+                {formatMessageTime(reference.sent_at)}
+                {tags.map(tag => <Typography key={String(tag)} variant="caption">{tag}</Typography>)}
+              </Button>;
+            })}
+          </Box>}
+        {page && page.total > page.limit && <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.previousMessages} disabled={interrupted || !page.offset || !state.result}
+            onClick={() => void actions.read(Math.max(0, page.offset - page.limit))}>{labels.previous}</Button>
+          <Typography variant="numericBody">{pageRange(page)}</Typography>
+          <Button sx={{ minHeight: 40 }} size="small" aria-label={labels.nextMessages} disabled={interrupted || !page.has_more || !state.result || page.offset + page.limit > 1_000_000}
+            onClick={() => void actions.read(page.offset + page.limit)}>{labels.next}</Button>
+        </Stack>}
       </Stack></ResultSlot>
     </Stack>
   </Panel>;
@@ -413,103 +420,62 @@ function TopicMessages({ renewing, category, heading, state, changing, actions, 
 
 interface Props {
   baseline: FindingsScope | null; controller?: FindingsStore; literalsController?: LiteralsStore;
-  publicationFailed?: boolean;
+  /** What follows a failed read of the report itself. */
+  publicationFailure?: ReadFailure | null;
   publicationPending?: boolean;
+  /** The first report is still being built. */
+  publicationBuilding?: boolean;
   presentation?: ReturnType<typeof createFindingsPresentation>;
   transport?: Pick<BridgeTransportStore, 'getState' | 'subscribe'>;
-  onRefreshBaseline?: () => Promise<void>;
-}
-interface RefreshRun {
-  ready: boolean; current: () => boolean; invalidate: () => void; finish: () => void;
 }
 export function TaskFindings(props: Props) {
   const transport = props.transport ?? bridgeTransportStore;
   const account = useSyncExternalStore(transport.subscribe, () => transport.getState().creatorAccountId);
   return <FindingsSession key={account ?? 'unbound'} {...props} transport={transport} />;
 }
-function FindingsSession({ publicationFailed, publicationPending, baseline, controller, literalsController, presentation, transport = bridgeTransportStore, onRefreshBaseline }: Props) {
+function FindingsSession({ publicationFailure, publicationPending, publicationBuilding, baseline, controller, literalsController, presentation, transport = bridgeTransportStore }: Props) {
   const store = useMemo(() => controller ?? createFindingsStore(undefined, { presentation }), [controller, presentation]);
   const state = useStore(store);
-  const { version, renewing, blocked, startup: analytics, shownBefore } = useSavedResults('analytics', Boolean(state.result || state.retained),
-    Boolean(publicationPending || state.status === 'loading' || baseline && !state.result && !state.retained && state.status === 'unavailable'), 'findings');
+  const { version, renewing, blocked, startup: analytics, shownBefore } = useSavedResults('topics', Boolean(state.result || state.retained),
+    Boolean(publicationPending || state.status === 'loading' || baseline && !state.result && !state.retained && state.status === 'unavailable'));
   const interrupted = useInterrupted(transport);
   const [direction, setDirection] = useState<FindingsDirection>(initialDirection);
   const [category, setCategory] = useState<Selection | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshRevision, setRefreshRevision] = useState(0);
   const categoryHeading = useRef<HTMLHeadingElement>(null);
   const focusCategory = useRef(false);
-  const refreshScope = useRef<object | null>(null);
-  const pendingRefresh = useRef<RefreshRun | null>(null);
-  const requestedWindow = baseline ? JSON.stringify(baseline.requested_window) : null;
-  const lastRequestedWindow = useRef(requestedWindow);
-  useLayoutEffect(() => {
-    if (requestedWindow !== null) {
-      if (lastRequestedWindow.current !== requestedWindow) pendingRefresh.current?.invalidate();
-      lastRequestedWindow.current = requestedWindow;
-    }
-  }, [requestedWindow]);
-  useLayoutEffect(() => {
-    const scope = {};
-    refreshScope.current = scope;
-    return () => {
-      refreshScope.current = null;
-      pendingRefresh.current?.invalidate();
-    };
-  }, [store, transport, onRefreshBaseline, direction, category]);
   const binding = findingsBinding(baseline, direction, category?.filter);
   useLayoutEffect(() => {
     const sync = () => store.actions.setContext(baseline, transport.getState(), direction, category?.filter, publicationPending);
     const unsubscribe = transport.subscribe(sync); sync();
-    const run = pendingRefresh.current;
-    if (run?.ready) {
-      run.ready = false;
-      if (!run.current()) run.finish();
-      else {
-        try { void Promise.resolve(store.actions.reload()).then(run.finish, run.finish); }
-        catch { run.finish(); }
-      }
-    }
     return unsubscribe;
-  }, [baseline, direction, category, store, transport, refreshRevision, blocked, version, publicationPending]);
+  }, [baseline, direction, category, store, transport, blocked, version, publicationPending]);
   useEffect(() => () => store.actions.dispose(), [store]);
-  const inbox = useStartupMessage('inbox');
-  const connection = useSyncExternalStore(transport.subscribe, () => {
-    const current = transport.getState();
-    if (current.protocolError?.fatal && !current.protocolError.retryable) return 'failed';
-    return current.connection === 'connected' && current.readModelState === 'realtime' ? 'ready' : 'waiting';
-  });
+  const conversations = useStartupMessage('conversations');
+  const connection = useResultsConnection(transport);
   const checking = useStartupState('findings') === 'checking';
   const failed = connection === 'failed';
-  // The store sets publicationFailed only while it repeats the lookup of the saved analysis by itself.
-  const repeating = !failed && (state.retrying || Boolean(publicationFailed));
-  const startup = failed ? null : analytics ?? inbox;
-  const failure = startup !== null && isFailure(startup) ? startup : null;
-  const opening = startup !== null && !failure;
-  usePageStatus(opening ? { label: startup, sentence: 'The page fills in by itself.', waiting: true } : null);
+  // Null when there is no report to read, or when the header says that the connection failed.
+  const problem = failed ? null : publicationFailure ?? state.failure;
+  const startup = failed ? null : analytics ?? conversations;
+  const start = asFailure(startup);
+  const failure = failed ? { missing: 'topics' as const, recovery: 'invalid' as const } : start ?? (problem && { missing: 'topics' as const, ...problem });
+  const opening = typeof startup === 'string';
   const results = useRef<HTMLDivElement>(null);
   const directions = useRef<HTMLDivElement>(null);
-  const failedDirection = state.failedDirection;
-  const restored = state.result?.direction;
-  useLayoutEffect(() => {
-    if (!restored || restored === direction) return;
-    setDirection(restored);
-    setCategory(current => state.binding === findingsBinding(baseline, restored, current?.filter) ? current : null);
-    if (directions.current?.contains(document.activeElement)) {
-      directions.current.querySelector<HTMLButtonElement>(`[value="${restored}"]`)?.focus({ preventScroll: true });
-    }
-  }, [baseline, restored, state.binding]);
   const pending = !failed && (checking || connection === 'waiting' || publicationPending
     || (baseline && state.binding !== binding) || state.status === 'loading');
   const result = failed ? null : state.result ?? state.retained;
   const changing = Boolean(result && result.direction !== direction);
   const dialog = useFindingSource(state, store.actions, renewing || state.replacing && !changing);
   // The empty places of earlier results also stay under the card of a failure, so a dialog and the focus can come back to them.
-  const emptied = renewing || (failure !== null && shownBefore && !result);
-  const shown = result !== null || emptied;
+  const emptied = renewing && !failure || start?.recovery === 'restart' && shownBefore && !result;
+  const shown = (result !== null || emptied) && !(failure?.recovery === 'none' && (publicationFailure || state.replacing));
   const task = result && shownTask(result);
+  const waiting = !failed && (publicationBuilding || state.status === 'building');
+  usePageStatus(opening ? { label: startup, sentence: '', waiting: true }
+    : start || failure && !shown && !pending && !waiting && failure.recovery !== 'repeats' ? quiet : null);
   const waitingForTopics = task?.availability === 'pending' && !task.complete_messages && !rankRows(task).length;
-  const firstInsight = shown && state.firstInsight;
+  const firstInsight = shown && !failure && state.firstInsight;
   const insightTitle = firstInsight ? labels.first : labels.seen;
   const choose = (next: Selection) => {
     focusCategory.current = true;
@@ -535,101 +501,38 @@ function FindingsSession({ publicationFailed, publicationPending, baseline, cont
       categoryHeading.current?.focus();
     }
   }, [category, state.result, state.binding, binding]);
-  async function refresh() {
-    const scope = refreshScope.current;
-    if (!scope || pendingRefresh.current) return;
-    const identity = () => {
-      const value = transport.getState();
-      return JSON.stringify([value.creatorAccountId, value.session, value.connection, value.readModelState]);
-    };
-    let original: string | null = null;
-    let invalidated = false;
-    let finished = false;
-    let queued = false;
-    let unsubscribe = () => {};
-    const release = () => {
-      const dispose = unsubscribe;
-      unsubscribe = () => {};
-      try { dispose(); } catch { /* Cleanup must not strand the refresh. */ }
-    };
-    const run: RefreshRun = {
-      ready: false,
-      current: () => {
-        try {
-          return !finished && !invalidated && pendingRefresh.current === run
-            && refreshScope.current === scope && identity() === original;
-        } catch { return false; }
-      },
-      invalidate: () => { invalidated = true; release(); },
-      finish: () => {
-        if (finished) return;
-        finished = true;
-        release();
-        if (pendingRefresh.current === run) {
-          pendingRefresh.current = null;
-          if (refreshScope.current) setRefreshing(false);
-        }
-      },
-    };
-    pendingRefresh.current = run;
-    setRefreshing(true);
-    try {
-      original = identity();
-      unsubscribe = transport.subscribe(() => { if (!run.current()) run.invalidate(); });
-      if (onRefreshBaseline) await onRefreshBaseline();
-      if (run.current()) {
-        run.ready = true;
-        queued = true;
-        setRefreshRevision(value => value + 1);
-      }
-    } catch { /* A failed baseline refresh must not reload its previous identity. */ }
-    finally {
-      if (!queued) run.finish();
-    }
-  }
   return <Box component="section" aria-label={labels.tab} data-journey-state="findings.controls"
     sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-    <Covered cover={failure && <StartupCard message={failure} />}><Stack spacing={2}>
+    <Stack spacing={2}>
     <Stack ref={directions} data-reserved-region="findings-intro">
       <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5,
         '& [role="radio"]': { width: '3.5rem' } }}>
         <Typography variant="body2" color="text.secondary" data-region-content>{labels.direction}</Typography>
-        <Switch label={labels.direction} value={direction} change={setDirection} disabled={interrupted}
+        <Switch label={labels.direction} value={direction} change={setDirection} disabled={interrupted || !shown && failure?.recovery === 'none'}
           options={(Object.keys(from) as FindingsDirection[]).map(id => ({ id, text: from[id] }))} />
       </Stack>
-      <Stack role="status" direction="row" sx={{ height: 36, gap: 1, alignItems: 'center' }}>
-        {failedDirection && result && <>
-          <Typography component="span" variant="body2">Couldn’t show {from[failedDirection]}.</Typography>
-          <Button disabled={interrupted} onClick={() => {
-            directions.current?.querySelector<HTMLButtonElement>(`[value="${failedDirection}"]`)?.focus();
-            setDirection(failedDirection);
-          }}>{labels.retry}</Button>
-        </>}
-      </Stack>
     </Stack>
-    <Covered cover={startup !== null && shown && <FindingsCard title={insightTitle} busy silent />}>
+    <Covered cover={startup && shown && <Missing failure={start}><FindingsCard title={insightTitle} busy silent sign={<ReadSign failure={start} />} /></Missing>}>
       <Stack ref={results} spacing={2}>
         <>
           {shown ? <Stack spacing={2} data-journey-state="findings.results">
-            <FindingsSummary key={changing && result?.publication.publication_id !== baseline?.publication_id ? 'stale' : 'current'}
+            <FindingsSummary sign={<ReadSign failure={!start && (publicationFailure || state.replacing) ? failure : null} retained={Boolean(result) && !emptied} />} key={changing && result?.publication.publication_id !== baseline?.publication_id ? 'stale' : 'current'}
               result={result} title={insightTitle} first={firstInsight} updating={!emptied && state.status === 'loading'} changing={changing}
               selected={category?.filter} choose={choose} />
             {category && <TopicMessages renewing={emptied} category={category} heading={categoryHeading} state={state} changing={changing}
               actions={{ ...store.actions, openSource: dialog.actions.openSource }} close={close} />}
           </Stack>
-            : pending || startup ? <FindingsCard title={insightTitle} busy silent={startup !== null} />
+            : pending || startup || failure ? <Missing failure={failure} sx={{ maxWidth: '68rem' }}>
+              <FindingsCard title={insightTitle} sign={<ReadSign failure={failure} />} busy silent={Boolean(startup || failure)} />
+            </Missing>
               : <FindingsCard title={insightTitle} data-journey-state="findings.unavailable">
-                {!failed && state.status === 'building' ? <OnboardingStatus tone="neutral">{labels.waiting}</OnboardingStatus> : <>
-                  <OnboardingStatus tone="attention">{repeating ? labels.unavailable + ' ' + labels.keepsTrying : labels.unavailable}</OnboardingStatus>
-                  {!repeating && (state.established || state.status === 'error') && (baseline || refreshing) && <Button variant="outlined" disabled={interrupted || refreshing}
-                    sx={{ mt: 2, minHeight: 44 }} onClick={() => void refresh()}>{labels.retry}</Button>}
-                </>}
+                <OnboardingStatus tone="neutral">{labels.waiting}</OnboardingStatus>
               </FindingsCard>}
         </>
-        {((baseline && result && !waitingForTopics) || emptied) && <LiteralFindings renewing={emptied} baseline={baseline} direction={direction}
+        {shown && ((baseline && result && !waitingForTopics) || emptied) && <LiteralFindings renewing={emptied} baseline={baseline} direction={direction}
           conversation={null} category={category?.filter} controller={literalsController} transport={transport} />}
       </Stack>
-    </Covered></Stack></Covered>
-    <MessageCard {...dialog} />
+    </Covered></Stack>
+    <MessageCard origin="topics" {...dialog} />
   </Box>;
 }

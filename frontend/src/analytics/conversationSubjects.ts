@@ -1,14 +1,14 @@
 
 import { z } from 'zod';
 
-import { FindingsClientError, readBoundedFindingsJson } from './findingsClient';
+import { failedRead, FindingsClientError, readBoundedFindingsJson } from './findingsClient';
 import { FindingsContractError, instantMicros } from './findingsContract';
 import { publication } from './findingsPublication';
 import { literalKey, subjectKey } from './literalsContract';
 import { evidenceKey, expectedAccountRef, reportEvidence, type ReportEvidence } from './questionContract';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
-import { readStoreData } from '../services/startupReadiness';
+import { readStoreData, type ReadSignal } from '../services/startupReadiness';
 
 const instant = z.string().datetime({ offset: true });
 const count = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -63,11 +63,11 @@ export const refusedReport = () => new FindingsClientError('building', 'This rep
 
 async function readFailure(response: Response, request: PageRequest) {
   const { status } = response;
-  if (status === 401 || status === 403) return new FindingsClientError('unavailable', 'Your session ended.');
   const { data } = refusal.safeParse(await readBoundedFindingsJson(response, 4096).catch(() => null));
   if (status === 503 && data?.detail.code.startsWith('report_')) return refusedReport();
+  const failure = failedRead(status);
   // A newer report refuses the cursor of the last one, so the read starts again.
-  return new FindingsClientError('error', 'The report could not be read.', status >= 500 || Boolean(request.rowCursor));
+  return request.rowCursor && failure.recovery === 'invalid' ? new FindingsClientError('error') : failure;
 }
 
 async function verifyReport(value: unknown, request: PageRequest): Promise<ConversationSubjectsPage> {
@@ -128,7 +128,7 @@ export function createConversationSubjectsClient(fetcher = globalThis.fetch.bind
   const sources = createQuestionApi({ fetcher, store: 'fan' });
   return {
     evidence: (reference: ReportEvidence, signal: AbortSignal) => sources.evidence(reference, signal, false),
-    async read(request: PageRequest, signal: AbortSignal) {
+    async read(request: PageRequest, signal: ReadSignal) {
       const params = new URLSearchParams({ request_version: 'analytics-findings-request.v1', conversation_id: request.conversationId });
       if (request.subjectId) params.set('subject_id', String(request.subjectId));
       if (request.rowCursor) params.set('row_cursor', request.rowCursor);

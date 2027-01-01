@@ -2,7 +2,6 @@ import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { useCallback, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
 
@@ -31,14 +30,14 @@ import { theme } from '../src/theme';
 import AnalyticsView from '../src/views/AnalyticsView';
 import { analyticsUpdateFixture } from './analyticsFixture';
 import { context } from './questionFixture';
+import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
 import { announcements, pass } from './renewal';
 
 let store: FindingsStore;
 let literalStore: LiteralsStore;
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 afterEach(() => { cleanup(); store?.actions.dispose(); literalStore?.actions.dispose(); vi.unstubAllGlobals(); });
-function setup(overrides: Partial<FindingsClient> = {}, view: 'grouped' | null = null, onRefreshBaseline?: () => Promise<void>,
-  parentRefresh?: (setBaseline: (value: FindingsScope | null) => void) => Promise<void>) {
+function setup(overrides: Partial<FindingsClient> = {}, view: 'grouped' | null = null) {
   const api: FindingsClient = { read: vi.fn(async (request) => parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request)),
     evidence: vi.fn(async (reference) => findingsSource(reference)), ...overrides };
   store = createFindingsStore(api, { view }); let state = context(); const listeners = new Set<() => void>();
@@ -47,15 +46,10 @@ function setup(overrides: Partial<FindingsClient> = {}, view: 'grouped' | null =
   literalStore = createLiteralsStore(literalApi);
   const transport = { getState: () => state, subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; } };
   const ownedStore = store;
-  const panel = (nextBaseline: FindingsScope | null, nextStore = ownedStore, nextTransport = transport, refresh = onRefreshBaseline) =>
+  const panel = (nextBaseline: FindingsScope | null, nextStore = ownedStore, nextTransport = transport) =>
     <ThemeProvider theme={theme}><TaskFindings baseline={nextBaseline} controller={nextStore} literalsController={literalStore}
-      transport={nextTransport} onRefreshBaseline={refresh} /></ThemeProvider>;
-  function Parent() {
-    const [accepted, setAccepted] = useState<FindingsScope | null>(baseline);
-    const refresh = useCallback(async () => { await parentRefresh?.(setAccepted); }, [parentRefresh]);
-    return panel(accepted, ownedStore, transport, refresh);
-  }
-  const rendered = render(parentRefresh ? <Parent /> : panel(baseline));
+      transport={nextTransport} /></ThemeProvider>;
+  const rendered = render(panel(baseline));
   return { api, literalApi, rendered, transport,
     rerender: (nextBaseline: FindingsScope | null, nextStore = ownedStore, nextTransport = transport) => rendered.rerender(panel(nextBaseline, nextStore, nextTransport)),
     revisit: () => render(panel(baseline)),
@@ -209,76 +203,40 @@ describe('TaskFindings', () => {
       expect(read.mock.calls.map(([r]) => r.direction)).toEqual(['inbound', 'all', 'all', 'all']);
     });
 
-  it('restores the displayed direction and waits for a manual retry', async () => {
+  it('keeps the requested direction selected and recovers without a press', async () => {
     let fail = true;
     const read = vi.fn<FindingsClient['read']>(async request => {
-      if (request.direction === 'all' && fail) throw new FindingsClientError('error', '');
+      if (request.direction === 'all' && fail) throw new FindingsContractError();
       return parseFindings(findingsResponse(request), request);
     });
     setup({ read });
-    const topics = await screen.findByRole('list', { name: 'Most common topics' });
-    const phrases = screen.getByRole('button', { name: 'Show phrases' });
-    const fans = screen.getByRole('radio', { name: 'Fans' });
-    fans.focus();
-    fireEvent.keyDown(fans, { key: 'ArrowLeft' });
-    const retry = await screen.findByRole('button', { name: 'Try again' });
-    expect(screen.getByRole('radio', { checked: true })).toBe(fans);
-    expect(document.activeElement).toBe(fans);
-    expect(screen.getByRole('list', { name: 'Most common topics' })).toBe(topics);
-    expect(screen.getByRole('button', { name: 'Show phrases' })).toBe(phrases);
-    expect(retry.closest('[role="status"]')?.textContent).toContain('Both');
-    expect(read).toHaveBeenCalledTimes(2);
-    fail = false;
-    fireEvent.click(retry);
-    await waitFor(() => expect(store.getState().result?.direction).toBe('all'));
-    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
-    expect(read.mock.calls.map(([r]) => r.direction)).toEqual(['inbound', 'all', 'all']);
+    await screen.findByRole('list', { name: 'Most common topics' });
+    const both = screen.getByRole('radio', { name: 'Both' });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(both);
+      await act(async () => vi.advanceTimersByTimeAsync(3100));
+      expect(both.getAttribute('aria-checked')).toBe('true');
+      expect(screen.queryByRole('list')).toBeNull();
+      expect(screen.getByRole('button', { name: /Topics couldn’t load/ })).toBeTruthy();
+      fail = false;
+      await act(async () => vi.advanceTimersByTimeAsync(4000));
+      expect(store.getState().result?.direction).toBe('all');
+      expect(screen.queryByRole('button', { name: /couldn’t load/ })).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
-  it('restores the summary if a direction fails while a topic is opening', async () => {
-    let finish!: () => void;
-    const read = vi.fn<FindingsClient['read']>(async request => {
-      if (request.direction === 'all') throw new FindingsClientError('error', '');
-      if (request.category_filter) await new Promise<void>(resolve => { finish = resolve; });
-      return parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request);
-    });
-    setup({ read });
-    const topic = await screen.findByRole('button', { name: /^Example topic/ });
-    const summary = store.getState().result;
-    fireEvent.click(topic);
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
-    expect(read).toHaveBeenCalledTimes(2);
-    finish();
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
-    await screen.findByRole('button', { name: 'Try again' });
-    expect(screen.getByRole('radio', { checked: true }).textContent).toBe('Fans');
-    expect(store.getState().result).toBe(summary);
-    expect(screen.getByRole('button', { name: /^Example topic/ })).toBe(topic);
-    expect(topic.getAttribute('aria-pressed')).toBe('false');
-    expect(screen.queryByRole('heading', { name: /^Messages about/ })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Show phrases' })).toBeTruthy();
-    expect(read.mock.calls.map(([r]) => r.direction)).toEqual(['inbound', 'inbound', 'all']);
-    fireEvent.click(topic);
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(4));
-    finish();
-    expect(await screen.findByRole('button', { name: /^Open the message from/ })).toBeTruthy();
-  });
-
-  it('keeps retry next to the switch and out of the way of later controls', async () => {
-    setup({ read: async request => {
-      if (request.direction === 'all') throw new FindingsClientError('error', '');
-      return parseFindings(findingsResponse(request), request);
-    } });
-    const topics = await screen.findByRole('button', { name: 'See all topics' });
-    const group = screen.getByRole('radiogroup', { name: 'Messages from' });
-    const intro = group.closest('[data-reserved-region="findings-intro"]')!;
-    const slot = intro.querySelector('[role="status"]');
-    fireEvent.click(screen.getByRole('radio', { name: 'Both' }));
-    const retry = await screen.findByRole('button', { name: 'Try again' });
-    expect(retry.closest('[role="status"]')).toBe(slot);
-    expect(getComputedStyle(slot!).position).not.toBe('fixed');
-    expect(retry.compareDocumentPosition(topics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  it('names missing phrases when the first read fails', async () => {
+    const { literalApi } = setup();
+    vi.mocked(literalApi.read).mockRejectedValue(new FindingsClientError('error', ''));
+    const phrases = await screen.findByRole('button', { name: 'Show phrases' });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(phrases);
+      await act(async () => vi.advanceTimersByTimeAsync(12500));
+      expect(screen.getByRole('button', { name: 'Phrases couldn’t load. Show details' })).toBeTruthy();
+      expect(screen.queryByRole('table', { name: 'Phrases in messages' })).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it('opens phrases for the chosen direction during a findings read', async () => {
@@ -387,24 +345,6 @@ describe('TaskFindings', () => {
     }
   });
 
-  it('keeps the accepted topic page when a different direction fails', async () => {
-    const read = vi.fn<FindingsClient['read']>(async request => {
-      if (request.direction === 'outbound' && request.category_filter) throw new FindingsClientError('error', '');
-      return parseFindings(request.category_filter ? findingsFilteredResponse(request) : findingsResponse(request), request);
-    });
-    setup({ read });
-    fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
-    const message = await screen.findByRole('button', { name: /^Open the message from/ });
-    const page = store.getState().result;
-    fireEvent.click(screen.getByRole('radio', { name: 'You' }));
-    await screen.findByRole('button', { name: 'Try again' });
-    expect(screen.getByRole('radio', { name: 'Fans', checked: true })).toBeTruthy();
-    expect(store.getState().result).toBe(page);
-    expect(message.isConnected).toBe(true);
-    fireEvent.click(message);
-    expect(await screen.findByRole('dialog')).toBeTruthy();
-  });
-
   it('does not restore a choice from an invalidated publication', async () => {
     let release!: () => void;
     const hold = new Promise<void>(resolve => { release = resolve; });
@@ -421,7 +361,7 @@ describe('TaskFindings', () => {
       await act(async () => release());
       await act(async () => vi.advanceTimersByTimeAsync(12500));
     } finally { vi.useRealTimers(); }
-    await screen.findByText('Insights aren’t available right now. The app keeps trying.');
+    expect(screen.getByRole('button', { name: 'Topics couldn’t load. Show details' })).toBeTruthy();
     expect(screen.queryByRole('list')).toBeNull();
     expect(screen.queryByText('Phrases in messages')).toBeNull();
   });
@@ -436,7 +376,7 @@ describe('TaskFindings', () => {
     await waitFor(() => expect(store.getState().status).toBe('loading'));
     const loading = screen.getByRole('region', { name: 'Insights', busy: true });
     expect(screen.queryByText('Phrases in messages')).toBeNull();
-    expect(loading.querySelectorAll('.MuiSkeleton-root')).toHaveLength(9);
+    expect(loading.querySelectorAll('[data-placeholder]')).toHaveLength(10);
     expect(within(loading).queryByText('Loading saved text analysis…')).toBeNull();
     expect(within(loading).queryByRole('progressbar')).toBeNull();
     expect(within(loading).queryByText(/fully read|\d\s*%|updates by itself/)).toBeNull();
@@ -624,10 +564,16 @@ describe('TaskFindings', () => {
       expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
       await act(async () => vi.advanceTimersByTimeAsync(12000));
       expect(attempt).toBe(3);
+      expect(screen.getByRole('button', { name: 'Messages couldn’t load. Show details' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      // The room of the messages stays, so the section keeps its height.
+      expect(screen.getAllByTestId('message-placeholder')).toHaveLength(10);
+      expect(row.isConnected).toBe(true);
+      await act(async () => vi.advanceTimersByTimeAsync(2000));
+      expect(attempt).toBe(4);
     } finally { vi.useRealTimers(); account.mockRestore(); }
-    await screen.findByText('We couldn’t open these messages.');
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await screen.findByRole('button', { name: /Open the message from/ });
+    expect(screen.queryByText(/couldn’t load/)).toBeNull();
     expect(api.read).toHaveBeenCalledTimes(5);
     expect(card?.isConnected).toBe(true);
     const close = screen.getByRole('button', { name: 'Close messages about Example topic' });
@@ -635,6 +581,18 @@ describe('TaskFindings', () => {
     fireEvent.click(close);
     expect(document.activeElement).toBe(row);
     expect(row.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('keeps the topics when the messages of one are refused', async () => {
+    setup({ read: vi.fn(async request => {
+      if (request.category_filter) throw new FindingsClientError('unavailable', '');
+      return findingsResponse(request);
+    }) });
+    const row = await screen.findByRole('button', { name: /^Example topic/ });
+    fireEvent.click(row);
+    expect(await screen.findByText('These messages are no longer available.')).toBeTruthy();
+    expect(row.isConnected && row.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
   const replacement = { ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
@@ -679,7 +637,7 @@ describe('TaskFindings', () => {
     expect(screen.queryByRole('button', { name: /^Example topic/ })).toBeNull();
     expect(screen.getByText('Your topics aren’t ready yet.')).toBeTruthy();
     expect(store.getState().retained).toBeNull();
-    expect(screen.queryByText('We couldn’t open these messages.')).toBeNull();
+    expect(screen.queryByText(/Messages couldn’t load/)).toBeNull();
   });
 
   it('F2-3 replaces 50% with the verified 25% while its messages are still pending', async () => {
@@ -825,23 +783,30 @@ describe('TaskFindings', () => {
     try {
       setup({ read });
       await act(async () => vi.advanceTimersByTimeAsync(12000));
-      expect(store.getState().retrying).toBe(true);
-      expect(screen.getByText('Insights aren’t available right now. The app keeps trying.')).toBeTruthy();
+      expect(store.getState().failure?.recovery).toBe('repeats');
+      expect(screen.getByRole('button', { name: 'Topics couldn’t load. Show details' })).toBeTruthy();
       fail = false;
       await act(async () => vi.advanceTimersByTimeAsync(30000));
-      expect(store.getState()).toMatchObject({ status: 'ready', retrying: false });
-      expect(screen.queryByText(/Insights aren’t available/)).toBeNull();
+      expect(store.getState()).toMatchObject({ status: 'ready', failure: null });
+      expect(screen.queryByText(/couldn’t load/)).toBeNull();
     } finally { vi.useRealTimers(); }
   });
 
-  it.each([true, false])('has no button while the lookup of the saved analysis repeats by itself: %s', repeating => {
-    render(<ThemeProvider theme={theme}><TaskFindings baseline={null} publicationFailed={repeating}
+  it.each([
+    [null, 'Your topics aren’t ready yet.'],
+    ['repeats', null],
+    ['none', 'Topics aren’t available for this account.'],
+  ] as const)('says what follows a failed lookup of the saved analysis: %s', (recovery, text) => {
+    const publicationFailure = recovery && { recovery, since: Date.now(), next: null, answer: null };
+    render(<ThemeProvider theme={theme}><PageHeader /><TaskFindings baseline={null} publicationFailure={publicationFailure}
       transport={{ subscribe: () => () => undefined, getState: () => ({ ...context(), connection: 'connected' as const }) }} /></ThemeProvider>);
-    expect(screen.getByText('Insights aren’t available right now.' + (repeating ? ' The app keeps trying.' : ''))).toBeTruthy();
+    if (text) expect(screen.getByText(text)).toBeTruthy();
+    else expect(screen.getByRole('button', { name: /Topics couldn’t load/ })).toBeTruthy();
+    expect(pageStatus().icon).toBe(recovery === 'none' ? emptyHeader.icon : undefined);
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
-  it('says that the app keeps trying, without a button, while it repeats a failed first read', async () => {
+  it('repeats a failed first read through a change in failure', async () => {
     let fail: Error = new FindingsClientError('error', 'Text analysis results could not be loaded.');
     const read = vi.fn(async () => { throw fail; });
     vi.useFakeTimers();
@@ -850,24 +815,12 @@ describe('TaskFindings', () => {
       await act(async () => vi.waitFor(() => expect(read).toHaveBeenCalledOnce()));
       expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
       await act(async () => vi.advanceTimersByTimeAsync(12000));
-      expect(screen.getByText('Insights aren’t available right now. The app keeps trying.')).toBeTruthy();
-      const card = screen.getByRole('region', { name: 'Insights' });
-      expect(card.getAttribute('data-composition')).toBe('first-value');
-      const status = within(card).getByRole('status');
-      expect(status.getAttribute('data-tone')).toBe('attention');
-      expect(status.querySelector('svg')).toBeTruthy();
-      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
-      // The sentence and the button stand in the middle of the held space, under the card's heading.
-      const middle = status.parentElement!;
-      expect(getComputedStyle(middle)).toMatchObject({ display: 'grid', placeContent: 'center', justifyItems: 'center', flexGrow: '1' });
-      expect(getComputedStyle(middle.parentElement!)).toMatchObject({ display: 'flex', flexDirection: 'column' });
-      // A failure that the app does not repeat ends the retries, and the button comes.
+      expect(screen.getByRole('button', { name: 'Topics couldn’t load. Show details' })).toBeTruthy();
       const reads = read.mock.calls.length;
       fail = new FindingsContractError('Read failed');
       await act(async () => vi.advanceTimersByTimeAsync(30000));
       expect(read.mock.calls.length).toBeGreaterThan(reads);
-      expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Topics couldn’t load. Show details' })).toBeTruthy();
     } finally { vi.useRealTimers(); }
   });
 
@@ -881,7 +834,7 @@ describe('TaskFindings', () => {
     else readPublication.mockRejectedValueOnce(error);
     if (initial === 'failed twice') readPublication.mockRejectedValueOnce(error);
     const fetchUpdate = vi.fn().mockRejectedValueOnce(new AnalyticsClientError({
-      status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building', retryable: true,
+      status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building',
     })).mockResolvedValue(analyticsUpdateFixture());
     const analytics = createAnalyticsStore({ source: { getState: context, subscribe: () => () => undefined }, fetchUpdate, readPublication });
     try {
@@ -898,10 +851,10 @@ describe('TaskFindings', () => {
         expect(analytics.getState().publicationStatus).toBe('pending');
         await vi.advanceTimersByTimeAsync(4000);
       }
-      expect(analytics.getState().publication).toEqual(initial === 'contract' ? null : identity);
+      expect(analytics.getState().publication).toEqual(identity);
       await analytics.getState().actions.refresh();
       await vi.advanceTimersByTimeAsync(30000);
-      expect(readPublication).toHaveBeenCalledTimes(initial === 'contract' ? 1 : initial === 'failed twice' ? 3 : 2);
+      expect(readPublication).toHaveBeenCalledTimes(initial === 'failed twice' ? 3 : 2);
     } finally { analytics.getState().actions.deactivate(); vi.useRealTimers(); }
   });
 
@@ -949,14 +902,13 @@ describe('TaskFindings', () => {
 
   it('displays a newly published saved finding without another message or refresh click', async () => {
     const nextBaseline = { ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' };
-    const refresh = vi.fn(async () => {});
     const read = vi.fn<FindingsClient['read']>(async request => {
       if (request.baseline.publication_revision === baseline.publication_revision) {
         throw new FindingsClientError('building', 'Your topics aren’t ready yet.');
       }
       return parseFindings(findingsResponse(request), request);
     });
-    const h = setup({ read }, null, refresh);
+    const h = setup({ read });
     const status = await screen.findByText('Your topics aren’t ready yet.');
     const card = within(screen.getByRole('region', { name: 'Insights', exact: true }));
     expect(card.getByRole('status').contains(status)).toBe(true);
@@ -971,147 +923,7 @@ describe('TaskFindings', () => {
     expect(screen.getByRole('region', { name: 'Your first insights are ready' })).toBeTruthy();
     expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
     expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ baseline: nextBaseline }), expect.any(AbortSignal));
-    expect(refresh).not.toHaveBeenCalled();
   });
-  it('refreshes the accepted baseline before reading a newly published paused generation', async () => {
-    const nextBaseline = { ...baseline, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' };
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
-    const refreshBaseline = vi.fn(async (setBaseline: (value: FindingsScope | null) => void) => {
-      setBaseline(null);
-      await pending;
-      setBaseline(nextBaseline);
-    });
-    const read = vi.fn<FindingsClient['read']>(async (request) => {
-      return parseFindings(findingsResponse(request), request);
-    });
-    setup({ read }, null, undefined, refreshBaseline);
-    await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(refreshBaseline).toHaveBeenCalledTimes(1);
-    expect(read).toHaveBeenCalledTimes(1);
-    await act(async () => { release(); await pending; });
-    await screen.findByRole('list', { name: 'Most common topics' });
-    expect(store.getState().result?.publication.publication_revision).toBe(nextBaseline.publication_revision);
-    expect(read.mock.calls.slice(1).every(([request]) => request.baseline.publication_revision === nextBaseline.publication_revision)).toBe(true);
-  });
-  it('reloads an unchanged baseline after one explicit refresh and blocks repeated clicks', async () => {
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
-    const refreshBaseline = vi.fn(() => pending);
-    const { api } = setup({}, null, refreshBaseline);
-    await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-    const button = screen.getByRole('button', { name: 'Try again' });
-    fireEvent.click(button);
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(button);
-    expect(refreshBaseline).toHaveBeenCalledTimes(1);
-    expect(api.read).toHaveBeenCalledTimes(1);
-    await act(async () => { release(); await pending; });
-    await waitFor(() => expect(api.read).toHaveBeenCalledTimes(2));
-    await screen.findByRole('list', { name: 'Most common topics' });
-    expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({ baseline }), expect.any(AbortSignal));
-  });
-  it('does not reload the previous baseline when its refresh rejects', async () => {
-    const refreshBaseline = vi.fn(async () => { throw new Error('Unavailable'); });
-    const { api } = setup({}, null, refreshBaseline);
-    await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-    const button = screen.getByRole('button', { name: 'Try again' });
-    fireEvent.click(button);
-    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
-    expect(refreshBaseline).toHaveBeenCalledTimes(1);
-    expect(api.read).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
-  });
-  it('releases a failed refresh subscription before accepting another explicit refresh', async () => {
-    const refreshBaseline = vi.fn(async () => {});
-    const x = setup({}, null, refreshBaseline);
-    await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-    const subscribe = vi.spyOn(x.transport, 'subscribe').mockImplementationOnce(() => {
-      throw new Error('Unavailable');
-    });
-    const button = screen.getByRole('button', { name: 'Try again' });
-    fireEvent.click(button);
-    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
-    expect(refreshBaseline).not.toHaveBeenCalled();
-    expect(x.api.read).toHaveBeenCalledTimes(1);
-    subscribe.mockRestore();
-    fireEvent.click(button);
-    await waitFor(() => expect(x.api.read).toHaveBeenCalledTimes(2));
-    expect(refreshBaseline).toHaveBeenCalledTimes(1);
-  });
-  it('releases a refresh even when its subscription cleanup throws', async () => {
-    const refreshBaseline = vi.fn(async () => {});
-    const x = setup({}, null, refreshBaseline);
-    await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-    const original = x.transport.subscribe;
-    vi.spyOn(x.transport, 'subscribe').mockImplementationOnce(listener => {
-      const unsubscribe = original(listener);
-      return () => { unsubscribe(); throw new Error('Unavailable'); };
-    });
-    const button = screen.getByRole('button', { name: 'Try again' });
-    fireEvent.click(button);
-    await waitFor(() => expect(x.api.read).toHaveBeenCalledTimes(2));
-    await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(x.api.read).toHaveBeenCalledTimes(3));
-    expect(refreshBaseline).toHaveBeenCalledTimes(2);
-  });
-  it('discards a pending baseline-refresh continuation after unmount', async () => {
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
-    const x = setup({}, null, () => pending);
-    await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-    const reload = vi.spyOn(store.actions, 'reload');
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    x.rendered.unmount();
-    await act(async () => { release(); await pending; });
-    expect(reload).not.toHaveBeenCalled();
-    expect(x.api.read).toHaveBeenCalledTimes(1);
-  });
-  it.each(['account', 'session', 'disconnect', 'direction', 'dates', 'controller', 'transport'] as const)(
-    'discards a pending baseline-refresh continuation after the %s scope changes', async (change) => {
-      let release!: () => void;
-      const pending = new Promise<void>((resolve) => { release = resolve; });
-      const x = setup({}, null, () => pending);
-      await screen.findByRole('list', { name: 'Most common topics' });
-    act(() => store.setState({ result: null, status: 'error' }));
-      const reload = vi.spyOn(store.actions, 'reload');
-      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-      if (change === 'account') act(() => x.update({ ...context(), creatorAccountId: 'other-synthetic-account' }));
-      if (change === 'session') act(() => x.update({ ...context(), session: {
-        connection_id: '10000000-0000-4000-8000-000000000001',
-        bridge_session_id: '20000000-0000-4000-8000-000000000001', creator_account_id: context().creatorAccountId,
-        negotiated_protocol_version: '2', server_version: 'example' } }));
-      if (change === 'disconnect') act(() => {
-        x.update({ ...context(), connection: 'disconnected' });
-        x.update(context());
-      });
-      if (change === 'direction') {
-        fireEvent.click(screen.getByRole('radio', { name: 'You' }));
-      }
-      if (change === 'dates') x.rerender({ ...baseline, requested_window: {
-        ...baseline.requested_window, start: '2026-09-19T00:00:00.000Z' } });
-      if (change === 'controller') {
-        const next = createFindingsStore({ read: async request => parseFindings(findingsResponse(request), request),
-          evidence: async reference => findingsSource(reference) });
-        x.rerender(baseline, next);
-      }
-      if (change === 'transport') x.rerender(baseline, store, {
-        getState: () => context(), subscribe: () => () => {} });
-      await waitFor(() => expect(store.getState().status).not.toBe('loading'));
-      const reads = vi.mocked(x.api.read).mock.calls.length;
-      await act(async () => { release(); await pending; });
-      expect(reload).not.toHaveBeenCalled();
-      expect(x.api.read).toHaveBeenCalledTimes(reads);
-    });
   it('keeps the phrase filter focused across delayed evidence reads', async () => {
     setup();
     fireEvent.click(await screen.findByRole('button', { name: 'Show phrases' }));
@@ -1176,7 +988,8 @@ describe('TaskFindings', () => {
   });
   it('keeps unavailable findings separate from baseline summary', async () => {
     setup({ read: async () => { throw new FindingsClientError('unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.'); } });
-    expect(await screen.findByText('Insights aren’t available right now.')).toBeTruthy();
+    expect(await screen.findByText('Topics aren’t available for this account.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
     expect(screen.queryByRole('table')).toBeNull(); cleanup();
     render(<ThemeProvider theme={theme}><AnalyticsPresentation state={storyBaselineState} dateRange={storyDateRange} onDateRangeChange={() => undefined}
       findings={<div>Profile findings panel</div>} /></ThemeProvider>);
@@ -1356,12 +1169,12 @@ it('waits for the inbox connection and publication before declaring insights una
       transport={{ subscribe: () => () => undefined, getState: () => ({ ...context(), connection: connected ? 'connected' : 'connecting' }) }} />
   </ThemeProvider>;
   const view = render(panel(false, false));
-  expect(screen.queryByText('Insights aren’t available right now.')).toBeNull();
+  expect(screen.queryByText('Your topics aren’t ready yet.')).toBeNull();
   expect(screen.getByText('Checking insights…').closest('[aria-live="polite"]')).toBeTruthy();
   view.rerender(panel(true, true));
   expect(screen.getByText('Checking insights…')).toBeTruthy();
   view.rerender(panel(true, false));
-  expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
+  expect(screen.getByText('Your topics aren’t ready yet.')).toBeTruthy();
 });
 
 it('keeps AnalyticsView pending until the automatic publication retry succeeds', async () => {
@@ -1398,7 +1211,7 @@ it('keeps AnalyticsView pending until the automatic publication retry succeeds',
     expect(analyticsStore.getState().publicationStatus).toBe('pending');
     expect(phases).not.toContain('unavailable');
     expect(screen.getByText('Checking insights…')).toBeTruthy();
-    expect(screen.queryByText('Insights aren’t available right now.')).toBeNull();
+    expect(screen.queryByText(/couldn’t load|aren’t available/)).toBeNull();
     await act(async () => finish(Response.json({ schema_version: 'analytics-findings-readiness.v1', publication: identity,
       availability: 'available', unavailable_reason: null, processing_mode: 'enabled',
       coverage: [{ task: 'message_topics', availability: 'current', eligible_messages: 1, complete_messages: 1,
@@ -1423,8 +1236,20 @@ it('ends the findings wait on a terminal connection failure', () => {
       code: 'validation_failed', fatal: true, retryable: false, related_message_id: null, detail: 'Unavailable',
     }));
     expect(screen.queryByText('Checking insights…')).toBeNull();
-    expect(screen.getByText('Insights aren’t available right now.')).toBeTruthy();
+    expect(screen.getByText('Topics couldn’t load.')).toBeTruthy();
   } finally { cleanup(); bridgeTransportStore.reset(); analyticsStore.setState(prior); }
+});
+
+it('says that the topics aren’t ready while the first report is built', () => {
+  const prior = analyticsStore.getState();
+  const transport = vi.spyOn(bridgeTransportStore, 'getState').mockReturnValue(context());
+  analyticsStore.setState({ state: storyBaselineState, publication: null, publicationStatus: 'building', publicationFailure: null });
+  try {
+    render(<ThemeProvider theme={theme}><AnalyticsView /></ThemeProvider>);
+    fireEvent.click(screen.getByRole('tab', { name: 'Topics' }));
+    expect(screen.getByText('Your topics aren’t ready yet.')).toBeTruthy();
+    expect(screen.queryByText(/couldn’t load/)).toBeNull();
+  } finally { cleanup(); transport.mockRestore(); analyticsStore.setState(prior); }
 });
 
 it.each([true, false])('keeps the findings frame on restart with pending=%s', async pending => {
@@ -1479,14 +1304,15 @@ it.each(['See all topics', 'How this is counted'])('keeps %s focused and inactiv
 });
 
 it('keeps the loading shapes under an error, so the card holds its size', async () => {
+  vi.useFakeTimers();
   setup({ read: vi.fn().mockRejectedValue(new FindingsContractError('Read failed')) });
-  const shapes = screen.getByRole('region', { name: 'Insights', busy: true }).querySelectorAll('.MuiSkeleton-root').length;
+  const shapes = screen.getByRole('region', { name: 'Insights', busy: true }).querySelectorAll('[data-placeholder]').length;
   expect(shapes).toBeGreaterThan(5);
-  const title = await screen.findByText('Insights aren’t available right now.');
-  const reserve = title.closest('[data-journey-state="findings.unavailable"]')!.querySelector('[aria-hidden="true"]:has(.MuiSkeleton-root)')!;
-  expect(getComputedStyle(reserve).visibility).toBe('hidden');
-  expect(reserve.contains(title)).toBe(false);
-  expect(reserve.querySelectorAll('.MuiSkeleton-root')).toHaveLength(shapes);
+  try {
+    await act(async () => vi.advanceTimersByTimeAsync(3100));
+    const mark = screen.getByRole('button', { name: /Topics couldn’t load/ });
+    expect(mark.closest('[data-read="resting"]')!.querySelectorAll('[data-placeholder]')).toHaveLength(shapes);
+  } finally { vi.useRealTimers(); }
 });
 
 it('uses only the shared clock to end a reconnect grace period', () => {
@@ -1528,7 +1354,7 @@ it.each([
     act(() => recheck('findings', 'unavailable'));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(opener.closest('[inert]')).toBeTruthy();
-    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    expect(document.activeElement!.contains(screen.getByRole('button', { name: /Topics couldn’t load/ }))).toBe(true);
     act(() => recheck('findings', 'starting'));
     act(() => stop.push());
     await waitFor(() => expect(screen.getByRole('dialog').textContent).toBe(counts));
@@ -1546,11 +1372,60 @@ it('puts the focus back on the topic that had it before a failure', async () => 
     topic.focus();
     act(() => recheck('findings', 'starting'));
     act(() => recheck('findings', 'unavailable'));
-    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    expect(document.activeElement!.contains(screen.getByRole('button', { name: /Topics couldn’t load/ }))).toBe(true);
     act(() => recheck('findings', 'starting'));
     act(() => stop.push());
     await waitFor(() => expect([document.activeElement!.tagName, document.activeElement!.textContent]).toEqual(['BUTTON', name]));
   } finally { cleanup(); stop(); }
+});
+
+const replaced = { ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+it.each([
+  ['an unreachable server', new FindingsClientError('error', '')],
+  ['an unreadable answer', new FindingsContractError()],
+])('keeps the topics and phrases after %s to a refresh', async (_name, error) => {
+  const h = setup();
+  fireEvent.click(await screen.findByRole('button', { name: /^Example topic/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Show phrases' }));
+  const shown = [screen.getByRole('list', { name: 'Most common topics' }), await screen.findByRole('table', { name: 'Phrases in messages' }),
+    (await screen.findAllByRole('button', { name: /^Open the message from/ }))[0], screen.getByRole('button', { name: /^Quote 1:/ })];
+  const answers = [h.api.read, h.literalApi.read].map(read => vi.mocked(read).getMockImplementation()!);
+  vi.mocked(h.api.read).mockRejectedValue(error);
+  vi.mocked(h.literalApi.read).mockRejectedValue(error);
+  vi.useFakeTimers();
+  try {
+    h.rerender(replaced);
+    await act(async () => vi.advanceTimersByTimeAsync(3500));
+    expect(store.getState().failure?.recovery).toBe('repeats');
+    expect(literalStore.getState().failure?.recovery).toBe('repeats');
+    expect(screen.getByRole('button', { name: /Topics couldn’t update/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Phrases couldn’t update/ })).toBeTruthy();
+    expect(shown.map(element => element.isConnected)).toEqual([true, true, true, true]);
+    // A message of the earlier report can't open before the new one is there.
+    fireEvent.click(shown[2]);
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: /This message couldn’t load/ })).toBeTruthy();
+
+    vi.mocked(h.api.read).mockImplementation(answers[0] as FindingsClient['read']);
+    vi.mocked(h.literalApi.read).mockImplementation(answers[1] as LiteralsClient['read']);
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
+  } finally { vi.useRealTimers(); }
+  await waitFor(() => expect(screen.queryByText(/Couldn’t refresh/)).toBeNull());
+  expect(store.getState().result).toMatchObject({ publication: { publication_id: replaced.publication_id }, category_filter: { category_id: 'synthetic-topic' } });
+  expect(literalStore.getState().result?.publication.publication_id).toBe(replaced.publication_id);
+  expect(await screen.findByRole('article', { name: 'Inbound message' })).toBeTruthy();
+});
+
+it.each([
+  ['building', new FindingsClientError('building', ''), 'Your topics aren’t ready yet.'],
+  ['refused', new FindingsClientError('unavailable', ''), 'Topics aren’t available for this account.'],
+])('takes the topics away once they are %s', async (_name, error, text) => {
+  const h = setup();
+  const topics = await screen.findByRole('list', { name: 'Most common topics' });
+  vi.mocked(h.api.read).mockRejectedValue(error);
+  h.rerender(replaced);
+  expect(await screen.findByText(text)).toBeTruthy();
+  expect(topics.isConnected).toBe(false);
 });
 
 it.each(['topics', 'phrases'])('keeps an open %s quote through a publication', async kind => {
@@ -1560,13 +1435,12 @@ it.each(['topics', 'phrases'])('keeps an open %s quote through a publication', a
   fireEvent.click((await screen.findAllByRole('button', { name: phrases ? /^Quote 1:/ : /^Open the message from/ }))[0]);
   const quote = await screen.findByRole('article', { name: 'Inbound message' });
   const current = phrases ? literalStore : store;
-  const next = { ...baseline, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
   vi.useFakeTimers();
   try {
-    x.rerender(next);
+    x.rerender(replaced);
     expect(screen.getByRole('article', { name: 'Inbound message' })).toBe(quote);
     await act(async () => vi.advanceTimersByTimeAsync(1));
   } finally { vi.useRealTimers(); }
-  await waitFor(() => expect(current.getState().source?.reference).toMatchObject({ report_publication: next.publication_id }));
+  await waitFor(() => expect(current.getState().source?.reference).toMatchObject({ report_publication: replaced.publication_id }));
   expect(screen.getByRole('article', { name: 'Inbound message' }).textContent).toBe(quote.textContent);
 });

@@ -117,8 +117,8 @@ describe('NlpDependencyControls', () => {
   });
   it.each([
     [new NlpDependenciesHttpError(401), /Sign in again/],
-    [new NlpDependenciesHttpError(403), /Text analysis isn’t enabled/],
-    [new Error('untrusted failure'), /Waiting for download details/],
+    [new NlpDependenciesHttpError(403), /Analytics aren’t available/],
+    [new Error('untrusted failure'), /Analysis settings couldn’t load/],
   ] as const)('marks failed progress reads stale and recovers only by reading status (%s)', async (failure, guidance) => {
     const prepared = { ...status, profiles: [{ ...profile, installed: true, prepared: true }], acquisitions: [observation] };
     const api = fixture(prepared), pending = deferred<NlpDependencyObservation>();
@@ -127,8 +127,7 @@ describe('NlpDependencyControls', () => {
     await screen.findByText('Downloading.');
     await waitFor(() => expect(api.observe).toHaveBeenCalledTimes(1));
     await act(async () => pending.reject(failure));
-    expect(screen.queryByText('Downloading.')).toBeNull();
-    if (!(failure instanceof NlpDependenciesHttpError)) expect(screen.getByText('Waiting for download details…')).toBeTruthy();
+    expect(Boolean(screen.queryByText('Downloading.'))).toBe(!(failure instanceof NlpDependenciesHttpError));
     expect(screen.queryByText('Ready.')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Cancel download' })).toBeNull();
@@ -138,7 +137,7 @@ describe('NlpDependencyControls', () => {
       expect(signIn.getAttribute('href')).toBe('/');
       expect(signIn.getAttribute('target')).toBeNull();
     } else expect(screen.queryByRole('link', { name: 'Sign in again' })).toBeNull();
-    if (failure instanceof NlpDependenciesHttpError) await readFeedback(guidance);
+    if (failure instanceof NlpDependenciesHttpError && failure.status === 401) await readFeedback(guidance);
     else expect(screen.getByText(guidance)).toBeTruthy();
     expect(api.observe).toHaveBeenCalledTimes(1);
     api.get.mockResolvedValueOnce({ ...prepared, acquisitions: [{ ...observation, verified_files: 9 }] });
@@ -188,10 +187,10 @@ describe('NlpDependencyControls', () => {
     const signal = api.observe.mock.calls[0][1];
     api.get.mockRejectedValueOnce(new NlpDependenciesHttpError(403));
     fireEvent.focus(window);
-    await waitFor(() => expect(within(feedbackRegion()).getByRole('alert')).toBeTruthy());
+    await screen.findByText(/Analytics aren’t available/);
     expect(signal?.aborted).toBe(true);
     await act(async () => pending.resolve({ ...observation, verified_files: 9 }));
-    await readFeedback(/Text analysis isn’t enabled/);
+    expect(screen.getByText(/Analytics aren’t available/).closest('[role=alert]')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Cancel download' })).toBeNull();
     expect(api.observe).toHaveBeenCalledTimes(1);
     expect(api.command).not.toHaveBeenCalled();
@@ -202,7 +201,7 @@ describe('NlpDependencyControls', () => {
     api.observe.mockResolvedValue({ ...observation, state: 'complete', in_flight: false, verified_files: 9 });
     api.get.mockResolvedValueOnce(prepared).mockRejectedValueOnce(new Error('status unavailable'));
     render(view(api));
-    await screen.findByText('Waiting for download details…');
+    await screen.findByRole('button', { name: /Analysis settings couldn’t load/ });
     expect(screen.queryByText(/Download complete/)).toBeNull();
     expect(screen.queryByText('Ready.')).toBeNull();
     api.get.mockResolvedValueOnce({ ...prepared, acquisitions: [{ ...observation, state: 'complete', in_flight: false, verified_files: 9 }] });
@@ -249,7 +248,7 @@ describe('NlpDependencyControls', () => {
   it('keeps text analysis offered through a failed reconnect read and hides it only after a completed one', async () => {
     connect();
     const api = fixture(), report = vi.fn();
-    const failure = async () => within(await screen.findByRole('region', { name: 'Optional text analysis' })).findAllByText('Needs attention');
+    const failure = async () => within(await screen.findByRole('region', { name: 'Optional text analysis' })).findByRole('button', { name: /Analysis settings couldn’t load/ });
     api.get.mockRejectedValueOnce(new Error('status unavailable'));
     render(<ThemeProvider theme={theme}><NlpDependencyControls api={api} creatorAccountId="account-one" onAvailabilityChange={report} /></ThemeProvider>);
     // Control: a failed first read leaves text analysis hidden, as it was before any read.
@@ -260,7 +259,7 @@ describe('NlpDependencyControls', () => {
     api.get.mockRejectedValueOnce(new Error('status unavailable'));
     act(() => connect('2'));
     await waitFor(() => expect(api.get).toHaveBeenCalledTimes(3));
-    expect(await within(screen.getByRole('region', { name: 'Optional text analysis' })).findByText('Unavailable')).toBeTruthy();
+    expect(await failure()).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Optional text analysis options' })).toBeTruthy();
     expect(report).toHaveBeenLastCalledWith(true);
     api.get.mockResolvedValueOnce(unavailable);
@@ -298,16 +297,16 @@ describe('NlpDependencyControls', () => {
     await act(async () => initial.reject(new Error('untrusted failure')));
     expect(feedbackRegion()).toBe(region);
     expect(feedbackRegion().parentElement).toBe(wrapper);
-    expect(within(region).getByRole('alert').textContent).toBe('Needs attention');
+    expect(within(region).queryByRole('alert')).toBeNull();
     expect(document.querySelector('[data-journey-state="textanalysis.unavailable"]')).toBe(wrapper);
-    await readFeedback('Waiting for download details…');
+    expect(screen.getByRole('button', { name: /Analysis settings couldn’t load/ })).toBeTruthy();
     expect(screen.queryByText('untrusted failure')).toBeNull();
     api.get.mockReturnValueOnce(refreshed.promise);
     fireEvent.focus(window);
     expect(feedbackRegion()).toBe(region);
     expect(feedbackRegion().parentElement).toBe(wrapper);
     expect(feedbackRegion().className).toBe(classes);
-    await readFeedback('Waiting for download details…');
+    expect(screen.getByRole('button', { name: /Analysis settings couldn’t load/ })).toBeTruthy();
     await act(async () => refreshed.resolve(status));
     await screen.findByRole('button', { name: 'Download' });
     expect(region.isConnected).toBe(false);
@@ -333,13 +332,12 @@ describe('NlpDependencyControls', () => {
     connect();
     const api = fixture(); api.get.mockRejectedValueOnce(new Error('untrusted failure'));
     render(view(api));
-    await waitFor(() => expect(within(feedbackRegion()).getByRole('alert').textContent).toBe('Needs attention'));
-    fireEvent.click(within(feedbackRegion()).getByRole('button', { name: 'Show details' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Details' });
-    expect(dialog.textContent).toContain('Waiting for download details…');
+    fireEvent.click(await screen.findByRole('button', { name: /Analysis settings couldn’t load/ }));
+    const dialog = await screen.findByRole('dialog', { name: /Analysis settings couldn’t load/ });
+    expect(within(dialog).getByRole('button', { name: 'Copy details' })).toBeTruthy();
     api.get.mockResolvedValue(unavailable);
     act(() => bridgeTransportStore.markDisconnected());
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Details' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await readFeedback('Text analysis isn’t set up on this computer.');
     expect(api.command).not.toHaveBeenCalled();
   });
@@ -660,7 +658,7 @@ it.each([true, false])('shares committed model progress across profiles and clea
     }
     await send(null);
     expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
-    expect(screen.getAllByText('Waiting for download details…')).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: /Analysis settings couldn’t load/ })).toHaveLength(2);
     expect(progress.mock.lastCall?.[0].phase).toBe('unavailable');
     await send({ ...status, profiles: [{ ...profile, installed: true, prepared: true }] });
     expect(screen.getAllByText('Ready.')).toHaveLength(2);
@@ -690,10 +688,10 @@ it.each([
     await send();
     if (phase === 'unknown') await send(true);
     const card = within(screen.getByRole('region', { name: 'Download for your report' }));
-    expect(card.getAllByText(badge!).length).toBeGreaterThan(0);
+    if (phase !== 'unknown') expect(card.getAllByText(badge!).length).toBeGreaterThan(0);
     expect(card.queryByText(/Supported languages|Supported tasks|· one|needs a download first/)).toBeNull();
     expect(card.queryAllByRole('button').filter(b => !b.hasAttribute('aria-haspopup')).map(b => b.textContent)).toEqual(action ? [action] : []);
-    if (phase === 'unknown') expect(card.getByText('Waiting for download details…')).toBeTruthy();
+    if (phase === 'unknown') expect(card.getByRole('button', { name: /Analysis settings couldn’t load/ })).toBeTruthy();
   } finally { watch.mockRestore(); }
 });
 

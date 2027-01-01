@@ -35,7 +35,7 @@ const SUBJECTS = [...RAISED, FIRST, ...LONG, LONG_ROW, NOTHING_AFTER, LONG_WORDS
 const until = (name, times) => ({ ...RAISED.find(row => row.name === name), times, mentions: RAISED.find(row => row.name === name).mentions.slice(0, times) });
 const all = { complete: true, unread: 0, messages: null, paused: false };
 
-/** What the card shows in each picture. `opening` has no answer yet, and `trouble` never gets one. */
+/** What the card shows in each picture. `opening` has no answer yet, `trouble` never gets one, and a failed one gets no other. */
 export const FAN_CARDS = {
   opening: null,
   'reading-start': { rows: [], reading: { complete: false, unread: 44, messages: 48, paused: false } },
@@ -52,7 +52,12 @@ export const FAN_CARDS = {
   'long-names': { rows: [...LONG, ...RAISED.slice(2, 4), LONG_ROW, ...RAISED.slice(5)], reading: all },
   nothing: { rows: [], reading: all },
   trouble: null,
+  'failed-more': { rows: RAISED, reading: all, more: true },
+  'failed-earlier': { rows: RAISED, reading: all },
+  'failed-refresh': { rows: RAISED, reading: all },
 };
+/** The pages whose card gets no more subjects for now. */
+const failing = new WeakSet();
 
 const hex = value => createHash('sha256').update(value).digest('hex');
 const CONVERSATION = 'story-fan-1-conversation';
@@ -69,7 +74,7 @@ const messagesOf = rows => new Map(rows.flatMap(({ id, name, mentions }) => ment
 })));
 const saved = messagesOf(SUBJECTS);
 
-function report({ rows, reading }, publication, params) {
+function report({ rows, reading, more = false }, publication, params) {
   const reference = (message_ref, span) => ({ account_ref: publication.account_ref, conversation_ref, message_ref,
     source_revision: publication.source_revision, source_version_digest: 'sha256:' + hex(message_ref), sent_at: saved.get(message_ref).sent_at, span,
     report_publication: publication.publication_id });
@@ -93,14 +98,14 @@ function report({ rows, reading }, publication, params) {
     conversations: [CONVERSATION], reading: params.has('row_cursor') ? null : reading, expires_at: null, normalization_sha256: available ? 'sha256:' + 'a'.repeat(64) : null,
     availability: available ? 'available' : 'unavailable', unavailable_reason: available ? null : 'assessment_incomplete',
     effective_window: { scope: 'effective', start: available ? '2026-01-04T09:00:00.000Z' : null, end: available ? '2026-06-30T11:54:00.000Z' : null },
-    row_page: { items, next_cursor: null, has_more: false } };
+    row_page: { items, next_cursor: more ? 'more' : null, has_more: more } };
 }
 
 /** Answers the reads of the card with one state of FAN_CARDS, or with the whole list. A test can change what a message says. */
 export async function prepareFanCard(page, name, change = text => text) {
   const state = name in FAN_CARDS ? name : 'list';
   let publication, conversation_title;
-  await page.exposeFunction('fanCardPublication', (value, title) => { publication = value; conversation_title = title; });
+  await page.exposeFunction('fanCardPublication', (value, title = conversation_title) => { publication = value; conversation_title = title; });
   await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
     const csrf = document.createElement('meta');
     Object.assign(csrf, { name: 'csrf-token', content: 'fixture' });
@@ -110,7 +115,7 @@ export async function prepareFanCard(page, name, change = text => text) {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/conversation-subjects')) {
       if (state === 'opening') return undefined;
-      // A final answer shows the note at once. Failed reads show it after twelve seconds and say that the app keeps trying.
+      if (failing.has(page)) return route.fulfill({ status: 429, json: {} });
       return FAN_CARDS[state] ? route.fulfill({ json: report(FAN_CARDS[state], publication, url.searchParams) })
         : route.fulfill({ status: 422, json: {} });
     }
@@ -190,18 +195,39 @@ export const FAN_CARD_SCREENS = {
   few: words('Almost! I’ll post it on Sunday.'),
   'long-names': words('Coming up this week.'),
   nothing: words('Nothing raised yet'),
-  trouble: words('We can’t show what you’ve talked about'),
+  trouble: words('Subjects couldn’t load.'),
+  'failed-more': page => fanCard(page).getByRole('button', { name: /More subjects couldn’t load/ }),
+  'failed-earlier': page => fanCard(page).getByRole('button', { name: /Earlier messages couldn’t load/ }),
+  'failed-refresh': page => fanCard(page).getByRole('button', { name: /Subjects couldn’t update/ }),
   detail: page => showInChat(page).nth(2),
   'detail-quiet': page => showInChat(page).nth(2),
   message: page => page.getByRole('button', { name: 'Latest messages', exact: true }),
 };
 
+/** What someone presses, or a newer report, while the card gets no more subjects. */
+export async function failFanCard(page, name) {
+  failing.add(page);
+  if (name === 'failed-more') return fanCard(page).getByRole('button', { name: 'Show more', exact: true }).click();
+  if (name === 'failed-earlier') return fanCard(page).getByRole('button', { name: 'Show earlier messages', exact: true }).click();
+  return page.evaluate(async () => {
+    const { analyticsStore } = await import('/src/store/analyticsStore.ts');
+    const { publication } = analyticsStore.getState();
+    const next = { ...publication, publication_id: publication.publication_id.replace(/.$/, last => last === '1' ? '2' : '1'),
+      publication_revision: publication.publication_revision + 1 };
+    await window.fanCardPublication(next);
+    analyticsStore.setState({ publication: next });
+  });
+}
+export const mendFanCard = page => failing.delete(page);
+
 /** Takes the steps that lead to a picture, and the pointer away from it. */
 export async function showFanCard(page, name) {
   await openFanCard(page, name);
-  if (name === 'detail' || name === 'message') await fanCard(page).getByRole('button', { name: /Full set/i }).click();
+  if (name.startsWith('failed-')) await FAN_CARD_SCREENS.list(page).waitFor();
+  if (name === 'detail' || name === 'message' || name === 'failed-earlier') await fanCard(page).getByRole('button', { name: /Full set/i }).click();
   if (name === 'detail-quiet') await fanCard(page).getByRole('button', { name: /Garden/i }).click();
   if (name === 'message') await showInChat(page).nth(1).click();
+  if (name.startsWith('failed-')) await failFanCard(page, name);
   await page.mouse.move(0, 0);
 }
 
@@ -229,13 +255,19 @@ export async function assertFanCard(page, name) {
       range.setEnd(texts.currentNode, word.index + word[0].length);
       if (new Set([...range.getClientRects()].map(line => line.top)).size > 1) broken.push(word[0]);
     }
-    return { broken, spill: scroll.scrollWidth - scroll.clientWidth, foot: foot ? box.bottom - foot.bottom : null,
-      targets: [...node.querySelectorAll('button')].map(button => button.getBoundingClientRect().height),
+    // How far an answer or what it asks for lies outside the part that is in view.
+    const outside = [...node.querySelectorAll('[role="status"], button')].filter(item => item.role === 'status' ? item.textContent : item.ariaLabel?.endsWith('Show details')).map(item => {
+      const { top, bottom } = item.getBoundingClientRect(), view = (item.closest('[data-reading-viewport]') ?? node).getBoundingClientRect();
+      return Math.max(0, view.top - top, bottom - view.bottom);
+    });
+    return { broken, outside, spill: scroll.scrollWidth - scroll.clientWidth, foot: foot ? box.bottom - foot.bottom : null,
+      targets: [...node.querySelectorAll('button')].map(button => button.getBoundingClientRect().height >= (button.ariaLabel?.endsWith('Show details') ? 32 : 44)),
       display: [...node.querySelectorAll('*')].filter(item => getComputedStyle(item).fontFamily.includes('Space Grotesk')).map(item => item.textContent) };
   });
   assert.deepEqual(card.broken, [], 'No word may break in the middle');
+  assert(card.outside.every(distance => distance < 0.5), 'What the card says and asks for must be in view');
   assert.equal(card.spill, 0, 'The card must not scroll sideways');
-  assert(card.targets.every(height => height >= 44), 'Every target must be at least 44 px high');
+  assert(card.targets.every(Boolean), 'The mark needs 32 px and other buttons need 44 px');
   assert(card.display.every(value => /^\d+$/.test(value)), 'Only numbers use the display font');
   assert.equal(card.foot === null, !name.startsWith('reading-'), 'Only the first reading shows how far it is');
   if (card.foot !== null) assert(card.foot > 0 && card.foot < 32, 'The count must stay at the foot of the card');

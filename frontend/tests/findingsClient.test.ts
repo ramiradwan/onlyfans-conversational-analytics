@@ -89,7 +89,8 @@ describe('findings client', () => {
   ])('repeats %s only when the answer marks it as passing', async (code, state, message) => {
     for (const retryable of [true, false, undefined]) {
       const fetcher = vi.fn().mockResolvedValue(Response.json({ detail: { code, retryable } }, { status: 503 }));
-      await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toMatchObject({ state, message, retryable: retryable === true });
+      await expect(createFindingsClient({ fetcher }).read(findingsRequest)).rejects.toMatchObject({ state, message,
+        recovery: retryable || state === 'error' ? 'repeats' : 'none' });
     }
   });
   it('rejects an unsupported legacy result without turning its counts into saved evidence', async () => {

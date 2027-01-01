@@ -1,16 +1,17 @@
 import MenuIcon from '@mui/icons-material/Menu';
 import { AppBar, Box, IconButton, Toolbar } from '@mui/material';
-import { useSyncExternalStore } from 'react';
+import { useRef, useSyncExternalStore } from 'react';
+import { useStore } from 'zustand';
 
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { FreshnessStatus } from '@/components/ui/FreshnessStatus';
 import { useShownPageStatus } from '@/hooks/usePageStatus';
 import { readiness, subscribeReadiness } from '@/services/startupReadiness';
 import { componentTokens } from '@/theme';
-import { connectionGrace } from '@/utils/connectionGrace';
+import { connectionGrace, nextConnection } from '@/utils/connectionGrace';
 import { coverageProgressLabel, messagesCurrent } from '@/utils/dataReadiness';
-import { collectionRestriction, freshnessRows, noStatus, presentFreshness, viewerTimeZone, type FreshnessPresentation } from '@/utils/freshnessPresentation';
-import { extensionConnection, protocolErrorText } from '@/utils/statusCopy';
+import { collectionRestriction, freshnessRows, missingStatus, noStatus, presentFreshness, viewerTimeZone, type FreshnessInput, type FreshnessPresentation } from '@/utils/freshnessPresentation';
+import { extensionConnection, preparationRecovery, protocolErrorText } from '@/utils/statusCopy';
 import { bridgeTransportStore, type BridgeTransportState } from '@store/transportStore';
 
 import { BRAND_INSET, BrandMark } from './BrandMark';
@@ -22,18 +23,24 @@ const STATUS_GLYPH_INSET = paddingInline + (iconGutter - dotSize) / 2;
 
 const inboxReady = () => (readiness()?.inbox ?? 'ready') === 'ready';
 /** The app or only the extension has been away for longer than the grace. */
-const interrupted = () => inboxReady() && connectionGrace.getSnapshot() === 'interrupted';
+const interrupted = () => connectionGrace.getSnapshot() === 'interrupted';
 
-function appBarFreshness(state: Readonly<BridgeTransportState>): FreshnessPresentation {
+/** `updated` is when the messages were last up to date. */
+function appBarFreshness(state: Readonly<BridgeTransportState>, updated: number | null = null): FreshnessPresentation {
   const check = state.catchupFreshness;
-  const input = { freshness: check?.status === 'current' && !messagesCurrent(state) || check?.reason === 'extension_offline'
-    ? null : check, bridge: state.connection, interrupted: interrupted(), first: state.viewRevision === null,
+  const first = state.viewRevision === null;
+  const preparation: ReturnType<typeof preparationRecovery> = readiness()?.inbox === 'unavailable' ? 'restart' : preparationRecovery(state.system);
+  const input: FreshnessInput = { freshness: check?.status === 'current' && !messagesCurrent(state) || check?.reason === 'extension_offline'
+    ? null : check, bridge: state.connection, interrupted: inboxReady() && interrupted(), first,
+    preparation: preparation === 'repeats' ? null : preparation,
     snapshotUsable: inboxReady() && state.viewRevision !== null && state.readModelState === 'realtime',
     now: new Date(), timeZone: viewerTimeZone() };
   if (state.protocolError?.fatal) return { label: 'Action needed', title: 'Action needed', sentence: protocolErrorText(state.protocolError),
     icon: 'dot', tone: 'error' };
-  // The page itself says what a first start waits for. A connection that was refused or lost on the way has a status.
-  if (input.first && (state.connection === 'handshaking' || state.connection === 'connecting')) return noStatus;
+  if (state.connection !== 'connected' && interrupted()) return missingStatus({
+    answer: 'no_connection', since: connectionGrace.since() ?? undefined, next: nextConnection.getState(),
+    ...(!first && { shown: updated }),
+  }, input.now, input.timeZone);
   // A saved catch-up result describes past observation. Current, account-
   // matched collection restrictions take precedence over a settled result.
   const agent = state.agent;
@@ -63,18 +70,36 @@ export function getStatusRows(state: Readonly<BridgeTransportState>) {
   return [...freshnessRows(state.catchupFreshness, new Date(), viewerTimeZone()), { label: 'Message history', value: coverageProgressLabel(state.coverage) }];
 }
 
+/** The words of the header. They stay for the first seconds without a connection. */
+function useFreshness(state: Readonly<BridgeTransportState>) {
+  const account = state.creatorAccountId;
+  const last = useRef({ account, words: noStatus, updated: null as number | null });
+  if (last.current.account !== account) last.current = { account, words: noStatus, updated: null };
+  const { words } = last.current;
+  const away = state.connection !== 'connected' && !state.protocolError?.fatal;
+  if (away && !interrupted()) return words;
+  const current = words.tone === 'settled';
+  if (away) return appBarFreshness(state, current ? connectionGrace.since() : last.current.updated);
+  if (current) last.current.updated = Date.now();
+  const next = appBarFreshness(state, last.current.updated);
+  last.current.words = next;
+  return next;
+}
+
 export function AppAppBar({ headerHeight = componentTokens.shell.headerHeight, onDrawerToggle }: { headerHeight?: number; onDrawerToggle: () => void }) {
   const statusBreakpoint = hasDesktopWindowControls() ? 'md' : 'sm';
   const state = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState);
   useSyncExternalStore(subscribeReadiness, readiness);
   useSyncExternalStore(connectionGrace.subscribe, connectionGrace.getSnapshot);
-  const message = appBarFreshness(state);
-  const shown = useShownPageStatus();
-  // An error of the whole app and a lost connection, also of the extension alone, come before the status of the open page.
-  const lost = state.connection !== 'connected' || interrupted();
-  const page = state.protocolError?.fatal || (lost && message.label) ? null : shown;
+  useStore(nextConnection);
+  const message = useFreshness(state);
+  const status = useShownPageStatus();
+  // An error of the whole app and a lost connection, also of the extension alone, come before what concerns the open page.
+  const lost = state.connection !== 'connected' || inboxReady() && interrupted();
+  const own = status && { ...status, action: message.action };
+  const page = state.protocolError?.fatal || (lost && message.label) ? null : own;
   const slot = <FreshnessStatus freshness={state.catchupFreshness} bridge={state.connection} snapshotUsable={state.viewRevision !== null && state.readModelState === 'realtime'}
-    override={page ? { ...page, action: message.action } : message} messages={page ? message.label : undefined} />;
+    override={page ?? message} messages={page ? message.label : undefined} />;
   return <AppBar component="header" position="fixed" color="inherit" elevation={0} sx={(theme) => ({ ...theme.effects.headerBorder(theme), bgcolor: 'background.default', color: 'text.primary',
       height: { xs: headerHeight + componentTokens.FreshnessStatus.narrowRowHeight, [statusBreakpoint]: headerHeight } })}>
       <Toolbar data-desktop-drag-region disableGutters sx={{ gap: 1.5, minHeight: `${headerHeight}px !important`, pl: { xs: 2, sm: `${BRAND_INSET}px` }, pr: { xs: 2, sm: 3, lg: 4 } }}>

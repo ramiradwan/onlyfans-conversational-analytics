@@ -14,12 +14,11 @@ import {
   type AnalyticsFrameStatus,
   type AnalyticsReadModel,
   type AnalyticsReadState,
-  type AnalyticsRecovery,
 } from '../analytics';
 import { ResultRead } from './resultRead';
 import { FindingsClientError } from '../analytics/findingsClient';
-import { keepsTrying } from '../services/startupCopy';
 import { resultVersion, onResultsRemoved, readiness, recheck, subscribeReadiness } from '../services/startupReadiness';
+import type { ReadFailure } from '../utils/failure';
 
 
 interface AnalyticsStoreActions {
@@ -33,9 +32,10 @@ interface AnalyticsStoreActions {
 export interface AnalyticsStoreState {
   state: AnalyticsReadState;
   publication: FindingsPublication | null;
-  publicationFailed?: boolean;
-  /** A report that was open before a removal is renewed. Its fans can still be read. */
-  publicationStatus: 'pending' | 'renewing' | 'unavailable' | 'available';
+  /** What follows a failed read of the report. An earlier report stays after it. */
+  publicationFailure: ReadFailure | null;
+  /** A report that was open before a removal is renewed. Its fans can still be read. The first report can take long to build. */
+  publicationStatus: 'pending' | 'renewing' | 'building' | 'unavailable' | 'available';
   /** Null until the first answer says whether there are messages in the last 30 days. */
   dateRange: AnalyticsDateRange | null;
   /** New messages can't be counted until there is space on the disk. */
@@ -55,6 +55,8 @@ const loadingState = (): AnalyticsReadState => ({
   isRefreshing: false,
   message: 'Loading your analytics…',
 });
+
+const frameMessage = (status: AnalyticsFrameStatus) => status === 'baseline' ? 'These results are early estimates.' : null;
 
 function frameStatus(state: AnalyticsReadState): AnalyticsFrameStatus | null {
   if (state.status === 'baseline' || state.status === 'model') return state.status;
@@ -164,11 +166,11 @@ export function createAnalyticsStore(
       const current = () => active && sequence === requestSequence && version === resultVersion('metrics') && !waiting();
       if (!metrics.retrying) {
         if (allowPriorFrame) set({ state: { status: priorStatus, data: priorData, isRefreshing: true,
-          message: priorStatus === 'baseline' ? 'These results are early estimates.' : null } });
+          message: frameMessage(priorStatus) } });
         else if (state.status !== 'renewing' && state.status !== 'building') set({ state: loadingState() });
       }
       try {
-        const update = await metrics.run(controller, () => fetchUpdate({ range, signal: controller.signal }));
+        const update = await metrics.run(controller, signal => fetchUpdate({ range, signal }));
         if (!current()) return;
         const model = adaptAnalyticsReadModel(update, range);
         if (!dateRange && !model.sentimentTrend.length) return openAllTime();
@@ -181,15 +183,15 @@ export function createAnalyticsStore(
             status,
             data: model,
             isRefreshing: false,
-            message: status === 'baseline' ? 'These results are early estimates.' : null,
+            message: frameMessage(status),
           },
         });
       } catch (error) {
         if (!current()) return;
         const client = error instanceof AnalyticsClientError ? error : null;
-        const message = client?.message ?? keepsTrying;
+        const denied = client?.status === 401 || client?.status === 403;
         // Results of other dates don't stay under the chosen ones.
-        const kept = priorData?.range === range ? priorData : null;
+        const kept = !denied && priorData?.range === range ? priorData : null;
         if (client?.availability === 'building') {
           if (!dateRange && client.days?.length === 0) return openAllTime();
           const last = get().state;
@@ -198,26 +200,20 @@ export function createAnalyticsStore(
           // The connection says when the range can be answered, so nothing asks again until then.
           if (counted) metrics.failed(error, refresh);
           else metrics.reset();
-          set({ dateRange: client.days ? range : dateRange, state: { status: 'building', isRefreshing: false, message,
+          set({ dateRange: client.days ? range : dateRange, state: { status: 'building', isRefreshing: false, message: client.message,
             ...(kept && priorStatus && (counted || !heard?.counting) ? { data: kept, previousStatus: priorStatus } : { data: null, previousStatus: null,
               days: client.days, counting: heard?.counting ?? (last.status === 'building' && !last.data ? last.counting : null) }) } });
           return;
         }
-        const denied = client?.status === 401 || client?.status === 403;
-        const show = (recovery: AnalyticsRecovery, text: string | null) => set({ state: { status: 'error', data: denied ? null : kept,
-          previousStatus: denied || !kept ? null : priorStatus, isRefreshing: false, message: text, recovery } });
+        const show = (failure: ReadFailure) => set({ state: { status: 'error', data: kept,
+          previousStatus: kept && priorStatus, isRefreshing: false, message: null, failure } });
         if (client?.status === 404) {
           metrics.reset();
-          set({ state: { status: 'unavailable', data: null, isRefreshing: false, message } });
-        } else if (!metrics.failed(error, refresh, () => show('repeats', kept ? keepsTrying : message))) {
-          // A refusal stays the same, but an answer that couldn't be read may be a better one the next time.
-          if (client) show('none', message);
-          else show('retry', null);
-        }
-        else if (get().state.isRefreshing) {
+          set({ state: { status: 'unavailable', data: null, isRefreshing: false } });
+        } else if (metrics.failed(error, refresh, show) && get().state.isRefreshing) {
           const repeating = !isAway(source.getState());
           set({ state: kept && priorStatus
-            ? { status: priorStatus, data: kept, isRefreshing: repeating, repeating, message: state.message } : loadingState() });
+            ? { status: priorStatus, data: kept, isRefreshing: repeating, repeating, message: frameMessage(priorStatus) } : loadingState() });
         }
       } finally {
         if (sequence === requestSequence) {
@@ -235,21 +231,25 @@ export function createAnalyticsStore(
       const controller = reportRead = new AbortController();
       const version = resultVersion('findings');
       const current = () => reportRead === controller && version === resultVersion('findings') && !waiting('findings');
-      const unavailable = (publicationFailed = false) => set({ publication: null, publicationStatus: 'unavailable', publicationFailed });
+      const failed = (publicationFailure: ReadFailure | null) => set(get().publication && publicationFailure && publicationFailure.recovery !== 'none'
+        ? { publicationFailure } : { publication: null, publicationStatus: 'unavailable', publicationFailure });
       try {
-        const publication = await reports.run(controller, () =>
-          (dependencies.readPublication ?? readFindingsPublication)(account, controller.signal));
+        const publication = await reports.run(controller, signal =>
+          (dependencies.readPublication ?? readFindingsPublication)(account, signal));
         const previous = get().publication;
         if (!current() || (reportPending && previous)) return;
         reports.reset();
-        if (!publication) unavailable();
-        else if (!previous || !samePublication(publication, previous)) set({ publication, publicationStatus: 'available', publicationFailed: false });
+        if (!publication) failed(null);
+        else set({ publication: previous && samePublication(publication, previous) ? previous : publication, publicationStatus: 'available', publicationFailure: null });
       } catch (error) {
         if (!current()) return;
         // A shown report stays through every other wait. A fan's report has its own time.
         if (get().publication && error instanceof FindingsClientError && error.expired) return recheck('findings', 'starting');
-        if (!reports.failed(error, refreshFindings, !get().publication ? () => unavailable(true) : undefined)
-          && (!get().publication || error instanceof FindingsClientError && error.state === 'unavailable')) unavailable();
+        const building = error instanceof FindingsClientError && error.state === 'building';
+        reports.failed(error, refreshFindings, failure => {
+          if (!building) failed(failure);
+          else set({ publicationFailure: null, ...(!get().publication && { publicationStatus: 'building' as const }) });
+        });
       } finally {
         if (reportRead === controller) {
           reportRead = null;
@@ -275,7 +275,7 @@ export function createAnalyticsStore(
       metricsReady = reportPending = following = live = false;
       heads = undefined;
       invalidate();
-      set({ state: loadingState(), publication: null, publicationStatus: 'pending', publicationFailed: false, diskFull: false });
+      set({ state: loadingState(), publication: null, publicationStatus: 'pending', publicationFailure: null, diskFull: false });
     };
     const takeCounting = () => {
       const { state } = get();
@@ -351,7 +351,7 @@ export function createAnalyticsStore(
           }
           reportPending = true;
           const publicationStatus = get().publication || get().publicationStatus === 'renewing' ? 'renewing' : 'pending';
-          set({ publication: null, publicationStatus, publicationFailed: false });
+          set({ publication: null, publicationStatus, publicationFailure: null });
         });
         const stopReadiness = subscribeReadiness(() => {
           if (readiness()?.analytics === 'ready' && pendingInvalidation) scheduleRefresh(0);
@@ -390,7 +390,7 @@ export function createAnalyticsStore(
               data: frameData(current),
               isRefreshing: false,
               message: 'The start date must not be after the end date.',
-              recovery: 'none',
+              failure: null,
               previousStatus: frameStatus(current),
             },
           });
@@ -406,6 +406,7 @@ export function createAnalyticsStore(
       state: loadingState(),
       publication: null,
       publicationStatus: 'pending',
+      publicationFailure: null,
       dateRange: null,
       diskFull: false,
       actions,

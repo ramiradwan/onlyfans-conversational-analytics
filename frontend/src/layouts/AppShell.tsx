@@ -2,6 +2,7 @@ import { Box } from '@mui/material';
 import { useCallback, useState } from 'react';
 import { Outlet } from 'react-router-dom';
 
+import { useOutOfReach } from '@/hooks/useInterrupted';
 import { componentTokens } from '@/theme';
 
 import { AppAppBar } from './AppAppBar';
@@ -13,6 +14,7 @@ const { desktopRailWidth, headerHeight, mobileDrawerWidth } = componentTokens.sh
 export function AppShell() {
   const statusBreakpoint = hasDesktopWindowControls() ? 'md' : 'sm';
   const [mobileOpen, setMobileOpen] = useState(false);
+  const away = useOutOfReach();
 
   const handleDrawerToggle = useCallback(() => {
     setMobileOpen((isOpen) => !isOpen);
@@ -38,6 +40,7 @@ export function AppShell() {
       <Box
         component="main"
         id="main-content"
+        data-program-away={away ? '' : undefined}
         sx={{
           display: 'flex',
           flex: 1,

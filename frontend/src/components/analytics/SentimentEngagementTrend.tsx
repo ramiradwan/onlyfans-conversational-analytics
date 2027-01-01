@@ -11,8 +11,8 @@ import {
 } from '../../analytics';
 import { componentTokens } from '../../theme';
 import { appear, lineArrival, pointArrival } from '../../theme/presentationMotion';
+import { ChartShape, ReadShape } from '../ui/ReadShape';
 import { ResultSlot } from '../ui/ResultSlot';
-import { ComingValue } from '../ui/Skeletons';
 
 const WIDTH = 640;
 const HEIGHT = 260;
@@ -158,7 +158,8 @@ const TooltipBox = styled(Box)(({ theme }) => ({
 
 const DateExtent = styled(Stack)(({ theme }) => ({
   flexDirection: 'row',
-  justifyContent: 'space-between',
+  '& > span': { width: '50%' },
+  '& > span:last-child': { textAlign: 'end' },
   paddingInline: theme.spacing(1),
 }));
 
@@ -261,7 +262,7 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
         sx={{ alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}
       >
         <Box sx={{ flex: '1 1 15rem', minWidth: 0 }}>
-          <ResultSlot empty={average === null && !none} placeholder={headline(<ComingValue width="4em" />, <ComingValue width="7em" />)}>
+          <ResultSlot empty={average === null && !none} placeholder={headline(<><ReadShape kind="picture" width={28} height={28} /><ReadShape kind="number" width="min(190px, 70%)" /></>, <ReadShape kind="text" width={150} step={1} />)}>
             <Box data-visual="average-tone">
               {average !== null ? averageTone(average)
                 : headline(<Typography component="span" role="status" sx={{ color: 'text.secondary', letterSpacing: 'normal' }}>{none}</Typography>, '\u00a0')}
@@ -270,6 +271,8 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
         </Box>
         <ToggleButtonGroup
           aria-label="View"
+          disabled={waiting}
+          sx={{ opacity: waiting ? .5 : 1, '& .MuiToggleButton-root.Mui-disabled': { color: 'text.primary', border: 0 } }}
           exclusive
           onChange={(_event, next: 'chart' | 'table' | null) => {
             if (next !== null) {
@@ -311,11 +314,12 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
                   />
                 );
               })}
-              <rect data-visual="uncounted-days" x={LEFT} width={shadeEnd - LEFT} y={TOP} height={PLOT_HEIGHT}
-                fill={theme.vars.palette.surface.subtle} />
+               {waiting ? <ChartShape id={id + '-ribbon'} x={LEFT} y={ZERO_Y} width={PLOT_WIDTH} /> :
+                <rect data-visual="uncounted-days" x={LEFT} width={shadeEnd - LEFT} y={TOP} height={PLOT_HEIGHT}
+                fill={theme.vars.palette.surface.subtle} />}
               <line
                 x1={PLOT_END}
-                x2={shadeEnd}
+                x2={waiting ? LEFT : shadeEnd}
                 y1={ZERO_Y}
                 y2={ZERO_Y}
                 data-visual="tone-baseline"
@@ -411,10 +415,10 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
 
           <DateExtent aria-hidden="true">
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-              {first ? day(first) : '\u00a0'}
+              {first ? day(first) : waiting && <ReadShape kind="text" width={84} step={3} />}
             </Typography>
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-              {last && day(last)}
+              {last ? day(last) : waiting && <ReadShape kind="text" width={84} reverse step={3} />}
             </Typography>
           </DateExtent>
         </>
@@ -429,7 +433,7 @@ export function SentimentEngagementTrend({ days: { first, last, points, countedF
               </tr>
             </thead>
             <tbody>
-              {!latest && <tr><td colSpan={3}>{none ? '—' : <ComingValue radius={4} />}</td></tr>}
+              {!latest && <tr><td colSpan={3}>{none ? '—' : <ReadShape kind="text" width="6em" />}</td></tr>}
               {[...points].reverse().map((point) => (
                 <tr key={point.at}>
                   <td>{day(point.at)}</td>

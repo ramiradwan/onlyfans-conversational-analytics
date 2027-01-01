@@ -430,7 +430,7 @@ async def _start_durable_analytics(cancel: Event, storage_ready: asyncio.Event, 
 async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool | None = None):
     from app.core.lifecycle_receipts import startup_span
     from app.persistence.deletion_operations import ManagedDeletionOperations
-    from app.persistence.history import ProjectionRepository
+    from app.persistence.history import ProjectionDamaged, ProjectionRepository
     from app.persistence.migrations import startup_migration_supervision
     from app.services.retention_maintenance import FirstSweep, start_default_retention_maintenance
     storage_ready, first_sweep = asyncio.Event(), FirstSweep()
@@ -499,7 +499,13 @@ async def _start_durable_history(cancel: Event, *, analytics_after_bridge: bool 
                     for account in behind:
                         if cancel.is_set():
                             return
-                        await manager.project_committed_state(account)
+                        try:
+                            await manager.project_committed_state(account)
+                        except ProjectionDamaged:
+                            raise
+                        except Exception:
+                            # It starts again by itself.
+                            pass
                 await manager.start()
                 if not cancel.is_set():
                     bridge_store.value = manager

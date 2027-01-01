@@ -2556,13 +2556,22 @@
           "to": "questions.controls",
           "by": "user",
           "action": "review-question"
+        },
+        {
+          "to": "questions.controls",
+          "by": "system"
         }
       ],
       "evidence": [
         {
           "kind": "unit",
           "file": "frontend/tests/ConversationQuestions.test.tsx",
-          "name": "shows unavailable questions without old results"
+          "name": "says it when questions aren’t available for the account and offers nothing"
+        },
+        {
+          "kind": "unit",
+          "file": "frontend/tests/ConversationQuestions.test.tsx",
+          "name": "reads the list again by itself and says so only when that lasts"
         }
       ]
     },

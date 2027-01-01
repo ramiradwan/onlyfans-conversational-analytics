@@ -87,6 +87,7 @@ declare module '@mui/material/styles' {
       recency: Record<'newest' | 'recent' | 'earlier' | 'older', { fill: string; ink: string; note: string }>;
       tooltip: { fill: string; text: string };
       subtle: string;
+      textStroke: string;
       controlBorder: string;
       scrollbarThumb: string;
       glass: string;

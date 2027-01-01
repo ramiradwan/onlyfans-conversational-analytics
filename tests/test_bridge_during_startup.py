@@ -7,7 +7,7 @@ import json
 import time
 from collections import Counter
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
@@ -28,12 +28,16 @@ from app.api.dependencies import require_analytics_account
 from app.api.endpoints import saved_data, transport_ws
 from app.bootstrap import StartupStore, bridge_store, transport_manager
 from app.core.readiness import startup_owner, startup_step
+from app.persistence import sqlite_api as sqlite3
 from app.persistence.companion_pairing import CompanionPairingPersistence
-from app.persistence.history import ProjectionCursorStale
+from app.persistence.database import _close_kept
+from app.persistence.history import ProjectionCursorStale, ProjectionDamaged
+from app.persistence.migrations import is_unreadable
 from app.persistence.retention import CreatorVaultRetention
 from app.protocol import BRIDGE_TO_BRAIN_ADAPTER
-from app.transport import DEV_ACCOUNT_ID
+from app.transport import DEV_ACCOUNT_ID, manager as transport
 from app.transport.manager import InMemoryTransportManager
+from tests.test_connections_between_operations import damage
 from tests.test_projection_v2 import chat, commit_seed, raw_message
 from tests.test_websocket_transport import fixture
 from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
@@ -460,6 +464,84 @@ def test_a_removal_right_after_the_first_list_brings_another_one(inbox):
         frames += until(socket, lambda frame: frame["type"] == "state.snapshot")
         frames += the_rest(inbox.client, page, socket)
     assert [item["removals"] for item in lists(frames)] == [removals, removals + 1]
+
+
+# The state itself is read from the first table, and the second one only for new messages.
+@pytest.mark.parametrize("table", ["projection_accounts", "projection_messages"])
+def test_every_page_hears_at_once_that_the_inbox_file_is_damaged(inbox, table):
+    def told(frames):
+        return [(frame["payload"]["readiness"], frame["payload"]["detail"]) for frame in frames
+                if frame["type"] == "system.state"][-1]
+
+    seed(due=False)
+    inbox.become("ready")
+    store, run = transport_manager.projection.database, inbox.client.portal.call
+    with inbox.client.websocket_connect("/ws/bridge") as first:
+        page = connect(first)
+        until_companion(first)
+        the_rest(inbox.client, page, first)
+        whole = damage(store, table=table)
+        try:
+            name = f"new-{uuid4()}"
+            commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID,
+                        stream_id=uuid4(), chats=[chat(name)], messages=[raw_message(f"message-{name}", name)])
+            with pytest.raises(ProjectionDamaged) as raised:
+                run(transport_manager.project_committed_state, DEV_ACCOUNT_ID)
+            assert is_unreadable(raised.value.__cause__)
+            damaged = "unavailable", "projection_damaged"
+            # The state can come once before the file is checked, and no repeat of the work has to pass.
+            until(first, lambda frame: frame["type"] == "system.state" and told([frame]) == damaged)
+            # No repeat is left, and the sweep that runs each second goes on.
+            # A prior attempt can leave a cancelled handle on the same failure record.
+            timer = transport_manager._projection_failures[DEV_ACCOUNT_ID].repeat
+            assert timer is None or timer.cancelled()
+            run(transport_manager.expire, datetime.now(timezone.utc))
+            with inbox.client.websocket_connect("/ws/bridge") as second:
+                page = connect(second)
+                frames = until_companion(second)
+                assert told(frames + the_rest(inbox.client, page, second)) == damaged
+        finally:
+            run(transport_manager.stop)
+            _close_kept(store.path)
+            store.path.write_bytes(whole)
+
+
+@pytest.mark.parametrize("table", ["account_messages", "account_heads", "history_settings", "account_coverage_heads"])
+def test_a_page_hears_that_the_app_keeps_trying_while_the_messages_cannot_be_read(inbox, monkeypatch, table):
+    monkeypatch.setattr(transport, "PROJECTION_FAILURE_QUIET_SECONDS", 0)
+
+    def told(frames):
+        return [(frame["payload"]["readiness"], frame["payload"]["processing_mode"], frame["payload"]["detail"])
+                for frame in frames if frame["type"] == "system.state"][-1]
+
+    seed(due=False)
+    inbox.become("ready")
+    store, run = transport_manager.canonical_database, inbox.client.portal.call
+    with inbox.client.websocket_connect("/ws/bridge") as first:
+        page = connect(first)
+        until_companion(first)
+        the_rest(inbox.client, page, first)
+        name = f"new-{uuid4()}"
+        commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID,
+                    stream_id=uuid4(), chats=[chat(name)], messages=[raw_message(f"message-{name}", name)])
+        whole = damage(store, table=table)
+        try:
+            with suppress(sqlite3.DatabaseError):
+                run(transport_manager.project_committed_state, DEV_ACCOUNT_ID)
+            failing = "unavailable", "resyncing", "projection_failed"
+            assert told(the_rest(inbox.client, page, first)) == failing
+            # The checkpoint of the connection passes, and a page that opens now hears the same.
+            inbox.forward(5)
+            transport_manager._pairing_wake.set()
+            assert told(the_rest(inbox.client, page, first)) == failing
+            with inbox.client.websocket_connect("/ws/bridge") as second:
+                page = connect(second)
+                frames = until_companion(second)
+                assert told(frames + the_rest(inbox.client, page, second)) == failing
+        finally:
+            run(transport_manager.stop)
+            _close_kept(store.path)
+            store.path.write_bytes(whole)
 
 
 def test_removals_are_told_while_the_list_is_still_being_read(inbox, monkeypatch):

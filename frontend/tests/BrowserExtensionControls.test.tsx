@@ -322,7 +322,7 @@ it('keeps capture pending through a restart and shows inbox unavailability witho
     expect(screen.queryByRole('alert')).toBeNull();
     act(() => { stop.push({ inbox: 'unavailable' }); });
     await advance(0);
-    expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
+    expect(screen.getByText(/Your inbox couldn’t load/)).toBeTruthy();
     expect(screen.queryByText(/hasn’t been confirmed/)).toBeNull();
     expect(request).toHaveBeenCalledOnce();
   } finally { stop(); }

@@ -257,3 +257,14 @@ it('keeps the original outcome if a late recovery completes before starting agai
   expect(x.api.resume).toHaveBeenCalledOnce();
   expect(x.api.begin).not.toHaveBeenCalled();
 });
+
+it('keeps an open request on a failed status read without command feedback', async () => {
+  const x = fixture();
+  x.api.status.mockResolvedValueOnce(awaiting).mockRejectedValue(new Error('offline'));
+  render(x.view());
+  await screen.findByRole('button', { name: 'Continue' });
+  fireEvent.focus(window);
+  expect(await screen.findByRole('button', { name: /Analysis settings couldn’t load/ })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
+  expect(x.api.resume).not.toHaveBeenCalled();
+});

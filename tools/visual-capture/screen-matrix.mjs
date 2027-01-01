@@ -140,10 +140,10 @@ return [
     },
   },
   ...Object.entries({ normal: 'Fans talk most about Custom requests', reading: 'So far, fans talk most about Custom requests',
-    partly: 'Fans talk most about Custom requests', empty: 'No topics found in these messages', failed: 'Insights aren’t available right now. The app keeps trying.' })
+    partly: 'Fans talk most about Custom requests', empty: 'No topics found in these messages', failed: "Topics couldn’t load. Show details" })
     .map(([state, name]) => ({ workspace: 'findings', state, query: { stability: 'findings' },
       viewports: ['desktop', 'narrow', 'narrow-2x'], prepare: page => prepareFindings(page),
-      ready: page => state === 'failed' ? page.getByText(name, { exact: true }) : page.getByRole('heading', { name, exact: true }),
+      ready: page => state === 'failed' ? page.getByRole('button', { name, exact: true }) : page.getByRole('heading', { name, exact: true }),
       assert: async page => {
         if (state !== 'failed') {
           const line = await page.locator('[data-visual="counting-line"]').innerText();
@@ -305,13 +305,12 @@ return [
   {
     workspace: 'analytics',
     state: 'error',
-    ready: (page) => page.getByRole('main').getByRole('alert').getByRole('heading', { name: 'Analytics couldn’t load' }),
-    assert: async (page, viewport) => {
-      const state = page.locator('[data-visual="state-card"]');
-      // The app repeats this read by itself, so there is nothing to press.
-      assert.equal(await state.textContent(), 'Analytics couldn’t loadThe app keeps trying.');
-      await assertMaxWidth(state, 640);
-      if (viewport.name === 'desktop') await assertCentered(state, page.getByRole('main'));
+    ready: page => page.getByRole('button', { name: /Analytics couldn’t load/ }),
+    assert: async page => {
+      const main = page.getByRole('main');
+      assert.equal(await main.locator('[data-read="resting"] [data-placeholder="chart"]').count(), 1);
+      assert.equal(await main.getByRole('button', { name: /couldn’t load. Show details/ }).count(), 1);
+      assert.equal(await main.getByRole('button', { name: /Try again/ }).count(), 0);
     },
   },
   ...['loading', 'fresh', 'syncing', 'populated'].map((state) => ({ workspace: 'inbox', state, ready: heading('Inbox') })),
@@ -450,7 +449,7 @@ return [
       bridgeTransportStore.markDisconnected();
     }),
     // The link stays, and only the header says what is wrong.
-    ready: (page) => page.getByRole('button', { name: /^Status: Reconnecting/ }),
+    ready: (page) => page.getByRole('button', { name: /^Status: (Updated |Some things couldn’t load)/ }),
     assert: async (page) => {
       const section = page.locator('[data-journey-state="desktop.extension_pairing"]');
       await section.getByRole('button', { name: 'Browser extension options', exact: true }).waitFor();

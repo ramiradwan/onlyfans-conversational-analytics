@@ -9,6 +9,7 @@ import { AnalyticsClientError, AnalyticsContractError } from '../src/analytics';
 import { FindingsClientError } from '../src/analytics/findingsClient';
 import type { FindingsDirection } from '../src/analytics/findingsContract';
 import { createLiteralsClient } from '../src/analytics/literalsClient';
+import { LiteralsContractError } from '../src/analytics/literalsContract';
 import type { BridgeTransportState, BridgeTransportStore } from '../src/store/transportStore';
 import { ResultSlot } from '../src/components/ui/ResultSlot';
 import { acceptReadiness, connectionLost, startReadiness } from '../src/services/startupReadiness';
@@ -143,7 +144,7 @@ it('fills empty places during uninterrupted publications and then catches up', a
   expect(x.values()).toEqual([4, 4, 4, 4]);
 });
 
-it.each(['metrics', 'publication', 'topics', 'phrases'] as const)('retries %s quietly, shows the error at twelve seconds and recovers', async kind => {
+it.each(['metrics', 'publication', 'topics', 'phrases'] as const)('retries %s quietly, shows the error at three seconds and recovers', async kind => {
   const x = workspace();
   const read = x[kind];
   const success = read.getMockImplementation()!;
@@ -154,13 +155,13 @@ it.each(['metrics', 'publication', 'topics', 'phrases'] as const)('retries %s qu
   await tick();
   expect(status()).toBe(kind === 'publication' ? 'pending' : 'loading');
   for (const [i, delay] of [2, 4, 8, 16, 30, 30].entries()) {
-    if (i === 2) {
-      await tick(5999);
+    if (i === 1) {
+      await tick(999);
       expect(status()).toBe(kind === 'publication' ? 'pending' : 'loading');
       await tick(1);
       expect(status()).toBe(kind === 'publication' ? 'unavailable' : 'error');
     }
-    await tick(delay * 1000 - 1 - (i === 2 ? 6000 : 0));
+    await tick(delay * 1000 - 1 - (i === 1 ? 1000 : 0));
     expect(read).toHaveBeenCalledTimes(i + 1);
     await tick(1);
     expect(read).toHaveBeenCalledTimes(i + 2);
@@ -205,14 +206,14 @@ it('keeps all values when a publication lookup fails and stops repeats when the 
   expect(x.publication).toHaveBeenCalledTimes(3);
 });
 
-it('never repeats a contract failure or an access refusal', async () => {
+it('repeats unreadable results but stops on an access refusal', async () => {
   const x = workspace();
   x.metrics.mockRejectedValue(new AnalyticsClientError({ status: 403, code: 'denied', message: 'Denied' }));
   x.publication.mockRejectedValue(new AnalyticsContractError('invalid'));
   void x.actions.activate();
   await tick(90000);
   expect(x.metrics).toHaveBeenCalledOnce();
-  expect(x.publication).toHaveBeenCalledOnce();
+  expect(x.publication).toHaveBeenCalledTimes(7);
 });
 
 it('returns to unfiltered phrases once when the selected phrase is gone', async () => {
@@ -372,8 +373,7 @@ it('does not carry a page to other filters after a restart', async () => {
 
 it.each([
   ['another topic', new Error('offline'), 'error'],
-  ['the next messages', new Error('offline'), 'error'],
-  ['another direction', new FindingsClientError('unavailable', 'Unavailable', true), 'unavailable'],
+  ['the next messages', new FindingsClientError('unavailable', 'Unavailable', 'repeats'), 'unavailable'],
 ] as const)('shows the error when %s keeps failing', async (choice, error, status) => {
   const x = workspace();
   await x.actions.activate();
@@ -386,9 +386,8 @@ it.each([
   const success = x.topics.getMockImplementation()!;
   x.topics.mockRejectedValue(error);
   if (choice === 'the next messages') void x.findings.actions.read(50);
-  else x.findings.actions.setContext(scope, x.connection(), choice === 'another topic' ? 'all' : 'inbound',
-    choice === 'another topic' ? { task: 'concept_mentions', category_id: 'synthetic-mention' } : topic);
-  await tick(11999);
+  else x.findings.actions.setContext(scope, x.connection(), 'all', { task: 'concept_mentions', category_id: 'synthetic-mention' });
+  await tick(2999);
   expect(x.findings.getState().status).toBe('loading');
   await tick(1);
   expect(x.findings.getState()).toMatchObject({ status, result: null });
@@ -405,21 +404,48 @@ it.each([['a chosen phrase', 0, 2], ['the next quotes', 50, null]])('shows the e
   const success = x.phrases.getMockImplementation()!;
   x.phrases.mockRejectedValue(new Error('offline'));
   x.publish();
-  await tick(60000);
-  expect(x.place()).toEqual(['loading', 2, 0, 0, null]);
+  await tick(2999);
+  expect(x.literals.getState()).toMatchObject({ status: 'loading', failure: null });
+  await tick(48001);
+  expect(x.place()).toEqual(['error', 2, 0, 0, null]);
+  expect(x.literals.getState().failure?.recovery).toBe('repeats');
   x.phrases.mockImplementation(success);
   await tick(30000);
   expect(x.place()).toEqual(['ready', 3, 0, 0, null]);
   x.phrases.mockRejectedValue(new Error('offline'));
   const { pageEvidence, selectValue } = x.literals.actions;
   void (phrase ? selectValue(phrase, 'synthetic-mention') : pageEvidence(quotes));
-  await tick(11999);
+  await tick(2999);
   expect(x.literals.getState().status).toBe('loading');
   await tick(1);
   expect(x.literals.getState()).toMatchObject({ status: 'error', result: null });
   x.phrases.mockImplementation(success);
   await tick(30000);
   expect(x.place()).toEqual(['ready', 3, 0, quotes, phrase]);
+});
+
+it('keeps the page of phrases that a refresh could not replace, until it returns automatically', async () => {
+  const x = workspace();
+  Object.assign(x.saved, { phrases: phraseIds(120) });
+  await x.actions.activate();
+  await tick();
+  await x.open(50, 0, null);
+  x.phrases.mockRejectedValueOnce(new LiteralsContractError());
+  x.publish();
+  await tick(1999);
+  expect(x.place()).toEqual(['loading', 2, 50, 0, null]);
+  await tick(1);
+  expect(x.place()).toEqual(['ready', 3, 50, 0, null]);
+});
+
+it.each([new FindingsClientError('building', ''), new FindingsClientError('unavailable', '')])('drops the phrases that are gone: $state', async error => {
+  const x = workspace();
+  await x.actions.activate();
+  await tick();
+  x.phrases.mockRejectedValue(error);
+  x.publish();
+  await tick(12000);
+  expect(x.literals.getState()).toMatchObject({ status: error.state, result: null });
 });
 
 it.each([['B', 'A', 'C'], ['B', 'C'], ['A', 'C']])('restores focus and scroll by name with %s first (case %#)', (...names) => {
@@ -555,21 +581,31 @@ it('cancels the retry when access becomes unavailable', async () => {
   expect(x.publication).toHaveBeenCalledOnce();
 });
 
-it('keeps the displayed direction after a failed change until it is chosen again', async () => {
+it.each([
+  ['keeps failing', new Error('offline'), 'error', 'repeats'],
+  ['isn’t ready', new FindingsClientError('unavailable', 'Unavailable', 'repeats'), 'unavailable', 'repeats'],
+  ['can’t be read', new FindingsClientError('error', '', 'repeats'), 'error', 'repeats'],
+  ['is refused', new FindingsClientError('error', '', 'invalid'), 'error', 'invalid'],
+] as const)('keeps the selected direction when its first read %s', async (_name, error, status, recovery) => {
   const x = workspace();
   await x.actions.activate();
   await tick();
-  x.topics.mockRejectedValueOnce(new Error('offline'));
+  const success = x.topics.getMockImplementation()!;
+  x.topics.mockRejectedValue(error);
+  const before = x.topics.mock.calls.length;
   const scope = { ...findingsBaselineFixture, ...x.summary.getState().publication! };
   x.findings.actions.setContext(scope, x.connection(), 'inbound');
   await tick();
+  if (recovery === 'repeats') {
+    await tick(2999);
+    expect(x.findings.getState().status).toBe('loading');
+    expect(x.topics.mock.calls.length).toBeGreaterThan(before + 1);
+    await tick(1);
+  }
+  expect(x.findings.getState()).toMatchObject({ status, failure: { recovery }, result: null });
   const attempts = x.topics.mock.calls.length;
-  await tick(60000);
-  expect(x.topics).toHaveBeenCalledTimes(attempts);
-  expect(x.findings.getState().result?.direction).toBe('all');
-  expect(x.findings.getState().failedDirection).toBe('inbound');
-  x.findings.actions.setContext(scope, x.connection(), 'inbound');
-  await tick();
-  expect(x.findings.getState().result?.direction).toBe('inbound');
-  expect(x.findings.getState().failedDirection).toBeNull();
+  x.topics.mockImplementation(success);
+  await tick(60_000);
+  if (recovery === 'invalid') expect(x.topics).toHaveBeenCalledTimes(attempts);
+  else expect(x.findings.getState().result?.direction).toBe('inbound');
 });

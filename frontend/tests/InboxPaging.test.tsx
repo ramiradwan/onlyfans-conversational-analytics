@@ -16,6 +16,8 @@ import { startReadiness } from '../src/services/startupReadiness';
 import { websocketService } from '../src/services/websocketService';
 import { bridgeTransportStore, createBridgeTransportStore, type ConversationMessageState } from '../src/store/transportStore';
 import { theme } from '../src/theme';
+import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
+import { pass } from './renewal';
 import OperatorInboxView from '../src/views/OperatorInboxView';
 
 const projection = {
@@ -121,6 +123,7 @@ const scrollIntoView = HTMLElement.prototype.scrollIntoView = vi.fn();
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   scrollIntoView.mockClear();
 });
 
@@ -129,9 +132,9 @@ describe('Inbox REST paging', () => {
     const store = createBridgeTransportStore();
     store.bindAccount('creator-1');
     store.applySnapshot(snapshot());
-    const getPage = vi.fn(async () => { throw new Error('unavailable'); });
+    const getPage = vi.fn(async () => { throw new MessageApiError('Invalid.', 200); });
     render(<ThemeProvider theme={theme}><OperatorInboxView messageApi={{ getPage }} store={store} /></ThemeProvider>);
-    await screen.findByRole('button', { name: 'Try again' });
+    await waitFor(() => expect(getPage).toHaveBeenCalledOnce());
     const first = store.getState();
     await act(async () => {
       expect(store.applyDelta({ creator_account_id: 'creator-1', committed_at: snapshot().generated_at,
@@ -158,8 +161,14 @@ describe('Inbox REST paging', () => {
       render(<ThemeProvider theme={theme}><OperatorInboxView messageApi={createMessageApi({ fetch: request })} store={store} /></ThemeProvider>);
       await act(() => vi.advanceTimersByTimeAsync(11999));
       expect(request).toHaveBeenCalledTimes(1);
-      await act(() => vi.advanceTimersByTimeAsync(3001));
+      await act(() => vi.advanceTimersByTimeAsync(1));
       expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(screen.getByRole('button', { name: /Messages couldn’t load/ })).toBeTruthy();
+      // The next read is refused because the chat moved on, and so is the one that follows at once.
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(screen.getByRole('button', { name: /Messages couldn’t load/ })).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(4000));
       expect(request).toHaveBeenCalledTimes(4);
       expect(screen.getByText('No messages saved yet')).toBeTruthy();
       await act(() => vi.advanceTimersByTimeAsync(30000));
@@ -250,7 +259,7 @@ describe('Inbox REST paging', () => {
 
   it('retries one errored page after the readiness key changes without looping', async () => {
     const getPage = vi.fn(async () => {
-      throw new Error('Brain was restarting');
+      throw new MessageApiError('Invalid.', 400);
     });
     const store = createBridgeTransportStore();
     store.bindAccount('creator-1');
@@ -262,7 +271,7 @@ describe('Inbox REST paging', () => {
       </ThemeProvider>,
     );
 
-    expect(await screen.findByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /Messages couldn’t load/ })).toBeTruthy();
     await waitFor(() => expect(getPage).toHaveBeenCalledTimes(1));
 
     act(() => {
@@ -282,7 +291,7 @@ describe('Inbox REST paging', () => {
     });
 
     await waitFor(() => expect(getPage).toHaveBeenCalledTimes(2));
-    expect(await screen.findByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /Messages couldn’t load/ })).toBeTruthy();
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
@@ -693,7 +702,7 @@ const place = (top: number) => vi.spyOn(HTMLElement.prototype, 'getBoundingClien
   return this.dataset.messageId ? new DOMRect(0, top, 100, 20) : new DOMRect(0, 0, 100, 0);
 });
 
-function openInbox(items: MessagePageResponse['items'], getPage: MessageApi['getPage']) {
+function openInbox(items: MessagePageResponse['items'], getPage: MessageApi['getPage'], older: string | null = null) {
   const store = createBridgeTransportStore();
   const bind = () => store.acceptSession({ creator_account_id: 'creator-1', connection_id: crypto.randomUUID(),
     bridge_session_id: 'doc', binding: 'owner', negotiated_protocol_version: '2', server_version: 'test' });
@@ -701,7 +710,7 @@ function openInbox(items: MessagePageResponse['items'], getPage: MessageApi['get
   bind();
   store.applySnapshot({ ...snapshot(), window: open });
   store.setActiveConversation('conversation-1');
-  store.applyMessagePage(page(items, null));
+  store.applyMessagePage(page(items, older));
   // jsdom has no layout: every message is 20 px high at the top of the stream.
   place(0);
   render(<ThemeProvider theme={theme}><OperatorInboxView store={store} messageApi={{ getPage }} /></ThemeProvider>);
@@ -823,20 +832,187 @@ it('goes to the newest message when the opened one is gone', async () => {
   expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'end' });
 });
 
-it('still goes to the opened message when its page is read again after a failure', async () => {
-  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValueOnce(new MessageApiError('Refused.', 500));
+it.each([200, 500])('still goes to the opened message when its page is read again after a failure (%i)', async status => {
+  vi.useFakeTimers();
+  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValueOnce(new MessageApiError('Refused.', status));
   const { store, shown } = openInbox([message('new-0'), message('new-1')], getPage);
   await act(async () => store.openMessage('conversation-1', 'far-1', 96));
-  const retry = screen.getByRole('button', { name: 'Try again' });
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   getPage.mockImplementation(async () => page([message('far-0'), message('far-1'), message('far-2')], null));
   scrollIntoView.mockClear();
   place(30);
-  await act(async () => { fireEvent.click(retry); });
+  await pass(2000);
   expect(getPage).toHaveBeenCalledTimes(2);
   expect(getPage.mock.calls[1][0]).toMatchObject({ around: 'far-1', generation: 'generation-1' });
   expect(shown()).toEqual(['far-0', 'far-1', 'far-2']);
   expect(document.querySelector('[data-message-scroll]')!.scrollTop).toBe(30 - 96);
   expect(scrollIntoView).not.toHaveBeenCalled();
+});
+
+/** The inbox with a chat whose messages have not come yet. */
+function openChat(getPage: MessageApi['getPage']) {
+  const store = createBridgeTransportStore();
+  store.bindAccount('creator-1');
+  store.applySnapshot(snapshot());
+  render(<ThemeProvider theme={theme}><PageHeader /><OperatorInboxView store={store} messageApi={{ getPage }} /></ThemeProvider>);
+  return store;
+}
+
+it('reads a chat again by itself and says so only when that lasts', async () => {
+  vi.useFakeTimers();
+  let fails = true;
+  const getPage = vi.fn<MessageApi['getPage']>(async () => {
+    if (fails) throw new TypeError('Failed to fetch');
+    return page([message('new-1')], null);
+  });
+  openChat(getPage);
+  await pass(2999);
+  expect(getPage).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('button', { name: /Messages couldn’t load/ })).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+  await pass(1);
+  expect(screen.getAllByRole('button', { name: /Messages couldn’t load/ })).toHaveLength(1);
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  expect(pageStatus().label).toBe('');
+  await pass(12_000);
+  expect(getPage).toHaveBeenCalledTimes(4);
+  expect(screen.getAllByRole('button', { name: /Messages couldn’t load/ })).toHaveLength(1);
+  fails = false;
+  await pass(16_000);
+  expect(getPage).toHaveBeenCalledTimes(5);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(document.querySelectorAll('[data-message-id]')).toHaveLength(1);
+  await pass(60_000);
+  expect(getPage).toHaveBeenCalledTimes(5);
+});
+
+it.each([[400, 'Messages couldn’t load.'], [403, 'This conversation is no longer available.'], [404, 'This conversation is no longer available.']])('offers no other try for a chat that is refused (%i)', async (status, words) => {
+  vi.useFakeTimers();
+  const getPage = vi.fn<MessageApi['getPage']>(async () => { throw new MessageApiError('Refused.', status); });
+  openChat(getPage);
+  await pass(0);
+  expect(screen.getByText(words)).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(Boolean(document.querySelector('[data-phase=closed]'))).toBe(status === 400);
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  await pass(60_000);
+  expect(getPage).toHaveBeenCalledOnce();
+});
+
+it('keeps the messages while the app asks for newer ones, and marks the failed renewal', async () => {
+  vi.useFakeTimers();
+  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValue(new MessageApiError('Refused.', 500));
+  render(<PageHeader />);
+  const { shown, update } = openInbox([message('new-1'), message('new-2')], getPage);
+  await update();
+  await pass(2999);
+  expect(pageStatus().label).not.toBe('Some things couldn’t load');
+  await pass(1);
+  expect(screen.getByRole('button', { name: /Messages couldn’t update/ })).toBeTruthy();
+  expect(pageStatus().label).toBe('');
+  expect(shown()).toEqual(['new-1', 'new-2']);
+  expect(screen.queryByRole('alert')).toBeNull();
+  getPage.mockResolvedValue(later([message('new-2'), message('new-3')]));
+  await pass(30_000);
+  expect(shown()).toEqual(['new-2', 'new-3']);
+  expect(pageStatus().label).not.toBe('Couldn’t refresh this chat');
+});
+
+it('keeps the messages when an answer can’t be read, and asks again automatically', async () => {
+  vi.useFakeTimers();
+  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValue(new MessageApiError('Invalid.', 200));
+  render(<PageHeader />);
+  const { shown, update } = openInbox([message('new-1'), message('new-2')], getPage);
+  await update();
+  await pass(3000);
+  expect(pageStatus().label).toBe('');
+  expect(screen.getByRole('button', { name: /Messages couldn’t update/ })).toBeTruthy();
+  expect(shown()).toEqual(['new-1', 'new-2']);
+  await pass(60_000);
+  expect(getPage.mock.calls.length).toBeGreaterThan(1);
+  getPage.mockResolvedValue(later([message('new-2'), message('new-3')]));
+  await pass(30_000);
+  expect(shown()).toEqual(['new-2', 'new-3']);
+  expect(pageStatus().label).not.toBe('Couldn’t refresh this chat');
+});
+
+it.each([
+  ['a service that can’t answer', new MessageApiError('Failed.', 500)],
+  ['an unreadable answer', new MessageApiError('Invalid.', 200)],
+])('repeats the same earlier page after %s', async (_name, error) => {
+  vi.useFakeTimers();
+  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValue(error);
+  render(<PageHeader />);
+  const { shown } = openInbox([message('new-1'), message('new-2')], getPage, 'older');
+  const before = pageStatus();
+  const button = screen.getByRole('button', { name: 'Load earlier messages' });
+  const line = () => screen.queryAllByRole('button', { name: /Earlier messages couldn’t load/ });
+  fireEvent.click(button);
+  await pass(2999);
+  expect([button.textContent, line()]).toEqual(['Loading earlier…', []]);
+  await pass(1);
+  expect(line()).toHaveLength(1);
+  expect(button.isConnected).toBe(false);
+  expect(shown()).toEqual(['new-1', 'new-2']);
+  expect(pageStatus().label).toBe('');
+  const reads = getPage.mock.calls.length;
+  getPage.mockResolvedValue(page([message('old-1')], null));
+  await pass(3000);
+  expect(pageStatus()).toEqual(before);
+  expect(getPage.mock.calls.map(([{ before }]) => before)).toEqual(Array(reads + 1).fill('older'));
+  expect(shown()).toHaveLength(3);
+  expect(line()).toEqual([]);
+});
+
+it.each([403, 404])('says that earlier messages aren’t available, without a button (%i)', async status => {
+  vi.useFakeTimers();
+  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValue(new MessageApiError('Refused.', status));
+  const { shown, update } = openInbox([message('new-1')], getPage, 'older');
+  const button = screen.getByRole('button', { name: 'Load earlier messages' });
+  button.focus();
+  fireEvent.click(button);
+  await pass(0);
+  expect(button.isConnected).toBe(false);
+  expect(document.activeElement!.textContent).toBe('Earlier messages are no longer available.');
+  expect(shown()).toEqual(['new-1']);
+  expect(screen.queryByText('This conversation is no longer available.')).toBeNull();
+  // The next page of newest messages says anew whether there are earlier ones.
+  getPage.mockResolvedValue({ ...later([message('new-1')]), older_cursor: 'older', has_older_stored_items: true });
+  await update();
+  await pass(0);
+  expect(screen.getByRole('button', { name: 'Load earlier messages' })).toBeTruthy();
+});
+
+it('doesn’t ask for earlier messages while the newest ones can’t be read', async () => {
+  vi.useFakeTimers();
+  const getPage = vi.fn<MessageApi['getPage']>().mockRejectedValue(new MessageApiError('Failed.', 500));
+  const { update } = openInbox([message('new-1')], getPage, 'older');
+  await update();
+  await pass(12_000);
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Load earlier messages' });
+  expect(button.disabled).toBe(true);
+  getPage.mockResolvedValue({ ...later([message('new-1')]), older_cursor: 'older', has_older_stored_items: true });
+  await pass(30_000);
+  expect(button.disabled).toBe(false);
+});
+
+it('ends the repeats of a chat with the chat', async () => {
+  vi.useFakeTimers();
+  const store = createBridgeTransportStore();
+  store.bindAccount('creator-1');
+  const data = snapshot();
+  data.conversations.push({ ...data.conversations[0], conversation_id: 'other', display_name: 'Fan Two' });
+  store.applySnapshot(data);
+  const getPage = vi.fn<MessageApi['getPage']>(async ({ conversationId }) => {
+    if (conversationId === 'conversation-1') throw new TypeError('Failed to fetch');
+    return { ...page([], null), conversation_id: conversationId };
+  });
+  render(<ThemeProvider theme={theme}><OperatorInboxView messageApi={{ getPage }} store={store} /></ThemeProvider>);
+  await pass(1000);
+  fireEvent.click(screen.getByRole('button', { name: /Conversation with Fan Two/ }));
+  await pass(60_000);
+  expect(getPage.mock.calls.map(([{ conversationId }]) => conversationId)).toEqual(['conversation-1', 'other']);
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
 it('moves to a loaded message without a read, and to the newest one when the message is gone', () => {
@@ -881,7 +1057,7 @@ it.each(['loaded', 'unloaded'])('marks the opened message, takes the lost focus 
   } finally { vi.useRealTimers(); height.mockRestore(); }
 });
 
-it('keeps replaced messages through a long read and removes them when it fails', () => {
+it('keeps replaced messages through a long read and a failed one, and removes them when they are refused', () => {
   vi.useFakeTimers();
   try {
     const store = createBridgeTransportStore();
@@ -894,7 +1070,9 @@ it('keeps replaced messages through a long read and removes them when it fails',
     expect(store.getState().messagePages['conversation-1']).toMatchObject({ status: 'loading', projection: null, items: [{ message_id: 'new-1' }] });
     vi.advanceTimersByTime(60_000);
     expect(store.getState().messagePages['conversation-1'].items).toHaveLength(1);
-    store.failMessagePage('conversation-1', 'failed');
+    store.failMessagePage('conversation-1', { recovery: 'repeats', since: Date.now(), next: null, answer: null });
+    expect(store.getState().messagePages['conversation-1']).toMatchObject({ status: 'error', items: [{ message_id: 'new-1' }] });
+    store.failMessagePage('conversation-1', { recovery: 'none', since: Date.now(), next: null, answer: null });
     expect(store.getState().messagePages['conversation-1']).toMatchObject({ status: 'error', items: [] });
   } finally { vi.useRealTimers(); }
 });

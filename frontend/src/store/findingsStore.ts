@@ -1,5 +1,6 @@
 import { createStore } from 'zustand';
-import { ResultRead } from './resultRead';
+import { quoteRead } from './quoteRead';
+import { ResultRead, recoveryOf } from './resultRead';
 
 import { isLive, type BridgeTransportState } from './transportStore';
 import { createFindingsClient, FindingsClientError, type FindingsClient } from '../analytics/findingsClient';
@@ -8,8 +9,10 @@ import { findingsSnapshot, type FindingsCategoryFilter, type FindingsDirection, 
 import { MESSAGES_PER_PAGE } from '../analytics/findingsCopy';
 import type { FindingsScope } from '../analytics/findingsPublication';
 import { evidenceKey, expectedAccountRef, parseEvidenceContext, type QuestionEvidence, type EvidenceContext } from '../analytics/questionContract';
-import { quoteFailure } from '../services/questionApi';
+import { QuestionApiError } from '../services/questionApi';
+import type { Failure } from '../services/startupCopy';
 import { onResultsRemoved, readiness, resultVersion } from '../services/startupReadiness';
+import type { ReadFailure } from '../utils/failure';
 
 type Context = Pick<BridgeTransportState, 'creatorAccountId' | 'session' | 'connection' | 'readModelState'>;
 export interface FindingsState {
@@ -17,21 +20,19 @@ export interface FindingsState {
   binding: string;
   result: FindingsResponse | null;
   retained: FindingsResponse | null;
-  failedDirection: FindingsDirection | null;
+  /** `retained` is an earlier result that stays until the new one is there. */
   replacing: boolean;
-  message: string | null;
-  /** A failed read that the app repeats by itself. */
-  retrying: boolean;
+  /** What follows a failed read. A result that is being replaced stays after it, and so does the one of another direction. */
+  failure: ReadFailure | null;
   established: boolean;
   firstInsight: boolean;
   source: EvidenceContext | null;
   sourceLoading: boolean;
-  sourceError: string | null; retrySource?: () => void;
+  sourceFailure: Failure | null;
 }
-const initial: FindingsState = { status: 'unavailable', binding: '', result: null, retained: null, failedDirection: null, replacing: false,
-  message: 'Text analysis is unavailable until a matching saved analysis is ready.',
-  retrying: false, established: false, firstInsight: false,
-  source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
+const initial: FindingsState = { status: 'unavailable', binding: '', result: null, retained: null, replacing: false,
+  failure: null, established: false, firstInsight: false,
+  source: null, sourceLoading: false, sourceFailure: null };
 export const findingsBinding = (baseline: FindingsScope | null, direction: FindingsDirection,
   category: FindingsCategoryFilter | null = null) => JSON.stringify([baseline, direction, category?.task ?? null, category?.category_id ?? null]);
 
@@ -81,13 +82,13 @@ export function createFindingsStore(api?: FindingsClient, options: {
   const abort = () => { sequence += 1; queued = null; controller?.abort(); controller = null; };
   const begin = () => { abort(); controller = new AbortController(); return { id: sequence, signal: controller.signal }; };
   const current = (id: number) => Boolean(selected && id === sequence);
-  function invalidate() { endRetries(); abort(); store.setState({ result: null, retained: null, replacing: false, firstInsight: false, source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
+  function invalidate() { endRetries(); abort(); store.setState({ result: null, retained: null, replacing: false, firstInsight: false, source: null, sourceLoading: false, sourceFailure: null }); }
   let stopRenewal: (() => void) | undefined;
   let resumeOffset: number | null = null;
   const retry = new ResultRead('findings');
   function endRetries() {
     retry.reset();
-    if (store.getState().retrying) store.setState({ retrying: false });
+    if (store.getState().failure?.recovery === 'repeats') store.setState({ failure: null });
   }
   function renew() {
     const state = store.getState();
@@ -96,7 +97,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
     reading = null;
     navigationPin = snapshot = selected = null;
     baselineKey = contextKey = '';
-    store.setState({ status: 'loading', binding: '', firstInsight: state.firstInsight, message: null });
+    store.setState({ status: 'loading', binding: '', firstInsight: state.firstInsight, failure: null });
   }
   let plain = false;
   let pageOffset = 0;
@@ -131,7 +132,6 @@ export function createFindingsStore(api?: FindingsClient, options: {
     const retained = state.result ?? state.retained;
     const changing = retained && retained.direction !== active.direction;
     const filter = active.category_filter;
-    const accepted = state.failedDirection ? { binding: findingsBinding(active.baseline, active.direction, filter), failedDirection: null } : {};
     pageOffset = offset;
     if (!retry.retrying) store.setState({ ...initial, binding: state.binding, established: state.established, status: 'loading',
       retained, firstInsight: state.firstInsight, replacing: replacement });
@@ -142,7 +142,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
         request.view = 'grouped';
         request.expected_navigation_sha256 = navigationPin;
       }
-      const result = await retry.run(controller!, () => client.read(request, run.signal));
+      const result = await retry.run(controller!, signal => client.read(request, signal));
       if (version !== resultVersion('findings')) return null;
       if (!current(run.id)) return null;
       if (request.view === 'grouped') {
@@ -172,7 +172,7 @@ export function createFindingsStore(api?: FindingsClient, options: {
         const row = updated.tasks.find(t => t.task === filter.task)?.rows.find(r => r.category_id === filter.category_id);
         if (!row?.supporting_messages) {
           endRetries();
-          store.setState({ ...accepted, result: updated, retained: null, status: 'ready', replacing: false,
+          store.setState({ result: updated, retained: null, status: 'ready', replacing: false,
             firstInsight: presentation.admit(updated), established: true });
           return;
         }
@@ -190,32 +190,21 @@ export function createFindingsStore(api?: FindingsClient, options: {
       if (offset > 0 && snapshot !== null && snapshot !== identity) throw new FindingsContractError();
       snapshot = identity;
       endRetries();
-      store.setState({ ...accepted, result, retained: null, replacing: false, status: 'ready', message: null, established: true,
+      store.setState({ result, retained: null, replacing: false, status: 'ready', failure: null, established: true,
         firstInsight: firstInsight ?? presentation.admit(result) });
     } catch (error) {
       if (!current(run.id) || queued) return;
-      const recoverable = !(error instanceof FindingsClientError) || error.state === 'error';
-      if (changing && recoverable && retained.publication.publication_id === active.baseline.publication_id) {
-        const page = retained.category_filter;
-        const restoredFilter = page && page.task === filter?.task && page.category_id === filter.category_id ? page : null;
-        selected = { ...active, direction: retained.direction, category_filter: restoredFilter };
-        snapshot = findingsSnapshot(retained);
-        pageOffset = restoredFilter ? retained.evidence_page.offset : 0;
-        endRetries();
-        store.setState({ status: 'ready', result: retained, retained: null, replacing: false, message: null,
-          binding: findingsBinding(active.baseline, retained.direction, restoredFilter), failedDirection: active.direction });
-        return;
-      }
-      const keep = recoverable && !changing && filter && summary?.publication.publication_id === active.baseline.publication_id;
-      const failed = () => store.setState({ result: null, retained: keep ? summary : null, replacing: false, retrying: retry.retrying,
-        status: error instanceof FindingsClientError ? error.state : 'error',
-        message: error instanceof FindingsClientError ? error.message : 'We couldn’t open these results.' });
       const invalid = error instanceof FindingsClientError && error.state === 'building';
-      const repeat = () => read(offset, replacement);
+      if (invalid) store.setState({ status: 'building', result: null, retained: null, failure: null });
+      const recovery = recoveryOf(error);
+      // The topics stay when only the messages of one can't be read.
+      const keep = !invalid && !changing && filter && summary?.publication.publication_id === active.baseline.publication_id;
       const shown = summary?.category_filter;
-      const empty = !summary || changing || filter && (shown?.task !== filter.task || shown.category_id !== filter.category_id
-        || summary.evidence_page.offset !== offset);
-      if (!retry.failed(error, repeat, empty ? failed : undefined) || invalid) failed();
+      const stays = summary && !invalid && !changing && recovery !== 'none' && (!filter || shown?.task === filter.task
+        && shown.category_id === filter.category_id && summary.evidence_page.offset === offset);
+      const failed = (failure: ReadFailure) => store.setState({ result: null, failure, ...(stays ? { retained: summary, replacing: true, status: 'error' }
+        : { retained: keep ? summary : null, replacing: false, status: error instanceof FindingsClientError ? error.state : 'error' }) });
+      retry.failed(error, () => read(offset, replacement), invalid ? undefined : failed);
     } finally {
       if (controller?.signal === run.signal) controller = null;
     }
@@ -265,26 +254,20 @@ export function createFindingsStore(api?: FindingsClient, options: {
       void read(offset, replacement, accept);
     }
   }
-  function retryPage() { return read(pageOffset); }
-
-  async function openSource(reference: QuestionEvidence, retried = false) {
+  async function openSource(reference: QuestionEvidence) {
     const result = store.getState().result;
     if (!result?.evidence_page.items.some((item) => evidenceKey(item.reference) === evidenceKey(reference))) return;
     const run = begin();
-    store.setState({ source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
-    try {
-      const context = parseEvidenceContext(await client.evidence(reference, run.signal), reference);
+    store.setState({ source: null, sourceLoading: true, sourceFailure: null });
+    await quoteRead('findings', run.signal, async attempt => {
+      const context = parseEvidenceContext(await client.evidence(reference, attempt), reference);
       const source = context.items[context.anchor_index];
-      if (selected?.direction !== 'all' && selected?.direction !== source.direction) throw new Error('Direction changed');
-      if (current(run.id)) store.setState({ source: context, sourceLoading: false });
-    } catch (error) {
-      if (current(run.id)) store.setState({ source: null, sourceLoading: false,
-        ...quoteFailure(error, retried ? undefined : () => { if (current(run.id)) void openSource(reference, true); }) });
-    }
+      if (selected?.direction !== 'all' && selected?.direction !== source.direction) throw new QuestionApiError('stale', 'This message is no longer available.');
+      return context;
+    }, (source, sourceFailure) => store.setState({ source, sourceLoading: !source && !sourceFailure, sourceFailure }));
   }
-  function closeSource() { if (!reading) abort(); store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined }); }
-  function reload() { navigationPin = null; plain = false; snapshot = null; return read(); }
+  function closeSource() { if (!reading) abort(); store.setState({ source: null, sourceLoading: false, sourceFailure: null }); }
   function dispose() { stopRenewal?.(); stopRenewal = undefined; resumeOffset = null; invalidate(); contextKey = ''; baselineKey = ''; navigationPin = null; selected = null; account = null; store.setState({ ...initial }); }
-  return { ...store, view, actions: { setContext, read, retryPage, reload, invalidate, openSource, closeSource, dispose } };
+  return { ...store, view, actions: { setContext, read, invalidate, openSource, closeSource, dispose } };
 }
 export type FindingsStore = ReturnType<typeof createFindingsStore>;

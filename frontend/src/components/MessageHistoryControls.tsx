@@ -17,25 +17,28 @@ import {
   useMediaQuery,
 } from '@mui/material';
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-
 import { Panel, quietNoteSx, SectionHeader, SettingRow, useRevealHold } from './ui';
-import { useSettingsRead } from '../hooks/useCommittedRead';
+import { Missing, ReadSign, Unavailable } from './ui/Missing';
+import { ReadShape } from './ui/ReadShape';
+
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import { StatusLine } from './ui/ReservedRegion';
 import { historyRequestRecovery, recoveryClass } from '../../shared-setup/recovery.js';
+import { useSettingsRead } from '../hooks/useCommittedRead';
 import { usePermissions } from '../hooks/usePermissions';
 import type { HistorySettings } from '../protocol';
-import { LoadingCaption } from './ui/Skeletons';
-import { StartupStatus } from './ui/StartupStatus';
 import { browserControlApi, type BrowserControlApi } from '../services/browserControlApi';
 import { answered, desktopOnboardingApi, selectAnalysisReadiness, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import { focusDesktopWindow } from '../services/desktopWindow';
 import { historyRecoveryJournal, type HistoryChange, type HistoryBaseline, type HistoryRecoveryJournal } from '../services/historyRecovery';
 import {
   historySettingsApi as defaultHistorySettingsApi,
-  historyFailure,
+  HistorySettingsApiError, historyFailure,
   type HistorySettingsApi,
 } from '../services/historySettingsApi';
+import type { Failure } from '../services/startupCopy';
+import { LoadingCaption } from './ui/Skeletons';
+import { StartupStatus } from './ui/StartupStatus';
 import { InboxCommandRefused } from '../services/startupReadiness';
 import { bridgeTransportStore, isInterrupted, type BridgeTransportStore } from '../store/transportStore';
 import { presentHistory } from '../utils/historyPresentation';
@@ -133,6 +136,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
     ? loadedSettings : null;
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [readError, setReadError] = useState<Failure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [consentSelection, setConsentSelection] = useState<string | null>(null);
   const [revokeSelection, setRevokeSelection] = useState<string | null>(null);
@@ -211,6 +215,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       || (latest.current !== null && (latest.current.creator_account_id !== next.creator_account_id
         || latest.current.settings_revision > next.settings_revision))) return false;
     latest.current = next;
+    setReadError(null);
     setSettings(next);
     return true;
   };
@@ -278,6 +283,8 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
     };
   }, [pendingChange]);
   const startup = useStartupMessage('inbox');
+  const failure = startup ? null : readError;
+  const missing = failure && <Missing failure={failure}><ReadShape kind="text" width="75%" /></Missing>;
   useRevealHold(loading && !startup);
 
   useEffect(() => {
@@ -323,7 +330,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       if ((accountId !== null || transport.session) && !currentAccount(next)) {
         latest.current = null;
         setSettings(null);
-        setError('Message history settings are unavailable for this account.');
+        setReadError({ missing: 'history', recovery: 'none' });
         setLoading(false);
         return true;
       }
@@ -337,12 +344,14 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       if (signal.aborted) return false;
       const refused = historyFailure(cause) !== 'transport';
       if (refused) { latest.current = null; setSettings(null); store.clearMessageCache(); }
-      setError('Message history settings couldn’t be loaded.');
+      const status = cause instanceof HistorySettingsApiError ? cause.status : null;
+      setReadError({ missing: 'history', recovery: status === 401 || status === 403 ? 'none' : 'invalid',
+        answer: status ? String(status) : undefined });
       setLoading(false);
       return refused;
     }
   }, () => {
-    setError('Waiting for history settings…');
+    setReadError({ missing: 'history', recovery: 'invalid', answer: null });
     setLoading(false);
   });
 
@@ -524,7 +533,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       label="I allow read-only syncing of my older messages to this computer."
     />
   );
-  const loadingStatus = startup ? <StartupStatus message={startup} /> : (
+  const loadingStatus = typeof startup === 'string' ? <StartupStatus message={startup} /> : (
     <Box role="status" aria-label="Loading message history settings">
       <LoadingCaption>Checking message history settings…</LoadingCaption>
     </Box>
@@ -573,12 +582,12 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
             disabled: controlsDisabled,
             onSelect: () => setRevokeSelection(identity),
           }] : undefined}
-          title="Message history"
+          title="Message history" failure={failure}
         />
         {!canManageHistorySync && (
           <Alert severity="info" sx={quietNoteSx}>Only the account owner can change message history.</Alert>
         )}
-        {loading ? loadingStatus : settings !== null ? (
+        {loading ? loadingStatus : missing && !settings ? missing : settings !== null ? (
           <Box data-journey-state="desktop.message_history">
             <SettingRow
               action={control}
@@ -643,7 +652,7 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
 
   const controls = (
     <Panel emphasis="quiet" sx={{ gap: 1.5, p: 0 }}>
-      {!reviewAvailable && <Alert severity="info">Message history is unavailable for this account right now.</Alert>}
+      {!reviewAvailable && <Unavailable>Message history isn’t available for this account.</Unavailable>}
 
       {loading ? loadingStatus : settings !== null ? (
         <Stack data-journey-state="desktop.message_history" spacing={1.5}>
@@ -704,9 +713,12 @@ export function MessageHistoryControls({ api = defaultHistorySettingsApi, browse
       <Panel component="section" emphasis="quiet" aria-labelledby="history-continuation-title"
         data-dashboard-task-part={`history:${!ready ? 'loading' : offer ? 'review' : quiet ? 'quiet' : permissionNeeded ? 'permission' : 'acquisition'}`}
         sx={{ p: 0 }}>
+        <Stack direction="row" sx={{ alignItems: 'center' }}>
         <Typography ref={continuationHeading} tabIndex={-1} component="h2" id="history-continuation-title" variant="h5"
           sx={{ overflowWrap: 'anywhere' }}>{title}</Typography>
-        {loading && startup ? loadingStatus : detail && <Typography variant="body2" sx={{ color: 'text.secondary' }}>{detail}</Typography>}
+        <ReadSign failure={failure} />
+        </Stack>
+        {missing ?? (loading && startup ? loadingStatus : detail && <Typography variant="body2" sx={{ color: 'text.secondary' }}>{detail}</Typography>)}
         {offer && <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
           <Button variant="outlined" disabled={controlsDisabled} onClick={() => setOpenReview(reviewScope)}>Review message history</Button>
           <Button onClick={dismiss}>Not now</Button>

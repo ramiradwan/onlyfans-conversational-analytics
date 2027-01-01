@@ -74,14 +74,14 @@ test('passkey task changes allow trailing feedback while retaining the card orig
 });
 
 test('dashboard task changes preserve unaffected sections and only displace their successors', () => {
-  const task = (notice) => `dashboard:${JSON.stringify(['false', 'true:false', 'true', notice, 'true', 'setup'])}`;
+  const task = (changes = {}) => `dashboard:${JSON.stringify(Object.values({ connection: 'true:false', overview: 'true', basis: 'true', notice: '', recent: 'true', setup: 'setup', ...changes }))}`;
   const metrics = [
     { id: 'metric-conversations', rect: [40, 119, 310, 20] },
     { id: 'metric-messages', rect: [40, 179, 310, 20] },
     { id: 'metric-Received', rect: [40, 219, 80, 20] },
     { id: 'metric-Sent', rect: [160, 219, 80, 20] },
   ];
-  const first = { task: task(''), at: 10, shifts: [], regions: [
+  const first = { task: task(), at: 10, shifts: [], regions: [
     { id: 'dashboard-title', rect: [16, 50, 358, 40] },
     { id: 'freshness-status', rect: [16, 16, 358, 24] },
     { id: 'dashboard-connection', rect: [16, 90, 358, 0] },
@@ -93,24 +93,25 @@ test('dashboard task changes preserve unaffected sections and only displace thei
     ...metrics,
   ] };
   const resized = (snapshot, id, rect) => snapshot.regions.map(region => region.id === id ? { ...region, rect } : region);
-  const next = { ...first, task: task('Reconnecting'), at: 20, regions: [
-    ...first.regions.slice(0, 5), { id: 'dashboard-notice', rect: [16, 310, 358, 24] },
-    { id: 'dashboard-recent', rect: [16, 334, 358, 100] }, { id: 'dashboard-setup', rect: [16, 434, 358, 30] },
-    ...metrics,
-  ], shifts: [{ at: 15, value: 0.1, sources: [{ region: 'dashboard-recent' }] }] };
+  const grown = (id, height, taskAfter) => {
+    const [, top, , size] = first.regions.find(region => region.id === id).rect;
+    return { ...first, task: taskAfter, at: 20, regions: first.regions.map(region => {
+      const [x, y, w, h] = region.rect;
+      return region.id === id ? { ...region, rect: [x, y, w, h + height] }
+        : { ...region, rect: [x, y >= top + size ? y + height : y, w, h] };
+    }) };
+  };
+  const next = { ...grown('dashboard-recent', 24, task({ recent: 'list' })),
+    shifts: [{ at: 15, value: 0.1, sources: [{ region: 'dashboard-recent' }] }] };
   assert.deepEqual(inspectFrames([first, next]), []);
-  const activity = { ...first, task: task('').replace('"false"', '"true"'), at: 20,
-    regions: first.regions.map(({ id, rect: [x, y, w, h] }) => ({ id, rect: [x, y > 90 || id === 'dashboard-overview' ? y + 88 : y,
-      w, id === 'dashboard-connection' ? 88 : h] })) };
-  assert.deepEqual(inspectFrames([first, activity]), []);
-  for (const id of ['dashboard-connection', 'dashboard-overview', 'metric-conversations']) {
-    const rect = [...activity.regions.find(region => region.id === id).rect];
-    rect[1]++;
-    assert(inspectFrames([first, { ...activity, regions: resized(activity, id, rect) }]).length > 0);
+  // The sections with a room of their own don't grow while the overview is shown, whatever they are called.
+  for (const [id, taskAfter] of [['dashboard-connection', task({ connection: 'true:true' })], ['dashboard-overview', task({ setup: 'history' })],
+    ['dashboard-basis', task({ basis: 'false' })], ['dashboard-notice', task({ notice: 'Updates' })]]) {
+    assert(inspectFrames([first, grown(id, 24, taskAfter)]).includes(`${id}: moved across task change`));
   }
-  for (const [id, rect] of [['freshness-status', [16, 17, 358, 24]], ['dashboard-basis', [16, 271, 358, 40]],
-    ['dashboard-recent', [16, 334, 358, 101]], ['dashboard-setup', [16, 435, 358, 30]],
-    ['metric-Received', [40, 220, 80, 20]]]) {
+  for (const [id, rect] of [['freshness-status', [16, 17, 358, 24]], ['dashboard-connection', [16, 91, 358, 0]],
+    ['dashboard-basis', [16, 271, 358, 40]], ['dashboard-recent', [16, 311, 358, 124]], ['dashboard-setup', [16, 435, 358, 30]],
+    ['metric-conversations', [40, 120, 310, 20]], ['metric-Received', [40, 220, 80, 20]]]) {
     assert(inspectFrames([first, { ...next, regions: resized(next, id, rect) }]).includes(`${id}: moved across task change`));
   }
   assert(inspectFrames([first, { ...next, shifts: [{ at: 15, value: 0.1, sources: [{ region: 'freshness-status' }] }] }])

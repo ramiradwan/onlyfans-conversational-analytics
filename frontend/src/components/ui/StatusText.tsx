@@ -1,5 +1,6 @@
 import { Box, type BoxProps, type Theme } from '@mui/material';
 
+import { ReadShape } from './ReadShape';
 import type { StatusTone } from './StatusChip';
 import { componentTokens } from '../../theme/generated/tokens';
 
@@ -25,6 +26,7 @@ export function StatusText({ label, labels = [], tone = 'default', sx, ...props 
       {labels.map(text => <Box aria-hidden component="span" key={text}
         sx={{ ...cell, visibility: 'hidden', '&::before': { content: `${JSON.stringify(text)} / ""` } }} />)}
       {/* A new label is a new element. The same one would count as moved, because its start follows the width of the text. */}
+      {label === null && <Box component="span" sx={{ ...cell, alignSelf: 'center' }}><ReadShape kind="text" width="4rem" /></Box>}
       {label !== null && <Box component="span" key={label} sx={{
         ...cell,
         position: 'relative',

@@ -1,3 +1,4 @@
+import { connectionGrace } from '../src/utils/connectionGrace';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -167,7 +168,7 @@ describe('Bridge WebSocket lifecycle', () => {
     } finally { dispose(); }
   });
 
-  it('says that it reconnects when the program hangs, and leaves the messages on the screen', async () => {
+  it('marks a lasting loss when the program hangs, and leaves the messages on the screen', async () => {
     const { sockets, store, status, dispose } = readySocket();
     try {
       establish(sockets[0], { heartbeat_interval_seconds: 5 });
@@ -176,11 +177,11 @@ describe('Bridge WebSocket lifecycle', () => {
       await vi.advanceTimersByTimeAsync(14_999);
       expect(status()).toBe('Up to date');
       await vi.advanceTimersByTimeAsync(1);
-      expect(status()).toBe('Reconnecting…');
+      expect(status()).toBe('');
       // The next attempt gets no answer either.
       await vi.advanceTimersByTimeAsync(15_000);
       expect(sockets).toHaveLength(2);
-      expect(status()).toBe('Reconnecting…');
+      expect(status()).toMatch(/Updated |Some things couldn’t load/);
       expect(store.getState().conversations).toEqual(conversations);
     } finally { dispose(); }
   });
@@ -505,10 +506,10 @@ describe('Bridge WebSocket lifecycle', () => {
 
 function readySocket() {
   const stop = startReadiness(vi.fn(), 'boot.scope');
-  const { service, sockets, store } = harness();
+  const { service, sockets, store } = harness(createBridgeTransportStore(connectionGrace));
   service.connect();
   return { sockets, store, status: () => getStatusPresentation(store.getState()).label,
-    dispose: () => { service.disconnect(); stop(); } };
+    dispose: () => { service.disconnect(); connectionGrace.dispose(); stop(); } };
 }
 
 it.each(['inbox', 'analytics'])('takes each state from the connection, including %s regression and recovery', async store => {
@@ -636,9 +637,9 @@ it('has a status during a first start only after a connection was lost', async (
     accept(sockets[0], { inbox: 'starting' });
     expect(status()).toBe('');
     sockets[0].drop();
-    expect(status()).toBe('Connecting…');
+    expect(status()).toBe('');
     await vi.advanceTimersByTimeAsync(1000);
-    expect(status()).toBe('Connecting…');
+    expect(status()).toBe('');
     sockets[1].open();
     accept(sockets[1], { inbox: 'unavailable' });
     expect(status()).toBe('');
@@ -687,7 +688,7 @@ it.each(['recovers', 'stays offline', 'loses a second session before its snapsho
     const off = x.store.subscribe(() => labels.push(x.status()));
     x.sockets[0].drop();
     expect(x.store.getState().session).not.toBeNull();
-    expect(x.status()).toBe('Reconnecting…');
+    expect(x.status()).toBe('');
     await vi.advanceTimersByTimeAsync(1000);
     if (outcome === 'starts again') {
       x.sockets[1].open();
@@ -697,7 +698,7 @@ it.each(['recovers', 'stays offline', 'loses a second session before its snapsho
       expect(x.status()).not.toBe('Status connection interrupted');
       expect(labels).not.toContain('Status connection interrupted');
     } else {
-      expect(x.status()).toBe('Reconnecting…');
+      expect(x.status()).toBe('');
       expect(x.sockets).toHaveLength(2);
       if (outcome === 'starts during reconnect') {
         recheck('inbox', 'starting');
@@ -719,13 +720,13 @@ it.each(['recovers', 'stays offline', 'loses a second session before its snapsho
         expect(x.store.getState().session).not.toBeNull();
         await vi.advanceTimersByTimeAsync(1999);
         expect(x.store.getState().reconnectGrace).toBe(true);
-        expect(x.status()).toBe('Reconnecting…');
+        expect(x.status()).toBe('');
         await vi.advanceTimersByTimeAsync(1);
-        expect(x.status()).toBe('Reconnecting…');
+        expect(x.status()).toMatch(/Updated |Some things couldn’t load/);
         expect(x.store.getState().reconnectGrace).toBeUndefined();
         x.sockets.at(-1)!.drop();
         await vi.advanceTimersByTimeAsync(1000);
-        expect(x.status()).toBe('Reconnecting…');
+        expect(x.status()).toMatch(/Updated |Some things couldn’t load/);
         expect(x.store.getState().reconnectGrace).toBeUndefined();
       }
     }

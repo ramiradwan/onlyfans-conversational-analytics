@@ -1,11 +1,15 @@
 import { Box, Button, ButtonBase, Divider, LinearProgress, Paper, Stack, Typography } from '@mui/material';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useMemo } from 'react';
 
 import type { ReportProgress } from './reportProgressPresentation';
 import { subjectKey } from '../../analytics/literalsContract';
-import { readEarlier, type MentionEvidence, type RecurringMentionsClient, type RecurringReport, type RecurringRow } from '../../analytics/recurringMentions';
+import { readEarlier, ReportPublicationChanged, type MentionEvidence, type RecurringMentionsClient, type RecurringReport, type RecurringRow } from '../../analytics/recurringMentions';
+import { ResultRead, recoveryOf } from '../../store/resultRead';
 import { interaction } from '../../theme/createTheme';
+import type { ReadFailure } from '../../utils/failure';
 import { markedPreview, messagePreview } from '../../utils/sanitizeMessageHtml';
+import { Missing, ReadSign } from '../ui/Missing';
+import { ReadShape } from '../ui/ReadShape';
 import { StoredVersionNote } from '../ui/StoredVersionNote';
 
 const n = new Intl.NumberFormat().format;
@@ -14,6 +18,7 @@ const time = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', 
 const target = { '&.Mui-focusVisible': { outline: '2px solid currentColor', outlineOffset: '-3px' } };
 
 export function ReportStatus({ progress, report, live }: { live: 'off' | 'polite'; progress?: ReportProgress; report: RecurringReport | null }) {
+  if (progress?.failure) return <Missing failure={progress.failure} sx={{ flex: 1 }}><ReadShape kind="text" width="70%" /></Missing>;
   const c = report?.coverage;
   const period = report?.requested_window;
   const read = c ? c.complete_messages + c.partial_messages : 0;
@@ -34,8 +39,8 @@ export function ReportStatus({ progress, report, live }: { live: 'off' | 'polite
   </Stack>;
 }
 
-export function Phrases({ report, shown, added, reveal, phone, searching, disabled, select }: {
-  report: RecurringReport; shown: (string | null)[]; added: number; reveal(): void;
+export function Phrases({ report, opened, shown, added, reveal, phone, searching, disabled, select }: {
+  report: RecurringReport; opened: number | null | undefined; shown: (string | null)[]; added: number; reveal(): void;
   phone: boolean; searching: boolean; disabled: boolean; select(row: RecurringRow): void;
 }) {
   const latest = new Map(report.row_page.items.map(row => [subjectKey(row.literal_key), row]));
@@ -46,11 +51,11 @@ export function Phrases({ report, shown, added, reveal, phone, searching, disabl
         Show {n(added)} new {added === 1 ? 'phrase' : 'phrases'}
       </Button>;
       const row = latest.get(key)!;
-      const current = !phone && report.subject_id === row.subject_id;
+      const current = !phone && opened === row.subject_id;
       const tile = phone && index < 3 && !searching && !report.row_page.cursor;
       const strong = current || tile && !index;
       return <ButtonBase key={'phrase-' + key} data-result-key={key}
-        disabled={disabled} aria-current={phone && report.subject_id === row.subject_id || undefined} aria-pressed={phone ? undefined : current} onClick={() => select(row)}
+        disabled={disabled} aria-current={phone && opened === row.subject_id || undefined} aria-pressed={phone ? undefined : current} onClick={() => select(row)}
         sx={theme => ({ ...target, display: 'block', width: '100%', textAlign: 'left', px: 2,
           py: tile ? 2 : 1.5, minHeight: 56, borderRadius: strong || tile ? '16px' : 0,
           borderBottom: strong || tile ? 'none' : '1px solid', borderColor: 'divider', mb: tile ? 1 : 0,
@@ -72,10 +77,17 @@ export function Phrases({ report, shown, added, reveal, phone, searching, disabl
   </Stack>;
 }
 
+/** The earlier messages of one fan. A new report reads the pages that were open again. */
+export type OpenFan = { wanted: number; pages: RecurringReport[]; failure: ReadFailure | null; reopening?: boolean };
+const closed: OpenFan = { wanted: 0, pages: [], failure: null };
+export const isReading = ({ wanted, pages, failure }: OpenFan) => pages.length < wanted
+  && pages.at(-1)?.evidence_page.has_more !== false && (!failure || failure.recovery === 'repeats');
+
 type FanProps = {
   report: RecurringReport; client: RecurringMentionsClient; disabled: boolean;
-  expanded: RecurringReport[];
-  onExpand(speaker: string, pages: RecurringReport[]): void;
+  fans: Readonly<Record<string, OpenFan>>;
+  onChange(speaker: string, fan: OpenFan): void;
+  onRefreshBaseline(): void | Promise<void>;
   onOpen(message: MentionEvidence, page: RecurringReport): void;
 };
 
@@ -96,29 +108,54 @@ function Message({ item, page, disabled, onOpen }: Pick<FanProps, 'onOpen' | 'di
   </ButtonBase>;
 }
 
-function Fan({ item, report, client, disabled, onOpen, expanded, onExpand }: FanProps & { item: MentionEvidence }) {
-  const earlier = expanded.filter(page => page.speaker_ref === item.speaker_ref);
-  const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
-  const controller = useRef<AbortController | null>(null);
-  useEffect(() => () => controller.current?.abort(), []);
-  async function expand() {
-    const read = new AbortController();
-    controller.current = read;
-    setStatus('loading');
-    try {
-      const page = await readEarlier(client, report, item, read.signal, earlier.at(-1)?.evidence_page.next_cursor);
-      onExpand(item.speaker_ref, [...earlier, page]);
-      setStatus('idle');
-    } catch { if (!read.signal.aborted) setStatus('error'); }
-  }
+function Fan({ item, report, client, disabled, onOpen, fans, onChange, onRefreshBaseline }: FanProps & { item: MentionEvidence }) {
+  const fan = fans[item.speaker_ref] ?? closed;
+  const { pages, failure } = fan;
+  const last = pages.at(-1)?.evidence_page;
+  const cursor = last?.next_cursor ?? null;
+  const reading = isReading(fan);
+  const retry = useMemo(() => new ResultRead('findings'), []);
+  const change = useEffectEvent((next: Partial<OpenFan>) => onChange(item.speaker_ref, { ...fan, ...next }));
+  const answered = useEffectEvent((page: RecurringReport) => change({ pages: [...pages, page], failure: null }));
+  const refreshBaseline = useEffectEvent(onRefreshBaseline);
+  useEffect(() => {
+    if (!reading) return;
+    let controller: AbortController;
+    const read = async () => {
+      const { signal } = controller = new AbortController();
+      try {
+        const page = await retry.run(controller, signal => readEarlier(client, report, item, signal, cursor));
+        if (signal.aborted) return;
+        retry.reset();
+        answered(page);
+      } catch (error) {
+        // The time limit and a lost connection also end a read, with a reason of their own.
+        if (signal.aborted && signal.reason.name === 'AbortError') return;
+        const recovery = recoveryOf(error);
+        const show = (failure: ReadFailure) => change({ failure, reopening: false });
+        const repeat = () => {
+          if (error instanceof ReportPublicationChanged) void refreshBaseline();
+          void read();
+        };
+        if (cursor && recovery === 'invalid') change({ wanted: 1, pages: [], failure: null });
+        else retry.failed(error, repeat, show);
+      }
+    };
+    void read();
+    return () => { controller.abort(); retry.reset(); };
+  }, [client, cursor, item, reading, report, retry]);
+  const more = failure && { missing: 'earlierMessages' as const, ...failure };
+  const press = (wanted: number) => onChange(item.speaker_ref, { wanted, pages: wanted ? pages : [], failure: null });
   return <Box>
     <Message item={item} page={report} disabled={disabled} onOpen={onOpen} />
-    {earlier.map(page => page.evidence_page.items.map(message =>
+    {pages.map(page => page.evidence_page.items.map(message =>
       <Message key={message.reference.message_ref} item={message} page={page} disabled={disabled} onOpen={onOpen} />))}
-    {item.additional_messages > 0 && <Button size="small" sx={{ ml: 1.5, mb: 1, mt: -1 }} disabled={disabled || status === 'loading'}
-      aria-expanded={Boolean(earlier.length)} onClick={() => earlier.length && !earlier.at(-1)?.evidence_page.has_more ? onExpand(item.speaker_ref, []) : void expand()}>
-      {status === 'loading' ? 'Loading…' : status === 'error' ? 'Couldn’t load messages. Try again' : earlier.length
-        ? earlier.at(-1)?.evidence_page.has_more ? 'Show more' : 'Show less' : n(item.additional_messages) + ' more from this fan'}
+    {/* As high as the button, so nothing below moves. */}
+    {failure ? <Missing failure={more} sx={{ px: 2.5, mb: 1, mt: -1, minHeight: 'calc(1.422rem + 8px)', display: 'flex', alignItems: 'center' }}>
+      Earlier messages<ReadSign failure={more} />
+    </Missing> : item.additional_messages > 0 && <Button size="small" sx={{ ml: 1.5, mb: 1, mt: -1 }} disabled={disabled || reading}
+      aria-expanded={Boolean(pages.length)} onClick={() => press(last && !last.has_more ? 0 : pages.length + 1)}>
+      {reading ? 'Loading…' : last ? last.has_more ? 'Show more' : 'Show less' : n(item.additional_messages) + ' more from this fan'}
     </Button>}
   </Box>;
 }

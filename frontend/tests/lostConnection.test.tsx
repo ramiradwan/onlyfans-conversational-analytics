@@ -158,11 +158,11 @@ afterEach(() => {
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 /** What can be read, in the order of the page. Elements that only keep a place are hidden. */
 function words(within = 'main') {
-  const read = (node: Node): string => {
-    if (!(node instanceof Element)) return getComputedStyle(node.parentElement!).visibility === 'hidden' ? '' : node.textContent ?? '';
-    // jsdom takes milliseconds for the style of an element, so only those with a text of their own are asked.
-    return node.tagName === 'SCRIPT' || !node.textContent ? '' : [...node.childNodes].map(read).join('');
-  };
+  // jsdom takes milliseconds to work out the style of one element, so the page's rules say what they hide.
+  const hides = [...document.styleSheets].flatMap(({ cssRules }) => [...cssRules] as CSSStyleRule[])
+    .filter(rule => rule.style?.visibility === 'hidden').map(rule => rule.selectorText).concat('script', '[style*="visibility: hidden"]').join();
+  const read = (node: Node): string => node instanceof Element
+    ? node.matches(hides) ? '' : [...node.childNodes].map(read).join('') : node.textContent ?? '';
   return [...document.querySelectorAll(within)].map(read).join(' ');
 }
 const header = () => words('header');
@@ -229,10 +229,10 @@ it.each<[path: string, shown: RegExp, prepare?: () => void]>([...PAGES,
   const elements = [...document.querySelectorAll('main *')].filter(element => element.textContent);
   const seen = changes();
   await away(1000);
-  expect(header()).toContain('Reconnecting…');
+  expect(header()).toBe(status);
   expect(words()).toBe(kept);
   await advance(15_000);
-  expect(header()).toContain('Reconnecting…');
+  expect(header()).toMatch(/Updated |Some things couldn’t load/);
   expect(words()).toBe(kept);
   // The results changed meanwhile, so the page reads them again.
   publication = next;
@@ -374,12 +374,14 @@ it.each(sizes)('returns to the list on %s when the selected chat was removed whi
   expect(screen.queryByRole('button', { name: 'Back to conversations' })).toBeNull();
 });
 
-it('says that it connects while the first connection has no answer', async () => {
+it('keeps the first connection quiet until the grace ends', async () => {
   program.running = false;
   await visit('/');
-  expect(header()).toContain('Connecting…');
-  expect(header()).not.toContain('Reconnecting');
-  expect(words()).toMatch(/Loading/);
+  expect(header()).not.toMatch(/Connecting|Some things couldn’t load/);
+  await advance(3000);
+  expect(header()).toContain('Some things couldn’t load');
+  expect(document.querySelector('main[data-program-away]')).toBeTruthy();
+  expect(document.querySelector('[data-phase]')).toBeNull();
   await back();
   await advance(1000);
   expect(words()).toMatch(/Good evening/);
@@ -451,7 +453,7 @@ it.each<[string, string, RegExp, Step[], string[], (() => void)?]>([
   const dialog = document.querySelector('[role=dialog][aria-labelledby]');
   if (!dialog) {
     const shell = enabled(document.body).filter(item => !main.contains(item)).map(item =>
-      nameOf(item).replace(/^Color mode:.*/, 'Color mode').replace(/^Status: Reconnecting….*/, 'Status'));
+      nameOf(item).replace(/^Color mode:.*/, 'Color mode').replace(/^Status: (Updated |Some things couldn’t load).*/, 'Status'));
     expect(new Set(shell)).toEqual(new Set(['Open navigation', 'Status', 'Color mode', 'Dashboard', 'Inbox', 'Analytics', 'Settings', 'Account']));
   }
   const names = enabled(dialog ?? main).map(item => {
@@ -462,8 +464,8 @@ it.each<[string, string, RegExp, Step[], string[], (() => void)?]>([
   });
   expect(new Set(names)).toEqual(new Set(allowed));
   if (_view === 'Dashboard') {
-    fireEvent.click(screen.getAllByRole('button', { name: /Status: Reconnecting/ })[0]);
-    expect(enabled(screen.getByRole('dialog', { name: 'Status details' }))).toEqual([]);
+    fireEvent.click(screen.getAllByRole('button', { name: /Status: (Updated |Some things couldn’t load)/ })[0]);
+    expect(enabled(screen.getByRole('dialog', { name: 'Status details' })).map(nameOf)).toEqual(['Copy details']);
   }
   if (_view === 'Topics') {
     const before = words();

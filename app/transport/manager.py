@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -34,9 +35,12 @@ from app.services.command_execution import (
 from app.persistence.database import LocalSQLite
 from app.persistence.auth import SQLiteAuthenticationStore
 from app.persistence.companion_pairing import CompanionPairingPersistence, PAIRING_RESOURCE
-from app.persistence.history import IngestResult, InvariantViolation, ProjectionCursorStale, ProjectionReplayPending, StreamKey
+from app.persistence.history import (
+    IngestResult, InvariantViolation, ProjectionCursorStale, ProjectionDamaged, ProjectionReplayPending, StreamKey,
+)
 from app.persistence.catchup import CatchupPolicy
 from app.persistence.catchup_events import subscribe_authority_changes
+from app.persistence.migrations import is_unreadable
 from app.persistence.nlp_dependencies import model_changes
 from app.persistence.store_writer import WriterClosed
 from app.provisioning.events import events
@@ -62,6 +66,9 @@ HEARTBEAT_INTERVAL_SECONDS = settings.agent_heartbeat_interval_seconds
 LEASE_TIMEOUT_SECONDS = settings.agent_lease_timeout_seconds
 LEASE_EXPIRED_CLOSE_CODE = 4001
 PRESENCE_TTL_SECONDS = 120
+# Failed work on the inbox is repeated and told to the pages like their own failed reads (resultRead.ts).
+PROJECTION_RETRY_SECONDS, PROJECTION_RETRY_LIMIT_SECONDS = 2, 30
+PROJECTION_FAILURE_QUIET_SECONDS = 12
 
 
 def utc_now() -> datetime:
@@ -224,6 +231,24 @@ class BrowserSession:
 
 
 @dataclass(slots=True)
+class FailedProjection:
+    """Work on one account's inbox that failed, until an attempt succeeds."""
+
+    since: float
+    delay: float
+    repeat: asyncio.TimerHandle | None = None
+    # Only a new start of the program rebuilds a damaged file. None until an error asks for the check.
+    damaged: bool | None = None
+
+    def cancel(self) -> None:
+        if self.repeat is not None:
+            self.repeat.cancel()
+
+    def lasts(self) -> bool:
+        return self.damaged or time.monotonic() - self.since >= PROJECTION_FAILURE_QUIET_SECONDS
+
+
+@dataclass(slots=True)
 class PresenceRecord:
     creator_account_id: str
     observation_id: int
@@ -302,6 +327,7 @@ class InMemoryTransportManager:
             str, asyncio.Task[dict[str, Any] | None]
         ] = {}
         self._projection_pending_accounts: set[str] = set()
+        self._projection_failures: dict[str, FailedProjection] = {}
         self._onboarding_progress = onboarding_progress
         self._pairing_wake = asyncio.Event()
         self._companion_tasks: set[asyncio.Task[None]] = set()
@@ -735,9 +761,27 @@ class InMemoryTransportManager:
                 await task
             except asyncio.CancelledError:
                 pass
+        self._forget_projection_failures()
         projection_tasks = list(self._projection_tasks.values())
         if projection_tasks:
             await asyncio.gather(*projection_tasks, return_exceptions=True)
+            self._forget_projection_failures()
+
+    def _projection_failed(self, account_id: str, damaged: bool | None = None) -> FailedProjection:
+        """Start failed work again after a pause, which can't cure a damaged file."""
+        failure = self._projection_failures.setdefault(
+            account_id, FailedProjection(since=time.monotonic(), delay=PROJECTION_RETRY_SECONDS))
+        failure.cancel()
+        failure.damaged = damaged
+        if not damaged:
+            failure.repeat = asyncio.get_running_loop().call_later(failure.delay, self.schedule_projection, account_id)
+            failure.delay = min(PROJECTION_RETRY_LIMIT_SECONDS, 2 * failure.delay)
+        return failure
+
+    def _forget_projection_failures(self) -> None:
+        for failure in self._projection_failures.values():
+            failure.cancel()
+        self._projection_failures.clear()
 
     async def _sweep(self) -> None:
         with suppress(WriterClosed):
@@ -776,6 +820,7 @@ class InMemoryTransportManager:
                 task.cancel()
         self._projection_tasks.clear()
         self._projection_pending_accounts.clear()
+        self._forget_projection_failures()
 
     def _admit_agent(self, lease: AgentLease, *, catchup: bool, now: datetime | None):
         """Bind the installation's configuration and make this lease the account's current one."""
@@ -1076,21 +1121,50 @@ class InMemoryTransportManager:
                 indexed = True
                 if account_id in self._projection_pending_accounts:
                     break
-            changed = bool(activation or indexed)
+            changed, unread = bool(activation or indexed), None
             latest = activation or latest
             for binding in tuple(self.bridges.values()):
                 if binding.creator_account_id != account_id or not self._needs_list(binding, changed):
                     continue
                 try:
-                    await self.send_snapshot(binding, again=indexed)
+                    unread = await self.send_snapshot(binding, again=indexed) or unread
                 except AuthorizationError:
                     await self.end_desktop_session(binding)
                 except Exception as error:
                     await self.disconnect_bridge(binding.connection_id, "list", error)
-            if changed:
+            if unread:
+                raise unread
+            if account_id in self._projection_failures:
+                # The failure ends when the state can be read as well.
+                await asyncio.to_thread(self._account_state, account_id)
+            if self._projection_failures.pop(account_id, None) or changed:
                 await self.broadcast_system_state(account_id)
             if activation is None and account_id not in self._projection_pending_accounts:
                 return latest
+
+    async def _project(self, account_id: str) -> dict[str, Any] | None:
+        """Make one attempt. Failed work starts again, and the pages hear of a failure that lasts."""
+        failure = self._projection_failures.get(account_id)
+        if failure is not None:
+            if failure.damaged:
+                raise ProjectionDamaged("projection_damaged")
+            failure.cancel()
+        try:
+            return await self._run_projection_worker(account_id)
+        except WriterClosed:
+            raise
+        except Exception as error:
+            failure = self._projection_failures.get(account_id)
+            damaged = failure and failure.damaged
+            if damaged is None and is_unreadable(error):
+                damaged = await asyncio.to_thread(self.projection.damaged)
+            if self._projection_failed(account_id, damaged).lasts():
+                with suppress(Exception):
+                    await self.broadcast_system_state(account_id)
+            if damaged:
+                logger.exception("[PROJECTION] The inbox file is damaged")
+                raise ProjectionDamaged("projection_damaged") from error
+            raise
 
     def _needs_list(self, binding, changed):
         """Keep convergence behind the state that opens the inbox or announces a removal.
@@ -1112,21 +1186,23 @@ class InMemoryTransportManager:
 
         A removal can overtake the read, and a read can be refused or fail. Then the page is behind,
         and its watcher asks for another list at the next change or repeat of the state.
+        The error of a failed read is returned.
         """
         account = binding.creator_account_id
         position = binding.window
         removals = self.canonical_database.named_removals(account)
         mark = self.canonical_database.projection_deletion_mark(account)
+        payload = unread = None
         try:
             payload = await asyncio.to_thread(self.projection.window_snapshot, account, **position)
         except (ProjectionCursorStale, ProjectionReplayPending):
-            payload = None
+            pass
         except Exception as error:
             logger.warning("bridge_list_read_failed error=%s", type(error).__name__)
-            payload = None
+            unread = error
         if mark is None or payload is None:
             binding.listed = None
-            return
+            return unread
         if binding.window is not position or self.bridges.get(binding.connection_id) is not binding:
             return
         known = not again and binding.listed == removals["removals"]
@@ -1144,7 +1220,7 @@ class InMemoryTransportManager:
         if existing is not None and not existing.done():
             return existing
         task = asyncio.create_task(
-            self._run_projection_worker(account_id),
+            self._project(account_id),
             name=f"projection:{account_id}",
         )
         self._projection_tasks[account_id] = task
@@ -1155,7 +1231,7 @@ class InMemoryTransportManager:
                 self._projection_pending_accounts.discard(account_id)
             try:
                 done.result()
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, ProjectionDamaged):
                 pass
             except Exception:
                 logger.exception("[PROJECTION] Account projection worker failed")
@@ -1530,7 +1606,11 @@ class InMemoryTransportManager:
         previous = self._catchup_states.get(account_id)
         if previous == signature:
             return
-        generation = self.projection._active_generation(account_id, authority[1])
+        try:
+            generation = self.projection._active_generation(account_id, authority[1])
+        except Exception:
+            # The state below says that the inbox can't be read. The catch-up doesn't need it.
+            generation = None
         if (self.projection._projection_authority(account_id) != authority
                 or self.canonical_database.projection_deletion_fenced(account_id)
                 or self.catchup.state(account_id, now=now) != value):
@@ -1546,15 +1626,24 @@ class InMemoryTransportManager:
         })
         await self.broadcast_system_state(account_id, freshness=live)
 
+    def _account_state(self, account_id: str, freshness=None) -> tuple:
+        return (self.history.coverage(account_id, status_only=True), self.projection.state(account_id),
+                freshness or self.history.live_freshness(account_id), self.history.history_settings(account_id),
+                self.history.account_has_pending_snapshot(account_id))
+
     def system_state_payload(self, account_id: str, *, freshness=None) -> dict[str, Any]:
-        coverage = self.history.coverage(account_id, status_only=True)
-        projection = self.projection.state(account_id)
-        if freshness is None:
-            freshness = self.history.live_freshness(account_id)
-        history_settings = self.history.history_settings(account_id)
-        pending = self.history.account_has_pending_snapshot(account_id)
+        try:
+            coverage, projection, freshness, history_settings, pending = self._account_state(account_id, freshness)
+        except Exception as error:
+            # An account that can't be read has a state too: that of work that failed.
+            coverage = freshness = {"status": "unknown"}
+            projection, history_settings, pending = {"status": "pending"}, None, False
+            if account_id not in self._projection_failures:
+                logger.warning("inbox_state_read_failed error=%s", type(error).__name__)
+                self._projection_failed(account_id)
         configuration_aligned = (
-            history_settings["desired_state"] == history_settings["effective_state"]
+            history_settings is not None
+            and history_settings["desired_state"] == history_settings["effective_state"]
             and history_settings["required_config_revision"] is not None
             and history_settings["required_config_revision"]
             == history_settings["effective_config_revision"]
@@ -1562,9 +1651,12 @@ class InMemoryTransportManager:
             and int(history_settings["settings_revision"])
             == int(history_settings["effective_settings_revision"])
         )
-        if pending:
+        failure = self._projection_failures.get(account_id)
+        # No repeat opens an inbox that the archive policy keeps closed.
+        failing = failure is not None and failure.lasts() and projection["status"] != "unavailable"
+        if pending and not failing:
             processing_mode = "processing_snapshot"
-        elif projection["status"] == "pending":
+        elif failing or projection["status"] == "pending":
             processing_mode = "resyncing"
         else:
             processing_mode = "realtime"
@@ -1575,7 +1667,10 @@ class InMemoryTransportManager:
             and freshness["status"] == "current"
             and configuration_aligned
         )
-        if up_to_date:
+        if failing:
+            readiness = "unavailable"
+            detail = "projection_damaged" if failure.damaged else "projection_failed"
+        elif up_to_date:
             readiness = "ready"
             detail = "Coverage, projection, live freshness, and settings are aligned"
         elif projection["status"] in {"unavailable", "degraded"}:
@@ -2064,7 +2159,13 @@ class InMemoryTransportManager:
     def _side_frames(self, account, *, system=True):
         # Sample after the asynchronous admission check, including a newly granted permission.
         yield "presence.state", self.presence_state_payload(account)
-        yield "agent.state", self.agent_state_payload(account)
+        try:
+            agent = self.agent_state_payload(account)
+        except Exception:
+            # The page keeps its last one, and the system state tells that the account can't be read.
+            agent = None
+        if agent:
+            yield "agent.state", agent
         if system:
             yield "system.state", None
 
@@ -2149,8 +2250,8 @@ class InMemoryTransportManager:
                         try:
                             view, frames = None, ()
                             if check and binding.marker:
-                                if head is None:
-                                    head = getattr(self.history, "account_revision", lambda _: (0, 0))(account)[1]
+                                with suppress(Exception):
+                                    head = head or getattr(self.history, "account_revision", lambda _: (0, 0))(account)[1]
                                 view, frames = binding.view_revision, self._side_frames(account)
                             await self._send_pairing_head(binding, known, view, frames, checkpoint=check,
                                                           head=head if check else None)

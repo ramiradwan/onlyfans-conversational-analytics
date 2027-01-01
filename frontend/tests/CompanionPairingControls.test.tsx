@@ -252,11 +252,13 @@ describe('companion pairing controls', () => {
     mount(api);
     await act(async () => {});
     expect(screen.queryByRole('button', { name: 'Browser extension options' })).toBeNull();
-    await click('Browser alert');
-    expect(screen.getByRole('alert').textContent).toBe('Checking connected extensions…');
+    expect(screen.queryByRole('button', { name: 'Browser alert' })).toBeNull();
+    expect(screen.getByRole('button', { name: /The app ran into an error. Show details/ }).getAttribute('data-phase')).toBe('closed');
+    expect(document.querySelector('[data-read=resting]')).toBeTruthy();
+    expect(screen.queryByText('Connect the extension to this app')).toBeNull();
   });
 
-  it('keeps simultaneous browser and connection-list errors in one feedback region until the next connection update', async () => {
+  it('keeps a failed list read separate from feedback on a browser action', async () => {
     useUserStore.getState().actions.setUserRole('creator-ceo');
     bridgeTransportStore.setConnection('connected');
     bridgeTransportStore.setAgent({ creator_account_id: 'creator-1', status: 'connected', agent_installation_id: null, connection_id: null,
@@ -275,10 +277,11 @@ describe('companion pairing controls', () => {
     expect(document.querySelector('[data-reserved-region="pairing-result"], [data-reserved-region="pairing-links-feedback"]')).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole('switch', { name: 'Collect new messages' })));
     await brainNotice();
+    expect(screen.getByRole('button', { name: /The app ran into an error. Show details/ })).toBeTruthy();
     await click('Browser alert');
     const feedback = screen.getByRole('alert');
     expect(feedback.textContent).toContain('The browser extension is not connected right now.');
-    expect(feedback.textContent).toContain('Checking connected extensions…');
+    expect(feedback.textContent).not.toContain('Checking connected extensions…');
     expect(feedback.textContent).not.toContain('private response');
     expect(screen.queryByRole('button', { name: 'Retry checking connected extensions' })).toBeNull();
     await brainNotice();
@@ -287,6 +290,7 @@ describe('companion pairing controls', () => {
     expect(api.change).not.toHaveBeenCalled();
     expect(browserApi.setCapture).toHaveBeenCalledTimes(1);
     await act(async () => finish([pin]));
+    expect(document.querySelector('[data-phase=closed]')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Retry checking connected extensions' })).toBeNull();
     expect(screen.getByRole('alert').textContent).toBe('The browser extension is not connected right now.');
   });
@@ -538,7 +542,7 @@ it('shows inbox unavailability when disconnect cannot be admitted', async () => 
     fireEvent.click(screen.getByRole('menuitem', { name: 'Disconnect browser extension' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Disconnect' }));
     await act(() => vi.advanceTimersByTimeAsync(300));
-    expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
+    expect(screen.getByText(/Your inbox couldn’t load/)).toBeTruthy();
     expect(request).toHaveBeenCalledOnce();
   } finally { stop(); vi.unstubAllGlobals(); }
 });

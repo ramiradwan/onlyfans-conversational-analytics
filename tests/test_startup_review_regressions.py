@@ -31,8 +31,9 @@ from app.core.readiness import look_again, startup_owner
 from app.persistence.database import LocalSQLite
 from app.persistence.deletion_operations import ManagedDeletionOperations
 from app.persistence.factory import create_canonical_repositories
-from app.persistence.history import StreamKey
+from app.persistence.history import ProjectionDamaged, StreamKey
 from app.persistence.retention import CreatorVaultRetention
+from app.persistence import sqlite_api as sqlite3
 from app import services
 from app.services import retention_maintenance
 from app.transport.manager import InMemoryTransportManager
@@ -939,11 +940,8 @@ async def test_a_start_names_the_step_that_each_store_waits_for(monkeypatch):
         await asyncio.gather(start, return_exceptions=True)
 
 
-# Pending work beside a current inbox is the replay of expired messages, which the readers leave out.
-@pytest.mark.parametrize("pending", [[], ["first"]])
-async def test_an_inbox_that_is_current_names_no_update(monkeypatch, pending):
-    seen = []
-    monkeypatch.setattr(main, "startup_step", lambda *step: seen.append(step) or main.nullcontext())
+async def start_with(monkeypatch, inbox):
+    """Start the program around an inbox whose work the test decides."""
     state = State()
     state.retained_history_checks = {}
     monkeypatch.setattr(main.app, "state", state)
@@ -956,13 +954,33 @@ async def test_an_inbox_that_is_current_names_no_update(monkeypatch, pending):
     deletions.pending_accounts.return_value = []
     monkeypatch.setattr("app.persistence.deletion_operations.ManagedDeletionOperations", lambda database: deletions)
     monkeypatch.setattr(retention_maintenance, "start_default_retention_maintenance", AsyncMock())
-    projection = SimpleNamespace(pending_accounts=lambda: pending, state=lambda account: {"status": "current"})
-    inbox = SimpleNamespace(projection=projection, start=AsyncMock())
     monkeypatch.setattr(main, "new_transport", lambda repositories: inbox)
     monkeypatch.setattr(main, "_start_durable_analytics", AsyncMock())
     await main._start_durable_history(Event())
+
+
+# Pending work beside a current inbox is the replay of expired messages, which the readers leave out.
+@pytest.mark.parametrize("pending", [[], ["first"]])
+async def test_an_inbox_that_is_current_names_no_update(monkeypatch, pending):
+    seen = []
+    monkeypatch.setattr(main, "startup_step", lambda *step: seen.append(step) or main.nullcontext())
+    projection = SimpleNamespace(pending_accounts=lambda: pending, state=lambda account: {"status": "current"})
+    inbox = SimpleNamespace(projection=projection, start=AsyncMock())
+    await start_with(monkeypatch, inbox)
     assert main.bridge_store.value is inbox
     assert seen == []
+
+
+@pytest.mark.parametrize("error", [OSError("disk"), sqlite3.DatabaseError("messages"), ProjectionDamaged()])
+async def test_only_a_damaged_inbox_ends_the_start_as_failed(monkeypatch, error):
+    damaged = isinstance(error, ProjectionDamaged)
+    projection = SimpleNamespace(pending_accounts=lambda: ["first", "second"], state=lambda account: {"status": "pending"})
+    inbox = SimpleNamespace(projection=projection, project_committed_state=AsyncMock(side_effect=[error, None]),
+                            start=AsyncMock())
+    await start_with(monkeypatch, inbox)
+    # The work of the other accounts goes on, and the failed work starts again by itself.
+    assert inbox.project_committed_state.await_count == (1 if damaged else 2)
+    assert main.bridge_store.failed is damaged and main.bridge_store.value is (None if damaged else inbox)
 
 
 def test_a_connection_frame_carries_steps_for_its_three_stores_only():

@@ -9,14 +9,17 @@ import tracemalloc
 from datetime import datetime
 from itertools import count
 from math import ceil
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
 
+from app.persistence import sqlite_api as sqlite3
 from app.persistence.factory import CanonicalRepositories, create_canonical_repositories, open_bridge_repositories
 from app.persistence.history import (
     CONVERSATION_BATCH_SIZE,
     PROJECTION_BATCH_SIZE,
+    ProjectionDamaged,
     ProjectionReplayPending,
     ProjectionRepository,
     StreamKey,
@@ -24,10 +27,11 @@ from app.persistence.history import (
 from app.persistence.database import _TrackedConnection
 from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError, due_until
 from app.protocol import AGENT_TO_BRAIN_ADAPTER
+from app.transport import manager as transport
 from app.transport.manager import InMemoryTransportManager
 
 from tests.analytics_fixture_clock import fixture_clock
-from tests.wait_support import TEST_WAIT_SECONDS
+from tests.wait_support import TEST_WAIT_SECONDS, wait_for_test_state
 
 pytestmark = [pytest.mark.ci_tier('integration')]
 
@@ -1141,6 +1145,323 @@ def test_projection_catch_up_rebroadcasts_recovered_system_state() -> None:
     assert "projection=pending" not in detail
     assert "projection=unavailable" not in detail
     assert system["payload"]["readiness"] in {"ready", "degraded"}
+
+
+class _FailingInbox:
+    """An account with one shown message and a second one whose inbox work fails while `error` is set."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.repositories = create_canonical_repositories("memory")
+        key = commit_seed(self.repositories, messages=[raw_message("message-1")])
+        assert self.repositories.projection.catch_up(ACCOUNT) is not None
+        commit_message_delta(self.repositories, key, sequence=1, origin="passive", message=raw_message("message-2"))
+        self.manager = InMemoryTransportManager(self.repositories)
+        self.error: Exception | None = OSError("disk")
+        self.attempts, self.sent = 0, []
+        catch_up = self.repositories.projection.catch_up
+
+        def attempt(account):
+            self.attempts += 1
+            if self.error:
+                raise self.error
+            return catch_up(account)
+
+        monkeypatch.setattr(self.repositories.projection, "catch_up", attempt)
+
+    async def open_page(self) -> None:
+        await self.manager.bind_bridge(_RecordingBridge(self.sent), principal_id="principal",
+                                       creator_account_id=ACCOUNT, bridge_session_id=uuid4())
+        self.sent.clear()
+
+    async def fail(self) -> None:
+        with pytest.raises(OSError):
+            await self.manager.schedule_projection(ACCOUNT)
+
+    @property
+    def told(self) -> tuple[str, str]:
+        state = self.manager.system_state_payload(ACCOUNT)
+        return state["readiness"], state["processing_mode"]
+
+
+def _hold_repeats(monkeypatch) -> list[tuple[float, asyncio.TimerHandle]]:
+    """Record the repeats that a test starts by itself."""
+    loop, repeats = asyncio.get_running_loop(), []
+    call_later = loop.call_later
+
+    def record(delay, callback, *args):
+        if getattr(callback, "__func__", None) is not InMemoryTransportManager.schedule_projection:
+            return call_later(delay, callback, *args)
+        repeats.append((delay, call_later(TEST_WAIT_SECONDS * 10, callback, *args)))
+        return repeats[-1][1]
+
+    monkeypatch.setattr(loop, "call_later", record)
+    return repeats
+
+
+@pytest.mark.asyncio
+async def test_failed_inbox_work_starts_again_and_the_page_hears_of_both_ends(monkeypatch) -> None:
+    monkeypatch.setattr(transport, "PROJECTION_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(transport, "PROJECTION_FAILURE_QUIET_SECONDS", 0)
+    inbox = _FailingInbox(monkeypatch)
+    await inbox.open_page()
+    await inbox.fail()
+    [state] = [message["payload"] for message in inbox.sent if message["type"] == "system.state"]
+    assert (state["readiness"], state["processing_mode"]) == ("unavailable", "resyncing")
+    # A page that opens now gets the numbers of the last list with it.
+    shown = inbox.repositories.projection.window_snapshot(ACCOUNT)
+    assert shown["projection"]["status"] == "pending"
+    messages = shown["analytics"]["total_messages"]
+    assert messages["value"] == 1 and messages["projection_revision"] == shown["projection"]["projected_revision"]
+    await wait_for_test_state(lambda: inbox.attempts > 2)
+    inbox.error = None
+    await wait_for_test_state(lambda: inbox.sent[-1]["payload"].get("readiness") == "degraded")
+    assert inbox.sent[-2]["type"] == "state.snapshot"
+    assert inbox.sent[-2]["payload"]["analytics"]["total_messages"]["value"] == 2
+    assert not inbox.manager._projection_failures
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_inbox_work_repeats_at_growing_distances_and_a_message_starts_it_at_once(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    for attempt in range(1, 7):
+        # Each call stands for a message that arrives before the repeat.
+        await inbox.fail()
+        assert inbox.attempts == attempt
+        assert [repeat.cancelled() for _, repeat in repeats] == [True] * (attempt - 1) + [False]
+    assert [delay for delay, _ in repeats] == [2, 4, 8, 16, 30, 30]
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_short_failure_of_inbox_work_is_not_told(monkeypatch) -> None:
+    inbox = _FailingInbox(monkeypatch)
+    _hold_repeats(monkeypatch)
+    await inbox.open_page()
+    await inbox.fail()
+    assert not inbox.sent and inbox.told == ("degraded", "resyncing")
+    inbox.manager._projection_failures[ACCOUNT].since -= 12
+    assert inbox.told == ("unavailable", "resyncing")
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_ends_without_new_work_is_told(monkeypatch) -> None:
+    inbox = _FailingInbox(monkeypatch)
+    _hold_repeats(monkeypatch)
+    await inbox.open_page()
+    await inbox.fail()
+    inbox.error = None
+    assert inbox.repositories.projection.catch_up(ACCOUNT) is not None
+    await inbox.manager.schedule_projection(ACCOUNT)
+    assert [message["payload"]["readiness"] for message in inbox.sent if message["type"] == "system.state"] == ["degraded"]
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_an_inbox_state_that_cannot_be_read_is_that_of_failed_work(monkeypatch) -> None:
+    monkeypatch.setattr(transport, "PROJECTION_FAILURE_QUIET_SECONDS", 0)
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    await inbox.open_page()
+    read = inbox.repositories.projection.state
+    monkeypatch.setattr(inbox.repositories.projection, "state", Mock(side_effect=RuntimeError("state")))
+    assert inbox.told == ("unavailable", "resyncing") and len(repeats) == 1
+    # The work fails with its own error, and the page hears of it all the same.
+    await inbox.fail()
+    assert inbox.sent[-1]["payload"]["detail"] == "projection_failed" and len(repeats) == 2
+    monkeypatch.setattr(inbox.repositories.projection, "state", read)
+    inbox.error = None
+    await inbox.manager.schedule_projection(ACCOUNT)
+    assert inbox.sent[-1]["payload"]["readiness"] == "degraded"
+    await inbox.manager.stop()
+
+
+def _corrupt() -> sqlite3.DatabaseError:
+    error = sqlite3.DatabaseError("synthetic")
+    error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+    return error
+
+
+@pytest.mark.asyncio
+async def test_nothing_starts_work_on_a_damaged_inbox_again(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    inbox.error = _corrupt()
+    monkeypatch.setattr(inbox.repositories.projection, "damaged", Mock(return_value=True))
+    await inbox.open_page()
+    for _ in range(3):
+        # A deletion that waits for this work must not take it as done.
+        with pytest.raises(ProjectionDamaged):
+            await inbox.manager.project_committed_state(ACCOUNT)
+    assert inbox.attempts == 1 and not [repeat for _, repeat in repeats if not repeat.cancelled()]
+    assert [message["payload"]["detail"] for message in inbox.sent if message["type"] == "system.state"] == ["projection_damaged"]
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_only_a_damaged_inbox_file_is_called_damaged(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    # The messages are read for the same work, and a new start doesn't make their file again.
+    inbox.error, check = _corrupt(), Mock(return_value=False)
+    monkeypatch.setattr(inbox.repositories.projection, "damaged", check)
+    for attempt in range(1, 4):
+        with pytest.raises(sqlite3.DatabaseError):
+            await inbox.manager.schedule_projection(ACCOUNT)
+        assert inbox.attempts == len(repeats) == attempt
+    # The check reads the whole file.
+    check.assert_called_once_with()
+    inbox.manager._projection_failures[ACCOUNT].since -= 12
+    assert inbox.manager.system_state_payload(ACCOUNT)["detail"] == "projection_failed"
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_list_that_cannot_be_read_is_failed_work(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    inbox.error = None
+    await inbox.manager.schedule_projection(ACCOUNT)
+    await inbox.open_page()
+    read = inbox.repositories.projection.window_snapshot
+    monkeypatch.setattr(inbox.repositories.projection, "window_snapshot", Mock(side_effect=OSError("disk")))
+    for binding in inbox.manager.bridges.values():
+        binding.listed = None
+    for attempt in range(1, 4):
+        await inbox.fail()
+        assert len(repeats) == attempt
+    assert not inbox.sent
+    inbox.manager._projection_failures[ACCOUNT].since -= 12
+    await inbox.fail()
+    assert inbox.sent[-1]["payload"]["detail"] == "projection_failed"
+    monkeypatch.setattr(inbox.repositories.projection, "window_snapshot", read)
+    await inbox.manager.schedule_projection(ACCOUNT)
+    assert [message["type"] for message in inbox.sent[-2:]] == ["state.snapshot", "system.state"]
+    assert inbox.sent[-1]["payload"]["readiness"] == "degraded" and not inbox.manager._projection_failures
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_work_goes_on_as_failed_until_the_state_can_be_read(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    inbox.error = None
+    await inbox.open_page()
+    read = inbox.repositories.history.account_has_pending_snapshot
+    monkeypatch.setattr(inbox.repositories.history, "account_has_pending_snapshot", Mock(side_effect=OSError("disk")))
+    # The work itself succeeds.
+    await inbox.fail()
+    assert inbox.told == ("degraded", "resyncing") and repeats
+    since, seen = inbox.manager._projection_failures[ACCOUNT].since, len(repeats)
+    for attempt in range(1, 4):
+        await inbox.fail()
+        assert len(repeats) == seen + attempt and inbox.manager._projection_failures[ACCOUNT].since == since
+    inbox.manager._projection_failures[ACCOUNT].since -= 12
+    assert inbox.told == ("unavailable", "resyncing")
+    monkeypatch.setattr(inbox.repositories.history, "account_has_pending_snapshot", read)
+    await inbox.manager.schedule_projection(ACCOUNT)
+    assert inbox.told == ("degraded", "realtime") and not inbox.manager._projection_failures
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_an_idle_projection_timer(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    await inbox.fail()
+    assert not inbox.manager._projection_tasks
+    assert len(repeats) == 1 and not repeats[0][1].cancelled()
+    await inbox.manager.stop()
+    assert repeats[0][1].cancelled() and not inbox.manager._projection_failures
+
+
+@pytest.mark.asyncio
+async def test_closed_writer_does_not_schedule_projection_on_shutdown(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    inbox.error = transport.WriterClosed()
+    with pytest.raises(transport.WriterClosed):
+        await inbox.manager.schedule_projection(ACCOUNT)
+    assert not repeats and not inbox.manager._projection_failures
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_broadcast_keeps_the_projection_error_and_repeat(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    monkeypatch.setattr(transport, "PROJECTION_FAILURE_QUIET_SECONDS", 0)
+    send = AsyncMock(side_effect=RuntimeError("offline"))
+    monkeypatch.setattr(inbox.manager, "broadcast_system_state", send)
+    await inbox.fail()
+    send.assert_awaited_once_with(ACCOUNT)
+    assert len(repeats) == 1 and not repeats[0][1].cancelled()
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_catchup_still_reaches_a_reader_without_a_readable_inbox(monkeypatch) -> None:
+    inbox = _FailingInbox(monkeypatch)
+    await inbox.open_page()
+    monkeypatch.setattr(inbox.manager.catchup, "supported", lambda account: True)
+    generation = Mock(side_effect=OSError("disk"))
+    monkeypatch.setattr(inbox.manager.projection, "_active_generation", generation)
+    await inbox.manager.broadcast_catchup(ACCOUNT)
+    generation.assert_called()
+    assert any(item["type"] == "state.delta" and item["payload"]["view_revision"] == 1 for item in inbox.sent)
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_only_unreadable_files_trigger_the_damage_check(monkeypatch) -> None:
+    inbox = _FailingInbox(monkeypatch)
+    check = Mock(return_value=False)
+    monkeypatch.setattr(inbox.repositories.projection, "damaged", check)
+    await inbox.fail()
+    check.assert_not_called()
+    inbox.error = _corrupt()
+    with pytest.raises(sqlite3.DatabaseError):
+        await inbox.manager.schedule_projection(ACCOUNT)
+    check.assert_called_once_with()
+    await inbox.manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_ends_the_repeats_of_inbox_work(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    await inbox.fail()
+    entered, release = threading.Event(), threading.Event()
+
+    def held(account):
+        entered.set()
+        assert release.wait(TEST_WAIT_SECONDS)
+        raise OSError("disk")
+
+    monkeypatch.setattr(inbox.repositories.projection, "catch_up", held)
+    inbox.manager.schedule_projection(ACCOUNT)
+    assert await asyncio.to_thread(entered.wait, TEST_WAIT_SECONDS)
+    stop = asyncio.create_task(inbox.manager.stop())
+    release.set()
+    await stop
+    # The attempt that failed during the stop left none either.
+    assert all(repeat.cancelled() for _, repeat in repeats)
+    assert not inbox.manager._projection_failures and not inbox.manager._projection_tasks
+
+
+@pytest.mark.asyncio
+async def test_a_reset_ends_the_repeats_of_inbox_work(monkeypatch) -> None:
+    inbox, repeats = _FailingInbox(monkeypatch), _hold_repeats(monkeypatch)
+    await inbox.fail()
+    inbox.manager.reset()
+    assert [repeat.cancelled() for _, repeat in repeats] == [True] and not inbox.manager._projection_failures
+
+
+@pytest.mark.asyncio
+async def test_a_removed_account_ends_the_repeats_of_its_inbox_work(monkeypatch) -> None:
+    monkeypatch.setattr(transport, "PROJECTION_RETRY_SECONDS", 0.01)
+    inbox = _FailingInbox(monkeypatch)
+    inbox.error = None
+    # The account's chats can't be written. Only their removal ends that.
+    monkeypatch.setattr(inbox.repositories.projection, "_process_conversation_ids", Mock(side_effect=OSError("disk")))
+    await inbox.fail()
+    await wait_for_test_state(lambda: inbox.attempts > 2)
+    CreatorVaultRetention(inbox.repositories.database).unlink(ACCOUNT)
+    await wait_for_test_state(lambda: not inbox.manager._projection_failures and not inbox.manager._projection_tasks)
+    assert inbox.repositories.projection.pending_accounts() == []
+    assert inbox.repositories.projection.window_snapshot(ACCOUNT)["conversations"] == []
 
 
 def test_schema_drifted_projection_db_is_quarantined_and_rebuilt(tmp_path) -> None:

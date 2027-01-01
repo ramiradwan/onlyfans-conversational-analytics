@@ -8,9 +8,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
 import { startWith } from './programFixture';
 import { Covered, useOpenUncovered } from '../src/components/ui/Covered';
-import { StartupState, StateCard } from '../src/components/ui/StateCard';
+import { StateCard } from '../src/components/ui/StateCard';
 import { StatusText } from '../src/components/ui/StatusText';
-import { startupCopy } from '../src/services/startupCopy';
 import { theme } from '../src/theme';
 import { EXTENSION_LABELS } from '../src/utils/statusCopy';
 import AnalyticsView from '../src/views/AnalyticsView';
@@ -22,14 +21,10 @@ const noStatus = { label: '', sentence: '', icon: undefined };
 
 afterEach(cleanup);
 
-it('leaves the header empty beside a failure and offers a retry only where one can help', () => {
-  const retry = vi.fn();
-  const { rerender } = show(<StateCard title="It couldn’t load" body="Something is missing." onRetry={retry} />);
+it('leaves the header empty beside a failure and offers no retry', () => {
+  show(<StateCard title="It couldn’t load" body="Something is missing." />);
   expect(screen.getByRole('alert').querySelector('h2')!.textContent).toBe('It couldn’t load');
   expect(pageStatus()).toEqual(emptyHeader);
-  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(retry).toHaveBeenCalledOnce();
-  rerender(<StateCard title="It couldn’t load" body="The app keeps trying." />);
   expect(screen.queryByRole('button')).toBeNull();
 });
 
@@ -39,16 +34,7 @@ it('leaves the header as it is beside content that is not there yet', () => {
   expect(pageStatus()).toEqual(noStatus);
 });
 
-it('shows a start as a line while it runs and as the card once it failed', () => {
-  const { rerender } = show(<StartupState message={startupCopy.report.starting} />);
-  expect(screen.queryByRole('alert')).toBeNull();
-  expect(screen.getByText(startupCopy.report.starting)).toBeTruthy();
-  rerender(<StartupState message={startupCopy.report.retrying} />);
-  expect([...screen.getByRole('alert').querySelectorAll('h2, p')].map((line) => line.textContent))
-    .toEqual(['We couldn’t open your report.', 'The app keeps trying.']);
-});
-
-it('shows one card and leaves the header empty on each analytics tab whose content failed to open', async () => {
+it('shows one sign and leaves the header empty on each analytics tab whose content failed to open', async () => {
   const stop = startWith({ findings: 'unavailable', analytics: 'unavailable' });
   try {
     show(<AnalyticsView />);
@@ -56,7 +42,7 @@ it('shows one card and leaves the header empty on each analytics tab whose conte
     expect(tabs.map((tab) => tab.textContent)).toEqual(['Summary', 'Conversation questions', 'Topics']);
     for (const tab of tabs) {
       fireEvent.click(tab);
-      expect([tab.textContent, screen.queryAllByRole('alert').length, pageStatus()]).toEqual([tab.textContent, 1, emptyHeader]);
+      expect([tab.textContent, screen.queryAllByRole('button', { name: /Show details$/ }).length, pageStatus()]).toEqual([tab.textContent, 1, emptyHeader]);
     }
   } finally { cleanup(); stop(); }
 });
@@ -126,5 +112,6 @@ it('shows a status as text in a place that holds every label', () => {
   expect(container.querySelector('.MuiChip-root')).toBeNull();
   rerender(<StatusText data-testid="status" label={null} labels={EXTENSION_LABELS} />);
   expect(place.textContent).toBe('');
-  expect(place.querySelectorAll('[aria-hidden="true"]')).toHaveLength(EXTENSION_LABELS.length);
+  expect(place.querySelector('[data-placeholder="text"][aria-hidden="true"]')).toBeTruthy();
+  expect(place.querySelectorAll('[aria-hidden="true"]')).toHaveLength(EXTENSION_LABELS.length + 1);
 });

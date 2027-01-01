@@ -117,7 +117,8 @@ try {
     await catalogWait.entered;
     await page.evaluate(async () => {
       await document.fonts.ready;
-      await Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})));
+      await Promise.all(document.getAnimations().filter(animation => Number.isFinite(animation.effect.getComputedTiming().endTime))
+        .map(animation => animation.finished.catch(() => {})));
     });
     const run = page.locator('button[type="submit"]');
     async function controls() {
@@ -148,7 +149,7 @@ try {
     await page.screenshot({ path: path.join(output, `questions-${width}.png`), fullPage: true, animations: 'disabled' });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-offline')));
-    await page.getByText('Questions are unavailable while the app connects.').waitFor();
+    await page.getByText('You can’t run a question right now.').waitFor();
     assert.equal(await run.isDisabled(), true);
     assert.equal(await page.getByRole('table').isVisible(), true);
     unchanged(initialControls, await controls(), 'reconnecting');
@@ -164,11 +165,10 @@ try {
     assert.equal(await page.getByRole('table').count(), 0);
     unchanged(initialControls, await controls(), 'replacement pending');
     errorWait.release();
-    await page.getByRole('alert').filter({ hasText: /could not be prepared/ }).waitFor();
+    await page.getByRole('button', { name: /The answer couldn’t load/ }).waitFor();
     unchanged(initialControls, await controls(), 'answer error');
     mode = 'stale';
-    await run.click();
-    await page.getByText(/source messages are no longer available/).waitFor();
+    await page.getByText('We couldn’t answer this question.', { exact: true }).waitFor();
     unchanged(initialControls, await controls(), 'longest request guidance');
     assert.equal(await page.locator('[data-question-status]').evaluate(el => getComputedStyle(el).overflow), 'clip');
     mode = 'rows';
@@ -246,7 +246,7 @@ try {
     unchanged(historyControls, await dialogControls(true), 'history after resync');
     mode = 'refused';
     await page.evaluate(() => window.dispatchEvent(new Event('synthetic-question-change')));
-    await dialog.getByRole('alert').filter({ hasText: 'This message is no longer available.' }).waitFor();
+    await dialog.getByText('This message is no longer available.', { exact: true }).waitFor();
     assert.equal(await open.count(), 0);
     assert.equal(await dialog.getByRole('button', { name: 'Try again' }).count(), 0);
     assert.equal(await dialog.getByRole('article').count(), 0);

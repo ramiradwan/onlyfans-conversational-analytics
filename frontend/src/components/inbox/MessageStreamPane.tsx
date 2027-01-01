@@ -1,4 +1,3 @@
-import ErrorOutlineRounded from '@mui/icons-material/ErrorOutlineRounded';
 import KeyboardArrowDownRounded from '@mui/icons-material/KeyboardArrowDownRounded';
 import {
   Box,
@@ -24,8 +23,9 @@ import { useOutdated } from '../../hooks/useStartupMessage';
 import type { ConversationRecord } from '../../protocol';
 import type { ConversationMessageState } from '../../store/transportStore';
 import { componentTokens } from '../../theme';
+import { MessageStreamPlaceholder } from '../placeholders';
 import { StatusChip } from '../ui';
-import { LoadingCaption } from '../ui/Skeletons';
+import { Missing, ReadSign } from '../ui/Missing';
 import { WaitingWords } from '../ui/StartupStatus';
 
 export const MAX_RENDERED_MESSAGES = 160;
@@ -118,7 +118,6 @@ interface MessageStreamPaneProps {
   onVisible?(conversationId: string, messageId?: string, pixelOffset?: number): void;
   onLoadOlder(): void;
   onReloadLatest(): void;
-  onRetry(): void;
   onLatest?(): void;
 }
 
@@ -139,7 +138,6 @@ export function MessageStreamPane({
   onVisible,
   onLoadOlder,
   onReloadLatest,
-  onRetry,
   onLatest,
 }: MessageStreamPaneProps) {
   const streamRef = useRef<HTMLDivElement>(null);
@@ -330,25 +328,32 @@ export function MessageStreamPane({
   const title = conversation === null ? 'Messages' : getConversationTitle(conversation);
   const heading = isLoading ? 'Messages' : title;
   const online = conversation !== null && isOnline;
+  const failure = messageState?.failure;
+  const recovery = failure?.recovery ?? null;
   const loadingMessages =
     isLoading ||
     (conversation !== null &&
-      (messageState === null || (messages.length === 0 && ['idle', 'loading'].includes(messageState.status))));
+      (messageState === null || (messages.length === 0 && !recovery && ['idle', 'loading'].includes(messageState.status))));
+  const earlier = windowStart > 0 ? null : messageState?.earlier ?? null;
   const canLoadOlder =
     windowStart > 0 ||
     (messageState?.hasOlderStoredItems === true && messageState.olderCursor !== null);
   const outdated = useOutdated(messageState?.removals)(conversationId ?? '');
   // Shown messages that wait for their replacement have no projection. Loading it moves nothing on screen.
   const waiting = messages.length > 0 && (outdated || messageState?.projection === null);
-  const loadingHistory = messageState?.status === 'loading' && !waiting;
+  const loadingHistory = messageState?.status === 'loading' && !waiting && !recovery;
+  // Without messages to show, the failure stands in their place.
+  const failed = recovery !== null && (messages.length === 0 || outdated);
+  const problem = failure ? { missing: 'messages' as const, ...failure } : null;
+  const historyProblem = earlier && { missing: 'earlierMessages' as const, ...earlier };
   const showLoadOlder = canLoadOlder || loadingHistory;
 
   // Keyboard focus moves to the history boundary when the button it was on goes away.
   useEffect(() => {
-    if (showLoadOlder || !restoreBoundaryFocus.current) return;
+    if (showLoadOlder && !earlier || !restoreBoundaryFocus.current) return;
     restoreBoundaryFocus.current = false;
     historyBoundary.current?.focus();
-  }, [showLoadOlder]);
+  }, [showLoadOlder, earlier]);
 
   return (
     <Pane data-reserved-region="message-stream" data-region-role="scroll" elevation={0} role="region" aria-labelledby="message-stream-title"
@@ -366,79 +371,30 @@ export function MessageStreamPane({
             height: componentTokens.StatusChip.dotSize, ml: 1, verticalAlign: 'middle', visibility: online ? 'visible' : 'hidden', width: componentTokens.StatusChip.dotSize }} />}
         </Box>
         {!back && online && <StatusChip label="Online" tone="success" size="small" />}
-        {fanControl && <Box sx={{ alignItems: 'center', display: 'flex', minHeight: 40 }}>{fanControl}</Box>}
+        {fanControl}
+        <ReadSign failure={problem} retained={!loadingMessages && !failed && messages.length > 0} />
       </PaneHeader>
 
       <LiveStatus aria-atomic="true" aria-live="polite" role="status">
         {loadingHistory
           ? 'Loading message history.'
-          // Without messages, the failure in their place is announced.
-          : messageState?.status === 'error'
-            ? messages.length > 0 ? 'Message history is unavailable.' : ''
-            : markedMessage && !outdated
+          : markedMessage && !outdated && !recovery
               ? `Showing the message from ${formatMessageDateHeading(markedMessage.sent_at)}.`
               : ''}
       </LiveStatus>
       <Stream data-reading-viewport data-region-content sx={{ gridArea: '2 / 1', scrollbarGutter: 'stable' }} data-message-scroll="true" ref={streamRef} onScroll={handleScroll} onScrollEnd={handleScrollEnd}>
-        <WaitingWords renewing={outdated && messages.length > 0} sx={{ top: 8, textAlign: 'center' }}>
+        <WaitingWords renewing={outdated && messages.length > 0 && !failed} sx={{ top: 8, textAlign: 'center' }}>
           <Box component="span" sx={{ bgcolor: 'background.paper', border: 1, borderColor: 'divider', borderRadius: 1, display: 'inline-block', px: 1.5, py: 0.5 }}>Loading messages…</Box>
         </WaitingWords>
-        {loadingMessages ? (
-          <MessagesList key="loading" role="status" aria-live="polite" aria-label="Loading messages" sx={{ pt: 2 }}>
-            {[
-              { outbound: false, width: '54%', opacity: 0.72 },
-              { outbound: true, width: '46%', opacity: 0.36 },
-            ].map((bubble, index) => (
-              <Box
-                key={index}
-                component="li"
-                sx={{
-                  display: 'flex',
-                  justifyContent: bubble.outbound ? 'flex-end' : 'flex-start',
-                  opacity: bubble.opacity,
-                }}
-              >
-                <Box
-                  aria-hidden="true"
-                  sx={(theme) => ({
-                    bgcolor: bubble.outbound
-                      ? theme.vars.palette.communication.outgoingSurface
-                      : theme.vars.palette.communication.incomingSurface,
-                    border: `1px solid ${bubble.outbound
-                      ? theme.vars.palette.communication.outgoingBorder
-                      : theme.vars.palette.communication.incomingBorder}`,
-                    borderRadius: `${theme.shape.borderRadius}px`,
-                    maxWidth: componentTokens.inbox.bubbleMaxWidth,
-                    px: 2,
-                    py: 2.25,
-                    width: bubble.width,
-                  })}
-                >
-                  <Box sx={{ bgcolor: 'placeholder', borderRadius: 1, height: 10, width: '78%' }} />
-                </Box>
-              </Box>
-            ))}
-            <Box component="li" sx={{ display: 'flex', justifyContent: 'center', pt: 1 }}>
-              {conversation !== null ? (
-                <LoadingCaption variant="caption">Loading messages…</LoadingCaption>
-              ) : (
-                <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                  Loading messages…
-                </Typography>
-              )}
+        {loadingMessages || failed ? (
+          <Missing failure={failed ? problem : null} sx={{ height: '100%', overflow: 'hidden' }}>
+            <Box role="status" aria-label={failed ? undefined : 'Loading messages'} sx={{ position: 'absolute', inset: 0 }}>
+              <MessageStreamPlaceholder />
             </Box>
-          </MessagesList>
+          </Missing>
         ) : conversation === null ? (
           <CenteredState key="unselected">
             <Typography component="p" variant="body1">Select a conversation</Typography>
-          </CenteredState>
-        ) : messageState?.status === 'error' && messages.length === 0 ? (
-          <CenteredState key="error" sx={{ gap: 1.5 }}>
-            <ErrorOutlineRounded aria-hidden color="warning" />
-            <Typography role="alert" variant="body1" sx={{ color: 'text.primary', maxWidth: '100%', overflowWrap: 'anywhere' }}>
-              {messageState.error ?? 'Messages couldn’t load.'}
-            </Typography>
-            <Button disabled={interrupted} onClick={onRetry} variant="outlined">Try again</Button>
           </CenteredState>
         ) : messages.length === 0 ? (
           <CenteredState key="empty">
@@ -450,13 +406,16 @@ export function MessageStreamPane({
           </CenteredState>
         ) : (
           // Where newer messages aren't loaded, the button for them stands over the end, so the last message gets room above it.
-          <MessagesList aria-label={'Messages with ' + title} sx={[{ pb: messageState?.hasNewerUncachedItems ? 6 : 0 }, outdated && heldMessages]}>
+          <MessagesList data-arriving aria-label={'Messages with ' + title} sx={[{ pb: messageState?.hasNewerUncachedItems ? 6 : 0 }, outdated && heldMessages]}>
             <li>
-              <Stack spacing={1} sx={{ alignItems: 'center', pb: 1 }}>
-                {showLoadOlder ? (
+              <Stack sx={{ alignItems: 'center', pb: 1 }}>
+                {earlier ? <Box ref={historyBoundary} tabIndex={-1} sx={{ width: '100%' }}><Missing failure={historyProblem}
+                  sx={{ minHeight: 34, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  {historyProblem?.recovery !== 'none' && <><Typography variant="body2">Earlier messages</Typography><ReadSign failure={historyProblem} /></>}
+                </Missing></Box> : showLoadOlder ? (
                   <Button
                     aria-disabled={loadingHistory}
-                    disabled={interrupted && windowStart === 0}
+                    disabled={(interrupted || recovery !== null) && windowStart === 0}
                     onClick={loadOlder}
                     ref={loadOlderButton}
                     size="small"
@@ -475,9 +434,6 @@ export function MessageStreamPane({
                       ? 'Start of conversation'
                       : 'No earlier messages on this computer'}
                   </Typography>
-                )}
-                {messageState?.error && (
-                  <Typography color="error" variant="caption" sx={{ overflowWrap: 'anywhere', maxWidth: '100%' }}>{messageState.error}</Typography>
                 )}
               </Stack>
             </li>

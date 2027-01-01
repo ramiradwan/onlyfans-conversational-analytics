@@ -271,7 +271,6 @@ describe('analytics session store', () => {
       code: 'projection_building',
       message: 'building',
       availability: 'building',
-      retryable: true,
     }));
     await store.getState().actions.refresh();
     expect(store.getState().state).toMatchObject({ status: 'building', previousStatus: 'baseline' });
@@ -292,7 +291,16 @@ describe('analytics session store', () => {
       message: 'authentication failed',
     }));
     await store.getState().actions.refresh();
-    expect(store.getState().state).toMatchObject({ status: 'error', data: null, recovery: 'none' });
+    // The sign-in page follows. Until then the panel waits, without the results.
+    expect(store.getState().state).toMatchObject({ status: 'loading', data: null });
+
+    fetchUpdate.mockRejectedValueOnce(new AnalyticsClientError({
+      status: 403,
+      code: 'forbidden',
+      message: 'forbidden',
+    }));
+    await store.getState().actions.refresh();
+    expect(store.getState().state).toMatchObject({ status: 'error', data: null, message: null, failure: { recovery: 'none' } });
   });
 
   it('applies latest-request-wins and aborts stale refreshes', async () => {
@@ -325,7 +333,7 @@ describe('analytics session store', () => {
 
     await store.getState().actions.setDateRange({ startDate: '2026-06-30', endDate: '2026-06-01' });
     expect(fetchUpdate).not.toHaveBeenCalled();
-    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The start date must not be after the end date.', recovery: 'none' });
+    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The start date must not be after the end date.', failure: null });
   });
 
   it('never touches browser storage', async () => {
@@ -370,12 +378,65 @@ it('distinguishes an empty publication from a failed update and keeps the last p
   } finally { store.getState().actions.deactivate(); }
 });
 
+it.each(['shown', 'missing'])('reads a report that is being built again, and says so only while it is %s', async report => {
+  vi.useFakeTimers();
+  const { FindingsClientError } = await import('../src/analytics/findingsClient');
+  const source = createBridgeTransportStore();
+  source.bindAccount('creator-1');
+  source.setConnection('connected');
+  const readPublication = vi.fn().mockRejectedValue(new FindingsClientError('building', ''));
+  if (report === 'shown') readPublication.mockResolvedValueOnce(identity);
+  const store = createAnalyticsStore({ source, fetchUpdate: vi.fn().mockResolvedValue(analyticsUpdateFixture()), readPublication });
+  const { actions } = store.getState();
+  const shown = () => { const { publicationStatus, publicationFailure } = store.getState(); return [publicationStatus, publicationFailure]; };
+  await actions.activate();
+  try {
+    if (report === 'shown') await actions.refreshFindings();
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(shown()).toEqual([report === 'shown' ? 'available' : 'pending', null]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(shown()).toEqual([report === 'shown' ? 'available' : 'building', null]);
+    readPublication.mockResolvedValue(identity);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(shown()).toEqual(['available', null]);
+  } finally { actions.deactivate(); }
+});
+
+it.each([
+  ['repeats', 3000], ['invalid', 0], ['none', 0],
+] as const)('says what follows when the shown report can’t be read again: %s', async (recovery, after) => {
+  vi.useFakeTimers();
+  const { FindingsClientError } = await import('../src/analytics/findingsClient');
+  const source = createBridgeTransportStore();
+  source.bindAccount('creator-1');
+  source.setConnection('connected');
+  const readPublication = vi.fn().mockResolvedValueOnce(identity).mockRejectedValue(new FindingsClientError('error', '', recovery));
+  const store = createAnalyticsStore({ source, fetchUpdate: vi.fn().mockResolvedValue(analyticsUpdateFixture()), readPublication });
+  const { actions } = store.getState();
+  await actions.activate();
+  try {
+    await actions.refreshFindings();
+    if (after) {
+      await vi.advanceTimersByTimeAsync(after - 1);
+      expect(store.getState().publicationFailure).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(store.getState()).toMatchObject({ publicationFailure: { recovery }, publication: recovery === 'none' ? null : identity });
+    readPublication.mockResolvedValue(identity);
+    if (after) await vi.advanceTimersByTimeAsync(30_000);
+    else await actions.refreshFindings();
+    expect(store.getState()).toMatchObject({ publicationFailure: null, publication: identity, publicationStatus: 'available' });
+  } finally { actions.deactivate(); }
+});
+
 it('keeps internal verification details out of the analytics failure card', async () => {
+  vi.useFakeTimers();
   const fetchUpdate = vi.fn().mockRejectedValue(new AnalyticsContractError());
   const store = createAnalyticsStore({ fetchUpdate });
   try {
     await store.getState().actions.activate();
-    expect(store.getState().state).toMatchObject({ status: 'error', message: null, recovery: 'retry' });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(store.getState().state).toMatchObject({ status: 'error', message: null, failure: { recovery: 'repeats' } });
   } finally { store.getState().actions.deactivate(); }
 });
 
@@ -386,7 +447,7 @@ it('says that it keeps trying when a failed read is repeated', async () => {
   try {
     await store.getState().actions.activate();
     await vi.advanceTimersByTimeAsync(12_000);
-    expect(store.getState().state).toMatchObject({ status: 'error', message: 'The app keeps trying.', recovery: 'repeats' });
+    expect(store.getState().state).toMatchObject({ status: 'error', message: null, failure: { recovery: 'repeats' } });
     const calls = fetchUpdate.mock.calls.length;
     await vi.advanceTimersByTimeAsync(30_000);
     expect(fetchUpdate.mock.calls.length).toBeGreaterThan(calls);

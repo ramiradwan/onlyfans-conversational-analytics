@@ -3,8 +3,10 @@ import { Button, Divider, Stack } from '@mui/material';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { Panel, SectionHeader, useReportedStatus, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
+import { Missing } from './ui/Missing';
+import { ReadShape } from './ui/ReadShape';
 import { StatusLine } from './ui/ReservedRegion';
-import { followAnalysis } from '../services/localAnalysis';
+import { analysisFailure, followAnalysis } from '../services/localAnalysis';
 import { textAnalysisReissueApi, type ReissueStatusView, type TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../store/transportStore';
@@ -43,7 +45,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
   const [error, setError] = useState(false);
   // A failed automatic read can't tell whether a recovery is under way. It blocks starting one, but it doesn't
   // show recovery to someone who may never have started one.
-  const [readFailed, setReadFailed] = useState(false);
+  const [failure, setFailure] = useState<ReturnType<typeof analysisFailure> | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
   const loaded = useRef(false);
   const running = useRef<number | null>(null);
@@ -66,8 +68,8 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
       const current = () => active() && !controller.signal.aborted && sequence.current === request;
       try {
         const next = await api.status(controller.signal);
-        if (current()) { loaded.current = true; setView(next); setReadFailed(false); setError(false); watcher.settled(); }
-      } catch (reason) { if (current()) { setReadFailed(true); watcher.settled(reason); } }
+        if (current()) { loaded.current = true; setView(next); setFailure(null); setError(false); watcher.settled(); }
+      } catch (reason) { if (current()) { setFailure(analysisFailure('analysisSettings', watcher.settled(reason))); } }
       finally { if (current()) setBusy(false); }
     }, () => running.current !== null, transport);
     watcher.refresh();
@@ -77,7 +79,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
     if (!active() || running.current !== null) return;
     const request = ++sequence.current, controller = lifetime.current!;
     const currentRequest = () => active() && lifetime.current === controller && !controller.signal.aborted && sequence.current === request;
-    running.current = request; setBusy(true); setError(false); setReadFailed(false);
+    running.current = request; setBusy(true); setError(false); setFailure(null);
     try {
       const signal = controller.signal, current = view?.current;
       if (kind === 'browser' && current) {
@@ -101,6 +103,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
     }
   }
   const current = view?.current;
+  const readFailed = Boolean(failure);
   const failed = error || readFailed;
   // The first read holds the section, so a recovery already under way shows with it.
   useRevealHold(ready && view === null && !failed);
@@ -121,7 +124,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
       : current?.state === 'expired' ? 'Your request ran out.'
         : current ? navigate ? 'Continue in your account.' : 'Finish here after approving in your account.'
           : view ? 'No recovery is under way.' : 'Looking for your request…';
-  const headerStatus: SectionStatus<(typeof RECOVERY_STATUS_LABELS)[number]> | null = !visible ? null
+  const headerStatus: SectionStatus<(typeof RECOVERY_STATUS_LABELS)[number]> | null = !visible || readFailed ? null
     : failed ? { label: 'Needs attention', tone: 'warning' }
       : busy ? { label: 'Checking…', tone: 'default' }
         : current?.state === 'adopted' ? { label: 'Saved', tone: 'success' }
@@ -133,7 +136,7 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
   return <>
     <Divider />
     <Panel component="section" aria-label="Recover text analysis access">
-      <SectionHeader
+      <SectionHeader failure={failure}
         icon={<SettingsBackupRestoreOutlined />}
         title="Recover text analysis access"
         summary="Get your text analysis back on this computer."
@@ -141,10 +144,10 @@ function ReissueSession({ creatorAccountId, api = textAnalysisReissueApi, transp
         statusLabels={RECOVERY_STATUS_LABELS}
       />
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center', minHeight: '2.5rem' }} data-journey-state="textanalysis.licence_recovery">
-        <StatusLine id="reissue-feedback" essential size={{ xs: 20, sm: 20 }} text={message} summary={failed ? 'Needs attention' : 'Status'}
-          quietSummary tone={failed ? 'error' : 'secondary'} />
+        {failure && !current ? <Missing failure={failure}><ReadShape kind="text" width="9rem" /></Missing> : <StatusLine id="reissue-feedback" essential size={{ xs: 20, sm: 20 }} text={message} summary={error ? 'Needs attention' : 'Status'}
+          quietSummary tone={error ? 'error' : 'secondary'} />}
         <Stack direction="row" sx={{ flexShrink: 0 }}>
-          {current && current.state !== 'adopted' && <Button size="small" variant="contained" disabled={busy || !ready}
+          {current && current.state !== 'adopted' && <Button size="small" variant="contained" disabled={busy || !ready || readFailed}
             onClick={() => void action(current.state === 'expired' ? 'restart' : navigate ? 'browser' : 'resume')}>
             {current.state === 'expired' ? 'Start again' : navigate ? 'Continue' : 'Finish recovery'}
           </Button>}

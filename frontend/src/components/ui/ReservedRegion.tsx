@@ -3,10 +3,10 @@ import ErrorOutlineOutlined from '@mui/icons-material/ErrorOutlineOutlined';
 import { Alert, Box, Button, Dialog, DialogContent, DialogTitle, Popover, Typography, type SxProps, type Theme } from '@mui/material';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
+import { FailureIcon } from './FailureIcon';
 import { RevealGroup } from './RevealGroup';
 import { SettingsSectionSkeleton } from './Skeletons';
 import { VisuallyHidden } from './VisuallyHidden';
-import { isFailure, quitAndOpen } from '../../services/startupCopy';
 import { componentTokens } from '../../theme';
 
 const sizes = componentTokens.reserved;
@@ -66,12 +66,9 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
 }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const popover = useId();
-  const failed = Boolean(status && isFailure(status));
-  const unavailable = status?.endsWith(quitAndOpen);
-  const title = status?.replace(' ' + quitAndOpen, '') || notice?.title;
-  const body = unavailable ? quitAndOpen : notice?.body;
+  const title = status || notice?.title;
+  const body = notice?.body;
   const { probe, overflow } = useContentFit(title);
-  const compact = unavailable || overflow;
   const details = Boolean(body || notice?.details || (title && overflow));
   const open = Boolean(details && anchor);
   const fallback = useRef<HTMLDivElement>(null);
@@ -94,14 +91,14 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
     </Alert>}
   </Box>;
   const summary = status ? shortStatus : undefined;
-  const visibleTitle = <Typography variant="body2" aria-hidden={compact || undefined}
+  const visibleTitle = <Typography variant="body2" aria-hidden={overflow || undefined}
     sx={{ display: 'flex', alignItems: 'center', height: '100%', minWidth: 0, lineHeight: '1.25rem', overflowWrap: 'anywhere' }}>
     {overflow && title ? summary ?? <BoundedSummary text={title} maximum={title.length} /> : title}
   </Typography>;
   return <ReservedRegion id={id} size={{ xs: sizes.notice.narrow, sm: sizes.notice.wide }} grow sx={{ containerType: 'inline-size' }}>
     {/* Measure the text between the icon and the details action. */}
     <Box ref={probe} aria-hidden sx={{ ...probeStyle,
-      insetInlineStart: failed || (notice && notice.severity !== 'info') ? 'calc(1rem + 4px)' : 0,
+      insetInlineStart: (notice && notice.severity !== 'info') ? 'calc(1rem + 4px)' : 0,
       insetInlineEnd: body || notice?.details ? '3.25rem' : 0,
     }}>
       <Typography variant="body2" data-fit-text={title} sx={{ lineHeight: '1.25rem', overflowWrap: 'anywhere' }} />
@@ -112,8 +109,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
         alignItems: 'center', columnGap: details ? 1 : 0, height: '1.25rem', '@container (max-width: 15rem)': { height: '2.5rem' } }}>
       <Box role="status" aria-live="polite" aria-atomic="true" sx={{ gridArea: '1 / 1', display: 'flex', height: '100%', alignItems: 'center', minWidth: 0, gap: 0.5 }}>
         {status ? <>
-          {failed && <ErrorOutlineOutlined color="warning" aria-hidden sx={{ fontSize: '1rem' }} />}
-          {compact && <VisuallyHidden>{status}</VisuallyHidden>}
+          {overflow && <VisuallyHidden>{status}</VisuallyHidden>}
           {visibleTitle}
         </> : notice?.severity === 'info' && <>
           {overflow && <VisuallyHidden>{title}</VisuallyHidden>}
@@ -122,7 +118,7 @@ export function ReservedNotice({ id, label = 'Status', notice, essential = false
         </>}
       </Box>
       {!status && notice && notice.severity !== 'info' && <Box role="alert" sx={{ gridArea: '1 / 1', display: 'flex', height: '100%', alignItems: 'center', gap: 0.5, minWidth: 0 }}>
-        <ErrorOutlineOutlined color={notice.severity} aria-hidden sx={{ fontSize: '1rem' }} />
+        <FailureIcon sx={{ fontSize: '1rem' }} />
         {overflow && <VisuallyHidden>{title}</VisuallyHidden>}
         {visibleTitle}
         {body && body !== title && <VisuallyHidden>{body}</VisuallyHidden>}

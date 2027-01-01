@@ -1,4 +1,4 @@
-import { coverageRecovery, firstResultRecovery, recoveryClass } from '../../shared-setup/recovery.js';
+import { coverageRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import type {
   AgentStatePayload,
   AnalyticsMetric,
@@ -69,6 +69,15 @@ export function isFullyCurrent(readiness: DataReadiness): boolean {
 }
 
 /**
+ * Whether the program has this number. It keeps its last numbers while newer messages wait to be counted.
+ */
+export function isCounted(metric: AnalyticsMetric | null | undefined, projection: ProjectionState): metric is AnalyticsMetric & { value: number } {
+  return metric?.value !== null && metric?.value !== undefined
+    && (projection.status === 'current' || projection.status === 'pending')
+    && metric.projection_revision === projection.projected_revision;
+}
+
+/**
  * Additive metrics remain useful during backfill, but must be labelled as lower bounds.
  * An unproven zero is unknown, never an exact zero.
  */
@@ -77,14 +86,7 @@ export function formatAdditiveMetric(
   readiness: DataReadiness,
   formatter = new Intl.NumberFormat().format,
 ): string {
-  if (
-    metric?.value === null ||
-    metric?.value === undefined ||
-    readiness.projection.status !== 'current' ||
-    metric.projection_revision !== readiness.projection.projected_revision
-  ) {
-    return '—';
-  }
+  if (!isCounted(metric, readiness.projection)) return '—';
   if (metric.basis === 'synced_subset' && metric.value === 0) return 'None yet';
   if (metric.value === 0 && !isFullyCurrent(readiness)) return '—';
   return `${formatter(metric.value)}${metric.basis === 'synced_subset' ? '+' : ''}`;
@@ -121,19 +123,6 @@ const COVERAGE_REASON_TEXT: Record<string, string> = {
   configuration_not_applied: 'The browser extension hasn’t applied your latest settings yet.',
   history_sync_paused: 'Message history sync is paused.',
 };
-
-export function humanizeProjectionReason(
-  reason: string | null,
-  whenAbsent: string,
-  overrides?: Record<string, string>,
-): string {
-  if (reason === null) return whenAbsent;
-  // Projection reasons do not establish active work or a customer remedy.
-  // The caller's state title carries availability; only explicit copy adds detail.
-  return recoveryClass(firstResultRecovery, reason) !== 'invariant_failed' || Object.hasOwn(firstResultRecovery, reason)
-    ? overrides && Object.hasOwn(overrides, reason) ? overrides[reason] : ''
-    : '';
-}
 
 export function humanizeCoverageReason(reason: string | null, whenAbsent: string): string {
   if (reason === null) return whenAbsent;

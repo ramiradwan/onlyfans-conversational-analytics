@@ -31,7 +31,7 @@ from app.persistence.database import (
     retention_utc_us,
 )
 from app.persistence.managed_recovery import migration_backups_dir, remove_set_aside_stores
-from app.persistence.migrations import MigrationChecksumError, MigrationRunner
+from app.persistence.migrations import MigrationChecksumError, MigrationRunner, is_unreadable
 from app.persistence.message_observations import observe_message, observe_snapshot
 from app.persistence.deletion_scope import was_deleted
 from app.persistence.retention import RetentionPolicyError, account_kept_days, due_until, purge_message_conflicts
@@ -2212,6 +2212,10 @@ class ProjectionReplayPending(LookupError):
     """Canonical deletion work is newer than the activated projection."""
 
 
+class ProjectionDamaged(RuntimeError):
+    """The inbox file is damaged. Only a new start makes it again."""
+
+
 class ProjectionConversationMissing(LookupError):
     """The active projection has no such conversation."""
 
@@ -2468,6 +2472,14 @@ class ProjectionRepository:
             connection.execute("DELETE FROM projection_messages")
             connection.execute("DELETE FROM conversation_summaries")
             connection.execute("DELETE FROM projection_accounts")
+
+    def damaged(self) -> bool:
+        """Ask the question that makes a new start replace this file. An error in shared work can come from the canonical one."""
+        try:
+            with self.database.read() as connection:
+                return connection.execute("PRAGMA integrity_check(1)").fetchone()[0] != "ok"
+        except Exception as error:
+            return is_unreadable(error)
 
     def page_reads(self):
         """Share a canonical handle only while delivering one synchronous page."""

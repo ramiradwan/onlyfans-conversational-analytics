@@ -7,8 +7,10 @@ import type { EvidenceContext } from '../../analytics/questionContract';
 import { useInterrupted } from '../../hooks/useInterrupted';
 import { useReportExpiry } from '../../hooks/useReportExpiry';
 import { useSavedResults } from '../../hooks/useStartupMessage';
-import { startupCopy } from '../../services/startupCopy';
+import { asFailure, startingLine, type Failure } from '../../services/startupCopy';
 import { MessageBubble } from '../inbox/MessageBubble';
+import { Missing, ReadSign } from '../ui/Missing';
+import { ReadShape } from '../ui/ReadShape';
 import { StartupStatus, WaitingWords } from '../ui/StartupStatus';
 
 const opening = 'Opening message…';
@@ -60,15 +62,15 @@ function Messages({ source }: { source: EvidenceContext }) {
 }
 
 interface Props {
-  state: { source: EvidenceContext | null; sourceLoading: boolean; sourceError: string | null; retrySource?: () => void };
+  state: { source: EvidenceContext | null; sourceLoading: boolean; sourceFailure: Failure | null; };
   actions: { closeSource(): void; restoreFocus?(): void };
-  origin?: 'report' | 'questions' | 'preview';
+  origin?: 'report' | 'topics' | 'questions' | 'preview';
 }
 
 export function MessageCard({ state, actions, origin = 'report' }: Props) {
   const id = useId();
-  const { sourceLoading, sourceError, retrySource } = state;
-  const surface = origin === 'report' ? 'report' : 'analytics';
+  const { sourceLoading, sourceFailure } = state;
+  const surface = origin === 'preview' ? 'analytics' : origin;
   const { startup, renewing } = useSavedResults(surface, Boolean(state.source), sourceLoading);
   const interrupted = useInterrupted();
   const routed = useInRouterContext();
@@ -80,7 +82,7 @@ export function MessageCard({ state, actions, origin = 'report' }: Props) {
   });
 
   const frame: DialogProps = {
-    open: !expired && (sourceLoading || state.source !== null || sourceError !== null),
+    open: !expired && (sourceLoading || state.source !== null || Boolean(sourceFailure)),
     onClose: actions.closeSource,
     onTransitionExited: actions.restoreFocus,
     'aria-labelledby': id,
@@ -90,11 +92,13 @@ export function MessageCard({ state, actions, origin = 'report' }: Props) {
         borderRadius: '20px', '@media (max-width: 599px)': { height: 'calc(100% - 56px)', borderRadius: '20px 20px 0 0' } } },
     },
   };
+  const missing = asFailure(startup) ?? sourceFailure;
   const content = <>
     <Stack direction="row" sx={{ alignItems: 'center', minHeight: 64, flexShrink: 0, pl: { xs: 2, sm: 3 }, pr: 1.5, gap: 1 }}>
       <Typography id={id} component="h2" aria-label={source ? undefined : 'Saved message'} noWrap sx={{ flex: 1, fontSize: '1.125rem', fontWeight: 600 }}>
-        {source?.conversation_title}
+        {source?.conversation_title ?? 'Saved message'}
       </Typography>
+      <ReadSign failure={missing} />
       {href && (routed ? <Button component={Link} to={href} disabled={interrupted}>Open chat</Button>
         : <Button href={href} disabled={interrupted}>Open chat</Button>)}
       <IconButton onClick={actions.closeSource} aria-label="Close"><CloseRounded fontSize="small" /></IconButton>
@@ -102,14 +106,14 @@ export function MessageCard({ state, actions, origin = 'report' }: Props) {
     <DialogContent dividers role={source ? 'region' : undefined} aria-label={source ? 'Messages' : undefined} tabIndex={source ? 0 : undefined}
       sx={{ bgcolor: 'background.default', display: 'flex', flexDirection: 'column', borderBottom: 0,
         px: { xs: 1, sm: 2 }, py: 2 }}>
-      {source ? <Messages source={source} /> : <Stack sx={{ m: 'auto', alignItems: 'center', gap: 1, color: 'text.secondary' }}>
-        {renewing ? <WaitingWords renewing>{opening}</WaitingWords> : startup || sourceLoading
-          ? <StartupStatus message={startup && startup !== startupCopy[surface].starting ? startup : opening} />
-          : sourceError && <>
-            <Typography role="alert" variant="body2">{sourceError}</Typography>
-            {retrySource && <Button disabled={interrupted} onClick={retrySource}>Try again</Button>}
-          </>}
-      </Stack>}
+      {source ? <Messages source={source} /> : <Missing failure={missing} sx={{ flex: 1, '& > p': { px: 1 } }}>
+        <Stack sx={{ height: '100%', justifyContent: 'center', alignItems: 'center', color: 'text.secondary' }}>
+          <ReadShape kind="message" height={100} width="70%" lines={[91, 58]} />
+          <ReadShape kind="message" height={76} width="56%" outgoing step={1} lines={[82]} />
+          {!missing && (renewing ? <WaitingWords renewing>{opening}</WaitingWords>
+            : <StartupStatus message={typeof startup === 'string' && startup !== startingLine[surface] ? startup : opening} />)}
+        </Stack>
+      </Missing>}
     </DialogContent>
   </>;
   return origin === 'questions' ? <Dialog {...frame} data-journey-state="questions.source">{content}</Dialog>

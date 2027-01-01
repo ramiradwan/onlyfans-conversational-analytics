@@ -21,6 +21,7 @@ import SvgIcon from '@mui/material/SvgIcon';
 import Typography from '@mui/material/Typography';
 import { useId, type ReactNode } from 'react';
 
+import { FailureIcon } from './FailureIcon';
 import '../../theme/onboarding.css';
 
 
@@ -56,7 +57,7 @@ export function OnboardingAction({ children, swap }: { children: ReactNode; swap
   </div>;
 }
 
-const statusIcons = { neutral: InfoOutlined, done: CheckCircleOutlined, attention: ErrorOutlineOutlined, error: ErrorOutlineOutlined };
+const statusIcons = { neutral: InfoOutlined, done: CheckCircleOutlined, attention: ErrorOutlineOutlined, error: ErrorOutlineOutlined, failure: FailureIcon };
 
 export function OnboardingStatus({
   children, tone = 'neutral', animate = false, live = true,

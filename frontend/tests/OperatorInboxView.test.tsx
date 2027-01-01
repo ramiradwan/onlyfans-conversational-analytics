@@ -29,6 +29,7 @@ import { startWith } from './programFixture';
 import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
 import OperatorInboxView from '../src/views/OperatorInboxView';
+import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
 import { announcements, longGap, pass } from './renewal';
 
 const ACCOUNT_ID = 'creator-account';
@@ -251,17 +252,16 @@ it.each([true, false])('opens the requested chat around a quote and accepts the 
 });
 
 describe('OperatorInboxView summary and REST-page integration', () => {
-  it('shows one card with what is missing and what happens when the initial inbox read fails', () => {
+  it('keeps the conversation shapes during a first connection failure', () => {
     const store = createBridgeTransportStore();
     store.bindAccount(ACCOUNT_ID);
     store.setConnection('error');
     renderInbox(store, apiFor({}));
-    expect(screen.getByRole('alert').textContent).toContain('The app tries to reconnect automatically.');
-    expect(screen.getAllByText('Conversations didn’t load.')).toEqual([within(screen.getByRole('alert')).getByRole('heading')]);
-    expect(screen.queryByRole('status', { name: 'Loading conversations' })).toBeNull();
-    expect(screen.queryByText('Loading messages…')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status', { name: 'Loading conversations' })).toBeTruthy();
+    expect(screen.getByRole('status', { name: 'Loading messages' }).querySelectorAll('[data-placeholder="message"]')).toHaveLength(7);
     expect(screen.queryByText('No conversations to show')).toBeNull();
-    expect(screen.queryByRole('button')).toBeNull();
+    expect(document.querySelector('button:not(:disabled)')).toBeNull();
   });
 
   it.each(['resync', 'empty', 'setup', 'terminal'])('prioritizes an unavailable inbox over %s', mode => {
@@ -278,8 +278,12 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     else store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'resyncing',
       readiness: 'unavailable', updated_at: AS_OF, detail: null });
     renderInbox(store, apiFor({}));
-    expect(screen.getByRole('alert').textContent).toMatch(/didn’t load|connection stopped/);
-    expect(screen.queryByText(/Refreshing conversations|Finish setup to see|No conversations to show|Loading conversations/)).toBeNull();
+    if (mode === 'terminal') expect(screen.getByRole('alert').textContent).toMatch(/connection stopped/);
+    else {
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(document.querySelector('[data-read="resting"]')).toBeTruthy();
+    }
+    expect(screen.queryByText(/Refreshing conversations|Finish setup to see|No conversations to show/)).toBeNull();
     expect(screen.queryByRole('list', { name: 'Conversation list' })).toBeNull();
   });
 
@@ -290,9 +294,9 @@ describe('OperatorInboxView summary and REST-page integration', () => {
     renderInbox(store, apiFor({}));
 
     expect(screen.getByRole('status', { name: 'Loading conversations' }).children).toHaveLength(4);
-    expect(screen.queryByRole('textbox', { name: 'Search conversations' })).toBeNull();
-    expect(screen.queryByRole('group', { name: 'Filter conversations' })).toBeNull();
-    expect(screen.getByText('Loading messages…')).toBeTruthy();
+    expect(screen.getByRole('textbox', { name: 'Search conversations' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('group', { name: 'Filter conversations' }).querySelector('button:not(:disabled)')).toBeNull();
+    expect(screen.getByRole('status', { name: 'Loading messages' }).querySelectorAll('[data-placeholder="message"]')).toHaveLength(7);
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
@@ -508,6 +512,51 @@ describe('OperatorInboxView summary and REST-page integration', () => {
   });
 });
 
+it.each(['the first messages', 'the earlier messages', 'a read that is repeated'])('asks for %s again after a short disconnect', async wanted => {
+  const store = createBridgeTransportStore();
+  store.bindAccount(ACCOUNT_ID);
+  const session = { creator_account_id: ACCOUNT_ID, binding: 'scope', connection_id: 'one',
+    bridge_session_id: 'session', negotiated_protocol_version: '2', server_version: 'example' } as const;
+  const newest = message('newest', 'Newest words', AS_OF);
+  const data = snapshot([conversation('a', 'Alex', AS_OF, newest)]);
+  // New messages are still being added to the list, so the next snapshot names the same messages.
+  data.projection = { ...data.projection, status: 'pending', canonical_revision: 8 };
+  act(() => { store.acceptSession(session); store.applySnapshot(data); });
+  const saved = { ...page('a', [newest], { hasOlder: true, olderCursor: 'older' }), projection: data.projection };
+  const api = apiFor({ a: saved });
+  const answer = vi.mocked(api.getPage);
+  const waiting = () => new Promise<never>(() => {});
+  if (wanted === 'the first messages') answer.mockImplementation(waiting);
+  renderInbox(store, api);
+  if (wanted !== 'the first messages') await screen.findByText('Newest words', { selector: '[role="article"] *' });
+  vi.useFakeTimers();
+  try {
+    if (wanted === 'the earlier messages') {
+      answer.mockImplementation(waiting);
+      fireEvent.click(screen.getByRole('button', { name: /earlier/i }));
+    } else if (wanted === 'a read that is repeated') {
+      answer.mockRejectedValue(new TypeError('offline'));
+      act(() => store.openMessage!('a', 'another', 0));
+      await pass(14_500);
+      expect(store.getState().messagePages.a.failure?.recovery).toBe('repeats');
+      answer.mockImplementation(waiting);
+      await pass(16_000);
+    }
+    const asked = answer.mock.calls.length;
+    const { before } = answer.mock.lastCall![0];
+    act(() => store.markDisconnected(true));
+    await pass(1000);
+    expect(answer).toHaveBeenCalledTimes(asked);
+    answer.mockResolvedValue(wanted === 'the earlier messages'
+      ? { ...saved, items: [message('old', 'Earlier words', EARLIER)], older_cursor: null, has_older_stored_items: false } : saved);
+    act(() => { store.acceptSession({ ...session, connection_id: 'two' }); store.applySnapshot(data); });
+    await pass(1000);
+    expect(answer.mock.calls.length).toBeGreaterThan(asked);
+    expect(answer.mock.lastCall![0].before).toBe(before);
+    expect(store.getState().messagePages.a).toMatchObject({ status: 'ready', failure: null });
+  } finally { vi.useRealTimers(); }
+});
+
 describe('OperatorInboxView of an account without conversations', () => {
   const collecting = { capture: 'active' as const, site_access: 'granted' as const, history_permission: 'missing' as const,
     legal_review_required: false, reported_at: AS_OF };
@@ -572,6 +621,28 @@ describe('OperatorInboxView projection reason presentation', () => {
       catchup_freshness: { status: 'current', gap_epoch: 1, check_id: null, evaluated_at: AS_OF, reason: null, uncertain_since: null,
         last_closed_at: AS_OF, observing_since: AS_OF } };
   }
+  it.each([false, true])('names the failed read with a visible list (%s)', async retained => {
+    const store = createBridgeTransportStore();
+    store.bindAccount(ACCOUNT_ID);
+    store.setConnection('connected');
+    if (retained) store.applySnapshot(snapshot([conversation('sample', 'Example', AS_OF, null, 3)]));
+    renderInbox(store, apiFor({ sample: page('sample', []) }), false);
+    const title = retained ? 'Conversations couldn’t update.' : 'Conversations couldn’t load.';
+    act(() => store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'resyncing', updated_at: AS_OF,
+      readiness: 'unavailable', detail: 'projection_failed' }));
+    expect(screen.getByRole('button', { name: title + ' Show details' })).toBeTruthy();
+    act(() => {
+      store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'realtime', updated_at: AS_OF, readiness: 'ready', detail: null });
+      store.setProtocolError({ code: 'internal_error', fatal: false, retryable: true, detail: 'Private', related_message_id: null });
+    });
+    const sign = screen.getByRole('button', { name: title + ' Show details' });
+    fireEvent.click(sign);
+    const dialog = screen.getByRole('dialog', { name: title });
+    expect(dialog.textContent).toMatch(/internal_error · \d+:\d+/);
+    expect(dialog.textContent).not.toContain('Private');
+    expect(within(dialog).getByRole('button', { name: 'Copy details' })).toBeTruthy();
+  });
+
   const catchingUp = { label: 'Catching up', detail: 'New messages appear here as the app catches up.' };
 
   it.each([
@@ -596,10 +667,8 @@ describe('OperatorInboxView projection reason presentation', () => {
 
     renderInbox(store, apiFor({}));
 
-    const alert = screen.getByRole('alert');
-    expect(alert.textContent).toContain('Conversations didn’t load.');
-    expect(alert.textContent).toContain('Quit the app from its tray icon');
-    expect(alert.textContent).not.toContain(reason);
+    expect(screen.getByText('Conversations aren’t available for this account.')).toBeTruthy();
+    expect(document.querySelector('[role=alert], [data-phase], [data-placeholder]')).toBeNull();
     expect(screen.queryByRole('button', { name: /Check|Retry|Connect/iu })).toBeNull();
   });
 
@@ -613,8 +682,7 @@ describe('OperatorInboxView projection reason presentation', () => {
 
     expect(screen.getByText('Refreshing conversations').closest('[role="status"]')?.textContent).toBe('Refreshing conversations');
     act(() => store.markDisconnected());
-    expect(screen.getByRole('alert').textContent).toContain('The app tries to reconnect automatically.');
-    expect(messageApi.getPage).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('retains the loaded conversation through refresh and connected degradation without assuming a reconnect', async () => {
@@ -645,10 +713,7 @@ describe('OperatorInboxView projection reason presentation', () => {
       store.markDisconnected();
       store.setConnection('connected');
     });
-    const alert = screen.getByRole('alert');
-    expect(alert.textContent).toContain('Updates unavailable');
-    expect(alert.textContent).toContain('Showing your last conversations.');
-    expect(alert.textContent).not.toMatch(/reconnecting|paused|until|will/iu);
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByText('Retained message')).toBeTruthy();
     expect(messageApi.getPage).toHaveBeenCalledTimes(1);
   });
@@ -718,7 +783,7 @@ describe('OperatorInboxView projection reason presentation', () => {
       store.markDisconnected();
       store.setConnection('connected');
     });
-    expect(screen.getByRole('alert').textContent).toBe('Updates unavailable');
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByText('No conversations to show')).toBeTruthy();
     expect(messageApi.getPage).not.toHaveBeenCalled();
   });
@@ -896,7 +961,7 @@ async function reviewedSubjectsFixture() {
     dispose: () => {
       cleanup();
       csrf.remove();
-      analyticsStore.setState({ publication: null, publicationStatus: 'pending' });
+      analyticsStore.setState({ publication: null, publicationStatus: 'pending', publicationFailure: null });
       useUserStore.setState({ role: null, roleResolved: false });
       refresh.mockRestore();
       vi.unstubAllGlobals();
@@ -1007,12 +1072,13 @@ it.each([true, false])('keeps the focus in the card while an open subject can’
     fireEvent.click(subject('Ping'));
     const wait = async (seconds: number) => { while (seconds--) await pass(1000); };
     await wait(14);
-    expect(screen.getByText('We can’t show what you’ve talked about')).toBeTruthy();
+    expect(f.messages()).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Subjects couldn’t load. Show details' })).toBeTruthy();
     expect(f.pane().contains(document.activeElement)).toBe(true);
     const { next } = f.replacement();
     f.readSubjects.mockImplementation(present ? answer : () => Response.json({ ...next, row_page: { ...next.row_page, items: [] } }));
     await wait(16);
-    expect(screen.queryByText('We can’t show what you’ve talked about')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Subjects couldn’t load/ })).toBeNull();
     expect(f.messages()).toHaveLength(present ? 2 : 0);
     expect(f.pane().contains(document.activeElement)).toBe(true);
   } finally { vi.useRealTimers(); f.dispose(); }
@@ -1239,7 +1305,7 @@ it('reserves the subjects column and scrolling height across loading, empty and 
     };
     expectFixedArea();
     act(() => fixture.analyticsStore.setState({ publication: fixture.publication }));
-    expect(scroll()!.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
+    expect(scroll()!.querySelectorAll('[data-placeholder="bar"], [data-placeholder="message"]:not([data-placeholder="bar"] ~ *)')).toHaveLength(4);
     expectFixedArea();
     releaseEmpty(Response.json(empty));
     expect(await screen.findByText('Nothing raised yet')).toBeTruthy();
@@ -1255,8 +1321,8 @@ it.each([
   ['participant_unavailable', 'The fan in this conversation couldn’t be identified.'],
   ['no_saved_sources', 'No messages are saved for this conversation.'],
   ['assessment_incomplete', 'Some of this fan’s messages haven’t been checked.'],
-  ['task_not_declared', 'It isn’t available for this account.'],
-  ['not_prepared', 'It hasn’t been worked out for this account yet.'],
+  ['task_not_declared', 'Subjects aren’t available for this account.'],
+  ['not_prepared', 'Subjects aren’t ready yet.'],
   ['capacity', 'There wasn’t enough space to save the subjects.'],
 ])('shows coverage for %s instead of an empty result', async (unavailable_reason, copy) => {
   const fixture = await reviewedSubjectsFixture();
@@ -1268,7 +1334,7 @@ it.each([
   fixture.analyticsStore.setState({ publication: fixture.publication });
   try {
     fixture.render();
-    expect((await screen.findByText(copy)).parentElement!.textContent).toBe('We can’t show what you’ve talked about' + copy);
+    await waitFor(() => expect(screen.getByRole('region', { name: 'What you’ve talked about' }).textContent).toBe('What you’ve talked about' + copy));
     expect(screen.queryByText('Nothing raised yet')).toBeNull();
   } finally { fixture.dispose(); }
 });
@@ -1315,17 +1381,39 @@ it.each([
   } finally { fixture.dispose(); }
 });
 
-it('shows unavailable readiness in the reserved report workspace without loading copy', async () => {
-  const { useUserStore } = await import('../src/store/userStore');
+it.each([
+  [null, 'Subjects aren’t ready yet.'],
+  ['none', 'Subjects aren’t available for this account.'],
+  ['invalid', 'Subjects couldn’t load.'],
+] as const)('shows unavailable readiness in the reserved report workspace for %s', async (recovery, title) => {
   const fixture = await reviewedSubjectsFixture();
-  useUserStore.getState().actions.setUserRole('creator-ceo');
-  fixture.analyticsStore.setState({ publication: null, publicationStatus: 'unavailable' });
+  fixture.analyticsStore.setState({
+    publication: null, publicationStatus: 'unavailable',
+    publicationFailure: recovery && { recovery, since: Date.now(), next: null, answer: null },
+  });
   try {
     fixture.render(true);
     const pane = await screen.findByRole('region', { name: 'What you’ve talked about' });
-    expect(pane.querySelectorAll('.MuiSkeleton-root')).toHaveLength(0);
-    expect(pane.textContent).toMatch(/^What you’ve talked aboutNothing to show yet/);
+    expect(Boolean(pane.querySelector('[data-read=resting] [data-placeholder]'))).toBe(recovery === 'invalid');
+    expect(Boolean(pane.querySelector('[data-phase=closed]'))).toBe(recovery === 'invalid');
+    expect(within(pane).getByText(title)).toBeTruthy();
     expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat', 'card'], 'card']);
+  } finally { fixture.dispose(); }
+});
+
+it('waits for subjects when analysis knows no sources but the chat shows messages', async () => {
+  const fixture = await reviewedSubjectsFixture();
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...fixture.saved, availability: 'unavailable', unavailable_reason: 'no_saved_sources', normalization_sha256: null,
+    effective_window: { scope: 'effective', start: null, end: null },
+    row_page: { next_cursor: null, has_more: false, items: [] },
+  })));
+  fixture.analyticsStore.setState({ publication: fixture.publication });
+  try {
+    renderInbox(fixture.store, apiFor({ alice: page('alice', [message('m', 'Visible', AS_OF)]) }), true);
+    expect(await screen.findByText('Visible')).toBeTruthy();
+    expect(await screen.findByText('Subjects aren’t ready yet.')).toBeTruthy();
+    expect(screen.queryByText('No messages are saved for this conversation.')).toBeNull();
   } finally { fixture.dispose(); }
 });
 
@@ -1410,7 +1498,7 @@ describe('inbox workspace hint', () => {
       const listItem = inboxList();
       const pane = column();
       expect(pane).not.toBeNull();
-      expect(pane!.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
+      expect(pane!.querySelectorAll('[data-placeholder="bar"], [data-placeholder="message"]:not([data-placeholder="bar"] ~ *)')).toHaveLength(4);
       expect([columns(), cardStyle().gridColumn]).toEqual([['list', 'chat', 'card'], 'card']);
       expect(fetcher).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/paid-insights'), expect.anything());
       expect([showCard(), hideCard()]).toEqual([null, null]);
@@ -1462,9 +1550,9 @@ describe('inbox workspace hint', () => {
     try {
       fixture.renderCheckingAccess();
       await act(async () => {});
-      expect(column()?.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
+      expect(column()?.querySelectorAll('[data-placeholder="bar"], [data-placeholder="message"]:not([data-placeholder="bar"] ~ *)')).toHaveLength(4);
       await act(async () => { fireEvent.focus(window); });
-      await waitFor(() => expect(column()?.textContent).toContain('It isn’t available for this account'));
+      await waitFor(() => expect(column()?.textContent).toContain('Subjects aren’t available for this account'));
       expect(read).toHaveBeenCalledTimes(2);
     } finally { fixture.dispose(); }
   });
@@ -1481,7 +1569,7 @@ describe('inbox workspace hint', () => {
       await act(async () => answer(false));
       expect(rail.isConnected).toBe(true);
       expect(within(rail).getByRole('heading', { name: 'What you’ve talked about' })).toBeTruthy();
-      expect(column()?.textContent).toContain('It isn’t available for this account on this computer.');
+      expect(column()?.textContent).toContain('Subjects aren’t available for this account.');
       expect([showCard(), hideCard()]).toEqual([null, null]);
       expect(inboxList()).toBe(listItem);
       expect(localStorage.getItem(hint)).toBe('false');
@@ -1600,6 +1688,8 @@ it.each([false, true])('shows an opened message in its conversation and leads ba
   const f = await openedFixture();
   try {
     const items = [message('synthetic', 'Ping', EARLIER), message('newest', 'Later', AS_OF)];
+    // The page's own first read is over.
+    await waitFor(() => expect(f.store.getState().messagePages.alice?.status).toBe('ready'));
     act(() => { f.store.applyMessagePage(page('alice', items)); });
     if (narrow) {
       fireEvent.click(within(screen.getByRole('list', { name: 'Conversation list' })).getByRole('button'));
@@ -1983,13 +2073,48 @@ it.each(['fatal', 'unavailable'])('prioritizes %s over startup and moves focus o
     act(() => {
       recheck('inbox', 'starting');
       if (mode === 'fatal') store.setProtocolError({ code: 'validation_failed', fatal: true, retryable: false, detail: 'Unavailable', related_message_id: null });
-      else store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'resyncing', readiness: 'unavailable', updated_at: AS_OF, detail: null });
+      else store.setSystem({ creator_account_id: ACCOUNT_ID, processing_mode: 'realtime', readiness: 'unavailable', updated_at: AS_OF, detail: null });
     });
     expect(row.isConnected).toBe(false);
     expect(screen.queryByText('Opening your inbox…')).toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole('alert'));
-    expect(screen.getByRole('alert').textContent).toContain(mode === 'fatal' ? 'The connection stopped.' : 'Conversations didn’t load.');
+    const feedback = mode === 'fatal' ? screen.getByRole('alert') : screen.getByText('Conversations aren’t available for this account.');
+    expect(document.activeElement!.contains(feedback)).toBe(true);
+    if (mode === 'fatal') expect(feedback.textContent).toContain('The connection stopped.');
   } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
+});
+
+it.each([
+  ['damaged', 'realtime', 'projection_damaged'],
+  ['refused', 'realtime', null],
+  ['failing', 'resyncing', 'projection_failed'],
+] as const)('says what a %s inbox means for the list', async (name, processing_mode, detail) => {
+  const store = createBridgeTransportStore();
+  store.bindAccount(ACCOUNT_ID);
+  store.setConnection('connected');
+  store.applySnapshot(snapshot([conversation('sample', 'Example', AS_OF, null, 3)]));
+  const api = apiFor({ sample: page('sample', [message('one', 'Kept message', AS_OF)]) });
+  renderInbox(store, api, false);
+  render(<PageHeader />);
+  await screen.findByText('Kept message');
+  const row = screen.getByRole('button', { name: /Conversation with Example/ });
+  row.focus();
+  const system = { creator_account_id: ACCOUNT_ID, processing_mode, updated_at: AS_OF, detail };
+  act(() => store.setSystem({ ...system, readiness: 'unavailable' }));
+  expect(pageStatus()).toEqual(emptyHeader);
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  expect(screen.queryAllByText(/Quit the app/)).toHaveLength(name === 'damaged' ? 1 : 0);
+  if (!detail) {
+    expect(screen.queryByRole('button', { name: /Conversation with Example/ })).toBeNull();
+    expect(document.activeElement!.contains(screen.getByText('Conversations aren’t available for this account.'))).toBe(true);
+    return;
+  }
+  expect(screen.getByRole('button', { name: 'Conversations couldn’t update. Show details' })).toBeTruthy();
+  expect(document.activeElement).toBe(row);
+  expect(screen.getByText('Kept message')).toBeTruthy();
+  act(() => store.setSystem({ ...system, processing_mode: 'realtime', readiness: 'ready', detail: null }));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(document.activeElement).toBe(row);
+  expect(api.getPage).toHaveBeenCalledOnce();
 });
 
 it('keeps the open chat under a failed start and returns to its place and focus', async () => {
@@ -2005,9 +2130,7 @@ it('keeps the open chat under a failed start and returns to its place and focus'
     reading.scrollTop = 42;
     row.focus();
     act(() => recheck('inbox', 'unavailable'));
-    expect(screen.getAllByRole('alert')).toHaveLength(1);
-    expect(screen.getByRole('alert').textContent).toContain('We couldn’t open your inbox');
-    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    expect(document.activeElement!.contains(screen.getByRole('button', { name: /Conversations couldn’t load/ }))).toBe(true);
     expect(screen.queryByRole('button', { name: /Conversation with Example/ })).toBeNull();
     act(() => stop.push());
     expect(screen.queryByRole('alert')).toBeNull();
@@ -2079,7 +2202,7 @@ it.each(['the list', 'an open subject'])('says in %s what is coming while the me
     act(() => { publish('starting'); });
     const slot = document.querySelector('[data-reserved-region="conversation-subjects-content"] > [data-result-slot]')!;
     expect(slot.firstElementChild!.getAttribute('aria-hidden')).toBe('true');
-    expect(slot.querySelectorAll('.MuiSkeleton-root')).toHaveLength(4);
+    expect(slot.querySelectorAll('[data-placeholder="bar"], [data-placeholder="message"]:not([data-placeholder="bar"] ~ *)')).toHaveLength(4);
     expect(slot.textContent).toBe('');
     expect(document.activeElement).toBe(screen.getByRole('group', { name: 'Updating' }));
     expect(document.activeElement).toBe(slot);
@@ -2293,22 +2416,23 @@ it('clears an open subject when the next read of the list is refused', async () 
   } finally { f.dispose(); }
 });
 
-it.each([[undefined, 'Quit the app from its tray icon, then open it to try again.'], [true, 'The app keeps trying.']] as const)(
+it.each([[undefined, 'Quit the app from its icon next to the clock, then open it again.'], [true, null]] as const)(
   'asks for a restart on the fan card only when the program does not try again, retrying %s', async (retrying, words) => {
     const f = await reviewedSubjectsFixture();
     vi.stubGlobal('fetch', async () => Response.json(f.saved));
     const stop = startWith({ findings: 'unavailable', retrying });
     try {
       renderInbox(f.store, apiFor({ alice: page('alice', []) }), true);
-      expect((await screen.findByText(words)).closest('[role="status"]')).toBeTruthy();
+    if (words) expect(await screen.findByText(words)).toBeTruthy();
+    else expect(await screen.findByRole('button', { name: /Subjects couldn’t load/ })).toBeTruthy();
       act(() => stop.push({ retrying: undefined }));
-      expect(screen.queryByText(words)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Subjects couldn’t load/ })).toBeNull();
     } finally { stop(); f.dispose(); }
   });
 
 it('names the fan’s subjects, not a report, and keeps trying by itself when the card can’t open them', async () => {
   const f = await reviewedSubjectsFixture();
-  const words = 'We can’t show what you’ve talked about';
+  const words = 'Subjects couldn’t load.';
   const read = vi.fn(async (): Promise<Response> => new Response(null, { status: 500 }));
   vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => init?.method === 'POST' ? f.evidence(init) : read());
   f.analyticsStore.setState({ publication: f.publication, publicationStatus: 'available' });
@@ -2318,18 +2442,18 @@ it('names the fan’s subjects, not a report, and keeps trying by itself when th
     const wait = async (seconds: number) => { while (seconds--) await pass(1000); };
     await wait(11);
     expect(read).toHaveBeenCalledTimes(3);
-    expect(screen.queryByText(words)).toBeNull();
+    expect(screen.getByText(words).getAttribute('role')).toBe('status');
     await wait(2);
-    expect(screen.getByText(words).closest('[role="status"]')!.textContent).toBe(words + 'The app keeps trying.');
+    expect(screen.getByRole('button', { name: 'Subjects couldn’t load. Show details' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
     expect(screen.queryByText(/saved report/)).toBeNull();
     await wait(2);
     expect(read).toHaveBeenCalledTimes(4);
-    expect(screen.getByText(words)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Subjects couldn’t load. Show details' })).toBeTruthy();
     read.mockImplementation(async () => Response.json(f.saved));
     await wait(18);
     expect(subject('Ping')).toBeTruthy();
-    expect(screen.queryByText(words)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Subjects couldn’t load/ })).toBeNull();
   } finally { vi.useRealTimers(); f.dispose(); }
 });
 
@@ -2349,4 +2473,46 @@ it('keeps an open subject through a publication of the same messages without rea
     expect(f.readSubjects).toHaveBeenCalledTimes(2);
     expect(f.readWords).toHaveBeenCalledTimes(3);
   } finally { f.dispose(); }
+});
+
+it.each([true, false])('reopens the same chat after dropping the message target while waiting for a repeat = %s', async waiting => {
+  const store = createBridgeTransportStore();
+  store.bindAccount(ACCOUNT_ID);
+  store.setConnection('connected');
+  store.applySnapshot(snapshot([conversation('alice', 'Alice', AS_OF, null)]));
+  const api = apiFor({ alice: page('alice', []) });
+  if (waiting) api.getPage.mockRejectedValueOnce(new TypeError());
+  else api.getPage.mockReturnValueOnce(new Promise(() => {}));
+  render(<ThemeProvider theme={theme}>
+    <MemoryRouter initialEntries={['/inbox?conversation=alice&message=m']}>
+      <OperatorInboxView messageApi={api} store={store} recurringWorkspace={false} />
+    </MemoryRouter>
+  </ThemeProvider>);
+  await act(async () => {});
+  expect(api.getPage).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button', { name: /Conversation with Alice/ }));
+  await act(async () => {});
+  expect(api.getPage).toHaveBeenCalledTimes(2);
+  expect(store.getState().messagePages.alice.status).toBe('ready');
+});
+
+it('dates a nonfatal connection error once and keeps the selected conversation', async () => {
+  const store = createBridgeTransportStore();
+  store.bindAccount(ACCOUNT_ID);
+  store.setConnection('connected');
+  store.applySnapshot(snapshot([conversation('sample', 'Example', AS_OF, null, 3)]));
+  renderInbox(store, apiFor({ sample: page('sample', [message('one', 'Kept message', AS_OF)]) }), false);
+  await screen.findByText('Kept message');
+  const issue = { code: 'internal_error', fatal: false, retryable: true, detail: 'Private', related_message_id: null } as const;
+  act(() => store.setProtocolError(issue));
+  const when = store.getState().protocolError!.since;
+  expect(when).toEqual(expect.any(Number));
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); store.setProtocolError(issue); });
+  expect(store.getState().protocolError!.since).toBe(when);
+  expect(screen.getByText('Kept message')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Conversations couldn’t update. Show details' }));
+  const dialog = screen.getByRole('dialog');
+  expect(dialog.textContent).toMatch(/internal_error · \d+:\d+/);
+  expect(dialog.textContent).not.toContain('Private');
+  expect(within(dialog).getByRole('button', { name: 'Copy details' })).toBeTruthy();
 });

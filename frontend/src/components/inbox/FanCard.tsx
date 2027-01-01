@@ -45,7 +45,7 @@ const press = {
 const Target = styled(ButtonBase)({ width: '100%', fontFamily: 'inherit', textAlign: 'start', ...press });
 
 const QuietButton = styled(Button)({
-  minHeight: 44, borderRadius: fanCard.rowRadius, fontSize: '0.8125rem', lineHeight: 18 / 13, fontWeight: 600,
+  borderRadius: fanCard.rowRadius, fontSize: '0.8125rem', lineHeight: 18 / 13, fontWeight: 600,
 });
 
 /** In the top row, the focus ring stays inside the button, clear of the title and the edge of the tile, and has the ink of the tile. */
@@ -60,11 +60,17 @@ export function HideFanCard({ onClick, ref }: { onClick: () => void; ref: Ref<HT
 }
 
 /** The close button is above the title or the opened subject at the place `tile`, so it stays where it is, with the focus, whatever the card shows. */
-export function FanCard({ children, close, title = true, tile }: { children: ReactNode; close?: ReactNode; title?: boolean; tile?: number }) {
+export function FanCard({ children, close, sign, title = true, tile }: { children: ReactNode; sign?: ReactNode; close?: ReactNode; title?: boolean; tile?: number }) {
   // The column beside the chat draws the edge. In the message pane, the card has none of its own.
   return <Paper component="section" aria-label="What you’ve talked about" square sx={{
-    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative', containerType: 'size' }}>
-    {title && <PaneHeader sx={{ flex: 'none', pr: 5.5 }}><Typography component="h2" variant="subtitle1">What you’ve talked about</Typography></PaneHeader>}
+    flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative', containerType: 'size',
+    '& .MuiButton-root': { minHeight: 44 } }}>
+    {title && <PaneHeader sx={{ flex: 'none', pr: close ? 6.5 : 1, pl: 1.25 }}>
+      <Typography component="h2" variant="subtitle1" sx={{ '@container (max-width: 20rem)': { fontSize: '0.8125rem' } }}>
+        What you’ve talked about
+      </Typography>
+      {sign}
+    </PaneHeader>}
     {close && <Box sx={[{ position: 'absolute', zIndex: 2, right: 8, top: 10, color: 'text.secondary' },
       // The disc keeps the button readable where the tile has scrolled away from below it.
       !title && tile !== undefined && (theme => {
@@ -76,7 +82,7 @@ export function FanCard({ children, close, title = true, tile }: { children: Rea
 }
 
 /** One tile in place of the list. */
-export function FanNote({ title = 'We can’t show what you’ve talked about', children, quiet }: { title?: string; children: ReactNode; quiet?: boolean }) {
+export function FanNote({ title, children, quiet }: { title: string; children?: ReactNode; quiet?: boolean }) {
   return <Stack sx={theme => ({ borderRadius: `${fanCard.tileRadius}px`, p: 2.25, gap: 0.5,
     ...colors(quiet ? 'earlier' : 'row')(theme), color: 'text.primary' })}>
     <Typography sx={{ fontSize: '1.25rem', lineHeight: 1.3, fontWeight: 700, letterSpacing: '-0.015em', textWrap: 'balance' }}>{title}</Typography>
@@ -182,13 +188,18 @@ const openedTallest = `calc(84px + 3 * ${1.75 * leadTitle.lineHeight}rem + 1.125
 const highCard = `@container (min-height: calc(${openedTallest} + 12rem))`;
 
 /** The subject that takes the place of the list. It stays above its messages, and in a low card it scrolls away with them. */
-export function OpenedSubject({ row, index, atLeast, back, onBack }: { row: FanSubject; index: number; atLeast: boolean; back: Ref<HTMLButtonElement>; onBack: () => void }) {
+export function OpenedSubject({ row, index, atLeast, back, onBack, sign }: { sign?: ReactNode; row: FanSubject; index: number; atLeast: boolean; back: Ref<HTMLButtonElement>; onBack: () => void }) {
   return <Box data-visual="opened-subject" sx={{ bgcolor: 'background.paper', pt: 1.25, [highCard]: { position: 'sticky', top: 0, zIndex: 1 } }}>
     <Stack sx={[colors(fillAt(index)), { borderRadius: `${fanCard.tileRadius}px`, p: '0 18px 18px', gap: 1 }]}>
-      <QuietButton ref={back} color="inherit" startIcon={<ArrowBackRounded />} onClick={onBack}
-        sx={{ alignSelf: 'flex-start', ml: -1.75, pl: 1, pr: 1.5, ...innerRing, '& .MuiButton-startIcon': { ml: 0, mr: 0.75 } }}>All subjects</QuietButton>
+      <Stack direction="row">
+        <QuietButton ref={back} color="inherit" startIcon={<ArrowBackRounded />} onClick={onBack}
+          sx={{ alignSelf: 'flex-start', ml: -1.75, pl: 1, pr: 1.5, ...innerRing, '& .MuiButton-startIcon': { ml: 0, mr: 0.75 } }}>All subjects</QuietButton>
+      </Stack>
       <Stack sx={{ gap: 0.5 }}>
-        <Box component="h2" sx={leadTitle}>{subjectTitle(row.label)}</Box>
+        <Stack direction="row" sx={{ alignItems: 'center', gap: 0.75, '& [data-phase]': { bgcolor: 'background.paper', borderRadius: '50%' } }}>
+          <Box component="h2" sx={leadTitle}>{subjectTitle(row.label)}</Box>
+          {sign}
+        </Stack>
         <RaisedInWords times={row.occurrences} atLeast={atLeast} />
       </Stack>
     </Stack>

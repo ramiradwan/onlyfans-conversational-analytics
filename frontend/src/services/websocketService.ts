@@ -17,6 +17,7 @@ import {
   bridgeTransportStore,
   type BridgeTransportStore,
 } from '../store/transportStore';
+import { nextConnection } from '../utils/connectionGrace';
 
 
 const OPEN = 1;
@@ -503,6 +504,7 @@ export class BridgeWebSocketService {
     const exponential = this.reconnectBaseMs * 2 ** this.reconnectAttempt;
     const delay = Math.min(this.reconnectMaxMs, Math.round(exponential * (0.5 + this.random())));
     this.reconnectAttempt += 1;
+    nextConnection.setState(Date.now() + delay, true);
     this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.manuallyStopped) this.openSocket();
@@ -513,6 +515,7 @@ export class BridgeWebSocketService {
     if (this.reconnectTimer !== null) {
       this.scheduler.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+      nextConnection.setState(null, true);
     }
   }
 

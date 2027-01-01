@@ -2,7 +2,7 @@ import { createStore } from 'zustand';
 
 import type { BridgeTransportState } from './transportStore';
 import { parseEnrollmentView, textAnalysisCanonicalJson, type ClientIntentCursor, type EnrollmentCommand, type EnrollmentView } from '../analytics/textAnalysisContract';
-import { followAnalysis } from '../services/localAnalysis';
+import { analysisFailure, followAnalysis } from '../services/localAnalysis';
 import { textAnalysisApi } from '../services/textAnalysisApi';
 import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLifetime, type TextAnalysisObservation } from '../services/textAnalysisClient';
 
@@ -20,6 +20,7 @@ export function textAnalysisScopeReady(context: TextAnalysisContext, role: TextA
 }
 export interface TextAnalysisExecutionState {
   binding: string;
+  readFailure: ReturnType<typeof analysisFailure> | null;
   status: 'unavailable' | 'loading' | 'ready' | 'error';
   view: EnrollmentView | null;
   busy: boolean;
@@ -29,7 +30,7 @@ export interface TextAnalysisExecutionState {
   recoveryOverflow: boolean;
   recoveryConflict: boolean;
 }
-const initial: TextAnalysisExecutionState = { binding: '', status: 'unavailable', view: null, busy: false,
+const initial: TextAnalysisExecutionState = { binding: '', readFailure: null, status: 'unavailable', view: null, busy: false,
   message: 'Connect with an authorized creator session to manage processing.', observations: [], nextAfter: null, recoveryOverflow: false, recoveryConflict: false };
 export function createTextAnalysisExecutionStore(client: TextAnalysisClient = createTextAnalysisClient(textAnalysisApi)) {
   const store = createStore<TextAnalysisExecutionState>(() => ({ ...initial }));
@@ -62,7 +63,7 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
   async function refresh(after?: ClientIntentCursor, passive = false) {
     if (!enabled || store.getState().busy) return;
     const lifetime = begin();
-    if (!passive) store.setState({ busy: true, status: 'loading', view: null, message: null });
+    if (!passive) store.setState({ busy: true, readFailure: null, status: 'loading', view: null, message: null });
     const results = await Promise.allSettled([client.api.current(lifetime.signal), client.restore(after, lifetime,
       passive ? store.getState().observations.find(item => item.state !== 'resolved') : undefined, passive)]);
     if (!lifetime.active()) return;
@@ -77,12 +78,11 @@ export function createTextAnalysisExecutionStore(client: TextAnalysisClient = cr
     }
     if (recovered.status === 'rejected') failures.push(recovered.reason);
     else for (const item of recovered.value.items) if (item.state === 'unknown') failures.push(item.error);
-    store.setState({ view, status: view ? 'ready' : 'error', busy: false,
+    const next = watcher?.settled(...failures);
+    store.setState({ view, readFailure: view ? null : analysisFailure('analysisSettings', next), status: view ? 'ready' : 'error', busy: false,
       observations: recovered.status === 'fulfilled' ? mergeObservations(recovered.value.items.filter((item) => item.locator.kind === 'enrollment_command')) : store.getState().observations,
       nextAfter: recovered.status === 'fulfilled' ? recovered.value.next_after : store.getState().nextAfter,
-      message: !view ? 'Analysis settings aren’t available right now.'
-        : recovered.status === 'rejected' ? 'Waiting for earlier changes.' : null });
-    watcher?.settled(...failures);
+      message: view && recovered.status === 'rejected' ? 'Waiting for earlier changes.' : null });
     void watcher?.drain();
   }
   function mergeObservations(items: TextAnalysisObservation[]) {

@@ -16,9 +16,9 @@ export { DYNAMIC_VIEWS } from './dynamic-matrix.mjs';
 import { OBSERVER_REGIONS as REQUIRED_REGIONS, collectObserverDiagnostics } from './observer-diagnostics.mjs';
 export { OBSERVER_REGIONS as REQUIRED_REGIONS } from './observer-diagnostics.mjs';
 export const REQUIRED_STATES = {
-  home: ['loading', 'snapshot:fresh', 'snapshot:syncing', 'snapshot:populated', 'read-model:resyncing', 'read-model:realtime', 'agent:config-mismatch', 'counts:null', 'coverage:blocked'],
+  home: ['loading', 'snapshot:fresh', 'snapshot:syncing', 'snapshot:populated', 'read-model:resyncing', 'read-model:realtime', 'agent:config-mismatch', 'counts:null', 'coverage:blocked', 'preparation:counted:failed', 'preparation:uncounted:failed'],
   analytics: ['loading', 'loading:model', 'loading:counting', 'counting:model', 'model:disk-full', 'model:error', 'tone:Table', 'tone:Chart', 'dates:invalid'],
-  inbox: ['loading', 'message:pending', 'message:error', 'message:empty:success', 'message:populated:error', 'message:populated:prepend', 'message:populated:long'],
+  inbox: ['loading', 'message:pending', 'message:error', 'message:repeated', 'preparation:counted:failed', 'preparation:uncounted:failed', 'message:empty:success', 'message:populated:error', 'message:populated:prepend', 'message:populated:long'],
   settings: ['loading', 'control:pending', 'control:9999', 'control:10000', 'control:authoritative', 'disconnect:cancel', 'archive:invalid', 'archive:finite', 'archive:indefinite', 'delete:error', 'redemption:success:readiness', 'redemption:network:readiness', 'export:success:response', 'pairing:expired', 'pairing:confirmed:result'],
   graph: ['loading', 'pending:current', 'current:pending', 'current:unavailable', 'current:degraded'],
   passkey: ['loading', 'Sign in with passkey:NotAllowedError:pending', 'Set up a passkey:NotAllowedError:pending'],
@@ -26,7 +26,7 @@ export const REQUIRED_STATES = {
   options: ['unknown:phase', 'unknown:pairing', 'unknown:commercial'],
   'production-boot': ['delayed-renderer-and-fonts', 'request-error:Sign in with passkey', 'request-error:Create passkey', 'session-status-unavailable'],
 };
-const TRANSITION_COUNTS = { home: { 390: 75, 1440: 73 }, analytics: 21, inbox: { 390: 56, 820: 56, 1440: 55 }, settings: 270, passkey: 17, graph: 9, setup: 86, options: 16, 'production-boot': 4 };
+const TRANSITION_COUNTS = { home: { 390: 79, 1440: 77 }, analytics: 21, inbox: { 390: 61, 820: 61, 1440: 60 }, settings: 270, passkey: 17, graph: 9, setup: 86, options: 16, 'production-boot': 4 };
 export function validateInventory(reports, expected = DYNAMIC_VIEWS) {
   for (const report of reports) {
     assert(DYNAMIC_VIEWS.includes(report.view), `Unknown captured view: ${report.view}`);
@@ -106,15 +106,34 @@ async function driveWorkspace(page, view, base, step, mode) {
   for (const key of await page.evaluate(() => window.__workspaceFixture.pending())) {
     await step(`response:${key}`, () => push('release', key, 'populated'));
   }
+  if (view !== 'settings') {
+    const { projection } = await push('sample');
+    for (const [inbox, patch] of [['counted', {}], ['uncounted', { conversations: [],
+      projection: { ...projection, status: 'pending', projected_revision: 0, projected_at: null } }]]) {
+      await push('snapshot', 'fresh'); await stable(page);
+      await push('snapshot', 'populated', patch);
+      await step(`preparation:${inbox}:failed`, () => push('preparation', false));
+      await step(`preparation:${inbox}:repeated`, () => push('preparation', true));
+    }
+    await push('snapshot', 'fresh'); await stable(page);
+    await push('snapshot', 'populated');
+  }
   for (const connection of ['reconnecting', 'disconnected', 'connected', 'error', 'connected']) {
     await step(`bridge:${connection}`, () => push('connection', connection));
     await step(`grace:${connection}:2999`, () => page.clock.fastForward(2999));
     await step(`grace:${connection}:3000`, () => page.clock.runFor(1));
   }
   if (view === 'inbox') {
-    const conversation = page.getByRole('button', { name: /^Conversation with/ }).first();
+    // The first conversation is already loaded.
+    const conversation = page.getByRole('button', { name: /^Conversation with/ }).nth(1);
     await step('message:pending', () => conversation.click());
-    await step('message:error', () => push('reject', 'message.getPage', 'Error'));
+    await step('message:error', async () => {
+      await push('reject', 'message.getPage', 'Error');
+    await page.clock.fastForward(3100);
+    await page.getByRole('button', { name: /Messages couldn’t load/ }).waitFor();
+      await page.waitForFunction(() => window.__workspaceFixture.pending().includes('message.getPage'));
+    });
+    await step('message:repeated', () => push('release', 'message.getPage', 'populated'));
   }
   if (view === 'settings') {
     const keys = ['pairing.pins', 'history.get', 'onboarding.readiness', 'vault.get'];

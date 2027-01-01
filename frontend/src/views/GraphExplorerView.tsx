@@ -4,9 +4,9 @@ import { useSyncExternalStore } from 'react';
 import type { AnalyticsReadState, AnalyticsWindowSource } from '../analytics';
 import { AnalyticsStateFrame } from '../components/analytics';
 import { GraphSummaryPanel, type GraphQueryGate } from '../components/graph';
+import { ReadSign } from '../components/ui/Missing';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
 import { bridgeTransportStore } from '../store/transportStore';
-import { humanizeProjectionReason } from '../utils/dataReadiness';
 
 export default function GraphExplorerView() {
   const state = useSyncExternalStore(
@@ -26,8 +26,7 @@ export default function GraphExplorerView() {
         <ReservedNotice id="graph-notice" label="Graph" notice={projectionCurrent ? {
           severity: 'info', title: 'Not available yet', body: 'Exploring how your fans and conversations connect isn’t available in this version.',
         } : {
-          severity: state.projection.status === 'unavailable' ? 'error' : 'info', title: 'Not ready yet',
-          body: humanizeProjectionReason(state.projection.reason, ''),
+          severity: state.projection.status === 'unavailable' ? 'error' : 'info', title: 'Not ready yet', body: '',
         }} />
       </Stack>
     </Box>
@@ -55,9 +54,10 @@ export function GraphExplorerPresentation({
   return (
     <Box sx={{ maxWidth: 960, mx: 'auto', width: '100%' }}>
       <Stack spacing={3}>
-        <Box>
+        <Stack direction="row" sx={{ alignItems: 'center' }}>
           <Typography component="h1" variant="h4">Graph explorer</Typography>
-        </Box>
+          <ReadSign failure={state.status === 'error' && state.failure ? { missing: 'analytics', ...state.failure } : null} retained={Boolean(state.data)} />
+        </Stack>
         <AnalyticsStateFrame state={state}>
           {state.data && (
             <GraphSummaryPanel

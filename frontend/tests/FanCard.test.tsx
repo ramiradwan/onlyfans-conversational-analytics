@@ -14,6 +14,7 @@ import { analyticsStoreActions } from '../src/store/analyticsStore';
 import { bridgeTransportStore } from '../src/store/transportStore';
 import { findingsBaselineFixture, findingsSource } from '../src/story-only/findingsFixtures';
 import { theme } from '../src/theme';
+import { PageHeader, pageStatus } from './pageHeader';
 import { pass } from './renewal';
 
 const ACCOUNT = 'creator-account';
@@ -82,7 +83,7 @@ const publish = (report: Served) => reads.mockImplementation(typeof report === '
 
 function Card({ id, fan = FAN, readiness = 'available' }: { id: string; fan?: string; readiness?: 'pending' | 'unavailable' | 'available' }) {
   const [opened, setOpened] = useState<string | null>(null);
-  return <ThemeProvider theme={theme}><ConversationSubjectsPane account={ACCOUNT} conversationId="alice" fan={fan} readiness={readiness}
+  return <ThemeProvider theme={theme}><PageHeader /><ConversationSubjectsPane account={ACCOUNT} conversationId="alice" fan={fan} readiness={readiness}
     baseline={readiness === 'available' ? { ...publication, publication_id: id } : null} close={null} opened={opened} onOpen={setOpened} onShowInChat={showInChat} /></ThemeProvider>;
 }
 
@@ -95,7 +96,7 @@ const rows = () => [...card().querySelectorAll<HTMLElement>('[data-subject]')];
 const row = (label: RegExp) => rows().find(item => label.test(item.textContent!))!;
 const order = () => rows().map(item => SIX.find(({ label }) => item.textContent!.toLowerCase().includes(label))?.subject_id);
 const messages = () => [...card().querySelectorAll<HTMLElement>('[data-mention]')];
-const shapes = () => card().querySelectorAll('.MuiSkeleton-root');
+const shapes = () => card().querySelectorAll('[data-placeholder="bar"], [data-placeholder="message"]:not([data-placeholder="bar"] ~ *)');
 const openSubject = async (label: RegExp) => { fireEvent.click(within(row(label)).getByRole('button')); await pass(0); };
 const press = async (name: string | RegExp) => { fireEvent.click(screen.getByRole('button', { name })); await pass(0); };
 /** The answer for a removed message. Without the limit, a card that asks for it forever never lets the test end. */
@@ -271,18 +272,38 @@ describe('the list', () => {
     await update(() => new Response(null, { status: 500 }));
     await pass(20_000);
     expect(reads.mock.calls.length).toBeGreaterThan(2);
-    expect(card().textContent).toBe(shown);
+    expect(card().textContent?.replace('Subjects couldn’t update.', '')).toBe(shown);
+    expect(screen.getByRole('button', { name: /Subjects couldn’t update/ })).toBeTruthy();
     publish(answer(SIX));
     await pass(30_000);
     expect(order()).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(pageStatus().label).toBe('');
+  });
+
+  it('keeps the list when a later answer can’t be read, and asks again in the card', async () => {
+    const update = show(answer(SIX.slice(1)));
+    await update();
+    const shown = card().textContent;
+    await update(() => new Response('{'));
+    expect(card().textContent).toBe(shown);
+    expect(pageStatus().label).toBe('');
+    await pass(60_000);
+    expect(reads.mock.calls.length).toBeGreaterThan(2);
+    await openSubject(/Red dress/);
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    await press('All subjects');
+    publish(answer(SIX));
+    await pass(30_000);
+    expect(order()).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(screen.queryByText('Couldn’t refresh subjects.')).toBeNull();
   });
 
   it('says that it keeps trying when there is no list to keep', async () => {
     await show(() => new Response(null, { status: 500 }))();
-    await pass(11_000);
-    expect(card().textContent).not.toContain('can’t');
+    await pass(2000);
+    expect(screen.queryByRole('button', { name: /couldn’t load/ })).toBeNull();
     await pass(1000);
-    expect(card().textContent).toBe('What you’ve talked aboutWe can’t show what you’ve talked aboutThe app keeps trying.');
+    expect(screen.getByRole('button', { name: 'Subjects couldn’t load. Show details' })).toBeTruthy();
     publish(answer(SIX));
     await pass(30_000);
     expect(order()).toHaveLength(6);
@@ -298,7 +319,7 @@ describe('the list', () => {
       await update();
       await pass(600_000);
       expect(reads).toHaveBeenCalledOnce();
-      expect(card().textContent).toBe('What you’ve talked aboutWe can’t show what you’ve talked about');
+      expect(card().textContent).toBe('What you’ve talked aboutSubjects aren’t available for this account.');
       await update(answer(SIX));
       expect(order()).toHaveLength(6);
       await update(() => new Response(null, { status: 404 }));
@@ -310,6 +331,103 @@ describe('the list', () => {
       expect(order()).toHaveLength(6);
       expect(reads).toHaveBeenCalledTimes(4);
     } finally { bridgeTransportStore.reset(); }
+  });
+
+  it.each([
+    ['a request that is refused', () => new Response(null, { status: 422 }), ''],
+    ['an answer that can’t be read', () => new Response('{'), true],
+  ])('follows the recovery for %s', async (_case, failed, offered) => {
+    await show(failed)();
+    await pass(3100);
+    if (!offered) {
+      expect(card().textContent).toBe('What you’ve talked aboutSubjects couldn’t load.');
+      expect(reads).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(screen.getByRole('button', { name: /Subjects couldn’t load/ })).toBeTruthy();
+    publish(answer(SIX));
+    await pass(4000);
+    expect(order()).toHaveLength(6);
+  });
+
+  it('ends when the words of a message are refused', async () => {
+    words.mockImplementation(() => new Response(null, { status: 403 }));
+    await show(answer(SIX))();
+    await pass(600_000);
+    expect(reads).toHaveBeenCalledOnce();
+    expect(words).toHaveBeenCalledOnce();
+    expect(card().textContent).toBe('What you’ve talked aboutSubjects aren’t available for this account.');
+  });
+
+  it('says that more subjects can’t be read, and shows them once they come', async () => {
+    await show(paged(SIX))();
+    publish(() => new Response(null, { status: 503 }));
+    await press('Show more');
+    await pass(2000);
+    expect(screen.getByRole('button', { name: 'Loading…' })).toBeTruthy();
+    await pass(1000);
+    expect(screen.getByRole('button', { name: 'More subjects couldn’t load. Show details' })).toBeTruthy();
+    expect(within(card()).queryByRole('button', { name: /Loading|Show more|Try again/ })).toBeNull();
+    expect(pageStatus().label).toBe('');
+    expect(order()).toEqual([1, 2]);
+    publish(paged(SIX));
+    await pass(30_000);
+    expect(order()).toEqual([1, 2, 3, 4]);
+    expect(screen.queryByText(/couldn’t load/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Show more' })).toBeTruthy();
+  });
+
+  it('asks for more subjects again automatically after an answer that can’t be read', async () => {
+    await show(paged(SIX))();
+    publish(() => new Response('{'));
+    await press('Show more');
+    await pass(3100);
+    expect(screen.getByRole('button', { name: 'More subjects couldn’t load. Show details' })).toBeTruthy();
+    const { length } = reads.mock.calls;
+    await pass(60_000);
+    expect(reads.mock.calls.length).toBeGreaterThan(length);
+    publish(paged(SIX));
+    await pass(30_000);
+    expect(order()).toEqual([1, 2, 3, 4]);
+  });
+
+  it.each([409, 422])('starts at the first page again when the place in the list is refused (%i)', async status => {
+    await show(paged(SIX))();
+    const pages = paged(SIX);
+    reads.mockImplementationOnce(() => new Response(null, { status })).mockImplementation(pages);
+    await press('Show more');
+    await pass(2000);
+    expect(order()).toEqual([1, 2, 3, 4]);
+    expect(reads.mock.calls.map(([params]) => params.get('row_cursor'))).toEqual([null, '2', null, '2']);
+  });
+
+  it('names the failed update when the first subject message stays visible', async () => {
+    await show(answer(SIX))();
+    words.mockImplementation(() => new Response(null, { status: 500 }));
+    await openSubject(/Full set/);
+    await pass(12_000);
+    expect(messages()).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Messages couldn’t update. Show details' })).toBeTruthy();
+  });
+
+  it('says what follows when the messages of an opened subject can’t be read', async () => {
+    await show(answer(SIX))();
+    words.mockImplementation(() => new Response(null, { status: 500 }));
+    await openSubject(/Red dress/);
+    await pass(11_000);
+    expect(shapes().length).toBeGreaterThan(0);
+    await pass(1000);
+    expect(screen.getByRole('button', { name: 'Messages couldn’t load. Show details' })).toBeTruthy();
+    words.mockImplementation(() => new Response('{'));
+    await pass(30_000);
+    expect(screen.getByRole('button', { name: 'Messages couldn’t load. Show details' })).toBeTruthy();
+    const { length } = words.mock.calls;
+    await pass(60_000);
+    expect(words.mock.calls.length).toBeGreaterThan(length);
+    words.mockImplementation(evidence);
+    await pass(30_000);
+    expect(messages()).toHaveLength(2);
+    expect(screen.queryByText(/couldn’t load/)).toBeNull();
   });
 
   it('keeps the first tile as it is after midnight until the next report', async () => {
@@ -331,6 +449,24 @@ describe('the list', () => {
 
   const none = { availability: 'unavailable', unavailable_reason: 'assessment_incomplete', normalization_sha256: null,
     effective_window: { scope: 'effective', start: null, end: null } } as const;
+
+  it('never counts all messages as checked for an incomplete assessment', async () => {
+    const update = show(answer([], { ...none, reading: { ...ALL, complete: false, unread: 2, messages: 48 } }));
+    await update();
+    expect(drawn(card())).toContain('46 of 48 messages checked');
+    for (const messages of [null, 48]) {
+      await update(answer([], { ...none, reading: { ...ALL, messages } }));
+      expect(drawn(card())).toContain('Some of this fan’s messages haven’t been checked.');
+      expect(drawn(card())).not.toContain('messages checked');
+      expect(screen.queryByRole('progressbar')).toBeNull();
+    }
+  });
+
+  it('uses the waiting title for subjects that have not been prepared', async () => {
+    const update = show(answer([], { ...none, unavailable_reason: 'not_prepared' }));
+    await update();
+    expect(card().textContent).toBe('What you’ve talked aboutSubjects aren’t ready yet.');
+  });
 
   it('says that nothing was raised only after all messages of the fan have been checked', async () => {
     const update = show(answer([], { ...none, reading: { ...ALL, complete: false, unread: 44, messages: 48 } }));
@@ -359,10 +495,23 @@ describe('opening', () => {
     reads.mockReturnValue(new Promise(() => {}));
     await show()();
     expect(shapes()).toHaveLength(4);
-    expect(getComputedStyle(shapes()[0].parentElement!).animation).toMatch(/300ms both$/);
     expect(card().textContent).toBe('What you’ve talked about');
     await pass(2000);
     expect(card().textContent).toContain('Finding subjects…');
+  });
+
+  it('distinguishes a terminal connection failure from subjects that can still arrive', async () => {
+    const view = render(<Card id="0" readiness="unavailable" />);
+    try {
+      act(() => bridgeTransportStore.setProtocolError({
+        code: 'validation_failed', fatal: true, retryable: false, detail: '', related_message_id: null,
+      }));
+      expect(card().textContent).toBe('What you’ve talked aboutSubjects couldn’t load.');
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      bridgeTransportStore.reset();
+    }
   });
 
   it('waits while it is unknown whether the account has results, and says when it has none yet', async () => {
@@ -374,7 +523,7 @@ describe('opening', () => {
     view.rerender(<Card id="0" readiness="unavailable" />);
     await pass(5000);
     expect(shapes()).toHaveLength(0);
-    expect(card().textContent).toBe('What you’ve talked aboutNothing to show yetWhat this fan raises shows up here once the app has checked their messages.');
+    expect(card().textContent).toBe('What you’ve talked aboutSubjects aren’t ready yet.');
     expect(reads).not.toHaveBeenCalled();
     view.rerender(<Card id="0" />);
     await pass(0);
@@ -764,7 +913,7 @@ describe('an open subject', () => {
     await openSubject(/Full set/);
     const heading = screen.getByRole('heading', { level: 2 });
     expect(heading.textContent).toBe('Full set');
-    expect(heading.nextElementSibling!.textContent).toBe('Raised 5 times');
+    expect(heading.parentElement!.nextElementSibling!.textContent).toBe('Raised 5 times');
   });
 
   it('shows its messages together, also when the list already has the words of one', async () => {

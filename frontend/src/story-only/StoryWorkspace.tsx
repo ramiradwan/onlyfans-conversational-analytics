@@ -84,13 +84,13 @@ export const dashboardContinuationOptions: readonly { key: DashboardContinuation
 const ACCOUNT = 'story-only-account';
 const AS_OF = '2026-06-30T12:00:00.000Z';
 
-function metric(value: number | null, partial: boolean): AnalyticsMetric {
+function metric(value: number | null, partial: boolean, sample = value): AnalyticsMetric {
   return {
     value,
     basis: partial ? 'synced_subset' : 'complete',
     observed_range: { start: '2026-01-04T09:00:00.000Z', end: AS_OF },
     complete_range: partial ? null : { start: '2026-01-04T09:00:00.000Z', end: AS_OF },
-    sample_size: value ?? 0,
+    sample_size: sample ?? 0,
     as_of: AS_OF,
     projection_revision: 42,
   };
@@ -145,8 +145,8 @@ function snapshot(journey: Exclude<StoryJourneyName, 'loading'>): StateSnapshotP
     analytics: {
       total_conversations: metric(counts[0], partial || fresh),
       total_messages: metric(counts[1], partial || fresh),
-      inbound_messages: metric(counts[2], partial || fresh),
-      outbound_messages: metric(counts[3], partial || fresh),
+      inbound_messages: metric(counts[2], partial || fresh, counts[1]),
+      outbound_messages: metric(counts[3], partial || fresh, counts[1]),
     },
     coverage: {
       status: fresh ? 'unknown' : partial ? 'partial' : 'complete',
@@ -366,13 +366,13 @@ function continuationDesktop(state: DashboardContinuationState): DesktopSnapshot
   }
 }
 
-function publishSystem(history?: string) {
+function publishSystem(history?: string, preparing = true) {
   bridgeTransportStore.setSystem({
     creator_account_id: ACCOUNT,
-    processing_mode: 'realtime',
-    readiness: 'ready',
+    processing_mode: preparing ? 'realtime' : 'resyncing',
+    readiness: preparing ? 'ready' : 'unavailable',
     updated_at: AS_OF,
-    detail: null,
+    detail: preparing ? null : 'projection_failed',
     ...(history && { storage: { history, vault: bridgeTransportStore.getState().storage?.vault ?? null } }),
   });
 }
@@ -771,6 +771,8 @@ function createDriver(journey: StoryJourneyName, continuation?: DashboardContinu
     },
     agent: bridgeTransportStore.setAgent,
     historyCommit: (revision: number) => publishSystem(String(revision)),
+    /** What the program publishes while it can and can’t prepare the inbox. */
+    preparation: (works: boolean) => publishSystem(undefined, works),
     projection(status: 'current' | 'pending' | 'unavailable' | 'degraded', reason: string | null = null) {
       bridgeTransportStore.applySnapshot({ ...snapshot('populated'), projection: { ...snapshot('populated').projection, status, reason } });
     },
@@ -862,7 +864,6 @@ export function StoryWorkspace({
                 state={analysis}
                 dateRange={lastMonth}
                 onDateRangeChange={() => undefined}
-                onRetry={() => undefined}
                 diskFull={analysis === storyDiskFullState}
               />
             )}

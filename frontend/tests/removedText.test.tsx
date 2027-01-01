@@ -221,16 +221,16 @@ it('shows nothing from before a removal when the messages cannot be read', async
   failing = true;
   slow = 1000;
   await act(async () => program.push({ findings: 'starting', ...remove() }));
-  for (let waited = 0; waited < 5000; waited += 250) {
+  for (let waited = 0; waited < 13_000; waited += 250) {
     expect(readable(/ says /)).toBe(0);
     await advance(250);
   }
-  expect(readable(/^Messages couldn’t load.$/)).toBe(1);
+  expect(screen.getByRole('button', { name: 'Messages couldn’t load. Show details' })).toBeTruthy();
   // The line in place of the messages is the only one that says so.
   expect(readable(/history is unavailable/)).toBe(0);
   failing = false;
-  fireEvent.click(row('Try again'));
-  await advance(1100);
+  // The read after the longest pause comes by itself.
+  await advance(31_100);
   expect([readable(/Alex says one/), readable(/Alex says two/)]).toEqual([0, 1]);
 });
 

@@ -87,9 +87,7 @@ export const questionCatalog = z.object({ questions: z.array(z.object({
 }).strict()).max(questionId.options.length) }).strict().refine((value) =>
   new Set(value.questions.map((q) => q.question)).size === value.questions.length);
 export type QuestionCatalog = z.infer<typeof questionCatalog>;
-export class QuestionContractError extends Error {
-  constructor() { super('We couldn’t open the results. Run the question again.'); }
-}
+export class QuestionContractError extends Error {}
 export function evidenceKey(value: QuestionEvidence): string {
   return JSON.stringify(evidenceReference.parse(value));
 }

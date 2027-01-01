@@ -8,17 +8,22 @@ import { CommercialActivationControls } from '../components/CommercialActivation
 import { CompanionPairingControls } from '../components/CompanionPairingControls';
 import { CreatorVaultControls } from '../components/CreatorVaultControls';
 import { NlpDependencyControls } from '../components/NlpDependencyControls';
+import { Missing, ReadSign, RestartExplained } from '../components/ui/Missing';
+import { ReadShape } from '../components/ui/ReadShape';
 import { ReservedSection } from '../components/ui/ReservedRegion';
 import { SETTINGS_SECTION_INDENT } from '../components/ui/SettingsSection';
+import { quiet, usePageStatus } from '../hooks/usePageStatus';
+import { useStartupMessage } from '../hooks/useStartupMessage';
 import type { CompanionPairingApi } from '../services/companionPairingApi';
 import type { CreatorVaultApi } from '../services/creatorVaultApi';
 import type { HistorySettingsApi } from '../services/historySettingsApi';
 import type { NlpDependenciesApi } from '../services/nlpDependenciesApi';
+import { asFailure } from '../services/startupCopy';
 import type { TextAnalysisClient } from '../services/textAnalysisClient';
 import type { TextAnalysisReissueApi } from '../services/textAnalysisReissueApi';
 import { bridgeTransportStore } from '../store/transportStore';
 import { componentTokens, effectTokens, ringRoom } from '../theme';
-import { browserSummary, extensionConnection } from '../utils/statusCopy';
+import { browserSummary, extensionConnection, preparationRecovery } from '../utils/statusCopy';
 
 const SettingsSurface = styled(Paper)(({ theme }) => ({
   backgroundColor: theme.vars.palette.background.paper,
@@ -193,6 +198,12 @@ export default function SettingsWithVaultView({
     ? transport.agent : null;
   const extensionSummary = transport.connection === 'connected' ? browserSummary(extensionConnection(agent), agent?.browser ?? null) : null;
 
+  const preparation = preparationRecovery(transport.system);
+  const inbox = asFailure(useStartupMessage('inbox')) ?? (preparation === 'restart' ? {
+    missing: 'inbox' as const, recovery: preparation, answer: 'projection_damaged',
+    since: transport.system && Date.parse(transport.system.updated_at) || undefined,
+  } : null);
+  usePageStatus(inbox ? quiet : null);
   const sectionHint = (id: SettingsSectionId): string | null => {
     if (id === 'browser-extension') return attentionHint(extensionSummary);
     // Message history reports only the statuses that need the creator.
@@ -213,8 +224,15 @@ export default function SettingsWithVaultView({
         spacing={2.5}
         sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}
       >
-        <Typography component="h1" variant="h4">Settings</Typography>
+        <Box>
+          <Stack direction="row" sx={{ alignItems: 'center' }}>
+            <Typography component="h1" variant="h4">Settings</Typography>
+            <ReadSign failure={inbox} />
+          </Stack>
+          {inbox && <Missing failure={inbox}><ReadShape kind="text" width="60%" /></Missing>}
+        </Box>
 
+        <RestartExplained.Provider value={inbox?.recovery === 'restart'}>
         {/* A horizontal jump strip on narrow viewports (< md). It scrolls with the page, so nothing above the
             sections moves while they change. */}
         <Box
@@ -400,6 +418,7 @@ export default function SettingsWithVaultView({
             </Stack>
           </Stack>
         </Box>
+        </RestartExplained.Provider>
       </Stack>
     </Box>
   );

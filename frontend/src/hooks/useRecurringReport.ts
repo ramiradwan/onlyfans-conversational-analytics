@@ -8,7 +8,7 @@ import { expectedAccountRef } from '../analytics/questionContract';
 import { createRecurringMentionsClient, type PaidInsightsCapability, type RecurringMentionsClient, type RecurringReport } from '../analytics/recurringMentions';
 import { parseRecurringProgress, type ProgressRead } from '../analytics/recurringProgress';
 import { ReadingRate } from '../analytics/recurringReadingRate';
-import { analyticsDeadline, onResultsRemoved, resultVersion } from '../services/startupReadiness';
+import { analyticsDeadline, onResultsRemoved, ownRead, resultVersion } from '../services/startupReadiness';
 import { websocketService } from '../services/websocketService';
 import { analyticsStoreActions, awaitsPublication, useAnalyticsStore } from '../store/analyticsStore';
 import { textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
@@ -95,7 +95,7 @@ export function useFindingsScope() {
   return useMemo(() => publication ? findingsScope(publication, { startDate, endDate }) : null, [publication, startDate, endDate]);
 }
 
-type Observation = { key: string; read: ProgressRead; minutes: number | null; lostEstimate: boolean };
+type Observation = { lost?: boolean; key: string; read: ProgressRead; minutes: number | null; lostEstimate: boolean };
 // Preserve the measured rate when moving between Overview and the report in this session.
 let activeRate: { scope: string; rate: ReadingRate } | null = null;
 onResultsRemoved('findings', () => { activeRate = null; });
@@ -141,7 +141,11 @@ export function useRecurringReport(account: string, scope: string, profile: stri
           : { kind: sample.status };
       } catch { read = { kind: 'error' }; }
       if (controller.signal.aborted || newest !== arrival || version !== resultVersion('findings')) return;
-      if (read.kind === 'error' && latest.current?.key === key && latest.current.read.kind === 'current') return;
+      if (read.kind === 'error' && latest.current?.key === key && latest.current.read.kind === 'current') {
+        // Keep the sample identity. A failed progress check must not request the page again.
+        if (!latest.current.lost) setObserved(latest.current = { ...latest.current, lost: true });
+        return;
+      }
       const current = read.kind === 'current' ? read.value : null;
       latest.current = { key, read, ...rate.observe(current, Date.now()) };
       setObserved(latest.current);
@@ -196,7 +200,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
         if (await expectedAccountRef(account) !== source.account_ref || controller.signal.aborted) return;
         attempt.signal.throwIfAborted();
         const page = await client.report({ baseline: source, subjectId: null, normalization: null,
-          rowCursor: null, evidenceCursor: null, limit: 20 }, attempt.signal);
+          rowCursor: null, evidenceCursor: null, limit: 20 }, ownRead(attempt.signal));
         attempt.signal.throwIfAborted();
         if (version !== resultVersion('findings')) return;
         if (page.availability === 'available' && (!page.expires_at || Date.parse(page.expires_at) > Date.now())) setFirst({ key: pageKey, owner, baseline: source, page });
@@ -208,7 +212,7 @@ export function useRecurringReport(account: string, scope: string, profile: stri
   }, [account, client, owner, pageKey, source, version]);
   useEffect(() => {
     if (value?.read.kind === 'current') retryPage.current?.();
-  }, [value]);
+  }, [value?.read]);
   const visible = source && first && first.owner === owner && (includeEarlyRows || first.key === pageKey) ? first : null;
   const page = visible?.page ?? null;
   // A progress sample can arrive a frame before its rows. Keep the same
@@ -220,6 +224,6 @@ export function useRecurringReport(account: string, scope: string, profile: stri
     && coverage.eligible_messages === current.discovered && coverage.complete_messages === current.assessed
     && coverage.partial_messages === current.partly_read && coverage.pending_messages === 0);
   return { renewing, replacing: Boolean(visible && visible.key !== pageKey), startup, baseline: value?.read.kind === 'invalidated' ? null : visible?.baseline ?? baseline, current, page, visibleKey: visible?.key ?? null, complete,
-    kind: value?.read.kind, minutes: value?.minutes ?? null,
+    progressLost: value?.lost, kind: value?.read.kind, minutes: value?.minutes ?? null,
     lostEstimate: value?.lostEstimate ?? false, retry: () => websocketService.refreshReport() };
 }

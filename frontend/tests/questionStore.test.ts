@@ -3,9 +3,10 @@ import { webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { startWith } from './programFixture';
+import { QuestionContractError } from '../src/analytics/questionContract';
 import type { QuestionResult } from '../src/analytics/questionContract';
 import { acceptReadiness, connectionLost, startReadiness } from '../src/services/startupReadiness';
-import type { QuestionApi } from '../src/services/questionApi';
+import { createQuestionApi, QuestionApiError, type QuestionApi } from '../src/services/questionApi';
 import { createQuestionStore, type QuestionStore } from '../src/store/questionStore';
 import { answer, catalog, context, evidence, NOW, plan } from './questionFixture';
 
@@ -17,9 +18,98 @@ async function setup(overrides: Partial<QuestionApi> = {}) {
     evidence: vi.fn(async () => evidence()), clear: vi.fn(async () => undefined), ...overrides };
   controller = createQuestionStore(api);
   controller.actions.setContext(context());
-  await Promise.resolve();
+  // The list of questions has come.
+  await vi.advanceTimersByTimeAsync(0);
   return { api };
 }
+describe('The list of questions', () => {
+  const failure = () => new QuestionApiError('error', 'Synthetic failure');
+  const reads = (api: QuestionApi) => vi.mocked(api.catalog).mock.calls.length;
+  const lost = (at = context()) => ({ ...at, connection: 'disconnected' as typeof at.connection });
+  const list = () => [controller.getState().catalog, controller.getState().failure?.recovery ?? null];
+
+  it('is asked for again until it comes, and only then no more', async () => {
+    const { api } = await setup({ catalog: vi.fn<QuestionApi['catalog']>().mockRejectedValueOnce(failure()).mockRejectedValueOnce(failure()).mockResolvedValue(catalog) });
+    await vi.advanceTimersByTimeAsync(5999);
+    expect([reads(api), ...list()]).toEqual([2, null, 'repeats']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect([reads(api), ...list()]).toEqual([3, catalog, null]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reads(api)).toBe(3);
+  });
+
+  it('isn’t asked for without a connection, and is once it’s back', async () => {
+    const { api } = await setup({ catalog: vi.fn<QuestionApi['catalog']>().mockRejectedValue(failure()) });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(list()).toEqual([null, 'repeats']);
+    const before = reads(api);
+    controller.actions.setContext(lost());
+    expect(list()).toEqual([null, null]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reads(api)).toBe(before);
+    vi.mocked(api.catalog).mockResolvedValue(catalog);
+    controller.actions.setContext(context());
+    await vi.advanceTimersByTimeAsync(0);
+    expect([reads(api), ...list()]).toEqual([before + 1, catalog, null]);
+  });
+
+  it('of the last account doesn’t come under the next one', async () => {
+    let answerFirst!: (value: typeof catalog) => void;
+    const { api } = await setup({ catalog: vi.fn<QuestionApi['catalog']>()
+      .mockImplementationOnce(() => new Promise(resolve => { answerFirst = resolve; })).mockRejectedValue(failure()) });
+    const first = vi.mocked(api.catalog).mock.calls[0][0]!;
+    controller.actions.setContext({ ...context(), creatorAccountId: 'synthetic-other' });
+    expect(first.aborted).toBe(true);
+    answerFirst(catalog);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([reads(api), ...list()]).toEqual([2, null, null]);
+  });
+
+  it('goes with the account, and the next one starts anew', async () => {
+    const { api } = await setup();
+    expect(list()).toEqual([catalog, null]);
+    vi.mocked(api.catalog).mockRejectedValue(failure());
+    controller.actions.setContext({ ...context(), creatorAccountId: 'synthetic-other' });
+    expect(list()).toEqual([null, null]);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(list()).toEqual([null, 'repeats']);
+    controller.actions.setContext({ ...context(), creatorAccountId: 'synthetic-third' });
+    expect(list()).toEqual([null, null]);
+  });
+
+  it('isn’t asked for after the page is left', async () => {
+    const { api } = await setup({ catalog: vi.fn<QuestionApi['catalog']>().mockRejectedValue(failure()) });
+    controller.actions.dispose();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reads(api)).toBe(1);
+  });
+
+  it('repeats an unreadable catalog and stops on refusal', async () => {
+    const { api } = await setup({ catalog: vi.fn<QuestionApi['catalog']>().mockRejectedValueOnce(new QuestionContractError())
+      .mockRejectedValue(Object.assign(failure(), { status: 403 })) });
+    expect(list()).toEqual([null, null]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect([reads(api), ...list()]).toEqual([2, null, 'none']);
+  });
+
+  it('comes by itself when its store opens again after a failed read', async () => {
+    const stop = startWith();
+    const answers = [new Response('{}', { status: 500 }), Response.json(catalog)];
+    const fetcher = vi.fn(async () => answers.shift()!);
+    controller = createQuestionStore(createQuestionApi({ fetcher }));
+    try {
+      controller.actions.setContext(context());
+      stop.push({ analytics: 'starting' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      // The repeat waits for the store without asking and without its time limit.
+      expect([fetcher.mock.calls.length, controller.getState().catalog]).toEqual([1, null]);
+      stop.push();
+      await vi.advanceTimersByTimeAsync(0);
+      expect([fetcher.mock.calls.length, ...list()]).toEqual([2, catalog, null]);
+    } finally { stop(); }
+  });
+});
+
 describe('Question lifecycle', () => {
   it('loads a page and resolves the exact source and conversation', async () => {
     const { api } = await setup();
@@ -87,7 +177,7 @@ describe('Question lifecycle', () => {
     const session = { connection_id: 'first', binding: 'run', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
       negotiated_protocol_version: '2' as const, server_version: 'synthetic' };
     controller.actions.setContext({ ...next, session });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     await controller.actions.run(plan);
     const shown = controller.getState().result;
     expect(shown).toBeTruthy();
@@ -109,8 +199,8 @@ describe('Question lifecycle', () => {
     expect(controller.getState().canRun).toBe(true);
     expect(api.answer).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(controller.getState().result).toBeNull();
-    expect(controller.getState().message).toBe('These results expired. Run the question again.');
+    expect(api.answer).toHaveBeenCalledTimes(2);
+    expect(controller.getState().message).toBeNull();
   });
   it('clears the held answer when a different session connects', async () => {
     await setup();
@@ -118,7 +208,7 @@ describe('Question lifecycle', () => {
     const session = { connection_id: 'first', binding: 'run', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
       negotiated_protocol_version: '2' as const, server_version: 'synthetic' };
     controller.actions.setContext({ ...next, session });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     await controller.actions.run(plan);
     controller.actions.setContext({ ...next, connection: 'disconnected', session });
     expect(controller.getState().result).toBeTruthy();
@@ -140,13 +230,36 @@ describe('Question lifecycle', () => {
   it('does not show a first page for another account', async () => {
     await setup({ answer: async () => { const value = answer(); value.question.account_ref = `a1:${'9'.repeat(64)}`; return value; } });
     await controller.actions.run(plan);
-    expect(controller.getState().status).toBe('error'); expect(controller.getState().result).toBeNull();
+    expect(controller.getState().status).toBe('running'); expect(controller.getState().result).toBeNull();
   });
-  it('expires displayed source text without another request', async () => {
+  it('expires displayed source text before renewing the answer', async () => {
     await setup(); await controller.actions.run(plan);
     await controller.actions.openSource(answer().page.rows[0].evidence[0]);
     await vi.advanceTimersByTimeAsync(15 * 60_000);
-    expect(controller.getState().source).toBeNull(); expect(controller.getState().status).toBe('stale');
+    expect(controller.getState().source).toBeNull(); expect(controller.getState().status).toBe('ready');
+  });
+  it('replaces an expired cursor and returns to the chosen page with the original cutoff', async () => {
+    let cursor = 'old';
+    const read = vi.fn<QuestionApi['answer']>(async request => {
+      if (request.cursor === 'old') {
+        cursor = 'new';
+        throw Object.assign(new QuestionApiError('stale', 'Expired'), { status: 404 });
+      }
+      const result = answer(request, request.cursor ? 2 : 1);
+      result.next_cursor = request.cursor ? null : cursor;
+      result.page.has_more = !request.cursor;
+      result.page.total_matching_conversations = 2;
+      return result;
+    });
+    await setup({ answer: read });
+    await controller.actions.run(plan);
+    await controller.actions.next();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(read).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read.mock.calls.map(([p]) => p.cursor)).toEqual([undefined, 'old', undefined, 'new']);
+    expect(read.mock.calls.every(([p]) => p.cutoff === plan.cutoff)).toBe(true);
+    expect(controller.getState()).toMatchObject({ pageNumber: 2, status: 'ready' });
   });
   it('rejects a changed row identity on the next page', async () => {
     await setup({ answer: async (p) => {
@@ -159,7 +272,7 @@ describe('Question lifecycle', () => {
     await controller.actions.run(plan);
     expect(controller.getState().result?.page.rows).toHaveLength(1);
     await controller.actions.next();
-    expect(controller.getState().result).toBeNull(); expect(controller.getState().status).toBe('error');
+    expect(controller.getState().result).toBeNull(); expect(controller.getState().status).toBe('running');
   });
   it('keeps disabled pricing out of requests', async () => {
     const { api } = await setup();
@@ -192,8 +305,8 @@ it('pages backward without mixing rows and without extending result expiry', asy
   expect(controller.getState().pageNumber).toBe(1);
   expect(controller.getState().result?.page.rows[0].conversation_ref).toBe(first);
   await vi.advanceTimersByTimeAsync(5 * 60_000);
-  expect(controller.getState().result).toBeNull();
-  expect(controller.getState().status).toBe('stale');
+    expect(controller.getState().status).toBe('ready');
+    expect(controller.getState().pageNumber).toBe(1);
 });
 
 it('clears a refused quote and history without clearing the answer on revision change', async () => {
@@ -246,7 +359,7 @@ it('hides a revoked source when the same session reconnects to a later revision'
   const session = { connection_id: 'first', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
     negotiated_protocol_version: '2' as const, server_version: 'synthetic' };
   controller.actions.setContext({ ...next, session });
-  await Promise.resolve();
+  await vi.advanceTimersByTimeAsync(0);
   await controller.actions.run(plan);
   await controller.actions.openSource(answer().page.rows[0].evidence[0]);
   expect(controller.getState().source).toBeTruthy();
@@ -313,13 +426,13 @@ describe('source rechecks', () => {
     initial.pending[0].refuse();
     await vi.advanceTimersByTimeAsync(0);
     expect(controller.getState()).toMatchObject({
-      source: null, sourceLoading: false, sourceError: 'We couldn’t open this message.',
+      source: null, sourceLoading: true, sourceFailure: null,
     });
     expect(controller.getState().result).toBe(initial.result);
     expect(initial.check).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(controller.getState().result).toBeNull();
-    expect(controller.getState().sourceError).toBeNull();
+    expect(controller.getState().result).toBeTruthy();
+    expect(controller.getState().sourceFailure).toBeNull();
   });
 
   it.each(['gap', 'resync', 'reconnect'] as const)('hides both texts immediately on %s and requires a fresh check', async event => {
@@ -359,9 +472,13 @@ describe('source rechecks', () => {
     expect(initial.pending[0].signal?.aborted).toBe(true);
     initial.pending[0].pass();
     await vi.advanceTimersByTimeAsync(0);
-    expect(initial.check).toHaveBeenCalledOnce();
+    const attempts = initial.check.mock.calls.length;
+    expect(attempts).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(initial.check).toHaveBeenCalledTimes(attempts);
     expect(controller.getState().source).toBeNull();
-    expect(controller.getState().result).toBe(event === 'close' ? initial.result : null);
+    if (event === 'expiry') expect(controller.getState().status).toBe('ready');
+    else expect(controller.getState().result).toBe(event === 'close' ? initial.result : null);
   });
 
   it('only displays a late first quote after the newer check succeeds', async () => {
@@ -413,7 +530,7 @@ it.each([false, true])('removes a question, card and late response before the ne
     const late = controller.actions.openSource(evidence().reference);
     await Promise.resolve();
     publish(over ? 'ready' : 'starting', Number(over));
-    const empty = { result: null, source: null, retrySource: undefined };
+    const empty = { result: null, source: null, sourceFailure: null };
     expect(controller.getState()).toMatchObject(empty);
     pending.resolve(evidence());
     await late;
@@ -433,7 +550,7 @@ it.each([0, 1])('takes an answer and its quote away with the first state after a
     const session = { connection_id: 'first', binding: 'scope', bridge_session_id: 'session', creator_account_id: next.creatorAccountId,
       negotiated_protocol_version: '2' as const, server_version: 'synthetic' };
     controller.actions.setContext({ ...next, session });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     await controller.actions.run(plan);
     await controller.actions.openSource(evidence().reference);
     const { result, source } = controller.getState();
@@ -477,6 +594,7 @@ it('uses new cursors for a renewed question without widening the time range', as
     expect(answerPage.mock.calls.map(([p]) => p.cursor)).toEqual([undefined, 'old', undefined, 'new']);
     expect(answerPage.mock.calls.every(([p]) => p.cutoff === plan.cutoff)).toBe(true);
     await vi.advanceTimersByTimeAsync(14 * 60_000);
-    expect(controller.getState().status).toBe('stale');
+    expect(controller.getState().status).toBe('ready');
+    expect(answerPage.mock.calls.length).toBeGreaterThan(4);
   } finally { controller.actions.dispose(); stop(); }
 });

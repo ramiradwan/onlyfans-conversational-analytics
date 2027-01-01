@@ -278,7 +278,7 @@ describe('saved report progress', () => {
     const { client } = open(progress);
     client.evidence.mockImplementation(async ref => findingsSource(ref, { direction: 'outbound' }));
     fireEvent.click(await screen.findByRole('button', { name: /^Taylor/ }));
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/couldn’t open this message/));
+  await screen.findByRole('button', { name: /This message couldn’t load/ }, { timeout: 5000 });
     expect(screen.queryByRole('article', { name: 'Inbound message' })).toBeNull();
   });
 
@@ -328,9 +328,17 @@ describe('saved report progress', () => {
     fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
     await readTwice(hook, fetcher);
     expect(screen.getByText(ready)).toBeTruthy();
-    expect(screen.queryAllByText('Couldn’t check progress. The app keeps trying.')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: /Your report couldn’t update/ })).toBeTruthy();
     expect(screen.queryAllByText('Making your full report')).toHaveLength(0);
     if (view === 'card') expect(screen.getByRole('region', { name: 'item' })).toBeTruthy();
+  });
+
+  it('leaves the dashboard caption empty after the first progress read failed', async () => {
+    open(503, 'overview');
+    const row = await screen.findByRole('region', { name: 'Report preparation' });
+    expect((await within(row).findByRole('button', { name: /Report progress couldn’t load/ })).getAttribute('data-phase')).toBe('closed');
+    expect(row.querySelector('[data-read=resting] [data-placeholder]')).toBeTruthy();
+    expect(row.textContent).not.toContain('Checking report progress');
   });
 
   it('shows the error state when no progress was verified for the current scope', async () => {
@@ -341,7 +349,7 @@ describe('saved report progress', () => {
     fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
     rescope('another-session');
     await until(() => expect(fetcher).toHaveBeenCalledTimes(2));
-    await until(() => expect(screen.getAllByText('Couldn’t check progress. The app keeps trying.')).toHaveLength(1));
+    await until(() => expect(screen.getAllByText('Report progress couldn’t load.')).toHaveLength(1));
     expect(hook.value?.current).toBeNull();
     expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
   });
@@ -617,6 +625,18 @@ describe('recurring mentions workspace', () => {
     useUserStore.setState({ role: null, roleResolved: false });
   });
 
+  it('shows a single sign for unknown report access on the report and the previews below findings', async () => {
+    workspace(() => new Response(null, { status: 404 }));
+    const access = vi.mocked(reportHooks.useRecurringAccess);
+    access.mockReturnValue({ ...access.mock.results[0].value, access: null, uncertain: true });
+    act(() => { analyticsStore.setState(({ state }) => ({ state: { ...state } })); });
+    expect((await screen.findByRole('button', { name: /Your report couldn’t load/ })).getAttribute('data-phase')).toBe('closed');
+    fireEvent.click(document.querySelector('[role=tab][id$="-findings"]')!);
+    const previews = await screen.findByRole('region', { name: 'Text analysis previews' });
+    expect(within(previews).getByRole('button', { name: /Analytics couldn’t load/ }).getAttribute('data-phase')).toBe('closed');
+    expect(previews.querySelector('[data-read=resting]')).toBeTruthy();
+  });
+
   it('offers Resume as the primary action for the matching paused download', async () => {
     const files = filesReady(profile);
     const paused = { id: 'a'.repeat(32), kind: 'acquire', state: 'paused', verified_files: 1,
@@ -651,7 +671,7 @@ describe('recurring mentions workspace', () => {
     const access = vi.mocked(reportHooks.useRecurringAccess);
     access.mockReturnValue({ ...access.mock.results[0].value, uncertain: true });
     act(() => { analyticsStore.setState(({ state }) => ({ state: { ...state } })); });
-    await screen.findByText('Waiting for report access…');
+    await screen.findByRole('button', { name: /Your report couldn’t update/ });
     expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'What fans keep saying' }));
   });
@@ -695,11 +715,12 @@ describe('recurring mentions workspace', () => {
     const tab = await screen.findByRole('tab', { name: 'What fans keep saying', selected: true });
     if (failed) {
       expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
-      expect(screen.getByText('Waiting for report access…')).toBeTruthy();
+      const accessSign = screen.getByRole('button', { name: /Your report couldn’t load/ });
+      expect(screen.getByRole('heading', { level: 1 }).parentElement!.contains(accessSign)).toBe(true);
       tab.focus();
       failed = false;
       fireEvent.focus(window);
-      await until(() => expect(screen.queryByText('Waiting for report access…')).toBeNull());
+      await until(() => expect(accessSign.isConnected).toBe(false));
       expect(document.activeElement).toBe(tab);
     } else {
       failed = true;
@@ -933,14 +954,14 @@ describe('recurring mentions workspace', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let missing = true;
     const x = workspace(() => missing ? new Response(null, { status: 503 }) : Response.json(progress));
-    await until(() => expect(screen.getAllByText(/check progress. The app keeps trying/)).toHaveLength(1));
+    await until(() => expect(screen.getAllByText(/Report progress couldn’t load/)).toHaveLength(1));
     expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(30000));
     expect(x.reads()).toBe(1);
     missing = false;
     act(() => websocketService.refreshReport());
     await until(() => expect(screen.getByText('Reading each message')).toBeTruthy());
-    expect(screen.queryByText(/check progress. The app keeps trying/)).toBeNull();
+    expect(screen.queryByText(/Report progress couldn’t load/)).toBeNull();
   });
 
   it('reads progress at once after an enrollment command changes the enrollment', async () => {
@@ -974,9 +995,7 @@ it('explains early quote timeouts without reporting a changed quote', async () =
   const { client } = open(progress);
   client.evidence.mockImplementation(limitedQuestions.evidence);
   fireEvent.click(await screen.findByRole('button', { name: /^Taylor/ }));
-  expect(await screen.findByText('Opening this message took too long.')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('This message can’t be opened right now.')).toBeTruthy();
+  await screen.findByRole('button', { name: /This message couldn’t load/ }, { timeout: 5000 });
   expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   expect(client.evidence).toHaveBeenCalledTimes(2);
 });
@@ -1032,7 +1051,7 @@ it('reports denied progress without denying a successful saved read', async () =
   expect(await screen.findByRole('button', { name: /item.*2 fans/ })).toBeTruthy();
   expect(client.report).toHaveBeenCalledOnce();
   expect(within(screen.getByRole('region', { name: 'What fans keep saying' }))
-    .getByText('We couldn’t check report progress.')).toBeTruthy();
+    .getByText('Report progress couldn’t load.')).toBeTruthy();
   expect(screen.queryByText(/don’t have access/)).toBeNull();
 });
 

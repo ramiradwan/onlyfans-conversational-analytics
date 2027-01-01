@@ -420,15 +420,10 @@ export async function measureDashboardOnboarding(page, open) {
     const details = page.getByRole('button', { name: 'Details', exact: true });
     const basisBox = await basis.boundingBox();
     const detailsBox = await details.boundingBox();
-    if (width < 600) {
-      assert(detailsBox.y >= basisBox.y + basisBox.height, 'Details must follow the basis caption on narrow screens');
-      near(detailsBox.x, basisBox.x, 'Details left edge on narrow screens');
-    } else {
-      assert(detailsBox.x >= basisBox.x + basisBox.width, 'Details must follow the caption in the same row');
-      assert(detailsBox.y < basisBox.y + basisBox.height && detailsBox.y + detailsBox.height > basisBox.y, 'Details and the caption must share a row');
-      const basisRegion = await basis.locator('xpath=ancestor::*[@data-reserved-region="dashboard-basis"]').boundingBox();
-      near(detailsBox.x + detailsBox.width, basisRegion.x + basisRegion.width, 'Details right edge');
-    }
+    assert(detailsBox.x >= basisBox.x + basisBox.width, 'Details must follow the caption in the same row');
+    assert(detailsBox.y < basisBox.y + basisBox.height && detailsBox.y + detailsBox.height > basisBox.y, 'Details and the caption must share a row');
+    const basisRegion = await basis.locator('xpath=ancestor::*[@data-reserved-region="dashboard-basis"]').boundingBox();
+    near(detailsBox.x + detailsBox.width, basisRegion.x + basisRegion.width, 'Details right edge');
     await page.keyboard.press('Tab');
     await details.focus();
     assert((await appearance(details)).focusVisible);
@@ -458,7 +453,8 @@ export async function measureDashboardOnboarding(page, open) {
         assert((await textLines(numeral)).fits, `${value} escapes its count row`);
       }
     } else {
-      const status = page.locator('[data-reserved-region="dashboard-notice"] .onboarding-status');
+      const status = page.locator('[data-reserved-region="dashboard-basis"] .onboarding-status');
+      const recentY = (await appearance(page.locator('[data-reserved-region="dashboard-recent"]'))).y;
       const verifyStatus = async (text, tone) => {
         const label = status.getByText(text, { exact: true });
         await label.waitFor();
@@ -468,20 +464,24 @@ export async function measureDashboardOnboarding(page, open) {
         near(mark.height, 20, 'Freshness icon height');
         const labelBox = await appearance(label);
         assert.deepEqual(labelBox.ink, (await appearance(dashboard)).ink);
-        assert((await basis.boundingBox()).y < labelBox.y, 'Freshness must follow the count basis');
-        assert(labelBox.y + labelBox.height <= 900, 'Freshness must be above the fold');
+        const row = await details.boundingBox();
+        if (width < 600) assert(labelBox.y >= row.y + row.height, 'Freshness must stand below the caption on narrow screens');
+        else {
+          assert(Math.abs(labelBox.y + labelBox.height / 2 - row.y - row.height / 2) <= 2, 'Freshness must stand in the row of Details');
+          assert(labelBox.x + labelBox.width <= row.x, 'Freshness must end before Details');
+        }
+        near((await appearance(page.locator('[data-reserved-region="dashboard-recent"]'))).y, recentY, 'Recent conversations y beside a notice');
         if (width === 1440) assert.equal((await textLines(label)).count, 1);
         if (tone === 'pending') assert.equal(mark.animation, 'none');
       };
-      const header = page.getByRole('button', { name: /^Status: Reconnecting/ });
+      const header = page.getByRole('button', { name: /^Status: (Updated |Some things couldn’t load)/ });
       const row = await appearance(extension);
       const saved = await count.innerText();
       await page.evaluate(() => { window.__workspaceFixture.disconnected(); window.__workspaceFixture.connection('reconnecting'); });
-      await header.waitFor();
-      assert.notEqual(await header.getAttribute('data-tone'), 'attention', 'A short loss must not alarm');
+      assert.equal(await header.count(), 0, 'A short loss must not alarm');
       assert.equal(await count.innerText(), saved);
       await page.evaluate(() => window.__workspaceFixture.connection('disconnected'));
-      await header.and(page.locator('[data-tone="attention"]')).waitFor();
+      await header.and(page.locator('[data-tone="unknown"]')).waitFor();
       assert.doesNotMatch(await page.getByRole('main').innerText(), /connect/iu, 'Only the header names a lost connection');
       near((await appearance(extension)).height, row.height, 'Browser extension row without a status');
       near((await appearance(overview)).y, beforePause.y, 'Overview y during interruption');
@@ -489,12 +489,11 @@ export async function measureDashboardOnboarding(page, open) {
       assert.equal(await count.innerText(), saved);
       assert.match(await basis.innerText(), / Last updated .+\.$/u);
       await page.evaluate(() => window.__workspaceFixture.connection('connected'));
-      await header.waitFor({ state: 'hidden' });
       near((await appearance(overview)).y, beforePause.y, 'Overview y while rechecking');
-      await verifyStatus('Couldn’t check the latest update. Showing your saved counts.', 'attention');
+      assert.equal(await status.count(), 0);
       await publishCounts(page);
       await page.evaluate(() => window.__workspaceFixture.browser({ history_error_code: 'software_update_required' }));
-      await verifyStatus('Update Conversation Analytics to continue.', 'attention');
+      await verifyStatus('Update Conversation Analytics to continue.', 'failure');
     }
     const mismatch = await measureDashboardMismatch(page, open, width, scale);
     layouts.push({ width, scale, titleLines, bodyLines, basisLines, mismatch });
@@ -515,12 +514,12 @@ export async function measureDashboardOnboarding(page, open) {
     const populatedOverview = await appearance(overview);
     const motion = await appearance(count);
     assert.notEqual(motion.animation, 'none');
-    assert.equal(motion.duration, '0.2s');
+    assert.equal(motion.duration, '0.5s');
     assert.equal(motion.iterations, '1');
     for (const label of ['Received', 'Sent']) {
       const numeral = page.locator(`[data-reserved-region="metric-${label}"] [data-region-content]`);
       const style = await appearance(numeral);
-      assert.equal(style.duration, '0.2s');
+      assert.equal(style.duration, '0.5s');
       assert(parseFloat(style.delay) <= 0.08, `${label} arrives too late`);
     }
     const animationStart = () => count.evaluate(async node => {
@@ -541,9 +540,8 @@ export async function measureDashboardOnboarding(page, open) {
     });
     await page.getByRole('region', { name: 'Browser extension', exact: true }).waitFor();
     near((await appearance(overview)).y, populatedOverview.y, 'Overview y after readiness');
-    const loadedConnection = await appearance(connection);
-    near((await appearance(overview)).y, loadingOverview.y + loadedConnection.height - loadingConnection.height,
-      'Overview follows the connection summary after the first snapshot');
+    near((await appearance(connection)).height, loadingConnection.height, 'The connection summary has its room from the first frame');
+    near((await appearance(overview)).y, loadingOverview.y, 'Overview y after the first snapshot');
     return { layouts, motion: { duration: motion.duration, delay: motion.delay, iterations: motion.iterations } };
   } finally {
     await page.emulateMedia({ reducedMotion: 'reduce' });

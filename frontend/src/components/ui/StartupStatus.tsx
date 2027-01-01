@@ -1,18 +1,11 @@
-import ErrorOutlineRounded from '@mui/icons-material/ErrorOutlineRounded';
 import { Typography, type Theme, type TypographyProps } from '@mui/material';
 import type { SystemStyleObject } from '@mui/system';
 
 import { useLongGap } from '../../hooks/useStartupMessage';
-import { isFailure } from '../../services/startupCopy';
-
-export function StartupText({ message }: { message: string }) {
-  return <>{isFailure(message) && <ErrorOutlineRounded aria-hidden="true" color="warning"
-    sx={{ fontSize: '1.2em', verticalAlign: 'text-bottom', mr: 0.75 }} />}{message}</>;
-}
 
 export function StartupStatus({ message, ...props }: TypographyProps & { message: string | null }) {
   return <Typography variant="body2" role="status" aria-live="polite" {...props}>
-    {message && <StartupText message={message} />}
+    {message}
   </Typography>;
 }
 

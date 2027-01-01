@@ -423,12 +423,11 @@ for (const mode of ['light', 'dark']) test(`compact Settings keeps passive brows
     const raw = await passiveReport(page);
     await record(page, `passive-${width}-${scale}-${mode}`, { baseline, full, ...raw });
     assert.deepEqual(raw.passiveFailures, []);
+    assert(await section.getByRole('button', { name: /The app ran into an error\. Show details/ }).isVisible(), 'The failed list read shows its own sign');
     await alert.click();
     const dialog = page.getByRole('dialog', { name: 'Browser alert' });
     assert.equal(await dialog.getByRole('button', { name: 'Retry checking connected extensions' }).count(), 0);
-    const message = await dialog.getByRole('alert').innerText();
-    assert(message.includes('The browser extension is not connected right now.'));
-    assert(message.includes("Checking connected extensions…"));
+    assert.equal(await dialog.getByRole('alert').innerText(), 'The browser extension is not connected right now.');
   } finally { await owner.close(); }
 });
 
@@ -456,11 +455,11 @@ for (const width of [320, 390]) test(`shared browser feedback retains every mess
     await record(page, `narrow-${width}`, { fits, geometry, overflow });
     assert.deepEqual(overflow, [], 'Browser controls must not escape the section');
     assert(fits, 'Long simultaneous feedback must fit or expose its complete details');
+    assert(await page.locator('#browser-extension').getByRole('button', { name: /The app ran into an error\. Show details/ }).isVisible(), 'The failed list read shows its own sign');
     await feedback.getByRole('button', { name: 'Browser alert' }).click();
     const dialog = page.getByRole('dialog', { name: 'Browser alert' });
     assert.equal(await dialog.getByRole('button', { name: 'Retry checking connected extensions' }).count(), 0);
-    const message = await dialog.getByRole('alert').innerText();
-    assert.equal(message, 'The browser extension is not connected right now. Checking connected extensions…');
+    assert.equal(await dialog.getByRole('alert').innerText(), 'The browser extension is not connected right now.');
     await push(page, 'companion', { creator_account_id: 'story-only-account', revision: 9, changed_at: '2026-09-29T10:00:01Z' });
     await settle(page);
     assert.deepEqual(await push(page, 'pending'), ['pairing.pins']);
@@ -506,6 +505,7 @@ for (const [width, scale] of [[640, 1], [390, 2]]) test(`shared footer preserves
     await record(page, `actions-${width}`, { baseline, ...raw, browserFailures, outsideBrowserOverflow,
       containmentScope: width < 640 ? 'browser only; full raw page overflow retained; all movement and native shifts checked' : 'full page' });
     assert.deepEqual(browserFailures, []);
+    assert(await section.getByRole('button', { name: /The app ran into an error\. Show details/ }).isVisible(), 'The failed list read shows its own sign');
     await feedback.getByRole('button', { name: 'Browser alert' }).click();
     const dialog = page.getByRole('dialog', { name: 'Browser alert' });
     const options = dialog.getByRole('button', { name: 'Connection options', exact: true });
@@ -515,8 +515,7 @@ for (const [width, scale] of [[640, 1], [390, 2]]) test(`shared footer preserves
       const range = document.createRange(); range.selectNodeContents(node);
       return new Set([...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0).map(rect => rect.top)).size;
     }), 1, 'Options must stay on one line, never split inside the word');
-    assert((await dialog.getByRole('alert').innerText()).includes('The browser connection request could not be opened.'));
-    assert((await dialog.getByRole('alert').innerText()).includes("Checking connected extensions…"));
+    assert.equal(await dialog.getByRole('alert').innerText(), 'The browser connection request could not be opened.');
     await options.click();
     assert(await page.getByRole('button', { name: 'Compare connection codes', exact: true }).isEnabled());
     assert.deepEqual(await push(page, 'desktopActions'), [{ action: 'browser.pair' }]);

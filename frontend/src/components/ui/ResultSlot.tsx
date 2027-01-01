@@ -44,12 +44,14 @@ export class ResultSlot extends Component<Props> {
         node.focus({ preventScroll: true });
       }
     } else if (previous.empty && !this.props.empty) {
+      const restoring = Boolean(node.style.height);
       node.style.height = node.style.width = '';
       node.removeAttribute('role');
       node.removeAttribute('aria-label');
       // A periodic refresh should not replay the introduction of a chart.
       for (const animation of node.getAnimations?.({ subtree: true }) ?? []) {
-        if (animation instanceof CSSAnimation && animation.effect?.getTiming().iterations !== Infinity) animation.finish();
+        if (!(animation instanceof CSSAnimation) || !restoring && animation.animationName === 'read-arrival') continue;
+        if (animation.effect?.getTiming().iterations !== Infinity) animation.finish();
       }
       if (this.offsets.size) node.querySelectorAll('*').forEach(element => {
         const offsets = this.offsets.get(name(element) ?? '');
@@ -72,6 +74,7 @@ export class ResultSlot extends Component<Props> {
     // Kept children show by themselves that their values are missing.
     const { empty, children, inline, placeholder, keep } = this.props;
     return <div ref={this.slot} data-result-slot="" aria-busy={empty || undefined}
+      data-arriving={!empty && placeholder ? '' : undefined}
       style={{ minWidth: 0, display: inline ? 'inline-block' : 'flow-root' }}>
       {empty && !keep ? placeholder && <div aria-hidden="true" style={{ height: '100%', overflow: 'clip' }}>{placeholder}</div> : children}
     </div>;

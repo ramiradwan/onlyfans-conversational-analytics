@@ -28,7 +28,7 @@ import type {
 import { ChatListPane } from '../components/inbox/ChatListPane';
 import { ConversationInsightsPanel } from '../components/inbox/ConversationInsightsPanel';
 import { ConversationSubjectsPane } from '../components/inbox/ConversationSubjectsPane';
-import { FanCard, FanNote, HideFanCard } from '../components/inbox/FanCard';
+import { FanCard, HideFanCard } from '../components/inbox/FanCard';
 import { heldText } from '../components/inbox/heldText';
 import { cardInChat, columnWidths, oneColumn } from '../components/inbox/inboxColumns';
 import { getConversationTitle, inboxSelection, sortConversations } from '../components/inbox/inboxModel';
@@ -38,9 +38,11 @@ import type { SavedWords } from '../components/inbox/useSavedWords';
 import { OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
 import { Covered } from '../components/ui/Covered';
+import { RestartAdvice, Unavailable } from '../components/ui/Missing';
 import { ReservedNotice } from '../components/ui/ReservedRegion';
-import { StartupCard, StateCard } from '../components/ui/StateCard';
+import { StateCard } from '../components/ui/StateCard';
 import { VisuallyHidden } from '../components/ui/VisuallyHidden';
+import { quiet, usePageStatus } from '../hooks/usePageStatus';
 import { usePermissions } from '../hooks/usePermissions';
 import { useRecurringAccess } from '../hooks/useRecurringReport';
 import { useStartupMessage } from '../hooks/useStartupMessage';
@@ -50,12 +52,12 @@ import {
   StaleMessageCursorError,
   type MessageApi,
 } from '../services/messageApi';
-import { isFailure, quitAndOpen } from '../services/startupCopy';
+import { asFailure, failureWords } from '../services/startupCopy';
 import { websocketService } from '../services/websocketService';
 import { useAnalyticsStore } from '../store/analyticsStore';
+import { ResultRead } from '../store/resultRead';
 import {
   bridgeTransportStore,
-  isAway,
   isInterrupted,
   type BridgeTransportStore,
   type BridgeTransportState,
@@ -64,6 +66,7 @@ import { componentTokens, effectTokens } from '../theme';
 import { collectionOn } from '../utils/dataReadiness';
 import {
   extensionConnection,
+  inboxFailure,
   protocolErrorText,
   setupIncomplete,
   type StatusMessage,
@@ -123,42 +126,15 @@ function getIssue(state: ReturnType<OperatorInboxStore['getState']>, opening: bo
   if (state.protocolError?.fatal) {
     return { detail: protocolErrorText(state.protocolError), severity: 'error', title: 'The connection stopped.' };
   }
-  if (state.system?.readiness === 'unavailable' || state.projection.status === 'unavailable') {
-    return { detail: quitAndOpen,
-      severity: 'error', title: 'Conversations didn’t load.' };
+  if (state.protocolError?.code === 'unsupported_version') {
+    return { detail: '', severity: 'error', title: protocolErrorText(state.protocolError) };
   }
-  if (opening) return null;
-  if (state.protocolError) {
-    return { detail: protocolErrorText(state.protocolError), severity: 'warning', title: 'We couldn’t get updates.' };
-  }
+  if (opening || state.protocolError) return null;
   if (state.readModelState === 'resyncing') {
     return {
       detail: state.conversations.length === 0 ? '' : 'Showing your last conversations.',
       severity: 'info',
       title: 'Refreshing conversations',
-    };
-  }
-  if (state.readModelState === 'degraded' && state.connection === 'connected') {
-    return state.viewRevision === null
-      ? {
-          detail: 'The app tries to reconnect automatically. Check your connection if conversations don’t appear.',
-          severity: 'warning',
-          title: 'Conversations didn’t load.',
-        }
-      : {
-          detail: state.conversations.length === 0 ? '' : 'Showing your last conversations.',
-          severity: 'warning',
-          title: 'Updates unavailable',
-        };
-  }
-  if (
-    state.viewRevision === null &&
-    (state.connection === 'disconnected' || state.connection === 'error')
-  ) {
-    return {
-      detail: 'The app tries to reconnect automatically. Check your connection if conversations don’t appear.',
-      severity: 'error',
-      title: 'Conversations didn’t load.',
     };
   }
   if (state.viewRevision === null) return null;
@@ -230,7 +206,7 @@ type OperatorInboxState = Omit<
     'freshness' | 'online_platform_user_ids'
   > | null;
   protocolError: Pick<NonNullable<BridgeTransportState['protocolError']>, 'code' | 'fatal'> | null;
-  system: Pick<NonNullable<BridgeTransportState['system']>, 'readiness'> | null;
+  system: Pick<NonNullable<BridgeTransportState['system']>, 'readiness' | 'processing_mode' | 'detail'> | null;
 };
 
 interface OperatorInboxStore {
@@ -322,8 +298,10 @@ function Inbox({
   const recurringWorkspace = canViewAnalytics && (workspaceOverride ?? (Boolean(access) && !uncertain));
   const reserve = canViewAnalytics && (workspaceOverride ?? width);
   const publication = useAnalyticsStore(analytics => analytics.publication);
+  const publicationFailure = useAnalyticsStore(analytics => analytics.publicationFailure);
   // A fan's report can be read without the publication of the whole account.
-  const publicationStatus = useAnalyticsStore(analytics => analytics.publicationFailed ? 'renewing' : analytics.publicationStatus);
+  const publicationStatus = useAnalyticsStore(analytics => analytics.publicationStatus);
+  const renewing = publicationFailure?.recovery === 'repeats' || publicationStatus === 'building';
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const conversations = useMemo(
     () => state.window ? state.conversations : sortConversations(state.conversations),
@@ -345,18 +323,20 @@ function Inbox({
   const messageState =
     activeConversationId === null ? null : state.messagePages[activeConversationId] ?? null;
   const hasSnapshot = state.viewRevision !== null;
-  const opening = useStartupMessage('inbox');
-  const issue = getIssue(state, Boolean(opening));
-  const startup = issue ? null : opening;
-  const failedStart = startup && isFailure(startup) ? startup : null;
-  const showSetup = hasSnapshot && setupIncomplete(state.coverage) && conversations.length === 0;
+  const opening = useStartupMessage('conversations');
+  const listFailure = asFailure(opening) ?? inboxFailure('conversations', state);
+  const issue = getIssue(state, Boolean(opening || listFailure));
+  const covered = hasSnapshot && asFailure(opening)?.recovery === 'restart';
+  const startup = !issue && !listFailure && typeof opening === 'string' ? opening : null;
+  const refused = listFailure?.recovery === 'none';
+  usePageStatus(listFailure ? quiet : null);
+  const showSetup = !listFailure && hasSnapshot && setupIncomplete(state.coverage) && conversations.length === 0;
   // The first records have arrived, and their conversations are still being prepared.
   const preparing = conversations.length === 0 && state.projection.status === 'pending' && state.projection.projected_revision === 0;
   const connection = extensionConnection(state.agent);
   const collecting = collectionOn(state.agent?.browser);
-  const pane = issue?.severity === 'error' ? 'failed' : startup && (!hasSnapshot || showSetup) ? failedStart ? 'failed' : 'opening'
-    : !hasSnapshot && issue && issue.severity !== 'info' ? 'failed'
-    : !hasSnapshot || preparing ? 'loading' : showSetup ? 'setup' : 'ready';
+  const pane = issue?.severity === 'error' ? 'failed' : startup && (!hasSnapshot || showSetup) ? 'opening'
+    : refused ? 'refused' : listFailure && !conversations.length || !hasSnapshot || preparing ? 'loading' : showSetup ? 'setup' : 'ready';
   const isOnline =
     state.connection === 'connected' &&
     selectedConversation !== null &&
@@ -365,10 +345,9 @@ function Inbox({
     state.presence.online_platform_user_ids.includes(
       selectedConversation.platform_user_id,
     );
-  const initialPageRequest = useRef<{
-    conversationId: string;
-    controller: AbortController;
-  } | null>(null);
+  // The read of the open chat, also while it waits to be repeated.
+  const pageRequest = useRef<AbortController | null>(null);
+  const pageRead = useMemo(() => new ResultRead('inbox', store), [store]);
   const lastReplacementAttemptKey = useRef<string | null>(null);
   const inboxGridRef = useRef<HTMLDivElement | null>(null);
   const backButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -377,7 +356,7 @@ function Inbox({
   // Where the focus is in the inbox: on the card or the control that shows it, or elsewhere.
   const focusedAt = useRef<'card' | 'elsewhere' | null>(null);
   useLayoutEffect(() => {
-    if (pane === 'failed' && focusedAt.current) {
+    if ((pane === 'failed' || pane === 'refused') && focusedAt.current) {
       focusedAt.current = null;
       failureRef.current?.focus();
     }
@@ -400,56 +379,51 @@ function Inbox({
       : null;
 
   const loadPage = useCallback(
-    async (mode: 'replace' | 'prepend') => {
+    (mode: 'replace' | 'prepend') => {
       if (activeConversationId === null) return;
       const conversationId = activeConversationId;
-      initialPageRequest.current?.controller.abort();
-      const controller = new AbortController();
-      initialPageRequest.current = { conversationId, controller };
-      const { signal } = controller;
-      const session = store.getState().session;
-      let delay = 100;
-      try {
-        // Without a connection nothing is asked. The next snapshot starts the read again.
-        while (!signal.aborted && store.getState().session === session && !isAway(store.getState())) {
-          if (mode === 'replace') lastReplacementAttemptKey.current = pageRecoveryKey;
-          const current = store.getState();
-          const prior = current.messagePages[conversationId];
-          const before = mode === 'prepend' ? prior?.olderCursor : null;
-          const position = mode === 'replace' && prior?.reading && current.window?.generation
-            ? { around: prior.reading.messageId, generation: current.window.generation } : {};
-          const epoch = store.beginMessagePage(conversationId);
-          try {
-            const page = await messageApi.getPage({ before, ...position, conversationId, limit: 50, signal });
-            if (signal.aborted || store.getState().session !== session || isAway(store.getState())) return;
-            const result = store.applyMessagePage(page, mode, epoch);
-            if (result === 'applied') return;
-            if (result === 'invalid') throw new MessageApiError('Brain returned a mismatched message page.');
-            throw new StaleMessageCursorError();
-          } catch (error) {
-            if (signal.aborted || store.getState().session !== session || isAway(store.getState())) return;
-            if (error instanceof StaleMessageCursorError) mode = 'replace';
-            else if (!(error instanceof TypeError || error instanceof MessageApiError && [408, 502, 503, 504].includes(error.status ?? 0))) {
-              store.failMessagePage(conversationId, 'Messages couldn’t load.');
-              return;
-            }
-            await new Promise<void>(resolve => {
-              const timer = setTimeout(finish, delay);
-              function finish() {
-                clearTimeout(timer);
-                signal.removeEventListener('abort', finish);
-                resolve();
-              }
-              signal.addEventListener('abort', finish);
-            });
-            delay = Math.min(2000, delay * 2);
+      let movedOn = false;
+      pageRead.reset();
+      const read = async () => {
+        pageRequest.current?.abort();
+        const controller = pageRequest.current = new AbortController();
+        // Without a connection the read waits, and it starts again when the connection is back.
+        const ended = () => pageRequest.current !== controller;
+        const finish = () => {
+          if (ended()) return;
+          pageRequest.current = null;
+          pageRead.reset();
+        };
+        if (mode === 'replace') lastReplacementAttemptKey.current = pageRecoveryKey;
+        const current = store.getState();
+        const prior = current.messagePages[conversationId];
+        const before = mode === 'prepend' ? prior?.olderCursor : null;
+        const position = mode === 'replace' && prior?.reading && current.window?.generation
+          ? { around: prior.reading.messageId, generation: current.window.generation } : {};
+        const epoch = store.beginMessagePage(conversationId);
+        try {
+          const page = await pageRead.run(controller, signal =>
+            messageApi.getPage({ before, ...position, conversationId, limit: 50, signal }));
+          const result = ended() ? 'applied' : store.applyMessagePage(page, mode, epoch);
+          if (result === 'invalid') throw new MessageApiError('Brain returned a mismatched message page.', 200);
+          if (result === 'stale') throw new StaleMessageCursorError();
+          finish();
+        } catch (error) {
+          if (ended()) return;
+          if (error instanceof StaleMessageCursorError) {
+            mode = 'replace';
+            // The chat moved on during the read, so its messages are asked for at once. After that, with a pause.
+            if (!movedOn) { movedOn = true; void read(); return; }
           }
+          pageRead.failed(error, () => void read(), failure => {
+            if (failure.recovery !== 'repeats') finish();
+            store.failMessagePage(conversationId, failure, mode);
+          });
         }
-      } finally {
-        if (initialPageRequest.current?.controller === controller) initialPageRequest.current = null;
-      }
+      };
+      void read();
     },
-    [activeConversationId, messageApi, pageRecoveryKey, store],
+    [activeConversationId, messageApi, pageRead, pageRecoveryKey, store],
   );
 
   const [marked, setMarked] = useState<MarkedMessage & { conversationId: string } | null>(null);
@@ -458,9 +432,10 @@ function Inbox({
   }, [activeConversationId, store]);
 
   useEffect(() => () => {
-    initialPageRequest.current?.controller.abort();
-    initialPageRequest.current = null;
-  }, [activeConversationId, requestedMessageId, state.session, store]);
+    pageRequest.current?.abort();
+    pageRequest.current = null;
+    pageRead.reset();
+  }, [activeConversationId, pageRead, requestedMessageId, store]);
 
   useEffect(() => {
     if (!activeConversationId || !requestedMessageId) return;
@@ -470,10 +445,10 @@ function Inbox({
 
   useEffect(() => {
     if (activeConversationId === null) return;
-    if (messageState === null || messageState.status === 'idle' || (messageState.status === 'loading' && !initialPageRequest.current)
+    if (messageState === null || messageState.status === 'idle' || (!pageRequest.current && (messageState.status === 'loading' || messageState.failure?.recovery === 'repeats'))
       || (messageState.status === 'error' && pageRecoveryKey !== null
-      && lastReplacementAttemptKey.current !== pageRecoveryKey)) void loadPage('replace');
-  }, [activeConversationId, loadPage, messageState, pageRecoveryKey]);
+      && lastReplacementAttemptKey.current !== pageRecoveryKey)) loadPage('replace');
+  }, [activeConversationId, loadPage, messageState, pageRecoveryKey, pageRead, requestedMessageId, store]);
 
   const selectedRow = () => inboxGridRef.current?.querySelector<HTMLElement>('[aria-current="true"]');
   // Focus follows the creator into a conversation on a narrow window, and back to the list.
@@ -551,10 +526,11 @@ function Inbox({
     }
   }, [isNarrow, isShared]);
   // Above the open card, the button keeps its place, so the name beside it doesn't wrap anew.
+  const showFanControl = !cardShown && (isShared ? mayOpenBelow : recurringWorkspace);
   const fanControl = canViewAnalytics && account && activeConversationId && (isShared || !cardShown) && (
     // The words end at the edge of the header, and the button at the edge of the one that closes the card.
     <Button ref={cardShown ? undefined : cardButton} size="small" startIcon={<ViewSidebarOutlinedIcon />} aria-label="What you’ve talked about"
-      sx={{ pr: 1, mr: -1, flex: 'none', visibility: !cardShown && (isShared ? mayOpenBelow : recurringWorkspace) ? 'visible' : 'hidden' }}
+      sx={{ pr: 1, mr: -1, flex: 'none', order: showFanControl ? 1 : 0, visibility: showFanControl ? 'visible' : 'hidden' }}
       disabled={interrupted && !layout.seen} onClick={toggleCard}>{isShared ? 'Talked about' : 'What you’ve talked about'}</Button>
   );
 
@@ -569,10 +545,11 @@ function Inbox({
 
   const subjects = (recurringWorkspace || (checkWorkspace && (pending || uncertain))) && selectedConversation && account && activeConversationId
     ? <ConversationSubjectsPane key={readingKey} account={account} conversationId={activeConversationId} fan={getConversationTitle(selectedConversation)}
-        baseline={recurringWorkspace ? publication : null} readiness={recurringWorkspace ? publicationStatus : 'pending'}
-        close={cardShown && (isShared || recurringWorkspace) && <HideFanCard ref={cardButton} onClick={toggleCard} />}
+        hasMessages={Boolean(messageState?.items.length)} baseline={recurringWorkspace ? publication : null} publicationFailure={publicationFailure}
+        readiness={!recurringWorkspace ? 'pending' : renewing ? 'renewing' : publicationStatus}
+        hidden={!cardShown} close={cardShown && (isShared || recurringWorkspace) && <HideFanCard ref={cardButton} onClick={toggleCard} />}
         opened={layout.subject} onOpen={openSubject} onShowInChat={showInChat} />
-    : <FanCard><Box role="status" sx={{ p: 1.25 }}><FanNote>It isn’t available for this account on this computer.</FanNote></Box></FanCard>;
+    : <FanCard><Box role="status" sx={{ p: 1.25 }}><Unavailable>{failureWords({ missing: 'subjects', recovery: 'none' }).title}</Unavailable></Box></FanCard>;
 
   const cardBeside = cardShown && !isShared;
   const cardBelow = cardShown && isShared;
@@ -604,9 +581,8 @@ function Inbox({
       marked={marked?.conversationId === activeConversationId ? marked : null}
       onVisible={store.rememberMessage}
       onLatest={() => setMarked(null)}
-      onLoadOlder={() => void loadPage('prepend')}
-      onReloadLatest={() => { if (activeConversationId) store.clearMessagePage(activeConversationId); void loadPage('replace'); }}
-      onRetry={() => void loadPage('replace')}
+      onLoadOlder={() => loadPage('prepend')}
+      onReloadLatest={() => { if (activeConversationId) store.clearMessagePage(activeConversationId); loadPage('replace'); }}
       back={isNarrow && (
         <IconButton ref={backButtonRef} aria-label="Back to conversations" color="inherit" onClick={closeNarrowDetail} sx={{ ml: -1, flex: 'none' }}>
           <ArrowBackRoundedIcon />
@@ -627,21 +603,24 @@ function Inbox({
       <Box data-reserved-region="issue-band" sx={{ flexShrink: 0, mb: 0.5 }}>
         <ReservedNotice
           id="inbox-notice" label="Inbox"
-          status={failedStart ? null : startup}
-          notice={issue && pane !== 'failed' ? { title: issue.title, body: issue.detail, severity: issue.severity }
+          status={startup}
+          notice={listFailure ? null : issue && pane !== 'failed' ? { title: issue.title, body: issue.detail, severity: issue.severity }
             : pane === 'ready' ? chatNotice : null}
         />
+        <RestartAdvice failure={pane === 'loading' || covered ? null : listFailure} />
       </Box>
 
       <Box data-reserved-region="inbox-content" data-region-role="scroll" sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable' }}>
-      {pane === 'opening' ? null : pane === 'failed' ? (
-        issue ? <StateCard ref={failureRef} title={issue.title} body={issue.detail} />
-          : failedStart && <StartupCard ref={failureRef} message={failedStart} />
+      {pane === 'opening' ? null : pane === 'failed' && issue ? (
+        <StateCard ref={failureRef} title={issue.title} body={issue.detail} />
+      ) : pane === 'refused' && listFailure ? (
+        <Box ref={failureRef} tabIndex={-1}><Unavailable>{failureWords(listFailure).title}</Unavailable></Box>
       ) : pane === 'setup' ? (
         connection === 'connected' ? <OnboardingEmptyActivity shows="Conversations" waitingForMessages={collecting} collectionOn={collecting} />
           : connection === 'unknown' ? null : <SetupPrompt title="Set up your browser to see your conversations" />
       ) : (
-        <Covered fill cover={failedStart && <StartupCard message={failedStart} />}>
+          <Covered fill cover={covered && <ChatListPane conversations={[]} isLoading failure={listFailure}
+            onSelectConversation={selectConversation} selectedConversationId={null} />}>
           <InboxGrid ref={inboxGridRef}
             onFocusCapture={({ target }) => {
               focusedAt.current = [cardRef, cardButton].some(({ current }) => current?.contains(target)) ? 'card' : 'elsewhere';
@@ -661,6 +640,7 @@ function Inbox({
                 removals={state.removals}
                 window={state.window}
                 isLoading={pane === 'loading'}
+                failure={covered ? null : listFailure}
                 canSelectConversation={interrupted ? id => id === activeConversationId ||
                   !layout.seen && state.messagePages[id]?.status === 'ready' : undefined}
                 onSelectConversation={selectConversation}
@@ -677,7 +657,7 @@ function Inbox({
             )}
             {!isNarrow && !cardBeside && insights}
           </InboxGrid>
-        </Covered>
+          </Covered>
       )}
       </Box>
     </InboxRoot>

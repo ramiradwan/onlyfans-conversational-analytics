@@ -4,12 +4,15 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { useStore } from 'zustand';
 
 import { Panel, ReservedText, SectionHeader, useReportedStatus, type SectionStatus } from './ui';
+import { asFailure } from '../services/startupCopy';
+import { Missing } from './ui/Missing';
+import { ReadShape } from './ui/ReadShape';
 import { useStartupMessage } from '../hooks/useStartupMessage';
-import { watchModel } from '../hooks/watchModel';
-import { StatusLine } from './ui/ReservedRegion';
 import { StartupStatus } from './ui/StartupStatus';
 import type { EnrollmentCommand } from '../analytics/textAnalysisContract';
+import { watchModel } from '../hooks/watchModel';
 import type { BridgeSessionPayload } from '../protocol';
+import { StatusLine } from './ui/ReservedRegion';
 import { nlpDependenciesApi, type NlpDependenciesApi, type NlpDependencyProfile } from '../services/nlpDependenciesApi';
 import type { TextAnalysisClient } from '../services/textAnalysisClient';
 import { createTextAnalysisExecutionStore, textAnalysisScopeKey, textAnalysisScopeReady } from '../store/textAnalysisExecutionStore';
@@ -96,12 +99,13 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
   const blocked = state.busy || !current || Boolean(state.message) || state.nextAfter !== null || state.recoveryOverflow || state.recoveryConflict
     || state.observations.some((item) => item.state !== 'resolved');
   const feedback = [
-    state.busy ? 'Checking account processing…' : null,
+    state.busy && !startup ? 'Checking account processing…' : null,
     state.message,
     state.recoveryOverflow ? 'Too many changes are waiting. Analysis can’t change yet.' : null,
     state.recoveryConflict ? 'An earlier change doesn’t match. Analysis can’t change yet.' : null,
   ].filter(Boolean).join(' ');
-  const headerStatus: SectionStatus<(typeof PROCESSING_STATUS_LABELS)[number]> | null = startup ? null : state.status === 'error' || state.recoveryOverflow || state.recoveryConflict
+  const failure = asFailure(startup) ?? state.readFailure;
+  const headerStatus: SectionStatus<(typeof PROCESSING_STATUS_LABELS)[number]> | null = startup || failure && !state.recoveryConflict && !state.recoveryOverflow ? null : state.status === 'error' || state.recoveryOverflow || state.recoveryConflict
     ? { label: 'Needs attention', tone: 'warning' }
     : state.busy
       ? { label: 'Checking…', tone: 'default' }
@@ -144,15 +148,16 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
   const summaries = [...Object.values(pauseCopy), ...Object.values(reportCopy), accountSummary];
   return <Panel component="section" aria-label="Account text processing">
     <SectionHeader
-      icon={<AutoModeOutlined />}
+      failure={failure} icon={<AutoModeOutlined />}
       title={preferredProfile ? 'Full report processing' : 'Account text processing'}
       summary={<ReservedText reserve={summaries} text={summary} />}
-      status={headerStatus ?? { label: 'Waiting', tone: 'default' }}
+      status={headerStatus ?? (failure || startup ? null : { label: 'Waiting', tone: 'default' })}
       menu={options} reserveMenu
       statusLabels={PROCESSING_STATUS_LABELS}
     />
     <Stack spacing={1.75} data-journey-state="textanalysis.processing_controls">
-      {startup ? <StartupStatus message={startup} /> : <StatusLine id="processing-feedback" size={{ xs: 20, sm: 20 }} text={feedback || null}
+      {failure && <Missing failure={failure}><ReadShape kind="text" width="65%" /></Missing>}
+      {startup ? typeof startup === 'string' && <StartupStatus message={startup} /> : <StatusLine id="processing-feedback" size={{ xs: 20, sm: 20 }} text={feedback || null}
         summary={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'Needs attention' : state.busy ? 'Checking…' : 'Status'} detailsOnly quietSummary
         tone={state.status === 'error' || state.recoveryOverflow || state.recoveryConflict ? 'error' : 'secondary'} />}
       <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', minHeight: '2.5rem' }}>
@@ -160,7 +165,7 @@ function ExecutionSession({ creatorAccountId, client, dependenciesApi = nlpDepen
           {reviewPending ? <Button size="small" variant="outlined" disabled={state.busy || !ready} onClick={() => {
               if (pending.intent?.kind === 'enrollment_command') setReview(pending.intent.body);
             }}>Review change</Button> : 'Waiting for your last change.'}
-        </Typography> : !current ? <Typography variant="body2">Waiting for account details.</Typography> : (enrolled
+        </Typography> : !current ? !failure && <Typography variant="body2">Waiting for account details.</Typography> : (enrolled
           ? current.state === 'paused'
             ? <Button size="small" variant="outlined" disabled={blocked || !ready || !current.capsule_available} onClick={() => open('resume')}>Resume processing</Button>
             : <Button size="small" variant="outlined" disabled={blocked || !ready} onClick={() => open('pause')}>Pause processing</Button>

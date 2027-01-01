@@ -1,4 +1,4 @@
-import { readStoreData } from './startupReadiness';
+import { readStoreData, type ReadSignal } from './startupReadiness';
 import type { MessagePageResponse } from '../protocol';
 import {
   array,
@@ -50,7 +50,7 @@ export interface MessageApi {
     generation?: string;
     conversationId: string;
     limit?: number;
-    signal?: AbortSignal;
+    signal?: ReadSignal;
   }): Promise<MessagePageResponse>;
 }
 
@@ -69,11 +69,10 @@ function endpoint(baseUrl: string, conversationId: string, before: string | null
 }
 
 export function createMessageApi(options: MessageApiOptions = {}): MessageApi {
-  const request = options.fetch ?? globalThis.fetch.bind(globalThis);
   const baseUrl = options.baseUrl ?? '';
 
-  const read: MessageApi['getPage'] =
-    async ({ before = null, conversationId, around, generation, limit = 50, signal }) => {
+  return {
+    async getPage({ before = null, conversationId, around, generation, limit = 50, signal }) {
       if (!conversationId.trim()) throw new MessageApiError('A conversation is required.');
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
         throw new MessageApiError('Message page size must be between 1 and 100.');
@@ -83,7 +82,7 @@ export function createMessageApi(options: MessageApiOptions = {}): MessageApi {
         url.searchParams.set('around', around);
         url.searchParams.set('generation', generation);
       }
-      const response = await readStoreData('inbox', request, url, {
+      const response = await readStoreData('inbox', options.fetch ?? globalThis.fetch, url, {
         credentials: 'same-origin',
         headers: { Accept: 'application/json' },
         method: 'GET',
@@ -121,20 +120,6 @@ export function createMessageApi(options: MessageApiOptions = {}): MessageApi {
         throw new MessageApiError('Brain returned an invalid message page.', response.status);
       }
       return document as MessagePageResponse;
-    };
-  return {
-    async getPage(input) {
-      const deadline = new AbortController();
-      const timer = setTimeout(() => deadline.abort(), 12000);
-      const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
-      try {
-        const page = await read({ ...input, signal });
-        signal.throwIfAborted();
-        return page;
-      } catch (error) {
-        if (deadline.signal.aborted) throw new MessageApiError('Page deadline reached.', 408);
-        throw error;
-      } finally { clearTimeout(timer); }
     },
   };
 }

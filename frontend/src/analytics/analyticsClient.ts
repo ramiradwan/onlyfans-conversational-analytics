@@ -7,7 +7,7 @@ import {
 } from './analyticsContract';
 import { rangeDates, type AnalyticsDateRange } from './analyticsRange';
 import { INSIGHTS_FULL } from '../config/endpoints';
-import { readStoreData } from '../services/startupReadiness';
+import { readStoreData, type ReadSignal } from '../services/startupReadiness';
 
 const errorDetailSchema = z
   .object({
@@ -20,22 +20,19 @@ const errorDetailSchema = z
   .strict();
 const errorEnvelopeSchema = z.object({ detail: errorDetailSchema }).strict();
 
-export type AnalyticsHttpStatus = 401 | 403 | 404 | 422 | 503;
-
 export class AnalyticsClientError extends Error {
-  readonly status: AnalyticsHttpStatus | null;
+  /** Without an answer there is none. */
+  readonly status: number | null;
   readonly code: string;
   readonly availability: string | null;
-  readonly retryable: boolean;
   /** The first and the last UTC day with messages in the requested dates, none, or null when the service didn't say. */
   readonly days: readonly string[] | null;
 
   constructor(options: {
-    status?: AnalyticsHttpStatus;
+    status?: number;
     code: string;
-    message: string;
+    message?: string;
     availability?: string | null;
-    retryable?: boolean;
     days?: readonly string[] | null;
   }) {
     super(options.message);
@@ -43,7 +40,6 @@ export class AnalyticsClientError extends Error {
     this.status = options.status ?? null;
     this.code = options.code;
     this.availability = options.availability ?? null;
-    this.retryable = options.retryable ?? false;
     this.days = options.days ?? null;
   }
 }
@@ -73,26 +69,20 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
     detail = null;
   }
 
-  const status = [401, 403, 404, 422, 503].includes(response.status)
-    ? (response.status as AnalyticsHttpStatus)
-    : null;
-  const defaults: Record<AnalyticsHttpStatus, { code: string; message: string }> = {
-    401: { code: 'authentication_failed', message: 'Your session ended.' },
-    403: { code: 'account_binding_mismatch', message: 'This account can’t view these analytics.' },
-    404: { code: 'analytics_unavailable', message: 'Analytics aren’t available for this account yet.' },
-    422: { code: 'analytics_request_invalid', message: 'Choose a valid date range.' },
-    503: { code: 'analytics_unavailable', message: 'The app keeps trying.' },
+  const { status } = response;
+  const defaults: Record<number, string> = {
+    401: 'authentication_failed',
+    403: 'account_binding_mismatch',
+    404: 'analytics_unavailable',
+    422: 'analytics_request_invalid',
+    503: 'analytics_unavailable',
   };
-  const fallback = status === null
-    ? { code: 'analytics_http_error', message: 'The app keeps trying.' }
-    : defaults[status];
   return new AnalyticsClientError({
-    status: status ?? undefined,
-    code: detail?.code ?? fallback.code,
+    status,
+    code: detail?.code ?? defaults[status] ?? 'analytics_http_error',
     message: status === 503 && detail?.availability === 'building'
-      ? 'Your analytics are still being prepared.' : fallback.message,
+      ? 'Your analytics are still being prepared.' : undefined,
     availability: detail?.availability ?? null,
-    retryable: detail?.retryable ?? status === 503,
     days: detail?.days,
   });
 }
@@ -100,7 +90,7 @@ async function parseError(response: Response): Promise<AnalyticsClientError> {
 export interface FetchAnalyticsUpdateOptions {
   baseUrl?: string;
   range?: AnalyticsDateRange;
-  signal?: AbortSignal;
+  signal?: ReadSignal;
   fetcher?: typeof fetch;
 }
 
@@ -127,7 +117,6 @@ export async function fetchAnalyticsUpdate(
     throw new AnalyticsClientError({
       code: 'analytics_network_error',
       message: 'The app couldn’t be reached. Check that it’s running.',
-      retryable: true,
     });
   }
   if (!response.ok) throw await parseError(response);

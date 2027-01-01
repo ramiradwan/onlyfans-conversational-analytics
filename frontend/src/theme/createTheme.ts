@@ -15,6 +15,7 @@ import {
   shape,
   typography,
 } from './generated/tokens';
+import './readShapes.css';
 
 type SchemeTokens =
   | typeof semanticIntents.light
@@ -55,6 +56,7 @@ function buildPalette(scheme: SchemeTokens, contrastThreshold: number): PaletteO
     action: { ...scheme.action.state, hoverOpacity: 0 },
     placeholder: scheme.surface.placeholder,
     surface: {
+      textStroke: componentTokens.readShape[scheme === semanticIntents.dark ? 'dark' : 'light'].textStroke,
       subtle: scheme.surface.subtle, glass: scheme.surface.glass,
       controlBorder: scheme.surface.controlBorder, scrollbarThumb: scheme.surface.scrollbarThumb,
       elevation: scheme.surface.elevation, overlay: scheme.surface.overlay,

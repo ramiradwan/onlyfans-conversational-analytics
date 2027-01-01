@@ -323,7 +323,9 @@ checks = {}
 admit_retained_schemas(inspect_retained_state(root), deferred_checks=checks)
 from app import main
 from app.persistence import database
+from app.persistence.migrations import is_unreadable
 from app.services.insights_service import saved_metrics
+from tests.test_connections_between_operations import damage
 
 async def run():
     main.app.state.retained_history_checks = checks
@@ -336,6 +338,15 @@ async def run():
         # A page that opens the account asks for this.
         await manager.project_committed_state(account)
         inbox = manager.projection.window_snapshot(account)
+        if len(sys.argv) > 3:
+            damage(manager.projection.database, table=sys.argv[3])
+            try:
+                manager.projection.catch_up(account)
+                manager.projection.message_rows(account, 'chat-1', before=None, limit=10)
+            except Exception as error:
+                assert is_unreadable(error)
+            else:
+                sys.exit('the damage was not met')
         print(json.dumps([[inbox[part] for part in ('conversations', 'coverage')], [
             summary[part] for part in ('creator_metrics', 'conversation_metrics', 'source_revision')]], default=str))
     finally:
@@ -352,8 +363,8 @@ asyncio.run(run())
         messages=[inbox.raw_message(f"message-{number}") | {"sent_at": sent} for number in range(3)])
     install(root)
 
-    def started():
-        child = subprocess.run([sys.executable, "-B", "-c", script, str(root), inbox.ACCOUNT], cwd=ROOT, text=True,
+    def started(*damaged):
+        child = subprocess.run([sys.executable, "-B", "-c", script, str(root), inbox.ACCOUNT, *damaged], cwd=ROOT, text=True,
                                capture_output=True, timeout=120)
         assert child.returncode == 0, child.stderr[-2000:]
         return json.loads(child.stdout.splitlines()[-1])
@@ -366,6 +377,10 @@ asyncio.run(run())
         assert not list(root.glob("*.quarantine*"))
         for name, content in old.items():
             assert content[-4096:] not in (root / name).read_bytes()
+    # Damage that the running program meets is gone after the next start.
+    for table in ("projection_accounts", "projection_messages"):
+        assert started(table) == before
+        assert started() == before
 
 
 def test_update_leaves_an_unreadable_file_out(tmp_path):
