@@ -3,6 +3,7 @@
 # ADR 0056: Package the complete desktop runtime for Windows managed updates
 
 - Status: Accepted implementation decision; installed qualification and distribution cutover remain release gates.
+- Amended: 2027-01-01 (independent direct desktop updates).
 - Amended: 2026-12-30 (separate direct publication from signing).
 - Decision authority: Product instruction to implement the reviewed MSIX packaging plan.
 - Supersedes: ADR 0050's Inno-only packaging choice and ADR 0009's executable-update mechanism and managed upgrade-checkpoint policy. Their runtime, authority, user-selected backup and retained-data guarantees remain authoritative.
@@ -46,6 +47,18 @@ A separate tag dispatch verifies the approved archive digest, the build and
 signing jobs, and the matching publisher from that attempt. It downloads those
 artifacts by ID and repeats the final package checks before using upload
 credentials. The publication job has no signing authority.
+
+### Independent direct desktop updates
+
+An immutable tag of the form `v<released extension version>-windows.<sequence>`
+selects a new desktop source and a previously published extension. The workflow
+checks the reviewed input revision, desktop tree, sequence, extension source,
+archived attestation and ZIP digest. It stages the archived metadata and uses
+the original ZIP in the signed delivery inventory. The desktop package contains
+no extension code. A new extension still requires the exact extension tag and
+its own engineering attestation. A change to the pinned identity, routes,
+bindings or compatible protocol requires a paired build. The existing signing,
+delivery verification and manual publication controls apply to both routes.
 
 ## Confirmation
 

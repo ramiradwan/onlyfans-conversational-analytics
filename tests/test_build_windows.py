@@ -53,9 +53,11 @@ _STORE_PUBLICATION = """\
         Remove-Item -LiteralPath $storeCandidate -Force
         throw "The Store candidate is not the packaged archive: $($storePackage.Sha256) then $storeCandidateDigest"
     }
-    Invoke-ExtensionBuild `
-        -Arguments ((Get-ExtensionReleaseArguments -Verb "--audit-package") + "--artifact=$storeCandidate") `
-        -FailureMessage "The published Store candidate failed its package audit"
+    if (-not $ReusePublishedAgent) {
+        Invoke-ExtensionBuild `
+            -Arguments ((Get-ExtensionReleaseArguments -Verb "--audit-package") + "--artifact=$storeCandidate") `
+            -FailureMessage "The published Store candidate failed its package audit"
+    }
     Write-Sha256Sums -Directory $installerOutput -RelativePaths @($desktopArtifacts.ToArray() + $storeCandidateName)
     Write-Host "Store candidate ready: $storeCandidate (sha256:$storeCandidateDigest)"
 """
@@ -80,9 +82,11 @@ _STORE_DIGEST_CHECK_REMOVED = """\
     $storeCandidateDigest = Get-Sha256Digest -Path $storeCandidate
 """
 _STORE_AUDIT = """\
-    Invoke-ExtensionBuild `
-        -Arguments ((Get-ExtensionReleaseArguments -Verb "--audit-package") + "--artifact=$storeCandidate") `
-        -FailureMessage "The published Store candidate failed its package audit"
+    if (-not $ReusePublishedAgent) {
+        Invoke-ExtensionBuild `
+            -Arguments ((Get-ExtensionReleaseArguments -Verb "--audit-package") + "--artifact=$storeCandidate") `
+            -FailureMessage "The published Store candidate failed its package audit"
+    }
 """
 
 
