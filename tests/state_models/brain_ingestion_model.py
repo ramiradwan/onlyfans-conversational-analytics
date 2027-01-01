@@ -56,8 +56,9 @@ class ModelMessage:
     direction: str
     stored_version_kept: bool = False
 
-    def observe_text(self, text: str) -> bool:
-        if self.stored_version_kept or self.text == text:
+    def observe(self, text: str, sender: str, sent_at: str, direction: str) -> bool:
+        if self.stored_version_kept or (self.text, self.sender_platform_user_id, self.sent_at, self.direction) == (
+                text, sender, _canonical_time(sent_at), direction):
             return False
         self.stored_version_kept = True
         return True
@@ -780,7 +781,8 @@ class PureBrainIngestionModel:
                             )
                             changed = True
                         else:
-                            changed |= existing.observe_text(m["text"])
+                            changed |= existing.observe(
+                                m["text"], m["sender_platform_user_id"], m["sent_at"], m["direction"])
             elif kind == "coverage_evidence":
                 for rec in records:
                     changed |= self._apply_coverage(rec, snapshot=True)
@@ -960,15 +962,14 @@ class PureBrainIngestionModel:
 
             existing = self.messages.get(cmd.message_id)
             if existing is not None:
-                if (existing.chat_id != cmd.chat_id or existing.sender_platform_user_id != cmd.sender_platform_user_id
-                        or existing.sent_at != _canonical_time(cmd.sent_at) or existing.direction != cmd.direction):
+                if existing.chat_id != cmd.chat_id:
                     return ModelTransitionOutcome(
                         disposition="rejected",
                         committed_source_seq=checkpoint,
                         code="invariant_failed",
                         error_message="immutable message identifier has conflicting content",
                     )
-                marked = existing.observe_text(cmd.text)
+                marked = existing.observe(cmd.text, cmd.sender_platform_user_id, cmd.sent_at, cmd.direction)
                 if marked:
                     self.canonical_revision += 1
                 self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)

@@ -290,6 +290,7 @@ def send_first_message(socket, session, hello):
     )
     socket.send_json(delta)
     assert socket.receive_json()["payload"]["committed_source_seq"] == 1
+    return delta
 
 
 def test_agent_and_bridge_complete_role_specific_handshakes() -> None:
@@ -470,6 +471,8 @@ def test_delete_all_during_upload_reconnects_for_the_authoritative_resume_action
                 # Missing chunks alone do not invalidate the upload or end the session.
                 agent.send_json(early_commit)
                 assert agent.receive_json()["payload"]["code"] == "snapshot_incomplete"
+                with database.read() as db:
+                    assert db.execute("SELECT incomplete FROM message_catchup").fetchone()[0] == 1
             client.portal.call(database.writer.run, deletion.delete_all, DEV_ACCOUNT_ID)
             agent.send_json(following)
             # A second frame makes a missing close observable without a wait.
@@ -480,6 +483,9 @@ def test_delete_all_during_upload_reconnects_for_the_authoritative_resume_action
             with pytest.raises(WebSocketDisconnect) as closed:
                 agent.receive_json()
             assert closed.value.code == 1013
+            if with_checkpoint:
+                with database.read() as db:
+                    assert db.execute("SELECT incomplete FROM message_catchup").fetchone()[0] == 0
 
         with client.websocket_connect("/__test__/agent-protocol") as renewed:
             hello, session = agent_handshake(renewed)
@@ -560,6 +566,55 @@ def test_invalid_ingest_fixture_is_rejected_without_crashing_connection() -> Non
 
             lease = transport_manager.active_agents[DEV_ACCOUNT_ID]
             assert lease.applied_config_revision == REQUIRED_CONFIG_REVISION
+
+
+def incomplete():
+    with transport_manager.canonical_database.read() as db:
+        return [row[0] for row in db.execute("SELECT incomplete FROM message_catchup")]
+
+
+@pytest.mark.parametrize("case", ["another chat", "invalid", "event conflict", "large frame", "sequence gap", "stale fence"])
+def test_the_status_knows_that_a_record_was_refused(case) -> None:
+    with TestClient(app) as client, client.websocket_connect("/__test__/agent-protocol") as agent:
+        hello, session = agent_handshake(agent)
+        commit_fixture_snapshot(agent, session, hello)
+        first = send_first_message(agent, session, hello)
+        assert incomplete() == [0]
+        refused = bind_agent_payload(fixture("ingest.delta"), session, hello)
+        payload = refused["payload"]
+        payload["source_seq"] = 2
+        if case == "another chat":
+            payload["change"]["message"].update(message_id="message-1", chat_id="another-chat")
+        elif case == "invalid":
+            payload["change"]["message"]["message_id"] = ""
+        elif case == "event conflict":
+            payload["event_id"] = first["payload"]["event_id"]
+        elif case == "large frame":
+            refused = fixture_snapshot_frames(session, hello)[0]
+            refused["padding"] = "x" * (512 * 1024)
+        elif case == "sequence gap":
+            payload["source_seq"] = 3
+        else:
+            payload["fencing_token"] = "stale"
+        agent.send_json(refused)
+        answer = agent.receive_json()
+        assert answer["type"] == "ingest.rejected"
+        if case == "large frame":
+            assert answer["payload"]["code"] == "frame_too_large"
+        assert incomplete() == [int(case not in {"sequence gap", "stale fence"})]
+
+
+def test_superseded_connection_cannot_report_a_refusal() -> None:
+    with TestClient(app) as client, client.websocket_connect("/__test__/agent-protocol") as old:
+        hello, session = agent_handshake(old)
+        invalid = bind_agent_payload(fixture("ingest.delta"), session, hello)
+        invalid["payload"]["change"]["message"]["message_id"] = ""
+        with client.websocket_connect("/__test__/agent-protocol") as current:
+            agent_handshake(current)
+            assert incomplete() == [0]
+            old.send_json(invalid)
+            assert old.receive_json()["type"] == "ingest.rejected"
+            assert incomplete() == [0]
 
 
 @pytest.mark.parametrize(
@@ -2557,6 +2612,7 @@ def test_live_coverage_repair_is_bounded_and_new_messages_resume():
         assert request["payload"]["expected_next_source_seq"] == checkpoint + 1
         for _ in range(3):
             assert agent.receive_json()["payload"]["code"] == "invariant_failed"
+        assert incomplete() == [0]
         # A snapshot that did not advance cannot trigger another request for
         # the same frozen data. Retrying the identical batch stays bounded.
         repair(checkpoint, checkpoint + 4, accepted=False)

@@ -338,8 +338,11 @@ class Harness:
         message = self.message("a7-message", "base"); self.frame(message, "commit_delta")
         edited = self.message("a7-message", "base", text="changed")
         assert self.frame(edited, "commit_delta", "A07").disposition == "accepted"
-        changed_sender = replace(self.message("a7-message", "base"), sender_platform_user_id="other")
-        assert self.frame(changed_sender, "commit_delta", "A07").disposition == "rejected"
+        for change in dict(sender_platform_user_id="other"), dict(sent_at="2026-07-19T10:00:01Z"), dict(direction="outbound"):
+            again = replace(self.message("a7-message", "base"), **change)
+            assert self.frame(again, "commit_delta", "A07").disposition == "accepted"
+        other_chat = self.message("a7-message", "recover-a6-chat")
+        assert self.frame(other_chat, "commit_delta", "A07").disposition == "rejected"
         self._recover("a7", "A07")
         assert self.frame(self.chat("base", fan="different"), "commit_delta", "A08").disposition == "rejected"
         self._recover("a8", "A08")

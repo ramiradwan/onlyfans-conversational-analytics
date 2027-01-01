@@ -71,6 +71,30 @@ def parse_valid_fixture(path: Path) -> object:
 VALID_FIXTURES = sorted(path for path in FIXTURE_ROOT.glob("*.json"))
 
 
+def test_year_zero_is_limited_to_site_times():
+    from app.protocol.common import RawChat, RawMessage
+
+    at = "0000-02-29T23:59:59.999Z"
+    chat = dict(record_kind="full", chat_id="1", platform_user_id="1", display_name=None, updated_at=at)
+    message = json.loads((FIXTURE_ROOT / "ingest.delta.json").read_text(encoding="utf-8"))["payload"]["change"]["message"]
+    for model, record, field in ((RawChat, chat, "updated_at"), (RawMessage, message, "sent_at")):
+        value = model.model_validate_json(json.dumps(record | {field: at}))
+        assert value.model_dump(mode="json")[field] == "0001-01-01T00:00:00Z"
+    presence = json.loads((FIXTURE_ROOT / "presence.observed.json").read_text(encoding="utf-8"))
+    presence["payload"]["observed_at"] = at
+    with pytest.raises(ValidationError):
+        AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(presence))
+
+
+@pytest.mark.parametrize("at", ["0000-no", "0000-02-30T00:00:00.000Z", "0000-01-01T00:00:00",
+                                "0000-01-01T24:00:00.000Z", "0000-01-01T00:00:00.000Zx"])
+def test_year_zero_requires_a_complete_site_timestamp(at):
+    frame = json.loads((FIXTURE_ROOT / "ingest.delta.json").read_text(encoding="utf-8"))
+    frame["payload"]["change"]["message"]["sent_at"] = at
+    with pytest.raises(ValidationError):
+        AGENT_TO_BRAIN_ADAPTER.validate_json(json.dumps(frame))
+
+
 def test_delivery_contract_is_required_even_when_resuming_a_current_checkpoint():
     frame = json.loads((FIXTURE_ROOT / "agent.hello.json").read_text(encoding="utf-8"))
     assert frame["payload"].pop("delivery_contract") == "confirmed-baseline-v2"

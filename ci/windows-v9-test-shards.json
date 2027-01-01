@@ -83,6 +83,7 @@
     "tests/stateful/test_analytics_equivalence.py": 5,
     "tests/stateful/test_brain_ingestion.py": 2,
     "tests/stateful/test_brain_persistent_ingestion.py": 7,
+    "tests/test_accepted_records.py": 7,
     "tests/test_access_document.py": 8,
     "tests/test_access_records_end.py": 7,
     "tests/test_account_binding_resolver.py": 3,
@@ -680,21 +681,21 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "c0a4def7df4117a4f8f14865125b54053a17a920d7641a24e15f872770263c09",
+    "inventory_sha256": "9991d659d281864b593d10bf6b237fffeae1a840e4eafab1f5435afbae7686c3",
     "changes": {
       "full": {
         "added": [
-          "tests/test_access_records_end.py"
+          "tests/test_accepted_records.py"
         ],
         "removed": [],
         "modeled_load": {
-          "1": 1289,
-          "2": 2873,
-          "3": 4563,
+          "1": 1296,
+          "2": 2872,
+          "3": 4564,
           "4": 2156,
           "5": 1231,
-          "6": 1346,
-          "7": 1016,
+          "6": 1353,
+          "7": 1026,
           "8": 1440
         }
       },

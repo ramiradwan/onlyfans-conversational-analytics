@@ -604,6 +604,12 @@ class CreatorVaultRetention:
 
     @staticmethod
     def _ensure_policy(connection: sqlite3.Connection, creator_account_id: str, now: str) -> None:
+        # Even an ignored head insert runs the account's change tracking triggers.
+        if connection.execute(
+            "SELECT 1 FROM account_heads JOIN archive_policies USING(creator_account_id) WHERE creator_account_id=?",
+            (creator_account_id,),
+        ).fetchone():
+            return
         connection.execute(
             "INSERT OR IGNORE INTO account_heads(creator_account_id,updated_at) VALUES (?,?)",
             (creator_account_id, now),
@@ -656,14 +662,6 @@ class CreatorVaultRetention:
         current = connection.execute("PRAGMA user_version").fetchone()[0] >= 41
         owned = []
         refresh = []
-        where = "creator_account_id=?"
-        parameters = [creator_account_id]
-        if scope_kind == "message":
-            where += " AND message_id=? AND lifecycle_origin='creator_import'"
-            parameters.append(scope_key)
-        elif conversations is not None:
-            where += " AND chat_id IN (SELECT value FROM json_each(?))"
-            parameters.append(json.dumps(conversations))
         if scope_kind == "participant" and current:
             # The barrier trigger creates missing mappings. Only a live deletion
             # can advance existing ones after checking current ownership.
@@ -677,6 +675,33 @@ class CreatorVaultRetention:
                 owned.append(chat)
                 if mapped:
                     refresh.append(chat)
+            # The site uses the participant ID as the chat ID. Prefer evidence of a different owner.
+            if scope_key not in owned and not connection.execute(
+                """SELECT 1 FROM account_chats WHERE creator_account_id=?1 AND chat_id=?2 AND platform_user_id<>?2
+                   UNION ALL SELECT 1 FROM account_messages WHERE creator_account_id=?1 AND chat_id=?2
+                       AND direction='inbound' AND sender_platform_user_id<>?2
+                   UNION ALL SELECT 1 FROM snapshot_chat_records WHERE creator_account_id=?1 AND chat_id=?2
+                       AND is_tombstone=0 AND platform_user_id<>?2
+                   UNION ALL SELECT 1 FROM snapshot_message_records WHERE creator_account_id=?1 AND chat_id=?2
+                       AND is_tombstone=0 AND direction='inbound' AND sender_platform_user_id<>?2
+                   LIMIT 1""", (creator_account_id, scope_key),
+            ).fetchone():
+                owned.append(scope_key)
+                refresh.append(scope_key)
+                if scope_key not in conversations and connection.execute(
+                    "SELECT 1 FROM account_chats WHERE creator_account_id=? AND chat_id=?",
+                    (creator_account_id, scope_key),
+                ).fetchone():
+                    conversations.append(scope_key)
+        where = "creator_account_id=?"
+        parameters = [creator_account_id]
+        if scope_kind == "message":
+            where += " AND message_id=? AND lifecycle_origin='creator_import'"
+            parameters.append(scope_key)
+        elif conversations is not None:
+            where += " AND chat_id IN (SELECT value FROM json_each(?))"
+            parameters.append(json.dumps(conversations))
+        if scope_kind == "participant" and current:
             # In a mixed chat, other people's sends must not extend this cutoff.
             where += " AND (sender_platform_user_id=? OR chat_id IN (SELECT value FROM json_each(?)))"
             parameters.extend([scope_key, json.dumps(owned)])
@@ -701,15 +726,20 @@ class CreatorVaultRetention:
             purge_message_conflicts(connection, creator_account_id,
                 """SELECT message_id FROM account_messages WHERE creator_account_id=?
                    AND chat_id IN (SELECT value FROM json_each(?))""", creator_account_id, json.dumps(owned))
-        connection.execute(
-            """INSERT INTO deletion_barriers(
-                   creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance)
-               VALUES (?,?,?,?,?,?)
-               ON CONFLICT(creator_account_id,scope_kind,scope_key) DO UPDATE SET
-                   deletion_revision=excluded.deletion_revision,deleted_at=excluded.deleted_at,
-                   provenance=excluded.provenance""",
-            (creator_account_id, scope_kind, scope_key, revision, _iso(now), provenance),
-        )
+        # The prior cutoff already tells us which set of deletion triggers to prepare.
+        if previous:
+            connection.execute(
+                """UPDATE deletion_barriers SET deletion_revision=?,deleted_at=?,provenance=?
+                   WHERE creator_account_id=? AND scope_kind=? AND scope_key=?""",
+                (revision, _iso(now), provenance, creator_account_id, scope_kind, scope_key),
+            )
+        else:
+            connection.execute(
+                """INSERT INTO deletion_barriers(
+                       creator_account_id,scope_kind,scope_key,deletion_revision,deleted_at,provenance)
+                   VALUES (?,?,?,?,?,?)""",
+                (creator_account_id, scope_kind, scope_key, revision, _iso(now), provenance),
+            )
         if refresh:
             connection.executemany("INSERT INTO participant_deletion_refresh VALUES (?,?,?,?,?)",
                 ((creator_account_id, scope_key, chat, revision, _iso(now)) for chat in refresh))
@@ -810,6 +840,12 @@ class CreatorVaultRetention:
                                (creator_account_id,))
             connection.execute("DELETE FROM account_messages WHERE creator_account_id=?", (creator_account_id,))
             connection.execute("DELETE FROM account_chats WHERE creator_account_id=?", (creator_account_id,))
+            return
+        # The mapping already erased owned chats. Only a sender in another chat needs a second purge.
+        if scope_kind == "participant" and not connection.execute(
+            "SELECT 1 FROM account_messages WHERE creator_account_id=? AND sender_platform_user_id=? LIMIT 1",
+            (creator_account_id, scope_key),
+        ).fetchone():
             return
         column = {"message": "message_id", "conversation": "chat_id",
                   "participant": "sender_platform_user_id"}[scope_kind]

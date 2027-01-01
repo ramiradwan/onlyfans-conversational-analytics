@@ -10,15 +10,16 @@ import { InMemoryIngestionStorage } from './in-memory-ingestion-storage.mjs';
 import { createSignerReleaseFixture } from './signer-release-fixture.mjs';
 import { traversalConfiguration, TRAVERSAL_ACCOUNT, TRAVERSAL_CREATOR, TRAVERSAL_TIME } from './signer-traversal-scenario.mjs';
 
-async function readBySigner(outbox, list) {
+const lastMessages = list => list.filter(item => item.lastMessage?.id).map(({ withUser: { id }, lastMessage }) => ({
+  id: lastMessage.id, chatUserId: id, fromUser: { id }, text: 'Synthetic', createdAt: TRAVERSAL_TIME }));
+
+export async function readBySigner(outbox, list, messages = lastMessages(list)) {
   const fixture = createSignerReleaseFixture();
   fixture.reply = request => {
     if (request.operation === 'identity') return fixture.response({ id: TRAVERSAL_CREATOR });
     if (request.operation !== 'message-page') return fixture.response({ list, hasMore: false });
     const id = new URL(request.url).pathname.split('/').at(-2);
-    const last = list.find(item => item.withUser.id === id).lastMessage;
-    return fixture.response({ list: last?.id ? [{ id: last.id, chatUserId: id, fromUser: { id }, text: 'Synthetic',
-      createdAt: TRAVERSAL_TIME }] : [], hasMore: false });
+    return fixture.response({ list: messages.filter(message => message.chatUserId === id), hasMore: false });
   };
   const configuration = traversalConfiguration({ page_size: list.length, pages_per_wake: 50 });
   const coordinator = new HistoryAcquisitionCoordinator({ outbox, signer: await fixture.createProvider(),
@@ -29,7 +30,7 @@ async function readBySigner(outbox, list) {
   coordinator.stop();
 }
 
-async function observeOnPage(outbox, list) {
+export async function observeOnPage(outbox, list, messages = []) {
   const posts = [];
   const identity = createPageIdentity('full', message => posts.push(message));
   const page = createPageObservations(identity);
@@ -38,6 +39,7 @@ async function observeOnPage(outbox, list) {
   identity.resume();
   respond('/api2/v2/users/me', { id: TRAVERSAL_CREATOR });
   respond('/api2/v2/chats', { list });
+  for (const message of messages) respond(`/api2/v2/chats/${message.chatUserId}/messages`, { list: [message], hasMore: false });
   for (const { observation } of posts.filter(isCaptureEnvelope)) {
     delete observation.page_epoch;
     await outbox.enqueue(mapPlatformObservation(observation).change);
