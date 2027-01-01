@@ -15,6 +15,12 @@ import { profileLabels, type ProfileLabels } from './profile-labels.mts';
 import { isRecord } from '../contracts/values.mts';
 
 type PageMessage = CaptureEnvelope | PreviewEnvelope | ProvisioningIdentityEnvelope;
+type IdentityResult = {
+  accountId: string | null;
+  confirmed: boolean;
+  labels?: ProfileLabels;
+  captureGeneration?: number;
+};
 
 export interface Ownership {
   readonly creatorPlatformUserId: string | null;
@@ -40,6 +46,8 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
   const pendingPreview: PreviewObservation[] = [];
   let pageEpoch = crypto.randomUUID();
   let identityRequestSequence = 0;
+  const pendingIdentityReads = new Set<number>();
+  let deferredIdentity: IdentityResult | null = null;
 
   function postPageMessage(message: PageMessage) {
     if (active && forwarding) post(message);
@@ -86,8 +94,13 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     return active && forwarding && ownership.forwarding && ownership.captureGeneration === captureGeneration;
   }
 
+  function conflictingIdentity() {
+    return deferredIdentity !== null && creatorPlatformUserId !== null
+      && deferredIdentity.accountId !== creatorPlatformUserId;
+  }
+
   function canReadMessages(ownership: Ownership) {
-    if (!currentCapture(ownership)) return false;
+    if (!currentCapture(ownership) || conflictingIdentity()) return false;
     // Preview may receive the first counts before the initial account response.
     if (mode === 'preview') return ownership.previewGeneration === previewGeneration;
     return mode === 'full' && creatorPlatformUserId !== null
@@ -125,14 +138,37 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
   }
 
   function withdrawIdentity() {
-    identityRequestSequence += 1;
+    cancelIdentityReads();
     socketAccountGeneration += 1;
     pageEpoch = crypto.randomUUID();
     replaceCreatorIdentity(null, false);
   }
 
-  function currentIdentityRead(sequence: number | null) {
-    return active && sequence === identityRequestSequence;
+  function cancelIdentityReads() {
+    pendingIdentityReads.clear();
+    deferredIdentity = null;
+  }
+
+  function currentIdentityRead(sequence: number | null): sequence is number {
+    return active && sequence !== null && pendingIdentityReads.has(sequence);
+  }
+
+  // Only the latest issued result wins. A 400 has no result, so keep the
+  // most recent earlier outcome until all newer requests have answered.
+  function finishIdentityRead(sequence: number, result: IdentityResult | null) {
+    pendingIdentityReads.delete(sequence);
+    if (result) {
+      for (const older of pendingIdentityReads) {
+        if (older > sequence) break;
+        pendingIdentityReads.delete(older);
+      }
+      deferredIdentity = result;
+    }
+    if (pendingIdentityReads.size || !deferredIdentity) return;
+    const outcome = deferredIdentity;
+    deferredIdentity = null;
+    replaceCreatorIdentity(outcome.accountId, outcome.confirmed,
+      outcome.captureGeneration === captureGeneration ? outcome.labels : {});
   }
 
   function updateCreatorIdentity(pathname: string, body: unknown, requestSequence: number | null, ownership: Ownership) {
@@ -142,12 +178,13 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     const accountId = identifier(profile?.id);
     // Account switches still matter while paused. Only an uninterrupted Full setup or Full read owns labels.
     const labels = mode !== 'preview' && currentCapture(ownership)
-      ? { display_name: profile?.name, username: profile?.username } : {};
-    replaceCreatorIdentity(accountId, accountId !== null, labels);
+      ? profileLabels({ display_name: profile?.name, username: profile?.username }) : {};
+    finishIdentityRead(requestSequence, { accountId, confirmed: accountId !== null, labels, captureGeneration });
   }
 
   function failIdentity(sequence: number | null, status?: number) {
-    if (currentIdentityRead(sequence)) replaceCreatorIdentity(null, status === 401 || status === 403);
+    if (!currentIdentityRead(sequence)) return;
+    finishIdentityRead(sequence, status === 400 ? null : { accountId: null, confirmed: status === 401 || status === 403 });
   }
 
   function refreshIdentity() {
@@ -164,7 +201,7 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     const generation = socketAccountGeneration;
     let socketCreatorId = creatorPlatformUserId;
     return () => {
-      if (!active || !forwarding || mode === 'identity' || generation !== socketAccountGeneration) return null;
+      if (!active || !forwarding || mode === 'identity' || generation !== socketAccountGeneration || conflictingIdentity()) return null;
       const currentCreator = mode === 'preview' ? previewCreatorId : creatorPlatformUserId;
       if (currentCreator === null && mode === 'full') return null;
       if (currentCreator !== null) {
@@ -190,7 +227,10 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     get mode() { return mode; },
     get forwarding() { return forwarding; },
     get previewCreatorId() { return previewCreatorId; },
-    startIdentityRead() { return ++identityRequestSequence; },
+    startIdentityRead() {
+      pendingIdentityReads.add(++identityRequestSequence);
+      return identityRequestSequence;
+    },
     currentIdentityRead,
     requestOwnership,
     canReadMessages,
@@ -206,12 +246,12 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     configure(nextMode: CaptureMode) {
       if (!active || mode === nextMode) return;
       pause();
-      identityRequestSequence += 1;
+      cancelIdentityReads();
       mode = nextMode;
     },
     reset() {
       pause();
-      identityRequestSequence += 1;
+      cancelIdentityReads();
       socketAccountGeneration += 1;
       creatorPlatformUserId = null;
       previewCreatorId = null;
@@ -220,6 +260,7 @@ export function createPageIdentity(initialMode: CaptureMode, post: (message: Pag
     },
     stop() {
       pause();
+      cancelIdentityReads();
       active = false;
       previewCreatorId = null;
     },

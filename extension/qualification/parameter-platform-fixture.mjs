@@ -10,7 +10,7 @@ export function signature(rule, time, pathname, identity) {
   return [rule.format.prefix, hash, sum.toString(16), rule.format.suffix].join(':');
 }
 
-export function platformDocument(revision) {
+export function platformDocument(revision, { loadOnly = false } = {}) {
   // Native polling belongs to the fixture platform. A failed dependency drops
   // captures; its next fresh poll supplies another real native observation.
   // This does not navigate/reload a customer's document or fabricate a getter.
@@ -24,7 +24,8 @@ export function platformDocument(revision) {
       await fetch(pathname,{headers:{accept:'application/json','app-token':'synthetic-app-token','x-bc':'synthetic-browser-context',
         'x-of-rev':rule.source_revision,time,sign:[rule.format.prefix,hash,checksum.toString(16),rule.format.suffix].join(':')}});
     }
-    setInterval(()=>nativeIdentity().catch(()=>{}),500); nativeIdentity().catch(()=>{});
+    ${loadOnly ? "fetch('/startup').then(nativeIdentity);" :
+      'setInterval(()=>nativeIdentity().catch(()=>{}),500); nativeIdentity().catch(()=>{});'}
   </script>`;
 }
 

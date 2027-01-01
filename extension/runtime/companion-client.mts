@@ -26,12 +26,15 @@ import {
   createConnectionRecovery, CONNECTION_STABLE_MS, CONNECTION_RECONCILE_ALARM,
 } from './recovery-backoff.mts';
 import { PARAMETER_ALARM } from './signing-parameters.mts';
+import { PROVISIONING_IDENTITY_STORAGE_KEY } from '../transport/provisioning-contexts.mts';
+import { PROVISIONING_IDENTITY_MESSAGE_TYPE, PROVISIONING_IDENTITY_RESET_TYPE } from '../capture/envelopes.mts';
 
 export { PAIRING_PORT_NAME, type PairingOwner, type PairingState, type PairOptions } from './companion-popup.mts';
 
 export interface CompanionOptions extends ControlCallbacks, ReportSources {
   chromeApi?: typeof chrome;
   allowsFull: () => boolean;
+  hasPermission?: () => Promise<boolean>;
   allowsControl?: () => boolean;
   readinessConsentEpoch?: () => string | null;
   detectedAccountId: () => Promise<string | null>;
@@ -46,6 +49,8 @@ export interface CompanionOptions extends ControlCallbacks, ReportSources {
   loadTrust?: () => Promise<GrantTrust>;
 }
 export type CompanionClient = ReturnType<typeof createCompanionClient>;
+export const CONNECTION_BLOCKS = Object.freeze(['consent', 'permission', 'account', 'account_changed'] as const);
+type Admission = { account: string } | { blocked: typeof CONNECTION_BLOCKS[number] };
 type EventRecord = { at: number; event: string };
 type ControlSession = { channel: CompanionChannel; controller: AbortController; openedAt: number };
 
@@ -78,7 +83,7 @@ function validatedAnalysisReadiness(value: unknown) {
 }
 
 export function createCompanionClient({
-  chromeApi = globalThis.chrome, allowsFull, detectedAccountId,
+  chromeApi = globalThis.chrome, allowsFull, detectedAccountId, hasPermission,
   // Paused Full keeps a control-only session so the desktop app can resume it.
   allowsControl = () => false,
   readinessConsentEpoch = () => null,
@@ -166,18 +171,40 @@ export function createCompanionClient({
     active?.channel.close(); active = null;
     connecting = null;
   }
-  async function permitted(expected: string | null = null) {
-    if (!allowsFull?.()) throw failure();
+  async function admission(expected?: string): Promise<Admission> {
+    if (!allowsFull()) return { blocked: 'consent' };
+    if (hasPermission && !await hasPermission()) return { blocked: 'permission' };
     const account = await detectedAccountId();
-    if (typeof account !== 'string' || !account || (expected !== null && account !== expected)) throw failure();
-    return account;
+    if (!allowsFull()) return { blocked: 'consent' };
+    if (typeof account !== 'string' || !account) return { blocked: 'account' };
+    if (expected !== undefined && account !== expected) return { blocked: 'account_changed' };
+    return { account };
   }
-  async function connect(controls: CallControls = {}, requestId?: string, onConnectionStart?: ConnectionOwner) {
+  async function permitted(expected?: string) {
+    const result = await admission(expected);
+    if ('blocked' in result) throw failure();
+    return result.account;
+  }
+  // Null waits for an authority change. Zero admits an eligible caller now.
+  async function retryAfterMs(expected?: string, failed = false) {
+    try {
+      const result = await admission(expected);
+      if ('blocked' in result) return null;
+      if (!failed && active?.accountId === result.account && !active.channel.closed) return 0;
+      if (!failed) return await recovery.retryAfterMs();
+    } catch { /* An unavailable dependency needs a bounded retry. */ }
+    return recovery.afterFailure();
+  }
+  async function connect(controls: CallControls = {}, requestId?: string, onConnectionStart?: ConnectionOwner, expected?: string) {
+    controls.signal?.throwIfAborted(); controls.assertCurrent?.();
+    const version = generation;
     const controller = new AbortController();
     const signal = controls.signal ? AbortSignal.any([controller.signal, controls.signal]) : controller.signal;
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
-      const connected = await abortable(connectCurrent({ ...controls, signal }, requestId, onConnectionStart), signal);
+      const account = await abortable(permitted(expected), signal);
+      if (version !== generation) throw failure();
+      const connected = await abortable(connectCurrent(account, { ...controls, signal }, requestId, onConnectionStart), signal);
       signal.throwIfAborted(); controls.assertCurrent?.();
       return connected;
     }
@@ -188,10 +215,8 @@ export function createCompanionClient({
     finally { clearTimeout(timer); }
   }
   async function connectCurrent(
-    controls: CallControls & { signal: AbortSignal }, requestId?: string, onConnectionStart?: ConnectionOwner,
+    accountId: string, controls: CallControls & { signal: AbortSignal }, requestId?: string, onConnectionStart?: ConnectionOwner,
   ): Promise<Connection> {
-    controls.signal?.throwIfAborted(); controls.assertCurrent?.();
-    const accountId = await permitted();
     controls.signal.throwIfAborted(); controls.assertCurrent?.();
     if (active && active.accountId !== accountId) invalidate();
     if (active && !active.channel.closed && active.accountId === accountId) {
@@ -350,7 +375,7 @@ export function createCompanionClient({
   }
   function scheduleControl(delay: number) {
     if (controlRetryTimer !== null) return;
-    controlRetryTimer = timers.setTimeout(() => { controlRetryTimer = null; void ensureControl(); }, Math.max(1_000, delay));
+    controlRetryTimer = timers.setTimeout(() => { controlRetryTimer = null; void ensureControl(); }, delay);
   }
   // While paused from Full, hold a control-only session: it authenticates the
   // pinned identity, reports browser state, and accepts controls. It unlocks no
@@ -392,15 +417,14 @@ export function createCompanionClient({
         record('control-close', { code: channel.closeCode ?? null, reason: channel.closeReason ?? null });
         if (now() - opened.openedAt >= CONNECTION_STABLE_MS) void recovery.stable().catch(() => undefined);
         notifySurfaces();
-        if (allowsControl() && !allowsFull?.()) void recovery.retryAfterMs().then(scheduleControl, () => scheduleControl(60_000));
+        if (allowsControl() && !allowsFull?.()) void recovery.afterFailure().then(scheduleControl);
       });
       notifySurfaces();
       await sendSurface();
-    })().catch(async (error: unknown) => {
+    })().catch(async () => {
       controller.abort();
       if (controlOpening?.controller !== controller || !allowsControl() || allowsFull() || generation !== version) return;
-      const retry = error && typeof error === 'object' && 'retryAfterMs' in error && typeof error.retryAfterMs === 'number'
-        ? error.retryAfterMs : await recovery.retryAfterMs().catch(() => 60_000);
+      const retry = await recovery.afterFailure();
       if (controlOpening?.controller === controller) scheduleControl(retry);
     }).finally(() => {
       if (controlOpening?.controller !== controller) return;
@@ -517,12 +541,21 @@ export function createCompanionClient({
   }
 
   const adapters = createCompanionAdapters({
-    active: () => active, connect, allowsFull, record, recovery, timers, scheduleStable, now,
+    active: () => active, connect, allowsFull, record, retryAfterMs, timers, scheduleStable, now,
   });
   const { webSocketFactory, configAdapter, saveReconnectAuthTicket } = adapters;
+  function onAccountChange(listener: () => void) {
+    const changed = (changes: object, area: string) => {
+      if (area === 'session' && Object.hasOwn(changes, PROVISIONING_IDENTITY_STORAGE_KEY)) listener();
+    };
+    chromeApi.storage.onChanged?.addListener(changed);
+    return () => chromeApi.storage.onChanged?.removeListener(changed);
+  }
   const adapter = Object.freeze({
     invalidate,
     ensureControl,
+    onAccountChange,
+    bindingRetryAfterMs: (failed: boolean) => retryAfterMs(undefined, failed),
     async retryOnFocus() {
       const version = generation;
       const eligible = () => generation === version && !active && !connecting && !control && !controlOpening
@@ -548,9 +581,11 @@ export function createCompanionClient({
       (await store()).close(); storePromise = null; installationPromise = null;
     },
     onWake(listener: () => void) {
-      // Focus is handled by consent. Status reads must never feed back into connection attempts.
+      const removeAccountListener = onAccountChange(listener);
+      // Wait for the stored account. The incoming message precedes validation and persistence.
       const message = (value: unknown) => {
         if (isRecord(value) && (value.type === FOCUS_MESSAGE_TYPE
+          || value.type === PROVISIONING_IDENTITY_MESSAGE_TYPE || value.type === PROVISIONING_IDENTITY_RESET_TYPE
           || value.type === UI_SNAPSHOT_MESSAGE_TYPE || value.type === UI_STATUS_MESSAGE_TYPE)) return;
         listener();
       };
@@ -560,6 +595,7 @@ export function createCompanionClient({
       const alarm = (value: chrome.alarms.Alarm) => { if ([CONNECTION_RECONCILE_ALARM, PARAMETER_ALARM].includes(value?.name)) listener(); };
       chromeApi.alarms?.onAlarm?.addListener(alarm);
       return () => {
+        removeAccountListener();
         chromeApi.runtime.onMessage.removeListener(message);
         for (const event of events) event.removeListener?.(listener);
         chromeApi.alarms?.onAlarm?.removeListener?.(alarm);

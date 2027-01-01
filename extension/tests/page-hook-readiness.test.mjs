@@ -515,6 +515,81 @@ test('failed identity responses clear ownership but same-document navigation ret
   assert.equal(h.captures().length, 1);
 });
 
+test('a rejected request form alone keeps the account, epoch and outstanding captures', async () => {
+  const h = harness();
+  await h.respond('/api2/v2/users/me', { id: 'creator-a', name: 'Synthetic' });
+  const original = h.posts.at(-1);
+  const xhr = new h.Xhr(); xhr.open('GET', '/api2/v2/chats'); xhr.send();
+  const before = h.posts.length;
+  await h.respond('/api2/v2/users/me', {}, 400);
+  assert.equal(h.posts.length, before);
+  h.control('refresh_identity');
+  assert.deepEqual(h.posts.at(-1), original);
+  xhr.complete({ list: [chat] });
+  assert.equal(h.captures()[0].observation.page_epoch, original.page_epoch);
+  assert.equal(h.requests(), 2);
+});
+
+for (const refusalFirst of [true, false]) {
+  for (const signOut of [false, true]) {
+    test(`an overlapping 400 preserves the page account read (400 first=${refusalFirst}, sign-out=${signOut})`, async () => {
+      const h = harness();
+      const me = '/api2/v2/users/me';
+      await h.respond(me, { id: 'creator-a' });
+      const epoch = h.posts.at(-1).page_epoch;
+      const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+      const stale = new h.Xhr(); stale.open('GET', '/api2/v2/chats'); stale.send();
+      if (signOut) await h.respond(me, {}, 401);
+      const previous = h.posts.at(-1);
+      const page = new h.Xhr(); page.open('GET', me); page.send();
+      let rejectForm;
+      h.setFetch(() => new Promise(resolve => { rejectForm = () => resolve(new Response('{}', { status: 400 })); }));
+      const check = h.window.fetch(me);
+      if (refusalFirst) { rejectForm(); await check; }
+      else page.complete({ id: 'creator-b' });
+      await flush();
+      assert.deepEqual(h.posts.at(-1), previous);
+      if (!refusalFirst || signOut) {
+        const uncertain = new h.Xhr(); uncertain.open('GET', '/api2/v2/chats'); uncertain.send();
+        uncertain.complete({ list: [chat] });
+        socket.emit({ type: 'new_message', data: message });
+        assert.equal(h.captures().length, 0);
+      }
+      if (refusalFirst) page.complete({ id: 'creator-b' });
+      else { rejectForm(); await check; }
+      await flush();
+      const current = h.posts.at(-1);
+      assert.equal(current.authenticated_profile?.creator_account_id, 'creator-b');
+      assert.notEqual(current.page_epoch, epoch);
+      stale.complete({ list: [chat] });
+      socket.emit({ type: 'new_message', data: message });
+      assert.equal(h.captures().length, 0);
+      await h.respond('/api2/v2/chats', { list: [chat] });
+      assert.deepEqual(h.captures().map(({ observation: o }) => [o.creator_platform_user_id, o.page_epoch]),
+        [['creator-b', current.page_epoch]]);
+    });
+  }
+}
+
+test('a later 400 cannot revive a superseded result after sign-out or withdrawal', async () => {
+  for (const status of [401, 403, 503, 'withdraw']) {
+    const h = harness();
+    const me = '/api2/v2/users/me';
+    await h.respond(me, { id: 'creator-a' });
+    const issue = () => { const xhr = new h.Xhr(); xhr.open('GET', me); xhr.send(); return xhr; };
+    const older = issue(), newer = issue(), check = issue();
+    older.complete({ id: 'creator-b' });
+    if (status === 'withdraw') { h.control('withdraw_identity'); newer.complete({}, 400); }
+    else newer.complete({}, status);
+    check.complete({}, 400);
+    const last = h.posts.at(-1);
+    if (status === 401 || status === 403) assert.equal(last.authenticated_profile, null);
+    else assert.equal(last.type, 'ofca.provisioning.identity.reset');
+    await h.respond('/api2/v2/chats', { list: [chat] });
+    assert.equal(h.captures().length, 0);
+  }
+});
+
 test('XHR send and socket creation retain their original ownership across account switches', async () => {
   const h = harness();
   await h.respond('/api2/v2/users/me', { id: 'creator-a' });
@@ -638,6 +713,22 @@ test('Preview waits for identity, keeps it across SPA navigation, and rejects st
   assert.equal(h.posts.length, count);
 });
 
+test('Preview keeps the first counts while two account reads overlap', async () => {
+  const h = harness('preview');
+  const [first, second] = ['/api2/v2/init', '/api2/v2/users/me'].map(path => {
+    const read = new h.Xhr(); read.open('GET', path); read.send();
+    return read;
+  });
+  const socket = new h.window.WebSocket('wss://ws2.onlyfans.com/ws');
+  first.complete({ user: { id: 'creator-a' } });
+  await h.respond('/api2/v2/chats', { list: [chat] });
+  socket.emit({ type: 'new_message', data: message });
+  assert.equal(h.posts.length, 0);
+  second.complete({ id: 'creator-a' });
+  await flush();
+  assert.deepEqual(h.posts.map(post => [post.observation.kind, post.observation.creator_id]),
+    [['chat', 'creator-a'], ['message', 'creator-a']]);
+});
 
 test('Full page socket lifecycle publishes readiness changes', () => {
   const h = harness();

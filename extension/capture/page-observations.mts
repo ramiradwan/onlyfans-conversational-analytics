@@ -155,7 +155,7 @@ export function createPageObservations(identity: PageIdentity) {
       return scope.resource !== null && identity.canReadMessages(scope.ownership);
     },
     failure(scope: RequestScope, status: number, error: unknown) {
-      identity.failIdentity(scope.identitySequence, status);
+      if (scope.resource === 'identity') return identity.failIdentity(scope.identitySequence, status);
       if (!identity.canReadMessages(scope.ownership)) return;
       postDiagnostic('http.response', diagnosticCode(error), scope.url.pathname);
     },

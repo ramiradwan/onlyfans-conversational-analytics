@@ -1,6 +1,7 @@
 import { MAX_COMPANION_MESSAGE_BYTES } from './companion-fragments.mts';
 import { agentHelloMessage } from '../contracts/hello.mts';
 import { LOCAL_SERVICE_WS } from './local-service-endpoints.mts';
+import { connectionFailureDelay } from '../runtime/recovery-backoff.mts';
 import {
   READ_ONLY_CAPABILITIES,
   parseAgentToBrainMessage,
@@ -25,7 +26,7 @@ export type SessionMessage = Exclude<BrainToAgentMessage, { type: 'agent.session
 export interface CompanionSocket {
   readonly readyState: number;
   authTicket?: string | null;
-  retryAfterMs?: number;
+  retryAfterMs?: number | null;
   send(data: string): void;
   close(code: number, reason: string): void;
   onopen: (() => void) | null;
@@ -34,8 +35,8 @@ export interface CompanionSocket {
   onmessage: ((event: { data: unknown }) => void) | null;
 }
 export interface SocketFactory {
-  (url: string): CompanionSocket;
-  retryAfterMs?(): number | Promise<number>;
+  (url: string, expected: string): CompanionSocket;
+  retryAfterMs?(expected: string): number | null | Promise<number | null>;
 }
 
 type Controls = { signal: AbortSignal; assertCurrent: () => void };
@@ -132,6 +133,7 @@ export class ReadOnlyAgentWebSocketClient {
   socket: CompanionSocket | null;
   session: AgentSessionPayload | null;
   reconnectTimer: number | null;
+  private admission = 0;
   heartbeatTimer: number | null;
   heartbeatIntervalMs: number | null;
   lastHeartbeatSentAt: number | null;
@@ -236,19 +238,21 @@ export class ReadOnlyAgentWebSocketClient {
   ensureConnected() {
     this.signal?.throwIfAborted();
     if (this.stopped || !this.reconnectAllowed) return;
-    if (this.reconnectTimer !== null) {
-      const timer = this.reconnectTimer;
-      if (typeof this.webSocketFactory.retryAfterMs === 'function') {
-        void Promise.resolve().then(() => this.webSocketFactory.retryAfterMs?.()).then((delay) => {
-          if (delay !== 0 || this.reconnectTimer !== timer || this.stopped || !this.reconnectAllowed) return;
-          if (this.socket && [CONNECTING, OPEN].includes(this.socket.readyState)) return;
-          this.clearReconnect();
-          this.openSocket();
-        }).catch(() => undefined);
-      }
+    if (this.socket && [CONNECTING, OPEN].includes(this.socket.readyState)) return;
+    if (!this.webSocketFactory.retryAfterMs) {
+      if (this.reconnectTimer === null) this.openSocket();
       return;
     }
-    if (this.socket && [CONNECTING, OPEN].includes(this.socket.readyState)) return;
+    void this.checkConnection(++this.admission);
+  }
+
+  private async checkConnection(admission: number) {
+    let delay;
+    try { delay = await this.webSocketFactory.retryAfterMs?.(this.creatorAccountId); }
+    catch { delay = connectionFailureDelay(); }
+    if (this.admission !== admission || this.stopped || !this.reconnectAllowed) return;
+    if (delay === null) { this.clearReconnect(); return; }
+    if (delay !== 0) { this.scheduleReconnect(delay); return; }
     this.clearReconnect();
     this.openSocket();
   }
@@ -269,6 +273,7 @@ export class ReadOnlyAgentWebSocketClient {
   }
 
   stop() {
+    this.admission++;
     this.connectionAbort.abort(new Error('agent_stopped'));
     this.clearSessionDeadline();
     this.stopped = true;
@@ -459,7 +464,7 @@ export class ReadOnlyAgentWebSocketClient {
     this.connectionAbort.abort(new Error('agent_connection_changed'));
     this.connectionAbort = new AbortController();
     this.clearSessionDeadline();
-    const socket = this.webSocketFactory(this.url);
+    const socket = this.webSocketFactory(this.url, this.creatorAccountId);
     this.socket = socket;
     this.session = null;
     this.sessionTimer = this.scheduler.setTimeout(() => {
@@ -790,15 +795,15 @@ export class ReadOnlyAgentWebSocketClient {
     this.configClient?.clearSessionAuthorization?.();
     this.onSessionLost({ reason: 'disconnected' });
     this.clearHeartbeat();
-    if (!this.stopped && this.reconnectAllowed) this.scheduleReconnect(socket.retryAfterMs);
+    if (!this.stopped && this.reconnectAllowed && socket.retryAfterMs !== null) this.scheduleReconnect(socket.retryAfterMs);
   }
 
-  scheduleReconnect(retryAfterMs = 0) {
+  scheduleReconnect(retryAfterMs?: number) {
     if (this.reconnectTimer !== null) return;
     this.reconnectTimer = this.scheduler.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.stopped && this.reconnectAllowed) this.openSocket();
-    }, Math.max(0, retryAfterMs ?? 0));
+      if (!this.stopped && this.reconnectAllowed) this.ensureConnected();
+    }, connectionFailureDelay(retryAfterMs));
   }
 
   clearReconnect() {

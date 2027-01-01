@@ -53,6 +53,7 @@ export function startWorker(variant: WorkerVariant) {
   const companionClient = createCompanionClient({
     accountDatabaseName: variant.accountDatabaseName,
     allowsFull: () => consentController?.state.mode === 'full',
+    hasPermission: () => consentController.attachment.hasPermission(),
     readinessConsentEpoch: () => consentController?.state.consent_epoch ?? null,
     allowsControl: () => consentController?.state.mode === 'paused' && consentController.state.resume_mode === 'full',
     onControl: (action): unknown => action.startsWith('browser.open.')
