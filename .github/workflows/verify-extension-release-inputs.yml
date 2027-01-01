@@ -1,5 +1,7 @@
 name: Verify extension release inputs
 
+run-name: Verify release inputs ${{ inputs.request_digest }}
+
 # Qualification only: no publication, release tag, or Store submission.
 on:
   workflow_dispatch:
@@ -17,6 +19,16 @@ on:
         required: true
         type: string
 
+      request_digest:
+        description: Optional canonical input packet digest
+        type: string
+      legal_projection_source_commit:
+        description: Revision of the projection for a coordinated build
+        type: string
+      legal_projection_canonical_sha256:
+        description: Projection digest for a coordinated build
+        type: string
+
 permissions:
   contents: read
 
@@ -28,6 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -52,6 +65,21 @@ jobs:
           LEGAL_BINDINGS_APP_PRIVATE_KEY_B64: ${{ secrets.LEGAL_BINDINGS_APP_PRIVATE_KEY_B64 }}
           LEGAL_BINDINGS_INSTALLATION_ID: ${{ secrets.LEGAL_BINDINGS_INSTALLATION_ID }}
         run: node tools/legal-release-bindings/verify.mjs --output="$env:LEGAL_BINDINGS_DOCUMENT" --environment-file="$env:GITHUB_ENV"
+      - name: Compare the coordinated input packet before installing dependencies
+        if: inputs.request_digest != '' || inputs.legal_projection_source_commit != '' || inputs.legal_projection_canonical_sha256 != ''
+        env:
+          REQUEST_DIGEST: ${{ inputs.request_digest }}
+          PRODUCT_REVISION: ${{ github.sha }}
+          LEGAL_PROJECTION_SOURCE_COMMIT: ${{ inputs.legal_projection_source_commit }}
+          LEGAL_PROJECTION_CANONICAL_SHA256: ${{ inputs.legal_projection_canonical_sha256 }}
+          LEGAL_REPOSITORY_REVISION: ${{ inputs.legal_repository_revision }}
+          LEGAL_BINDINGS_REPOSITORY_REVISION: ${{ inputs.legal_bindings_repository_revision }}
+          LEGAL_BINDINGS_DIGEST: ${{ inputs.legal_bindings_digest }}
+          LEGAL_BINDINGS_REPOSITORY: ${{ secrets.LEGAL_BINDINGS_REPOSITORY }}
+          LEGAL_BINDINGS_APP_ID: ${{ secrets.LEGAL_BINDINGS_APP_ID }}
+          LEGAL_BINDINGS_APP_PRIVATE_KEY_B64: ${{ secrets.LEGAL_BINDINGS_APP_PRIVATE_KEY_B64 }}
+          LEGAL_BINDINGS_INSTALLATION_ID: ${{ secrets.LEGAL_BINDINGS_INSTALLATION_ID }}
+        run: node tools/legal-release-bindings/handoff.mjs
       - name: Test Legal gate
         run: node --test tools/legal-release-bindings/verify.test.mjs
       - name: Install extension dependencies
@@ -77,6 +105,21 @@ jobs:
             privacy_policy_url = $env:RELEASE_PRIVACY_POLICY_URL
             candidate_sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
           } | ConvertTo-Json -Compress
+      - name: Compare to the published package
+        if: inputs.request_digest != ''
+        shell: pwsh
+        run: |
+          npm run --silent compare:package --prefix extension > "$env:RUNNER_TEMP/package-comparison.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Package comparison failed' }
+      - name: Return the qualification receipt
+        if: inputs.request_digest != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-inputs-${{ inputs.request_digest }}
+          path: |
+            ${{ runner.temp }}/verified-inputs.json
+            ${{ runner.temp }}/package-comparison.txt
+          if-no-files-found: error
       - name: Remove staged private inputs
         if: always()
         shell: pwsh

@@ -11,6 +11,10 @@ on:
         description: Full 40-character commit revision of the Product tree to build
         required: true
         type: string
+      desktop_input_revision:
+        description: Immutable release input registration for a desktop-only tag
+        required: false
+        type: string
       desktop_target:
         description: Desktop artifact route or non-publishing credential/prerequisite check
         required: true
@@ -132,6 +136,21 @@ jobs:
           node tools/legal-release-bindings/verify.mjs
           --output="$env:LEGAL_BINDINGS_DOCUMENT"
           --environment-file="$env:GITHUB_ENV"
+
+      - name: Fetch the published extension for an independent desktop update
+        if: inputs.desktop_input_revision != '' || contains(github.ref_name, '-windows.')
+        shell: pwsh
+        env:
+          DESKTOP_INPUT_REVISION: ${{ inputs.desktop_input_revision }}
+          LEGAL_REPOSITORY_REVISION: ${{ inputs.legal_repository_revision }}
+          LEGAL_BINDINGS_REPOSITORY_REVISION: ${{ inputs.legal_bindings_repository_revision }}
+          LEGAL_BINDINGS_PATH: ${{ inputs.legal_bindings_path }}
+          LEGAL_BINDINGS_DIGEST: ${{ inputs.legal_bindings_digest }}
+          LEGAL_BINDINGS_REPOSITORY: ${{ secrets.LEGAL_BINDINGS_REPOSITORY }}
+          LEGAL_BINDINGS_APP_ID: ${{ secrets.LEGAL_BINDINGS_APP_ID }}
+          LEGAL_BINDINGS_APP_PRIVATE_KEY_B64: ${{ secrets.LEGAL_BINDINGS_APP_PRIVATE_KEY_B64 }}
+          LEGAL_BINDINGS_INSTALLATION_ID: ${{ secrets.LEGAL_BINDINGS_INSTALLATION_ID }}
+        run: node tools/legal-release-bindings/desktop.mjs
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

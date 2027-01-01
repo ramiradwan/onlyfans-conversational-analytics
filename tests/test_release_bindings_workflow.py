@@ -249,7 +249,17 @@ def _assert_every_coordinate_is_required_and_defaulted_nowhere(
     workflow: dict[str, Any],
 ) -> None:
     inputs = _triggers(workflow)["workflow_dispatch"]["inputs"]
-    assert sorted(inputs) == sorted([*REQUIRED_INPUTS, "desktop_target"]), sorted(inputs)
+    assert sorted(inputs) == sorted(
+        [*REQUIRED_INPUTS, "desktop_target", "desktop_input_revision"]
+    ), sorted(inputs)
+    desktop = inputs["desktop_input_revision"]
+    assert desktop["type"] == "string" and desktop["required"] is False
+    assert "default" not in desktop, "desktop revision carries a default"
+    [gate] = [step for step in _steps(_build_job(workflow))
+              if "DESKTOP_INPUT_REVISION" in step.get("env", {})]
+    assert gate["if"] == "inputs.desktop_input_revision != '' || contains(github.ref_name, '-windows.')"
+    assert gate["env"]["DESKTOP_INPUT_REVISION"] == "${{ inputs.desktop_input_revision }}"
+    assert "tools/legal-release-bindings/desktop.mjs" in gate["run"]
     assert "publish-direct" not in workflow["jobs"]
     # The artifact-route choice is not a release coordinate. It cannot provide
     # defaults for the exact Product/Legal revisions, path or digest below.
@@ -417,6 +427,11 @@ def test_every_release_coordinate_is_required_and_carries_no_default() -> None:
 
     workflow = _workflow_document()
     _assert_every_coordinate_is_required_and_defaulted_nowhere(workflow)
+
+    implicit = deepcopy(workflow)
+    _triggers(implicit)["workflow_dispatch"]["inputs"]["desktop_input_revision"]["default"] = "main"
+    with pytest.raises(AssertionError, match="desktop revision carries a default"):
+        _assert_every_coordinate_is_required_and_defaulted_nowhere(implicit)
 
     for name in REQUIRED_INPUTS:
         defaulted = deepcopy(workflow)

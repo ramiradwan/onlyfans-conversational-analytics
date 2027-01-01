@@ -81,6 +81,12 @@ $ProjectRoot = [IO.Path]::GetFullPath($ProjectRoot)
 # extension/build.mjs --package produces is ever copied to it.
 $StoreCandidateSuffix = "-chrome.zip"
 $ReleaseMode = -not $DevelopmentAgentBundle
+$ReusePublishedAgent = $ReleaseMode -and -not [string]::IsNullOrWhiteSpace($env:PUBLISHED_AGENT_ZIP)
+$AgentDist = Join-Path $ProjectRoot "extension\dist"
+if ($ReusePublishedAgent) {
+    if ($env:DESKTOP_RELEASE_TARGET -cne 'msix-direct') { throw 'Published Agent requires direct MSIX' }
+    $AgentDist = Join-Path $OutputRoot "published-agent"
+}
 
 function Get-WebView2MinimumVersion {
     param([Parameter(Mandatory)] [string] $Path)
@@ -462,7 +468,7 @@ function Copy-DeclaredTopLevelFiles {
 function Copy-AgentArtifact {
     param([Parameter(Mandatory)] [string] $StagingRoot)
 
-    $source = Join-Path $ProjectRoot "extension\dist"
+    $source = $AgentDist
     if (-not (Test-Path -LiteralPath $source -PathType Container)) {
         throw "The declared Agent artifact is absent: $source"
     }
@@ -480,6 +486,7 @@ function New-PackagingSourceRoot {
     $sourceApp = Join-Path $sourceRoot "app"
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "app") -Destination $sourceApp -Recurse
     $manifestPath = Join-Path $ProjectRoot "extension\manifest.json"
+    if ($ReusePublishedAgent) { $manifestPath = Join-Path $AgentDist "manifest.json" }
     $embeddedIdentityPath = Join-Path $sourceApp "core\packaged_extension_identity.py"
     Push-Location $ProjectRoot
     try {
@@ -573,7 +580,7 @@ function Resolve-InnoSetupCompiler {
 function Write-ReleaseManifest {
     param([Parameter(Mandatory)] [string] $StagingRoot)
 
-    $extensionMetadata = Get-Content -Raw -LiteralPath (Join-Path $ProjectRoot "extension\dist\build-meta.json") | ConvertFrom-Json
+    $extensionMetadata = Get-Content -Raw -LiteralPath (Join-Path $AgentDist "build-meta.json") | ConvertFrom-Json
     $commit = (& git -C $ProjectRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0) {
         throw "Unable to resolve the source commit for release-manifest.json"
@@ -737,7 +744,9 @@ if (-not $SkipAssetBuild) {
     )
     Invoke-RequiredCommand -FilePath "npm.cmd" -Arguments @("ci", "--prefix", (Join-Path $ProjectRoot "frontend"))
     Invoke-RequiredCommand -FilePath "npm.cmd" -Arguments @("run", "build", "--prefix", (Join-Path $ProjectRoot "frontend"))
-    Invoke-RequiredCommand -FilePath "npm.cmd" -Arguments @("ci", "--prefix", $ExtensionRoot)
+    if (-not $ReusePublishedAgent) {
+        Invoke-RequiredCommand -FilePath "npm.cmd" -Arguments @("ci", "--prefix", $ExtensionRoot)
+    }
     if (-not $ReleaseMode) {
         Invoke-ExtensionBuild `
             -Arguments (Get-ExtensionReleaseArguments -Verb "") `
@@ -749,7 +758,19 @@ if ($ReleaseMode) {
         -BindingsPath $LegalReleaseBindings `
         -AssetPath $DisclosureAssetPath `
         -Instrument $DisclosureInstrument
-    $storePackage = New-AgentStorePackage -OutputRoot $OutputRoot
+    if ($ReusePublishedAgent) {
+        Invoke-RequiredCommand -FilePath $BuildPython -Arguments @(
+            (Join-Path $ProjectRoot "tools\stage_published_agent.py"), $AgentDist,
+            $CustomerReleaseConfigPath, $LegalReleaseBindings, $PrivacyPolicyUrl, $ProjectRoot
+        )
+        $storePackage = [pscustomobject]@{
+            Archive = $env:PUBLISHED_AGENT_ZIP
+            Sha256 = $env:PUBLISHED_AGENT_DIGEST
+            ExtensionVersion = $env:PUBLISHED_AGENT_VERSION
+        }
+    } else {
+        $storePackage = New-AgentStorePackage -OutputRoot $OutputRoot
+    }
 }
 
 $packagingSource = New-PackagingSourceRoot -BuildPython $BuildPython -OutputRoot $OutputRoot -ProjectRoot $ProjectRoot
@@ -877,9 +898,11 @@ if ($ReleaseMode) {
         Remove-Item -LiteralPath $storeCandidate -Force
         throw "The Store candidate is not the packaged archive: $($storePackage.Sha256) then $storeCandidateDigest"
     }
-    Invoke-ExtensionBuild `
-        -Arguments ((Get-ExtensionReleaseArguments -Verb "--audit-package") + "--artifact=$storeCandidate") `
-        -FailureMessage "The published Store candidate failed its package audit"
+    if (-not $ReusePublishedAgent) {
+        Invoke-ExtensionBuild `
+            -Arguments ((Get-ExtensionReleaseArguments -Verb "--audit-package") + "--artifact=$storeCandidate") `
+            -FailureMessage "The published Store candidate failed its package audit"
+    }
     Write-Sha256Sums -Directory $installerOutput -RelativePaths @($desktopArtifacts.ToArray() + $storeCandidateName)
     Write-Host "Store candidate ready: $storeCandidate (sha256:$storeCandidateDigest)"
 } else {
