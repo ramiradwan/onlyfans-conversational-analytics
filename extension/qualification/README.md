@@ -13,6 +13,24 @@ and release coordinates are pinned in `signer-release.mjs`. The build checks
 the installed connector against that archive. The verifier rejects raw signing
 rule overrides.
 
+## Compare a candidate
+
+The manual `Compare release packages` workflow takes the full commit on
+`main` and compares it with `released-package.json`. To run it locally, use
+a clean checkout, install the locked dependencies in `frontend/` and
+`extension/`, then run this from `extension/` with a fresh output path.
+
+```sh
+npm run compare:package -- --inventory=/path/outside/checkout/comparison.json
+```
+
+The file identifies both sources, the candidate tree and the SHA-256 of
+each ZIP and entry. It includes both manifests, connector versions, browser
+bundle inputs, declared destinations, local Vite inputs and desktop packaging
+rules. Both builds use the same synthetic settings. The input lists cover
+the browser and frontend builds only. Check actual destinations, the signed
+package and the installed desktop inventory separately.
+
 Before tagging a Windows release, commit the approved link in
 `extension/desktop-download.json`. Make sure the audit workflow uses the same
 link. External files are for local checks only.
