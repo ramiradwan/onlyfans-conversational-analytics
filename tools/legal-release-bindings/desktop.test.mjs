@@ -29,10 +29,10 @@ const registration = JSON.stringify({
     .map(([k, v]) => [k.toLowerCase(), v])),
 });
 async function check({ tag = env.GITHUB_REF_NAME, zip = bytes, receipt = attestation,
-  from = source, selected = tree, sequence = 13 } = {}) {
+  from = source, selected = tree, sequence = 13, inputs = registration } = {}) {
   const read = async (rev, path) => {
     assert.equal(rev, env.DESKTOP_INPUT_REVISION);
-    if (path.endsWith('inputs.json')) return registration;
+    if (path.endsWith('inputs.json')) return inputs;
     if (path.endsWith('attestation.json')) return receipt;
     return zip;
   };
@@ -44,5 +44,28 @@ test('reuse binds both revisions, archive, tag and sequence', async () => {
   for (const mismatch of [{ tag: 'v2.0.7' }, { zip: Buffer.from('stale') }, { from: product },
     { selected: source }, { sequence: 12 }, { receipt: '{}' }]) {
     await assert.rejects(check(mismatch));
+  }
+});
+
+test('a desktop comparison requires complete evidence and the same archived extension', async () => {
+  const record = JSON.parse(registration);
+  const topics = { 'build and delivery': { responsible: 'verified' } };
+  Object.assign(record.assessment, {
+    schema: 2, scope: [], decisions: [], package: null,
+    impact: { schema: 2, verified_graph: true, topics },
+  });
+  const inputs = JSON.stringify(record);
+  assert.equal((await check({ inputs })).bytes, bytes);
+  for (const mismatch of [{ selected: source }, { sequence: 12 }, { zip: Buffer.from('new') }]) {
+    await assert.rejects(check({ inputs, ...mismatch }));
+  }
+  for (const change of [
+    { schema: 3 }, { decisions: ['pending'] }, { scope: ['extra'] }, { package: {} }, { issues: ['missing'] },
+    ...[{ schema: 1 }, { verified_graph: false }, { topics: null }, { topics: [] },
+      { topics: { delivery: { responsible: 'Product' } } }]
+      .map((fields) => ({ impact: { ...record.assessment.impact, ...fields } })),
+  ]) {
+    const invalid = { ...record, assessment: { ...record.assessment, ...change } };
+    await assert.rejects(check({ inputs: JSON.stringify(invalid) }));
   }
 });

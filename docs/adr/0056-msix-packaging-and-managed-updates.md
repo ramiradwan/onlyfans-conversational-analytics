@@ -3,6 +3,7 @@
 # ADR 0056: Package the complete desktop runtime for Windows managed updates
 
 - Status: Accepted implementation decision; installed qualification and distribution cutover remain release gates.
+- Amended: 2027-01-01 (approval of the exact signed desktop build).
 - Amended: 2027-01-01 (independent direct desktop updates).
 - Amended: 2026-12-30 (separate direct publication from signing).
 - Decision authority: Product instruction to implement the reviewed MSIX packaging plan.
@@ -59,6 +60,12 @@ no extension code. A new extension still requires the exact extension tag and
 its own engineering attestation. A change to the pinned identity, routes,
 bindings or compatible protocol requires a paired build. The existing signing,
 delivery verification and manual publication controls apply to both routes.
+
+For a desktop-only release, `desktop-approval.yml` runs on the selected
+`main` commit after signing. The reviewer sees the tag, source, build
+attempt, artifact ID and digest before approving the protected environment.
+The workflow repeats the checks and records that selection without using
+the extension signing key. Distribution requires separate authorization.
 
 ## Confirmation
 

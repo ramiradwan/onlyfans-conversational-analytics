@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -1297,3 +1298,120 @@ def test_direct_publication_requires_approved_signed_bytes_and_same_attempt_runt
     next(job for job in api.windows_jobs if job["name"] == "Sign and publish the package")["conclusion"] = "skipped"
     with pytest.raises(producer.ContractError, match="required Windows package job"):
         publication_artifacts(api, env)
+
+
+def test_desktop_approval_checks_the_tag_and_signed_archive_before_and_after_review():
+    from tools.release_receipts import desktop_approval
+
+    tag = "v2.0.7-windows.13"
+
+    class DesktopApi(QualificationApi):
+        verified = True
+
+        def get(self, path):
+            if path.endswith(f"/git/ref/tags/{tag}"):
+                return {"object": {"type": "tag", "sha": "c" * 40}}
+            if path.endswith(f"/git/tags/{'c' * 40}"):
+                return {"tag": tag, "object": {"type": "commit", "sha": SOURCE_COMMIT},
+                        "verification": {"verified": self.verified}}
+            return super().get(path)
+
+    api = DesktopApi(ci_policy="sharded-v11-pr-cutover")
+    api.run["head_branch"] = tag
+    for artifact in api.artifacts:
+        artifact["name"] = artifact["name"].replace(RELEASE_TAG, tag)
+    api.artifacts.append(_artifact(f"desktop-publisher-runtime-{SOURCE_COMMIT}-42-2", identifier=93))
+    digest = api.artifacts[0]["digest"][7:]
+    env = dict(RELEASE_TAG=tag, GITHUB_SHA=SOURCE_COMMIT, WINDOWS_PACKAGE_RUN_ID="42",
+               WINDOWS_PACKAGE_ATTEMPT="2", SIGNED_ARCHIVE_ID="91", SIGNED_ARCHIVE_SHA256=digest,
+               PRODUCER_CONTROL_BASELINE_SHA=BASELINE_COMMIT)
+    assert desktop_approval(api, env) == dict(schema=1, product=SOURCE_COMMIT, tag=tag, run=42,
+                                             attempt=2, artifact=91, sha256=digest)
+    for key, value in (("RELEASE_TAG", "v2.0.7"), ("WINDOWS_PACKAGE_ATTEMPT", "1"),
+                       ("SIGNED_ARCHIVE_ID", "90"), ("SIGNED_ARCHIVE_SHA256", "0" * 64),
+                       ("GITHUB_SHA", BASELINE_COMMIT)):
+        with pytest.raises(producer.ContractError):
+            desktop_approval(api, {**env, key: value})
+    api.verified = False
+    with pytest.raises(producer.ContractError, match="verified tag"):
+        desktop_approval(api, env)
+    api.verified = True
+    api.artifacts.pop()
+    with pytest.raises(producer.ContractError, match="direct desktop"):
+        desktop_approval(api, env)
+
+
+def test_comparison_reference_matches_exact_attempt_and_archive():
+    from tools.release_receipts import comparison_reference
+
+    digest = "d" * 64
+
+    class ComparisonApi:
+        def get(self, path):
+            if path.endswith("/actions/runs/50"):
+                return dict(id=50, run_attempt=1, event="workflow_dispatch", head_sha=SOURCE_COMMIT,
+                            head_repository={"full_name": producer.PRODUCT_REPOSITORY},
+                            path=".github/workflows/release-comparison.yml", head_branch="main",
+                            status="completed", conclusion="success")
+            assert path.endswith("/actions/runs/50/artifacts?per_page=100")
+            return dict(total_count=1, artifacts=[dict(id=95, name="release-comparison-" + SOURCE_COMMIT,
+                                                       expired=False, digest="sha256:" + digest)])
+
+    api = ComparisonApi()
+    env = dict(COMPARISON_RUN_ID="50", COMPARISON_RUN_ATTEMPT="1", COMPARISON_ARTIFACT_ID="95",
+               COMPARISON_SHA256=digest, GITHUB_SHA=SOURCE_COMMIT, REQUEST_DIGEST="f" * 64)
+    assert comparison_reference(api, env) == dict(schema=1, product=SOURCE_COMMIT, run=50,
+                                                  attempt=1, artifact=95, sha256=digest)
+    for key, value in (("COMPARISON_RUN_ID", "50/../51"), ("COMPARISON_RUN_ATTEMPT", "2"),
+                       ("COMPARISON_ARTIFACT_ID", "92"), ("COMPARISON_SHA256", "0" * 64),
+                       ("GITHUB_SHA", BASELINE_COMMIT), ("REQUEST_DIGEST", "")):
+        with pytest.raises(producer.ContractError):
+            comparison_reference(api, {**env, key: value})
+
+
+def test_release_receipts_are_read_only_and_desktop_approval_uses_the_protected_environment():
+    def workflow(name):
+        return yaml.safe_load((ROOT / ".github/workflows" / name).read_bytes())
+
+    desktop = workflow("desktop-approval.yml")
+    assert desktop["permissions"] == {"actions": "read", "contents": "read"}
+    assert "secrets." not in str(desktop)
+    assert desktop["run-name"] == "Approve desktop ${{ inputs.release_tag }}"
+    jobs = desktop["jobs"]
+    assert set(jobs) == {"inspect", "approve"}
+    assert "environment" not in jobs["inspect"]
+    assert jobs["approve"]["environment"] == "engineering-attestation-production"
+    assert jobs["approve"]["needs"] == "inspect"
+    for action, job in jobs.items():
+        assert [step["run"] for step in job["steps"] if "run" in step] == [
+            "python3 -m tools.release_receipts " + action]
+    assert workflow("windows-package.yml")["run-name"] == "Package ${{ inputs.desktop_target }} ${{ github.ref_name }}"
+    auth = workflow("verify-extension-release-inputs.yml")
+    fields = {k for k in auth[True]["workflow_dispatch"]["inputs"] if k.startswith("comparison_")}
+    assert fields == {"comparison_run_id", "comparison_run_attempt", "comparison_artifact_id", "comparison_sha256"}
+    steps = auth["jobs"]["authenticated-inputs"]["steps"]
+    check = next(s for s in steps if "release_receipts comparison" in s.get("run", ""))
+    assert all(f"inputs.{k} != ''" in check["if"] for k in fields)
+    assert next(s for s in steps if "compare:package" in s.get("run", ""))["if"] == (
+        "inputs.request_digest != '' && inputs.comparison_run_id == ''")
+    assert any("comparison-reference.json" in s.get("with", {}).get("path", "") for s in steps)
+
+
+def test_release_coverage_has_complete_technical_answers_when_provided():
+    path = ROOT / "docs/release-coverage.json"
+    if not path.exists():
+        return
+    data = producer.load_json_strict(path.read_bytes(), label=path.name)
+    assert set(data) == {"schema", "changes"} and data["schema"] == 1
+    assert isinstance(data["changes"], list)
+    seen = set()
+    for row in data["changes"]:
+        assert set(row) <= {"topic", "fingerprint", "unchanged", "use", "tests"}
+        assert isinstance(row["topic"], str) and row["topic"].strip()
+        assert re.fullmatch("[0-9a-f]{64}", row["fingerprint"]) and row["fingerprint"] not in seen
+        seen.add(row["fingerprint"])
+        assert type(row["unchanged"]) is bool, "Confirm or correct each proposed scope before committing"
+        if row["unchanged"]:
+            assert isinstance(row["use"], str) and row["use"].strip()
+            assert isinstance(row["tests"], list) and row["tests"]
+            assert all(isinstance(t, str) and t.strip() for t in row["tests"])

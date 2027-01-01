@@ -18,7 +18,17 @@ export async function publishedPackage(env, read, tree, profile, released) {
   const registration = JSON.parse(await read(rev,
     'internal/legalops/updates/product-' + tag.slice(1) + '/inputs.json'));
   const { assessment: a, coordinates: pins } = registration;
-  assert.equal(a.schema, 1);
+  if (a.schema === 2) {
+    assert.deepEqual(a.decisions, []);
+    assert.deepEqual(a.scope, []);
+    assert.equal(a.package, null);
+    assert.equal(a.impact.schema, 2);
+    assert.equal(a.impact.verified_graph, true);
+    assert.ok(a.impact.topics && typeof a.impact.topics === 'object' && !Array.isArray(a.impact.topics));
+    for (const topic of Object.values(a.impact.topics)) assert.equal(topic.responsible, 'verified');
+  } else {
+    assert.equal(a.schema, 1);
+  }
   assert.equal(a.release_id, 'product-' + tag.slice(1));
   assert.deepEqual(a.targets, ['windows']);
   assert.deepEqual(a.issues, []);

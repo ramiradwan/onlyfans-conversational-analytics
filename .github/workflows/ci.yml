@@ -139,7 +139,7 @@ jobs:
       - name: Test browser E2E projection read recovery
         run: node --test tools/e2e-capture/lib/catchup-diagnostics.test.mjs
       - name: Test the release bindings gate
-        run: node --test tools/legal-release-bindings/verify.test.mjs
+        run: node --test tools/legal-release-bindings/*.test.mjs
       - name: Test the packaged signing rule gate
         run: node --test tools/packaged-signing-rule/verify.test.mjs
       - name: Build and audit deterministic extension artifact
