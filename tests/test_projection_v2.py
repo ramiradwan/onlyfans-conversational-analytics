@@ -532,7 +532,7 @@ def test_upgrade_replays_legacy_standby_deletion_on_first_unrelated_append(tmp_p
     upgraded_repositories = open_bridge_repositories(upgraded_history, projection_path)
     upgraded = upgraded_repositories.projection
     with upgraded.database.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
     assert upgraded.active_generation(ACCOUNT) == activated
     assert_active_erasure(upgraded)
     assert _erased_projection_rows(upgraded) == (1, 1)
@@ -586,18 +586,29 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
         origin="passive",
         message=raw_message("message-3", "chat-1"),
     )
-    second = catch_up_window(repositories.projection)
-    assert second is not None
-    second_generation = repositories.projection.active_generation(ACCOUNT)
-    assert second_generation is not None
-    assert second_generation["generation_id"] != first_generation["generation_id"]
+
+    def activations():
+        with repositories.database.read() as connection:
+            return [tuple(row) for row in connection.execute(
+                """SELECT target_canonical_revision,state FROM projection_activation_intents
+                    WHERE creator_account_id=? ORDER BY target_canonical_revision""", (ACCOUNT,))]
+
+    def stop(*args, **kwargs):
+        raise InterruptedError
+
+    # Stop after the projection file committed but before canonical activation/broadcast.
+    # Restart recovery must activate the same generation.
+    with monkeypatch.context() as stopped:
+        stopped.setattr(repositories.projection, "_activate_committed_projection", stop)
+        with pytest.raises(InterruptedError):
+            repositories.projection.catch_up(ACCOUNT)
     assert touched == {"chat-1"}
     with repositories.projection_database.read() as connection:
         account = connection.execute(
             """SELECT generation_id,projected_revision,read_revision,generated_at
                FROM projection_accounts
-              WHERE creator_account_id=? AND generation_id=?""",
-            (ACCOUNT, second_generation["generation_id"]),
+              WHERE creator_account_id=? ORDER BY read_revision DESC LIMIT 1""",
+            (ACCOUNT,),
         ).fetchone()
         log = connection.execute(
             """SELECT change_kind,touched_conversations_json
@@ -613,26 +624,8 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
         )
     assert log[0] == "incremental"
     assert json.loads(log[1]) == {"conversation_ids": ["chat-1"], "count": 1}
-
-    # Simulate a crash after the projection file committed but before canonical
-    # activation/broadcast. Restart recovery must activate the same generation.
-    with repositories.database.transaction() as connection:
-        connection.execute(
-            "UPDATE account_heads SET view_revision=view_revision-1 WHERE creator_account_id=?",
-            (ACCOUNT,),
-        )
-        connection.execute(
-            """UPDATE projection_work SET completed_at=NULL
-               WHERE creator_account_id=? AND canonical_revision=?""",
-            (ACCOUNT, int(account[1])),
-        )
-        connection.execute(
-            """UPDATE projection_activation_intents SET state='pending',
-                      generation_id=NULL,activated_view_revision=NULL,
-                      projection_committed_at=NULL,activated_at=NULL
-               WHERE creator_account_id=? AND target_canonical_revision=?""",
-            (ACCOUNT, int(account[1])),
-        )
+    assert account[0] != first_generation["generation_id"]
+    assert activations() == [(first_generation["projected_revision"], "activated"), (account[1], "pending")]
 
     # The newer slot is durable but not canonically active. Every external read
     # continues to serve the complete prior generation during the crash gap.
@@ -655,7 +648,7 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
             """SELECT generation_id,projected_revision,read_revision
                FROM projection_accounts
               WHERE creator_account_id=? AND generation_id=?""",
-            (ACCOUNT, second_generation["generation_id"]),
+            (ACCOUNT, account[0]),
         ).fetchone()
         assert int(
             connection.execute(
@@ -664,6 +657,7 @@ def test_incremental_projection_touches_only_changed_conversation_and_recovery_i
             ).fetchone()[0]
         ) == log_count
     assert tuple(recovered_account) == tuple(account[:3])
+    assert activations() == [(account[1], "activated")]
     assert recovered["view_revision"] == int(account[2])
     items, _, visible_generation = repositories.projection.message_rows(
         ACCOUNT, "chat-1", before=None, limit=10

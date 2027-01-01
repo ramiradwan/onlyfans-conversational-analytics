@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from uuid import uuid4
 
+from app.persistence.database import CHECKS_REMOVED
 from app.persistence.deletion_scope import retention_utc_us, was_deleted
 from app.persistence.retention import account_kept_days, due_until
 
@@ -247,7 +248,13 @@ class CatchupLedger:
             day = str(value["utc_day"])
             if day > now.date().isoformat():
                 raise ValueError("capture report day is in the future")
-            c.execute("INSERT OR IGNORE INTO capture_daily_counters(creator_account_id,utc_day) VALUES (?,?)", (account, day))
+            first = c.execute("INSERT OR IGNORE INTO capture_daily_counters(creator_account_id,utc_day) VALUES (?,?)",
+                              (account, day)).rowcount
+            if first and day == now.date().isoformat():
+                # Only today's pages count against the cap, and every earlier report was about another day.
+                # So a repeated one can't count against today, even without its receipt.
+                c.execute("DELETE FROM capture_daily_counters WHERE creator_account_id=? AND utc_day<?", (account, day))
+                c.execute("DELETE FROM capture_report_receipts WHERE creator_account_id=?", (account,))
             automatic = sum(counts[name] for name in ("canary_list", "catchup_list", "catchup_messages"))
             c.execute("UPDATE capture_daily_counters SET " + ",".join(f"{name}={name}+?" for name in COUNTERS)
                       + ",automatic_pages=MAX(automatic_pages+?,?) WHERE creator_account_id=? AND utc_day=?",
@@ -373,6 +380,10 @@ class CatchupLedger:
                           uncertain_since=self._proven_until(reading, r), granted_at=now.isoformat(), blind=int(not r["observing"]),
                           lease_expires_at=(now + timedelta(seconds=self.policy.catchup_lease_seconds)).isoformat(),
                           state="active", request_id=value["request_id"], agent_installation_id=r["agent_installation_id"], agent_stream_id=r["agent_stream_id"])
+            # Only the active check is ever read, so the finished ones end here. Their chats go with them.
+            c.execute("""DELETE FROM message_checks WHERE check_id IN (SELECT check_id FROM message_checks
+                         WHERE creator_account_id=? AND state IN ('completed','abandoned') LIMIT ?)""",
+                      (account, CHECKS_REMOVED))
             c.execute("INSERT INTO message_checks(" + ",".join(active) + ") VALUES (" + ",".join("?" for _ in active) + ")", tuple(active.values()))
             r.update(active_check_id=active["check_id"], last_grant_at=now.isoformat())
         grant = dict(result="granted", check_id=active["check_id"], kind=active["kind"], gap_epoch=active["epoch"],

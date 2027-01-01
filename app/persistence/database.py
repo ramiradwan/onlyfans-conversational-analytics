@@ -1543,6 +1543,16 @@ def read_canonical_changes(
 
 REMOVALS_KEPT = 64
 REMOVED_CONVERSATIONS_LIMIT = 100
+# A writer also removes the rows that its new record replaces. Each limit below keeps one
+# transaction short in a store with many old rows, and the next writer goes on from there.
+# A reader that is more inbox views behind reads its page again, so older changes have no reader.
+CHANGE_VIEWS_KEPT = 100
+# Whole readings go until this many rows are removed. One reading has a row for each chat.
+READING_ROWS_REMOVED = 5_000
+# An update of the inbox writes a few rows to each of its two tables, so the old ones run out.
+REPLAYED_ROWS_REMOVED = 1_000
+# A check has a row for each chat that it reconciled. The daily page limit keeps those few.
+CHECKS_REMOVED = 100
 
 
 class CanonicalSQLite(LocalSQLite):

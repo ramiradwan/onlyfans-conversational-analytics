@@ -18,8 +18,11 @@ from typing import Any, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from app.persistence.database import (
+    CHANGE_VIEWS_KEPT,
     INBOX_SPACE, inbox_title,
     PROJECTION_KEY_SCOPE,
+    READING_ROWS_REMOVED,
+    REPLAYED_ROWS_REMOVED,
     CanonicalSQLite,
     LocalSQLite,
     ProjectionsSQLite,
@@ -355,6 +358,22 @@ class HistoryRepository:
                 ORDER BY through_seq DESC LIMIT 1""", key.sql(),
         ).fetchone()
 
+    @staticmethod
+    def _remove_replaced_recoveries(connection, key, checkpoint):
+        """Keep the newest recovery and the last one that the checkpoint has passed."""
+        connection.execute(
+            """DELETE FROM ingest_recovery
+                WHERE creator_account_id=?1 AND agent_installation_id=?2 AND agent_stream_id=?3
+                  AND through_seq NOT IN (
+                      SELECT MAX(through_seq) FROM ingest_recovery
+                       WHERE creator_account_id=?1 AND agent_installation_id=?2 AND agent_stream_id=?3
+                      UNION ALL
+                      SELECT IFNULL(MAX(through_seq),0) FROM ingest_recovery
+                       WHERE creator_account_id=?1 AND agent_installation_id=?2 AND agent_stream_id=?3
+                         AND through_seq<=?4)""",
+            (*key.sql(), checkpoint),
+        )
+
     def _invalidate_reading(self, connection, account, now):
         connection.execute(
             """UPDATE coverage_generations SET state='superseded',reason_code='conversation_evidence_missing'
@@ -368,6 +387,32 @@ class HistoryRepository:
             (now, account),
         )
         self.catchup.reading_changed(connection, account, now)
+        self._remove_replaced_readings(connection, account)
+
+    @staticmethod
+    def _remove_replaced_readings(connection, account):
+        """Keep the current, the last complete and the newest reading.
+
+        After a withdrawal the newest one shows a repair snapshot which readings are too old to start again.
+        The chats of a removed reading count as changed, so call this where the revision advances.
+        """
+        replaced = connection.execute(
+            """SELECT creator_account_id,generation_id
+                 FROM coverage_generations g JOIN account_coverage_heads h USING (creator_account_id)
+                WHERE creator_account_id=?1 AND g.generation_id IS NOT h.active_generation_id
+                  AND g.generation_id IS NOT h.last_complete_generation_id
+                  AND g.generation_id<>(SELECT generation_id FROM coverage_generations
+                       WHERE creator_account_id=?1 ORDER BY retention_utc_us(as_of) DESC,generation_id LIMIT 1)""",
+            (account,),
+        ).fetchall()
+        removed = 0
+        for reading in replaced:
+            for table in ("coverage_members", "coverage_generations"):
+                removed += connection.execute(
+                    f"DELETE FROM {table} WHERE creator_account_id=? AND generation_id=?", tuple(reading),
+                ).rowcount
+            if removed >= READING_ROWS_REMOVED:
+                break
 
     def _record_delivery_gap(self, connection, key, sequence, change, previous, now):
         # A later gap may extend a discarded proof range but never shorten it.
@@ -394,6 +439,7 @@ class HistoryRepository:
                           first_seq,through_seq,reason,discard_coverage_through_seq) VALUES (?,?,?,?,?,?,?)""",
                 (*key.sql(), sequence, sequence, change["reason"], discard),
             )
+            self._remove_replaced_recoveries(connection, key, sequence - 1)
         self._invalidate_reading(connection, key.creator_account_id, now)
         return True
 
@@ -418,6 +464,7 @@ class HistoryRepository:
             )
             if not inserted.rowcount:
                 return False
+            self._remove_replaced_recoveries(connection, key, checkpoint)
             account = key.creator_account_id
             self._invalidate_reading(connection, account, now)
             revision = self._canonical_revision(connection, account, now)
@@ -1476,6 +1523,8 @@ class HistoryRepository:
                     continue
                 if self._apply_coverage(connection, key.creator_account_id, evidence, now, snapshot=True):
                     coverage_scopes.add(evidence.get("conversation_id"))
+            if coverage_scopes:
+                self._remove_replaced_readings(connection, key.creator_account_id)
             revision = None
             if changed or coverage_scopes:
                 account = key.creator_account_id
@@ -1574,6 +1623,13 @@ class HistoryRepository:
             if existing:
                 if existing[0] != evidence["authorization_revision"] or existing[1] != evidence["as_of"]:
                     raise InvariantViolation("coverage generation identity was reused")
+                return False
+            if snapshot and connection.execute(
+                """SELECT 1 FROM coverage_generations
+                    WHERE creator_account_id=? AND retention_utc_us(as_of)>=retention_utc_us(?)""",
+                (account_id, evidence["as_of"]),
+            ).fetchone():
+                # An old reading may have been removed here. It can't replace a newer one.
                 return False
             if not snapshot and connection.execute(
                 """SELECT 1 FROM history_settings WHERE creator_account_id=? AND consent_revision=?
@@ -1837,6 +1893,8 @@ class HistoryRepository:
                         raise InvariantViolation(str(error)) from error
                 else:
                     changed = self._apply_coverage(connection, key.creator_account_id, change["evidence"], now)
+                    if changed:
+                        self._remove_replaced_readings(connection, key.creator_account_id)
             else:
                 raise InvariantViolation(f"unsupported ingest change {kind}")
             connection.execute(
@@ -2245,7 +2303,7 @@ class InboxSearch:
             self.available(self.capacity)
 
     def _changes(self, db, cut):
-        if not self.cut or not 0 < (gap := cut["read_revision"] - self.cut["read_revision"]) <= 100:
+        if not self.cut or not 0 < (gap := cut["read_revision"] - self.cut["read_revision"]) <= CHANGE_VIEWS_KEPT:
             return None
         # A chat that was due by the old limit can be kept by the new one, without a change of its own.
         if any(cut[name] != self.cut[name] for name in ("kept_days", "swept_at")):
@@ -2405,7 +2463,6 @@ class ProjectionRepository:
 
     def reset(self) -> None:
         with self.database.transaction() as connection:
-            connection.execute("DELETE FROM projection_work_applied")
             connection.execute("DELETE FROM projection_change_log")
             connection.execute("DELETE FROM projection_analytics")
             connection.execute("DELETE FROM projection_messages")
@@ -2761,12 +2818,33 @@ class ProjectionRepository:
                 (committed_at, account_id, target_revision, finish_reseed),
             )
             self._forget_applied_keys(connection, account_id, both_through)
+            # Both slots hold this work, so no replay starts before it. A deletion that is
+            # under way still reads from its full replay when that was done.
+            connection.execute(
+                """DELETE FROM projection_work WHERE work_id IN (
+                       SELECT work_id FROM projection_work AS work
+                        WHERE creator_account_id=? AND canonical_revision<=? AND completed_at IS NOT NULL
+                          AND NOT (work_kind='reseed' AND conversation_id IS NULL AND EXISTS (
+                              SELECT 1 FROM managed_deletion_operations AS operation
+                               WHERE operation.creator_account_id=work.creator_account_id
+                                 AND operation.requested_at=work.created_at AND operation.status<>'complete'))
+                        ORDER BY canonical_revision LIMIT ?)""",
+                (account_id, both_through, REPLAYED_ROWS_REMOVED),
+            )
             connection.execute(
                 """UPDATE projection_activation_intents
                       SET state='superseded'
                     WHERE creator_account_id=? AND state='pending'
                       AND target_canonical_revision<?""",
                 (account_id, target_revision),
+            )
+            connection.execute(
+                """DELETE FROM projection_activation_intents
+                    WHERE creator_account_id=?1 AND target_canonical_revision IN (
+                       SELECT target_canonical_revision FROM projection_activation_intents
+                        WHERE creator_account_id=?1 AND target_canonical_revision<?2
+                        ORDER BY target_canonical_revision LIMIT ?3)""",
+                (account_id, target_revision, REPLAYED_ROWS_REMOVED),
             )
             connection.execute(
                 """INSERT INTO projection_activation_intents(
@@ -3053,15 +3131,10 @@ class ProjectionRepository:
                  read_revision=excluded.read_revision,generated_at=excluded.generated_at,status=excluded.status""",
             (target_slot, account_id, source_slot),
         )
-        connection.execute(
-            "DELETE FROM projection_work_applied WHERE creator_account_id=? AND projection_slot=?",
-            (account_id, target_slot),
-        )
         for table, columns in (
             ("conversation_summaries", "conversation_id,document_json"),
             ("projection_messages", "conversation_id,message_id,text,sent_at,direction,sentiment"),
             ("projection_analytics", "document_json"),
-            ("projection_work_applied", "work_id,applied_at"),
         ):
             connection.execute(
                 f"""INSERT INTO {table}(creator_account_id,projection_slot,{columns})
@@ -3243,9 +3316,8 @@ class ProjectionRepository:
             with self.database.transaction() as projection_connection:
                 projection_connection.execute(
                     """DELETE FROM projection_change_log
-                        WHERE creator_account_id=? AND projection_slot=?
-                          AND read_revision>=?""",
-                    (account_id, build_slot, next_view),
+                        WHERE creator_account_id=? AND (read_revision<=? OR projection_slot=? AND read_revision>=?)""",
+                    (account_id, next_view - CHANGE_VIEWS_KEPT, build_slot, next_view),
                 )
                 projection_connection.execute(
                     """INSERT INTO projection_accounts(
@@ -3279,7 +3351,7 @@ class ProjectionRepository:
                 )
                 work_keys = "message_ids" if keyed else "NULL"
                 cursor = canonical_connection.execute(
-                    f"""SELECT work_id,work_kind,conversation_id,{work_keys}
+                    f"""SELECT work_kind,conversation_id,{work_keys}
                        FROM projection_work
                       WHERE creator_account_id=? AND canonical_revision>?
                         AND canonical_revision<=? ORDER BY canonical_revision""",
@@ -3289,24 +3361,18 @@ class ProjectionRepository:
                 if erasure and not full_reseed and keyed:
                     replay_slots.append(active_slot)
                 while rows := cursor.fetchmany(PROJECTION_BATCH_SIZE):
-                    projection_connection.executemany(
-                        """INSERT OR IGNORE INTO projection_work_applied(
-                               creator_account_id,projection_slot,work_id,applied_at
-                           ) VALUES (?,?,?,?)""",
-                        ((account_id, slot, row[0], now) for slot in replay_slots for row in rows),
-                    )
                     # Coverage, keyed replay and whole conversation removal in increasing precedence.
                     projection_connection.executemany(
                         """INSERT INTO projection_touched_conversations VALUES (?,?)
                            ON CONFLICT(conversation_id) DO UPDATE SET
                              rebuild_entities=MAX(rebuild_entities,excluded.rebuild_entities)""",
-                        ((row[2], 0 if row[1] == "coverage" else 2 if row[3] is None else 1)
-                         for row in rows if row[2] is not None),
+                        ((chat, 0 if kind == "coverage" else 2 if keys is None else 1)
+                         for kind, chat, keys in rows if chat is not None),
                     )
                     projection_connection.executemany(
                         """INSERT OR IGNORE INTO projection_touched_messages
                            SELECT ?,value FROM json_each(?)""",
-                        ((row[2], row[3]) for row in rows if row[3] is not None and row[2] is not None),
+                        ((chat, keys) for _, chat, keys in rows if keys is not None and chat is not None),
                     )
 
                 metric_names = ("total_conversations", "total_messages", "inbound_messages", "outbound_messages")
@@ -3479,7 +3545,7 @@ class ProjectionRepository:
             generation_id=generation_id,
             read_revision=next_view,
             committed_at=now,
-            both_through=(target_revision if active_slot is None or erasure and not finish_reseed
+            both_through=(target_revision if full_reseed and not finish_reseed or len(replay_slots) == 2
                           else active_revision),
             finish_reseed=finish_reseed,
         )

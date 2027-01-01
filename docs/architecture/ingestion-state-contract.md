@@ -155,7 +155,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` where `change.type == "coverage.observed"`.
 - **Precondition:** Valid stream checkpoint; evidence conforms to `CoverageEvidence` union.
 - **Expected disposition:** `accepted`.
-- **Expected state mutation:** Update the generation, members or active coverage head according to the evidence. The active generation accepts late members and evidence after closing. A null `reconciled_through` withdraws that member's head evidence. A subsequent reconciliation restores it and clears any unread reason. Advance the checkpoint and increment the canonical revision if coverage changed.
+- **Expected state mutation:** Update the generation, members or active coverage head according to the evidence. The active generation accepts late members and evidence after closing. A null `reconciled_through` withdraws that member's head evidence. A subsequent reconciliation restores it and clears any unread reason. Advance the checkpoint. If coverage changed, increment the canonical revision and remove readings that are no longer the current, the last complete or the newest one. One change removes whole readings up to 5,000 rows, and at least one.
 - **Expected non-mutation:** Preserve chat and message content, the original cutoff and the closing time of a closed generation.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Coverage heads, membership and withdrawn evidence persist. Derive completeness from the current members on each read.
@@ -333,8 +333,8 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 #### Entry CD02: Snapshot coverage under current consent
 - **Classification:** `normative behavior`
 - **Stimulus:** A repair snapshot includes reading evidence.
-- **Precondition:** The reading starts in the snapshot or is known to the account.
-- **Expected disposition:** Accept evidence for current consent even during a pause or while settings take effect. Skip evidence of unknown readings and readings without matching consent.
+- **Precondition:** The reading starts in the snapshot later than every stored reading, or the account stores it.
+- **Expected disposition:** Accept evidence for current consent even during a pause or while settings take effect. Skip evidence of unknown readings, readings without matching consent and new readings that are not later than every stored one.
 - **Expected state mutation:** Commit the other valid records with their checkpoint.
 - **Expected non-mutation:** Skipped evidence confers no coverage. Live delivery still requires applied authorization.
 - **Retryability:** An identical committed snapshot is a duplicate.
@@ -362,6 +362,17 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Retryability:** Do not retry the rejected frame in isolation.
 - **Persistent/restart expectation:** On ordinary resume the agent discards obsolete staging and reconciles the checkpoint before sending pending deltas. A matching server upload resumes at the requested chunk. A replacement must identify the exact pending upload.
 - **Protected invariant:** A later delta cannot advance the checkpoint beyond a pending repair.
+
+#### Entry CD05: Records of finished work
+- **Classification:** `normative behavior`
+- **Stimulus:** A new recovery interval, message check, capture report or inbox activation is saved.
+- **Precondition:** The store holds earlier records of the same kind.
+- **Expected disposition:** The new record is saved and the records that it replaces are removed in the same transaction.
+- **Expected state mutation:** A recovery interval leaves the newest interval of the stream and the last one that the checkpoint has passed. A new check removes finished checks with their chats. The first report of a UTC day removes the counters of earlier days and the receipts of all earlier reports. An activation removes earlier activation records, and completed `projection_work` that both slots hold. Checks are removed up to 100 and the records of an activation up to 1,000 of each kind at a time.
+- **Expected non-mutation:** Pending work, the active check and the visible generation stay. The full replay of a deletion stays until the deletion is complete. A complete deletion stays complete without it. The receipts of the current UTC day stay for every browser of the account, so a repeated report counts once.
+- **Retryability:** Repeating the work leaves the same number of records.
+- **Persistent/restart expectation:** An inbox file from before the removal has no matching activation. It is rebuilt from canonical data.
+- **Protected invariant:** Repeated work does not enlarge a store.
 
 #### Entry N01: Valid snapshot begin frame
 - **Classification:** `normative behavior`
@@ -692,6 +703,17 @@ The browser removes expired text on return even if the desktop is unavailable.
 - **Retryability:** `True`.
 - **Persistent/restart expectation:** Unacknowledged replay prefix survives restart in IndexedDB.
 - **Protected invariant:** Lossless durable replay across connection drops.
+
+#### Entry AG09: Agent reading replaced by a later one
+- **Classification:** `normative behavior`
+- **Stimulus:** The history coordinator runs while the store holds readings other than the current one.
+- **Precondition:** The account partition and its authorization are current.
+- **Expected disposition:** The replaced readings are removed before the next page is read.
+- **Expected state mutation:** Remove their evidence, then the chat jobs of each list, then the list, in transactions of at most 100 rows. `entity_counts.coverage_evidence` changes with the rows. The extension version that found a contradiction is kept for the conversation, once, until another version has read the conversation or the conversation is deleted.
+- **Expected non-mutation:** The current reading, the outbox and its sequence numbers stay. A list that closed before its end stays as the record of when to try again. Evidence of a message check is delivered without an entry in the evidence store.
+- **Retryability:** An interrupted removal continues on the next run.
+- **Persistent/restart expectation:** The list is removed last, so a restart finds what is left. The same extension version does not read a refused conversation again, also after a new consent or a repair. Every reading reports the refusal as `chat_unreadable` after its list has ended. When nothing else is missing, the account status is then `current` with reason `chats_unreadable` and a count, not `behind`. Another version reads the conversation again.
+- **Protected invariant:** Repeated readings do not enlarge the browser store.
 
 ---
 

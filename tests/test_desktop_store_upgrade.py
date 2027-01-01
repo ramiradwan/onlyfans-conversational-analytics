@@ -292,6 +292,45 @@ def test_validation_cache_failure_is_a_refused_start(tmp_path, monkeypatch, igno
     assert skipped == [desktop / ANALYTICS.filename]
 
 
+def test_an_update_drops_the_list_of_replayed_work_and_keeps_the_inbox(tmp_path):
+    from datetime import datetime, timezone
+
+    from app.persistence.factory import open_bridge_repositories, open_canonical_history
+    from tests import test_projection_v2 as inbox
+
+    def message(number):
+        return dict(inbox.raw_message(f"message-{number}"), sent_at=datetime.now(timezone.utc).isoformat())
+
+    root, store = tmp_path / "desktop", STORES["projections.sqlite3"]
+    root.mkdir()
+    seed(root, store, 5, tmp_path)
+    earlier = ProjectionsSQLite(root / store.filename, key_scope=store.key_scope)
+    repositories = open_bridge_repositories(open_canonical_history(root / CANONICAL.filename), earlier.path, verified_database=earlier)
+    key = inbox.commit_seed(repositories, messages=[message(1)])
+    repositories.projection.catch_up(inbox.ACCOUNT)
+    with earlier.transaction() as db:
+        db.executemany("INSERT INTO projection_work_applied VALUES (?,?,?,?)",
+                       ((inbox.ACCOUNT, slot, number, "2026-07-19T10:00:00Z") for slot in (0, 1) for number in range(1, 1000)))
+        db.executemany("""INSERT INTO projection_change_log(creator_account_id,projection_slot,read_revision,generation_id,
+                                  projected_revision,change_kind,touched_conversations_json,committed_at)
+                              SELECT creator_account_id,projection_slot,?,generation_id||?,projected_revision,change_kind,
+                                     touched_conversations_json,committed_at FROM projection_change_log LIMIT 1""",
+                       ((number, number) for number in range(1000, 2000)))
+    install(root)
+    admit(root)
+    assert version(root, store) == 6
+    with opened(root, store) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE tbl_name='projection_work_applied'").fetchone()
+        assert db.execute("SELECT count(*) FROM projection_change_log").fetchone()[0] == 0
+    updated = open_bridge_repositories(open_canonical_history(root / CANONICAL.filename), root / store.filename)
+    assert updated.projection.catch_up(inbox.ACCOUNT) is None
+    for sequence in (1, 2, 3):
+        items, _, _ = updated.projection.message_rows(inbox.ACCOUNT, "chat-1", before=None, limit=10)
+        assert sorted(item["message_id"] for item in items) == [f"message-{number}" for number in range(1, sequence + 1)]
+        inbox.commit_message_delta(updated, key, sequence=sequence, origin="passive", message=message(sequence + 1))
+        updated.projection.catch_up(inbox.ACCOUNT)
+
+
 def release(monkeypatch, tmp_path, number):
     """Run admission as an installed build with this version."""
     folder = tmp_path / f"build-{number}"

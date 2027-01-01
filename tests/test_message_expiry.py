@@ -39,7 +39,7 @@ CHANCE = {
     "projection_change_log": {"generation_id", "committed_at"},
     "nlp_report_state": {"publication_id"},
 }
-QUEUES = {"projection_work", "projection_work_applied", "sqlite_sequence"}
+QUEUES = {"projection_work", "sqlite_sequence"}
 # Counters of publications. A sweep in several transactions publishes and replays more than once.
 SEVERAL = {
     "account_heads": {"view_revision"},

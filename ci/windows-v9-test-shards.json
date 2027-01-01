@@ -432,6 +432,7 @@
     "tests/test_recurring_mentions_progress.py": 8,
     "tests/test_recurring_report_route.py": 8,
     "tests/test_redemption_journal_workspace.py": 8,
+    "tests/test_refused_chat_status.py": 7,
     "tests/test_registered_continuation_context.py": 8,
     "tests/test_related_release.py": 4,
     "tests/test_release_bindings_workflow.py": 2,
@@ -439,6 +440,7 @@
     "tests/test_release_signing.py": 8,
     "tests/test_release_workflow_invocation.py": 6,
     "tests/test_removal_clean_up.py": 7,
+    "tests/test_repeated_work_growth.py": 7,
     "tests/test_reply_source_selection.py": 4,
     "tests/test_report_erasure_owner.py": 8,
     "tests/test_report_maintenance.py": 8,
@@ -677,76 +679,43 @@
   },
   "maintenance": {
     "method": "preserve existing owners; allocate new files by selected node count",
-    "inventory_sha256": "3a6a7e97a41f5fba524b9cdaf64907be5581740e998a203a4d00ab72dedb3d6f",
+    "inventory_sha256": "8fcfd0bf4a2d6733988922d42547d017b763a050f607e4299008411f9dc21eb4",
     "changes": {
       "full": {
-        "added": [],
-        "removed": [
-          "tests/test_activation_read_scope.py",
-          "tests/test_analytics_forced_rebuild.py",
-          "tests/test_analytics_graph_record_reuse.py",
-          "tests/test_analytics_rebuild_admission.py",
-          "tests/test_bounded_publication.py",
-          "tests/test_forced_rebuild_preparation.py",
-          "tests/test_generation_throughput.py",
-          "tests/test_pending_question_safety.py",
-          "tests/test_projection_activation.py",
-          "tests/test_projection_currentness.py",
-          "tests/test_projection_metadata_parsing.py",
-          "tests/test_projection_query_metadata.py",
-          "tests/test_projection_store_contract.py",
-          "tests/test_proven_currentness.py",
-          "tests/test_question_connections.py",
-          "tests/test_readiness_identity.py",
-          "tests/test_selected_graph_reader.py",
-          "tests/test_shared_graph_lifecycle.py",
-          "tests/test_targeted_visibility_benchmark.py",
-          "tests/test_validation_receipts.py",
-          "tests/test_witness_source_cache.py"
+        "added": [
+          "tests/test_refused_chat_status.py",
+          "tests/test_repeated_work_growth.py"
         ],
+        "removed": [],
         "modeled_load": {
-          "1": 1288,
-          "2": 2868,
-          "3": 4504,
-          "4": 2149,
-          "5": 1228,
-          "6": 1340,
-          "7": 868,
-          "8": 1385
+          "1": 1289,
+          "2": 2873,
+          "3": 4563,
+          "4": 2156,
+          "5": 1231,
+          "6": 1346,
+          "7": 906,
+          "8": 1440
         }
       },
       "platform": {
         "added": [],
-        "removed": [
-          "tests/test_targeted_visibility_benchmark.py"
-        ],
+        "removed": [],
         "modeled_load": {
-          "1": 548,
-          "2": 498,
-          "3": 550,
-          "4": 655,
-          "5": 672,
-          "6": 637
+          "1": 552,
+          "2": 500,
+          "3": 554,
+          "4": 659,
+          "5": 676,
+          "6": 643
         }
       },
       "analytics": {
-        "added": [
-          "tests/test_analysis_admission_from_store.py",
-          "tests/test_analysis_runtime_gate.py",
-          "tests/test_analytics_runtime.py",
-          "tests/test_append_materialization_work.py",
-          "tests/test_question_identity_preparation.py",
-          "tests/test_visibility_maintenance_protocol.py"
-        ],
-        "removed": [
-          "tests/test_analytics_forced_rebuild.py",
-          "tests/test_analytics_rebuild_admission.py",
-          "tests/test_generation_throughput.py",
-          "tests/test_question_connections.py"
-        ],
+        "added": [],
+        "removed": [],
         "modeled_load": {
           "1": 250,
-          "2": 382
+          "2": 399
         }
       }
     },

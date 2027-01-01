@@ -1401,8 +1401,6 @@ test('a list that fails on a later page closes before any chat is read and start
   assert.equal(failed.last_error_code, 'upstream_unavailable');
   assert.deepEqual((await evidence(failed.generation_id)).map((item) => item.type),
     ['generation.started', 'inventory.member', 'inventory.member', 'generation.closed']);
-  assert.equal((await durable.historyJobs()).some((job) => job.kind === 'conversation'), false,
-    'the closed reading leaves no conversation job behind');
 
   assert.equal(Date.parse(failed.next_attempt_at) - clock, 8_000);
   clock += 7_999;
@@ -1414,7 +1412,8 @@ test('a list that fails on a later page closes before any chat is read and start
     await coordinator.wake();
     clock += 60_000;
   }
-  const next = (await inventories()).find((job) => job.generation_id !== failed.generation_id);
+  const [next, ...others] = await inventories();
+  assert.deepEqual(others, [], 'the next reading replaces the failed one');
   assert.equal(next.phase, 'closed');
   assert.equal(next.boundary, 'inventory_end');
   assert.deepEqual(calls.slice(5, 7), ['first', 'second']);
@@ -1423,6 +1422,8 @@ test('a list that fails on a later page closes before any chat is read and start
   assert.deepEqual(sent.slice(0, 5),
     ['generation.started', 'inventory.member', 'inventory.member', 'inventory.member', 'inventory.ended']);
   assert.equal(sent.at(-1), 'generation.closed');
+  assert.deepEqual((await durable.historyJobs()).filter((job) => job.kind === 'conversation')
+    .map((job) => job.generation_id), Array(3).fill(next.generation_id));
   assert.equal(coordinator.historyErrorCode(), null);
   coordinator.stop();
 });
@@ -1488,33 +1489,6 @@ test('lists that fail in a row double the wait up to its maximum, across a resta
   consent = 'consent-2';
   assert.deepEqual([await failingList(), await failingList()], [1, 2]);
   running.coordinator.stop();
-});
-
-test('closing a reading before its end removes only its own chat jobs and keeps a refused version', async () => {
-  const storage = new InMemoryIngestionStorage();
-  const durable = outbox(storage);
-  const { account_epoch } = await durable.initialize();
-  const save = (generation, kind, extra) => durable.saveHistoryJob({
-    job_id: kind === 'inventory' ? `${generation}:inventory` : `${generation}:conversation:${extra.conversation_id}`,
-    generation_id: generation, kind, phase: 'queued', account_epoch, lease_token: 'lease', cursor: null,
-    boundary: null, committed_pages: 0, ...extra,
-  });
-  const [failed, other] = [id(), id()];
-  await save(failed, 'inventory', { phase: 'failed' });
-  for (let number = 0; number < 150; number += 1) {
-    await save(failed, 'conversation', { conversation_id: `chat-${number}`,
-      ...(number === 120 ? { phase: 'failed', refused_version: '1' } : {}) });
-  }
-  await save(other, 'conversation', { conversation_id: 'chat-0' });
-
-  await durable.commitPage({ jobId: `${failed}:inventory`, expectedAccountEpoch: account_epoch,
-    expectedLeaseToken: 'lease', evidence: [{ type: 'generation.closed', generation_id: failed }],
-    boundary: null, jobPatch: { phase: 'closed' } });
-
-  assert.deepEqual((await durable.historyJobs()).map((job) => job.job_id).sort(),
-    [`${failed}:inventory`, `${other}:conversation:chat-0`].sort());
-  assert.deepEqual([...storage.stores.get(INGESTION_STORES.recoveryGaps).values()],
-    [{ chat_id: 'chat-120', missing_count: 0, refused_version: '1' }]);
 });
 
 test('recent_window_days prioritizes recent conversations and named arrivals join the same generation', async () => {

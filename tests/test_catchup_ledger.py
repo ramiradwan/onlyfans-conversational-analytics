@@ -590,10 +590,10 @@ def test_lease_expiry_keeps_progress_until_replaced(rig):
     r.l.expire(now=r.clock.now)
     assert row(r)["active_check_id"] == check["check_id"] and row(r)["gap_open"]
     advance(r, 300)
-    assert grant(r)["check_id"] != check["check_id"]
+    replacing = grant(r)["check_id"]
+    assert replacing != check["check_id"]
     with r.h.database.read() as c:
-        saved = c.execute("SELECT state,reason FROM message_checks WHERE check_id=?", (check["check_id"],)).fetchone()
-    assert tuple(saved) == ("abandoned", "lease_expired")
+        assert [row[0] for row in c.execute("SELECT check_id FROM message_checks")] == [replacing]
 
 
 def test_report_retries_do_not_double_count_or_refresh_observation(rig):
@@ -607,6 +607,25 @@ def test_report_retries_do_not_double_count_or_refresh_observation(rig):
     counters = r.l.counters(now=START)
     assert counters["catchup_list"] == 3 and counters["automatic_pages"] == 3
     assert ACCOUNT_ID not in json.dumps(counters)
+
+
+def test_a_report_repeated_after_one_of_another_browser_counts_once(rig):
+    r, receipts = rig, []
+    for day in range(3):
+        r.clock.now = START + timedelta(days=day)
+        browsers = [report(r.clock.now, worker_instance_id=str(uuid4()), automatic_pages_today=pages) for pages in (10, 1)]
+        for value, pages in zip(browsers, (10, 1)):
+            value["requests_since_last"]["catchup_list"] = pages
+        for value in (*browsers, *browsers):
+            r.l.report(ACCOUNT_ID, value, now=r.clock.now)
+        if day:
+            r.l.report(ACCOUNT_ID, late, now=r.clock.now)
+        assert r.l.counters(now=r.clock.now)["automatic_pages"] == 11
+        late = browsers[0]
+        with r.h.database.read() as c:
+            receipts.append((c.execute("SELECT COUNT(*) FROM capture_report_receipts").fetchone()[0],
+                             c.execute("SELECT COUNT(*) FROM capture_daily_counters").fetchone()[0]))
+    assert receipts == [(3, 1), (3, 2), (3, 2)], "the first report of a day clears the days before it"
 
 
 def test_stale_report_opens_gap_at_last_observing_report(rig):
