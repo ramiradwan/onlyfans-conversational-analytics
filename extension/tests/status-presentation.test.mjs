@@ -21,12 +21,12 @@ test('popup readiness uses one precedence and never says Ready while disconnecte
   assert.equal(presentation.statusLabel(value), 'Paused');
   value.status.phase = 'permission_required';
   assert.equal(presentation.statusLabel(value), 'Needs access');
-  value.status.observer = { helper: 'closed' };
+  value.status.observer = { closed: true };
   assert.equal(presentation.statusLabel(value), 'Needs access');
   value.status.phase = 'full';
   assert.equal(presentation.statusLabel(value), 'Paused');
   value.status.consent.mode = 'full';
-  assert.equal(presentation.statusLabel(value), 'Background tab closed');
+  assert.equal(presentation.statusLabel(value), 'OnlyFans tab closed');
   value.status = null;
   assert.equal(presentation.statusLabel(value), 'Checking…');
 });
@@ -143,8 +143,8 @@ test('status and main journey agree on sleeping, pairing and connection recovery
 
   const off = model();
   off.status.consent.mode = 'off';
-  off.status.observer = { helper: 'closed' };
-  assert.notEqual(presentation.statusLabel(off), 'Background tab closed');
+  off.status.observer = { closed: true };
+  assert.notEqual(presentation.statusLabel(off), 'OnlyFans tab closed');
 });
 
 test('setup derives the current customer journey from confirmed readiness', () => {

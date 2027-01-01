@@ -72,7 +72,7 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     }).toBe('identity');
     await setup.close();
 
-    const bindingPage = context.pages()[0] ?? await context.newPage();
+    const bindingPage = await context.newPage();
     await establishBrowserWebAuthnSession(bindingPage, authDatabasePath, { observeUnlock: true });
     const progress = action => execFileSync(pythonExecutable(), [
       path.join(E2E_ROOT, 'helpers', 'pairing_progress.py'), action, authDatabasePath,

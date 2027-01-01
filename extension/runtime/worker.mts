@@ -55,7 +55,8 @@ export function startWorker(variant: WorkerVariant) {
     allowsFull: () => consentController?.state.mode === 'full',
     hasPermission: () => consentController.attachment.hasPermission(),
     readinessConsentEpoch: () => consentController?.state.consent_epoch ?? null,
-    allowsControl: () => consentController?.state.mode === 'paused' && consentController.state.resume_mode === 'full',
+    allowsControl: () => (consentController?.phase === 'paused' && consentController.state.resume_mode === 'full')
+      || (consentController?.phase === 'identity' && consentController.state.mode === 'full'),
     onControl: (action): unknown => action.startsWith('browser.open.')
       ? openBrowserControl(action, { openSurface, openCreatorAccount }) : applyControl(consentController, action),
     onBrowserTask: (payload, controls) => pairedBrowserTasks.run(payload, controls),

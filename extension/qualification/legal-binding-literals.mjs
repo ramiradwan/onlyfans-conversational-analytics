@@ -9,7 +9,7 @@ const ACTIVATION_DISCLOSURES = {
   'full-details': '28cb6808832f92a1ad3b90ad1b2de7e5d6c0fd32c04b83f1942fa839f23038a9',
   'common-details': '1f5a06cb6820f08b55ced8a1b6f2d44c54bf9838ed97c12ee71b069c89bf2698',
 };
-const MODE_REVIEW_SHA256 = 'c13319a002e9ab7be87b1e13d11ff7775adf3bdecce1891dbafed55119096e01';
+const MODE_REVIEW_SHA256 = 'df4d9f7c469027e936f0f1a80eefebf8b039abeddf9d02df21a871a75e16ad4c';
 
 export function auditActivationDisclosures(html) {
   for (const [name, digest] of Object.entries(ACTIVATION_DISCLOSURES)) {

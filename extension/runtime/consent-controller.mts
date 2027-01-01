@@ -203,6 +203,13 @@ export class ConsentController {
         if (this.phase === 'paused' && this.state.resume_mode === 'full' && !this.deletionPending) {
           void this.adapter.ensureControl?.().catch(() => undefined);
         }
+        void (this.initialization ?? Promise.resolve()).then(async () => {
+          const confirmed = async () => !this.deletionPending && this.state.mode === 'full'
+            && await this.adapter.readingConfirmed?.() === true;
+          // An alarm can start a fresh worker. The opening includes the app's acknowledgment.
+          if (this.phase === 'identity' && !this.deletionPending && !await confirmed()) await this.adapter.ensureControl?.();
+          await this.observer.reconcileTabs(confirmed);
+        }).catch(() => undefined);
         requestReport(runtime, { periodic: true });
       }
       if (alarm?.name === PREVIEW_PRUNE_ALARM_NAME) {
@@ -512,6 +519,7 @@ export class ConsentController {
       else await this.chromeApi.storage.local.set({ [CONSENT_STORAGE_KEY]: this.state });
       if (epochChanged) await this.provisioningIdentityBridge.clearContexts?.();
       await this.#reconcileLocked(generation);
+      if (mode === 'full' && evidenceEventId && epochChanged) await this.observer.openPin().catch(() => undefined);
       if (epochChanged && nextMode === 'full') {
         await this.attachment.refreshIdentity(() => generation === this.controlGeneration && this.state.mode === 'full');
       }
@@ -700,7 +708,7 @@ export class ConsentController {
       return false;
     }
     if (message.type === OBSERVER_REOPEN_TYPE && Object.keys(message).length === 1) {
-      void this.observer.reopen().then(() => this.status()).then(
+      void this.initialize().then(() => this.observer.openPin()).then(() => this.status()).then(
         (status) => sendResponse({ ok: true, status }),
         () => sendResponse({ ok: false, code: 'attachment_unavailable' }),
       );

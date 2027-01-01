@@ -30,7 +30,7 @@ test('an own message pushed by the platform socket reaches the Brain as outbound
     for (const page of context.pages()) {
       if (page.url().startsWith('chrome-extension://')) await page.close();
     }
-    const binding = context.pages()[0] ?? await context.newPage();
+    const binding = await context.newPage();
     await establishBrowserWebAuthnSession(binding, authDatabasePath);
     await pairCompanionForCapture(context);
     const platform = new SyntheticPlatform();

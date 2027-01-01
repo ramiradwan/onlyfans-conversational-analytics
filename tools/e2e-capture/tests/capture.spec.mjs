@@ -106,7 +106,7 @@ async function readPlatform(page, pathname) {
 
 async function fixtureTabId(worker, documentToken) {
   return worker.evaluate(async (token) => {
-    for (const tab of await chrome.tabs.query({ url: ['https://onlyfans.com/*'] })) {
+    for (const tab of await chrome.tabs.query({ url: ['https://onlyfans.com/*'], pinned: false })) {
       if (!Number.isInteger(tab.id)) continue;
       try {
         const [result] = await chrome.scripting.executeScript({
@@ -131,46 +131,24 @@ async function storedCreatorContexts(worker, tabId, accountId) {
 }
 
 async function waitForObservedCreatorIdentity(worker, documentToken, accountId) {
-  await expect.poll(async () => worker.evaluate(async ({
-    account,
-    storageKey,
-    storageSchema,
-    token,
-  }) => {
-    const tabs = await chrome.tabs.query({ url: ['https://onlyfans.com/*'] });
-    let tabId = null;
-    for (const tab of tabs) {
-      if (!Number.isInteger(tab.id)) continue;
-      try {
-        const [result] = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          world: 'MAIN',
-          func: () => globalThis.fixtureDocumentToken ?? null,
-        });
-        if (result?.result === token) {
-          tabId = tab.id;
-          break;
-        }
-      } catch (_error) {
-        // Non-fixture OnlyFans tabs cannot satisfy this identity fence.
-      }
-    }
+  await expect.poll(async () => {
+    const tabId = await fixtureTabId(worker, documentToken);
     if (tabId === null) return false;
-    const stored = await chrome.storage.session.get([storageKey]);
-    const document = stored[storageKey];
-    return document?.schema === storageSchema
-      && Array.isArray(document.contexts)
-      && document.contexts.some((context) => (
-        context?.tab_id === tabId
-        && context?.observed_platform_id === account
-        && typeof context?.page_epoch === 'string'
-      ));
+    return worker.evaluate(async ({ account, storageKey, storageSchema, tabId }) => {
+      const document = (await chrome.storage.session.get([storageKey]))[storageKey];
+      return document?.schema === storageSchema
+        && Array.isArray(document.contexts)
+        && document.contexts.some((context) => (
+          context?.tab_id === tabId
+          && context?.observed_platform_id === account
+          && typeof context?.page_epoch === 'string'
+        ));
+    }, {
+      account: accountId, tabId,
+      storageKey: PROVISIONING_IDENTITY_STORAGE_KEY,
+      storageSchema: PROVISIONING_IDENTITY_STORAGE_SCHEMA,
+    });
   }, {
-    account: accountId,
-    storageKey: PROVISIONING_IDENTITY_STORAGE_KEY,
-    storageSchema: PROVISIONING_IDENTITY_STORAGE_SCHEMA,
-    token: documentToken,
-  }), {
     message: 'The active capture document did not persist its observed creator identity.',
     timeout: 10_000,
   }).toBe(true);
@@ -213,8 +191,12 @@ test('first captured activity becomes visible before history is complete', async
     const setup = await openSetup(context, actualExtensionId, pageErrors);
     await connectFullAnalytics(context, setup, worker);
     await expect.poll(async () => (await extensionState(worker)).capturePhase).toBe('identity');
+    expect(await worker.evaluate(async () => {
+      const tabs = await chrome.tabs.query({ url: 'https://onlyfans.com/*' });
+      return tabs.map(({ pinned, active }) => ({ pinned, active }));
+    })).toEqual([{ pinned: true, active: false }]);
     await setup.close();
-    const bindingPage = context.pages()[0] ?? await context.newPage();
+    const bindingPage = await context.newPage();
     await establishBrowserWebAuthnSession(bindingPage, authDatabasePath);
     let pairing;
     try {
@@ -232,11 +214,11 @@ test('first captured activity becomes visible before history is complete', async
 
     const platform = new SyntheticPlatform();
     await platform.install(context);
-    const platformPage = context.pages()[0] ?? await context.newPage();
+    const platformPage = await context.newPage();
     await platformPage.goto('https://onlyfans.com/', { waitUntil: 'domcontentloaded' });
     const token = await platformPage.evaluate(() => globalThis.fixtureDocumentToken);
     await expect.poll(() => platformPage.evaluate(() => globalThis.__OFCA_PAGE_HOOK_CONTROLLER__?.mode)).toBe('full');
-    await expect.poll(() => contentBridgeIsActive(worker)).toBe(true);
+    await expect.poll(async () => contentBridgeIsActive(worker, await fixtureTabId(worker, token))).toBe(true);
     await readPlatform(platformPage, IDENTITY_PATH);
     await waitForObservedCreatorIdentity(worker, token, SYNTHETIC.creatorId);
     const identityObserved = elapsed();
@@ -334,7 +316,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       }).toBe('identity');
       await setup.close();
 
-      const bindingPage = context.pages()[0] ?? await context.newPage();
+      const bindingPage = await context.newPage();
       await establishBrowserWebAuthnSession(bindingPage, authDatabasePath);
       // Native onboarding retired the external desktop identity query. Capture
       // still starts without an observed platform identity; the production
@@ -354,7 +336,12 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
 
     const platform = new SyntheticPlatform();
     await platform.install(context);
-    const platformPage = context.pages()[0] ?? await context.newPage();
+    const platformPage = await context.newPage();
+    const httpReads = [];
+    platformPage.on('request', request => {
+      const url = new URL(request.url());
+      if (url.origin === 'https://onlyfans.com' && request.method() === 'GET') httpReads.push(url.pathname);
+    });
     platformPage.on('pageerror', (error) => pageErrors.push(error.message));
     await platformPage.goto('https://onlyfans.com/', { waitUntil: 'domcontentloaded' });
     const platformDocumentToken = await platformPage.evaluate(
@@ -368,7 +355,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
         ),
         { message: 'The MAIN-world page hook did not install in full capture mode.' },
       ).toBe('full');
-      await expect.poll(() => contentBridgeIsActive(worker)).toBe(true);
+      await expect.poll(async () => contentBridgeIsActive(worker, await fixtureTabId(worker, platformDocumentToken))).toBe(true);
       await readPlatform(platformPage, IDENTITY_PATH);
       await waitForObservedCreatorIdentity(worker, platformDocumentToken, SYNTHETIC.creatorId);
       const state = await waitForExtensionState(
@@ -394,7 +381,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
 
     await test.step('SPA navigation fences identity and restores it from the same document without interrupting the authenticated connection', async () => {
       const before = await readBrainSummary(context);
-      const identityReads = platform.httpReads.filter((pathValue) => pathValue === IDENTITY_PATH).length;
+      const identityReads = httpReads.filter((pathValue) => pathValue === IDENTITY_PATH).length;
       const platformTabId = await fixtureTabId(worker, platformDocumentToken);
       const [confirmed, ...others] = await storedCreatorContexts(worker, platformTabId, SYNTHETIC.creatorId);
       expect(confirmed).toBeDefined();
@@ -433,7 +420,7 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
         expect((await readBrainSummary(context)).connectionToken).toBe(before.connectionToken);
       }
       expect(await platformPage.evaluate(() => globalThis.fixtureIdentityResets)).toBe(0);
-      expect(platform.httpReads.filter((pathValue) => pathValue === IDENTITY_PATH)).toHaveLength(identityReads);
+      expect(httpReads.filter((pathValue) => pathValue === IDENTITY_PATH)).toHaveLength(identityReads);
       await waitForObservedCreatorIdentity(worker, platformDocumentToken, SYNTHETIC.creatorId);
     });
 
@@ -968,10 +955,10 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
     });
 
     await test.step('enforce the synthetic safety and no-reload boundary', async () => {
-      expect(platform.httpReads.filter((pathValue) => pathValue === '/')).toHaveLength(1);
-      expect(platform.httpReads.filter((pathValue) => pathValue === IDENTITY_PATH)).toHaveLength(1);
-      expect(platform.httpReads.filter((pathValue) => pathValue === CHATS_PATH)).toHaveLength(1);
-      expect(platform.httpReads.filter((pathValue) => pathValue === MESSAGES_PATH)).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === '/')).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === IDENTITY_PATH)).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === CHATS_PATH)).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === MESSAGES_PATH)).toHaveLength(1);
       expect(pageErrors).toEqual([]);
       const finalState = await extensionState(worker);
       expectNoDrops(finalState);
@@ -1022,11 +1009,11 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
       expect(proof.eventSequences).toEqual(Array.from({ length: 28 }, (_, index) => index + 1));
       expect(new Set(proof.eventIds).size).toBe(28);
       expect(proof.canonicalMessageCount).toBe(25);
-      expect(platform.httpReads.filter((pathValue) => pathValue === '/')).toHaveLength(1);
-      expect(platform.httpReads.filter((pathValue) => pathValue === '/my/chats')).toHaveLength(1);
-      expect(platform.httpReads.filter((pathValue) => pathValue === IDENTITY_PATH)).toHaveLength(2);
-      expect(platform.httpReads.filter((pathValue) => pathValue === CHATS_PATH)).toHaveLength(1);
-      expect(platform.httpReads.filter((pathValue) => pathValue === MESSAGES_PATH)).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === '/')).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === '/my/chats')).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === IDENTITY_PATH)).toHaveLength(2);
+      expect(httpReads.filter((pathValue) => pathValue === CHATS_PATH)).toHaveLength(1);
+      expect(httpReads.filter((pathValue) => pathValue === MESSAGES_PATH)).toHaveLength(1);
       expect(pageErrors).toEqual([]);
       const finalState = await extensionState(worker);
       expectNoDrops(finalState);

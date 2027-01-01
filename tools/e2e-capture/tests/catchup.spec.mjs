@@ -124,7 +124,7 @@ for (const enabled of [true, false]) {
       context = await launchExtensionBrowser(path.join(root, 'profile'), directory);
       const worker = await extensionWorker(context);
       const id = extensionId(worker);
-      // Full can open its inactive helper immediately. Every platform document
+      // Full can open its background pin immediately. Every platform document
       // must already have the synthetic network and signer binding available.
       // Discover the worker first so the fixture permits this extension's assets.
       const platform = new SyntheticPlatform();
@@ -146,7 +146,7 @@ for (const enabled of [true, false]) {
       const setup = await openSetup(context, id, []);
       await connectFullAnalytics(context, setup, worker);
       for (const page of context.pages()) if (page.url().startsWith('chrome-extension://')) await page.close();
-      const bridge = context.pages()[0] ?? await context.newPage();
+      const bridge = await context.newPage();
       await establishBrowserWebAuthnSession(bridge, auth);
       await pairCompanionForCapture(context);
       const summary = () => readBrainSummary(context, { catchup: true });

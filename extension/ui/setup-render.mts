@@ -3,7 +3,7 @@ import {
 } from './dom.mts';
 import { secureExternalUrl, type SurfaceModel } from './surface-client.mts';
 import {
-  hasModeAccess, manualPairingAction, canControlCapture, desktopOwnsCapture, connectionLabel, helperClosed,
+  hasModeAccess, manualPairingAction, canControlCapture, desktopOwnsCapture, connectionLabel, tabClosed,
   isPreview, type Journey,
 } from './presentation.mts';
 import { desktopSetup } from '../runtime/customer-journey.mts';
@@ -30,6 +30,7 @@ function renderModeReview(model: ReadyModel, task: SetupTask, review: ReviewStat
   show('full-details', full);
   show('enable-preview', !full);
   show('enable-full', full);
+  show('full-tab-notice', full);
   show('not-now-preview', !full);
   show('full-secondary', full);
   show('review-full', !full);
@@ -146,13 +147,8 @@ function renderFullStatus(model: ReadyModel, task: SetupTask) {
   if (!visible) return;
   const connection = connectionLabel(model);
   text('desktop-status', connection === task.journey.title ? '' : connection);
-  const closed = full && helperClosed(status);
-  const sleeping = full && status.delivery?.browser_tab_sleeping === true;
-  const tab = closed ? 'The tab the extension opened is closed.'
-    : sleeping ? 'Your browser paused the OnlyFans tab. Open it to continue.'
-      : full && status.observer?.attachment === 'ready' ? 'Keep the OnlyFans tab open.' : '';
-  show('full-tab', Boolean(tab) && tab !== task.journey.body);
-  text('full-status-body', tab);
+  const closed = full && tabClosed(status);
+  show('full-tab', closed);
   show('reopen-full-tab', closed);
   show('desktop-control-note', controlled);
   text('desktop-control-note', full ? 'Pause in the desktop app.' : 'Resume in the desktop app.');
@@ -203,10 +199,9 @@ function renderPreview(model: ReadyModel, task: SetupTask) {
   const { status } = model;
   const summary = status.preview;
   const paused = status.consent.mode === 'paused';
-  const closed = !paused && helperClosed(status);
   const activity = paused ? hasPreviewActivity(status) : task.previewValue;
   const inactive = status.observer?.attachment !== 'ready' || status.reload_required || status.phase !== 'preview';
-  const badge = paused ? 'Paused' : closed ? 'OnlyFans tab closed' : inactive ? 'Not counting' : activity ? 'Preview' : '';
+  const badge = paused ? 'Paused' : inactive ? 'Not counting' : activity ? 'Preview' : '';
   text('journey-title', activity ? 'Last 7 days' : 'Preview');
   text('journey-badge', badge);
   element('journey-icon-mark').dataset.icon = paused ? 'pause' : 'browser';
@@ -215,9 +210,7 @@ function renderPreview(model: ReadyModel, task: SetupTask) {
     : paused ? task.journey.body : summary?.limited ? '' : task.journey.body);
   show('preview-summary', activity);
   show('preview-limit', summary?.limited === true);
-  show('open-creator', !paused && !closed && !activity && !summary?.limited);
-  show('reopen-background-tab', closed);
-  show('background-tab-note', !paused && activity && status.observer?.helper === 'open');
+  show('open-creator', !paused && !activity && !summary?.limited);
   show('pause', !paused && canControlCapture(model));
   if (!activity) { show('preview-chart', false); return; }
   renderCount(element('messages-count'), summary.message_observations);
@@ -245,7 +238,7 @@ function renderJourneyActions(model: ReadyModel, task: SetupTask) {
     text('journey-title', currentJourney.title);
     text('journey-body', currentJourney.body);
     text('journey-badge', '');
-    for (const id of ['pause', 'background-tab-note', 'reopen-background-tab']) show(id, false);
+    show('pause', false);
   }
   for (const [id, action, label] of [['journey-primary', currentJourney.primaryAction, currentJourney.primaryLabel],
     ['journey-secondary', currentJourney.secondaryAction, currentJourney.secondaryLabel]] as const) {

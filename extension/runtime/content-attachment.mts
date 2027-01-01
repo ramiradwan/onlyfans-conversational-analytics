@@ -124,8 +124,7 @@ export class ContentAttachment {
       if (owned.length) await this.chromeApi.scripting.unregisterContentScripts({ ids: owned.map((entry) => entry.id) });
       if (desired.length) await this.chromeApi.scripting.registerContentScripts(desired);
     }
-    // Register future documents before attaching to existing ones or opening the
-    // single inactive helper. Definitions changing never requires navigation.
+    // Register document_start before attaching or opening a new page.
     if (this.documentReset) await this.#messageTabs('reset_identity', isCurrent);
     if (mode && isCurrent()) await this.observer.configure(mode, state.mode === 'paused');
     if (isCurrent()) this.documentReset = false;

@@ -25,7 +25,7 @@ for (const [name, state] of Object.entries(SURFACE_STATES)) {
             name === 'paused' ? 'Paused' : name === 'reload_required' ? 'Not counting' : 'Preview');
           await expect(page.locator('#preview-summary dd')).toHaveText(['128', '80', '48', '24']);
           await expect(page.locator('#preview-chart')).toBeHidden();
-          await expect(page.locator('#reopen-background-tab')).toBeHidden();
+          await expect(page.locator('#reopen-full-tab')).toBeHidden();
         }
         if (['full_ready', 'desktop_controlled'].includes(name)) {
           await expect(page.locator('#full-status')).toBeVisible();

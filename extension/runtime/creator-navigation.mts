@@ -23,5 +23,5 @@ async function focusOrOpenCreatorAccount(chromeApi: typeof chrome) {
     } catch {}
     return;
   }
-  await chromeApi.tabs.create({ url: 'https://onlyfans.com/' });
+  await chromeApi.tabs.create({ url: 'https://onlyfans.com/', pinned: true, active: false });
 }

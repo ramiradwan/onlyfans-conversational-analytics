@@ -52,7 +52,7 @@ export type CompanionClient = ReturnType<typeof createCompanionClient>;
 export const CONNECTION_BLOCKS = Object.freeze(['consent', 'permission', 'account', 'account_changed'] as const);
 type Admission = { account: string } | { blocked: typeof CONNECTION_BLOCKS[number] };
 type EventRecord = { at: number; event: string };
-type ControlSession = { channel: CompanionChannel; controller: AbortController; openedAt: number };
+type ControlSession = { channel: CompanionChannel; controller: AbortController; openedAt: number; pairing: string | null };
 
 const INSTALLATION_KEY = 'agent_installation_id';
 const ACTIVE_PARTITION_KEY = 'active_account_partition_v5';
@@ -84,7 +84,7 @@ function validatedAnalysisReadiness(value: unknown) {
 
 export function createCompanionClient({
   chromeApi = globalThis.chrome, allowsFull, detectedAccountId, hasPermission,
-  // Paused Full keeps a control-only session so the desktop app can resume it.
+  // Paused Full and Full awaiting a page can receive desktop controls.
   allowsControl = () => false,
   readinessConsentEpoch = () => null,
   accountDatabaseName,
@@ -241,6 +241,13 @@ export function createCompanionClient({
     };
     const handshakeControls = { signal: controller.signal, assertCurrent: current };
     const operation = (async () => {
+      // A late control handshake must finish closing before the Full socket opens.
+      if (control && changing(control.channel)) throw failure();
+      const pinned = control?.pairing;
+      const prior = controlOpening;
+      closeControl();
+      if (prior) await prior.promise;
+      current();
       record('connect-start');
       // The persisted circuit limits automatic reconnects. A freshly confirmed
       // pairing is already a single user-owned, deadline-bounded attempt and
@@ -260,6 +267,8 @@ export function createCompanionClient({
         const agentInstallationId = await installationId();
         const authorized = await authenticateChannel(channel, pairingStore, accountId, agentInstallationId, handshakeControls,
           async () => { current(); await permitted(accountId); });
+        if (pinned && await pairingStore.savedPairing() !== pinned) throw failure();
+        current(); await permitted(accountId);
         const unlocked = await channel.rpc('agent.storage.unseal', { storage_bootstrap: authorized.storage_bootstrap }, handshakeControls);
         if (!exact(unlocked, ['schema', 'creator_account_id', 'credential_kind', 'auth_ticket', 'storage_key_base64'])
           || unlocked.schema !== 'ofca-extension-storage-unlock/v1' || unlocked.creator_account_id !== accountId
@@ -274,7 +283,6 @@ export function createCompanionClient({
           storageBootstrap: authorized.storage_bootstrap, agentInstallationId };
         const admitted = active;
         record('connect-admitted');
-        closeControl();
         attachControls(channel);
         notifySurfaces();
         void sendSurface();
@@ -338,22 +346,26 @@ export function createCompanionClient({
     return { auth_ticket: authorized.auth_ticket, storage_bootstrap: authorized.storage_bootstrap };
   }
 
-  const { attachControls, advertise } = createControlDispatch({
+  const { attachControls, advertise, applyingControl } = createControlDispatch({
     ...callbacks, allowsFull, allowsControl, controlChannel, notifySurfaces, confirmRevocation,
   });
-  const { controlReady, reportSurface, sendSurface } = createCompanionReports({
+  const { controlReady, activeAcknowledged, reportSurface, sendSurface } = createCompanionReports({
     ...callbacks, controlChannel, notifySurfaces, advertise,
   });
 
   // Brain announces a revocation just before committing it. Forget the pin
   // only if Brain then closes this session; a failed revocation keeps both sides paired.
+  const revoking = new WeakSet<CompanionChannel>();
   async function confirmRevocation(channel: CompanionChannel) {
+    const pinned = channel === control?.channel ? control.pairing : null;
+    revoking.add(channel);
     const closed = channel.closed || await new Promise((resolve) => {
       const timer = timers.setTimeout(() => { stop(); resolve(false); }, 3_000);
       const stop = channel.onClose(() => { timers.clearTimeout(timer); stop(); resolve(true); });
     });
-    if (!closed) return;
-    await forget(); await revocationListener();
+    revoking.delete(channel);
+    if (!closed || (pinned && await savedPairing() !== pinned)) return;
+    await forget(pinned); await revocationListener();
   }
   let revocationListener: () => Promise<unknown> = () => Promise.resolve();
   function controlChannel() {
@@ -377,11 +389,20 @@ export function createCompanionClient({
     if (controlRetryTimer !== null) return;
     controlRetryTimer = timers.setTimeout(() => { controlRetryTimer = null; void ensureControl(); }, delay);
   }
-  // While paused from Full, hold a control-only session: it authenticates the
-  // pinned identity, reports browser state, and accepts controls. It unlocks no
-  // storage, starts no runtime, and carries no activity.
+  const wantsControl = () => allowsControl() && !active && !connecting && !pairingOwner;
+  const changing = (channel: CompanionChannel) => revoking.has(channel) || applyingControl(channel);
+  async function readingConfirmed() {
+    if (active) return !changing(active.channel) && allowsFull() && activeAcknowledged();
+    const session = control;
+    if (!session || changing(session.channel) || !allowsFull() || !wantsControl() || !activeAcknowledged()) return false;
+    const token = await savedPairing();
+    if (control !== session || changing(session.channel)) return false;
+    if (!token || token !== session.pairing) { closeControl(); return false; }
+    return wantsControl() && allowsFull() && activeAcknowledged();
+  }
+  // Authentication alone grants neither storage access nor an activity transport.
   function ensureControl(focused = false) {
-    if (!allowsControl() || allowsFull?.()) { closeControl(); return Promise.resolve(); }
+    if (!wantsControl()) { closeControl(); return Promise.resolve(); }
     if (focused && controlRetryTimer !== null) {
       timers.clearTimeout(controlRetryTimer);
       controlRetryTimer = null;
@@ -391,12 +412,14 @@ export function createCompanionClient({
     const controller = new AbortController();
     const opening = (async () => {
       const pairingStore = await store();
+      if (allowsFull() && (await detectedAccountId() || hasPermission && !await hasPermission())) return;
+      const pairing = allowsFull() ? await pairingStore.savedPairing() : null;
       const accountId = await pairingStore.savedAccount();
-      if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) return;
+      if (controller.signal.aborted || generation !== version || !wantsControl()) return;
       pairingKnown(accountId !== null);
-      if (accountId === null) return;
+      if (accountId === null || (allowsFull() && !pairing)) return;
       const markUnreachable = await recovery.reserve();
-      const current = () => { if (controller.signal.aborted || generation !== version || !allowsControl() || allowsFull()) throw failure(); };
+      const current = () => { if (controller.signal.aborted || generation !== version || !wantsControl()) throw failure(); };
       current();
       const snow = await loadSnow();
       const channel = await openChannel({ url: LOCAL_SERVICE_WS, store: pairingStore, SnowSession: snow.SnowSession,
@@ -404,10 +427,17 @@ export function createCompanionClient({
       try {
         current();
         if (channel.identity.creator_account_id !== accountId) throw failure();
-        await authenticateChannel(channel, pairingStore, accountId, await installationId(), { signal: controller.signal }, current);
+        const check = async () => {
+          current();
+          if (allowsFull() && (await pairingStore.savedPairing() !== pairing || await detectedAccountId())) throw failure();
+          current();
+        };
+        await check();
+        await authenticateChannel(channel, pairingStore, accountId, await installationId(), { signal: controller.signal }, check);
+        await check();
         current();
       } catch { channel.close(); throw failure(); }
-      const opened = { channel, controller, openedAt: now() };
+      const opened = { channel, controller, openedAt: now(), pairing };
       control = opened;
       record('control-admitted');
       attachControls(channel);
@@ -417,13 +447,13 @@ export function createCompanionClient({
         record('control-close', { code: channel.closeCode ?? null, reason: channel.closeReason ?? null });
         if (now() - opened.openedAt >= CONNECTION_STABLE_MS) void recovery.stable().catch(() => undefined);
         notifySurfaces();
-        if (allowsControl() && !allowsFull?.()) void recovery.afterFailure().then(scheduleControl);
+        if (wantsControl()) void recovery.afterFailure().then(scheduleControl);
       });
       notifySurfaces();
       await sendSurface();
     })().catch(async () => {
       controller.abort();
-      if (controlOpening?.controller !== controller || !allowsControl() || allowsFull() || generation !== version) return;
+      if (controlOpening?.controller !== controller || !wantsControl() || generation !== version) return;
       const retry = await recovery.afterFailure();
       if (controlOpening?.controller === controller) scheduleControl(retry);
     }).finally(() => {
@@ -533,9 +563,9 @@ export function createCompanionClient({
       if (pairingAbort === controller) pairingAbort = null;
     }
   }
-  async function forget() {
+  async function forget(expectedToken?: string | null) {
     invalidate();
-    await (await store()).forget();
+    await (await store()).forget(expectedToken ? { expectedToken } : {});
     pairingKnown(false);
     announce({ state: 'unpaired', comparison_code: null });
   }
@@ -553,7 +583,7 @@ export function createCompanionClient({
   }
   const adapter = Object.freeze({
     invalidate,
-    ensureControl,
+    ensureControl, readingConfirmed,
     onAccountChange,
     bindingRetryAfterMs: (failed: boolean) => retryAfterMs(undefined, failed),
     async retryOnFocus() {
@@ -656,7 +686,7 @@ export function createCompanionClient({
     },
   });
   return Object.freeze({ adapter, configAdapter, webSocketFactory, invalidate, pair, forget, hasSavedPairing, status, analysisReadiness, registerPopup,
-    pairFor, savedPairing, cancelFor, owns, subscribe, notifySurfaces, reportSurface, ensureControl, controlReady, captureControlOwner,
+    pairFor, savedPairing, cancelFor, owns, subscribe, notifySurfaces, reportSurface, ensureControl, readingConfirmed, controlReady, captureControlOwner,
     onRevoked(listener: () => Promise<unknown>) { revocationListener = listener; },
     get diagnosticEvents() { return diagnosticEvents.map((entry) => ({ ...entry })); },
     get credentialRotation() { return adapters.credentialRotation; },

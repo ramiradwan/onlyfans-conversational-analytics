@@ -155,5 +155,10 @@ export function createCompanionReports({
     if (!changed && channel !== null && reportedSurfaceChannel === channel) { sendIntent(channel); return; }
     void sendSurface();
   }
-  return { controlReady, reportSurface, sendSurface };
+  function activeAcknowledged() {
+    const channel = controlChannel();
+    return channel !== null && lastSurface?.capture === 'active' && reportedSurfaceChannel === channel
+      && sentCaptureStatus.has(channel) && sentCaptureStatus.get(channel) !== 'null';
+  }
+  return { controlReady, activeAcknowledged, reportSurface, sendSurface };
 }

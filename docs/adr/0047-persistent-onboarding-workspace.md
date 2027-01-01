@@ -6,6 +6,7 @@
 - Amends: ADR 0045, Desktop port opening behavior, Pushed state's browser-port liveness inference, and Controls after pairing's popup ownership. Other pairing and authorization guarantees remain unchanged.
 - Amended: 2026-11-12 (proposed: hosted pages never message the extension)
 - Amended: 2026-11-16 (confirmation belongs to one live document)
+- Amended: 2027-01-01 (pinned tab and startup)
 
 ## Decision
 
@@ -72,7 +73,7 @@ connection remains unconfirmed. Focus changes are not launch evidence.
 | Owner | Facts and actions |
 | --- | --- |
 | Brain | Local installation, enrollment/session, pairing, verified activation, analysis readiness |
-| Extension | Mode, consent, browser permissions, observed creator, attachment, helper ownership, capture |
+| Extension | Mode, consent, browser permissions, observed creator, attachment, tab closure, capture |
 | Hosted service | Hosted identity, membership, creator approval, commercial authorization |
 | Bridge | Presentation and user intent; no independent authority |
 
@@ -313,7 +314,7 @@ With extension coordination, verified selection returns fresh local context to
 the existing setup document in that same tab, or the callback becomes the sole
 setup owner if the old tab is absent. Old operations are retired before the new document acts. Lost
 selection replies use reads; lost navigation replies reconcile actual ownership
-without repeating navigation. OnlyFans tabs are never navigated or reloaded.
+without repeating navigation. Workspace recovery never navigates or reloads OnlyFans tabs.
 Delayed recovery does not steal focus after the user switches away.
 
 A subscription suppresses fresh launcher entry only while its current durable
@@ -338,34 +339,33 @@ An unknown signing result is not automatically retried; recovery obtains fresh p
 
 ## Attachment and controls
 
-Keep one compatible observer per document across mode changes and worker restarts.
-Account/document/consent generations fence asynchronous work; revocation stops collection
-immediately. A timeout does not prove a reload is needed. The new signer is requested
-with explicit observe-only behavior, validates the existing document and signing rules,
-and fails without reload. If needed, one extension-owned inactive helper receives only
-its authorized initial OnlyFans navigation, after observation has been registered.
-Recovery has one operation owner shared with observer attachment. Existing user tabs
-are never navigated. A deliberately closed helper is not recreated without a request.
+Keep one compatible observer per document across mode changes, updates and worker
+restarts. The extension registers persistent document-start scripts. Account,
+document and consent changes fence outstanding work. Revocation stops collection.
 
-The signer integration explicitly sets `captureMode: 'observe-only'` in
-the shared signer owner used by both Agent runtimes. The packaged wrapper enforces
-that setting after caller options, so compatibility defaults cannot restore reload.
-Silent-document failure and cancellation remain failures until valid observation;
-they never retry in the legacy mode. Shared observer/helper orchestration owns
-attachment and recovery; consent changes cannot initiate a platform-tab reload.
+Full agreement opens an inactive pin alongside ordinary tabs. Any signed-in tab
+can supply observations. A press on Open OnlyFans focuses an existing tab and
+its window or opens a background pin. Automatic actions leave ordinary tabs alone.
 
-The existing document gets a bounded observation window before helper recovery.
-`DocumentObserverCoordinator` serializes that recovery with attachment. It first
-reuses an owned helper without navigation. If observation remains unavailable,
-only an untouched inactive helper at its initial URL can be replaced. A closed,
-activated or navigated helper is not automatically replaced. The account-local
-recovery budget is reserved before removal or creation. The connector creates an
-empty packaged page, establishes document ownership, then registers observation
-before its sole initial platform navigation. Late creation acknowledgements retain
-ownership without navigation; deletion retires only an untouched packaged page.
-The same provider and account persistence writer perform the subsequent typed read
-and identity proof. These checks are covered by `extension/tests/observer-signer.test.mjs`;
-installed full-history acquisition still requires live qualification.
+Only closing the pin itself stops automatic opening. A present pin clears that
+choice. Without a recorded choice the extension waits for a pin first. A window
+closing preserves the choice. After the last window closes, opening a window
+starts a new session even if the browser process survived.
+
+A minute alarm waits for the paired app to acknowledge capture. It can open
+a missing pin when the browser is online, Full is active and site access is
+granted. A user can also open a pin offline.
+Pause preserves the opportunity. Only an existing or successfully opened pin
+uses it. Worker restarts preserve it. If another running pin arrives later,
+the extension removes its extra pin only if it was never active.
+
+While a pin runs, recovery leaves other pins alone. Otherwise it prefers an
+eligible pin already at the start page, then the first eligible pin. Discarded
+or unloaded pins return to the start page. A frozen pin must also
+be there and never have been active. A browser error page on an unused pin
+can retry. These loads share a fifteen-minute limit. For a missed observation
+the connector can separately send an unseen pin to the start page once per
+session after its visibility and draft checks.
 
 Preview works permanently without Brain. Its persistent extension page owns pause and
 resume. Full mode uses Bridge while the authenticated desktop connection is reachable;

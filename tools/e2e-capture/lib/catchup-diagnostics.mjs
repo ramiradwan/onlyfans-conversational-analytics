@@ -75,9 +75,11 @@ export function installCatchupShim(agentRuntime, chromeApi, root, readStatus) {
         try {
           request.signal?.throwIfAborted();
           stage = 'tab_unavailable';
-          const tabs = await chromeApi.tabs.query({ url: ['https://onlyfans.com/*'] });
-          const tab = tabs.find(tab => tab.frozen !== true && tab.discarded !== true);
-          if (!tab) throw new Error('Synthetic tab unavailable');
+          // The pin and the pairing page also receive the context binding.
+          const url = 'https://onlyfans.com/';
+          const tabs = await chromeApi.tabs.query({ url, pinned: false });
+          const [tab, other] = tabs.filter(candidate => candidate.url === url);
+          if (!tab || other || tab.frozen || tab.discarded) throw new Error('Synthetic tab unavailable');
           const kind = request.operation === 'identity' ? 'identity'
             : request.operation === 'conversations' ? category + '_list' : category + '_messages';
           stage = 'execute_script_failed';

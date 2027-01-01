@@ -13,7 +13,9 @@ for (const entry of workerEntries) {
   });
 }
 
-test('the task owner routes a creator click without changing settings', async () => {
+test('the task owner focuses or opens a tab even offline', async t => {
+  Object.defineProperty(navigator, 'onLine', { configurable:true, value:false });
+  t.after(() => { delete navigator.onLine; });
   for (const existing of [true, false]) {
     const calls = [];
     const chromeApi = { tabs: {
@@ -32,7 +34,20 @@ test('the task owner routes a creator click without changing settings', async ()
     const context = await owner.attach(payload());
     assert.deepEqual(calls, []);
     await owner.open(context, async () => {});
-    assert.equal(calls[0][0], existing ? 'focus' : 'create');
-    assert.equal(calls.length, existing ? 2 : 1);
+    assert.deepEqual(calls, existing ? [['focus',7,{active:true}], ['window',2,{focused:true}]] : [['create', { url: 'https://onlyfans.com/', pinned: true, active: false }]]);
   }
 });
+
+for (const entry of workerEntries) {
+  test(entry + ' allows the control session while Full awaits an account only', async () => {
+    const { worker, observations } = await workerFixture(entry);
+    const allowed = observations.companion.allowsControl;
+    assert.equal(allowed(), false);
+    await worker.consentController.setMode('full');
+    assert.equal(allowed(), true);
+    await worker.consentController.setMode('pause');
+    assert.equal(allowed(), true);
+    await worker.consentController.setMode('revoked');
+    assert.equal(allowed(), false);
+  });
+}

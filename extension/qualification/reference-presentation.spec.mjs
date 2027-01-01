@@ -1,6 +1,6 @@
+import { previewLayoutCases } from './preview-layout.mjs';
 import { test, expect } from '@playwright/test';
 import { SURFACE_FIXTURE_ORIGIN, SURFACE_STATES, renderSurfaceState } from './surface-fixtures.mjs';
-import { assertBackgroundTabLayout, backgroundTabLayoutCases, measureBackgroundTabLayout } from './setup-background-tab-layout.mjs';
 
 for (const request of ['ofca.ui.snapshot', 'ofca.workspace.v1']) {
   test(`initial ${request} delay keeps setup status visible until the Full task is ready`, async ({ page }) => {
@@ -456,11 +456,11 @@ for (const width of [320, 390]) {
 }
 
 test('Preview waiting does not display a verified icon before observer attachment', async ({ page }) => {
-  await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, observer: { attachment: 'checking', helper: 'none' } });
+  await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, observer: { attachment: 'checking', closed: false } });
   await expect(page.locator('#journey-icon .onboarding-icon')).toHaveAttribute('data-icon', 'browser');
   await expect(page.locator('#journey-title')).toHaveText('Last 7 days');
   await expect(page.locator('#journey-badge')).toHaveText('Not counting');
-  await expect(page.locator('#reopen-background-tab')).toBeHidden();
+  await expect(page.locator('#reopen-full-tab')).toBeHidden();
 });
 
 test('D1 setup shows the admitted state through the persistent entry view', async ({ page }) => {
@@ -471,17 +471,14 @@ test('D1 setup shows the admitted state through the persistent entry view', asyn
   await expect(page.locator('#journey-badge')).toBeHidden();
 });
 
-for (const [width, scale, theme] of backgroundTabLayoutCases) {
-  test(`D2 preserves Preview controls and metrics at ${width}px with ${scale}px text in ${theme}`, async ({ page }, info) => {
+for (const [width, scale, theme] of previewLayoutCases) {
+  test(`D2 preserves Preview controls and metrics at ${width}px with ${scale}px text in ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 960 });
     await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
-    await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, observer: { attachment: 'ready', helper: 'open' } });
+    await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, observer: { attachment: 'ready', closed: false } });
     await page.evaluate((size) => { document.documentElement.style.fontSize = `${size}px`; }, scale);
-    const note = page.locator('#background-tab-note');
-    const reopen = page.locator('#reopen-background-tab');
     const badge = page.locator('#journey-badge');
     const action = page.locator('#journey-primary');
-    const privacy = page.locator('.onboarding-footer #privacy-link');
     const box = (id) => page.locator(id).evaluate((element) => {
       const card = element.closest('#journey-card').getBoundingClientRect();
       const { x, y, width, height } = element.getBoundingClientRect();
@@ -497,7 +494,6 @@ for (const [width, scale, theme] of backgroundTabLayoutCases) {
       }));
       expect(countLines).toEqual([1, 1, 1, 1]);
     }
-    await expect(note).toHaveText('Keep the OnlyFans tab open.');
     await expect(badge).toHaveText('Preview');
     await expect(action).toHaveCSS('text-align', 'start');
     const primary = await box('#journey-primary');
@@ -506,65 +502,6 @@ for (const [width, scale, theme] of backgroundTabLayoutCases) {
     expect(primary.y).toBeGreaterThanOrEqual(pause.y + pause.height);
     if (pause.y < heading.y + heading.height) expect(pause.x).toBeGreaterThanOrEqual(heading.x + heading.width);
     else expect(primary.x).toBe(pause.x);
-    const iconOffset = await note.evaluate((row) => {
-      const [icon, copy] = row.children;
-      const iconBox = icon.getBoundingClientRect();
-      return iconBox.top + iconBox.height / 2 - copy.getBoundingClientRect().top;
-    });
-    expect(iconOffset).toBe(Number.parseFloat(await note.evaluate((row) => getComputedStyle(row).lineHeight)) / 2);
-    await expect(reopen).toBeHidden();
-    const open = await box('#background-tab-note');
-    expect((await box('.background-tab-row')).height).toBe(open.height);
-    const openLayout = await measureBackgroundTabLayout(page);
-    const openScreenshot = info.outputPath(`preview-counting-${theme}.png`);
-    await page.screenshot({ path: openScreenshot, fullPage: true });
-    await page.keyboard.press('Tab');
-    await expect(privacy).toBeFocused();
-    await page.keyboard.press('Shift+Tab');
-    await expect(action).toBeFocused();
-    if (width === 320) {
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    }
-    const before = [await box('#journey-primary'), await box('#preview-metrics')];
-    const badgeBefore = await box('#journey-badge');
-    await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', helper: 'closed' } }));
-    await expect(reopen).toHaveText('Reopen OnlyFans tab');
-    await expect(reopen).toBeVisible();
-    await expect(note).toBeHidden();
-    await expect(badge).toHaveText('OnlyFans tab closed');
-    await expect(action).toBeFocused();
-    const badgeAfter = await box('#journey-badge');
-    const delta = badgeAfter.height - badgeBefore.height;
-    if (width > 390 || scale === 16) expect(delta).toBe(0);
-    expect(await box('#journey-primary')).toEqual(before[0]);
-    expect(await box('#preview-metrics')).toEqual({ ...before[1], y: before[1].y + delta });
-    const closed = await box('#reopen-background-tab');
-    expect((await box('.background-tab-row')).height).toBe(closed.height);
-    expect(closed.y).toBe(open.y + delta);
-    if (width === 320) {
-      expect(open.height).toBeGreaterThan(closed.height);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    }
-    const closedLayout = await measureBackgroundTabLayout(page);
-    const closedScreenshot = info.outputPath(`preview-stopped-${theme}.png`);
-    await page.screenshot({ path: closedScreenshot, fullPage: true });
-    await info.attach('D2 row geometry', { body: JSON.stringify({ width, scale, theme, open: openLayout, closed: closedLayout,
-      screenshots: [openScreenshot, closedScreenshot] }), contentType: 'application/json' });
-    const reopenCalls = () => page.evaluate(() => window.__surfaceFixture.calls.filter(({ type }) => type === 'ofca.ui.reopen-background-tab').length);
-    expect(await reopenCalls()).toBe(0);
-    await page.keyboard.press('Tab');
-    await expect(reopen).toBeFocused();
-    await page.keyboard.press('Tab');
-    await expect(privacy).toBeFocused();
-    expect(await reopenCalls()).toBe(0);
-    await reopen.click();
-    await expect.poll(reopenCalls).toBe(1);
-    await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'ready', helper: 'closed' } }));
-    await expect(reopen).toBeHidden();
-    await expect(note).toBeHidden();
-    await expect(badge).toHaveText('Preview');
-    expect(await reopenCalls()).toBe(1);
-    assertBackgroundTabLayout(openLayout, closedLayout, width, scale);
   });
 }
 

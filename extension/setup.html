@@ -60,8 +60,7 @@
         </div>
         <div class="full-row">
           <div id="full-tab">
-            <h3 id="full-status-title">OnlyFans tab</h3>
-            <p id="full-status-body"></p>
+            <h3 id="full-status-body">OnlyFans tab closed</h3>
             <button id="reopen-full-tab" class="secondary outlined hidden" type="button">Reopen OnlyFans tab</button>
           </div>
           <div class="full-controls">
@@ -179,7 +178,8 @@
         <button id="retry-validation" class="text-button hidden" type="button">Retry setup check</button>
         <p id="mode-permission-note" class="fine-print hidden">Your browser may ask for site access.</p>
         <button id="enable-preview" class="primary" type="button" disabled>Enable Preview</button>
-        <button id="enable-full" class="primary hidden" type="button" disabled>Enable Full analytics</button>
+        <p id="full-tab-notice" class="fine-print hidden">This opens an OnlyFans tab that the extension reads. The tab opens whenever your browser starts. To stop that, close the tab.</p>
+        <button id="enable-full" aria-describedby="full-tab-notice" class="primary hidden" type="button" disabled>Enable Full analytics</button>
         <button id="not-now-preview" class="text-button" type="button">Not now</button>
         <button id="full-secondary" class="text-button hidden" type="button">Not now</button>
         <button id="review-full" class="menu-row" type="button">Review Full analytics</button>
@@ -219,10 +219,6 @@
           <ol id="preview-days" aria-labelledby="daily-heading"></ol>
         </div>
         <button id="open-creator" class="primary hidden" type="button">Open OnlyFans</button>
-      </div>
-      <div class="background-tab-row">
-        <p id="background-tab-note" class="fine-print hidden"><span class="onboarding-icon" data-icon="info" aria-hidden="true"></span><span>Keep the OnlyFans tab open.</span></p>
-        <button id="reopen-background-tab" class="secondary outlined hidden">Reopen OnlyFans tab</button>
       </div>
     </section>
     <div data-reserved-region="surface-feedback" class="reserved-status"><p id="feedback" data-region-content class="feedback" role="status" aria-live="polite"></p></div>

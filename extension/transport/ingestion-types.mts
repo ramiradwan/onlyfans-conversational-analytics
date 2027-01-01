@@ -149,7 +149,7 @@ export interface IngestionRows {
   snapshot_chunks: SnapshotChunk;
   credentials:
     | { key: 'signer-state'; creator_account_id: string; state: object }
-    | { key: 'signer-refresh-budget'; creator_account_id: string; attempts: number[] };
+    | { key: 'signer-refresh-budget'; browserSession?: string; creator_account_id: string; attempts: number[] };
 }
 
 export type StoreName<Rows> = keyof Rows & string;

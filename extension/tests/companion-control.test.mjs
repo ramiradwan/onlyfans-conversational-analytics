@@ -16,8 +16,8 @@ function event() { const listeners = []; return { listeners, addListener(fn) { l
 function area() { const values = {}; return { values, async get(keys) { return Object.fromEntries(keys.filter((k) => Object.hasOwn(values, k)).map((k) => [k, values[k]])); }, async set(update) { Object.assign(values, structuredClone(update)); }, async remove(keys) { for (const k of keys) delete values[k]; } }; }
 
 function harness({ mode = 'paused', openChannel = null, onBrowserTask = null, beforeRpc = null, onBrowserTaskEnd = null,
-  onBrowserTaskWaiting = null, readCaptureControlStatus, advertised = true } = {}) {
-  let consent = mode, paired = true, time = 1_800_000_000_000;
+  onBrowserTaskWaiting = null, onCaptureControl, readCaptureControlStatus, advertised = true } = {}) {
+  let token = "pinned", account = ACCOUNT; let consent = mode, paired = true, time = 1_800_000_000_000;
   const timers = new Set();
   const scheduler = {
     setTimeout(handler, delay) { const timer = { handler, due: time + delay }; timers.add(timer); return timer; },
@@ -28,16 +28,16 @@ function harness({ mode = 'paused', openChannel = null, onBrowserTask = null, be
   const channels = [], controls = [], stats = { forget: 0, revoked: 0 };
   const pairingStore = {
     async identity() { return { privateKey: key }; },
-    async status() { return { paired }; }, async savedAccount() { return paired ? ACCOUNT : null; },
+    async savedPairing() { return paired ? token : null; }, async status() { return { paired }; }, async savedAccount() { return paired ? ACCOUNT : null; },
     async forget() { paired = false; stats.forget++; }, async cancel() {}, close() {},
   };
   const client = createCompanionClient({
     chromeApi: chrome, now: () => time, scheduler, random: () => 0.5,
     allowsFull: () => consent === 'full',
-    allowsControl: () => consent === 'paused',
+    allowsControl: () => consent === 'paused' || consent === 'full',
     onControl: async (action) => { controls.push(action); },
-    onBrowserTask, onBrowserTaskEnd, onBrowserTaskWaiting, readCaptureControlStatus,
-    detectedAccountId: async () => ACCOUNT,
+    onBrowserTask, onBrowserTaskEnd, onBrowserTaskWaiting, onCaptureControl, readCaptureControlStatus,
+    detectedAccountId: async () => account,
     accountDatabaseName: async (id) => `encrypted-account-${id}`,
     storeFactory: async () => pairingStore,
     loadSnow: async () => ({ SnowSession: class {} }),
@@ -70,7 +70,7 @@ function harness({ mode = 'paused', openChannel = null, onBrowserTask = null, be
     },
   });
   client.onRevoked(async () => { stats.revoked++; });
-  return { client, chrome, channels, controls, stats, advance, setMode(value) { consent = value; } };
+  return { detect(id) { account = id; }, replace(value) { token = value; paired = !!value; }, client, chrome, channels, controls, stats, advance, setMode(value) { consent = value; } };
 }
 
 function deferred() {
@@ -152,7 +152,7 @@ test('paused tasks stay on the pinned control channel and reconnect never repeat
   await h.client.ensureControl();
 });
 
-test('only paired extensions in paused Full open a control session', async () => {
+test('only paired extensions waiting for an account or paused from Full open a control session', async () => {
   for (const mode of ['full', 'off', 'preview']) {
     const h = harness({ mode });
     await h.client.ensureControl();
@@ -517,3 +517,152 @@ for (const mode of ['paused', 'full']) {
     });
   }
 }
+
+test('Full before recognition uses only the paired control connection, then hands off once', async () => {
+  const h = harness({ mode: 'full', readCaptureControlStatus: async () => ({ capture: 'active' }) });
+  h.detect(null);
+  h.client.reportSurface({ ...SURFACE, capture: 'active' });
+  await Promise.all([h.client.ensureControl(), h.client.ensureControl()]);
+  await assert.rejects(h.client.adapter.loadBrainBinding());
+  assert.equal(h.channels.length, 1);
+  assert.equal(h.client.connected, false);
+  assert.deepEqual(h.channels[0].rpcCalls.map(r => r.method),
+    ['agent.challenge', 'agent.authenticate', 'agent.capture-control.status']);
+  assert.equal(await h.client.readingConfirmed(), true);
+  h.advance(60_000);
+  h.detect(ACCOUNT);
+  const binding = h.client.adapter.loadBrainBinding();
+  h.channels[0].control({ id: 'transition', action: 'capture.pause' });
+  await binding;
+  assert.equal(h.channels[0].closed, true);
+  assert.equal(h.channels.filter(c => !c.closed).length, 1);
+  assert.deepEqual(h.controls, ['capture.pause']);
+  assert.equal(h.channels[1].rpcCalls.filter(r => r.method === 'agent.storage.unseal').length, 1);
+});
+for (const token of ['replacement', null]) test('control handshake fences changed pairing ' + token, async () => {
+  const h = harness({ mode: 'full', beforeRpc: method => { if (method === 'agent.authenticate') h.replace(token); } });
+  h.detect(null);
+  h.client.reportSurface(SURFACE);
+  await h.client.ensureControl();
+  assert.equal(h.channels.length, 1);
+  assert.ok(h.channels[0].closed);
+  assert.equal(h.client.controlReady(), false);
+  assert.equal(h.channels[0].rpcCalls.length, 2);
+});
+test('a new worker checks the latest pairing before opening or using a control', async () => {
+  for (const token of ['replacement', null]) {
+    const h = harness({ mode: 'full', readCaptureControlStatus: async () => ({ capture: 'active' }) });
+    h.detect(null);
+    h.client.reportSurface({ ...SURFACE, capture: 'active' });
+    await h.client.ensureControl();
+    h.replace(token);
+    assert.equal(await h.client.readingConfirmed(), false);
+    assert.ok(h.channels[0].closed);
+    const next = harness({ mode: 'full' });
+    next.detect(null); next.replace(null);
+    await next.client.ensureControl();
+    assert.equal(next.channels.length, 0);
+  }
+});
+
+for (const token of [null, 'new-pairing']) test('a change during promotion never unlocks storage ' + token, async () => {
+  let promote = false;
+  const h = harness({ mode: 'full', beforeRpc: method => {
+    if (promote && method === 'agent.authenticate') h.replace(token);
+  } });
+  h.detect(null);
+  await h.client.ensureControl();
+  promote = true;
+  h.advance(60_000); h.detect(ACCOUNT);
+  await assert.rejects(h.client.adapter.loadBrainBinding());
+  assert.equal(h.channels.length, 2);
+  assert.ok(h.channels.every(channel => channel.closed && !channel.rpcCalls.some(call => call.method === 'agent.storage.unseal')));
+});
+
+test('a pending revocation blocks promotion and never forgets a newer pairing', async () => {
+  const h = harness({ mode: 'full' });
+  h.detect(null);
+  await h.client.ensureControl();
+  const channel = h.channels[0];
+  channel.control({ id: crypto.randomUUID(), action: 'companion.revoked' });
+  h.advance(0); h.detect(ACCOUNT);
+  await assert.rejects(h.client.adapter.loadBrainBinding());
+  assert.equal(channel.closed, false);
+  h.replace('newer'); channel.close();
+  await tick(); await tick();
+  assert.equal(h.stats.forget, 0);
+});
+
+test('a mismatched page account does not promote the authenticated control or unlock', async () => {
+  const h = harness({ mode: 'full' });
+  h.detect(null);
+  await h.client.ensureControl();
+  h.advance(60_000); h.detect('another');
+  await assert.rejects(h.client.adapter.loadBrainBinding());
+  assert.ok(h.channels.every(channel => channel.closed && !channel.rpcCalls.some(call => call.method === 'agent.storage.unseal')));
+});
+
+test('missing app acknowledgment never confirms the startup action', async () => {
+  const h = harness({ mode: 'full' });
+  h.detect(null);
+  h.client.reportSurface({ ...SURFACE, capture: 'active' });
+  await h.client.ensureControl();
+  assert.equal(await h.client.readingConfirmed(), false);
+});
+
+test('Full waits for an unfinished control opening to close before its socket starts', async () => {
+  const started = deferred(), release = deferred();
+  let opens = 0;
+  const h = harness({ mode: 'full', openChannel: async () => {
+    if (++opens === 1) { started.resolve(); await release.promise; }
+  } });
+  h.detect(null);
+  const control = h.client.ensureControl();
+  await started.promise;
+  h.advance(60_000);
+  h.detect(ACCOUNT);
+  const binding = h.client.adapter.loadBrainBinding();
+  await tick(); await tick();
+  assert.equal(opens, 1);
+  release.resolve();
+  await Promise.all([binding, control]);
+  assert.equal(opens, 2);
+  assert.equal(h.channels[0].closed, true);
+  assert.equal(h.channels[0].rpcCalls.length, 0);
+  assert.equal(h.channels[1].closed, false);
+});
+
+test('a concurrent capture command keeps the authenticated channel until the decision', async () => {
+  const started = deferred(), release = deferred(), finished = deferred();
+  const h = harness({ mode: 'full', readCaptureControlStatus: async () => ({ capture: 'active' }),
+    onCaptureControl: async (_command, _identity, guard) => {
+      started.resolve();
+      await release.promise;
+      guard();
+      h.setMode('paused');
+      finished.resolve();
+    } });
+  h.detect(null);
+  h.client.reportSurface({ ...SURFACE, capture: 'active' });
+  await h.client.ensureControl();
+  h.channels[0].control({ id: crypto.randomUUID(), action: 'capture.control', payload: { action: 'pause' } });
+  await started.promise;
+  assert.equal(await h.client.readingConfirmed(), false);
+  h.advance(60_000); h.detect(ACCOUNT);
+  await assert.rejects(h.client.adapter.loadBrainBinding());
+  assert.equal(h.channels.length, 1);
+  assert.equal(h.channels[0].closed, false);
+  release.resolve();
+  await finished.promise;
+  await assert.rejects(h.client.adapter.loadBrainBinding());
+  assert.equal(h.channels.length, 1);
+});
+test('recognition during authentication retires the early connection before any browser report', async () => {
+  const h = harness({ mode: 'full', beforeRpc: method => { if (method === 'agent.authenticate') h.detect(ACCOUNT); } });
+  h.detect(null);
+  h.client.reportSurface({ ...SURFACE, capture: 'active' });
+  await h.client.ensureControl();
+  assert.equal(h.channels.length, 1);
+  assert.equal(h.channels[0].closed, true);
+  assert.deepEqual(h.channels[0].rpcCalls.map(call => call.method), ['agent.challenge','agent.authenticate']);
+});

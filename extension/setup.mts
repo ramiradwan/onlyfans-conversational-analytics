@@ -266,9 +266,7 @@ for (const id of ['open-desktop', 'download-desktop', 'journey-primary', 'journe
 }
 page.bind('restore-access', () => restoreAccess(client.model));
 page.bind('open-creator', () => openCreatorAccount());
-for (const id of ['reopen-background-tab', 'reopen-full-tab']) {
-  page.bind(id, () => send({ type: OBSERVER_REOPEN_TYPE }));
-}
+page.bind('reopen-full-tab', () => send({ type: OBSERVER_REOPEN_TYPE }));
 page.bind('pause', () => controlCapture('pause'));
 page.bind('pause-full', () => controlCapture('pause'));
 page.bind('resume-full', () => controlCapture('resume'));

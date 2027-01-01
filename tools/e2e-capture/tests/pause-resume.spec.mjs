@@ -93,7 +93,7 @@ async function admitted(context, worker, previousToken = null) {
 
 async function captureDocumentReady(worker, documentToken) {
   return worker.evaluate(async ({ token, version }) => {
-    const tabs = await chrome.tabs.query({ url: ['https://onlyfans.com/*'] });
+    const tabs = await chrome.tabs.query({ url: ['https://onlyfans.com/*'], pinned: false });
     for (const tab of tabs) {
       if (!Number.isInteger(tab.id)) continue;
       let document;
@@ -191,7 +191,7 @@ test('soft pause survives worker replacement and resumes the existing socket wit
     for (const page of context.pages()) {
       if (page.url().startsWith('chrome-extension://')) await page.close();
     }
-    const binding = context.pages()[0] ?? await context.newPage();
+    const binding = await context.newPage();
     await establishBrowserWebAuthnSession(binding, authDatabasePath);
     await pairCompanionForCapture(context);
     const platform = new SyntheticPlatform();

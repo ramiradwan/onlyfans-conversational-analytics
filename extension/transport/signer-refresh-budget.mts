@@ -17,8 +17,8 @@ function validReservations(stamps: number[]) {
 }
 
 /** Commit the encrypted account-local recovery budget before any browser side effect. */
-export async function reserveSignerRecovery({ storage, creatorAccountId, signal, now = Date.now }: {
-  storage: IngestionStorage; creatorAccountId: string; signal?: AbortSignal; now?: () => number;
+export async function reserveSignerRecovery({ storage, creatorAccountId, browserSession, signal, now = Date.now }: {
+  storage: IngestionStorage; creatorAccountId: string; browserSession?: string; signal?: AbortSignal; now?: () => number;
 }) {
   signal?.throwIfAborted();
   const retryAfterMs = await storage.runTransaction('readwrite', ['credentials'], async (tx) => {
@@ -28,7 +28,7 @@ export async function reserveSignerRecovery({ storage, creatorAccountId, signal,
       throw new Error('Signer refresh budget belongs to another account');
     }
     const stamps = saved?.key === SIGNER_REFRESH_BUDGET_KEY && saved.creator_account_id === creatorAccountId
-      && Object.keys(saved).length === 3 && validReservations(saved.attempts) ? saved.attempts : [];
+      && saved.browserSession === browserSession && Object.keys(saved).length === (browserSession ? 4 : 3) && validReservations(saved.attempts) ? saved.attempts : [];
     const time = now();
     // Keep the spacing of earlier reservations when the newest one is in the future.
     const skew = recoveryClockSkewMs(stamps.at(-1) ?? time, time);
@@ -39,7 +39,7 @@ export async function reserveSignerRecovery({ storage, creatorAccountId, signal,
     signal?.throwIfAborted();
     if (time >= next) attempts.push(time);
     if (skew || time >= next) await tx.put('credentials', { key: SIGNER_REFRESH_BUDGET_KEY,
-      creator_account_id: creatorAccountId, attempts });
+      creator_account_id: creatorAccountId, ...(browserSession && { browserSession }), attempts });
     return Math.max(0, next - time);
   });
   // Throwing inside the transaction would roll back the clock correction.

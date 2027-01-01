@@ -6,10 +6,12 @@ const calls = (page) => page.evaluate(() => window.__surfaceFixture.calls.filter
 test('replacing an admitted setup fixture clears the previous browser task', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.mode_choice_full);
   await expect(page.locator('#enable-full')).toBeVisible();
+  await expect(page.locator('#full-tab-notice')).toBeVisible();
   await page.evaluate(state => window.__surfaceFixture.change(state, true), SURFACE_STATES.start_choice);
   await expect(page.locator('main')).toHaveAttribute('data-task', 'start');
   await expect(page.locator('#start-preview')).toBeVisible();
   await expect(page.locator('#enable-full')).toBeHidden();
+  await expect(page.locator('#full-tab-notice')).toBeHidden();
   expect(await reviewActions(page)).toEqual([]);
 });
 
@@ -691,21 +693,21 @@ test('a sleeping browser tab pauses updates without claiming the tab was closed'
 });
 
 test('only a confirmed closed Full tab offers to reopen it', async ({ page }) => {
-  await renderSurfaceState(page, { ...SURFACE_STATES.full_ready, observer: { attachment: 'checking', helper: 'none' } });
+  await renderSurfaceState(page, { ...SURFACE_STATES.full_ready, observer: { attachment: 'checking', closed: false } });
   const reopen = page.locator('#reopen-full-tab');
   await expect(reopen).toBeHidden();
-  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', helper: 'closed' } }));
-  await expect(page.locator('#full-status-body')).toHaveText('The tab the extension opened is closed.');
+  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', closed: true } }));
+  await expect(page.locator('#full-status-body')).toHaveText('OnlyFans tab closed');
   await expect(reopen).toBeVisible();
   expect(await reviewActions(page)).toEqual([]);
   await reopen.click();
-  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'ready', helper: 'closed' } }));
+  await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'ready', closed: true } }));
   await expect(reopen).toBeHidden();
-  await expect(page.locator('#full-status-body')).toHaveText('Keep the OnlyFans tab open.');
+  await expect(page.locator('#full-status-body')).toBeHidden();
   expect(await reviewActions(page)).toEqual([{ type: 'ofca.ui.reopen-background-tab' }]);
 });
 
-test('the setup sleeping action focuses the existing creator site tab', async ({ page }) => {
+test('a press brings the sleeping tab forward', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.full_tab_sleeping);
   await page.evaluate(() => {
     chrome.tabs.query = async () => [{ id: 5, active: false }];
@@ -715,15 +717,14 @@ test('the setup sleeping action focuses the existing creator site tab', async ({
   await expect(page.locator('#desktop-entry-body')).toHaveText('Your browser paused the OnlyFans tab. Open it to continue.');
   expect((await calls(page)).some(({ type }) => ['activate-tab', 'tab'].includes(type))).toBe(false);
   await page.getByRole('button', { name: 'Open OnlyFans', exact: true }).click();
-  expect((await calls(page)).filter(({ type }) => ['activate-tab', 'tab'].includes(type))).toEqual([{ type: 'activate-tab', id: 5, active: true }]);
+  expect((await calls(page)).filter(({ type }) => ['activate-tab', 'tab'].includes(type))).toEqual([{type:'activate-tab',id:5,active:true}]);
 });
 
 test('the workspace keeps its Full summary, primary action and disclosure', async ({ page }) => {
   await renderSurfaceState(page, SURFACE_STATES.full_ready);
   await expect(page.locator('#desktop-entry-title')).toHaveText('Full analytics is on');
   await expect(page.locator('#desktop-status')).toHaveText('Connected');
-  await expect(page.locator('#full-status-title')).toHaveText('OnlyFans tab');
-  await expect(page.locator('#full-status-body')).toHaveText('Keep the OnlyFans tab open.');
+  await expect(page.locator('#full-status-body')).toBeHidden();
   const action = page.locator('#open-desktop');
   await expect(action).toHaveText('Open desktop app');
   await expect(page.locator('footer')).toContainText('Use only with a creator account you are authorized to analyze.');

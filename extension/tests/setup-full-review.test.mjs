@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { payload } from '../test-fixtures/browser-task.mjs';
-import { connectionLabel, helperClosed, hasModeAccess, manualPairingAction } from '../ui/presentation.mts';
+import { connectionLabel, tabClosed, hasModeAccess, manualPairingAction } from '../ui/presentation.mts';
 import { deriveCustomerJourney } from '../runtime/customer-journey.mts';
 import { fullReviewIntent, FULL_REVIEW_INTENT_KEY } from '../runtime/onboarding-full-intent.mts';
 
@@ -33,7 +33,7 @@ const stubs = {
       || (model.status?.consent.mode==='paused' && model.status?.consent.resume_mode==='full'))
       && model.pairing?.desktop_control===true,
     hasModeAccess=fixture.hasModeAccess, manualPairingAction=fixture.manualPairingAction,
-    connectionLabel=fixture.connectionLabel,helperClosed=fixture.helperClosed,canControlCapture=()=>true,
+    connectionLabel=fixture.connectionLabel,tabClosed=fixture.tabClosed,canControlCapture=()=>true,
     isPreview=model=>model?.consent.mode==='preview',
     needsAgreement=()=>false, modeChoiceAvailable=()=>false;`,
   'dom.mts': `export const element=fixture.element, input=element, dialog=element, show=fixture.show, text=(id,value)=>{element(id).textContent=value};
@@ -74,7 +74,7 @@ async function initialize(saved, admitted = record, intent = null, options = {})
       desktop_adopted: options.adopted === true, full_review_intent: state.intent });
   }
   const fixture = { model: structuredClone(options.model ?? model), element, actions, hasModeAccess, manualPairingAction,
-    connectionLabel, helperClosed, download: options.download ?? null,
+    connectionLabel, tabClosed, download: options.download ?? null,
     post(command) { calls.push({ action: command }); },
     journey: options.journey ?? { id: 'preview_available', title: 'Preview' },
     show(id, visible) { element(id).hidden = !visible; visibility.push([id, visible]); },

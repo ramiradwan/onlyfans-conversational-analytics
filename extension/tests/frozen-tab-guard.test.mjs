@@ -23,7 +23,8 @@ function chromeHarness(tab) {
 }
 
 test('history signing refuses frozen and pre-Chrome-132 tabs before minting', async () => {
-  for (const tab of [{ id: 7, frozen: true }, { id: 7 }]) {
+  for (const tab of [{ id: 7, frozen: true }, { id: 7 }, { id: 7, frozen: false, discarded: true },
+    { id: 7, frozen: false, status: 'unloaded' }]) {
     const h = chromeHarness(tab);
     await assert.rejects(assertOnlyFansTabCanRun(h.chromeApi), /frozen state is unavailable or unsafe/);
   }
