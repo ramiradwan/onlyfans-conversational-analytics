@@ -251,6 +251,7 @@ class PureBrainIngestionModel:
         self._coverage_generations: dict[str, dict[str, Any]] = {}
         self._coverage_members: dict[tuple[str, str], dict[str, Any]] = {}
         self._last_complete_as_of: str | None = None
+        self._last_complete_generation: str | None = None
 
     def checkpoint(self, key: ModelStreamKey) -> int | None:
         return self.checkpoints.get(key)
@@ -281,11 +282,14 @@ class PureBrainIngestionModel:
             "coverage_evidence": 0 if upload is None else upload.received_coverage,
         }
 
-    def _apply_coverage(self, evidence: dict[str, Any]) -> bool:
+    def _apply_coverage(self, evidence: dict[str, Any], *, snapshot: bool = False) -> bool:
         """Independent projection of the six admissible coverage evidence records."""
         kind, generation_id = evidence["type"], str(evidence["generation_id"])
         if kind == "generation.started":
             if generation_id in self._coverage_generations:
+                return False
+            if snapshot and any(_canonical_time(stored["as_of"]) >= _canonical_time(evidence["as_of"])
+                                for stored in self._coverage_generations.values()):
                 return False
             self._last_complete_as_of = self.coverage["complete_as_of"] or self._last_complete_as_of
             self._coverage_generations[generation_id] = {"as_of": evidence["as_of"], "inventory_ended": None, "closed": None}
@@ -327,6 +331,14 @@ class PureBrainIngestionModel:
         self._refresh_coverage(generation_id)
         return True
 
+    def _remove_replaced_readings(self) -> None:
+        """Keep the current, the last complete and the newest reading."""
+        newest = max(self._coverage_generations, default=None,
+                     key=lambda name: _canonical_time(self._coverage_generations[name]["as_of"]))
+        kept = {self.coverage["generation_id"], self._last_complete_generation, newest}
+        self._coverage_generations = {name: value for name, value in self._coverage_generations.items() if name in kept}
+        self._coverage_members = {name: value for name, value in self._coverage_members.items() if name[0] in kept}
+
     def _refresh_coverage(self, generation_id):
         generation = self._coverage_generations[generation_id]
         members = [m for (g, _), m in self._coverage_members.items()
@@ -343,6 +355,7 @@ class PureBrainIngestionModel:
         else:
             status = phase = "complete"
             self._last_complete_as_of = generation["as_of"]
+            self._last_complete_generation = generation_id
         self.coverage.update(status=status, phase=phase, reason=reason, discovered_conversations=len(members),
                              complete_conversations=len(members) - len(missing), complete_as_of=self._last_complete_as_of)
 
@@ -770,7 +783,8 @@ class PureBrainIngestionModel:
                             changed |= existing.observe_text(m["text"])
             elif kind == "coverage_evidence":
                 for rec in records:
-                    changed |= self._apply_coverage(rec)
+                    changed |= self._apply_coverage(rec, snapshot=True)
+                self._remove_replaced_readings()
 
         upload.state = "committed"
         self.pending_snapshots.pop(key, None)
@@ -1024,6 +1038,7 @@ class PureBrainIngestionModel:
 
         elif isinstance(cmd, ModelCoverageObservedCommand):
             changed = self._apply_coverage({"type": cmd.coverage_type, **cmd.evidence_payload})
+            self._remove_replaced_readings()
             self._record_event(key, cmd.event_id, cmd.source_seq, fingerprint)
             self.checkpoints[key] = cmd.source_seq
             if changed:

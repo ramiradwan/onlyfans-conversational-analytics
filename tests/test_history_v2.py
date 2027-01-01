@@ -409,6 +409,46 @@ def test_restore_withdraws_proof_before_repair_and_replays_pending_events_in_ord
     assert history.coverage(ACCOUNT_ID)["status"] == "complete"
 
 
+def test_a_snapshot_starts_no_reading_older_than_a_stored_one():
+    repositories = create_canonical_repositories("memory")
+    history = repositories.history
+    key, _ = commit_base_snapshot(history)
+    authorize_history(history)
+
+    def started(hour, name):
+        return dict(type="generation.started", generation_id=name, as_of=f"2026-07-19T{hour}:00:00Z", authorization_revision="consent-1")
+
+    def send(change):
+        assert history.commit_delta(key, delta(history.checkpoint(key) + 1, change)).status == "accepted"
+
+    def repair(evidence):
+        snapshot, stream = uuid4(), uuid4()
+        other = StreamKey(ACCOUNT_ID, INSTALLATION_ID, stream)
+        history.begin_snapshot(other, begin(snapshot, stream_id=stream, chunks=1, chats=0, messages=0, coverage=1))
+        history.add_snapshot_chunk(other, chunk(snapshot, 0, "coverage_evidence", [evidence], stream_id=stream))
+        return history.commit_snapshot(other, commit(snapshot, 1, stream_id=stream)).canonical_revision
+
+    def stored():
+        with history.database.read() as db:
+            return {row[0] for row in db.execute("SELECT generation_id FROM coverage_generations")}
+
+    complete, *replaced, last, new = (str(uuid4()) for _ in range(5))
+    for item in _reading(complete):
+        send(item)
+    for hour, name in zip((11, 12, 13), (*replaced, last)):
+        send(dict(type="coverage.observed", evidence=started(hour, name)))
+    assert stored() == {complete, last}
+    for withdrawn in (False, True):
+        if withdrawn:
+            send(dict(type="delivery.gap", reason="expired", discard_coverage_through_seq=history.checkpoint(key) + 1))
+            assert stored() == {last}
+        for hour, name in ((11, replaced[0]), (13, str(uuid4())), (13, last)):
+            assert repair(started(hour, name)) is None
+        assert history.coverage(ACCOUNT_ID)["generation_id"] == (None if withdrawn else last)
+    assert repair(started(14, new))
+    assert history.coverage(ACCOUNT_ID)["generation_id"] == new and stored() == {new}
+
+
 def test_rejected_snapshot_records_only_the_chat_with_a_different_identity() -> None:
     repositories = create_canonical_repositories("memory")
     history = repositories.history

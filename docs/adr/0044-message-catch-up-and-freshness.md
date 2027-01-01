@@ -2,6 +2,7 @@
 
 Status: Accepted
 
+- Amended: 2027-01-01 (remove finished checks, earlier report receipts and old counters, report a refused conversation in every reading).
 - Amended: 2026-12-27 (resume checks and extend coverage per conversation).
 
 ## Context
@@ -10,7 +11,7 @@ Passive ingestion establishes when activity was observed. It cannot establish th
 
 ## Decision
 
-The canonical database owns a per-account observation ledger, leased checks and daily request counters. A closed history generation with a finished inventory seeds an open gap at its original `as_of`. This includes the time spent reading history. An account without that baseline remains never checked.
+The canonical database owns a per-account observation ledger, leased checks and daily request counters. A closed history generation with a finished inventory seeds an open gap at its original `as_of`. This includes the time spent reading history. An account without that baseline remains never checked. A new check removes up to 100 finished ones. The first report of a UTC day removes the counters of earlier days and all earlier receipts. A report repeated after that cannot count against the daily cap, because it belongs to an earlier day. At most it leads to one more check.
 
 Session lease loss, worker replacement, observation loss, dropped captures, process restart and capture-authority changes invalidate continuity at their recorded boundaries. A channel replacement within the lease window preserves continuity. Ticket issuance and channel credential retirement are bookkeeping rather than capture-authority changes.
 
@@ -24,7 +25,7 @@ Each catch-up starts at the later of the reading cutoff and the last confirmed t
 
 Only a finished catch-up for the matching reading that reports the omitted count, including zero, can extend `confirmed_through`. It proves coverage through two minutes before its original grant for conversations with their own evidence. A blind catch-up can establish that proof. Without a gap, a catch-up replaces the next hourly check after a day without a completed catch-up.
 
-If a conversation page fails, the agent withdraws that conversation's head evidence, records the earliest interval still needed and continues the check for the other conversations. Rate limits pause work. A list failure leaves the check incomplete. The history reader owns retries, starting at the newest page. After four quick failures it backs off from four minutes to a day. Only repeated 404 or 410 responses on that conversation's own pages qualify it as gone. A material contradiction waits for a new agent version. A successful reading restores the head.
+If a conversation page fails, the agent withdraws that conversation's head evidence, records the earliest interval still needed and continues the check for the other conversations. Rate limits pause work. A list failure leaves the check incomplete. The history reader owns retries, starting at the newest page. After four quick failures it backs off from four minutes to a day. Only repeated 404 or 410 responses on that conversation's own pages qualify it as gone. A material contradiction waits for a new agent version. Until then every reading reports it again without asking for the conversation. A successful reading restores the head.
 
 An hourly canary evaluates stored heads and newly inserted probe messages, excluding heads newer than two minutes before its grant. A mismatch reopens the gap at its last closure. Optional `ingest.delta.check_id` attributes inserts only to the named account's active check. Missing, unknown, finished and foreign check identities never prevent canonical ingestion and never attribute inserts to a canary. Overlapping canonical messages remain no-ops.
 

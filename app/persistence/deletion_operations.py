@@ -116,16 +116,15 @@ class ManagedDeletionOperations:
                 "AND creator_account_id=? AND deletion_revision=?",
                 (operation_id, creator_account_id, row["deletion_revision"]),
             ).fetchone()
-            ready = bool(
-                work is not None
-                and work["completed_at"] is not None
-                and ack is not None
-            )
+            # Completing the operation releases the row of its replay, which an inbox update then removes.
+            finished = (work["completed_at"] if work is not None
+                        else row["updated_at"] if row["status"] == "complete" else None)
+            ready = finished is not None and ack is not None
             # Readers use the new store meanwhile, but an unusable store's old file can still hold the content.
             if ready and (row["status"] == "complete" or not has_set_aside_store(self.database.path.parent)):
                 connection.execute(
                     "UPDATE managed_deletion_operations SET status='complete',last_error_code=NULL,updated_at=? WHERE operation_id=?",
-                    (str(work["completed_at"]), operation_id),
+                    (str(finished), operation_id),
                 )
             elif not ready and row["status"] == "complete":
                 connection.execute(

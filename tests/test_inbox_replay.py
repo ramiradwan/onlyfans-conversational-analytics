@@ -24,6 +24,7 @@ from tests.test_projection_v2 import (
 )
 
 from tests.kept_connections import connections_kept
+from tests.message_analysis_fixture import without_flushing
 from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = pytest.mark.ci_tier("integration")
@@ -310,6 +311,30 @@ def test_inbox_search_matches_full_oracle_and_never_rescans_one_change(tmp_path,
         search.close()
 
 
+def test_an_inbox_page_finds_the_changes_of_the_last_hundred_updates(tmp_path, replay_seed, monkeypatch):
+    from app.persistence.history import InboxSearch
+    root, key, _ = replay_seed
+    _copy_stores(root, tmp_path)
+    repo = _open(tmp_path)
+    for database in (repo.database, repo.projection_database):
+        without_flushing(database)
+    search, seq = InboxSearch(repo.projection, ACCOUNT), 1
+    index, only_changes = search._index, []
+    monkeypatch.setattr(search, "_index", lambda *read: only_changes.append(read[3] is not None) or index(*read))
+    with connections_kept():
+        try:
+            for updates, expected in ((0, False), (100, True), (101, False)):
+                for _ in range(updates):
+                    seq += 1
+                    _append(repo, key, seq, raw_message(f"update-{seq}"))
+                    repo.projection.catch_up(ACCOUNT)
+                only_changes.clear()
+                assert search.page("fan", False, None, lambda: True)["total"] == 2
+                assert only_changes == [expected], f"{updates} updates behind"
+        finally:
+            search.close()
+
+
 def test_inbox_search_replaces_or_retires_partial_results(tmp_path):
     from app.persistence.history import InboxSearch
     owner = _index_seed(_open(tmp_path), 1000)
@@ -333,7 +358,7 @@ def test_rebuild_seeds_both_slots_and_releases_keys(tmp_path):
     key = commit_seed(repo, messages=[raw_message("initial")])
     repo.projection.catch_up(ACCOUNT)
     with repo.projection_database.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
     assert _slots(repo) == [(0, 1, 1), (1, 1, 0)]
     assert _rows(repo, 0) == _rows(repo, 1)
     _append(repo, key, 1, raw_message("next"))
@@ -822,7 +847,8 @@ def migration_seed(tmp_path_factory):
     "INSERT INTO projection_accounts", "INSERT INTO conversation_summaries", "INSERT INTO projection_messages",
     "DROP TABLE projection_lpg_nodes", "DROP TABLE projection_message_analysis", "VACUUM",
     "INSERT INTO projection_analytics", "INSERT INTO projection_work_applied", "INSERT INTO schema_migrations",
-    "DROP TABLE inbox_seed", "PRAGMA user_version = 3", "CREATE TABLE inbox_order", "done",
+    "DROP TABLE inbox_seed", "PRAGMA user_version = 3", "CREATE TABLE inbox_order",
+    "DROP TABLE projection_work_applied", "DELETE FROM projection_change_log", "done",
 ])
 def test_migration_stop_restarts_atomically(tmp_path, migration_seed, phase):
     root, previous = migration_seed
@@ -830,7 +856,9 @@ def test_migration_stop_restarts_atomically(tmp_path, migration_seed, phase):
     _crash(tmp_path, "migration-" + phase)
     old = ProjectionsSQLite(tmp_path / "inbox.sqlite3", key_scope=PROJECTION_KEY_SCOPE)
     with old.read() as db:
-        version = 5 if phase in ("VACUUM", "done") else 4 if phase == "CREATE TABLE inbox_order" else 3 if phase.startswith("DROP TABLE projection_") else 2
+        version = {"DROP TABLE projection_lpg_nodes": 3, "DROP TABLE projection_message_analysis": 3,
+                   "CREATE TABLE inbox_order": 4, "DROP TABLE projection_work_applied": 5,
+                   "DELETE FROM projection_change_log": 5, "VACUUM": 6, "done": 6}.get(phase, 2)
         assert db.execute("PRAGMA user_version").fetchone()[0] == version
         assert db.execute("SELECT COUNT(*) FROM projection_accounts").fetchone()[0] == (1 if version == 2 else 2)
         if version == 3:
@@ -839,7 +867,7 @@ def test_migration_stop_restarts_atomically(tmp_path, migration_seed, phase):
             assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0
     reopened = _open(tmp_path)
     with reopened.projection_database.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
         assert not db.execute(
             "SELECT name FROM sqlite_schema WHERE tbl_name IN "
             "('projection_message_analysis','projection_lpg_edges','projection_lpg_nodes')"
@@ -1158,6 +1186,31 @@ def test_restore_rejects_later_inbox(tmp_path, replay_seed, appends, remove):
     assert result["view_revision"] == 3
     assert not repo.projection.pending_accounts()
     _check(repo, {repo.history.account_revision(ACCOUNT)[0]: _reference(repo, tmp_path, 0)})
+
+
+@pytest.mark.parametrize("waiting", [False, True], ids=["nothing_new", "a_new_message"])
+def test_an_earlier_inbox_file_is_rebuilt_without_the_work_it_lacks(tmp_path, replay_seed, waiting):
+    root, key, _ = replay_seed
+    _copy_stores(root, tmp_path)
+    repo = _open(tmp_path)
+    for seq in (2, 3, 4):
+        _append(repo, key, seq, raw_message(f"later-{seq}", "chat-2"))
+        repo.projection.catch_up(ACCOUNT)
+    with repo.database.read() as db:
+        assert db.execute("SELECT MIN(canonical_revision) FROM projection_work").fetchone()[0] > 3
+    assert not list(tmp_path.glob("*.sqlite3-*"))
+    copyfile(root / "inbox.sqlite3", tmp_path / "inbox.sqlite3")
+    seq = 5
+    if waiting:
+        _append(repo, key, seq, raw_message("waiting"))
+        seq += 1
+    repo = _open(tmp_path)
+    expected = {}
+    for index in range(3):
+        repo.projection.catch_up(ACCOUNT)
+        expected[repo.history.account_revision(ACCOUNT)[0]] = _reference(repo, tmp_path, index)
+        _check(repo, expected)
+        _append(repo, key, seq + index, raw_message(f"next-{index}", f"chat-{index % 2 + 1}"))
 
 
 def _delete_upstream(repo, key, kind, seq):

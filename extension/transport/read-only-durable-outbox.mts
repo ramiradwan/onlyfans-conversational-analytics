@@ -13,7 +13,7 @@ import {
 import { assertDeliveryFresh, DELIVERY_RECEIPT_SCHEMA, DELIVERY_RECEIPT_RETENTION_MS } from './delivery-acceptance-core.mts';
 import type { CoverageEvidence, RawChat, RawIngestChange } from '../protocol/read-only-validation.mts';
 import type { AgentConfigDocumentResponse } from '../protocol/types.mts';
-import type { CatchupControl, HistoryJob } from './acquisition-types.mts';
+import type { CatchupControl, HistoryJob, InventoryJob } from './acquisition-types.mts';
 import type {
   ChatMaterial, CommitPageOptions, DeliveryInput, DeliveryResult, EntityEnvelope, IngestionMeta,
   IngestionStorage, IngestionTransaction, Material, MessageMaterial, Origin, OutboxItem, SnapshotChunk, SnapshotManifest,
@@ -30,6 +30,7 @@ export const SNAPSHOT_TARGET_BYTES = 458_752;
 export const SNAPSHOT_MAX_RECORD_BYTES = 393_216;
 export const SNAPSHOT_MAX_RECORDS = 100;
 export const COVERAGE_SOURCE_SEQUENCE_INDEX = 'last_source_seq';
+const REPLACED_ROWS_PER_PAGE = 100;
 
 export const INGESTION_STORES = Object.freeze({
   meta: 'meta',
@@ -148,10 +149,11 @@ function materialFromEnvelope<T extends Material>(envelope: EntityEnvelope<T> | 
 function evidenceKey(evidence: CoverageEvidence) {
   const generation = assertNonEmptyString(evidence?.generation_id, 'Coverage generation_id');
   switch (evidence.type) {
-    case 'check.chat_reconciled': return `${generation}:check:chat:${assertNonEmptyString(evidence.chat_id, 'chat_id')}`;
-    case 'check.inventory_closed': return `${generation}:check:inventory`;
-    case 'check.completed': return `${generation}:check:completed`;
-    case 'check.abandoned': return `${generation}:check:abandoned`;
+    // The job of a check commits each piece of its evidence once, so no later one is compared with it.
+    case 'check.chat_reconciled':
+    case 'check.inventory_closed':
+    case 'check.completed':
+    case 'check.abandoned': return null;
     case 'generation.started': return `${generation}:00:started`;
     case 'inventory.member':
       return `${generation}:10:member:${assertNonEmptyString(evidence.conversation_id, 'conversation_id')}`;
@@ -198,9 +200,10 @@ async function applyCoverageEvidence(
 ) {
   const evidence = clone(value);
   const key = evidenceKey(evidence);
+  if (key === null) return { action: 'insert' };
   const existing = await tx.get(INGESTION_STORES.coverageEvidence, key);
   if (existing !== undefined) {
-    if (exactlyEqual(existing.evidence, evidence)) return { action: 'noop', key };
+    if (exactlyEqual(existing.evidence, evidence)) return { action: 'noop' };
     if (evidence.type !== 'conversation.head_reconciled') throw new InvariantViolation(
       'evidence_conflict',
       `Coverage evidence ${key} was reused with conflicting material`,
@@ -213,7 +216,7 @@ async function applyCoverageEvidence(
     last_origin: origin,
   });
   if (existing === undefined) meta.entity_counts.coverage_evidence += 1;
-  return { action: existing === undefined ? 'insert' : 'replace', key };
+  return { action: existing === undefined ? 'insert' : 'replace' };
 }
 
 async function applyEntityChange(
@@ -436,33 +439,13 @@ function retryDeadline(job: HistoryJob) {
   return Math.max(wait, Date.parse(job.next_attempt_at ?? '') || 0);
 }
 
-// A refused version outlives the job that recorded it.
-async function keepRefusedVersion(tx: IngestionTransaction, job: HistoryJob) {
-  if (job.kind !== 'conversation' || !job.refused_version) return;
-  const chat_id = job.conversation_id;
+// The version that refused a chat is kept for the chat, so it applies to every reading.
+async function setRefusedVersion(tx: IngestionTransaction, chat_id: string, refused_version: string | null) {
   const gap = await tx.get(INGESTION_STORES.recoveryGaps, chat_id);
-  await tx.put(INGESTION_STORES.recoveryGaps, {
-    chat_id, missing_count: gap?.missing_count ?? 0, refused_version: job.refused_version,
-  });
-}
-
-// The next reading spawns its own conversation jobs, so none are left behind
-// when an inventory closes before its end.
-async function dropConversationJobs(tx: IngestionTransaction, generationId: string) {
-  const prefix = `${generationId}:conversation:`;
-  let afterKey = prefix;
-  while (true) {
-    const page: { key: string; value: HistoryJob }[] = await tx.getPage(
-      INGESTION_STORES.historyJobs, { afterKey, limit: 100 },
-    );
-    for (const { key, value } of page) {
-      if (!key.startsWith(prefix)) return;
-      await keepRefusedVersion(tx, value);
-      await tx.delete(INGESTION_STORES.historyJobs, key);
-    }
-    if (page.length < 100) return;
-    afterKey = last(page).key;
-  }
+  const missing_count = gap?.missing_count ?? 0;
+  if (refused_version) await tx.put(INGESTION_STORES.recoveryGaps, { chat_id, missing_count, refused_version });
+  else if (missing_count) await tx.put(INGESTION_STORES.recoveryGaps, { chat_id, missing_count });
+  else if (gap) await tx.delete(INGESTION_STORES.recoveryGaps, chat_id);
 }
 
 async function resetHistory(tx: IngestionTransaction, meta: IngestionMeta) {
@@ -476,7 +459,6 @@ async function resetHistory(tx: IngestionTransaction, meta: IngestionMeta) {
     for (const { value } of page) {
       if (value.account_epoch !== meta.account_epoch) continue;
       deadline = Math.max(deadline, retryDeadline(value));
-      await keepRefusedVersion(tx, value);
     }
     if (page.length < 100) break;
     afterKey = last(page).key;
@@ -941,6 +923,59 @@ export class DurableIngestOutbox {
     });
   }
 
+  async refusedVersion(chatId: string) {
+    return this.storage.runTransaction('readonly', [INGESTION_STORES.recoveryGaps],
+      async tx => (await tx.get(INGESTION_STORES.recoveryGaps, chatId))?.refused_version);
+  }
+
+  /**
+   * Removes what every reading but the current one left: the evidence, then the chats of each
+   * list, then the list. Each page is its own transaction, so the next run goes on from there.
+   */
+  async removeReplacedReadings(lists: InventoryJob[], current: InventoryJob | undefined, guard: TransactionGuard = {}) {
+    // A list that closed before its end reads no chats, but it says when to try again.
+    const reading = current && (current.phase !== 'closed' || current.boundary === 'inventory_end')
+      ? current.generation_id : null;
+    const replaced = lists.filter(list => list.generation_id !== reading);
+    if (!replaced.length) return;
+    let removed = REPLACED_ROWS_PER_PAGE;
+    while (removed === REPLACED_ROWS_PER_PAGE) removed = await this.queueMutation(async () => {
+      const result = await this.storage.runTransaction('readwrite', [
+        INGESTION_STORES.meta, INGESTION_STORES.coverageEvidence,
+      ], async tx => {
+        const meta = cloneMetaForWrite(await tx.get(INGESTION_STORES.meta, INGESTION_META_KEY));
+        const page = await tx.getPageFromIndex(
+          INGESTION_STORES.coverageEvidence, COVERAGE_SOURCE_SEQUENCE_INDEX, { limit: REPLACED_ROWS_PER_PAGE },
+        );
+        // In the order of delivery, the current reading comes after all that it replaced.
+        const old = page.filter(({ value }) => value.evidence.generation_id !== reading);
+        for (const { key } of old) await tx.delete(INGESTION_STORES.coverageEvidence, key);
+        meta.entity_counts.coverage_evidence -= old.length;
+        await tx.put(INGESTION_STORES.meta, meta, INGESTION_META_KEY);
+        return { meta, removed: old.length };
+      }, guard);
+      this.meta = clone(result.meta);
+      return result.removed;
+    });
+    for (const list of replaced) {
+      const prefix = `${list.generation_id}:conversation:`;
+      removed = REPLACED_ROWS_PER_PAGE;
+      while (removed === REPLACED_ROWS_PER_PAGE) removed = await this.queueMutation(() => this.storage.runTransaction(
+        'readwrite', [INGESTION_STORES.historyJobs], async tx => {
+          const page = await tx.getPage(
+            INGESTION_STORES.historyJobs, { afterKey: prefix, limit: REPLACED_ROWS_PER_PAGE },
+          );
+          const chats = page.filter(({ key }) => key.startsWith(prefix));
+          for (const { key } of chats) await tx.delete(INGESTION_STORES.historyJobs, key);
+          if (chats.length < REPLACED_ROWS_PER_PAGE && list.job_id !== current?.job_id) {
+            await tx.delete(INGESTION_STORES.historyJobs, list.job_id);
+          }
+          return chats.length;
+        }, guard,
+      ));
+    }
+  }
+
   async chatIds() {
     await this.initialize();
     return this.storage.runTransaction(
@@ -1097,8 +1132,8 @@ export class DurableIngestOutbox {
             updated_at: new Date().toISOString(),
           });
           await tx.put(INGESTION_STORES.historyJobs, nextJob);
-          if (nextJob.kind === 'inventory' && nextJob.phase === 'closed' && nextJob.boundary !== 'inventory_end') {
-            await dropConversationJobs(tx, nextJob.generation_id);
+          if (job.kind === 'conversation' && 'refused_version' in jobPatch) {
+            await setRefusedVersion(tx, job.conversation_id, jobPatch.refused_version ?? null);
           }
           if (nextJob.kind === 'inventory' && nextJob.phase === 'closed' && nextJob.boundary === 'inventory_end') {
             const control = await tx.get(INGESTION_STORES.historyJobs, 'catchup:control');
@@ -1113,18 +1148,7 @@ export class DurableIngestOutbox {
             }
             const existingSpawn = await tx.get(INGESTION_STORES.historyJobs, spawned.job_id);
             if (existingSpawn === undefined) {
-              const next = clone(spawned);
-              if (next.kind === 'conversation' && meta.account_epoch > 1) {
-                const gap = await tx.get(INGESTION_STORES.recoveryGaps, next.conversation_id);
-                if (gap?.refused_version) {
-                  next.phase = 'failed';
-                  next.refused_version = gap.refused_version;
-                  delete gap.refused_version;
-                  if (gap.missing_count) await tx.put(INGESTION_STORES.recoveryGaps, gap);
-                  else await tx.delete(INGESTION_STORES.recoveryGaps, gap.chat_id);
-                }
-              }
-              await tx.put(INGESTION_STORES.historyJobs, next);
+              await tx.put(INGESTION_STORES.historyJobs, clone(spawned));
             } else if (!sameHistoryJob(existingSpawn, spawned)) {
               throw new InvariantViolation(
                 'history_job_conflict',

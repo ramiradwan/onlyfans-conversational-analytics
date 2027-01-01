@@ -836,7 +836,7 @@ def test_source_seed_queues_real_projection_work_without_opening_engine(tmp_path
     activated = repositories.projection.active_generation(owner.account)
     assert activated is not None
     with repositories.database.read() as db:
-        assert db.execute('SELECT completed_at FROM projection_work').fetchone()[0] is not None
+        assert not db.execute('SELECT 1 FROM projection_work').fetchone()
         assert tuple(db.execute('SELECT state,generation_id,target_canonical_revision FROM projection_activation_intents').fetchone()) == (
             'activated', activated['generation_id'], 1)
         assert not db.execute('SELECT 1 FROM knowledge_jobs').fetchone()

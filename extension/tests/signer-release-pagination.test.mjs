@@ -426,9 +426,9 @@ for (const variant of variants) {
     assert.deepEqual(newReads.map((request) => request.operation), ['identity', 'conversations']);
     assert.equal(new URL(newReads[1].url).searchParams.get('offset'), null);
     const inventories = (await h.outbox.historyJobs().then(jobs => jobs.filter(job => job.kind !== 'catchup_control'))).filter((job) => job.kind === 'inventory');
-    assert.equal(inventories.length, 2);
-    assert.deepEqual(inventories.find((job) => job.job_id === previous.job_id), previous);
-    const current = inventories.find((job) => job.job_id !== previous.job_id);
+    const [current, ...others] = inventories;
+    assert.deepEqual(others, []);
+    assert.notEqual(current.job_id, previous.job_id);
     assert.equal(current.authorization_revision, 'synthetic-consent-v2');
     assert.equal(current.authorized_platform_creator_id, TRAVERSAL_CREATOR);
     h.coordinator.stop();
@@ -449,7 +449,7 @@ for (const variant of variants) {
     h.coordinator.stop();
   });
 
-  test(`${variant[0]}: a new account epoch retains old jobs and verifies a fresh generation`, async () => {
+  test(`${variant[0]}: a new account epoch replaces the old jobs and verifies a fresh generation`, async () => {
     const [, Outbox] = variant;
     const h = await releaseHarness(variant);
     h.f.reply = (request) => h.f.response(nativeTraversalBody(request));
@@ -468,9 +468,9 @@ for (const variant of variants) {
     assert.deepEqual(newReads.map((request) => request.operation), ['identity', 'conversations']);
     assert.equal(new URL(newReads[1].url).searchParams.get('offset'), null);
     const inventories = (await outbox.historyJobs().then(jobs => jobs.filter(job => job.kind !== 'catchup_control'))).filter((job) => job.kind === 'inventory');
-    assert.equal(inventories.length, 2);
-    assert.deepEqual(inventories.find((job) => job.job_id === previous.job_id), previous);
-    assert.equal(inventories.find((job) => job.job_id !== previous.job_id).account_epoch, previous.account_epoch + 1);
+    assert.equal(inventories.length, 1);
+    assert.notEqual(inventories[0].job_id, previous.job_id);
+    assert.equal(inventories[0].account_epoch, previous.account_epoch + 1);
     coordinator.stop();
   });
 }

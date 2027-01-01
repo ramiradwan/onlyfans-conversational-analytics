@@ -19,8 +19,9 @@ import type {
 } from './acquisition-types.mts';
 
 export interface HistoryCoordinatorOptions {
-  outbox: Pick<DurableIngestOutbox, 'commitPage' | 'saveHistoryJob' | 'historyJob' | 'historyJobsPage'
-    | 'historyConversationJobsPage' | 'chatsOutsideHistoryGeneration' | 'identityState' | 'updateAcquisitionState'>;
+  outbox: Pick<DurableIngestOutbox, 'commitPage' | 'saveHistoryJob' | 'historyJob' | 'historyJobsPage' | 'refusedVersion'
+    | 'historyConversationJobsPage' | 'chatsOutsideHistoryGeneration' | 'identityState' | 'updateAcquisitionState'
+    | 'removeReplacedReadings'>;
   signer: AcquisitionSigner;
   extensionVersion?: string;
   configuration: () => AcquisitionConfig | null;
@@ -234,6 +235,7 @@ export async function latestInventories(
   assertCurrent: (job?: InventoryJob) => void,
 ) {
   let afterJobId: string | null = null;
+  const lists: InventoryJob[] = [];
   let open: InventoryJob | undefined;
   let closed: InventoryJob | undefined;
   while (true) {
@@ -244,13 +246,14 @@ export async function latestInventories(
       // A prior partition must never silently adopt a new platform mapping.
       // Legacy jobs without this durable binding need an explicit migration.
       assertPlatformBinding(job, policy);
+      lists.push(job);
       if (job.authorization_revision !== policy.consent_revision
         || job.account_epoch !== outbox.identityState().account_epoch) continue;
       assertCurrent(job);
       if (job.phase === 'closed') closed = newerInventory(closed, job);
       else open = newerInventory(open, job);
     }
-    if (page.length < HISTORY_JOB_PAGE_SIZE) return { open, closed };
+    if (page.length < HISTORY_JOB_PAGE_SIZE) return { lists, open, closed };
     const nextAfter = page.at(-1)?.job_id;
     if (typeof nextAfter !== 'string' || nextAfter === afterJobId) {
       throw new Error('History job page cursor did not advance');
@@ -345,6 +348,7 @@ export class HistoryAcquisitionCoordinator {
       || !outbox?.historyJobsPage
       || !outbox?.historyConversationJobsPage
       || !outbox?.chatsOutsideHistoryGeneration
+      || !outbox?.removeReplacedReadings
     ) {
       throw new Error('History coordinator requires the account-partitioned durable outbox');
     }
@@ -519,6 +523,8 @@ export class HistoryAcquisitionCoordinator {
       await this.allowance.historyPending(false);
       return { status: 'deferred', pages: 0 };
     }
+    await this.outbox.removeReplacedReadings(inventories.lists, openInventory ?? closed,
+      { signal, assertCurrent: () => this.#assertActive(signal, authorization) });
     if (openInventory === undefined) {
       if (this.signer.prepare) {
         const bootstrapId = 'signing:bootstrap';
@@ -616,6 +622,12 @@ export class HistoryAcquisitionCoordinator {
           signal,
         ) : { hasPending: false, next: undefined };
         if (conversations.next !== undefined) {
+          if (await this.outbox.refusedVersion(conversations.next.conversation_id) === this.extensionVersion) {
+            // Each reading reports the refusal. Only another version asks for the chat again.
+            const refused = await this.#claim(conversations.next, authorization, signal);
+            await this.#recordFailure(refused, localFailure('material_conflict'), authorization, signal);
+            continue;
+          }
           if (!await this.allowance.canReserve('history_messages', budget)) break;
           if (!await this.#parameterReady(conversations.next, authorization, signal)) break;
           if (!await this.allowance.reserve('history_messages', budget, { retry: (conversations.next.retry_count ?? 0) > 0 })) break;
@@ -1041,7 +1053,7 @@ export class HistoryAcquisitionCoordinator {
         last_validation_error: error instanceof SignerReadFailure ? error.validationError : projected.validation_error,
         next_attempt_at: delay ? new Date(this.clock() + delay).toISOString() : null,
         ...(lookup ? { lookup_exhausted: exhausted } : {}),
-        ...(job.kind === 'conversation' ? { gone_only: gone, refused_version: contradiction ? this.extensionVersion : null,
+        ...(job.kind === 'conversation' ? { gone_only: gone, ...(contradiction ? { refused_version: this.extensionVersion } : {}),
           head_reconciled: withdraw ? false : job.head_reconciled } : {}),
       },
       validateAuthorization: assertCurrent,
