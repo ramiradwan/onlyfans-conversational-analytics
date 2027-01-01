@@ -1,7 +1,7 @@
 import { isActiveMode, type ActiveMode, type ConsentState } from './consent-state.mts';
 import type { ActivationEvidenceStore, EvidenceRecord, ModeRecord } from './activation-evidence.mts';
 import { MODE_EVIDENCE_RECORD_SCHEMA, validateActivationEnvelopeV2 } from './activation-evidence.mts';
-import { authorizationScope, LEGAL_INSTRUMENT_NAMES, sameInstrument, validateLegalInstrumentBindings } from './legal-instruments.mts';
+import { authorizationScope, coversScope, sameInstrument, validateLegalInstrumentBindings } from './legal-instruments.mts';
 import { legalReleaseBindings } from './legal-release-bindings.mts';
 
 export { authorizationScope } from './legal-instruments.mts';
@@ -17,9 +17,8 @@ export function modeRecordAuthorizes(
     const binding = validateLegalInstrumentBindings(bindings);
     return envelope.event_id === record.event_id
       && envelope.selected_mode === mode
-      && LEGAL_INSTRUMENT_NAMES.every(name =>
-        sameInstrument(envelope.presented_instruments[name], binding.instruments[name]))
-      && record.authorization_scope === authorizationScope(bindings, mode);
+      && envelope.locale === binding.instruments.terms_of_service.locale
+      && coversScope(binding, mode, envelope.presented_instruments, record.authorization_scope);
   } catch {
     return false;
   }
@@ -33,7 +32,13 @@ export async function persistedModeRecordAuthorizes(
     evidenceStore.event(record.terms_event_id),
     evidenceStore.event(record.risk_event_id),
   ]);
-  return terms !== null && risk !== null;
+  const { actions, presented_instruments: instruments } = record.envelope;
+  return terms?.record_type === 'pre_mode' && terms.legal_meaning === 'terms'
+    && terms.event_id === record.terms_event_id && terms.occurred_at === actions.terms.timestamp
+    && sameInstrument(terms.instrument, instruments.terms_of_service)
+    && risk?.record_type === 'pre_mode' && risk.legal_meaning === 'risk_disclosure'
+    && risk.event_id === record.risk_event_id && risk.occurred_at === actions.risk_disclosure.timestamp
+    && sameInstrument(risk.instrument, instruments.risk_disclosure);
 }
 
 export class LegalConsentAuthorization {

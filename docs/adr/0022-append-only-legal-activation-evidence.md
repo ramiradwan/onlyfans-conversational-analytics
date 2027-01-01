@@ -41,3 +41,11 @@ Product execution evidence is produced by the tests and browser E2E that exercis
 - Legal evidence is Extension-local data and is erased by explicit delete-all.
 - Generated Legal acceptance bundles are build/CI artifacts, not committed Product history. Legal is the durable system of record for accepted evidence and attestation results.
 - Future schema-v2 semantic changes, evidence retention outside delete-all, or hosted evidence sinks require new architecture and Legal decisions.
+
+## Amendment (2027-01-01)
+
+Release bindings v2 identify each offered edition by version, locale, rendered hash and permanent URL. For each of the four documents the release lists the exact earlier editions that remain valid for the same agreement revision. The Extension never infers compatibility from version numbers, URL aliases or matching text. A v1 release still requires an exact match.
+
+An active or paused choice remains valid only if its stored scope reproduces the original mode, origin and four editions, each edition is covered, and both source actions still match. A release update alone records no action and cannot restore revoked access. If coverage changes, setup keeps valid actions on the same origin and asks for the missing actions and a new mode choice.
+
+When a later choice relies on an earlier action, its envelope records the edition and time of that action. The privacy slots describe what was offered for the mode choice. The software version identifies the release that offered the choice. Retrying a saved choice returns its original envelope. An unfinished review cannot apply an old gesture to a new edition. These rules require no new journal schema, service or permission.

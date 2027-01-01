@@ -11,7 +11,7 @@ import {
 import { allowsUiMessage } from './ui-surfaces.mts';
 import type { ConsentController, LegalOperation } from './consent-controller.mts';
 import { isActiveMode, type ActiveMode } from './consent-state.mts';
-import { type LegalBindings, type LegalInstrument, sameInstrument, validateLegalInstrumentBindings } from './legal-instruments.mts';
+import { type LegalBindings, coversInstrument, coversSetup, validateLegalInstrumentBindings } from './legal-instruments.mts';
 import { SerialExecutor } from './operation-scope.mts';
 import {
   type ActivationEvidenceStore, type ActivationEventType, type EvidenceRecord, type PreModeRecord,
@@ -19,7 +19,6 @@ import {
 } from './activation-evidence.mts';
 import {
   authorizationScope,
-  modeRecordAuthorizes,
   persistedModeRecordAuthorizes,
 } from './legal-consent-authorization.mts';
 
@@ -103,11 +102,11 @@ function validFlow(value: unknown): Flow {
 }
 
 function preModeEventMatches(
-  record: EvidenceRecord | null | undefined, meaning: PreModeRecord['legal_meaning'], instrument: LegalInstrument,
+  record: EvidenceRecord | null | undefined, meaning: PreModeRecord['legal_meaning'], binding: LegalBindings,
 ): record is PreModeRecord {
   return record?.record_type === 'pre_mode'
     && record.legal_meaning === meaning
-    && sameInstrument(record.instrument, instrument);
+    && coversInstrument(binding, meaning === 'terms' ? 'terms_of_service' : meaning, record.instrument);
 }
 
 function checkReview(flow: Flow, transactionId: string | undefined) {
@@ -181,8 +180,21 @@ export class LegalActivationController {
       flow.terms_event_id === null ? this.evidenceStore.preModeEvent?.(flow.transaction_id, 'terms') : this.evidenceStore.event(flow.terms_event_id),
       flow.risk_event_id === null ? this.evidenceStore.preModeEvent?.(flow.transaction_id, 'risk') : this.evidenceStore.event(flow.risk_event_id),
     ]);
-    const termsCurrent = preModeEventMatches(terms, 'terms', binding.instruments.terms_of_service);
-    const riskCurrent = preModeEventMatches(risk, 'risk_disclosure', binding.instruments.risk_disclosure);
+    const termsCurrent = preModeEventMatches(terms, 'terms', binding);
+    const riskCurrent = preModeEventMatches(risk, 'risk_disclosure', binding);
+    if (flow.binding_scope !== scope && coversSetup(binding, flow.binding_scope) && termsCurrent && riskCurrent) {
+      // Only a committed mode choice may reuse its gesture across editions.
+      // Rotate the review ID to invalidate open tabs showing the previous offer.
+      const committed = flow.pending_mode !== null && flow.pending_event_type !== null
+        && await this.evidenceStore.hasModeChoice(flow.transaction_id, flow.pending_event_type, flow.pending_mode);
+      return this.#saveFlow({
+        ...flow, binding_scope: scope, terms_event_id: terms.event_id, risk_event_id: risk.event_id,
+        ...(!committed && {
+          transaction_id: crypto.randomUUID(), pending_mode: null, pending_event_type: null, pending_occurred_at: null,
+          mode_review_transaction_id: flow.completed_event_id !== null ? flow.mode_review_transaction_id : null,
+        }),
+      });
+    }
     if (
       flow.binding_scope === scope
       && (flow.terms_event_id === null || termsCurrent)
@@ -372,7 +384,8 @@ export class LegalActivationController {
       && (consent.authorization_event_id === undefined || consent.authorization_event_id === flow.completed_event_id)
     ) {
       const prior = await this.evidenceStore.event(flow.completed_event_id);
-      if (!modeRecordAuthorizes(prior, mode, binding)) {
+      if (!prior || prior.record_type !== 'mode_envelope'
+        || !await persistedModeRecordAuthorizes(prior, mode, binding, this.evidenceStore)) {
         throw new Error('Saved Legal mode-choice retry state is inconsistent');
       }
       const status = await context.setMode(mode, {
@@ -442,6 +455,7 @@ export class LegalActivationController {
     flow.pending_occurred_at = null;
     flow.completed_mode = mode;
     flow.completed_event_id = record.event_id;
+    flow.terms_reacceptance_required = false;
     await this.#saveFlow(flow);
     return { status, evidence: record.envelope, retried: false };
   }

@@ -158,6 +158,7 @@ EXTENSION_BUILD_SCRIPT = EXTENSION_ROOT / "build.mjs"
 CUSTOMER_RELEASE_CONFIG = PRODUCER_ROOT / "app" / "core" / "customer-release.json"
 
 LEGAL_BINDINGS_SCHEMA = "ofca-legal-instrument-bindings/v1"
+EDITION_BINDINGS_SCHEMA = "ofca-legal-instrument-bindings/v2"
 LEGAL_BINDINGS_KEYS = ("legal_bindings_digest", "schema", "source_revision")
 SIGNING_RULE_KEYS = ("schema", "sha256", "source_revision")
 SIGNING_RULE_FILE = "packaged-signing-rule.json"
@@ -2288,10 +2289,10 @@ def read_embedded_legal_bindings(
     schema = block["schema"]
     source_revision = block["source_revision"]
     digest = block["legal_bindings_digest"]
-    if schema != LEGAL_BINDINGS_SCHEMA:
+    if schema not in (LEGAL_BINDINGS_SCHEMA, EDITION_BINDINGS_SCHEMA):
         refuse(
             STEP_LEGAL_COORDINATES,
-            f"recorded Legal bindings schema is not {LEGAL_BINDINGS_SCHEMA}",
+            "unsupported recorded Legal bindings schema",
         )
     if not isinstance(source_revision, str) or not HEX_40.fullmatch(source_revision):
         refuse(
@@ -2621,10 +2622,10 @@ def qualify_legal_bindings(
     document = load_json_strict(staged, label="Legal release bindings")
     if not isinstance(document, dict):
         refuse(STEP_LEGAL_DIGEST, "the Legal release bindings are not an object")
-    if document.get("schema") != LEGAL_BINDINGS_SCHEMA:
+    if document.get("schema") != embedded.schema:
         refuse(
             STEP_LEGAL_DIGEST,
-            f"the Legal release bindings schema is not {LEGAL_BINDINGS_SCHEMA}",
+            "the Legal release bindings schema differs from the packaged schema",
         )
     # Revision A is read out of the retrieved document rather than taken from
     # the dispatch input, so the signed value is the document's own approval
@@ -2636,7 +2637,7 @@ def qualify_legal_bindings(
             "the retrieved Legal bindings declare a different source revision",
         )
     return QualifiedLegalBindings(
-        schema=LEGAL_BINDINGS_SCHEMA,
+        schema=embedded.schema,
         source_revision=approval_revision,
         fetch_revision=coordinates.fetch_revision,
         document_path=coordinates.document_path,

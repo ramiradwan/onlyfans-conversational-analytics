@@ -191,6 +191,9 @@ export function verifyDocumentBytes(fetched, coordinates) {
       `the ${DOCUMENT} was approved at a source revision other than the declared one`,
     );
   }
+  if (!['ofca-legal-instrument-bindings/v1', 'ofca-legal-instrument-bindings/v2'].includes(document.schema)) {
+    refuse(EXIT_INSTRUMENT_REJECTED, 'unsupported Legal bindings schema');
+  }
   return Object.freeze({ digest, bytes: canonical, document });
 }
 
@@ -222,6 +225,12 @@ export function deriveReleasePrivacyPolicyUrl(document) {
       EXIT_INSTRUMENT_REJECTED,
       'the privacy policy instrument does not carry an absolute public route',
     );
+  }
+  if (document.schema === 'ofca-legal-instrument-bindings/v2') {
+    const hash = document.instruments[PRIVACY_POLICY_INSTRUMENT].rendered_sha256;
+    if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/u.test(hash) || route !== `/legal/editions/${hash}`) {
+      refuse(EXIT_INSTRUMENT_REJECTED, 'the privacy policy URL must identify the verified edition');
+    }
   }
   const url = `${origin.replace(/\/+$/, '')}${route}`;
   let parsed;

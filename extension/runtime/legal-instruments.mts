@@ -1,4 +1,5 @@
 export const LEGAL_INSTRUMENT_BINDINGS_SCHEMA = 'ofca-legal-instrument-bindings/v1';
+export const EDITION_BINDINGS_SCHEMA = 'ofca-legal-instrument-bindings/v2';
 export const LEGAL_ACTIVATION_SCHEMA_VERSION = '2.0';
 export const LEGAL_INSTRUMENT_NAMES = Object.freeze([
   'terms_of_service',
@@ -15,6 +16,17 @@ export interface LegalInstrument {
   locale: string;
 }
 export type Instruments = Record<InstrumentName, LegalInstrument>;
+type Continuity = Record<InstrumentName, {
+  agreement_revision: string;
+  compatible: readonly LegalInstrument[];
+}>;
+
+const originalRoutes = {
+  terms_of_service: '/legal/terms',
+  privacy_policy: '/legal/provider-privacy',
+  extension_privacy_notice: '/legal/extension-privacy',
+  risk_disclosure: '/legal/creator-risk-disclosure',
+} as const;
 
 const SEMVER = /^[0-9]+\.[0-9]+\.[0-9]+$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -64,7 +76,47 @@ export function validateInstruments(value: unknown, label: string, prefix: strin
 
 export type LegalBindings = ReturnType<typeof validateLegalInstrumentBindings>;
 
+// A release can carry earlier exact editions of the same agreement. The only
+// same-version transition moves the original bytes to their permanent URL.
+function validateContinuity(input: unknown, instruments: Instruments): Readonly<Continuity> {
+  exactKeys(input, LEGAL_INSTRUMENT_NAMES, 'continuity');
+  const history = {} as Continuity;
+  for (const name of LEGAL_INSTRUMENT_NAMES) {
+    const row = input[name];
+    exactKeys(row, ['agreement_revision', 'compatible'], name);
+    if (typeof row.agreement_revision !== 'string' || !SEMVER.test(row.agreement_revision)
+      || !Array.isArray(row.compatible)) throw new TypeError('Invalid agreement revision or history');
+    const compatible = Array.from(row.compatible, (item: unknown) => validateInstrument(item, name));
+    const current = instruments[name];
+    if ((compatible[0] ?? current).version !== row.agreement_revision) throw new TypeError('Missing agreement revision');
+    let previous: LegalInstrument | undefined;
+    for (const edition of [...compatible, current]) {
+      const original = edition !== current && !previous && edition.public_url === originalRoutes[name];
+      if ((!original && edition.public_url !== '/legal/editions/' + edition.rendered_sha256)
+        || edition.locale !== current.locale) throw new TypeError('Unexpected edition URL or locale');
+      if (previous) {
+        const parts = previous.version.split('.');
+        const order = edition.version.split('.').map((v, i) => Number(v) - Number(parts[i])).find(n => n !== 0);
+        const relocated = previous.public_url === originalRoutes[name] && previous.version === edition.version
+          && previous.rendered_sha256 === edition.rendered_sha256;
+        if (!relocated && !(order !== undefined && order > 0)) throw new TypeError('Out-of-order edition history');
+      }
+      previous = edition;
+    }
+    history[name] = Object.freeze({ agreement_revision: row.agreement_revision, compatible: Object.freeze(compatible) });
+  }
+  return Object.freeze(history);
+}
+
+export function coversInstrument(binding: LegalBindings, name: InstrumentName, prior: LegalInstrument) {
+  return sameInstrument(prior, binding.instruments[name])
+    || (binding.schema === EDITION_BINDINGS_SCHEMA
+      && binding.continuity[name].compatible.some(edition => sameInstrument(prior, edition)));
+}
+
 export function validateLegalInstrumentBindings(value: unknown, { allowInvalidTestOrigin = false } = {}) {
+  const editions = typeof value === 'object' && value !== null && 'schema' in value
+    && value.schema === EDITION_BINDINGS_SCHEMA;
   exactKeys(
     value,
     [
@@ -73,10 +125,11 @@ export function validateLegalInstrumentBindings(value: unknown, { allowInvalidTe
       'activation_schema',
       'public_origin',
       'instruments',
+      ...(editions ? ['continuity'] : []),
     ],
     'legal instrument bindings',
   );
-  if (value.schema !== LEGAL_INSTRUMENT_BINDINGS_SCHEMA) {
+  if (value.schema !== LEGAL_INSTRUMENT_BINDINGS_SCHEMA && value.schema !== EDITION_BINDINGS_SCHEMA) {
     throw new TypeError('legal instrument bindings schema is unsupported');
   }
   if (typeof value.legal_repository_revision !== 'string' || !GIT_SHA1.test(value.legal_repository_revision)) {
@@ -112,8 +165,7 @@ export function validateLegalInstrumentBindings(value: unknown, { allowInvalidTe
     throw new TypeError('all activation instruments must use the same locale');
   }
 
-  return Object.freeze({
-    schema: value.schema,
+  const core = {
     legal_repository_revision: value.legal_repository_revision,
     activation_schema: Object.freeze({
       version: value.activation_schema.version,
@@ -121,7 +173,10 @@ export function validateLegalInstrumentBindings(value: unknown, { allowInvalidTe
     }),
     public_origin: publicOrigin.origin,
     instruments: Object.freeze(instruments),
-  });
+  };
+  return value.schema === EDITION_BINDINGS_SCHEMA
+    ? Object.freeze({ ...core, schema: EDITION_BINDINGS_SCHEMA, continuity: validateContinuity(value.continuity, instruments) })
+    : Object.freeze({ ...core, schema: LEGAL_INSTRUMENT_BINDINGS_SCHEMA });
 }
 
 export function presentedInstruments(bindings: unknown) {
@@ -130,17 +185,44 @@ export function presentedInstruments(bindings: unknown) {
 }
 
 export function authorizationScope(bindings: unknown, mode: string) {
-  if (!['preview', 'full'].includes(mode)) throw new TypeError('Authorization scope requires an active mode');
   const validated = validateLegalInstrumentBindings(bindings);
+  return recordedScope(validated.public_origin, mode, validated.instruments);
+}
+
+export function recordedScope(origin: string, mode: string, instruments: Instruments) {
+  if (!['preview', 'full'].includes(mode)) throw new TypeError('Authorization scope requires an active mode');
   return JSON.stringify({
     schema: 'ofca-authorization-scope/v1',
     mode,
-    public_origin: validated.public_origin,
+    public_origin: origin,
     instruments: LEGAL_INSTRUMENT_NAMES.map((name) => {
-      const value = validated.instruments[name];
+      const value = instruments[name];
       return [name, value.version, value.rendered_sha256, value.public_url, value.locale];
     }),
   });
+}
+
+export function coversScope(binding: LegalBindings, mode: string, instruments: Instruments, scope: string) {
+  return scope === recordedScope(binding.public_origin, mode, instruments)
+    && LEGAL_INSTRUMENT_NAMES.every(name => coversInstrument(binding, name, instruments[name]));
+}
+
+// Pending setup stores its exact scope before a mode envelope exists.
+export function coversSetup(binding: LegalBindings, scope: string | null) {
+  if (!scope || binding.schema !== EDITION_BINDINGS_SCHEMA) return false;
+  try {
+    const saved: unknown = JSON.parse(scope);
+    if (!saved || typeof saved !== 'object' || !('instruments' in saved) || !Array.isArray(saved.instruments)) return false;
+    const instruments = {} as Instruments;
+    const tuples: unknown[] = saved.instruments;
+    for (const [index, name] of LEGAL_INSTRUMENT_NAMES.entries()) {
+      const tuple = tuples[index];
+      if (!Array.isArray(tuple)) return false;
+      const [, version, rendered_sha256, public_url, locale] = tuple as unknown[];
+      instruments[name] = validateInstrument({ version, rendered_sha256, public_url, locale }, name);
+    }
+    return coversScope(binding, 'preview', instruments, scope);
+  } catch { return false; }
 }
 
 export function absoluteInstrumentUrl(bindings: unknown, instrumentName: InstrumentName) {
