@@ -861,9 +861,9 @@ class HistoryRepository:
             if row[1]:
                 return False, True
             core = (message["chat_id"], message["sender_platform_user_id"], message["sent_at"], message["direction"])
-            if tuple(row[2:6]) != core:
+            if row[2] != message["chat_id"]:
                 raise InvariantViolation("immutable message identifier has conflicting content")
-            if row[6] != message["text"]:
+            if tuple(row[2:6]) != core or row[6] != message["text"]:
                 marked = connection.execute(
                     """INSERT INTO entity_conflicts(
                            creator_account_id,entity_kind,entity_id,existing_hash,incoming_hash,

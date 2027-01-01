@@ -9,7 +9,7 @@ import pytest
 
 from app.analytics.canonical_source import _LIVE_EVIDENCE
 from app.analytics.query_canonical import LIVE_MESSAGE, removed_chats
-from app.persistence.deletion_scope import retention_utc_us
+from app.persistence.deletion_scope import retention_utc_us, was_deleted
 from app.persistence.factory import create_canonical_repositories
 from app.persistence.history import InvariantViolation
 from app.persistence.retention import CreatorVaultRetention
@@ -85,6 +85,86 @@ def test_delivery_after_deletion(history, kind, via_snapshot, with_chat):
     check(history, ["new"])
     with history.database.read() as db:
         assert db.execute("SELECT display_name FROM account_chats").fetchone()[0] == CHAT
+
+
+def test_a_person_deleted_before_their_chat_was_stored_stays_deleted(history):
+    """OnlyFans gives a chat the ID of its person. The app knows nothing else about a chat it never stored."""
+    other = frames.raw_message("other", "chat-2")
+    key, _ = frames.commit_base_snapshot(history, chats=[frames.chat("chat-2")], messages=[other])
+    CreatorVaultRetention(history.database, clock=lambda: CUT).delete_participant(ACCOUNT, CHAT)
+    chat = dict(frames.chat(), platform_user_id=CHAT, updated_at=BEFORE)
+    messages = [dict(frames.raw_message("received", sent_at=BEFORE), sender_platform_user_id=CHAT), outbound("sent")]
+    for seq, sent in enumerate((chat, unidentified()), 1):
+        assert history.commit_delta(key, frames.delta(seq, dict(type="chat.upsert", chat=sent))).status == "accepted"
+    for seq, message in enumerate(messages, 3):
+        send(history, key, seq, message)
+    with history.database.read() as db:
+        # A check names only the chat and its last message.
+        assert was_deleted(db, ACCOUNT, CHAT, at=BEFORE, message="sent")
+        assert [row[0] for row in db.execute("SELECT chat_id FROM account_chats")] == ["chat-2"]
+    check(history, ["other"])
+    send(history, key, 5, outbound("new", AFTER))
+    check(history, ["new", "other"])
+
+
+@pytest.mark.parametrize("owner", ["profile", "inbound"])
+@pytest.mark.parametrize("staged", [False, True])
+def test_participant_id_does_not_override_another_owner(history, owner, staged):
+    from tests.test_creator_vault_retention import _stage_snapshot
+
+    chat = frames.chat() if owner == "profile" else unidentified()
+    existing = outbound("kept") if owner == "profile" else frames.raw_message("kept")
+    key, commit = _stage_snapshot(history, uuid4(), [chat], [existing])
+    if not staged:
+        assert history.commit_snapshot(key, commit).status == "accepted"
+    CreatorVaultRetention(history.database, clock=lambda: CUT).delete_participant(ACCOUNT, CHAT)
+    if staged:
+        assert history.commit_snapshot(key, commit).status == "accepted"
+    event = frames.delta(1, dict(type="message.upsert", message=frames.raw_message("older")),
+                         stream_id=key.agent_stream_id)
+    assert history.commit_delta(key, event).status == "accepted"
+    check(history, ["kept", "older"])
+    with history.database.read() as db:
+        assert not was_deleted(db, ACCOUNT, CHAT, at=BEFORE)
+
+
+def test_participant_id_covers_outgoing_only_chat_on_clock_rollback(history):
+    message = outbound("sent", AFTER)
+    key, _ = frames.commit_base_snapshot(history, chats=[unidentified()], messages=[message])
+    CreatorVaultRetention(history.database, clock=lambda: CUT).delete_participant(ACCOUNT, CHAT)
+    send(history, key, 1, message)
+    check(history, [])
+
+
+def test_unseen_participant_placeholder_stays_out_of_snapshot(history):
+    CreatorVaultRetention(history.database, clock=lambda: CUT).delete_participant(ACCOUNT, CHAT)
+    key = frames.StreamKey(ACCOUNT, frames.INSTALLATION_ID, frames.STREAM_ID)
+    sid = uuid4()
+    chunk = frames.chunk(sid, 0, "chat", [dict(tombstone=False, chat=unidentified())])
+    assert history.begin_snapshot(key, frames.begin(sid, chunks=1, messages=0), agent_baseline=True).status == "accepted"
+    assert history.add_snapshot_chunk(key, chunk, agent_baseline=True).status == "accepted"
+    with history.database.read() as db:
+        assert not db.execute("SELECT 1 FROM snapshot_chat_records").fetchone()
+    assert history.commit_snapshot(key, frames.commit(sid, 1), agent_baseline=True).status == "accepted"
+    with history.database.read() as db:
+        assert not db.execute("SELECT 1 FROM account_chats").fetchone()
+    send(history, key, 1, dict(frames.raw_message("new", sent_at=AFTER), sender_platform_user_id=CHAT))
+    check(history, ["new"])
+    with history.database.read() as db:
+        assert tuple(db.execute("SELECT chat_id,platform_user_id,display_name FROM account_chats").fetchone()) == (
+            CHAT, None, None)
+
+
+def test_unseen_participant_outgoing_receipt_is_redacted(history):
+    key, _ = frames.commit_base_snapshot(history, chats=[frames.chat("other")],
+                                         messages=[frames.raw_message("kept", "other")])
+    CreatorVaultRetention(history.database, clock=lambda: CUT).delete_participant(ACCOUNT, CHAT)
+    send(history, key, 1, outbound("old"))
+    check(history, ["kept"])
+    with history.database.read() as db:
+        assert json.loads(db.execute("SELECT event_json FROM raw_ingest_events").fetchone()[0]) == {
+            "redacted_by_deletion_barrier": True}
+        assert not db.execute("SELECT 1 FROM raw_event_references").fetchone()
 
 
 EARLIER, LATER = ({"createdAt": at} for at in (BEFORE, AFTER))
@@ -551,7 +631,7 @@ def test_one_sender_does_not_own_another_participants_messages(history, owner):
     send(history, key, 2, frames.raw_message("returned", sent_at=AFTER))
     check(history, ["other", "returned", "sent"])
     with history.database.read() as db:
-        assert not db.execute("SELECT 1 FROM participant_deletion_chat_scopes").fetchone()
+        assert [r[0] for r in db.execute("SELECT chat_id FROM participant_deletion_chat_scopes")] == [FAN]
         assert {r[0] for r in db.execute("SELECT entity_id FROM entity_conflicts")} == {"other", "sent"}
         from tests.question_scope import FullScanQuestionScope
         from app.analytics.query_execution import QuestionBudget, QuestionLimits
@@ -672,7 +752,8 @@ def test_previous_owner_mapping_stops_at_the_last_deletion_for_that_owner(histor
     send(history, key, 4, outbound("old"))
     check(history, ["other", "sent"])
     with history.database.read() as db:
-        assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes").fetchone()[0] == CUT.isoformat()
+        assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes WHERE chat_id=?",
+                          (CHAT,)).fetchone()[0] == CUT.isoformat()
         assert db.execute("SELECT 1 FROM raw_event_references WHERE scope_key='sent'").fetchone()
 
 
@@ -745,7 +826,8 @@ def test_restore_does_not_advance_a_mapping_from_an_outdated_view_of_ownership(h
     restore_canonical_with_deletion_barriers(backup, history.database.path)
     check(history, ["sent"])
     with history.database.read() as db:
-        assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes").fetchone()[0] == CUT.isoformat()
+        assert db.execute("SELECT deleted_at FROM participant_deletion_chat_scopes WHERE chat_id=?",
+                          (CHAT,)).fetchone()[0] == CUT.isoformat()
         assert db.execute("SELECT 1 FROM raw_event_references WHERE scope_key='sent'").fetchone()
 
 
@@ -869,4 +951,4 @@ def test_staged_profile_cannot_override_a_conflicting_owner(history, canonical_o
         assert history.commit_snapshot(*kept).status == "accepted"
     check(history, ["kept"])
     with history.database.read() as db:
-        assert not db.execute("SELECT 1 FROM participant_deletion_chat_scopes").fetchone()
+        assert [r[0] for r in db.execute("SELECT chat_id FROM participant_deletion_chat_scopes")] == [FAN]

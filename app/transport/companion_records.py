@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import time
 from uuid import UUID, uuid4
 
@@ -57,7 +58,7 @@ def _validate(value, depth=0):
             _validate(entry, depth + 1)
 
 
-def document(raw: bytes | str) -> dict:
+def document(raw: bytes | str, *, repair: bool = False) -> dict:
     try:
         encoded = raw.encode("utf-8") if isinstance(raw, str) else raw
         if (
@@ -70,6 +71,10 @@ def document(raw: bytes | str) -> dict:
         )
         if not isinstance(result, dict):
             raise CompanionRecordError()
+        if repair and re.search(rb"\\ud[89a-f]", encoded, re.IGNORECASE):
+            # A text cut inside an emoji ends in half a character, which can't be stored.
+            whole = json.dumps(result, ensure_ascii=False).encode("utf-16", "surrogatepass")
+            result = json.loads(whole.decode("utf-16", "replace"), object_pairs_hook=_pairs)
         _validate(result)
         return result
     except (ValueError, UnicodeError, RecursionError):
@@ -170,7 +175,7 @@ class Assembly:
             self.buffer.extend(data)
             self.index += 1
             if part["final"]:
-                result = document(bytes(self.buffer))
+                result = document(bytes(self.buffer), repair=True)
                 self.clear()
                 return result
             return None

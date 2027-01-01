@@ -88,6 +88,13 @@ def test_outbound_documents_reject_noninteroperable_values(value):
         encode_document(value)
 
 
+def test_half_a_character_in_a_delivery_is_replaced_and_a_whole_one_stays():
+    raw = b'{"text":"a\\ud83d","name":"\\uDE00b \\ud83d\\ude00"}'
+    with pytest.raises(CompanionRecordError):
+        document(raw)
+    assert Assembly().feed(_part(raw)) == {"text": "a\ufffd", "name": "\ufffdb \U0001f600"}
+
+
 def test_document_depth_is_bounded_in_both_directions():
     nested = 0
     for _ in range(63):

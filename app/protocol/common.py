@@ -8,6 +8,7 @@ from typing import Annotated, Literal, Union
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 PROTOCOL_VERSION = "2"
 MAX_SNAPSHOT_RECORDS_PER_CHUNK = 100
@@ -28,6 +29,16 @@ def _normalized_utc(value: datetime) -> datetime:
 Timestamp = Annotated[datetime, AfterValidator(_normalized_utc)]
 
 
+def _year_zero(value: str) -> datetime:
+    # Year 2000 has the same leap days as year 0. Check the date and clock before clamping.
+    datetime.fromisoformat("2000" + value[4:])
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
+_YearZero = Annotated[str, Field(pattern=r"^0000-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$"), AfterValidator(_year_zero)]
+SiteTime = Timestamp | SkipJsonSchema[_YearZero]
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -37,7 +48,7 @@ class RawChat(StrictModel):
     chat_id: NonEmptyString
     platform_user_id: NonEmptyString | None
     display_name: str | None
-    updated_at: Timestamp | None
+    updated_at: SiteTime | None
 
     @model_validator(mode="after")
     def full_chat_is_complete(self) -> "RawChat":
@@ -86,7 +97,7 @@ class RawMessage(StrictModel):
     chat_id: NonEmptyString
     sender_platform_user_id: NonEmptyString
     text: str
-    sent_at: Timestamp
+    sent_at: SiteTime
     direction: Literal["inbound", "outbound"]
     event_kind: dict[str, object] | None = Field(default=None, exclude_if=lambda value: value is None)
     observation: MessageObservation | None = Field(default=None, exclude_if=lambda value: value is None)

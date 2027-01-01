@@ -264,6 +264,7 @@
     "tests/stateful/test_analytics_equivalence.py": 1,
     "tests/stateful/test_brain_ingestion.py": 4,
     "tests/stateful/test_brain_persistent_ingestion.py": 2,
+    "tests/test_accepted_records.py": 3,
     "tests/test_access_records_end.py": 3,
     "tests/test_account_passkey_authority.py": 3,
     "tests/test_activation_enforcement.py": 4,
