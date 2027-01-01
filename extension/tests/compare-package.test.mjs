@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import test from 'node:test';
 import { strToU8, zipSync } from 'fflate';
 
 import { describePackageChange } from '../qualification/compare-package.mjs';
+import { archiveInventory, comparison } from '../qualification/comparison-inventory.mjs';
 
 const MANIFEST = {
   version: '1.0.9',
@@ -24,6 +26,47 @@ function archive({ manifest, connector = 'connector@1.0.0', ...files } = {}) {
   return zipSync(Object.fromEntries(Object.entries(entries)
     .map(([name, content]) => [name, typeof content === 'string' ? strToU8(content) : content])));
 }
+
+const hash = data => createHash('sha256').update(data).digest('hex');
+function technicalReview(bytes) {
+  return {
+    schema: 'ofca-extension-technical-review/v1', qualification_only: true, artifact_sha256: hash(bytes),
+    extension_version: MANIFEST.version, audit: { zip_audit: 'passed', read_only_graph: 'passed' },
+    network: [{ destination: 'https://a.example/*' }],
+    bundles: { 'ui.js': { entry: 'ui.mts', sha256: hash('app'), inputs: [
+      'ui.mts', '../shared/graph.mts', 'packaged-signer-rule:packaged-signer-rule',
+    ] } },
+  };
+}
+
+test('comparison binds the complete input graph and counts additions, changes and removals', () => {
+  const first = archive({ 'ui.js': 'app', 'old.png': new Uint8Array([0, 7]) });
+  const last = archive({ 'ui.js': 'app', 'new.png': new Uint8Array([0, 7]), 'setup.css': 'three' });
+  const before = archiveInventory(first, technicalReview(first));
+  const after = archiveInventory(last, technicalReview(last));
+  const id = { product: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40) };
+  const result = comparison({ ...id, before, after });
+  assert.deepEqual(result, {
+    ...id, schema: 1, before, after, qualification_only: true, changed: ['new.png', 'old.png', 'setup.css'],
+    inputs: { 'ui.js': ['extension/build.mjs', 'extension/ui.mts', 'shared/graph.mts'] },
+  });
+  assert.equal(after.entries['new.png'], hash(new Uint8Array([0, 7])));
+  assert.deepEqual(after.manifest, MANIFEST);
+  assert.deepEqual(after.destinations, MANIFEST.host_permissions);
+  assert.deepEqual(comparison({ ...id, before, after: before }).changed, []);
+});
+
+test('inventory refuses an unrelated report, a missing or changed script, or an external input', () => {
+  const bytes = archive({ 'ui.js': 'app' });
+  const report = technicalReview(bytes);
+  assert.throws(() => archiveInventory(archive({ 'ui.js': 'other' }), report), /different archive/);
+  assert.throws(() => archiveInventory(bytes, { ...report, bundles: {} }), /incomplete browser graph/);
+  assert.throws(() => archiveInventory(bytes, { ...report, qualification_only: false }));
+  report.bundles['ui.js'].inputs.push('../../unrelated');
+  assert.throws(() => archiveInventory(bytes, report), /invalid bundle input/);
+  report.bundles['ui.js'].sha256 = hash('another');
+  assert.throws(() => archiveInventory(bytes, report), /different browser script/);
+});
 
 async function describe(before, after, released = true) {
   const work = await mkdtemp(path.join(tmpdir(), 'ofca-compare-test-'));

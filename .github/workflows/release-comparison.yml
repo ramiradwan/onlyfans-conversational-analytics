@@ -1,0 +1,49 @@
+name: Compare release packages
+run-name: Compare release ${{ inputs.product_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      product_sha:
+        description: Exact main commit to compare to the published package
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-comparison-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Require the selected main commit
+        shell: pwsh
+        env:
+          SOURCE: ${{ inputs.product_sha }}
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or $env:SOURCE -cne $env:GITHUB_SHA) {
+            throw 'Select the exact commit on main'
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Install comparison dependencies
+        run: npm ci --prefix extension --ignore-scripts --no-audit --no-fund
+      - run: npm ci --prefix frontend --ignore-scripts --no-audit --no-fund
+      - name: Compare both synthetic builds
+        shell: pwsh
+        run: npm run --silent compare:package --prefix extension -- --inventory="$env:RUNNER_TEMP/comparison.json"
+      - name: Return only the comparison
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-comparison-${{ github.sha }}
+          path: ${{ runner.temp }}/comparison.json
+          if-no-files-found: error

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 
 import { extractAuditedArchive } from './archive-entries.mjs';
 import { buildPackage, EXTENSION_ROOT, run } from './build-package.mjs';
+import { comparison, inventory } from './comparison-inventory.mjs';
 
 async function readJson(...parts) {
   return JSON.parse(await readFile(path.join(...parts), 'utf8'));
@@ -64,7 +65,10 @@ export async function describePackageChange({ before, after, work, comparedWith,
 }
 
 async function main() {
-  const { values: { from } } = parseArgs({ options: { from: { type: 'string' } } });
+  const { values: { from, inventory: output } } = parseArgs({
+    options: { from: { type: 'string' }, inventory: { type: 'string' } },
+  });
+  if (output !== undefined) assert.ok(output && from === undefined, 'inventory requires the released baseline');
   const record = await readJson(EXTENSION_ROOT, 'released-package.json');
   const revision = from ?? record.source_revision;
   const npmCli = process.env.npm_execpath;
@@ -73,6 +77,13 @@ async function main() {
   const interrupted = new AbortController();
   for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.on(name, () => interrupted.abort());
   const options = { capture: true, signal: interrupted.signal };
+  const git = (...args) => run('git', args, options);
+  const head = await git('rev-parse', 'HEAD');
+  if (output) {
+    assert.match(revision, /^[0-9a-f]{40}$/u);
+    await git('merge-base', '--is-ancestor', revision, head);
+    assert.equal(await git('status', '--porcelain'), '', 'inventory requires a clean checkout');
+  }
 
   // build.mjs starts only when its path is the real one. A temporary folder can have a short or linked path.
   const work = await realpath(await mkdtemp(path.join(os.tmpdir(), 'ofca-compare-')));
@@ -88,8 +99,9 @@ async function main() {
       assert.equal(version, record.version,
         `released-package.json names version ${record.version}, but its revision has version ${version}`);
     }
-    await run(process.execPath, [npmCli, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
-      { ...options, cwd: oldExtension });
+    const install = cwd => run(process.execPath, [npmCli, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
+      { ...options, cwd });
+    await install(oldExtension);
 
     const fixtures = path.join(EXTENSION_ROOT, 'tests', 'fixtures');
     const inputs = [
@@ -97,16 +109,29 @@ async function main() {
       `--customer-release-config=${path.join(fixtures, 'customer-release.synthetic.json')}`,
       `--legal-release-bindings=${path.join(fixtures, 'legal-instrument-bindings.synthetic.json')}`,
       '--privacy-policy-url=https://legal-evidence.example.com/legal/privacy',
+      ...(output ? ['--review-report'] : []),
     ];
+    const before = await buildPackage(oldExtension, path.join(work, 'before-build'), inputs, options);
+    const after = await buildPackage(EXTENSION_ROOT, path.join(work, 'after-build'), inputs, options);
     process.stdout.write(await describePackageChange({
-      before: await buildPackage(oldExtension, path.join(work, 'before-build'), inputs, options),
-      after: await buildPackage(EXTENSION_ROOT, path.join(work, 'after-build'), inputs, options),
+      before, after,
       work,
       comparedWith: from === undefined
         ? `the released package ${record.version} (${revision.slice(0, 8)})` : `the package from ${from}`,
       released: from === undefined,
       signal: interrupted.signal,
     }));
+    if (output) {
+      await install(path.join(tree, 'frontend'));
+      const report = comparison({
+        product: head, tree: await git('rev-parse', head + '^{tree}'), baseline: revision,
+        before: await inventory(tree, before, interrupted.signal),
+        after: await inventory(path.dirname(EXTENSION_ROOT), after, interrupted.signal),
+      });
+      assert.equal(await git('rev-parse', 'HEAD'), head, 'source changed while comparing');
+      assert.equal(await git('status', '--porcelain'), '', 'checkout changed while comparing');
+      await writeFile(output, JSON.stringify(report) + '\n', { flag: 'wx' });
+    }
   } finally {
     // On Windows a program file stays locked for a moment after its process was stopped.
     await rm(work, { force: true, recursive: true, maxRetries: 10, retryDelay: 200 });
