@@ -43,10 +43,10 @@ interface RotationFailure {
 
 interface Options {
   active: () => Connection | null;
-  connect: (controls: CallControls, requestId?: string, onStart?: ConnectionOwner) => Promise<Connection>;
+  connect: (controls: CallControls, requestId?: string, onStart?: ConnectionOwner, expected?: string) => Promise<Connection>;
   allowsFull: () => boolean;
   record: (event: string, detail?: Record<string, unknown>) => void;
-  recovery: { retryAfterMs(): Promise<number> };
+  retryAfterMs: (expected?: string, failed?: boolean) => Promise<number | null>;
   timers: Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'>;
   scheduleStable: (bound: Connection) => void;
   now: () => number;
@@ -80,16 +80,16 @@ export function channelErrorCode(error: unknown) {
 }
 
 export function createCompanionAdapters({
-  active, connect, allowsFull, record, recovery, timers, scheduleStable, now,
+  active, connect, allowsFull, record, retryAfterMs, timers, scheduleStable, now,
 }: Options) {
   const credentialRotation: { attempts: number; completed: number; failure: RotationFailure | null } = {
     attempts: 0, completed: 0, failure: null,
   };
 
-  function webSocketFactory() {
+  function webSocketFactory(_url?: string, expected?: string) {
     const facade: Facade = {
       readyState: 0, onopen: null, onmessage: null, onclose: null,
-      onerror: null, authTicket: null, retryAfterMs: 0, close, send,
+      onerror: null, authTicket: null, close, send,
     };
     const controller = new AbortController();
     let channel: CompanionChannel | null = null, openingAbort: AbortController | null = null;
@@ -104,8 +104,7 @@ export function createCompanionAdapters({
       // A pending facade owns only the handshake it started. Another caller
       // may have established or begun the current shared connection meanwhile.
       openingAbort?.abort(); openingAbort = null;
-      void recovery.retryAfterMs().then((delay) => { facade.retryAfterMs = delay; })
-        .catch(() => { facade.retryAfterMs = 60_000; })
+      void retryAfterMs(expected, true).then((delay) => { facade.retryAfterMs = delay; })
         .finally(() => facade.onclose?.({ code: 4008 }));
     }
     function send(text: string) {
@@ -113,7 +112,7 @@ export function createCompanionAdapters({
       let message: unknown; try { message = JSON.parse(text); } catch { facade.close(); throw failure(); }
       void channel.send(message).catch(() => facade.close());
     }
-    void connect({ signal: controller.signal }, undefined, owner => { openingAbort = owner; }).then((connected) => {
+    void connect({ signal: controller.signal }, undefined, owner => { openingAbort = owner; }, expected).then((connected) => {
       if (stopped) return;
       channel = connected.channel;
       openingAbort = null;
@@ -125,10 +124,7 @@ export function createCompanionAdapters({
     }).catch(() => facade.close());
     return facade;
   }
-  webSocketFactory.retryAfterMs = () => {
-    const bound = active();
-    return bound && !bound.channel.closed ? Promise.resolve(0) : recovery.retryAfterMs();
-  };
+  webSocketFactory.retryAfterMs = retryAfterMs;
 
   async function saveReconnectAuthTicket(credential: Credential, controls: CallControls = {}) {
     const bound = active();

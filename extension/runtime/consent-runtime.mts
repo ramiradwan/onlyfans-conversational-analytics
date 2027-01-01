@@ -2,9 +2,12 @@ import type { AgentRuntime } from '../transport/agent-runtime-core.mts';
 import { isActiveMode, type ConsentPhase, type ConsentState } from './consent-state.mts';
 import type { ContentAttachment, Scheduler } from './content-attachment.mts';
 import type { SerialExecutor } from './operation-scope.mts';
+import { connectionFailureDelay } from './recovery-backoff.mts';
 
 export type Runtime = Pick<AgentRuntime, 'configuration' | 'transport' | 'history' | 'start' | 'wake' | 'suspend'>;
 export interface BindingAdapter {
+  bindingRetryAfterMs?(failed: boolean): Promise<number | null>;
+  onAccountChange?(listener: () => void): void;
   retryOnFocus?(): Promise<boolean>;
   ensureControl?(focused?: boolean): Promise<void>;
   invalidate?: () => void;
@@ -32,24 +35,33 @@ interface LifecycleOptions {
 export class ConsentRuntime {
   private readonly options: LifecycleOptions;
   private bindingRetryTimer: number | null = null;
-  private bindingRetryDelay = 500;
   private bindingRetryAttempt = 0;
   private bindingAlarmPending: Promise<void> | null = null;
   phase: ConsentPhase = 'booting';
 
   constructor(options: LifecycleOptions) {
     this.options = options;
+    options.adapter.onAccountChange?.(() => {
+      // The account can arrive while the initial binding check is settling.
+      const generation = options.currentGeneration();
+      void options.controlQueue.run(() => this.#retryBinding(generation, false)).catch(() => undefined);
+    });
   }
 
   cancelRetry() {
     if (this.bindingRetryTimer !== null) this.options.scheduler.clearTimeout(this.bindingRetryTimer);
     this.bindingRetryTimer = null;
-    this.bindingRetryDelay = 500;
     this.bindingRetryAttempt = 0;
   }
 
-  async #hasBrainBinding() {
+  async #hasBrainBinding(refreshGeneration?: number) {
     try {
+      if (refreshGeneration !== undefined) {
+        await this.options.attachment.refreshIdentity(() => this.#canRetryBinding(refreshGeneration));
+        if (!this.#canRetryBinding(refreshGeneration)) return false;
+      }
+      const delay = await this.options.adapter.bindingRetryAfterMs?.(false);
+      if (delay !== undefined && delay !== 0) return false;
       await this.options.adapter.loadBrainBinding({ signal: this.options.signal() });
       return true;
     } catch {
@@ -117,19 +129,20 @@ export class ConsentRuntime {
 
   async #scheduleBindingRetry(generation: number) {
     if (generation !== this.options.currentGeneration() || this.phase !== 'identity'
-      || this.options.currentState().mode !== 'full' || this.bindingRetryTimer !== null || this.bindingRetryAttempt >= 9) return;
+      || this.options.currentState().mode !== 'full' || this.bindingRetryTimer !== null) return;
     let paired = false;
     try { paired = await this.options.hasSavedPairing(); } catch { /* No confirmed pairing. */ }
     // A storage event or consent transition may invalidate us during the status read.
     if (!paired || generation !== this.options.currentGeneration()) return;
+    const remaining = await this.options.adapter.bindingRetryAfterMs?.(true);
+    if (!this.#canRetryBinding(generation)) return;
+    if (remaining === null || this.bindingRetryAttempt >= 9) return;
     this.bindingRetryAttempt += 1;
-    const delay = this.bindingRetryDelay;
-    this.bindingRetryDelay = Math.min(delay * 2, 30_000);
     this.bindingRetryTimer = this.options.scheduler.setTimeout(() => {
       if (generation !== this.options.currentGeneration()) return;
       this.bindingRetryTimer = null;
       return this.options.controlQueue.run(() => this.#retryBinding(generation)).catch(() => undefined);
-    }, delay);
+    }, connectionFailureDelay(remaining));
   }
 
   #canRetryBinding(generation: number) {
@@ -155,16 +168,15 @@ export class ConsentRuntime {
     void retry.then(settled, settled);
   }
 
-  async #retryBinding(generation: number) {
+  async #retryBinding(generation: number, refresh = true) {
     if (!this.#canRetryBinding(generation)) return;
     let paired = false;
     try { paired = await this.options.hasSavedPairing(); } catch { /* No confirmed pairing. */ }
     if (!paired || !this.#canRetryBinding(generation) || !await this.options.attachment.hasPermission()) return;
-    await this.options.attachment.refreshIdentity(() => this.#canRetryBinding(generation));
     if (!this.#canRetryBinding(generation)) return;
     // The companion owns its persisted connection budget. Probing never clears it
     // or invalidates the connection being established.
-    const bound = await this.#hasBrainBinding();
+    const bound = await this.#hasBrainBinding(refresh ? generation : undefined);
     if (!this.#canRetryBinding(generation)) return;
     if (bound) await this.options.reconcile(generation);
     else await this.#scheduleBindingRetry(generation);

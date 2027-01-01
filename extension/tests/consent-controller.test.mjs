@@ -74,6 +74,7 @@ function harness({ unregisterFails = false, ...options } = {}) {
     },
     permissions: {
       onRemoved: event(),
+      onAdded: event(),
       async contains(query) {
         if (query.origins?.includes('https://onlyfans.com/*')) return permissionState.onlyFans;
         if (query.origins?.includes('http://bridge.localhost/*')) return true;
@@ -492,7 +493,7 @@ test('focus can advance a pending identity timer, wake Full and only restore con
   await h.controller.setMode('full');
   assert.equal(h.controller.phase, 'identity');
   assert.equal(alarms.includes('ofca-agent-reconcile'), false);
-  const pending = [...scheduler.timers].find(timer => timer.delay === 500);
+  const pending = [...scheduler.timers].find(timer => timer.delay === 1000);
   h.controller.adapter.retryOnFocus = async () => { events.push('eligible'); return true; };
   h.controller.adapter.loadBrainBinding = async () => {};
   h.controller.adapter.ensureControl = async focused => events.push(focused ? 'focused-control' : 'control');
@@ -527,18 +528,130 @@ test('focus can advance a pending identity timer, wake Full and only restore con
   assert.deepEqual(events, []);
 });
 
-test('saved pairing retries binding with capped backoff without leaving identity, then starts full', async () => {
+test('a saved pairing starts no connection or timer until an account is known', async () => {
+  const scheduler = manualScheduler();
+  let recognized = false, change, attempts = 0;
+  const h = harness({ scheduler, hasSavedPairing: async () => true, adapter: {
+    onAccountChange(listener) { change = listener; },
+    async bindingRetryAfterMs() { return recognized ? 0 : null; },
+    async loadBrainBinding() {
+      attempts++;
+      if (!recognized) throw Error('missing account');
+    },
+    async clearBrainBinding() {},
+  } });
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  assert.equal(h.controller.phase, 'identity');
+  assert.equal(scheduler.timers.size, 0);
+  for (let minute = 0; minute < 60; minute++) await reconcileAlarm(h);
+  assert.equal(attempts, 0);
+  assert.equal(scheduler.timers.size, 0);
+  recognized = true;
+  change();
+  await h.controller.controlQueue.drain();
+  assert.equal(h.controller.phase, 'full');
+  assert.equal(h.counters.starts, 1);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+for (const unavailable of ['pairing', 'permission']) {
+  test(`an unavailable ${unavailable} at the account event recovers on the next alarm`, async () => {
+    const scheduler = manualScheduler();
+    let recognized = false, change, failures = 0;
+    const read = async (name, value) => {
+      if (name === unavailable && failures > 0) { failures--; throw Error('unavailable'); }
+      return value();
+    };
+    const h = harness({ scheduler, hasSavedPairing: () => read('pairing', async () => true), adapter: {
+      onAccountChange(listener) { change = listener; },
+      async bindingRetryAfterMs() { return recognized ? 0 : null; },
+      async loadBrainBinding() { if (!recognized) throw Error('missing account'); },
+      async clearBrainBinding() {},
+    } });
+    const contains = h.chromeApi.permissions.contains;
+    h.chromeApi.permissions.contains = query => read('permission', () => contains(query));
+    h.permissionState.onlyFans = true;
+    await h.controller.setMode('full');
+    recognized = true;
+    failures = 1;
+    change();
+    await h.controller.controlQueue.drain();
+    assert.equal(failures, 0);
+    assert.equal(h.controller.phase, 'identity');
+    await reconcileAlarm(h);
+    assert.equal(h.controller.phase, 'full');
+    assert.equal(h.counters.starts, 1);
+  });
+}
+
+test('an alarm asks open pages again for an account that was not stored', async () => {
+  const scheduler = manualScheduler();
+  let recognized = false, change, asked = 0, lost = Infinity;
+  const h = harness({ scheduler, hasSavedPairing: async () => true, adapter: {
+    onAccountChange(listener) { change = listener; },
+    async bindingRetryAfterMs() { return recognized ? 0 : null; },
+    async loadBrainBinding() { if (!recognized) throw Error('missing account'); },
+    async clearBrainBinding() {},
+  } });
+  h.chromeApi.tabs.sendMessage = async (_id, value) => {
+    if (value.action !== 'refresh_identity') return { ok: true };
+    if (++asked > lost) { recognized = true; change(); }
+    return { ok: true };
+  };
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  await h.controller.controlQueue.drain();
+  assert.equal(h.controller.phase, 'identity');
+  lost = asked;
+  await reconcileAlarm(h);
+  await h.controller.controlQueue.drain();
+  assert.equal(asked, lost + 1);
+  assert.equal(h.controller.phase, 'full');
+  assert.equal(h.counters.starts, 1);
+});
+
+test('permission and consent resume binding on the grant event alone', async () => {
+  const scheduler = manualScheduler();
+  const h = harness({ scheduler, hasSavedPairing: async () => true });
+  let attempts = 0;
+  h.controller.adapter.loadBrainBinding = async () => { attempts++; };
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  await h.controller.setMode('pause');
+  attempts = 0;
+  await reconcileAlarm(h);
+  assert.equal(attempts, 0);
+  await h.controller.setMode('resume');
+  assert.equal(attempts, 1);
+  h.permissionState.onlyFans = false;
+  for (const listener of h.chromeApi.permissions.onRemoved.listeners) listener();
+  await h.controller.controlQueue.drain();
+  await reconcileAlarm(h);
+  assert.equal(h.controller.phase, 'permission_required');
+  assert.equal(attempts, 1);
+  h.permissionState.onlyFans = true;
+  for (const listener of h.chromeApi.permissions.onAdded.listeners) listener();
+  await h.controller.controlQueue.drain();
+  assert.equal(h.controller.phase, 'full');
+  assert.equal(attempts, 2);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test('saved pairing uses the companion delay without leaving identity, then starts full', async () => {
   const scheduler = manualScheduler();
   const h = harness({ scheduler, hasSavedPairing: async () => true });
   let bound = false;
   const probePhases = [];
+  const delays = [1000, 2000, 4000, 8000, 16000, 45000, 45000, 45000, 45000];
+  h.controller.adapter.bindingRetryAfterMs = async failed => failed ? delays[probePhases.length - 1] : 0;
   h.controller.adapter.loadBrainBinding = async () => {
     probePhases.push(h.controller.phase);
     if (!bound) throw new Error('offline');
   };
   h.permissionState.onlyFans = true;
   await h.controller.setMode('full');
-  for (const delay of [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+  for (const delay of delays.slice(0, -1)) {
     assert.equal(await scheduler.fire(), delay);
     assert.equal(h.controller.phase, 'identity');
     assert.equal(h.counters.starts, 0);
@@ -599,12 +712,16 @@ async function reconcileAlarm(h) {
   await h.controller.controlQueue.run(async () => {});
 }
 
-test('periodic binding recovery retains the persisted connection cooldown', async () => {
+test('the periodic alarm respects the persisted cooldown until the scheduled retry', async () => {
   const scheduler = manualScheduler();
   const h = harness({ scheduler, hasSavedPairing: async () => true });
   let time = 0, available = false, connected = false;
   const recovery = createConnectionRecovery({ storage: h.chromeApi.storage.local,
     now: () => time, random: () => 0.5 });
+  h.controller.adapter.bindingRetryAfterMs = async failed => {
+    if (connected) return 0;
+    return failed ? recovery.afterFailure() : recovery.retryAfterMs();
+  };
   h.controller.adapter.loadBrainBinding = async () => {
     if (connected) return;
     await recovery.reserve();
@@ -613,7 +730,7 @@ test('periodic binding recovery retains the persisted connection cooldown', asyn
   };
   h.permissionState.onlyFans = true;
   await h.controller.setMode('full');
-  for (let attempt = 0; attempt < 9; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     time += scheduler.timers.values().next().value.delay;
     await scheduler.fire();
   }
@@ -626,7 +743,7 @@ test('periodic binding recovery retains the persisted connection cooldown', asyn
   assert.equal(h.controller.phase, 'identity');
   assert.equal(h.counters.starts, 0);
   time = exhausted.next_attempt_at;
-  await reconcileAlarm(h);
+  await scheduler.fire();
   assert.equal(h.controller.phase, 'full');
   assert.equal(h.counters.starts, 1);
   assert.equal(h.local[CONNECTION_RECOVERY_KEY].attempts, 1);

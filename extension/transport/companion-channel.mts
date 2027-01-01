@@ -82,7 +82,7 @@ interface Waiter<T> {
 export type CompanionChannel = Awaited<ReturnType<typeof openCompanionChannel>>;
 export type LoopbackSocket = Awaited<ReturnType<typeof openLoopbackSocket>>;
 
-const CLOSE_REASONS = new Set([
+export const COMPANION_CLOSE_REASONS = Object.freeze([
   'pairing_account_refused', 'pairing_generation_refused', 'pairing_grant_refused',
   'pairing_key_refused', 'pairing_message_invalid', 'pairing_nonce_refused',
   'pairing_proof_refused', 'pairing_state_refused', 'pairing_storage_refused',
@@ -93,6 +93,7 @@ const CLOSE_REASONS = new Set([
   'agent_stopped', 'malformed_json', 'invalid_frame', 'session_expected', 'duplicate_session',
   'internal_error', 'companion_recovery_backoff',
 ]);
+const CLOSE_REASONS = new Set(COMPANION_CLOSE_REASONS);
 const LOCAL_CLOSE_REASONS = new Map([
   ['Session establishment timed out', 'session_timeout'],
   ['Agent reconnect credential unavailable', 'credential_unavailable'],

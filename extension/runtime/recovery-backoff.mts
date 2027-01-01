@@ -4,9 +4,15 @@ export const CONNECTION_RECOVERY_KEY = 'companion_recovery_v1';
 export const CONNECTION_RECONCILE_ALARM = 'ofca-agent-reconcile';
 export const CONNECTION_RECONCILE_PERIOD_MINUTES = 1;
 const SCHEMA = 'ofca-connection-recovery/v1';
+const STORAGE_RETRY_MS = 60_000;
 export const CONNECTION_STABLE_MS = 10_000;
 export const CONNECTION_COOLDOWN_MS = 300_000;
 export const CONNECTION_ATTEMPT_LIMIT = 6;
+
+// A reservation can expire during a handshake, or fail before it is written.
+export function connectionFailureDelay(remaining = 0) {
+  return Number.isFinite(remaining) && remaining > 0 ? remaining : 1_000;
+}
 
 /** Shift impossible timestamps back once. Persist the correction so polling cannot renew a wait. */
 export function recoveryClockSkewMs(timestamp: number, now: number, maxAheadMs = 0) {
@@ -61,20 +67,38 @@ export function createConnectionRecovery({ storage, now = Date.now, random = Mat
 }) {
   const queue = new SerialExecutor();
   let revision = 0;
+  let fallback: { deadline: number; delay: number } | null = null;
+  function pause(time: number, delay: number) {
+    fallback = { deadline: time + delay, delay };
+    return delay;
+  }
   async function load() {
     const saved = (await storage.get([CONNECTION_RECOVERY_KEY]))[CONNECTION_RECOVERY_KEY];
     const time = now();
-    if (!isRecoveryState(saved)) return { time, attempts: 0, step: 0, retryAfterMs: 0 };
+    if (fallback && time >= fallback.deadline) fallback = null;
+    if (fallback) fallback.deadline -= recoveryClockSkewMs(fallback.deadline, time, fallback.delay);
+    const localWait = fallback ? fallback.deadline - time : 0;
+    if (!isRecoveryState(saved)) return { time, attempts: 0, step: 0, retryAfterMs: localWait };
     const step = saved.offline_step ?? 0;
     const skew = recoveryClockSkewMs(saved.next_attempt_at, time, step ? offlineDelay(step) : CONNECTION_COOLDOWN_MS);
     const next = saved.next_attempt_at - skew;
     if (skew) await storage.set({ [CONNECTION_RECOVERY_KEY]: { ...saved, next_attempt_at: next } });
-    return { time, step, attempts: saved.attempts, retryAfterMs: Math.max(0, next - time) };
+    return { time, step, attempts: saved.attempts, retryAfterMs: Math.max(localWait, next - time) };
+  }
+  function delay(failed: boolean) {
+    return queue.run(async () => {
+      try {
+        const { time, retryAfterMs } = await load();
+        if (!failed || retryAfterMs > 0) return retryAfterMs;
+        return pause(time, connectionFailureDelay());
+      } catch {
+        return pause(now(), STORAGE_RETRY_MS);
+      }
+    });
   }
   return Object.freeze({
-    retryAfterMs() {
-      return queue.run(async () => (await load()).retryAfterMs);
-    },
+    retryAfterMs: () => delay(false),
+    afterFailure: () => delay(true),
     onFocus(current: () => boolean) {
       return queue.run(async () => {
         const { time, step, attempts, retryAfterMs } = await load();
@@ -97,8 +121,13 @@ export function createConnectionRecovery({ storage, now = Date.now, random = Mat
         const reservation = ++revision;
         // A completed circuit cooldown admits one new bounded sequence.
         const attempts = previous === CONNECTION_ATTEMPT_LIMIT ? 1 : previous + 1;
-        await storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts,
-          next_attempt_at: time + connectionRetryDelay(attempts, random) } });
+        try {
+          await storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts,
+            next_attempt_at: time + connectionRetryDelay(attempts, random) } });
+        } catch (error) {
+          pause(now(), STORAGE_RETRY_MS);
+          throw error;
+        }
         // Only a known pre-open failure can replace this charge. Worker loss,
         // ambiguous failures and interrupted writes retain the original penalty.
         return (current: () => boolean) => queue.run(async () => {
@@ -113,6 +142,7 @@ export function createConnectionRecovery({ storage, now = Date.now, random = Mat
     stable() {
       return queue.run(() => {
         revision++;
+        fallback = null;
         return storage.set({ [CONNECTION_RECOVERY_KEY]: { schema: SCHEMA, attempts: 0, next_attempt_at: 0 } });
       });
     },
