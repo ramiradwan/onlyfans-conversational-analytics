@@ -9,6 +9,7 @@ import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 import { ACTIVATION_EVIDENCE_DATABASE_NAME, ACTIVATION_EVIDENCE_STORE, ActivationEvidenceStore } from '../runtime/activation-evidence.mts';
 import { CONSENT_STORAGE_KEY, ConsentController } from '../runtime/consent-controller.mts';
+import { connectionRetryDelay } from '../runtime/recovery-backoff.mts';
 import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mts';
 import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY, LegalActivationController } from '../runtime/legal-activation-controller.mts';
 import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-consent-authorization.mts';
@@ -1071,6 +1072,7 @@ async function restartedFullHarness({ paired = true } = {}) {
   let nextTimer = 0;
   const messages = [];
   let bound = false;
+  let failures = 0;
   h.chromeApi.tabs.sendMessage = async (tabId, message, options) => {
     messages.push({ tabId, message, options });
   };
@@ -1079,6 +1081,7 @@ async function restartedFullHarness({ paired = true } = {}) {
     activeModeAuthorization: h.authorization, activationEvidenceStore: h.evidenceStore,
     provisioningIdentityBridge: { register() {}, unregister() {}, async clearContexts() {} },
     adapter: {
+      async bindingRetryAfterMs(failed) { return failed ? connectionRetryDelay(++failures, () => 0.5) : 0; },
       async loadBrainBinding() { if (!bound) throw new Error('companion_session_refused'); return {}; },
       async clearBrainBinding() {},
     },
@@ -1113,7 +1116,7 @@ test('cold Full worker preserves the live bridge and recovers via a bounded iden
     assert.deepEqual(options, { frameId: 0 });
     h.bind();
   };
-  assert.equal(await h.retry(), 500);
+  assert.equal(await h.retry(), 1000);
   assert.equal(h.restarted.phase, 'full');
   assert.equal(h.restarted.captureScope.isOpen, true);
   assert.equal(h.flags.reloads, 0);
@@ -1122,8 +1125,8 @@ test('cold Full worker preserves the live bridge and recovers via a bounded iden
 
 test('identity recovery remains closed without an authenticated binding and preserves retry backoff', async () => {
   const h = await restartedFullHarness();
-  assert.equal(await h.retry(), 500);
   assert.equal(await h.retry(), 1000);
+  assert.equal(await h.retry(), 2000);
   assert.equal(h.restarted.phase, 'identity');
   assert.equal(h.restarted.captureScope.isOpen, false);
   assert.equal(h.messages.filter(({ message }) => message.action === 'refresh_identity').length, 2);

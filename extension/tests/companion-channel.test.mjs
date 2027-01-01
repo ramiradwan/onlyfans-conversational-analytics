@@ -600,7 +600,9 @@ for (const Client of [ReadOnlyAgentWebSocketClient, AgentWebSocketClient]) {
       assert.equal(h.client.credentialRotation.completed, 1);
       assert.equal(h.channels[0].closed, false);
       h.channels[0].close(); await h.settle();
-      h.transport.ensureConnected(); await h.advance(0);
+      h.transport.ensureConnected(); await h.advance(999);
+      assert.equal(h.channels.length, 1, 'a wake cannot bypass the post-close pause');
+      await h.advance(1);
       await waitFor(() => h.channels.length === 2);
       await h.accept();
       assert.equal(h.client.credentialRotation.completed, 2);
@@ -618,19 +620,18 @@ for (const Client of [ReadOnlyAgentWebSocketClient, AgentWebSocketClient]) {
         assert.equal(h.transport.reconnectAllowed, true);
         assert.equal(h.values.companion_recovery_v1.attempts, attempt, 'failed rotation cannot reset the circuit');
         assert.equal(h.peers.at(-1).rotations.length, 0);
-        const delay = Math.max(0, h.values.companion_recovery_v1.next_attempt_at - (1_800_000_000_000 + h.time));
+        const remaining = h.values.companion_recovery_v1.next_attempt_at - (1_800_000_000_000 + h.time);
+        const delay = remaining > 0 ? remaining : 1000;
         for (let wake = 0; wake < 20; wake++) h.transport.ensureConnected();
         await h.settle();
-        if (delay > 0) {
-          await assert.rejects(h.client.adapter.loadBrainBinding(), { code: 'companion_recovery_backoff' });
-          await h.advance(delay - 1);
-          assert.equal(h.channels.length, attempt, 'wakes and timers respect the persisted deadline');
-        }
+        await assert.rejects(h.client.adapter.loadBrainBinding(), { code: 'companion_recovery_backoff', retryAfterMs: delay });
+        await h.advance(delay - 1);
+        assert.equal(h.channels.length, attempt, 'wakes and timers respect the retry deadline');
         if (attempt === 6) {
           assert.equal(delay, cause === 'rpc_capacity' ? 290_000 : 300_000);
           h.release();
         }
-        await h.advance(delay > 0 ? 1 : 0);
+        await h.advance(1);
         await waitFor(() => h.channels.length === attempt + 1);
       }
       await h.accept();

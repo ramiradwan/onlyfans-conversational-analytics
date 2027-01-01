@@ -281,6 +281,13 @@ async function fullReview({ worker, chrome }) {
 }
 
 for (const entry of workerEntries) {
+  test(`${entry} checks current site permission before reading`, async () => {
+    const { chrome, observations } = await workerFixture(entry);
+    assert.equal(await observations.companion.hasPermission(), true);
+    await chrome.permissions.remove({ origins: ['https://onlyfans.com/*'] });
+    assert.equal(await observations.companion.hasPermission(), false);
+  });
+
   test(`${entry} startup finishes pending deletion before admitting draft writes`, { timeout: 5000 }, async () => {
     const local = {}, session = {};
     const initial = await workerFixture(entry, { local, session });

@@ -136,6 +136,35 @@ function harness(overrides = {}) {
   return { client, scheduler, sockets };
 }
 
+test('a newer refusal supersedes an unfinished check and a failed check always waits', async () => {
+  const older = Promise.withResolvers();
+  const factory = () => assert.fail('unexpected socket');
+  factory.retryAfterMs = () => older.promise;
+  const h = harness({ webSocketFactory: factory });
+  h.client.start();
+  factory.retryAfterMs = () => null;
+  h.client.reconcileConnection();
+  older.resolve(0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.scheduler.timeouts.length, 0);
+  factory.retryAfterMs = async () => { throw Error('unavailable'); };
+  h.client.reconcileConnection();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.scheduler.timeouts[0].delay, 1000);
+  h.client.stop();
+});
+
+test('an absent or zero socket delay still waits after failure', async () => {
+  for (const delay of [0, undefined]) {
+    const h = harness();
+    const socket = await connectAndBind(h);
+    socket.retryAfterMs = delay;
+    socket.drop();
+    assert.equal(h.scheduler.runNextTimeout(), 1000);
+    h.client.stop();
+  }
+});
+
 async function connectAndBind(h) {
   h.client.start();
   const socket = h.sockets[0];
@@ -689,10 +718,11 @@ for (const Client of [AgentWebSocketClient, ReadOnlyAgentWebSocketClient]) {
         sockets.push({ socket, openedAt: time });
         return socket;
       };
-      factory.retryAfterMs = async () => (channelAdmitted ? 0 : Math.max(0, retryDelay - time));
+      factory.retryAfterMs = async () => (sockets.length === 0 || channelAdmitted ? 0 : Math.max(0, retryDelay - time));
       const h = harness({ Client, scheduler, webSocketFactory: factory,
         reconnectAuthTicket: 'stored-ticket', monotonicNow: () => time });
       h.client.start();
+      await new Promise(resolve => setImmediate(resolve));
       const first = sockets[0].socket;
       first.open();
       first.receive(await fixture('agent.session'));

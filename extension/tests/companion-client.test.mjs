@@ -1,11 +1,13 @@
 import test from 'node:test';
 import { identityNavigation } from '../test-fixtures/identity-navigation.mjs';
 import assert from 'node:assert/strict';
-import { createCompanionClient, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
+import { createCompanionClient, CONNECTION_BLOCKS, PAIRING_PORT_NAME } from '../runtime/companion-client.mts';
 import { affectsSurface, createConnectionRecovery, CONNECTION_COOLDOWN_MS, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mts';
 import { fixturePrivateJwk, vector } from '../test-fixtures/pairing/vendored-vector.mjs';
 import { DESKTOP_NOISE_KEY, PlainNoise, desktopWire } from '../test-fixtures/pairing/channel-desktop.mjs';
-import { CompanionOfflineError } from '../transport/companion-channel.mts';
+import { COMPANION_CLOSE_REASONS, CompanionChannelError, CompanionOfflineError } from '../transport/companion-channel.mts';
+import { PROVISIONING_IDENTITY_STORAGE_KEY } from '../transport/provisioning-contexts.mts';
+import { ReadOnlyAgentWebSocketClient } from '../transport/read-only-agent-websocket.mts';
 import { lp, unb64u } from '../transport/pairing-contract.mts';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -277,7 +279,7 @@ test('worker wake subscriptions retain message and tab wakes plus the minute ala
 function event() { const listeners = []; return { listeners, addListener(fn) { listeners.push(fn); }, removeListener(fn) { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } }; }
 function area() { const values = {}; return { values, async get(keys) { return Object.fromEntries(keys.filter((key) => Object.hasOwn(values, key)).map((key) => [key, values[key]])); }, async set(update) { Object.assign(values, structuredClone(update)); }, async remove(keys) { for (const key of keys) delete values[key]; } }; }
 
-function harness({ offline = false, detectedAccountId = null, full = true, accountGate = null, channelGate = null, unsealGate = null, wrongPin = false, malformed = false, chromeApi = null, refusal = null, now = Date.now, scheduler = null, enforcePairing = false, channelCloseReason = null, surfaceFailures = 0, readFullPresentationIntent = null, intentUnsupported = false, readCaptureControlStatus = null, onCaptureControl = null } = {}) {
+function harness({ offline = false, detectedAccountId = null, full = true, hasPermission, rejectChannel, accountGate = null, channelGate = null, unsealGate = null, wrongPin = false, malformed = false, chromeApi = null, refusal = null, now = Date.now, scheduler = null, enforcePairing = false, channelCloseReason = null, surfaceFailures = 0, readFullPresentationIntent = null, intentUnsupported = false, readCaptureControlStatus = null, onCaptureControl = null } = {}) {
   const stats = { stores: 0, snow: 0, networks: 0, cancel: 0, forget: 0, proofValid: false, closedStores: 0 }, channels = [];
   const chrome = chromeApi ?? { runtime: { id: 'a'.repeat(32), getURL: (path) => `chrome-extension://${'a'.repeat(32)}/${path}`, onConnect: event(), onStartup: event(), onInstalled: event(), onMessage: event() }, storage: { local: area(), session: area() }, tabs: { onUpdated: event(), onCreated: event(), onRemoved: event() }, alarms: { onAlarm: event(), async create() {} } };
   let enabled = full, account = ACCOUNT, paired = true, pairingWait, remainingSurfaceFailures = surfaceFailures, accountReads = 0;
@@ -300,7 +302,7 @@ function harness({ offline = false, detectedAccountId = null, full = true, accou
     if (accountGate && ++accountReads === 1) await accountGate.promise;
     return detectedAccountId ? detectedAccountId() : account;
   },
-    now, scheduler, random: () => 0.5, readFullPresentationIntent, readCaptureControlStatus, onCaptureControl,
+    now, scheduler, hasPermission, random: () => 0.5, readFullPresentationIntent, readCaptureControlStatus, onCaptureControl,
     accountDatabaseName: async (id) => `encrypted-account-${id}`, storeFactory: async () => { stats.stores++; return pairingStore; },
     loadSnow: async () => { stats.snow++; return { SnowSession: PlainNoise, generateStaticKeypair() { return new Uint8Array(64); } }; },
     loadTrust: async () => ({}),
@@ -319,6 +321,7 @@ function harness({ offline = false, detectedAccountId = null, full = true, accou
     },
     channelFactory: async (options) => {
       stats.networks++; assert.equal(options.url, 'ws://127.0.0.1:17871/ws/agent');
+      if (rejectChannel) throw rejectChannel();
       if (offline) throw new CompanionOfflineError();
       if (enforcePairing && !paired && options.requestId === undefined) {
         throw new Error('pairing_state_refused');
@@ -365,6 +368,216 @@ function harness({ offline = false, detectedAccountId = null, full = true, accou
   return { client, stats, channels, chrome, setFull(value) { enabled = value; }, setAccount(value) { account = value; client.invalidate(); },
     unpair() { paired = false; }, pairingResult() { pairingWait.resolve(JSON.stringify(vector.result)); } };
 }
+
+function recoveryHour(t, options) {
+  let time = 0;
+  const timers = new Set(), opens = [];
+  const scheduler = {
+    setTimeout(callback, delay) {
+      const task = { callback, due: time + delay, delay };
+      timers.add(task);
+      return task;
+    },
+    clearTimeout(task) { timers.delete(task); },
+  };
+  const h = harness({ scheduler, now: () => time, ...options });
+  const factory = new Proxy(h.client.webSocketFactory, {
+    apply(target, receiver, args) {
+      opens.push(time);
+      return Reflect.apply(target, receiver, args);
+    },
+  });
+  const transport = new ReadOnlyAgentWebSocketClient({
+    extensionVersion: '1.0', creatorAccountId: ACCOUNT, authTicket: 'fixture-ticket',
+    identity: { agentInstallationId: 'fixture', agentStreamId: crypto.randomUUID(), lastAcknowledgedSourceSeq: 0 },
+    scheduler, monotonicNow: () => time, webSocketFactory: factory,
+  });
+  t.after(() => { transport.stop(); h.client.invalidate(); });
+  async function hour() {
+    const end = time + 3_600_000;
+    await tick();
+    for (;;) {
+      const next = [...timers].sort((a, b) => a.due - b.due)[0];
+      if (!next || next.due >= end) break;
+      assert.ok(next.delay > 0, 'zero-delay retry');
+      assert.ok(opens.length < 3601, 'socket storm');
+      timers.delete(next);
+      time = next.due;
+      next.callback();
+      await tick();
+    }
+    time = end;
+  }
+  return { ...h, transport, opens, timers, hour };
+}
+
+const blocked = {
+  consent: () => ({ full: false }),
+  permission: ready => ({ hasPermission: async () => ready() }),
+  account: ready => ({ detectedAccountId: () => ready() ? ACCOUNT : null }),
+  account_changed: ready => ({ detectedAccountId: () => ready() ? ACCOUNT : 'other' }),
+};
+
+test('every local connection refusal has an hour scenario', () => {
+  assert.deepEqual(Object.keys(blocked).sort(), [...CONNECTION_BLOCKS].sort());
+});
+
+for (const [reason, setup] of Object.entries(blocked)) {
+  test(`one hour blocked by ${reason} creates no sockets until the event`, async t => {
+    let ready = false;
+    const h = recoveryHour(t, setup(() => ready));
+    const changes = h.chrome.storage.onChanged = event();
+    const remove = h.client.adapter.onWake(() => h.transport.reconcileConnection());
+    t.after(remove);
+    h.transport.start();
+    await h.hour();
+    assert.deepEqual(h.opens, []);
+    assert.equal(h.timers.size, 0);
+    assert.equal(h.stats.networks, 0);
+    if (reason !== 'account_changed') assert.equal(await h.client.adapter.bindingRetryAfterMs(false), null);
+    ready = true;
+    h.setFull(true);
+    if (reason.startsWith('account')) {
+      const update = { [PROVISIONING_IDENTITY_STORAGE_KEY]: {} };
+      h.chrome.runtime.onMessage.listeners[0]({ type: 'ofca.provisioning.identity.update' });
+      changes.listeners[0](update, 'local');
+      changes.listeners[0]({}, 'session');
+      await tick();
+      assert.deepEqual(h.opens, []);
+      changes.listeners[0](update, 'session');
+    } else h.transport.reconcileConnection();
+    await until(() => h.stats.networks === 1);
+    assert.deepEqual(h.opens, [3_600_000]);
+  });
+}
+
+test('an outstanding retry checks the account again before creating a socket', async t => {
+  let account = ACCOUNT;
+  const h = recoveryHour(t, { detectedAccountId: () => account, offline: true });
+  h.transport.start();
+  await tick();
+  account = null;
+  await h.hour();
+  assert.deepEqual(h.opens, [0]);
+  assert.equal(h.timers.size, 0);
+  account = ACCOUNT;
+  h.transport.reconcileConnection();
+  await tick();
+  assert.deepEqual(h.opens, [0, 3_600_000]);
+});
+
+test('one hour for every channel refusal uses the persisted pause', async t => {
+  for (const reason of [...COMPANION_CLOSE_REASONS, 'future_unknown_reason']) {
+    const h = recoveryHour(t, { rejectChannel: () => new CompanionChannelError(reason) });
+    h.transport.start();
+    await h.hour();
+    assert.equal(h.opens.length, 66, reason);
+    assert.equal(h.stats.networks, h.opens.length, reason);
+    assert.deepEqual(h.opens.slice(0, 7), [0, 1000, 3000, 7000, 15000, 31000, 331000], reason);
+  }
+});
+
+test('one hour with an unavailable app follows the offline schedule', async t => {
+  const h = recoveryHour(t, { offline: true });
+  h.transport.start();
+  await h.hour();
+  assert.deepEqual(h.opens.slice(0, 7), [0, 1000, 3000, 7000, 15000, 31000, 76000]);
+  assert.equal(h.opens.length, 85);
+});
+
+test('one hour of failed reservation writes still gives every failure a pause', async t => {
+  const h = recoveryHour(t, {});
+  h.chrome.storage.local.set = async () => { throw Error('unavailable'); };
+  h.transport.start();
+  await h.hour();
+  assert.equal(h.opens.length, 60);
+  assert.equal(h.stats.networks, 0);
+});
+
+test('a late handshake failure keeps a positive pause across wakes', async () => {
+  let time = 10_000;
+  const recovery = createConnectionRecovery({ storage: area(), now: () => time, random: () => 0.5 });
+  await recovery.reserve();
+  time += 2000;
+  assert.equal(await recovery.afterFailure(), 1000);
+  await assert.rejects(recovery.reserve(), { code: 'companion_recovery_backoff', retryAfterMs: 1000 });
+  time += 1000;
+  assert.equal(await recovery.retryAfterMs(), 0);
+  await recovery.reserve();
+  assert.equal(await recovery.afterFailure(), 2000);
+});
+
+test('a clock correction caps an unreserved pause once', async () => {
+  let time = 1_800_000_000_000;
+  const recovery = createConnectionRecovery({ storage: area(), now: () => time });
+  assert.equal(await recovery.afterFailure(), 1000);
+  time -= 86_400_000;
+  assert.equal(await recovery.retryAfterMs(), 1000);
+  time += 1000;
+  assert.equal(await recovery.retryAfterMs(), 0);
+});
+
+test('an account lost while opening suppresses retries until it returns', async t => {
+  const channelGate = deferred();
+  let account = ACCOUNT;
+  const h = recoveryHour(t, { channelGate, detectedAccountId: () => account });
+  h.transport.start();
+  await until(() => h.stats.networks === 1);
+  account = null;
+  channelGate.resolve();
+  await tick();
+  assert.equal(h.timers.size, 0);
+  await h.hour();
+  assert.deepEqual(h.opens, [0]);
+  account = ACCOUNT;
+  h.transport.reconcileConnection();
+  await until(() => h.stats.networks === 2);
+  assert.deepEqual(h.opens, [0, 3_600_000]);
+});
+
+test('a different account between the socket check and handshake cannot take over the transport', async t => {
+  let first = true;
+  const h = recoveryHour(t, { detectedAccountId() {
+    if (!first) return 'other';
+    first = false;
+    return ACCOUNT;
+  } });
+  h.transport.start();
+  await h.hour();
+  assert.deepEqual(h.opens, [0]);
+  assert.equal(h.stats.networks, 0);
+  assert.equal(h.timers.size, 0);
+});
+
+test('an invalidated account check cannot start a handshake', async () => {
+  const accountGate = deferred(), h = harness({ accountGate });
+  const pending = h.client.adapter.loadBrainBinding();
+  h.client.invalidate();
+  accountGate.resolve();
+  await assert.rejects(pending);
+  assert.equal(h.stats.networks, 0);
+});
+
+test('losing consent during admission stops the pending socket', async t => {
+  const accountGate = deferred(), h = recoveryHour(t, { accountGate });
+  h.transport.start();
+  await tick();
+  h.setFull(false);
+  accountGate.resolve();
+  await h.hour();
+  assert.deepEqual(h.opens, []);
+  assert.equal(h.timers.size, 0);
+});
+
+test('one hour with unavailable recovery storage stays on a positive pause', async t => {
+  const h = recoveryHour(t, {});
+  let reads = 0;
+  h.chrome.storage.local.get = async () => { reads++; throw Error('unavailable'); };
+  h.transport.start();
+  await h.hour();
+  assert.equal(h.opens.length, 0);
+  assert.equal(reads, 60);
+});
 
 const parameterRequest = { schema: 'signing-parameter-request/v1', engine: 'onlyfans-sha1-checksum/v1',
   parameter_schema: 'local-packaged-signing-rule/v1', source_revision: 'frontend-A',
@@ -500,6 +713,20 @@ test('protocol facade reports the persisted retry time after a short session clo
   await tick();
   assert.equal(socket.retryAfterMs, 1_000);
   assert.equal(await h.client.webSocketFactory.retryAfterMs(), 1_000);
+  h.client.invalidate();
+});
+
+test('a facade closing after the reservation expires reports a positive delay to all callers', async () => {
+  let time = 10_000;
+  const h = harness({ now: () => time });
+  const socket = h.client.webSocketFactory();
+  await until(() => socket.readyState === 1);
+  time += 2000;
+  const closed = new Promise(resolve => { socket.onclose = resolve; });
+  h.channels[0].close();
+  await closed;
+  assert.equal(socket.retryAfterMs, 1000);
+  assert.equal(await h.client.webSocketFactory.retryAfterMs(), 1000);
   h.client.invalidate();
 });
 
