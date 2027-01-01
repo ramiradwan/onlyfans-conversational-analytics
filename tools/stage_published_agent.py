@@ -44,11 +44,17 @@ def stage(directory: Path, config: Path, bindings: Path, policy_url: str, root: 
             and meta["privacy_policy_configured"] is True and meta["target"] == "chrome138"
             and meta["signing_parameters"] and manifest["version"] == version == meta["extension_version"],
             "invalid build identity")
+    binding_bytes = bindings.read_bytes()
+    document = json.loads(binding_bytes)
+    require(document["schema"] in ("ofca-legal-instrument-bindings/v1", "ofca-legal-instrument-bindings/v2"),
+            "unsupported published binding schema")
     require(meta["legal_bindings"] == {
-        "schema": "ofca-legal-instrument-bindings/v1",
-        "source_revision": json.loads(bindings.read_bytes())["legal_repository_revision"],
-        "legal_bindings_digest": digest(bindings.read_bytes()),
+        "schema": document["schema"],
+        "source_revision": document["legal_repository_revision"],
+        "legal_bindings_digest": digest(binding_bytes),
     }, "published bindings differ")
+    require(policy_url == document["public_origin"].rstrip("/") + document["instruments"]["privacy_policy"]["public_url"],
+            "published privacy policy differs from the bound document")
     require(meta["workspace_hosted_origin"] == customer["hosted_api_origin"]
             and settings["support_channels"] == customer["support_channels"]
             and settings["privacy_policy_url"] == policy_url, "published routes differ")

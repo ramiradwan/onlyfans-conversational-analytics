@@ -7,8 +7,9 @@ import {
   sameInstrument,
   type Instruments,
   type LegalInstrument,
-  authorizationScope,
-  presentedInstruments,
+  coversInstrument,
+  coversScope,
+  recordedScope,
   validateLegalInstrumentBindings,
 } from './legal-instruments.mts';
 import { isActiveMode, isUuid, type ActiveMode } from './consent-state.mts';
@@ -392,6 +393,12 @@ export class ActivationEvidenceStore {
     return record;
   }
 
+  async hasModeChoice(transactionId: string, eventType: ActivationEventType, mode: ActiveMode) {
+    validateUuid(transactionId, 'transactionId');
+    const record = await this.#readRecord(`mode:${transactionId}:${eventType}:${mode}`);
+    return record?.record_type === 'mode_envelope';
+  }
+
   recordTermsAcceptance(options: RecordOptions) {
     return this.#recordPreMode(options, 'terms');
   }
@@ -459,10 +466,10 @@ export class ActivationEvidenceStore {
     }
     validatePreModeRecord(terms, 'terms');
     validatePreModeRecord(risk, 'risk_disclosure');
-    if (!sameInstrument(terms.instrument, validatedBindings.instruments.terms_of_service)) {
+    if (!coversInstrument(validatedBindings, 'terms_of_service', terms.instrument)) {
       throw new Error('Terms instrument changed; a new acceptance is required before mode choice');
     }
-    if (!sameInstrument(risk.instrument, validatedBindings.instruments.risk_disclosure)) {
+    if (!coversInstrument(validatedBindings, 'risk_disclosure', risk.instrument)) {
       throw new Error('Risk instrument changed; a new acknowledgment is required before mode choice');
     }
 
@@ -472,7 +479,10 @@ export class ActivationEvidenceStore {
       if (existing.record_type !== 'mode_envelope') throw new TypeError('Invalid mode evidence record');
       const prior = validateActivationEnvelopeV2(existing.envelope);
       if (existing.schema !== MODE_EVIDENCE_RECORD_SCHEMA
-        || existing.authorization_scope !== authorizationScope(validatedBindings, selectedMode)
+        || !coversScope(validatedBindings, selectedMode, prior.presented_instruments, existing.authorization_scope)
+        || !sameInstrument(terms.instrument, prior.presented_instruments.terms_of_service)
+        || !sameInstrument(risk.instrument, prior.presented_instruments.risk_disclosure)
+        || prior.actions.terms.timestamp !== terms.occurred_at || prior.actions.risk_disclosure.timestamp !== risk.occurred_at
         || existing.terms_event_id !== termsEventId || existing.risk_event_id !== riskEventId
         || prior.event_id !== existing.event_id || prior.selected_mode !== selectedMode) {
         throw new Error('Mode-choice retry does not match the current authorization scope');
@@ -484,7 +494,17 @@ export class ActivationEvidenceStore {
     if (!isActionTimestamp(occurredAt)) throw new TypeError('Invalid mode action time');
     const eventId = this.uuid();
     validateUuid(eventId, 'mode event_id');
-    const historical = eventType === 'mode_upgrade' || eventType === 'reauthorization';
+    // The terms and risk slots describe the earlier gestures. Only the data
+    // handling choice uses the disclosures offered by this installed release.
+    const presented = {
+      ...validatedBindings.instruments,
+      terms_of_service: terms.instrument,
+      risk_disclosure: risk.instrument,
+    };
+    const previousTerms = terms.transaction_id !== transactionId
+      || !sameInstrument(terms.instrument, validatedBindings.instruments.terms_of_service);
+    const previousRisk = risk.transaction_id !== transactionId
+      || !sameInstrument(risk.instrument, validatedBindings.instruments.risk_disclosure);
     const envelope = validateActivationEnvelopeV2({
       schema_version: LEGAL_ACTIVATION_SCHEMA_VERSION,
       event_id: eventId,
@@ -495,11 +515,11 @@ export class ActivationEvidenceStore {
       locale: terms.locale,
       actions: {
         terms: {
-          action: historical ? 'previously_accepted' : terms.action,
+          action: previousTerms ? 'previously_accepted' : terms.action,
           timestamp: terms.occurred_at,
         },
         risk_disclosure: {
-          action: historical ? 'previously_acknowledged' : risk.action,
+          action: previousRisk ? 'previously_acknowledged' : risk.action,
           timestamp: risk.occurred_at,
         },
         extension_data_handling: {
@@ -507,7 +527,7 @@ export class ActivationEvidenceStore {
           timestamp: occurredAt,
         },
       },
-      presented_instruments: presentedInstruments(validatedBindings),
+      presented_instruments: presented,
     });
     const persisted = await this.#appendRecord(Object.freeze({
       schema: MODE_EVIDENCE_RECORD_SCHEMA,
@@ -518,7 +538,7 @@ export class ActivationEvidenceStore {
       terms_event_id: terms.event_id,
       risk_event_id: risk.event_id,
       occurred_at: occurredAt,
-      authorization_scope: authorizationScope(validatedBindings, selectedMode),
+      authorization_scope: recordedScope(validatedBindings.public_origin, selectedMode, presented),
       envelope,
     }));
     if (persisted.schema !== MODE_EVIDENCE_RECORD_SCHEMA) throw new Error('Activation record type does not match');

@@ -13,6 +13,7 @@ import { connectionRetryDelay } from '../runtime/recovery-backoff.mts';
 import { DELETE_INTENT_KEY } from '../runtime/deletion-state.mts';
 import { LEGAL_ACTIVATION_FLOW_STORAGE_KEY, LegalActivationController } from '../runtime/legal-activation-controller.mts';
 import { LegalConsentAuthorization, authorizationScope } from '../runtime/legal-consent-authorization.mts';
+import { absoluteInstrumentUrl, validateLegalInstrumentBindings } from '../runtime/legal-instruments.mts';
 import { clearExtensionLocalData } from '../runtime/local-data.mts';
 import { PreviewMetricsStore, PREVIEW_METRICS_STORAGE_KEY } from '../runtime/preview-metrics.mts';
 import { AgentRuntime } from '../transport/agent-runtime-core.mts';
@@ -22,6 +23,9 @@ import { modeChoiceAvailable, needsAgreement } from '../ui/presentation.mts';
 import { payload, id } from '../test-fixtures/browser-task.mjs';
 
 const bindings = JSON.parse(await readFile(new URL('./fixtures/legal-instrument-bindings.synthetic.json', import.meta.url)));
+const editions = JSON.parse(await readFile(new URL('./fixtures/legal-instrument-bindings.editions.json', import.meta.url)));
+const legacy = structuredClone(bindings);
+legacy.instruments.privacy_policy.public_url = '/legal/provider-privacy';
 const now = () => new Date('2030-01-08T12:00:00.000Z');
 const setupBundle = await build({ entryPoints: [fileURLToPath(new URL('../setup.mts', import.meta.url))],
   bundle: true, write: false, format: 'iife' });
@@ -914,6 +918,176 @@ test('stop cancels startup synchronously and the stale initializer cannot reopen
   assert.equal(restarted.flags.starts, 0);
   assert.equal(restarted.consent.state.mode, 'revoked');
   assert.equal(restarted.consent.state.authorization_event_id, null);
+});
+
+test('edition history is closed, ordered and bound to the exact route, locale and agreement', () => {
+  const terms = editions.instruments.terms_of_service;
+  assert.equal(absoluteInstrumentUrl(editions, 'terms_of_service'),
+    editions.public_origin + '/legal/editions/' + terms.rendered_sha256);
+  for (const change of [
+    b => delete b.continuity.risk_disclosure,
+    b => { b.continuity.extra = {}; },
+    b => { b.instruments.terms_of_service.public_url = '/legal/terms'; },
+    (_, row) => { row.agreement_revision = '2.0.1'; },
+    (_, row) => { row.compatible[0].public_url = '/legal/creator-risk-disclosure'; },
+    (_, row) => { row.compatible[0].locale = 'fr'; },
+    (_, row) => { row.compatible[0].authorizes = true; },
+    (_, row) => row.compatible.push(terms),
+    (_, row) => row.compatible.push(row.compatible[0]),
+    (_, row) => row.compatible.push({ ...terms, version: '2.0.2' }),
+    (_, row) => row.compatible.push({ ...terms, version: '2.0.0' }),
+  ]) {
+    const changed = structuredClone(editions);
+    change(changed, changed.continuity.terms_of_service);
+    assert.throws(() => validateLegalInstrumentBindings(changed), TypeError);
+  }
+  assert.throws(() => validateLegalInstrumentBindings({ ...legacy, continuity: editions.continuity }));
+});
+
+for (const mode of ['preview', 'full']) for (const paused of [false, true]) {
+  test(`compatible edition retains ${mode}, paused=${paused}, across restart without recording new actions`, async () => {
+    const h = harness({ bindingRef: { current: legacy } });
+    const first = await h.activate(mode);
+    if (paused) await h.consent.setMode('pause');
+    const old = await h.evidenceStore.exportAuditTrail();
+    const epoch = h.consent.state.consent_epoch;
+    await h.evidenceStore.close();
+    const next = harness({ local: h.local, indexedDb: h.indexedDb, bindingRef: { current: editions } });
+    await next.consent.initialize();
+    const model = await next.legal.surfaceSnapshot();
+    assert.equal(model.legal.requires_reauthorization, false);
+    assert.equal(needsAgreement(model), false);
+    assert.deepEqual(model.legal.bindings.instruments, editions.instruments);
+    assert.equal(next.consent.state.consent_epoch, epoch);
+    assert.equal(next.consent.state.mode, paused ? 'paused' : mode);
+    assert.equal(next.consent.captureScope.isOpen, !paused);
+    if (paused) await next.consent.setMode('resume');
+    const retry = await next.legal.chooseMode(mode);
+    assert.equal(retry.retried, true);
+    assert.deepEqual(retry.evidence, first.evidence);
+    assert.deepEqual(await next.evidenceStore.exportAuditTrail(), old);
+  });
+}
+
+test('Preview to Full carries exact earlier actions and offers the current privacy editions', async () => {
+  const h = harness({ bindingRef: { current: legacy } });
+  const first = await h.activate();
+  h.bindingRef.current = editions;
+  const next = await h.legal.chooseMode('full');
+  assert.equal(next.evidence.event_type, 'mode_upgrade');
+  assert.equal(next.evidence.actions.terms.action, 'previously_accepted');
+  assert.equal(next.evidence.actions.risk_disclosure.action, 'previously_acknowledged');
+  assert.deepEqual(next.evidence.presented_instruments, {
+    ...editions.instruments,
+    terms_of_service: legacy.instruments.terms_of_service,
+    risk_disclosure: legacy.instruments.risk_disclosure,
+  });
+  assert.equal(await h.authorization.recordAuthorizes(next.evidence.event_id, 'full'), true);
+  assert.equal(await h.authorization.recordAuthorizes(first.evidence.event_id, 'full'), false);
+  assert.deepEqual((await h.evidenceStore.event(first.evidence.event_id)).envelope, first.evidence);
+  h.bindingRef.current = legacy;
+  await h.consent.reconcile();
+  assert.equal(h.consent.state.mode, 'paused', 'an older release cannot recognize future editions');
+});
+
+test('partial setup retains only completed actions and rejects a stale review', async () => {
+  const h = harness({ bindingRef: { current: legacy } });
+  const { flow } = await h.legal.acceptTerms();
+  h.bindingRef.current = editions;
+  const next = await h.legal.status();
+  assert.equal(next.flow.terms_event_id, flow.terms_event_id);
+  assert.equal(next.flow.risk_event_id, null);
+  await assert.rejects(h.legal.acknowledgeRisk({ transactionId: flow.transaction_id }));
+  await h.legal.acknowledgeRisk();
+  await h.legal.activateSoftware();
+  const { evidence } = await h.legal.chooseMode('preview');
+  assert.deepEqual(evidence.presented_instruments.terms_of_service, legacy.instruments.terms_of_service);
+  assert.deepEqual(evidence.presented_instruments.risk_disclosure, editions.instruments.risk_disclosure);
+  assert.equal((await h.evidenceStore.exportAuditTrail()).length, 3);
+});
+
+test('a gesture without a committed mode record cannot authorize a different offer', async () => {
+  const h = harness({ bindingRef: { current: legacy } });
+  const write = h.evidenceStore.recordModeChoice.bind(h.evidenceStore);
+  h.evidenceStore.recordModeChoice = async () => { throw new Error('interrupted'); };
+  await assert.rejects(h.activate(), /interrupted/);
+  const before = (await h.legal.status()).flow;
+  assert.equal(before.pending_mode, 'preview');
+  h.evidenceStore.recordModeChoice = write;
+  h.bindingRef.current = editions;
+  await assert.rejects(h.legal.chooseMode('preview', { transactionId: before.transaction_id }), /review changed/);
+  const next = (await h.legal.status()).flow;
+  assert.equal(next.pending_mode, null);
+  assert.equal(next.terms_event_id, before.terms_event_id);
+  assert.equal(next.risk_event_id, before.risk_event_id);
+  assert.equal((await h.evidenceStore.exportAuditTrail()).length, 2);
+  const { evidence } = await h.legal.chooseMode('preview', { transactionId: next.transaction_id });
+  assert.deepEqual(evidence.presented_instruments.privacy_policy, editions.instruments.privacy_policy);
+});
+
+test('an edition update cannot reinstate revoked access', async () => {
+  const h = harness({ bindingRef: { current: legacy } });
+  await h.activate();
+  await h.consent.setMode('revoked');
+  h.bindingRef.current = editions;
+  await h.consent.reconcile();
+  await h.legal.status();
+  assert.equal(h.consent.state.mode, 'revoked');
+  assert.equal(h.consent.captureScope.isOpen, false);
+  assert.equal((await h.evidenceStore.exportAuditTrail()).length, 3);
+});
+
+test('an interrupted choice retries the original persisted event after an edition update', async () => {
+  const h = harness({ bindingRef: { current: legacy } });
+  const write = h.evidenceStore.recordModeChoice.bind(h.evidenceStore);
+  h.evidenceStore.recordModeChoice = async opts => { await write(opts); throw new Error('interrupted'); };
+  await assert.rejects(h.activate(), /interrupted/);
+  const old = await h.evidenceStore.exportAuditTrail();
+  h.evidenceStore.recordModeChoice = write;
+  h.bindingRef.current = editions;
+  const { evidence } = await h.legal.chooseMode('preview');
+  assert.deepEqual(evidence.presented_instruments, legacy.instruments);
+  assert.deepEqual(await h.evidenceStore.exportAuditTrail(), old);
+});
+
+for (const name of Object.keys(editions.instruments)) {
+  test(`a new agreement for ${name} requires only affected actions and a new mode choice`, async () => {
+    const h = harness({ bindingRef: { current: legacy } });
+    await h.activate();
+    const before = (await h.legal.status()).flow;
+    const changed = structuredClone(editions);
+    const hash = 'e'.repeat(64);
+    changed.instruments[name] = { version: '3.0.0', locale: 'en', rendered_sha256: hash, public_url: '/legal/editions/' + hash };
+    changed.continuity[name] = { agreement_revision: '3.0.0', compatible: [] };
+    h.bindingRef.current = changed;
+    const model = await h.legal.surfaceSnapshot();
+    assert.equal(model.legal.requires_reauthorization, true);
+    assert.equal(h.consent.state.mode, 'paused');
+    assert.equal(h.consent.captureScope.isOpen, false);
+    assert.equal(model.legal.flow.terms_event_id, name === 'terms_of_service' ? null : before.terms_event_id);
+    assert.equal(model.legal.flow.risk_event_id, name === 'risk_disclosure' ? null : before.risk_event_id);
+    assert.equal(model.legal.flow.completed_event_id, null);
+    if (name === 'terms_of_service') await h.legal.acceptTerms();
+    if (name === 'risk_disclosure') await h.legal.acknowledgeRisk();
+    await h.legal.activateSoftware();
+    const { evidence } = await h.legal.chooseMode('preview');
+    assert.deepEqual(evidence.presented_instruments[name], changed.instruments[name]);
+    assert.equal((await h.legal.status()).requires_reauthorization, false);
+  });
+}
+
+test('compatibility cannot restore missing prerequisites, cross origins or reverse deletion', async () => {
+  const h = harness({ indexedDb: new FakeIndexedDb(), bindingRef: { current: legacy } });
+  const { evidence } = await h.activate();
+  h.bindingRef.current = { ...editions, public_origin: 'https://other.example.com' };
+  assert.equal(await h.authorization.recordAuthorizes(evidence.event_id, 'preview'), false);
+  h.bindingRef.current = editions;
+  await losePrerequisites(h, 'terms');
+  assert.equal(await h.authorization.recordAuthorizes(evidence.event_id, 'preview'), false);
+  assert.equal((await h.legal.status()).flow.terms_event_id, null);
+  await h.consent.deleteLocalData();
+  assert.equal(await h.authorization.recordAuthorizes(evidence.event_id, 'preview'), false);
+  assert.equal((await h.legal.status()).flow.risk_event_id, null);
 });
 
 test('a changed privacy notice reconciles pending choices after restart and creates current reauthorization', { timeout: 2000 }, async () => {

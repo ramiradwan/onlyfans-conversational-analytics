@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from tools import engineering_attestation as producer
+from tools import stage_published_agent
 
 pytestmark = [pytest.mark.ci_tier('integration'), pytest.mark.windows_compat, pytest.mark.serial]
 
@@ -59,10 +60,10 @@ def test_workspace_policy_accepts_optional_release_fields_without_widening_origi
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSION_ROOT = ROOT / "extension"
-EXTENSION_DIST = EXTENSION_ROOT / "dist"
 FIXTURES = EXTENSION_ROOT / "tests" / "fixtures"
 SIGNING_RULE_FIXTURE = FIXTURES / "packaged-signing-rule.json"
 LEGAL_FIXTURE = FIXTURES / "legal-instrument-bindings.synthetic.json"
+EDITION_FIXTURE = FIXTURES / "legal-instrument-bindings.editions.json"
 PRIVACY_POLICY_URL = "https://legal-evidence.example.com/legal/privacy"
 
 LEGAL_REPOSITORY = "test-owner/test-legal"
@@ -94,11 +95,6 @@ def _require_extension_toolchain() -> None:
         pytest.skip("extension dependencies are not installed")
     if shutil.which("node") is None:
         pytest.skip("Node.js is not installed on this test host")
-
-
-def _clear_extension_archives() -> None:
-    for archive in EXTENSION_DIST.glob("conversation-analytics-*.zip"):
-        archive.unlink()
 
 
 def _build_environment() -> dict[str, str]:
@@ -182,53 +178,52 @@ def test_api_only_extension_build_omits_receiver_messaging_access(tmp_path):
 def packaged_release(
     tmp_path_factory: pytest.TempPathFactory, customer_release_config: Path
 ) -> dict[str, Any]:
-    """One real development build and one real Store package, built in order.
-
-    The development build runs first so the extension tree is left in the
-    release state the packaging tests also leave it in.
-    """
+    """Keep package builds and audit controls isolated from the working extension."""
 
     _require_extension_toolchain()
     workspace = tmp_path_factory.mktemp("packaged-release")
-    _clear_extension_archives()
-
-    development = _run_extension_build([])
+    development = _run_extension_build([f"--outdir={workspace / 'development'}"])
     assert development.returncode == 0, development.stdout + development.stderr
     development_metadata = json.loads(
-        (EXTENSION_DIST / "build-meta.json").read_text(encoding="utf-8")
+        (workspace / "development/build-meta.json").read_text(encoding="utf-8")
     )
+    return {
+        **_build_bound_package(workspace, customer_release_config, LEGAL_FIXTURE),
+        "development_metadata": development_metadata,
+    }
 
+
+def _build_bound_package(workspace: Path, customer_release_config: Path, fixture: Path) -> dict[str, Any]:
+    document = fixture.read_bytes()
+    binding = json.loads(document)
+    policy_url = binding["public_origin"] + binding["instruments"]["privacy_policy"]["public_url"]
+    output = workspace / "store"
     packaged = _run_extension_build(
         [
             "--package",
             "--qualification",
-            f"--legal-release-bindings={LEGAL_FIXTURE}",
-            f"--privacy-policy-url={PRIVACY_POLICY_URL}",
+            f"--outdir={output}",
+            f"--legal-release-bindings={fixture}",
+            f"--privacy-policy-url={policy_url}",
             f"--customer-release-config={customer_release_config}",
         ]
     )
     assert packaged.returncode == 0, packaged.stdout + packaged.stderr
-    built = sorted(EXTENSION_DIST.glob("conversation-analytics-*.zip"))
+    built = sorted(output.glob("conversation-analytics-*.zip"))
     assert len(built) == 1, built
 
     version = json.loads(
         (EXTENSION_ROOT / "manifest.json").read_text(encoding="utf-8")
     )["version"]
     filename = f"OnlyFans-Conversational-Analytics-Agent-{version}-chrome.zip"
-    store_zip = workspace / filename
-    shutil.move(str(built[0]), store_zip)
-    _clear_extension_archives()
-
-    document = LEGAL_FIXTURE.read_bytes()
     return {
         "version": version,
         "release_tag": f"v{version}",
         "filename": filename,
-        "bytes": store_zip.read_bytes(),
-        "development_metadata": development_metadata,
+        "bytes": built[0].read_bytes(),
         "legal_document": document,
         "legal_digest": hashlib.sha256(document).hexdigest(),
-        "legal_source_revision": json.loads(document)["legal_repository_revision"],
+        "legal_source_revision": binding["legal_repository_revision"],
     }
 
 
@@ -477,6 +472,58 @@ def test_the_exact_store_package_qualifies_end_to_end(
         chrome_zip.metadata["signing_parameters"]["trust_sha256"]
     )
     assert release.privacy_policy.url == PRIVACY_POLICY_URL
+
+
+def test_edition_package_qualifies_and_stages_with_its_own_policy(
+    customer_release_config, tmp_path, monkeypatch
+):
+    _require_extension_toolchain()
+    customer = tmp_path / "customer.json"
+    customer.write_text(json.dumps({
+        **json.loads(customer_release_config.read_bytes()),
+        "support_channels": {"whatsapp": "https://help.example.com/"},
+    }), encoding="utf-8")
+    monkeypatch.setattr(producer, "CUSTOMER_RELEASE_CONFIG", customer)
+    package = _build_bound_package(tmp_path, customer, EDITION_FIXTURE)
+    chrome_zip = _qualified_zip(package)
+    with _legal_repository(
+        package["legal_document"], package["legal_source_revision"]
+    ) as (base_url, state):
+        release = producer.qualify_store_release(
+            chrome_zip, _coordinates(package), temporary_root=tmp_path,
+            audit_package=True, environment=_gate_environment(base_url),
+        )
+    assert state.document_requests == 1
+    binding = json.loads(package["legal_document"])
+    policy_hash = binding["instruments"]["privacy_policy"]["rendered_sha256"]
+    policy_url = f"{binding['public_origin']}/legal/editions/{policy_hash}"
+    assert release.legal_bindings.schema == producer.EDITION_BINDINGS_SCHEMA
+    assert release.privacy_policy.url == policy_url
+    assert release.legal_bindings.digest == package["legal_digest"]
+
+    extension = tmp_path / "extension"
+    extension.mkdir()
+    shutil.copyfile(EXTENSION_ROOT / "manifest.json", extension / "manifest.json")
+    (extension / "released-package.json").write_text(json.dumps({
+        "source_revision": SOURCE_COMMIT, "version": package["version"],
+    }), encoding="utf-8")
+    artifact = tmp_path / package["filename"]
+    artifact.write_bytes(package["bytes"])
+    monkeypatch.setenv("PUBLISHED_AGENT_ZIP", str(artifact))
+    monkeypatch.setenv("PUBLISHED_AGENT_VERSION", package["version"])
+    monkeypatch.setenv("PUBLISHED_AGENT_SOURCE", SOURCE_COMMIT)
+    monkeypatch.setenv("PUBLISHED_AGENT_DIGEST", release.artifact_sha256)
+    staged = tmp_path / "staged"
+    with pytest.raises(ValueError, match="privacy policy differs"):
+        stage_published_agent.stage(staged, customer, EDITION_FIXTURE, PRIVACY_POLICY_URL, tmp_path)
+    assert not staged.exists()
+    stage_published_agent.stage(staged, customer, EDITION_FIXTURE, policy_url, tmp_path)
+    assert set(p.name for p in staged.iterdir()) == {"manifest.json", "build-meta.json"}
+    assert json.loads((staged / "build-meta.json").read_bytes())["legal_bindings"] == {
+        "schema": producer.EDITION_BINDINGS_SCHEMA,
+        "source_revision": package["legal_source_revision"],
+        "legal_bindings_digest": package["legal_digest"],
+    }
 
 
 def test_package_audit_rejects_different_support_or_routing(packaged_release, tmp_path, monkeypatch):
@@ -790,8 +837,12 @@ def test_a_source_revision_the_artifact_was_not_packaged_against_is_refused(
     assert state.document_requests == 0
 
 
+@pytest.mark.parametrize(("field", "replacement", "reason"), [
+    ("legal_bindings_digest", "b" * 64, "recomputed here"),
+    ("schema", producer.EDITION_BINDINGS_SCHEMA, "schema differs"),
+])
 def test_the_embedded_block_is_compared_against_the_recomputed_digest(
-    packaged_release: dict[str, Any], tmp_path: Path
+    packaged_release: dict[str, Any], tmp_path: Path, field: str, replacement: str, reason: str
 ) -> None:
     """The coordinates and the retrieved document agree; the artifact does not.
 
@@ -806,7 +857,7 @@ def test_the_embedded_block_is_compared_against_the_recomputed_digest(
     assert metadata["legal_bindings"]["legal_bindings_digest"] == (
         packaged_release["legal_digest"]
     )
-    metadata["legal_bindings"]["legal_bindings_digest"] = "b" * 64
+    metadata["legal_bindings"][field] = replacement
     entries["build-meta.json"] = json.dumps(metadata, indent=2).encode("utf-8") + b"\n"
     disagreeing = _qualified_zip(
         packaged_release, store_zip=_rebuild_store_zip(entries)
@@ -828,7 +879,7 @@ def test_the_embedded_block_is_compared_against_the_recomputed_digest(
     assert state.document_requests == 1
     assert refusal.value.step == producer.STEP_LEGAL_DIGEST
     assert refusal.value.exit_code == 12
-    assert "recomputed here" in str(refusal.value)
+    assert reason in str(refusal.value)
 
 
 def test_the_embedded_block_is_compared_against_the_retrieved_document(

@@ -29,6 +29,7 @@ const run = promisify(execFile);
 const GATE = fileURLToPath(new URL('./verify.mjs', import.meta.url));
 const FIXTURES = new URL('../../extension/tests/fixtures/', import.meta.url);
 const SYNTHETIC = fileURLToPath(new URL('./legal-instrument-bindings.synthetic.json', FIXTURES));
+const EDITIONS = fileURLToPath(new URL('./legal-instrument-bindings.editions.json', FIXTURES));
 const CONTRACT_VECTOR = fileURLToPath(
   new URL('./legal-instrument-bindings.contract-vector.json', FIXTURES),
 );
@@ -540,6 +541,40 @@ function coordinatesFor(held) {
     LEGAL_BINDINGS_DIGEST: held.digest,
   };
 }
+
+test('the edition vector stages exact bytes and exposes only its pinned policy URL', async () => {
+  const { held, state } = await heldState(EDITIONS);
+  assert.equal(held.digest, '2caaaf838e03f3f47037a3d024a6070a28c33c936042dc882533547a813a63e7');
+  assert.equal(canonicalLegalBindingsJson(held.document), held.bytes.toString('utf8'));
+  await withLegalRepository(state, async (context) => {
+    const file = path.join(context.runnerTemp, 'github-env');
+    const result = await runGate(context, coordinatesFor(held), context.output, file);
+    assert.equal(result.code, 0, result.output);
+    assert.deepEqual(await readFile(context.output), held.bytes);
+    const policy = held.document.instruments.privacy_policy;
+    const expected = held.document.public_origin + '/legal/editions/' + policy.rendered_sha256;
+    assert.equal(await readFile(file, 'utf8'), `RELEASE_PRIVACY_POLICY_URL=${expected}\n`);
+  });
+});
+
+test('neither a different edition nor an unsupported schema can supply a release URL', async () => {
+  const { document } = await bindings(EDITIONS);
+  for (const change of [
+    { schema: 'ofca-legal-instrument-bindings/v3' },
+    { instruments: { ...document.instruments, privacy_policy: {
+      ...document.instruments.privacy_policy, public_url: document.instruments.terms_of_service.public_url,
+    } } },
+  ]) {
+    const { held, state } = await heldVariant(() => ({ ...document, ...change }));
+    await withLegalRepository(state, async (context) => {
+      const file = path.join(context.runnerTemp, 'github-env');
+      const result = await runGate(context, coordinatesFor(held), context.output, file);
+      assert.equal(result.code, EXIT_INSTRUMENT_REJECTED, result.output);
+      await assertNothingStaged(context);
+      await assert.rejects(stat(file), (error) => error.code === 'ENOENT');
+    });
+  }
+});
 
 test('the release privacy policy URL is read out of the verified document', async () => {
   // The packaging step is handed this value instead of declaring one, so what

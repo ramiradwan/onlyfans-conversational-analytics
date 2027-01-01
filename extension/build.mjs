@@ -27,6 +27,7 @@ import { projectSupportChannels } from './ui/support-channels.mts';
 
 import { canonicalLegalBindingsJson } from '../tools/legal-release-bindings/canonical-json.mjs';
 import {
+  EDITION_BINDINGS_SCHEMA,
   LEGAL_INSTRUMENT_BINDINGS_SCHEMA,
   LEGAL_INSTRUMENT_NAMES,
   validateLegalInstrumentBindings,
@@ -241,7 +242,7 @@ async function verifyLegalReleaseBindings({ required }) {
       throw new Error(
         `${LEGAL_RELEASE_BINDINGS_RULE} Supply `
         + `${LEGAL_RELEASE_BINDINGS_ARGUMENT}=<path> naming an `
-        + `${LEGAL_INSTRUMENT_BINDINGS_SCHEMA} document that carries the controlling `
+        + `${LEGAL_INSTRUMENT_BINDINGS_SCHEMA} or ${EDITION_BINDINGS_SCHEMA} document that carries the controlling `
         + 'Legal revision, the activation schema blob, the HTTPS public origin, and the '
         + 'version, rendered SHA-256, public route and locale of '
         + `${LEGAL_INSTRUMENT_NAMES.join(', ')}.`,
@@ -776,7 +777,8 @@ async function auditArtifactView(view, {
       ['legal_bindings_digest', 'schema', 'source_revision'],
       'recorded Legal bindings must carry schema, source revision and digest',
     );
-    assert.equal(metadata.legal_bindings.schema, LEGAL_INSTRUMENT_BINDINGS_SCHEMA);
+    assert.ok([LEGAL_INSTRUMENT_BINDINGS_SCHEMA, EDITION_BINDINGS_SCHEMA].includes(metadata.legal_bindings.schema),
+      'unsupported Legal bindings schema');
     assert.match(
       metadata.legal_bindings.legal_bindings_digest,
       /^[0-9a-f]{64}$/,
@@ -858,6 +860,11 @@ async function auditArtifactView(view, {
   assert.ok(isDeepStrictEqual(extensionConfig.support_channels ?? {}, expectedSupportChannels),
     'extension support projection differs from the customer release input');
   assert.equal(metadata.privacy_policy_configured, extensionConfig.privacy_policy_url !== '');
+  if (expectedLegalBindings?.document.schema === EDITION_BINDINGS_SCHEMA && requirePrivacyPolicy) {
+    const { public_origin, instruments } = expectedLegalBindings.document;
+    assert.equal(extensionConfig.privacy_policy_url, public_origin + instruments.privacy_policy.public_url,
+      'privacy policy URL differs from the verified edition');
+  }
 
   for (const filename of UI_FILES) {
     assert.equal(metadata.outputs[filename], sha256(await view.read(filename)));

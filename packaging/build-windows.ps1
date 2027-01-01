@@ -345,17 +345,9 @@ function Get-Sha256Digest {
 
 function Assert-DisclosureIsTheBoundInstrument {
     <#
-        Refuse a release whose served Legal instrument is not the rendering the
-        bindings name. The Agent records acknowledgment against
-        instruments.<name>.rendered_sha256, while this package serves the
-        instrument from disk, and nothing else relates the two: a package built
-        from bindings naming a different rendering would record acknowledgment
-        of a document the reader was never shown.
-
-        This runs before the Store candidate is minted, so a mismatch leaves no
-        archive. The bindings document is already validated by
-        extension/build.mjs and that is not restated here; this reads one field
-        out of it and compares one file against it.
+        Check the bundled disclosure before creating a Store archive. Only an
+        edition-aware release can keep an earlier approved desktop rendering.
+        The extension still records the exact edition presented in the browser.
     #>
     param(
         [Parameter(Mandatory)] [string] $BindingsPath,
@@ -386,6 +378,13 @@ function Assert-DisclosureIsTheBoundInstrument {
         throw "The Legal release bindings name no rendered $Instrument to serve"
     }
     $served = Get-Sha256Digest -Path $AssetPath
+    if ($Instrument -ceq "risk_disclosure" -and ($bindings.PSObject.Properties.Name -contains "schema") -and
+        $bindings.schema -ceq "ofca-legal-instrument-bindings/v2") {
+        Invoke-RequiredCommand -FilePath 'node' -Arguments @(
+            (Join-Path $ProjectRoot "tools/legal-release-bindings/desktop-disclosure.mjs"), $BindingsPath, $AssetPath
+        )
+        return
+    }
     if ($served -cne $bound) {
         throw "The served $Instrument is $served, but the bindings name $bound"
     }
