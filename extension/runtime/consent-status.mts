@@ -99,13 +99,13 @@ export function projectAuthorizationStatus(
   view: ConsentView, onlyFansPermission: boolean, historyPermission: boolean,
   brainReachable: boolean, runtime: RuntimeSummary,
 ) {
-  const { tabs: onlyFansTabs, attached, helper } = view.observer.snapshot();
+  const { tabs: onlyFansTabs, attached, closed } = view.observer.snapshot();
   return {
     schema: 'ofca-popup-status/v1' as const,
     consent: structuredClone(view.state),
     phase: view.phase,
     reload_required: false,
-    observer: { attachment: attached ? 'ready' : view.attachment.scriptMode ? 'checking' : 'blocked', helper },
+    observer: { attachment: attached ? 'ready' : view.attachment.scriptMode ? 'checking' : 'blocked', closed },
     onlyfans_permission: onlyFansPermission,
     local_service_permission: true,
     history_permission: historyPermission,

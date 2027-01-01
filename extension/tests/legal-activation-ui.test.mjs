@@ -76,7 +76,7 @@ test('mode choice keeps its summary open and offers details before either checkb
   assert.doesNotMatch(modeChoice, /\shidden[\s=>]/);
   const hiddenByDefault = [...modeChoice.matchAll(/<[^>]*\bclass="[^"]*\bhidden\b[^"]*"[^>]*>/g)]
     .map(([tag]) => tag.match(/id="([^"]+)"/)?.[1]);
-  assert.deepEqual(hiddenByDefault, ['mode-choice', 'full-disclosure', 'full-details', 'retry-validation', 'mode-permission-note', 'enable-full', 'full-secondary']);
+  assert.deepEqual(hiddenByDefault, ['mode-choice', 'full-disclosure', 'full-details', 'retry-validation', 'mode-permission-note', 'full-tab-notice', 'enable-full', 'full-secondary']);
 });
 
 test('combined mode review retains separate software activation and consent commands', () => {
@@ -121,4 +121,10 @@ test('vendored schema bytes remain exactly pinned to Legal v2', async () => {
   assert.equal(sha256, lock.source_sha256);
   assert.equal(gitBlob, lock.source_blob_sha);
   assert.equal(lock.schema_version, '2.0');
+});
+
+test('Full explains the pin immediately before agreement and outside the legal instruments', () => {
+  const notice = 'This opens an OnlyFans tab that the extension reads. The tab opens whenever your browser starts. To stop that, close the tab.';
+  assert.equal(modeChoice.split(notice).length, 2);
+  assert.ok(modeChoice.includes(notice + '</p>\n        <button id="enable-full" aria-describedby="full-tab-notice"'));
 });

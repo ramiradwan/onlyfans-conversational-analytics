@@ -61,7 +61,7 @@ export function installSurfaceFixture(input) {
     reload_required: state.reload === true, onlyfans_permission: state.phase !== 'permission_required' && state.permissionGranted !== false,
     local_service_permission: state.localPermissionGranted !== false, history_permission: state.historyPermission === true,
     history_choice_revision: state.historyChoice ?? null, history_disabled: state.historyDisabled === true,
-    observer: state.observer ?? { attachment: 'ready', helper: 'none' },
+    observer: state.observer ?? { attachment: 'ready', closed: false },
     preview: state.preview ?? { message_observations: 128, chat_observations: 24, inbound_observations: 80, outbound_observations: 48 },
     delivery: { transport_state: state.transport ?? (state.paired ? 'authenticated' : 'disconnected'), browser_tab_sleeping: state.sleeping === true,
       pending_entries: 0, capture_drop_counts: {}, ...state.delivery } });

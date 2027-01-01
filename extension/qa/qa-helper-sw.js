@@ -5,13 +5,13 @@
 console.log("%c[QA Helper:SW] Loaded", "color: lime; font-weight: bold;");  
   
 async function getActiveOFTab() {  
-  const tabs = await chrome.tabs.query({ url: "https://onlyfans.com/*" });  
-  if (!tabs.length) {  
+  const [tab] = await chrome.tabs.query({ url: "https://onlyfans.com/*", active: true, lastFocusedWindow: true });
+  if (!tab) {
     console.warn("[QA Helper:SW] No active OnlyFans tab found");  
     return null;  
   }  
-  console.log("[QA Helper:SW] Found OF tab:", tabs[0].id);  
-  return tabs[0];  
+  console.log("[QA Helper:SW] Found OF tab:", tab.id);
+  return tab;
 }  
   
 async function testUpstreamForwarder() {  

@@ -29,6 +29,7 @@ export function createControlDispatch({
 }: ControlOptions) {
   const seenControls = new Set<string>();
   const advertised = new WeakSet<CompanionChannel>();
+  const applying = new WeakMap<CompanionChannel, number>();
 
   function advertise(channel: CompanionChannel) {
     if (onBrowserTaskEnd && channel.advertiseBrowserTasks && !advertised.has(channel)) {
@@ -76,13 +77,17 @@ export function createControlDispatch({
         return;
       }
       if (action === 'capture.control') {
+        applying.set(channel, (applying.get(channel) ?? 0) + 1);
         const guard = () => {
           if (lifetime.signal.aborted || channel !== controlChannel() || !(allowsFull?.() || allowsControl())) throw failure();
         };
         void Promise.resolve().then(() => {
           guard();
           return onCaptureControl?.(control.payload, channel.identity, guard);
-        }).catch(() => undefined).finally(() => notifySurfaces());
+        }).catch(() => undefined).finally(() => {
+          applying.set(channel, (applying.get(channel) ?? 1) - 1);
+          notifySurfaces();
+        });
         return;
       }
       if (seenControls.has(id)) return;
@@ -95,5 +100,5 @@ export function createControlDispatch({
       void Promise.resolve().then(() => onControl(action)).catch(() => undefined);
     });
   }
-  return { attachControls, advertise };
+  return { attachControls, advertise, applyingControl: (channel: CompanionChannel) => !!applying.get(channel) };
 }

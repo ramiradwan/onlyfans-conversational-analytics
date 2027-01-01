@@ -74,8 +74,8 @@ export function connectionLabel(model: SurfaceModel) {
   return 'Connection not confirmed';
 }
 
-export function helperClosed(status: ConsentStatus) {
-  return status.observer?.helper === 'closed' && status.observer.attachment !== 'ready';
+export function tabClosed(status: ConsentStatus) {
+  return status.consent.mode === 'full' && status.observer?.closed === true && status.observer.attachment !== 'ready';
 }
 
 export function statusLabel(model: SurfaceModel) {
@@ -85,7 +85,7 @@ export function statusLabel(model: SurfaceModel) {
   if (status.phase === 'permission_required') return 'Needs access';
   if (status.consent.mode === 'paused') return 'Paused';
   if (status.consent.mode === 'off') return 'Analytics is off';
-  if (helperClosed(status)) return 'Background tab closed';
+  if (tabClosed(status)) return 'OnlyFans tab closed';
   if (status.consent.mode === 'preview') return 'Preview';
   if (pairing.state === 'compare' && !pairing.desktop_attempt) return 'Confirm connection';
   const connection = connectionLabel(model);

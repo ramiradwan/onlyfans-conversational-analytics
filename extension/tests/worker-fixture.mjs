@@ -64,6 +64,7 @@ export async function workerFixture(entry, { local = {}, session = {} } = {}) {
       id: 'synthetic-extension-id', getManifest: () => ({ version: '2.0.4' }),
       getURL: page => 'chrome-extension://synthetic-extension-id/' + page,
       onConnectExternal: event(), onMessage: event(), onInstalled: event(), onStartup: event(),
+      onUpdateAvailable: { addListener() { throw new Error('Leave updates to the browser'); } },
     },
     storage: { local: storage(local), session: storage(session), onChanged: event() },
     permissions: {
@@ -78,16 +79,31 @@ export async function workerFixture(entry, { local = {}, session = {} } = {}) {
     },
     alarms: { onAlarm: event(), async create() {}, async get() {} },
     tabs: {
-      async query() { return []; }, onUpdated: event(), onRemoved: event(),
+      async query() { return [...tabs.values()].map(tab => ({ ...tab })); },
+      onCreated: event(), onUpdated: event(), onRemoved: event(), onActivated: event(),
       async create(options) {
         const tab = { ...options, id: tabs.size + 1, windowId: 1 };
         tabs.set(tab.id, tab);
+        chrome.tabs.onCreated.emit({ ...tab });
         return { ...tab };
       },
-      async get(id) { return { ...tabs.get(id) }; },
-      async update(id, options) { return { ...Object.assign(tabs.get(id), options) }; },
+      async get(id) {
+        if (!tabs.has(id)) throw new Error('No tab');
+        return { ...tabs.get(id) };
+      },
+      async update(id, options) {
+        const tab = Object.assign(tabs.get(id), options);
+        chrome.tabs.onUpdated.emit(id, options, { ...tab });
+        if (options.active) chrome.tabs.onActivated.emit({ tabId: id });
+        return { ...tab };
+      },
+      async remove(id) {
+        if (tabs.get(id)?.pinned) await chrome.tabs.update(id, { pinned: false });
+        tabs.delete(id);
+        chrome.tabs.onRemoved.emit(id, { isWindowClosing: false, windowId: 1 });
+      },
     },
-    windows: { async update() {} },
+    windows: { async getLastFocused() { return { type: 'normal', id: 1 }; }, async update() {} },
     scripting: {
       async getRegisteredContentScripts() { return []; },
       async registerContentScripts() {},

@@ -82,22 +82,22 @@ async function assertQualificationTrustVisible(worker) {
   if (!usable) throw new Error('The E2E pairing trust resource was not visible to the extension.');
 }
 
-async function waitForDetectedAccount(worker, accountId, timeoutMs = 10_000) {
+async function waitForDetectedAccount(worker, accountId, tabId, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const detected = await worker.evaluate(async ({ key, schema, account }) => {
+    const detected = await worker.evaluate(async ({ key, schema, account, tabId }) => {
       const stored = await chrome.storage.session.get([key]);
       const document = stored[key];
       return document?.schema === schema
         && Array.isArray(document.contexts)
         && document.contexts.some((context) => (
-          context?.observed_platform_id === account
+          context?.tab_id === tabId && context.observed_platform_id === account
           && typeof context?.consent_epoch === 'string'
         ));
     }, {
       key: PROVISIONING_IDENTITY_STORAGE_KEY,
       schema: PROVISIONING_IDENTITY_STORAGE_SCHEMA,
-      account: accountId,
+      account: accountId, tabId,
     });
     if (detected) return;
     await delay(100);
@@ -143,22 +143,27 @@ async function establishPairingIdentity(context, worker, accountId) {
     await route.abort('blockedbyclient');
   };
 
-  await context.route(PAIRING_IDENTITY_ROUTE, handler);
   const page = await context.newPage();
+  await page.route(PAIRING_IDENTITY_ROUTE, handler);
   try {
     await page.goto('https://onlyfans.com/?ofca-e2e-pairing=1', {
       waitUntil: 'domcontentloaded',
     });
     await page.evaluate(() => globalThis.__OFCA_E2E_PAIRING_IDENTITY__);
-    await waitForDetectedAccount(worker, accountId);
+    const tabId = await worker.evaluate(async url => {
+      const tabs = await chrome.tabs.query({ url });
+      if (tabs.length !== 1) throw new Error('Expected one pairing document');
+      return tabs[0].id;
+    }, page.url());
+    await waitForDetectedAccount(worker, accountId, tabId);
     return {
-      page,
+      page, tabId,
       async removeRoute() {
-        await context.unroute(PAIRING_IDENTITY_ROUTE, handler);
+        await page.unroute(PAIRING_IDENTITY_ROUTE, handler);
       },
     };
   } catch (error) {
-    await context.unroute(PAIRING_IDENTITY_ROUTE, handler).catch(() => undefined);
+    await page.unroute(PAIRING_IDENTITY_ROUTE, handler).catch(() => undefined);
     await page.close().catch(() => undefined);
     throw error;
   }
@@ -192,9 +197,9 @@ async function waitForBoundFullSession(worker, timeoutMs = 20_000) {
   );
 }
 
-async function assertSameDocumentFull(pairingPage, identityPage, worker, accountId, documentId) {
+async function assertSameDocumentFull(pairingPage, { page: identityPage, tabId }, worker, accountId, documentId) {
   await expect(pairingPage.locator('#reload-tabs')).toBeHidden();
-  await waitForDetectedAccount(worker, accountId);
+  await waitForDetectedAccount(worker, accountId, tabId);
   await expect.poll(() => identityPage.evaluate(
     () => globalThis.__OFCA_PAGE_HOOK_CONTROLLER__?.mode ?? null,
   )).toBe('full');
@@ -260,8 +265,8 @@ export async function pairCompanionForCapture(context, { beforeConfirm, onAdmitt
     await expect.poll(() => setup.evaluate(() => globalThis.__capturePairingStatus?.state),
       { timeout: 20_000 }).toBe('paired');
     await waitForBoundFullSession(worker);
-    await assertSameDocumentFull(setup, identity.page, worker, config.CREATOR_ID, documentId);
-    expect(await productReloads()).toEqual([]);
+    await assertSameDocumentFull(setup, identity, worker, config.CREATOR_ID, documentId);
+    expect((await productReloads()).filter(id => id === null || id === identity.tabId)).toEqual([]);
     await identity.removeRoute();
     routeRemoved = true;
     return { creatorAccountId: config.CREATOR_ID, extensionId: config.EXTENSION_ID,

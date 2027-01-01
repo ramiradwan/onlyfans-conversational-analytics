@@ -108,7 +108,12 @@ export function createWorkerParameterOwner({ chromeApi, resolver, now = Date.now
       await exclusive(context, async (current, operation) => {
         // Only admitted work may arm a deadline. Recheck inside the owner queue
         // so ordinary concurrent callers coalesce after a completed refresh.
-        if (!force && now() < (nextRefresh.get(revision) ?? 0)) return;
+        if (!force && now() < (nextRefresh.get(revision) ?? 0)) {
+          if (current.inspect(revision) === 'not_published') {
+            throw Object.assign(new Error('Revision withdrawn'), { code: 'parameters_pending', neededRevision: revision });
+          }
+          return;
+        }
         operation.revision = revision;
         try {
           const result = await current.resolve(revision, { signal: context.signal, refresh: true });

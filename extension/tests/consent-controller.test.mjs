@@ -1,7 +1,7 @@
-import { UI_TRANSITION_MESSAGE_TYPE, OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
+import { OBSERVER_REOPEN_TYPE, UI_TRANSITION_MESSAGE_TYPE, OBSERVER_STATE_TYPE, ONLYFANS_ORIGIN_PATTERN } from '../contracts/browser.mts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
+import { TAB_CLOSED_KEY } from '../runtime/document-observer.mts';
 import { createConnectionRecovery, CONNECTION_RECOVERY_KEY } from '../runtime/recovery-backoff.mts';
 
 import { CONSENT_STORAGE_KEY, CAPTURE_RECEIPT_KEY, ConsentController } from '../runtime/consent-controller.mts';
@@ -303,14 +303,14 @@ test('observer readiness follows current consent and host access without grantin
   assert.deepEqual(tabWrites, []);
 });
 
-test('permission-removal reconciliation after deletion cannot recreate an active helper record', async () => {
+test('permission-removal reconciliation after deletion cannot recreate tab state', async () => {
   const h = harness(); h.permissionState.onlyFans = true;
   h.onlyFansTabs.length = 0;
   h.chromeApi.tabs.create = async (options) => { const tab = { id: 12, ...options }; h.onlyFansTabs.push(tab); return { ...tab }; };
   h.chromeApi.tabs.update = async (id, values) => Object.assign(h.onlyFansTabs.find((tab) => tab.id === id), values);
   h.chromeApi.tabs.query = async () => h.permissionState.onlyFans ? structuredClone(h.onlyFansTabs) : [];
   await h.controller.setMode('preview');
-  assert.equal(h.local[OBSERVER_HELPER_KEY].tab_id, 12);
+  assert.equal(h.onlyFansTabs.length, 0);
   const remove = h.chromeApi.permissions.remove;
   h.chromeApi.permissions.remove = async (query) => {
     const result = await remove(query);
@@ -320,33 +320,31 @@ test('permission-removal reconciliation after deletion cannot recreate an active
   await h.controller.deleteLocalData();
   const status = await h.controller.status();
   assert.deepEqual(h.local, {}); assert.deepEqual(h.session, {});
-  assert.equal(status.consent.mode, 'off'); assert.equal(status.observer.helper, 'none');
-  assert.equal(h.controller.observer.ownerSession, null);
+  assert.equal(status.consent.mode, 'off'); assert.equal(status.observer.closed, false);
   assert.equal(h.counters.reloads, 0);
 });
 
-test('deletion waits for a pending helper closure write before the final local-data clear', async () => {
+test('deletion waits for a pending tab closure write before the final local-data clear', async () => {
   const h = harness(); h.permissionState.onlyFans = true;
-  h.onlyFansTabs.length = 0;
   h.chromeApi.tabs.onRemoved = event();
-  h.chromeApi.tabs.create = async (options) => { const tab = { id: 12, ...options }; h.onlyFansTabs.push(tab); return { ...tab }; };
-  h.chromeApi.tabs.update = async (id, values) => Object.assign(h.onlyFansTabs.find((tab) => tab.id === id), values);
+  h.onlyFansTabs[0].pinned = true;
   await h.controller.setMode('preview');
   const set = h.chromeApi.storage.local.set;
   let finishWrite;
   h.chromeApi.storage.local.set = (values) => {
-    if (!Object.hasOwn(values, OBSERVER_HELPER_KEY)) return set(values);
+    if (!Object.hasOwn(values, TAB_CLOSED_KEY)) return set(values);
     const captured = structuredClone(values);
     return new Promise((resolve) => { finishWrite = async () => { await set(captured); resolve(); }; });
   };
-  h.onlyFansTabs.splice(h.onlyFansTabs.findIndex((tab) => tab.id === 12), 1);
-  for (const listener of h.chromeApi.tabs.onRemoved.listeners) listener(12, { isWindowClosing: false });
+  h.onlyFansTabs.splice(h.onlyFansTabs.findIndex((tab) => tab.id === 7), 1);
+  for (const listener of h.chromeApi.tabs.onRemoved.listeners) listener(7, { isWindowClosing: false });
+  while (!finishWrite) await new Promise(setImmediate);
   const deletion = h.controller.deleteLocalData();
-  while (!h.controller.observer.helperPersistenceSuspended) await new Promise(setImmediate);
+  await new Promise(setImmediate);
   assert.equal(h.counters.deletes, 0);
   await finishWrite(); await deletion; await h.controller.reconcile();
   assert.deepEqual(h.local, {}); assert.deepEqual(h.session, {});
-  assert.equal(h.controller.observer.snapshot().helper, 'none');
+  assert.equal(h.controller.observer.snapshot().closed, false);
   assert.equal(h.counters.deletes, 1);
 });
 
@@ -1161,4 +1159,64 @@ test('Preview page controls stay independent of the desktop', async () => {
   assert.equal((await requestTransition(h, 'pause')).ok, true);
   assert.equal((await requestTransition(h, 'resume')).ok, true);
   assert.equal(h.controller.state.mode, 'preview');
+});
+
+test('only an explicit Full agreement requests a pin, never Preview or Resume', async () => {
+  const h = harness();
+  h.permissionState.onlyFans = true;
+  const presses = [];
+  h.controller.observer.openPin = async () => { presses.push(h.controller.state.mode); };
+  await h.controller.setMode('preview', { evidenceEventId: 'preview' });
+  await h.controller.setMode('full', { evidenceEventId: 'agreement' });
+  await h.controller.setMode('pause');
+  await h.controller.setMode('resume');
+  assert.deepEqual(presses, ['full']);
+});
+test('a cold alarm checks again after the app acknowledges capture, even with history off', async () => {
+  const h = harness();
+  h.permissionState.onlyFans = true;
+  h.local[CONSENT_STORAGE_KEY] = { ...h.controller.state, mode: 'full' };
+  const opening = Promise.withResolvers(), steps = [];
+  let ready = false;
+  h.controller.runtime.configuration = { activeDocument: { history_acquisition: { enabled: false } } };
+  h.controller.adapter.ensureControl = async () => {
+    steps.push('control');
+    await opening.promise;
+    ready = true;
+  };
+  h.controller.adapter.readingConfirmed = async () => { steps.push(ready); return ready; };
+  h.controller.observer.reconcileTabs = async confirmed => { if (await confirmed()) steps.push('pin'); };
+  const boot = h.controller.initialize();
+  await reconcileAlarm(h);
+  await boot;
+  await new Promise(setImmediate);
+  assert.deepEqual(steps, [false, 'control']);
+  opening.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(steps, [false, 'control', true, 'pin']);
+  assert.equal(h.counters.starts, 0);
+});
+
+for (const reason of ['offline','refused','vanished','existing']) test('Reopen reports the resulting pin, ' + reason, async t => {
+  const h = harness();
+  h.permissionState.onlyFans = true;
+  await h.controller.setMode('full');
+  const { runtime, tabs } = h.chromeApi;
+  const pin = { id: 8, url: 'https://onlyfans.com/', pinned: true, active: false };
+  h.chromeApi.windows = { getLastFocused: async () => ({ id: 1, type: 'normal', incognito: reason === 'refused' }) };
+  if (reason === 'offline') {
+    Object.defineProperty(navigator, 'onLine', { configurable:true, value:false });
+    t.after(() => { delete navigator.onLine; });
+  }
+  if (reason === 'existing') h.onlyFansTabs.push(pin);
+  tabs.create = async () => {
+    if (reason !== 'vanished') h.onlyFansTabs.push(pin);
+    return pin;
+  };
+  const sender = { id: runtime.id, frameId: 0, url: runtime.getURL('setup.html') };
+  const reply = await new Promise(resolve => runtime.onMessage.listeners[0]({ type: OBSERVER_REOPEN_TYPE }, sender, resolve));
+  const success = reason === 'offline' || reason === 'existing';
+  assert.deepEqual(h.onlyFansTabs.filter(t => t.pinned), success ? [pin] : []);
+  assert.equal(reply.ok, success);
+  if (!success) assert.equal(reply.code, 'attachment_unavailable');
 });

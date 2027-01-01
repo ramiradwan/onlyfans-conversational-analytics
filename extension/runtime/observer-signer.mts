@@ -1,4 +1,4 @@
-import type { BrowserSigningProvider, BrowserSigningHost, ReadResult, HistoryReadResult, ChromeHostOptions, OwnedHelperHostOptions, SigningChromeApi } from 'local-authenticated-read-connector/browser-signing';
+import type { BrowserSigningProvider, ReadResult, HistoryReadResult, ChromeHostOptions, SigningChromeApi } from 'local-authenticated-read-connector/browser-signing';
 import type { AcquisitionRead } from '../transport/acquisition-types.mts';
 import type { ProviderOptions } from '../transport/agent-runtime-core.mts';
 import type { DocumentObserverCoordinator } from './document-observer.mts';
@@ -8,9 +8,7 @@ import { ChromeMainWorldSigningHost, createChromeBrowserSigningProvider } from '
 
 const OBSERVATION_WINDOW_MS = 3_000;
 
-// Keep one provider/store writer while the observer owner serializes helper
-// recovery. Each retry opens a new document-bound operation in the connector.
-type Preparation = { signal: AbortSignal; recheckPending: boolean; allowRecovery: boolean };
+type Preparation = { pendingRevision?: string; signal: AbortSignal; recheckPending: boolean; allowRecovery: boolean };
 type Request = (AcquisitionRead | Preparation) & { refreshMode?: string; allowRecovery?: boolean };
 
 type Options = Omit<ProviderOptions, 'chromeApi'> & { chromeApi: SigningChromeApi; captureTimeoutMs: number };
@@ -23,13 +21,11 @@ export async function createObserverSigningProvider(options: ProviderOptions, {
   observer,
   createProvider = connector,
   createHost = (controls) => new ChromeMainWorldSigningHost(controls),
-  createHelperHost = (controls) => ChromeMainWorldSigningHost.createForOwnedHelper(controls),
   observationWindowMs = OBSERVATION_WINDOW_MS,
 }: {
   observer: DocumentObserverCoordinator;
   createProvider?: (options: Options) => Promise<BrowserSigningProvider>;
   createHost?: (options: ChromeHostOptions) => ChromeMainWorldSigningHost;
-  createHelperHost?: (options: OwnedHelperHostOptions) => Promise<ChromeMainWorldSigningHost>;
   observationWindowMs?: number;
 }) {
   // Chrome's overloaded Promise and callback declarations differ from the
@@ -37,61 +33,57 @@ export async function createObserverSigningProvider(options: ProviderOptions, {
   const asConnectorApi = (api: typeof chrome) => api as unknown as SigningChromeApi;
   const chromeApi = asConnectorApi(options.chromeApi);
   const provider = await createProvider({ ...options, chromeApi, captureTimeoutMs: observationWindowMs });
-  const existingHost = provider.host;
-  let selectedHelper: number | null = null;
   const queue = new SerialExecutor();
-  const select = (host: BrowserSigningHost, tabId: number | null) => {
-    provider.host = host;
-    selectedHelper = tabId;
-  };
+  let selected: number | null = null;
   const run = <R extends Request, T>(request: R, work: (request: R) => Promise<T>) =>
     queue.run(async () => {
-      request.signal?.throwIfAborted();
-      if (selectedHelper !== null && observer.helper?.tab_id !== selectedHelper) {
-        select(existingHost, null);
+      const signal = request.signal ?? options.signal ?? new AbortController().signal;
+      signal.throwIfAborted();
+      const tabs = await options.chromeApi.tabs.query({ url: ['https://onlyfans.com/*'] });
+      const rank = (tab: chrome.tabs.Tab) => tab.id === selected ? 0 : tab.pinned ? 1 : 2;
+      tabs.sort((left, right) => rank(left) - rank(right));
+      let failure: unknown = Object.assign(new Error('No runnable page'), { code: 'browser_unavailable' });
+      // Try observation on each runnable document before using the single quiet reload.
+      for (const tab of tabs) {
+        if (tab.id === undefined) continue;
+        signal.throwIfAborted();
+        provider.captureMode = 'observe-only';
+        provider.host = createHost({ chromeApi, tabId: tab.id, captureTimeoutMs: observationWindowMs });
+        try {
+          const result = await work(request);
+          selected = tab.id;
+          return result;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (request.refreshMode === 'never' || !isRecord(error)
+            || !['browser_unavailable', 'context_lost', 'frozen_tab_unavailable'].includes(String(error.code))) throw error;
+          failure = error;
+        }
       }
+      const pin = tabs.find(tab => tab.pinned && tab.active === false && !tab.pendingUrl);
+      if (pin?.id === undefined || request.allowRecovery === false || request.refreshMode === 'never') throw failure;
+      // The connector may resolve the exact dependency during observation.
+      if ('pendingRevision' in request && request.pendingRevision
+        && options.parameterSource?.inspect(request.pendingRevision) !== 'eligible') throw failure;
+      await options.persistence.drain();
+      signal.throwIfAborted();
+      const guarded = new Proxy(options.chromeApi.tabs, {
+        get(target, property, receiver): unknown {
+          if (property === 'reload') return (id: number) => observer.reloadQuietly(id, signal, (session, current) => options.reserveRecovery(session, current));
+          const value: unknown = Reflect.get(target, property, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const safe = new Proxy(options.chromeApi, {
+        get: (target, key, receiver): unknown => key === 'tabs' ? guarded : Reflect.get(target, key, receiver),
+      });
+      provider.host = createHost({ chromeApi: asConnectorApi(safe), tabId: pin.id, captureTimeoutMs: 12_000 });
+      provider.captureMode = 'safe-reload';
       try {
-        return await work(request);
-      } catch (error) {
-        request.signal?.throwIfAborted();
-        if (isRecord(error) && error.code === 'context_lost') select(existingHost, null);
-        if (request.refreshMode === 'never' || request.allowRecovery === false) throw error;
-        if (!isRecord(error) || error.code !== 'browser_unavailable') throw error;
-        await options.persistence.drain();
-        request.signal?.throwIfAborted();
-        return observer.recoverSigning<ChromeMainWorldSigningHost, T>({
-          signal: request.signal ?? undefined,
-          reserve: (signal) => options.reserveRecovery(signal),
-          readExisting: async (tabId, signal) => {
-            if (selectedHelper === tabId) throw error;
-            select(createHost({ chromeApi, tabId,
-              captureTimeoutMs: observationWindowMs }), tabId);
-            return work({ ...request, signal });
-          },
-          createHelper: async ({ helperPagePath, onCreated, trackCreation, signal }) => {
-            const tabs = new Proxy(options.chromeApi.tabs, {
-              get(target, property, receiver): unknown {
-                // The browser may acknowledge a creation after cancellation.
-                if (property === 'create') return (options: chrome.tabs.CreateProperties) =>
-                  trackCreation(() => target.create(options));
-                const value: unknown = Reflect.get(target, property, receiver);
-                return typeof value === 'function' ? value.bind(target) : value;
-              },
-            });
-            const tracked = new Proxy(options.chromeApi, {
-              get(target, property, receiver): unknown {
-                return property === 'tabs' ? tabs : Reflect.get(target, property, receiver);
-              },
-            });
-            return createHelperHost({ chromeApi: asConnectorApi(tracked), helperPagePath, onCreated,
-              signal, captureTimeoutMs: 12_000 });
-          },
-          readHelper: (host, signal) => {
-            select(host, host.tabId);
-            return work({ ...request, signal });
-          },
-        });
-      }
+        const result = await work(request);
+        selected = pin.id;
+        return result;
+      } finally { provider.captureMode = 'observe-only'; }
     });
 
   return Object.freeze({

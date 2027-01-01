@@ -11,7 +11,7 @@ import { assertStaticAccessibility } from './static-accessibility.mjs';
 import { assertInteractions } from './interaction-contracts.mjs';
 import { installSurfaceFixture } from '../../extension/qualification/surface-runtime-fixture.mjs';
 import { renderSurfaceState, SURFACE_STATES } from '../../extension/qualification/surface-fixtures.mjs';
-import { assertBackgroundTabLayout, backgroundTabLayoutCases, measureBackgroundTabLayout } from '../../extension/qualification/setup-background-tab-layout.mjs';
+import { assertPreviewLayout, previewLayoutCases, measurePreviewLayout } from '../../extension/qualification/preview-layout.mjs';
 import { staticFixtures } from './static-fixtures.mjs';
 import { onboardingStaticAssets } from './onboarding-static-fixtures.mjs';
 import { staticCases } from './static-fixture-matrix.mjs';
@@ -143,11 +143,11 @@ async function inspect(page, fixture, width, session) {
     return { ...metrics, fonts, task: task ?? await inspectTaskCopy(page, fixture) };
   } finally { await session.detach(); }
 }
-async function captureBackgroundTabLayout(browser, directory) {
-  const screenshots = join(directory, 'background-tab');
+async function capturePreviewLayout(browser, directory) {
+  const screenshots = join(directory, 'preview-layout');
   await mkdir(screenshots, { recursive: true });
   const results = [];
-  await runCaptureJobs(backgroundTabLayoutCases, async ([width, size, mode]) => {
+  await runCaptureJobs(previewLayoutCases, async ([width, size, mode]) => {
     const context = await browser.newContext({ viewport: { width, height: 960 }, colorScheme: mode, reducedMotion: 'reduce', locale: 'en-US' });
     const report = { width, size, mode, diagnosticScreenshots: {} };
     results.push(report);
@@ -155,39 +155,28 @@ async function captureBackgroundTabLayout(browser, directory) {
     try {
       const page = await context.newPage();
       page.on('requestfailed', request => unexpected.push(request.resourceType()));
-      await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, observer: { attachment: 'ready', helper: 'open' } });
+      await renderSurfaceState(page, { ...SURFACE_STATES.preview_complete, observer: { attachment: 'ready', closed: false } });
       await page.evaluate(size => { document.documentElement.style.fontSize = `${size}px`; }, size);
       await page.evaluate(() => document.fonts.ready);
       await page.locator('#journey-primary').focus();
       const snapshot = async state => {
-        report[state] = await measureBackgroundTabLayout(page);
+        report[state] = await measurePreviewLayout(page);
         const file = `${width}-${size}-${mode}-${state}.png`;
         await page.screenshot({ path: join(screenshots, file), fullPage: true, animations: 'disabled' });
-        report.diagnosticScreenshots[state] = `background-tab/${file}`;
+        report.diagnosticScreenshots[state] = `preview-layout/${file}`;
       };
-      const reopen = page.locator('#reopen-background-tab');
       const privacy = page.locator('.onboarding-footer #privacy-link');
-      const calls = () => page.evaluate(() => window.__surfaceFixture.calls.filter(call => call.type === 'ofca.ui.reopen-background-tab').length);
-      await snapshot('open');
+      await snapshot('ready');
       await page.keyboard.press('Tab');
-      report.openFooterReached = await privacy.evaluate(node => node === document.activeElement && node.matches(':focus-visible'));
+      assert(await privacy.evaluate(node => node === document.activeElement && node.matches(':focus-visible')), 'Footer focus');
       await page.keyboard.press('Shift+Tab');
-      await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', helper: 'closed' } }));
-      await reopen.waitFor({ state: 'visible' });
-      await snapshot('closed');
+      await page.evaluate(() => window.__surfaceFixture.change({ observer: { attachment: 'checking', closed: false } }));
+      await page.getByText('Not counting', { exact: true }).waitFor();
+      await snapshot('waiting');
       await page.keyboard.press('Tab');
-      report.reopenReached = await reopen.evaluate(node => node === document.activeElement && node.matches(':focus-visible'));
-      await page.keyboard.press('Tab');
-      report.closedFooterReached = await privacy.evaluate(node => node === document.activeElement && node.matches(':focus-visible'));
-      report.callsBefore = await calls();
-      await reopen.click();
-      await page.waitForFunction(() => window.__surfaceFixture.calls.some(call => call.type === 'ofca.ui.reopen-background-tab'));
-      report.callsAfter = await calls();
+      assert(await privacy.evaluate(node => node === document.activeElement && node.matches(':focus-visible')), 'Footer focus while waiting');
       assert.deepEqual(unexpected, []);
-      assert(report.reopenReached && report.openFooterReached && report.closedFooterReached, 'Reopen and the Legal footer must be keyboard reachable');
-      assert.equal(report.callsBefore, 0, 'Status push cannot reopen the tab');
-      assert.equal(report.callsAfter, 1, 'Reopen sends one message');
-      assertBackgroundTabLayout(report.open, report.closed, width, size);
+      assertPreviewLayout(report.ready, report.waiting, width, size);
     } catch (error) {
       report.failure = error.message;
     } finally {
@@ -299,10 +288,13 @@ export async function captureStaticSurfaces(browser, outDir, recorder = null) {
         }
   });
   entries.sort((a, b) => a.file.localeCompare(b.file));
-  const backgroundTabLayout = !process.env.STATIC_SURFACE_ONLY || 'setup-preview_complete'.includes(process.env.STATIC_SURFACE_ONLY)
-    ? await captureBackgroundTabLayout(browser, directory) : [];
+  const previewLayout = !process.env.STATIC_SURFACE_ONLY || 'setup-preview_complete'.includes(process.env.STATIC_SURFACE_ONLY)
+    ? await capturePreviewLayout(browser, directory) : [];
+  for (const { width, size, mode, failure } of previewLayout) {
+    if (failure) failures.push('Preview ' + width + '/' + size + '/' + mode + ': ' + failure);
+  }
   const report = { limits: { layout: LAYOUT_SHIFT, canvas: CANVAS_DELTA, keyElements: KEY_ELEMENTS }, revision: process.env.VISUAL_CAPTURE_REVISION ?? null,
-    entries, checks, failures, backgroundTabLayout };
+    entries, checks, failures, previewLayout };
   await writeFile(join(directory, 'acceptance.json'), JSON.stringify(report, null, 2) + '\n');
   return report;
 }

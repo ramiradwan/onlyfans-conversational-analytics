@@ -36,7 +36,7 @@ interface Provider {
   pause?(): void;
   resume?(): void;
   status?(): Promise<BrowserSigningStatus>;
-  prepare?(options: { signal: AbortSignal; allowRecovery: boolean; recheckPending: boolean }): Promise<void>;
+  prepare?(options: { pendingRevision?: string; signal: AbortSignal; allowRecovery: boolean; recheckPending: boolean }): Promise<void>;
   read(request: AcquisitionRead): Promise<ReadResult | HistoryReadResult>;
 }
 
@@ -44,7 +44,7 @@ export interface ProviderOptions {
   creatorAccountId: string;
   chromeApi: typeof chrome;
   persistence: ReturnType<typeof createAccountSigningPersistence>;
-  reserveRecovery(requestSignal?: AbortSignal): Promise<void>;
+  reserveRecovery(browserSession: string, requestSignal?: AbortSignal): Promise<void>;
   captureMode: 'observe-only';
   expectedIdentity: string;
   signal: AbortSignal;
@@ -235,7 +235,7 @@ export function createLazyAccountSigner({
           creatorAccountId,
           chromeApi: guardMainWorldDispatch(proofGuardedChrome, { signal: ownerSignal }),
           persistence,
-          reserveRecovery: (requestSignal) => reserveSignerRecovery({
+          reserveRecovery: (browserSession, requestSignal) => reserveSignerRecovery({ browserSession,
             storage, creatorAccountId, signal: requestSignal
               ? AbortSignal.any([ownerSignal, requestSignal]) : ownerSignal,
           }),
@@ -263,7 +263,7 @@ export function createLazyAccountSigner({
       if (admission.signal.aborted) return;
       const current = admission;
       // The provider cancels its own work. The outer scope also covers
-      // preparation, refresh, helper recovery and work waiting in our queues.
+      // preparation, refresh, tab recovery and work waiting in our queues.
       current.abort(Object.assign(new Error('History paused'), { code: 'operator_paused' }));
       if (admission === current) owner?.provider.pause?.();
     },
@@ -318,7 +318,6 @@ export function createLazyAccountSigner({
           if (parameterWait.reason === 'parameters_pending' && owner?.pendingRevision === parameterWait.needed_revision
             && owner?.identity === identity()) pendingProvider = owner;
           if (!await parameterOwner.prepareWait(context, parameterWait, { providerPending: pendingProvider !== null })) return false;
-          if (pendingProvider) allowRecovery = false;
         } catch (error) {
           // Only a formerly proved activation may inspect browser-owned document
           // identity for replacement. A freshly observed missing revision stays
@@ -341,6 +340,7 @@ export function createLazyAccountSigner({
         };
         try {
           await current.provider.prepare?.({ signal: operationSignal, allowRecovery,
+            ...(current.pendingRevision && { pendingRevision: current.pendingRevision }),
             recheckPending: current.pendingRevision !== null });
           operationSignal.throwIfAborted();
           current.pendingRevision = null;

@@ -138,7 +138,7 @@ async function installed(operation, value = {}) {
         history_error: runtime.history?.historyErrorCode?.() ?? null,
         policy_enabled: runtime.configuration?.activeDocument?.history_acquisition?.enabled ?? false,
         identity: outbox?.identityState(), recovery_attempts: recovery?.attempts ?? [],
-        helper: consentController.observer.snapshot().helper,
+        closed: consentController.observer.snapshot().closed,
         diagnostic: await globalThis.__OFCA_AGENT_DIAGNOSTIC_SNAPSHOT__() };
   }).toString()})()`);
     return projection;
@@ -213,7 +213,6 @@ async function launchBrowser() {
   context.on('page', page => {
     page.on('framenavigated', frame => {
       if (frame !== page.mainFrame()) return;
-      if (frame.url().includes('/signing-helper.html')) helperPageEvents.push('packaged-signing-helper');
       if (frame.url().startsWith('https://onlyfans.com/') && !fixturePlatformPages.has(page)) helperPageEvents.push('owned-platform-helper');
     });
   });
@@ -310,6 +309,11 @@ try {
   assert.equal(await setup.evaluate(() => chrome.permissions.contains({ permissions: ['webRequest'], origins: ['https://onlyfans.com/*'] })), true);
   scope.initial_permission_browser_restart = 1;
   const platformPage = await context.newPage(); fixturePlatformPages.add(platformPage); await platformPage.goto('https://onlyfans.com/');
+  await worker.evaluate(async url => {
+    const tabs = await chrome.tabs.query({ url, pinned: false, active: true });
+    if (tabs.length !== 1) throw new Error('Expected the active platform fixture');
+    await chrome.tabs.update(tabs[0].id, { pinned: true });
+  }, platformPage.url());
   stage = 'ordinary_legal_actions'; await installed('legal');
   await delay(1500);
   stage = 'normal_pairing'; await control('open'); await installed('begin_pair');
@@ -355,7 +359,7 @@ try {
   assert.equal(platform.counters.candidate, initialCandidate);
   assert.equal(publicationRequests.length, initialPublications);
   assert.deepEqual(backendB.recovery_attempts, initialRecovery);
-  assert.equal(backendB.helper, 'none');
+  assert.equal(backendB.closed, false);
   assert.equal(helperPageEvents.length, initialHelpers);
   scope.same_document_backend_B = true;
   platform.setMarker(null);
@@ -367,7 +371,7 @@ try {
   assert.equal(platform.counters.candidate, initialCandidate);
   assert.equal(publicationRequests.length, initialPublications);
   assert.deepEqual(unchanged.recovery_attempts, initialRecovery);
-  assert.equal(unchanged.helper, 'none');
+  assert.equal(unchanged.closed, false);
   assert.equal(helperPageEvents.length, initialHelpers);
   scope.same_document_missing_backend_marker = true;
   scope.backend_marker_preserves_generation_checkpoint_and_recovery_budget = true;
@@ -378,7 +382,7 @@ try {
   const missing = await waitFor(stage, state => state.jobs.some(job => job.parameter_wait?.needed_revision === 'frontend-B'), 90_000, true);
   assert.equal(platform.counters.revisions['frontend-B'] ?? 0, 0);
   assert.deepEqual(missing.recovery_attempts, initialRecovery);
-  assert.equal(missing.helper, 'none');
+  assert.equal(missing.closed, false);
   assert.equal(helperPageEvents.length, initialHelpers);
   const durableWait = waitTuple(missing), allowance = budgetTuple(missing.allowance);
   scope.new_document_B_wait = true;
@@ -415,7 +419,7 @@ try {
   const inventoryWait = durableWait.find(job => job.cursor !== undefined && job.cursor !== null);
   if (inventoryWait) assert.equal(platform.counters.cursors[cursorCountBeforeArrival], Number(inventoryWait.cursor));
   assert.deepEqual(resumed.recovery_attempts, initialRecovery);
-  assert.equal(resumed.helper, 'none');
+  assert.equal(resumed.closed, false);
   assert.equal(helperPageEvents.length, initialHelpers);
   assert.ok(platform.counters.cursors.some(cursor => cursor > 0));
   scope.real_publication_B_resume = true;
@@ -496,7 +500,7 @@ try {
   assert.deepEqual(waitTuple(withdrawalRetry), withdrawnTuple);
   assert.deepEqual(budgetTuple(withdrawalRetry.allowance), withdrawnAllowance);
   assert.deepEqual(withdrawalRetry.recovery_attempts, withdrawalFence.recovery_attempts);
-  assert.equal(withdrawalRetry.helper, 'none');
+  assert.equal(withdrawalRetry.closed, false);
   scope.withdrawal_refusal = true;
   }
   assert.deepEqual(browserDistributionRequests, []);

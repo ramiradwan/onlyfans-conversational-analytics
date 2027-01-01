@@ -692,22 +692,6 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 .onboarding-workspace #desktop-entry[data-launch-state="opening"] :is(#open-desktop, [data-action="open_desktop"]):disabled { color: var(--dipsy-color-text); }
 .onboarding-workspace .desktop-launch-status:not(.hidden) { display: flex; gap: 10px; align-items: start; margin: 16px 0 0; }
 .onboarding-workspace .desktop-launch-status .onboarding-icon { margin-block-start: max(0px, calc((1lh - 20px) / 2)); }
-.onboarding-workspace .background-tab-row:has(> :not(.hidden)) { margin-block-start: 16px; }
-.onboarding-workspace .background-tab-row > :not(.hidden) {
-  min-block-size: var(--dipsy-static-control-height); margin: 0; font-size: .875rem; line-height: 1.5;
-}
-.onboarding-workspace #background-tab-note:not(.hidden) {
-  display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; align-items: start;
-  gap: 10px; color: var(--dipsy-color-text-secondary);
-}
-.onboarding-workspace #background-tab-note .onboarding-icon { margin-block-start: max(0px, calc((1lh - 20px) / 2)); }
-.onboarding-workspace #reopen-background-tab { padding: 8px 12px; }
-@media (min-width: 800px) {
-  .onboarding-workspace .background-tab-row { display: grid; }
-  .onboarding-workspace #reopen-background-tab {
-    padding-block: clamp(0px, calc((var(--dipsy-static-control-height) - 1lh) / 2 - var(--dipsy-border-thin)), 8px);
-  }
-}
 /* The two starting choices share an action baseline on wide screens. */
 #start-choice { padding: 0; box-shadow: none; background: transparent; }
 #start-title { font-size: var(--dipsy-static-task-heading-size); margin-block-end: 8px; }
@@ -732,7 +716,6 @@ body[data-surface="setup"] .reserved-status #feedback:empty { display: block; vi
 #journey-card[data-composition="value"] #journey-body { margin: 12px 0 0; }
 #journey-card[data-composition="value"] #pause { grid-row: 2; }
 #journey-card[data-composition="value"] .journey-actions { grid-row: 3; }
-#journey-card:has(#preview-summary:not(.hidden)) .background-tab-row { order: 2; }
 #journey-card:has(#preview-summary:not(.hidden)) #journey-body {
   order: 1; font-size: var(--dipsy-static-label-size); color: var(--dipsy-color-text-secondary);
 }

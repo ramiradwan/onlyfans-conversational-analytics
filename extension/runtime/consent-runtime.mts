@@ -9,6 +9,7 @@ export interface BindingAdapter {
   bindingRetryAfterMs?(failed: boolean): Promise<number | null>;
   onAccountChange?(listener: () => void): void;
   retryOnFocus?(): Promise<boolean>;
+  readingConfirmed?(): Promise<boolean>;
   ensureControl?(focused?: boolean): Promise<void>;
   invalidate?: () => void;
   loadBrainBinding(options: { signal: AbortSignal }): Promise<unknown>;

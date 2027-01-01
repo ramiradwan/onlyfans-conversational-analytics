@@ -117,6 +117,8 @@ test('expected refresh failure retries after short advice and accepts a withdraw
   clock++;
   await assert.rejects(owner.refresh(context, RULE.source_revision), { code: 'parameters_pending' });
   assert.equal(source.inspect(RULE.source_revision), 'not_published');
+  await assert.rejects(owner.refresh(context, RULE.source_revision), { code: 'parameters_pending' });
+  assert.equal(requests, 3, 'a withdrawal still fences recovery inside its retry window');
   await owner.close();
 });
 
@@ -150,7 +152,7 @@ test('pause stops active and queued preparation before proof or dependency recov
     chromeApi: f.chromeApi, signal: controller.signal, expectedIdentity: () => '9001', parameterOwner: owner,
     parameterContext: { signal: controller.signal, assertCurrent() {} },
     factory: options => createObserverSigningProvider({ ...options, now: () => TIMESTAMP },
-      { observer: { helper: null }, observationWindowMs: 50 }) });
+      { observer: {}, observationWindowMs: 50 }) });
   try {
     const waits = [1, 2].map(() => assert.rejects(prepareSigningDependency({ signer, job: { job_id: 'paused' },
       save: () => assert.fail('interrupted preparation must not schedule a dependency retry') }), { code: 'operator_paused' }));
@@ -204,7 +206,7 @@ test('a provider with a pending dependency can recover after a document change a
     chromeApi: f.chromeApi, signal: controller.signal, expectedIdentity: () => '9001', parameterOwner: owner,
     parameterContext: { signal: controller.signal, assertCurrent() {} },
     factory: options => createObserverSigningProvider({ ...options, now: () => TIMESTAMP },
-      { observer: { helper: null }, observationWindowMs: 50 }) });
+      { observer: {}, observationWindowMs: 50 }) });
   let job = { job_id: 'pending', cursor: 'unchanged' };
   const prepare = () => prepareSigningDependency({ signer, job, signal: controller.signal,
     clock: () => now, save: async next => { job = next; } });
@@ -326,7 +328,7 @@ test('same-document backend drift and missing marker preserve policy3; new docum
   const context = { assertCurrent() {} };
   const provider = await createObserverSigningProvider({ parameterSource: source, chromeApi: f.chromeApi,
     persistence: { ...f.persistence, drain: async () => {} }, captureMode: 'observe-only', expectedIdentity: '9001', now: () => TIMESTAMP },
-    { observer: { helper: null }, observationWindowMs: 50 });
+    { observer: {}, observationWindowMs: 50 });
   const prepare = () => owner.operation(context, () => provider.prepare({}));
   const read = () => owner.operation(context, () => provider.read({ operation: 'identity', refreshMode: 'allow' }));
   await prepare();
@@ -449,7 +451,7 @@ for (const [variant, Outbox, storageFactory] of [
       signal: controller.signal, expectedIdentity: () => '9001', parameterOwner: owner,
       parameterContext: { signal: controller.signal, creatorAccountId: TRAVERSAL_ACCOUNT, assertCurrent() {} },
       factory: options => createObserverSigningProvider({ ...options, now: () => TIMESTAMP },
-        { observer: { helper: null }, observationWindowMs: 50 }),
+        { observer: {}, observationWindowMs: 50 }),
     });
     const coordinator = new HistoryAcquisitionCoordinator({ outbox, signer, configuration: () => traversalConfiguration(),
       session: () => ({ creator_account_id: TRAVERSAL_ACCOUNT, applied_config_revision: 'synthetic-config-v1' }),
@@ -517,10 +519,10 @@ for (const [variant, Outbox, storageFactory] of [
   current.coordinator.stop(); current.controller.abort(); await owner.close();
 });
 
-test('withdrawal advisory cannot open a helper without an existing browser document', async () => {
+test('withdrawal advisory cannot reload a pin without an existing browser document', async () => {
   let recoveries = 0;
-  const provider = await createObserverSigningProvider({ persistence: { drain: async () => {} } }, {
-    observer: { helper: null, recoverSigning: async () => { recoveries++; } },
+  const provider = await createObserverSigningProvider({ chromeApi: { tabs: { query: async () => [] } }, persistence: { drain: async () => {} } }, {
+    observer: { reloadQuietly: async () => { recoveries++; } },
     createProvider: async () => ({ store: { active: async () => ({ proof_policy_version: 3 }) },
       host: { openOperation: async () => { throw Object.assign(new Error('No current document'), { code: 'browser_unavailable' }); } } }),
   });
@@ -537,7 +539,7 @@ test('changed bytes under the same revision need fresh reproduction and proof', 
       keyset: publication.keyset, catalog: publication.catalog, object: publication.object }) });
   const provider = await createObserverSigningProvider({ parameterSource: source, chromeApi: f.chromeApi,
     persistence: { ...f.persistence, drain: async () => {} }, captureMode: 'observe-only', expectedIdentity: '9001', now: () => TIMESTAMP },
-    { observer: { helper: null }, observationWindowMs: 50 });
+    { observer: {}, observationWindowMs: 50 });
   await provider.prepare({});
   const before = f.snapshot().active.id, captures = f.calls.captures.length;
   f.rule = { ...RULE, static_param: 'replacement-bytes-same-revision' };
@@ -548,4 +550,40 @@ test('changed bytes under the same revision need fresh reproduction and proof', 
   assert.equal(f.calls.captures.length, captures + 1);
   assert.equal(f.snapshot().active.proof_policy_version, 3);
   await source.close();
+});
+
+test('a live pending provider can use one quiet pin after exact publication', async () => {
+  const h = chromeStorage(), f = createSignerReleaseFixture();
+  f.tab.pinned = true;
+  let now = TIMESTAMP, available = false;
+  const published = await publications(RULE, { now: now / 1000 });
+  const owner = createWorkerParameterOwner({ chromeApi: h.chromeApi, trust: syntheticTrust, now: () => now,
+    resolver: async () => ({ schema: 'signing-parameter-resolution/v1', keyset: published.keyset, catalog: published.catalog,
+      ...(available ? { status: 'available', object: published.object } : { status: 'pending', retry_after_ms: 1000 }) }) });
+  const controller = new AbortController();
+  const signer = createLazyAccountSigner({ storage: new InMemoryIngestionStorage(), creatorAccountId: TRAVERSAL_ACCOUNT,
+    chromeApi: f.chromeApi, signal: controller.signal, expectedIdentity: () => '9001', parameterOwner: owner,
+    parameterContext: { signal: controller.signal, assertCurrent() {} },
+    factory: options => createObserverSigningProvider({ ...options, now: () => TIMESTAMP },
+      { observer: { reloadQuietly: id => f.chromeApi.tabs.reload(id) }, observationWindowMs: 40 }) });
+  let job = { job_id: 'waiting' };
+  const prepare = () => prepareSigningDependency({ signer, job, signal: controller.signal,
+    clock: () => now, save: async next => { job = next; } });
+  try {
+    const first = prepare();
+    await f.captureReady.promise;
+    await f.observeIdentity();
+    assert.equal(await first, false);
+    assert.equal(f.calls.reloads, 0);
+    now += 1000;
+    f.navigate();
+    assert.equal(await prepare(), false);
+    assert.equal(f.calls.reloads, 0);
+    available = true;
+    now += 1000;
+    assert.equal(await prepare(), true);
+    assert.equal(f.calls.reloads, 1);
+    assert.equal(f.calls.reads.length, 2);
+    assert.equal(job.parameter_wait, null);
+  } finally { controller.abort(); await owner.close(); }
 });

@@ -86,3 +86,12 @@ test('foreign refresh state fails closed without overwriting evidence', async ()
   assert.equal(h.count(), 0);
   assert.deepEqual(await h.storage.runTransaction('readonly', ['credentials'], (tx) => tx.get('credentials', SIGNER_REFRESH_BUDGET_KEY)), invalid);
 });
+
+test('only a new browser session admits the first load before the prior cooldown ends', async () => {
+  const storage = new InMemoryIngestionStorage();
+  const reserve = browserSession => reserveSignerRecovery({ storage, creatorAccountId: 'test-account', browserSession });
+  await reserve('first');
+  await assert.rejects(reserve('first'), { code: 'history_refresh_backoff' });
+  await reserve('second');
+  await assert.rejects(reserve('second'), { code: 'history_refresh_backoff' });
+});

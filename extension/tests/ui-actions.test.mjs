@@ -4,7 +4,7 @@ import test from 'node:test';
 import { allowHistory } from '../ui/actions.mts';
 import { openCreatorAccount } from '../runtime/creator-navigation.mts';
 
-test('openCreatorAccount focuses an existing OnlyFans tab', async () => {
+test('openCreatorAccount focuses an existing OnlyFans tab and window', async () => {
   const calls = [];
   globalThis.chrome = {
     tabs: {
@@ -19,10 +19,7 @@ test('openCreatorAccount focuses an existing OnlyFans tab', async () => {
 
   await openCreatorAccount();
 
-  assert.deepEqual(calls, [
-    ['tab', 9, { active: true }],
-    ['window', 4, { focused: true }],
-  ]);
+  assert.deepEqual(calls, [['tab', 9, {active:true}], ['window', 4, {focused:true}]]);
 });
 test('openCreatorAccount opens OnlyFans when no tab exists', async () => {
   const calls = [];
@@ -36,7 +33,7 @@ test('openCreatorAccount opens OnlyFans when no tab exists', async () => {
 
   await openCreatorAccount();
 
-  assert.deepEqual(calls, [{ url: 'https://onlyfans.com/' }]);
+  assert.deepEqual(calls, [{ url: 'https://onlyfans.com/', pinned: true, active: false }]);
 });
 
 test('concurrent creator actions share one tab creation', async () => {

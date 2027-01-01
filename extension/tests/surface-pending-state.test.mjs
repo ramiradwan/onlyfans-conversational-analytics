@@ -112,7 +112,7 @@ test('Preview shows saved counts separately from the current tab and never treat
     await tick();
   };
   const empty = { message_observations: 0, chat_observations: 0, days: [] };
-  const attached = { attachment: 'ready', helper: 'open' };
+  const attached = { attachment: 'ready', closed: false };
   await refresh(attached, empty);
   assert.equal(h.node('preview-summary').hidden, true);
   assert.equal(h.node('preview-chart').hidden, true);
@@ -120,24 +120,21 @@ test('Preview shows saved counts separately from the current tab and never treat
   assert.equal(h.node('open-creator').hidden, false);
   assert.equal(h.node('journey-title').textContent, 'Preview');
   assert.equal(h.node('journey-badge').textContent, '');
-  await refresh({ attachment: 'checking', helper: 'none' }, { ...empty, limited: true });
+  await refresh({ attachment: 'checking', closed: false }, { ...empty, limited: true });
   assert.equal(h.node('journey-badge').textContent, 'Not counting');
   assert.equal(h.node('preview-limit').hidden, false);
   assert.equal(h.node('preview-summary').hidden, true);
-  assert.equal(h.node('reopen-background-tab').hidden, true);
   const saved = { message_observations: 10, chat_observations: 3, inbound_observations: 8,
     outbound_observations: 1, unknown_direction_observations: 1 };
-  await refresh({ attachment: 'checking', helper: 'closed' }, saved);
-  assert.equal(h.node('journey-badge').textContent, 'OnlyFans tab closed');
-  assert.equal(h.node('reopen-background-tab').hidden, false);
+  await refresh({ attachment: 'checking', closed: true }, saved);
+  assert.equal(h.node('journey-badge').textContent, 'Not counting');
   assert.equal(h.node('open-creator').hidden, true);
   assert.equal(h.node('preview-summary').hidden, false);
   assert.equal(h.node('messages-count').textContent, '10');
   assert.equal(h.node('unknown-direction').textContent, 'Unknown sender for 1 message.');
   assert.equal(h.node('preview-chart').hidden, true);
-  await refresh({ attachment: 'ready', helper: 'closed' }, saved);
+  await refresh({ attachment: 'ready', closed: true }, saved);
   assert.equal(h.node('journey-badge').textContent, 'Preview');
-  assert.equal(h.node('reopen-background-tab').hidden, true);
   h.model.status.consent = { mode: 'paused', resume_mode: 'preview' };
   await refresh(attached, saved);
   assert.equal(h.node('journey-badge').textContent, 'Paused');

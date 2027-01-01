@@ -3,23 +3,31 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { CAPTURE_CONTROLLER_VERSION, PAGE_CONTROL_VERSION } from '../capture/envelopes.mts';
-import { DocumentObserverCoordinator, OBSERVER_HELPER_KEY } from '../runtime/document-observer.mts';
+import { DocumentObserverCoordinator } from '../runtime/document-observer.mts';
+const TAB_CLOSED_KEY = 'onlyfans_tab_closed';
 const event = () => { const listeners = []; return { addListener(fn) { listeners.push(fn); }, emit(...args) { for (const fn of listeners) fn(...args); } }; };
 function fixture({ silent = false, tabs = [{ id: 7, url: 'https://onlyfans.com/my/chats', frozen: false }] } = {}) {
   const stored = {}, session = {}, calls = [], documents = new Map(); let scans = 0;
   const browserTabs = new Map(tabs.map((value) => [value.id, { ...value }]));
-  const api = { runtime: { id: 'fixture' }, storage: { local: {
+  const api = { runtime: { id: 'fixture', onStartup: event(), onInstalled: event() }, permissions: { contains: async () => true }, windows: { onRemoved:event(), getAll:async () => [{ id:1 }], getLastFocused: async () => ({ id: 2, type: 'normal' }) }, storage: { local: {
     async get(keys) { return Object.fromEntries(keys.map((key) => [key, structuredClone(stored[key])])); },
     async set(values) { Object.assign(stored, structuredClone(values)); },
-  }, session: { async get(keys) { return Object.fromEntries(keys.map((key) => [key, session[key]])); },
-    async set(values) { Object.assign(session, values); } } }, tabs: { onUpdated: event(), onRemoved: event(), onReplaced: event(), onActivated: event(),
+  }, session: { async get(keys) { return Object.fromEntries(keys.map((key) => [key, structuredClone(session[key])])); },
+    async set(values) { Object.assign(session, structuredClone(values)); } } }, tabs: { onCreated: event(), async remove(id) { calls.push(['remove', id]); closeTab({api,browserTabs}, id); },
+    async get(id) { if (!browserTabs.has(id)) throw new Error('No tab'); return { ...browserTabs.get(id) }; }, onUpdated: event(), onRemoved: event(), onReplaced: event(), onActivated: event(),
     async query() { scans++; return [...browserTabs.values()].map((value) => ({ ...value })); },
     async sendMessage(id, value) { calls.push(['message', id, value.action]);
       if (value.action !== 'status') return { ok: true };
       return silent ? null : { mode: documents.get(id)?.mode ?? 'full', active: true, forwarding: true, ws2_socket_open: true }; },
-    async create(options) { calls.push(['create', options]); const tab = { id: 12, ...options }; browserTabs.set(12, tab); return { ...tab }; },
-    async update(id, values) { calls.push(['update', id, values]); Object.assign(browserTabs.get(id), values); },
-    async reload() { assert.fail('product reload'); },
+    async create(options) {
+      calls.push(['create', options]);
+      const tab = { id: 12, ...options };
+      add({ api, browserTabs }, tab);
+      change({ api, browserTabs }, tab.id, { status: 'complete' });
+      return tab;
+    },
+    async update(id, values) { calls.push(['update', id, values]); Object.assign(browserTabs.get(id), values); api.tabs.onUpdated.emit(id, values, browserTabs.get(id)); },
+    async reload(id) { calls.push(['reload', id]); },
   }, scripting: { async executeScript(request) {
     calls.push(['inject', request.target.tabId, request.world]);
     if (request.world === 'MAIN') documents.set(request.target.tabId, { mode: request.files[0].match(/mode-(\w+)/u)[1] });
@@ -109,16 +117,6 @@ test('a silent restored document becomes ready without opening or reloading anot
   await f.observer.drain();
   assert.equal(f.calls.filter(([kind]) => kind === 'inject').length, 4, 'completion still reattaches the existing document');
   assert.equal(f.calls.some(([kind]) => ['create', 'update'].includes(kind)), false);
-});
-test('helper closure survives worker restart and only an explicit request reopens it', async () => {
-  const f = fixture({ silent: true, tabs: [] }); await f.observer.configure('preview');
-  f.browserTabs.delete(12); f.api.tabs.onRemoved.emit(12); await Promise.resolve();
-  assert.equal(f.stored[OBSERVER_HELPER_KEY].closed, true);
-  const next = new DocumentObserverCoordinator({ chromeApi: f.api }); await next.configure('preview');
-  assert.equal(next.snapshot().helper, 'closed');
-  assert.equal(f.calls.filter(([type]) => type === 'create').length, 1);
-  await next.reopen();
-  assert.equal(f.calls.filter(([type]) => type === 'create').length, 2);
 });
 test('stale document and foreign state pushes cannot claim observer readiness', async () => {
   const f = fixture(); await f.observer.configure('full');
@@ -229,12 +227,6 @@ test('an invalidated attachment cannot make its newer generation ready', async (
   assert.equal(f.calls.some(([type]) => type === 'create'), false);
 });
 
-test('explicit helper reopen fails when there is no closed active helper', async () => {
-  const f = fixture(); await assert.rejects(f.observer.reopen(), /helper_not_ready/);
-  await f.observer.configure('preview'); await assert.rejects(f.observer.reopen(), /helper_not_ready/);
-  assert.equal(f.calls.some(([type]) => type === 'create'), false);
-});
-
 test('socket-close pushes never create another tab or navigate the existing document', async () => {
   const f = fixture(); await f.observer.configure('preview');
   const message = { type: OBSERVER_STATE_TYPE, status: { mode: 'preview', active: true, forwarding: true, ws2_socket_open: false } };
@@ -245,176 +237,295 @@ test('socket-close pushes never create another tab or navigate the existing docu
   assert.equal(f.browserTabs.get(7).url, 'https://onlyfans.com/my/chats');
 });
 
-test('window shutdown suspends helper creation but permits recovery on browser restart', async () => {
-  const f = fixture({ silent: true, tabs: [] }); await f.observer.configure('preview');
-  f.browserTabs.delete(12); f.api.tabs.onRemoved.emit(12, { isWindowClosing: true });
-  assert.equal(f.observer.snapshot().helper, 'none');
-  await f.observer.openHelper(f.observer.generation);
-  assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 1);
-  for (const key of Object.keys(f.session)) delete f.session[key];
-  const restarted = new DocumentObserverCoordinator({ chromeApi: f.api });
-  await restarted.configure('preview');
-  assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 2);
-  assert.equal(f.stored[OBSERVER_HELPER_KEY].closed, false);
-});
-test('old helper storage is ignored without importing its ownership or closure', async () => {
-  for (const closed of [false, true]) {
-    const f = fixture({ silent: true, tabs: [] });
-    f.stored.onboarding_observer_helper_v1 = { version: 1, tab_id: closed ? null : 90,
-      initial_url: 'https://onlyfans.com/', closed, touched: false };
-    await f.observer.configure('preview');
-    assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 1);
-    assert.equal(f.stored[OBSERVER_HELPER_KEY].version, 2);
-    assert.equal(f.observer.snapshot().helper, 'open');
-    assert.equal(f.stored.onboarding_observer_helper_v1.closed, closed);
-  }
-});
-test('a restored usable user tab is attached, never reclaimed as a helper by URL or reused ID', async () => {
-  const f = fixture({ tabs: [{ id: 12, url: 'https://onlyfans.com/' }] });
-  f.stored[OBSERVER_HELPER_KEY] = { version: 2, tab_id: 12, owner_session: 'previous-browser',
-    initial_url: 'https://onlyfans.com/', closed: false, touched: false, closure: 'none' };
-  await f.observer.configure('preview');
-  assert.equal(f.observer.snapshot().attached, true);
-  assert.equal(f.observer.snapshot().helper, 'none');
-  f.api.tabs.onRemoved.emit(12, { isWindowClosing: false });
-  assert.equal(f.stored[OBSERVER_HELPER_KEY].closed, false);
-  assert.equal(f.calls.some(([kind]) => ['create', 'update'].includes(kind)), false);
-});
-test('worker restart in the same browser keeps ownership and creates no duplicate helper', async () => {
-  const f = fixture({ silent: true, tabs: [] }); await f.observer.configure('preview');
-  await new DocumentObserverCoordinator({ chromeApi: f.api }).configure('preview');
-  assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 1);
-});
 test('replacement is discovered without stop intent, new navigation or stale readiness', async () => {
   const f = fixture({ silent: true, tabs: [] }); await f.observer.configure('preview');
   f.browserTabs.delete(12); f.browserTabs.set(33, { id: 33, url: 'https://onlyfans.com/' });
   f.api.tabs.onReplaced.emit(33, 12); await f.observer.drain();
-  assert.equal(f.stored[OBSERVER_HELPER_KEY].closed, false);
-  assert.equal(f.observer.snapshot().helper, 'none');
+  assert.equal(f.observer.snapshot().closed, false);
   assert.ok(f.calls.some(([kind, id]) => kind === 'inject' && id === 33));
   const status = { mode: 'preview', active: true, forwarding: true, ws2_socket_open: false };
   const sender = { id: 'fixture', tab: { id: 33 }, frameId: 0, url: 'https://onlyfans.com/', documentLifecycle: 'active' };
   assert.equal(f.observer.observe({ type: OBSERVER_STATE_TYPE, status }, { ...sender, documentId: 'document-12' }), false);
   assert.equal(f.observer.snapshot().attached, false);
   assert.equal(f.observer.observe({ type: OBSERVER_STATE_TYPE, status }, { ...sender, documentId: 'document-33' }), true);
-  assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 1);
+  assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 0);
   assert.equal(f.calls.some(([kind, id]) => kind === 'update' && id === 33), false);
 });
 
-test('observer lifecycle leaves automatic discard at the Chrome default', async () => {
-  const f = fixture({ tabs: [] });
-  await f.observer.configure('preview');
-  f.api.tabs.onActivated.emit({ tabId: 12, windowId: 1 });
-  await f.observer.helperWriteTail;
-  assert.equal(f.stored[OBSERVER_HELPER_KEY].touched, true);
-  f.browserTabs.set(7, { id: 7, url: 'https://onlyfans.com/my/chats', active: true });
-  f.browserTabs.set(8, { id: 8, url: 'https://onlyfans.com/', discarded: true });
-  const restored = new DocumentObserverCoordinator({ chromeApi: f.api });
-  await restored.configure('preview');
-  await restored.configure(null);
-  f.stored[OBSERVER_HELPER_KEY].owner_session = 'prior-session';
-  await new DocumentObserverCoordinator({ chromeApi: f.api }).configure('preview');
-  const writes = f.calls.flatMap(([kind, id, update]) => kind === 'create' ? [id] : kind === 'update' ? [update] : []);
-  assert(writes.length > 0);
-  assert(writes.every(write => !Object.hasOwn(write, 'autoDiscardable')));
-  assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 1);
-  assert.equal(f.calls.filter(([kind]) => kind === 'update').length, 1);
+const pin = { id: 7, active: false, pinned: true, url: 'https://onlyfans.com/', frozen: false, status: 'complete', windowId: 2 };
+const ordinary = { ...pin, id: 8, pinned: false };
+const effects = f => f.calls.filter(([kind]) => ['create', 'reload', 'remove', 'update'].includes(kind));
+const tick = (worker, ready = true) => worker.reconcileTabs(async () => ready);
+function closeTab(f, id = 7, window = false) {
+  if (f.browserTabs.get(id)?.pinned) change(f, id, { pinned: false });
+  f.browserTabs.delete(id);
+  f.api.tabs.onRemoved.emit(id, { isWindowClosing: window });
+}
+function add(f, tab) {
+  f.browserTabs.set(tab.id, { ...tab });
+  f.api.tabs.onCreated.emit(tab);
+}
+function change(f, id, fields) {
+  f.api.tabs.onUpdated.emit(id, fields, Object.assign(f.browserTabs.get(id), fields));
+}
+function worker(f, restart = false) {
+  for (const name of ['onCreated','onUpdated','onActivated','onRemoved','onReplaced']) f.api.tabs[name] = event();
+  f.api.windows.onRemoved = event();
+  if (restart) for (const key of Object.keys(f.session)) delete f.session[key];
+  const next = new DocumentObserverCoordinator({ chromeApi: f.api });
+  next.start();
+  return next;
+}
+function start(tabs = []) {
+  const f = fixture({ tabs });
+  f.stored.ofca_consent_v1 = { mode: 'full' };
+  f.stored[TAB_CLOSED_KEY] = false;
+  return f;
+}
+test('agreement pins once beside a user tab, without focus or changing discard policy', async () => {
+  const f = fixture();
+  await f.observer.configure('full');
+  await Promise.all([f.observer.openPin(), f.observer.openPin()]);
+  assert.deepEqual(effects(f), [['create', { url: pin.url, pinned: true, active: false, windowId: 2 }]]);
+  assert.equal(f.stored[TAB_CLOSED_KEY], false);
 });
-test('lifecycle recovery never creates a helper while paused or without an observation phase', async () => {
-  for (const [mode, paused] of [[null, false], ['preview', true]]) {
-    const f = fixture({ silent: true, tabs: [] });
-    f.stored[OBSERVER_HELPER_KEY] = { version: 2, tab_id: 90, owner_session: 'old',
-      initial_url: 'https://onlyfans.com/', closed: false };
-    await f.observer.configure(mode, paused);
-    assert.equal(f.calls.some(([kind]) => kind === 'create'), false);
+test('legacy Full needs a first pin, ordinary tabs hide the closed label even when silent', async () => {
+  const f = fixture({ tabs: [], silent: true });
+  f.stored.ofca_consent_v1 = { mode: 'full' };
+  await f.observer.configure('identity');
+  await tick(f.observer);
+  assert.deepEqual(effects(f), []);
+  assert.equal(f.observer.snapshot().closed, true);
+  add(f, ordinary);
+  await tick(f.observer);
+  assert.equal(f.observer.snapshot().closed, false);
+  assert.notEqual(f.stored[TAB_CLOSED_KEY], false);
+  change(f, 8, { pinned: true });
+  await f.observer.drain();
+  assert.equal(f.stored[TAB_CLOSED_KEY], false);
+});
+test('ordinary close never suppresses a missing pin, even beside another ordinary tab', async () => {
+  const f = start([ordinary, { ...ordinary, id: 9 }]);
+  await f.observer.configure('identity');
+  closeTab(f, 9);
+  await tick(f.observer);
+  assert.equal(f.browserTabs.get(12)?.pinned, true);
+  closeTab(f, 8);
+  await f.observer.drain();
+  assert.equal(f.stored[TAB_CLOSED_KEY], false);
+});
+for (const paused of [true,false]) test('closing the pin survives ordinary visits and restart, Pause first ' + paused, async () => {
+  const f = start([pin, ordinary]);
+  await f.observer.configure('full', paused);
+  const next = worker(f);
+  closeTab(f);
+  await next.configure('full', true);
+  assert.equal(f.stored[TAB_CLOSED_KEY], true);
+  assert.equal(next.snapshot().closed, false);
+  closeTab(f, 8);
+  add(f, ordinary); closeTab(f, 8);
+  await next.drain();
+  const restart = worker(f,true);
+  await restart.configure('identity'); await tick(restart);
+  assert.deepEqual(effects(f), []);
+  assert.equal(restart.snapshot().closed, true);
+  await restart.openPin();
+  assert.equal(f.stored[TAB_CLOSED_KEY], false);
+  await restart.configure('full', true);
+  assert.equal(restart.snapshot().attached, false);
+});
+test('window close never stops the pin, only zero remaining windows renews startup', async () => {
+  const f = start([pin]);
+  await f.observer.configure('identity');
+  closeTab(f, 7, true);
+  f.api.windows.onRemoved.emit(2);
+  await tick(f.observer);
+  assert.deepEqual(effects(f), []);
+  assert.equal(f.stored[TAB_CLOSED_KEY], false);
+  f.api.windows.getAll = async () => [];
+  f.api.windows.onRemoved.emit(1);
+  await f.observer.drain();
+  const next = worker(f);
+  await next.configure('identity');
+  await tick(next);
+  assert.equal(effects(f).length, 1);
+});
+test('unpin and navigation off site do not count as a close', async () => {
+  for (const fields of [{ pinned:false }, { url:'https://example.org/' }]) {
+    const f = start([pin]);
+    await f.observer.configure('full');
+    change(f, 7, fields);
+    await f.observer.drain();
+    closeTab(f); await f.observer.drain();
+    assert.equal(f.stored[TAB_CLOSED_KEY], false);
   }
 });
-
-test('deletion drains a delayed helper close and off reconciliation cannot restore its ownership', async () => {
-  const f = fixture({ silent: true, tabs: [] }); await f.observer.configure('preview');
-  const oldOwner = f.stored[OBSERVER_HELPER_KEY].owner_session;
-  let finishWrite;
-  f.api.storage.local.set = (values) => new Promise((resolve) => {
-    const captured = structuredClone(values);
-    finishWrite = () => { Object.assign(f.stored, captured); resolve(); };
+test('Preview, ordinary worker load and Pause create nothing', async () => {
+  const f = fixture({ tabs: [] });
+  f.stored[TAB_CLOSED_KEY] = false;
+  for (const mode of ['preview', 'identity', 'full', null]) {
+    await f.observer.configure(mode);
+    await tick(f.observer);
+  }
+  assert.deepEqual(effects(f), []);
+});
+test('a session started during Pause can open after Resume and an update', async () => {
+  const f = start();
+  f.stored.ofca_consent_v1 = { mode:'paused', resume_mode:'full' };
+  f.observer.start();
+  f.api.runtime.onInstalled.emit({ reason:'update' });
+  await f.observer.configure('full',true); await tick(f.observer);
+  assert.deepEqual(effects(f), []);
+  await f.observer.configure('identity'); await tick(f.observer);
+  assert.equal(effects(f).length, 1);
+});
+for (const reason of ['app','permission','pause','create','incognito','window','offline','other pin']) {
+  test('startup waits for a successful creation, interrupted by ' + reason, async t => {
+    const f = start();
+    await f.observer.configure('identity');
+    const create = f.api.tabs.create, window = f.api.windows.getLastFocused;
+    if (reason === 'incognito') f.api.windows.getLastFocused = async () => ({ ...await window(), incognito:true });
+    if (reason === 'window') f.api.windows.getLastFocused = async () => ({ type:'popup', id: 1 });
+    if (reason === 'offline') Object.defineProperty(navigator, 'onLine', { configurable:true, value:false });
+    if (reason === 'create') f.api.tabs.create = async () => { throw new Error('refused'); };
+    t.after(() => { if (reason === 'offline') delete navigator.onLine; });
+    let calls = 0;
+    await f.observer.reconcileTabs(async () => {
+      if (++calls === 2) {
+        if (reason === 'permission') f.api.permissions.contains = async () => false;
+        if (reason === 'pause') f.observer.invalidate();
+        if (reason === 'other pin') add(f, pin);
+        if (reason === 'app') return false;
+      }
+      return true;
+    }).catch(error => assert.equal(error.message, 'refused'));
+    await f.observer.drain();
+    assert.deepEqual(effects(f), []);
+    if (reason === 'other pin') return;
+    if (reason === 'offline') delete navigator.onLine;
+    f.api.windows.getLastFocused = window;
+    f.api.permissions.contains = async () => true;
+    f.api.tabs.create = create;
+    const next = worker(f);
+    await next.configure('identity');
+    await tick(next, false);
+    assert.deepEqual(effects(f), []);
+    await Promise.all([tick(next), tick(next)]);
+    assert.equal(effects(f).length, 1);
   });
-  f.browserTabs.delete(12); f.api.tabs.onRemoved.emit(12, { isWindowClosing: false });
-  let resetDone = false;
-  const reset = f.observer.resetForDeletion().then(() => { resetDone = true; });
-  await Promise.resolve(); await Promise.resolve();
-  assert.equal(resetDone, false, 'deletion must wait for the old storage write');
-  f.api.tabs.onActivated.emit({ tabId: 12 });
-  finishWrite(); await reset;
-  for (const key of Object.keys(f.stored)) delete f.stored[key];
-  for (const key of Object.keys(f.session)) delete f.session[key];
-  await f.observer.configure(null);
-  assert.deepEqual(f.stored, {}); assert.deepEqual(f.session, {});
-  assert.equal(f.observer.snapshot().helper, 'none');
-  assert.equal(f.observer.ownerSession, null);
-  f.api.storage.local.set = async (values) => { Object.assign(f.stored, structuredClone(values)); };
-  await f.observer.configure('preview');
-  assert.notEqual(f.stored[OBSERVER_HELPER_KEY].owner_session, oldOwner);
-  assert.equal(f.stored[OBSERVER_HELPER_KEY].closed, false);
-  assert.equal(f.calls.filter(([kind]) => kind === 'create').length, 2);
+}
+for (const kind of ['ordinary','unloaded','frozen','loading','pending','error','used','unpin','redirect','restored']) test('late Restore ' + kind, async () => {
+  const f = start();
+  await f.observer.configure('identity');
+  await tick(f.observer);
+  if (kind === 'used') f.api.tabs.onActivated.emit({ tabId:12 });
+  if (kind === 'unpin') change(f,12,{pinned:false});
+  if (kind === 'redirect') change(f,12,{url:pin.url+'my/chats'});
+  await f.observer.drain();
+  const next = worker(f);
+  if (kind === 'error') f.api.scripting.executeScript = async ({ target }) => {
+    if (target.tabId === pin.id) throw new Error('Frame with ID 0 is showing error page');
+    return [];
+  };
+  add(f, kind === 'ordinary' ? ordinary : { ...pin, discarded:kind === 'unloaded', frozen:kind === 'frozen',
+    status:kind === 'loading' ? 'loading' : 'complete', pendingUrl:kind === 'pending' ? pin.url : undefined });
+  await next.configure('full'); await tick(next); await next.drain();
+  assert.equal(f.browserTabs.has(12), !['redirect','restored'].includes(kind));
+  assert.equal(f.stored[TAB_CLOSED_KEY], false);
+});
+for (const kind of ['running', 'home', 'other']) test('choose at most one sleeping pin, ' + kind, async () => {
+  const away = { ...pin, url:pin.url + 'my/vault/', discarded:true };
+  const second = { ...pin, id:8, discarded:kind !== 'running', url:kind === 'other' ? pin.url + 'my/chats/' : pin.url };
+  const f = start([away, second]);
+  await f.observer.configure('identity');
+  await tick(f.observer);
+  assert.deepEqual(effects(f), kind === 'running' ? [] : [['update', kind === 'home' ? 8 : 7, { url:pin.url }]]);
+});
+for (const kind of ['discard','crash','frozen','frozen chat','used frozen','ordinary','used error','error','unavailable','active']) {
+  test('recover only eligible pins at the start page, ' + kind, async () => {
+    const tab = { ...pin, url: ['discard','crash','frozen chat'].includes(kind) ? pin.url+'my/chats/chat/123/' : pin.url,
+      pinned:kind !== 'ordinary', active:kind === 'active', discarded:['ordinary','discard','active'].includes(kind),
+      frozen:kind.includes('frozen'), status:kind === 'crash' ? 'unloaded' : 'complete' };
+    const f = fixture({ tabs: [tab] });
+    f.stored[TAB_CLOSED_KEY] = false;
+    if (kind.includes('error') || kind === 'unavailable') f.api.scripting.executeScript = async () => {
+      throw new Error(kind === 'unavailable' ? 'No host permission' : 'Frame with ID 0 is showing error page');
+    };
+    await f.observer.configure('full');
+    if (kind.startsWith('used')) f.api.tabs.onActivated.emit({ tabId:7 });
+    await tick(f.observer,false);
+    assert.deepEqual(effects(f), []);
+    await tick(f.observer);
+    const allowed = ['discard','crash','frozen','error'].includes(kind);
+    assert.deepEqual(effects(f), allowed ? [['update',7,{url:pin.url}]] : []);
+  });
+}
+for (const reason of ['activation','unpin','pause','navigation','pending']) {
+  test('a change during recovery cancels navigation, ' + reason, async () => {
+    const f = start([{ ...pin, discarded:true }]);
+    await f.observer.configure('identity');
+    f.api.tabs.get = async () => {
+      if (reason === 'pause') f.observer.invalidate();
+      return { ...pin, discarded:true, active:reason === 'activation', pinned:reason !== 'unpin',
+        url:reason === 'navigation' ? 'https://example.org/' : pin.url, pendingUrl:reason === 'pending' ? pin.url : undefined };
+    };
+    await tick(f.observer);
+    assert.deepEqual(effects(f), []);
+  });
+}
+test('unsuccessful recovery can retry after fifteen minutes across a worker restart', async t => {
+  t.mock.timers.enable({ apis:['Date'], now:100000 });
+  const f = start([{ ...pin, discarded:true }]);
+  await f.observer.configure('full');
+  f.api.tabs.update = async () => { f.calls.push(['update']); throw new Error('refused'); };
+  await tick(f.observer).catch(() => {});
+  const next = worker(f); await next.configure('full');
+  t.mock.timers.tick(899999); await tick(next);
+  assert.equal(effects(f).length, 1);
+  t.mock.timers.tick(1);
+  await tick(next).catch(() => {});
+  assert.equal(effects(f).length, 2);
+});
+test('replacement during first discovery attaches the new document without creating a tab', async () => {
+  const f = fixture({ tabs: [pin] });
+  const query = f.api.tabs.query;
+  f.api.tabs.query = async () => {
+    f.api.tabs.query = query;
+    const stale = await query();
+    f.browserTabs.delete(pin.id);
+    f.browserTabs.set(8, { ...pin, id: 8 });
+    f.api.tabs.onReplaced.emit(8, pin.id);
+    return stale;
+  };
+  await f.observer.configure('full');
+  await f.observer.drain();
+  assert.ok(f.calls.some(([kind, id]) => kind === 'inject' && id === 8));
+  assert.deepEqual(effects(f), []);
 });
 
-test('deletion rejects an obsolete saved-helper read before it can restore local or session ownership', async () => {
-  const f = fixture({ silent: true });
-  f.stored[OBSERVER_HELPER_KEY] = { version: 2, tab_id: null, initial_url: 'https://onlyfans.com/',
-    closed: true, owner_session: 'old-browser', touched: false, closure: 'explicit' };
-  let finishRead;
-  const get = f.api.storage.local.get;
-  f.api.storage.local.get = (keys) => new Promise((resolve) => {
-    const captured = structuredClone(f.stored);
-    finishRead = () => resolve(Object.fromEntries(keys.map((key) => [key, captured[key]])));
+for (const reason of ['activation','unpin','navigation','pending','discard','pause','permission']) {
+  test('quiet reload rechecks the pin after reserving, ' + reason, async () => {
+    const f = start([pin]);
+    await f.observer.configure('identity');
+    await assert.rejects(f.observer.reloadQuietly(7, new AbortController().signal, async () => {
+      if (reason === 'pause') f.observer.invalidate();
+      if (reason === 'permission') f.api.permissions.contains = async () => false;
+      Object.assign(f.browserTabs.get(7), { active:reason === 'activation', pinned:reason !== 'unpin',
+        url:reason === 'navigation' ? 'https://example.org/' : pin.url, pendingUrl:reason === 'pending' ? pin.url : undefined,
+        discarded:reason === 'discard' });
+    }), { code:'refresh_unsafe' });
+    assert.deepEqual(effects(f), []);
   });
-  const discovery = f.observer.configure('preview');
-  while (!finishRead) await new Promise(setImmediate);
-  const reset = f.observer.resetForDeletion();
-  finishRead(); await discovery; await reset;
-  for (const key of Object.keys(f.stored)) delete f.stored[key];
-  for (const key of Object.keys(f.session)) delete f.session[key];
-  f.api.storage.local.get = get;
-  await f.observer.configure(null);
-  assert.deepEqual(f.stored, {}); assert.deepEqual(f.session, {});
-  assert.equal(f.observer.snapshot().helper, 'none');
-  assert.equal(f.calls.some(([kind]) => kind === 'create'), false);
-});
-
-test('deletion drains a delayed session ownership write before session storage is cleared', async () => {
-  const f = fixture({ silent: true }); let finishWrite;
-  f.api.storage.session.set = (values) => new Promise((resolve) => {
-    const captured = structuredClone(values);
-    finishWrite = () => { Object.assign(f.session, captured); resolve(); };
-  });
-  const discovery = f.observer.configure('preview');
-  while (!finishWrite) await new Promise(setImmediate);
-  let resetDone = false;
-  const reset = f.observer.resetForDeletion().then(() => { resetDone = true; });
-  await Promise.resolve(); await Promise.resolve();
-  assert.equal(resetDone, false);
-  finishWrite(); await discovery; await reset;
-  for (const key of Object.keys(f.session)) delete f.session[key];
-  await f.observer.configure(null);
-  assert.deepEqual(f.session, {}); assert.deepEqual(f.stored, {});
-  assert.equal(f.observer.ownerSession, null);
-  assert.equal(f.calls.some(([kind]) => kind === 'create'), false);
-});
-
-test('deletion fences a pending helper tab creation before persistence or site navigation', async () => {
-  const f = fixture({ silent: true, tabs: [] }); let finishCreate;
-  const create = f.api.tabs.create;
-  f.api.tabs.create = (options) => new Promise((resolve) => {
-    finishCreate = async () => resolve(await create(options));
-  });
-  const setup = f.observer.configure('preview');
-  while (!finishCreate) await new Promise(setImmediate);
-  const reset = f.observer.resetForDeletion();
-  await finishCreate(); await setup; await reset;
-  for (const key of Object.keys(f.session)) delete f.session[key];
-  await f.observer.configure(null);
-  assert.deepEqual(f.stored, {}); assert.deepEqual(f.session, {});
-  assert.equal(f.observer.snapshot().helper, 'none');
-  assert.equal(f.calls.some(([kind]) => kind === 'update'), false);
-  assert.equal(f.browserTabs.get(12).url, 'about:blank');
+}
+test('a second quiet load is refused even after the account budget has cooled', async () => {
+  const f = fixture({ tabs: [pin] });
+  await f.observer.configure('identity');
+  let reservations = 0;
+  const reload = worker => worker.reloadQuietly(pin.id, new AbortController().signal, async () => { reservations++; });
+  await reload(f.observer);
+  const next = worker(f);
+  await next.configure('full');
+  await assert.rejects(reload(next), { code: 'refresh_unsafe' });
+  assert.equal(reservations, 1);
+  assert.deepEqual(effects(f), [['update', 7, { url:pin.url }]]);
 });

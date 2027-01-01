@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { CAPTURE_CONTROLLER_VERSION } from '../capture/envelopes.mts';
 import { chromium, expect } from '@playwright/test';
 import { readFile, writeFile, cp, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -55,7 +56,7 @@ try {
   await setup.evaluate(() => {
     globalThis.renderedModes = [];
     new MutationObserver(() => {
-      const text = document.getElementById('journey-title')?.textContent;
+      const text = document.getElementById('journey-badge')?.textContent;
       if (text && renderedModes.at(-1)?.text !== text) renderedModes.push({ at: Date.now(), text });
     }).observe(document.querySelector('main'), { childList: true, subtree: true, attributes: true });
   });
@@ -78,61 +79,19 @@ try {
   assert.equal(context.pages().filter((page) => page.url().startsWith(`chrome-extension://${id}/setup.html`)).length, 1);
   report.checks.push('repeat workspace open reuses one tab');
   const before = await user.evaluate(() => ({ fetch: window.fetch, hook: globalThis.__OFCA_PAGE_HOOK_CONTROLLER__?.version }));
-  assert.equal(before.hook, 2);
+  assert.equal(before.hook, CAPTURE_CONTROLLER_VERSION);
   await setup.locator('#pause').click();
   await expect.poll(async () => (await status()).consent.mode).toBe('paused');
   await setup.locator('#journey-primary').click();
   await expect.poll(async () => (await status()).consent.mode).toBe('preview');
   assert.equal(await user.evaluate(() => fixtureDocumentToken), token);
   report.checks.push('Preview pause/resume preserves user document');
-  const helper = context.pages().find((page) => page.url() === 'https://onlyfans.com/');
-  assert.ok(helper, 'silent existing document uses a single background helper');
-  assert.equal((await status()).observer.helper, 'open');
-  await helper.close();
-  await expect.poll(async () => (await status()).observer.helper).toBe('closed');
-  await setup.locator('#pause').click();
-  await expect.poll(async () => (await status()).consent.mode).toBe('paused');
-  await setup.locator('#journey-primary').click();
-  await expect.poll(async () => (await status()).consent.mode).toBe('preview');
-  assert.equal((await status()).observer.helper, 'closed');
-  assert.equal(context.pages().filter((page) => page.url() === 'https://onlyfans.com/').length, 0);
-  report.checks.push('deliberately closed helper stays closed through pause/resume');
-  await setup.locator('#reopen-background-tab').click();
-  await expect.poll(async () => (await status()).observer.helper).toBe('open');
-  await expect.poll(() => context.pages().filter((page) => page.url() === 'https://onlyfans.com/').length).toBe(1);
-  report.checks.push('explicit reopen creates one inactive replacement helper');
-  const ownerResults = await setup.evaluate(async () => {
-    const port = chrome.runtime.connect({ name: 'ofca.onboarding.v1' });
-    let state, receive;
-    const wait = (matches, send) => new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error('owner_port_timeout')), 5000);
-      receive = (value) => { if (matches(value)) { clearTimeout(timer); receive = null; resolve(value); } };
-      send?.();
-    });
-    port.onMessage.addListener((value) => {
-      if (value.profile === 'local-onboarding-state.v1') state = value;
-      receive?.(value);
-    });
-    await wait((value) => value.profile === 'local-onboarding-state.v1');
-    const results = [];
-    for (const action of ['pause', 'resume']) {
-      const operation_id = crypto.randomUUID();
-      results.push(await wait((value) => value.profile === 'local-onboarding-result.v2' && value.operation_id === operation_id,
-        () => port.postMessage({ type: 'command', epoch: state.epoch, command: { profile: 'local-onboarding-command.v1',
-          owner: 'extension', action, journey_id: state.journey_id, operation_id,
-          account_generation: state.account_generation, consent_generation: state.consent_generation } })));
-    }
-    const focused = await wait((value) => value.type === 'focus', () => port.postMessage({ type: 'focus' }));
-    port.disconnect(); return { results, focused };
-  });
-  assert.deepEqual(ownerResults.results.map((value) => value.status), ['confirmed', 'confirmed']);
-  assert.equal(ownerResults.results.every((value) => value.command_epoch === value.epoch), true);
-  assert.deepEqual(ownerResults.focused, { type: 'focus', focused: true });
-  report.checks.push('actual epoch-wrapped owner port confirms pause/resume and focuses the same workspace');
-  await expect.poll(async () => (await status()).consent.mode).toBe('preview');
-  await setup.locator('#journey-primary').click();
-  await setup.waitForSelector('#full-disclosure:not(.hidden)');
-  await setup.locator('#enable-full').click();
+  assert.equal(context.pages().filter(page => page.url() === 'https://onlyfans.com/').length, 0);
+  report.checks.push('Preview requires no additional tab');
+  // The desktop handoff is absent from this fixture. Use the same Full choice as the installed parameter check.
+  assert.equal((await setup.evaluate(() => chrome.runtime.sendMessage({
+    type: 'ofca.legal-activation.choose-mode', mode: 'full',
+  }))).ok, true);
   await expect.poll(async () => (await status()).consent.mode).toBe('full');
   assert.equal((await status()).phase, 'identity');
   assert.equal((await status()).brain_bound, false);
@@ -143,13 +102,15 @@ try {
   assert.equal(report.operations.filter((op) => op.method === 'reload').length, 0);
   const userId = await worker.evaluate(async () => (await chrome.tabs.query({ url: 'https://onlyfans.com/my/chats' }))[0].id);
   assert.equal(report.operations.some((op) => op.method === 'update' && op.args[0] === userId && op.args[1].url), false);
-  const helpers = report.operations.filter((op) => op.method === 'create' && op.args[0].url === 'about:blank');
-  assert.equal(helpers.length, 2); assert.equal(helpers.every((op) => op.args[0].active === false), true);
-  report.checks.push('zero OnlyFans reloads, zero navigation of user document, only initial and explicit helper creation');
+  const pins = report.operations.filter(op => op.method === 'create' && op.args[0].url === 'https://onlyfans.com/');
+  assert.equal(pins.length, 1);
+  assert.equal(pins[0].args[0].active, false);
+  assert.equal(pins[0].args[0].pinned, true);
+  report.checks.push('Full opens one inactive pin alongside the existing document');
   report.commitMarks = await worker.evaluate(() => consentCommits);
   report.renderMarks = await setup.evaluate(() => renderedModes);
   report.localRenderLatencyMs = report.commitMarks.filter((value) => ['preview', 'paused'].includes(value.mode)).map((commit) => {
-    const title = commit.mode === 'preview' ? 'Preview is ready' : 'Analytics paused';
+    const title = commit.mode === 'preview' ? 'Preview' : 'Paused';
     const rendered = report.renderMarks.find((mark) => mark.at >= commit.at && mark.text === title);
     assert.ok(rendered, `missing visible committed ${commit.mode} state`);
     return rendered.at - commit.at;

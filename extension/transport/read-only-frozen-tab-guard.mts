@@ -11,7 +11,7 @@ function selectedOnlyFansTab(tabs: chrome.tabs.Tab[]) {
 }
 
 function isRunnableTab(tab: chrome.tabs.Tab): tab is chrome.tabs.Tab & { id: number; frozen: false } {
-  return Number.isInteger(tab?.id) && Object.hasOwn(tab, 'frozen') && tab.frozen === false;
+  return Number.isInteger(tab?.id) && !tab.discarded && tab.status !== 'unloaded' && Object.hasOwn(tab, 'frozen') && tab.frozen === false;
 }
 
 /**
@@ -35,7 +35,7 @@ export async function assertOnlyFansTabCanRun(chromeApi: typeof chrome, tabId: n
   }
   const tab = await chromeApi.tabs.get(resolvedTabId);
   // Do not infer "not frozen" from a pre-Chrome-132 Tab object.
-  if (!Object.hasOwn(tab ?? {}, 'frozen') || tab.frozen !== false) throw frozenTabError();
+  if (!isRunnableTab(tab)) throw frozenTabError();
   return resolvedTabId;
 }
 

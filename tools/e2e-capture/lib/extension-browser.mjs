@@ -49,10 +49,18 @@ export async function observeProductTabReloads(worker) {
   await worker.evaluate(() => {
     if (globalThis.__OFCA_E2E_TAB_RELOADS__) return;
     const reload = chrome.tabs.reload.bind(chrome.tabs);
+    const update = chrome.tabs.update.bind(chrome.tabs);
     globalThis.__OFCA_E2E_TAB_RELOADS__ = [];
     chrome.tabs.reload = (...args) => {
       globalThis.__OFCA_E2E_TAB_RELOADS__.push(args[0] ?? null);
       return reload(...args);
+    };
+    chrome.tabs.update = (...args) => {
+      const options = args.at(-1);
+      if (options?.url?.startsWith('https://onlyfans.com/')) {
+        globalThis.__OFCA_E2E_TAB_RELOADS__.push(args.length === 2 ? args[0] : null);
+      }
+      return update(...args);
     };
   });
   return () => worker.evaluate(() => [...globalThis.__OFCA_E2E_TAB_RELOADS__]);
@@ -226,17 +234,16 @@ export async function extensionState(worker) {
   );
 }
 
-export async function contentBridgeIsActive(worker) {
-  return worker.evaluate(async () => {
-    const [tab] = await chrome.tabs.query({ url: ['https://onlyfans.com/*'] });
-    if (!tab || !Number.isInteger(tab.id)) return false;
+export async function contentBridgeIsActive(worker, tabId) {
+  if (!Number.isInteger(tabId)) return false;
+  return worker.evaluate(async (id) => {
     const result = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
+      target: { tabId: id },
       world: 'ISOLATED',
       func: () => globalThis.__OFCA_CAPTURE_BRIDGE_ACTIVE__ === true,
     });
     return result?.[0]?.result === true;
-  });
+  }, tabId);
 }
 
 async function waitForTargetClosure(cdp, targetId, context, workerUrl, timeoutMs = 10_000) {
