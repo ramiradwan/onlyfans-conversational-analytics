@@ -8,6 +8,26 @@ It does not detect changes to permissions, hosts, network destinations, storage,
 
 A `MATCH` result and an accepted evidence record establish producer identity and exact artifact provenance. They do not authorize publication or release.
 
+## Prepare a release
+
+Only a release PR needs to record changes that tests alone cannot explain.
+When requested, include the completed technical rows in
+`docs/release-coverage.json` (schema 1, `changes` array). Keep the generated
+topic and fingerprint. Confirm `unchanged` only if the feature still serves
+the same purpose with the same data and choices. Include the applicable
+`use` and exact test names. Set `unchanged` to false for a new use or
+changed choice. Keep private review notes outside the repository.
+
+The coordinated input check accepts the run ID, attempt, artifact ID and
+SHA-256 of a successful `release-comparison.yml` run on the same commit.
+Supply all four together to reuse the comparison. The check still builds
+and audits the candidate using the authenticated bindings. Older callers
+without a comparison reference keep their original comparison step.
+
+For a [desktop-only release](adr/0056-msix-packaging-and-managed-updates.md#independent-direct-desktop-updates),
+approve the signed Windows build in `desktop-approval.yml`. The published
+extension keeps its original attestation.
+
 ## Before configuring a production key
 
 Do not configure a production private key until the review-side consumer has supplied and activated all of the following:

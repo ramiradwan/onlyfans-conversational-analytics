@@ -1037,7 +1037,7 @@ def _assert_web_feedback_keeps_its_checks(workflow: dict[str, Any]) -> None:
         ("", "npm test --prefix tools/analytics_cosmos_node"),
         ("", "node --test shared/onboarding/*.test.mjs"),
         ("", "node --test tools/e2e-capture/lib/catchup-diagnostics.test.mjs"),
-        ("", "node --test tools/legal-release-bindings/verify.test.mjs"),
+        ("", "node --test tools/legal-release-bindings/*.test.mjs"),
         ("", "node --test tools/packaged-signing-rule/verify.test.mjs"),
         ("", "npm run build --prefix extension\nnpm run audit --prefix extension"),
         ("", "{\n"

@@ -1,0 +1,73 @@
+name: Approve desktop release
+run-name: Approve desktop ${{ inputs.release_tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      windows_package_run_id:
+        description: Completed Windows build
+        type: string
+        required: true
+      windows_package_attempt:
+        description: Successful build attempt
+        type: string
+        required: true
+      release_tag:
+        description: Signed desktop-only tag
+        type: string
+        required: true
+      signed_archive_id:
+        description: Signed package artifact ID
+        type: string
+        required: true
+      signed_archive_sha256:
+        description: Signed archive SHA-256 in lowercase hex
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: desktop-approval-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  PRODUCER_WORKFLOW_SHA: ${{ github.workflow_sha }}
+  PRODUCER_CONTROL_BASELINE_SHA: ${{ vars.PRODUCER_CONTROL_BASELINE_SHA }}
+  WINDOWS_PACKAGE_RUN_ID: ${{ inputs.windows_package_run_id }}
+  WINDOWS_PACKAGE_ATTEMPT: ${{ inputs.windows_package_attempt }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  SIGNED_ARCHIVE_ID: ${{ inputs.signed_archive_id }}
+  SIGNED_ARCHIVE_SHA256: ${{ inputs.signed_archive_sha256 }}
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show the verified desktop release before approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m tools.release_receipts inspect
+  approve:
+    needs: inspect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: engineering-attestation-production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Recheck the selected release after approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m tools.release_receipts approve
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-approval-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/desktop-approval.json
+          if-no-files-found: error

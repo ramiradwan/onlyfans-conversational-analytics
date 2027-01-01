@@ -1,4 +1,5 @@
 name: Windows package
+run-name: Package ${{ inputs.desktop_target }} ${{ github.ref_name }}
 
 # A Store candidate is built from an immutable Product revision and declared
 # Legal coordinates. Publication origin and public verification trust are

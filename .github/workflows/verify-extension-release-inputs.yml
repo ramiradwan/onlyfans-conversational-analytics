@@ -28,9 +28,22 @@ on:
       legal_projection_canonical_sha256:
         description: Projection digest for a coordinated build
         type: string
+      comparison_run_id:
+        description: Completed package comparison run
+        type: string
+      comparison_run_attempt:
+        description: Successful comparison attempt
+        type: string
+      comparison_artifact_id:
+        description: Comparison artifact ID
+        type: string
+      comparison_sha256:
+        description: Comparison archive SHA-256 in lowercase hex
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   authenticated-inputs:
@@ -44,6 +57,17 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
+      - name: Confirm the existing comparison at this revision
+        if: inputs.comparison_run_id != '' || inputs.comparison_run_attempt != '' || inputs.comparison_artifact_id != '' || inputs.comparison_sha256 != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PRODUCER_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REQUEST_DIGEST: ${{ inputs.request_digest }}
+          COMPARISON_RUN_ID: ${{ inputs.comparison_run_id }}
+          COMPARISON_RUN_ATTEMPT: ${{ inputs.comparison_run_attempt }}
+          COMPARISON_ARTIFACT_ID: ${{ inputs.comparison_artifact_id }}
+          COMPARISON_SHA256: ${{ inputs.comparison_sha256 }}
+        run: python -m tools.release_receipts comparison
       - name: Select the manifest version and declare temporary paths
         shell: pwsh
         run: |
@@ -106,7 +130,7 @@ jobs:
             candidate_sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
           } | ConvertTo-Json -Compress
       - name: Compare to the published package
-        if: inputs.request_digest != ''
+        if: inputs.request_digest != '' && inputs.comparison_run_id == ''
         shell: pwsh
         run: |
           npm run --silent compare:package --prefix extension > "$env:RUNNER_TEMP/package-comparison.txt"
@@ -118,7 +142,7 @@ jobs:
           name: verified-inputs-${{ inputs.request_digest }}
           path: |
             ${{ runner.temp }}/verified-inputs.json
-            ${{ runner.temp }}/package-comparison.txt
+            ${{ runner.temp }}/${{ inputs.comparison_run_id != '' && 'comparison-reference.json' || 'package-comparison.txt' }}
           if-no-files-found: error
       - name: Remove staged private inputs
         if: always()
