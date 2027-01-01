@@ -26,7 +26,7 @@ const messageState: ConversationMessageState = {
   readRevision: 7,
   generatedAt: '2026-07-18T12:00:00.000Z',
   status: 'ready',
-  error: null,
+  failure: null,
 };
 
 export function ActiveConversation() {
@@ -39,7 +39,6 @@ export function ActiveConversation() {
         messageState={messageState}
         onLoadOlder={noOp}
         onReloadLatest={noOp}
-        onRetry={noOp}
       />
     </Box>
   );
@@ -55,7 +54,6 @@ export function NoSelection() {
         messageState={null}
         onLoadOlder={noOp}
         onReloadLatest={noOp}
-        onRetry={noOp}
       />
     </Box>
   );
@@ -71,7 +69,6 @@ export function Loading() {
         messageState={null}
         onLoadOlder={noOp}
         onReloadLatest={noOp}
-        onRetry={noOp}
       />
     </Box>
   );

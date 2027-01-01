@@ -1,14 +1,12 @@
-import ErrorOutlineRounded from '@mui/icons-material/ErrorOutlineRounded';
 import HistoryOutlined from '@mui/icons-material/HistoryOutlined';
-import { Box, Button, Paper, Typography, styled } from '@mui/material';
+import { Box, Paper, Typography, styled } from '@mui/material';
 import type { Ref } from 'react';
 
-import { StartupStatus } from './StartupStatus';
+import { FailureIcon } from './FailureIcon';
 import { quiet, usePageStatus, type PageStatus } from '../../hooks/usePageStatus';
-import { isFailure, keepsTrying, quitAndOpen } from '../../services/startupCopy';
 
 const Card = styled(Paper)(({ theme }) => ({
-  alignContent: 'center',
+  alignContent: 'start',
   overflowWrap: 'anywhere',
   alignSelf: 'center',
   display: 'grid',
@@ -36,41 +34,23 @@ export interface StateCardProps {
   body: string | null;
   /** `empty` stands for content that isn't there yet. The header has no status beside a failure. */
   kind?: 'failure' | 'empty';
-  /** Only where the app doesn't try again by itself. */
-  onRetry?: () => void;
   /** What the header says in any case, because it concerns more than this page. */
   status?: PageStatus;
   ref?: Ref<HTMLDivElement>;
 }
 
-/** The card in place of content that can't be shown: what is missing and what happens next. */
-export function StateCard({ title, body, kind = 'failure', onRetry, status, ref }: StateCardProps) {
+/** The card in place of content that can't be shown. */
+export function StateCard({ title, body, kind = 'failure', status, ref }: StateCardProps) {
   const failure = kind === 'failure';
   usePageStatus(status ?? (failure ? quiet : null));
   return (
     <Card ref={ref} data-visual="state-card" role={failure ? 'alert' : 'status'} tabIndex={-1}>
-      <Tile aria-hidden="true" sx={failure ? { bgcolor: 'surface.feedback.warning.fill', color: 'warning.main' }
+      <Tile aria-hidden="true" sx={failure ? { bgcolor: 'surface.feedback.warning.fill' }
         : { bgcolor: 'surface.recency.recent.fill', color: 'surface.recency.recent.note' }}>
-        {failure ? <ErrorOutlineRounded fontSize="small" /> : <HistoryOutlined fontSize="small" />}
+        {failure ? <FailureIcon fontSize="small" /> : <HistoryOutlined fontSize="small" />}
       </Tile>
       <Typography component="h2" variant="h6">{title}</Typography>
       {body && <Typography variant="body2" sx={{ color: 'text.secondary' }}>{body}</Typography>}
-      {onRetry && (
-        <Button onClick={onRetry} size="small" sx={{ justifySelf: 'start', mt: 1 }} variant="contained">
-          Try again
-        </Button>
-      )}
     </Card>
   );
-}
-
-/** The card for a start of the app that failed. Its line says what failed, then what to do. */
-export function StartupCard({ message, ...props }: { message: string } & Pick<StateCardProps, 'ref' | 'status'>) {
-  const advice = [quitAndOpen, keepsTrying].find(line => message.endsWith(line)) ?? '';
-  return <StateCard title={message.slice(0, message.length - advice.length).trim()} body={advice} {...props} />;
-}
-
-/** The start of the app in the place of what it brings: a line while it runs and the card once it failed. */
-export function StartupState({ message }: { message: string }) {
-  return isFailure(message) ? <StartupCard message={message} /> : <StartupStatus message={message} />;
 }

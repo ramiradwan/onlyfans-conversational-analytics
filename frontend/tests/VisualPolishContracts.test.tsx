@@ -55,21 +55,14 @@ describe('frontend visual polish contracts', () => {
     expect(screen.getByText(formatDecimal(31, 0))).toBeTruthy();
   });
 
-  it.each([
-    ['repeats', 'The app keeps trying.', 0],
-    ['none', 'This account can’t view these analytics.', 0],
-    ['retry', null, 1],
-  ] as const)('offers another try after an analytics error only where asking again helps: %s', (recovery, message, buttons) => {
-    const onRetry = vi.fn();
-    const state: AnalyticsReadState = { status: 'error', data: null, isRefreshing: false, message, recovery, previousStatus: null };
-
-    renderWithTheme(<AnalyticsStateFrame state={state} onRetry={onRetry} />);
-
-    expect(screen.getByRole('alert').textContent).toBe(`Analytics couldn’t load${message ?? ''}${buttons ? 'Try again' : ''}`);
-    expect(screen.getByRole('heading', { name: 'Analytics couldn’t load' })).toBeTruthy();
-    const offered = screen.queryAllByRole('button');
-    offered.forEach(button => fireEvent.click(button));
-    expect([offered.length, onRetry.mock.calls.length]).toEqual([buttons, buttons]);
+  it('keeps the reason for refused analytics without a read action', () => {
+    const state: AnalyticsReadState = { status: 'error', data: null, isRefreshing: false, message: null, previousStatus: null,
+      failure: { recovery: 'none', since: Date.now(), next: null, answer: '403' } };
+    renderWithTheme(<AnalyticsStateFrame state={state} />);
+    expect(screen.getByRole('status').textContent).toBe('Analytics aren’t available for this account.');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(document.querySelector('[data-placeholder]')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
   });
 
   it('uses the existing fast and standard motion steps for disclosures', () => {

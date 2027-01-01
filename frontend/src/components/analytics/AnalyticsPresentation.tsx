@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, ty
 import { AnalyticsFilterRow } from './AnalyticsFilterRow';
 import { SummaryFrame } from './AnalyticsStateFrame';
 import { ChartPanel } from './ChartPanel';
+import { ReportTitle } from './ReportSign';
 import { ResponseOverview } from './ResponseOverview';
 import { SentimentEngagementTrend } from './SentimentEngagementTrend';
 import { TopicsTable, topicRegionSize } from './TopicsTable';
@@ -19,8 +20,10 @@ import {
 import { labels } from '../../analytics/findingsCopy';
 import { useInterrupted } from '../../hooks/useInterrupted';
 import { useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
+import { asFailure } from '../../services/startupCopy';
 import { componentTokens, layoutTokens, ringRoom } from '../../theme';
 import { appear } from '../../theme/presentationMotion';
+import { ReadSign, useReadLight } from '../ui/Missing';
 import { ReservedRegion } from '../ui/ReservedRegion';
 
 const Root = styled(Box)(({ theme }) => ({
@@ -74,7 +77,6 @@ export interface AnalyticsPresentationProps {
   /** Null until Analytics knows which dates it opens on. */
   dateRange: AnalyticsDateRange | null;
   onDateRangeChange(range: AnalyticsDateRange): void;
-  onRetry?: () => void;
   diskFull?: boolean;
   questions?: ReactNode;
   findings?: ReactNode;
@@ -85,7 +87,6 @@ export function AnalyticsPresentation({
   state,
   dateRange,
   onDateRangeChange,
-  onRetry,
   diskFull,
   questions,
   findings,
@@ -102,6 +103,8 @@ export function AnalyticsPresentation({
   const interrupted = useInterrupted();
   const narrow = useMediaQuery('(max-width: 899px)');
   const reportPage = narrow && activeTab === 'recurring';
+  const [reportTitle, setReportTitle] = useState<HTMLSpanElement | null>(null);
+  const reportSign = <Box component="span" ref={setReportTitle} sx={{ display: 'inline-flex', flex: '0 0 44px' }} />;
   const canOpenReport = Boolean(recurringMentions);
   const focused = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -121,6 +124,9 @@ export function AnalyticsPresentation({
   const startup = useStartupMessage('analytics', state.status === 'renewing');
   // While the app opens, nothing from before is shown.
   const shown: AnalyticsReadState = startup ? { status: 'loading', data: null, isRefreshing: false, message: '' } : state;
+  const failure = asFailure(startup) ?? (shown.status === 'error' && shown.failure
+    ? { missing: 'analytics' as const, ...shown.failure } : null);
+  const light = useReadLight(failure);
   const days = toneDays(shown);
   const hasTabs = Boolean(questions || findings || recurringMentions);
   // The other dates and a page that can't say its own need the range that stands in.
@@ -129,11 +135,12 @@ export function AnalyticsPresentation({
   const { startDate, endDate } = rangeDates(range);
   const none = days.points.length || days.countedFrom !== -Infinity ? null
     : startDate || endDate ? 'No results for these dates.' : 'No results yet.';
-  const values = shown.data ?? (none ? noResults : null);
+  const values = shown.data ?? (none && !failure ? noResults : null);
+  const noAccess = unavailable || failure?.recovery === 'none';
   const showDateFilter = activeTab === 'summary' || activeTab === 'findings';
 
   return (
-    <Root data-scroll-container sx={ringRoom}>
+    <Root data-scroll-container sx={{ ...ringRoom, mt: '-8px', pt: '8px' }}>
       <Stack
         data-visual="analytics-frame"
         spacing={2.5}
@@ -144,8 +151,12 @@ export function AnalyticsPresentation({
           '[data-visual=analytics-frame]:has([data-phrase-detail]) &': { display: 'none' } }}>
           <IconButton aria-label="Back to Analytics" disabled={interrupted} onClick={() => setTab('summary')}><ArrowBackRounded /></IconButton>
           <Typography id={tabsId + '-recurring'} component="h1" sx={{ fontWeight: 700, fontSize: 26 }}>What fans keep saying</Typography>
+          {reportSign}
         </Stack> : <>
-        <Typography component="h1" variant="h4">Analytics</Typography>
+        <Stack direction="row" sx={{ alignItems: 'center' }}>
+          <Typography component="h1" variant="h4">Analytics</Typography>
+          {activeTab === 'recurring' ? reportSign : <ReadSign failure={activeTab === 'summary' ? failure : null} retained={Boolean(shown.data)} />}
+        </Stack>
 
         <ControlBar>
           {hasTabs ? (
@@ -171,7 +182,7 @@ export function AnalyticsPresentation({
           )}
 
           {showDateFilter && (
-            <Box inert={unavailable} sx={{ pb: { xs: 1.5, md: 1 }, flexShrink: 0, opacity: unavailable ? 0.5 : 1 }}>
+            <Box inert={noAccess} sx={{ pb: { xs: 1.5, md: 1 }, flexShrink: 0, opacity: noAccess ? 0.5 : 1 }}>
               <AnalyticsFilterRow
                 value={range}
                 onApply={onDateRangeChange}
@@ -188,20 +199,20 @@ export function AnalyticsPresentation({
         ) : activeTab === 'findings' ? (
           findings
         ) : activeTab === 'recurring' ? (
-          recurringMentions || <Typography role="status">Reports aren’t enabled for this account on this computer.</Typography>
+          <ReportTitle.Provider value={reportTitle}>{recurringMentions || <Typography role="status">Reports aren’t enabled for this account on this computer.</Typography>}</ReportTitle.Provider>
         ) : (
           // Holds the results at one size, so values come and go inside it. The panels stack in one column below md.
           <Results><ReservedRegion id="analytics-content" regionRole="scroll" size={resultsSize(topicRegionSize.list)} sx={resultsWithTopicTable}>
           <Box data-region-content>
-            <SummaryFrame state={shown} startup={startup} dateRange={dateRange} empty={Boolean(none)} diskFull={diskFull} onRetry={onRetry}>
-              <AnalyticsGrid>
+            <SummaryFrame state={shown} startup={startup} dateRange={dateRange} empty={Boolean(none)} diskFull={diskFull}>
+              <AnalyticsGrid data-read={light}>
                 <ChartPanel
                   emphasis="dominant"
                   title="Message tone over time"
                   description="Estimated average tone each day."
                   busy={!values}
                 >
-                  <SentimentEngagementTrend days={days} none={none} />
+                  <SentimentEngagementTrend days={days} none={failure && !shown.data ? null : none} />
                 </ChartPanel>
                 <ChartPanel
                   title="Your replies"

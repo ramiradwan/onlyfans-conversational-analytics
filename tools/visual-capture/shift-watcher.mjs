@@ -1,12 +1,14 @@
 const dashboardSections = ['dashboard-connection', 'dashboard-overview', 'dashboard-basis', 'dashboard-notice', 'dashboard-recent', 'dashboard-setup'];
+// These come with the overview and have their room from the start, so none of them grows while it is shown.
+const dashboardRooms = ['dashboard-connection', 'dashboard-overview', 'dashboard-basis', 'dashboard-notice'];
 
 function checkDashboardChange(previous, frame, issues) {
   const oldTask = JSON.parse(previous.task.slice('dashboard:'.length));
   const newTask = JSON.parse(frame.task.slice('dashboard:'.length));
   const shifted = new Set();
+  const [, oldOverview] = oldTask;
+  const [, newOverview] = newTask;
   let offset = 0;
-  let connectionShift = 0;
-  let overviewShift = 0;
   const check = (id, matches, required = true) => {
     const before = previous.regions.find(region => region.id === id)?.rect;
     const after = frame.regions.find(region => region.id === id)?.rect;
@@ -17,23 +19,17 @@ function checkDashboardChange(previous, frame, issues) {
     check(id, (before, after) => before.every((value, index) => value === after[index]), id === 'dashboard-title');
   }
   dashboardSections.forEach((id, index) => {
-    const changed = oldTask[index] !== newTask[index];
+    const changed = oldTask[index] !== newTask[index]
+      && !(oldOverview === 'true' && newOverview === 'true' && dashboardRooms.includes(id));
     if (changed || offset) shifted.add(id);
     check(id, (before, after) => {
       const growth = after[3] - before[3];
       const matches = before[0] === after[0] && before[1] + offset === after[1]
         && before[2] === after[2] && (changed || growth === 0);
-      if (id === 'dashboard-connection' && changed) connectionShift = growth;
-      if (id === 'dashboard-overview' && changed) overviewShift = growth;
       if (changed) offset += growth;
       return matches;
     });
   });
-  const oldOverview = oldTask[1].split(':')[0];
-  const newOverview = newTask[1].split(':')[0];
-  const conversations = frame.regions.find(region => region.id === 'metric-conversations');
-  const messages = frame.regions.find(region => region.id === 'metric-messages');
-  const narrow = conversations && messages && conversations.rect[0] === messages.rect[0];
   for (const id of ['metric-conversations', 'metric-messages', 'metric-Received', 'metric-Sent']) {
     if (oldOverview !== newOverview) {
       shifted.add(id);
@@ -42,10 +38,7 @@ function checkDashboardChange(previous, frame, issues) {
         issues.add(`${id}: missing or present outside its overview`);
       }
     } else if (newOverview === 'true') {
-      const delta = connectionShift + (narrow && id !== 'metric-conversations' ? overviewShift : 0);
-      if (delta) shifted.add(id);
-      check(id, (before, after) => before[1] + delta === after[1]
-        && [0, 2, 3].every(index => before[index] === after[index]));
+      check(id, (before, after) => before.every((value, index) => value === after[index]));
     }
   }
   return { shifted, sources: source => shifted.has(source.region) };

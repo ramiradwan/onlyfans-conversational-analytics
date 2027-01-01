@@ -1,4 +1,4 @@
-import { inboxCommand, readStoreData } from './startupReadiness';
+import { inboxCommand, ownRead, readStoreData } from './startupReadiness';
 import type { HistorySettings, UpdateHistorySettingsRequest } from '../protocol';
 import {
   integer,
@@ -118,7 +118,7 @@ export function createHistorySettingsApi(
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
           method: 'GET',
-          signal,
+          signal: ownRead(signal),
         }),
       );
     },

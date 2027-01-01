@@ -1,12 +1,14 @@
 import { webcrypto } from 'node:crypto';
 
 import { ThemeProvider } from '@mui/material/styles';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { limitedQuestions } from './questionFixture';
 import { asPhrase, exportFixture, normalization, subjectId, recurringSavedFixture, reportFixture, reportRequest } from './recurringMentionsFixture';
+import { FindingsClientError } from '../src/analytics/findingsClient';
+import { FindingsContractError } from '../src/analytics/findingsContract';
 import { createRecurringMentionsClient, exportRecurringReport, parseRecurringReport, resolveRecurringQuote, type RecurringMentionsClient, type RecurringReportRequest } from '../src/analytics/recurringMentions';
 import { parseSavedPreview } from '../src/analytics/textAnalysisContract';
 import { RecurringMentionsReport } from '../src/components/analytics/RecurringMentionsReport';
@@ -14,7 +16,8 @@ import { findingsAccount, findingsBaselineFixture, findingsSource } from '../src
 import { acceptReadiness, startReadiness } from '../src/services/startupReadiness';
 import { analyticsStore } from '../src/store/analyticsStore';
 import { theme } from '../src/theme';
-import { announcements, longGap } from './renewal';
+import { PageHeader, pageStatus } from './pageHeader';
+import { announcements, longGap, pass } from './renewal';
 
 const signal = () => new AbortController().signal;
 function fixture() {
@@ -27,38 +30,142 @@ function fixture() {
 }
 beforeEach(() => vi.stubGlobal('crypto', webcrypto));
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+const nextBaseline = { ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+/** Stops the clock of the page. The digests run on, so what follows them is waited for with `until`. */
+const stopClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+async function until(check: () => void) {
+  for (const end = performance.now() + 5000; ;) {
+    await act(() => new Promise<void>(resolve => { setImmediate(resolve); }));
+    try { check(); return; } catch (error) { if (performance.now() > end) throw error; }
+  }
+}
 
 describe('Recurring mentions', () => {
   it.each([
-    ['report_publication_changed', 503, true],
-    ['report_expired', 503, false],
-    ['report_publication_changed', 404, false],
-  ] as const)('refreshes only a stale publication (%s, %i)', async (code, status, shouldRefresh) => {
-    const updated = { ...findingsBaselineFixture, publication_id: '1123456789ab4def8123456789abcdef', publication_revision: 3 };
+    [503, true],
+    [404, false],
+  ] as const)('refreshes a stale publication and leaves a refusal (%i)', async (status, shouldRefresh) => {
     const fetcher = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ detail: { code } }, { status }))
-      .mockResolvedValueOnce(Response.json(reportFixture({ ...reportRequest, baseline: updated })));
+      .mockResolvedValueOnce(Response.json({ detail: { code: 'report_publication_changed' } }, { status }))
+      .mockResolvedValueOnce(Response.json(reportFixture({ ...reportRequest, baseline: nextBaseline })));
     const client = createRecurringMentionsClient(fetcher);
     function Report() {
       const [baseline, setBaseline] = useState(findingsBaselineFixture);
       return <RecurringMentionsReport account={findingsAccount} baseline={baseline} client={client}
-        onRefreshBaseline={() => { if (fetcher.mock.calls.length) setBaseline(updated); }} />;
+        onRefreshBaseline={() => { if (fetcher.mock.calls.length) setBaseline(nextBaseline); }} />;
     }
     render(<ThemeProvider theme={theme}><Report /></ThemeProvider>);
     if (shouldRefresh) await screen.findByText('2 fans · 2 messages');
-    else await screen.findByText(/couldn’t open the saved report/);
+    else expect(await screen.findByText('Your report isn’t available for this account.')).toBeTruthy();
     const pins = fetcher.mock.calls.map(([url]) => new URL(String(url), location.origin).searchParams.get('expected_publication_id'));
-    expect(pins).toEqual(shouldRefresh ? [findingsBaselineFixture.publication_id, updated.publication_id] : [findingsBaselineFixture.publication_id]);
+    expect(pins).toEqual(shouldRefresh ? [findingsBaselineFixture.publication_id, nextBaseline.publication_id] : [findingsBaselineFixture.publication_id]);
   });
-  it('stops after one automatic refresh if the publication changes again', async () => {
+  it('asks for the new publication once at once, and after that only with its repeats', async () => {
     const fetcher = vi.fn<typeof fetch>(async () => Response.json({ detail: { code: 'report_publication_changed' } }, { status: 503 }));
     const client = createRecurringMentionsClient(fetcher);
     const refresh = vi.fn();
-    render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
-      client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
-    await screen.findByText(/couldn’t open the saved report/);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    const asked = () => [fetcher.mock.calls.length, refresh.mock.calls.length];
+    stopClock();
+    try {
+      render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+        client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
+      await until(() => expect(asked()).toEqual([2, 1]));
+      await pass(1900);
+      expect(asked()).toEqual([2, 1]);
+      await pass(100);
+      await until(() => expect(asked()).toEqual([3, 2]));
+    } finally { vi.useRealTimers(); }
+  });
+  it('repeats a failed read of the report by itself and says so only when it lasts', async () => {
+    let status = 503;
+    const fetcher = vi.fn<typeof fetch>(async () => status === 200 ? Response.json(reportFixture())
+      : Response.json({ detail: { code: 'report_expired' } }, { status }));
+    const client = createRecurringMentionsClient(fetcher);
+    const refresh = vi.fn();
+    const attempts = (count: number) => until(() => expect(fetcher).toHaveBeenCalledTimes(count));
+    stopClock();
+    try {
+      render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+        client={client} onRefreshBaseline={refresh} /></ThemeProvider>);
+      await attempts(1);
+      await pass(2000);
+      await attempts(2);
+      await pass(4000);
+      await attempts(3);
+      expect(screen.getByRole('button', { name: 'Your report couldn’t load. Show details' })).toBeTruthy();
+      await pass(6000);
+      status = 200;
+      await pass(2000);
+      await until(() => expect(screen.getByText('2 fans · 2 messages')).toBeTruthy());
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      expect(new Set(fetcher.mock.calls.map(([url]) => String(url))).size).toBe(1);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['repeats', 'none'] as const)('keeps the phrases of the last report unless the account doesn’t have it (%s)', async recovery => {
+    const client = fixture();
+    const show = (baseline = findingsBaselineFixture) => <ThemeProvider theme={theme}><PageHeader />
+      <RecurringMentionsReport account={findingsAccount} baseline={baseline} client={client} onRefreshBaseline={vi.fn()} /></ThemeProvider>;
+    const page = render(show());
+    const phrases = await screen.findByText('2 fans · 2 messages');
+    const before = pageStatus();
+    const read = client.report.getMockImplementation()!;
+    client.report.mockClear().mockRejectedValue(new FindingsClientError('error', 'failed', recovery));
+    stopClock();
+    try {
+      page.rerender(show(nextBaseline));
+      await until(() => expect(client.report).toHaveBeenCalledTimes(1));
+      if (recovery === 'none') {
+        await until(() => expect(screen.getByText('Your report isn’t available for this account.')).toBeTruthy());
+        expect(phrases.isConnected).toBe(false);
+        await pass(60_000);
+        expect(client.report).toHaveBeenCalledTimes(1);
+        return;
+      }
+      await pass(2900);
+      expect([phrases.isConnected, pageStatus()]).toEqual([true, before]);
+      await pass(100);
+      expect(screen.getByRole('button', { name: /Your report couldn’t update/ })).toBeTruthy();
+      expect([phrases.isConnected, screen.queryByRole('alert')]).toEqual([true, null]);
+      client.report.mockImplementation(read);
+      await pass(30_000);
+      await until(() => expect(pageStatus()).toEqual(before));
+      expect(screen.getByText('2 fans · 2 messages')).toBeTruthy();
+      expect(client.report.mock.lastCall![0].baseline).toEqual(nextBaseline);
+    } finally { vi.useRealTimers(); }
+  });
+  it('starts at the first page again when the place in the list is refused', async () => {
+    const client = fixture();
+    client.report.mockImplementation(async request => {
+      if (request.evidenceCursor) throw new FindingsClientError('error', '', 'invalid');
+      const result = reportFixture({ ...request, rowCursor: null });
+      Object.assign(result.evidence_page, { total: 21, has_more: true, next_cursor: 'quotes' });
+      return result;
+    });
+    render(<ThemeProvider theme={theme}><PageHeader /><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+      client={client} onRefreshBaseline={vi.fn()} /></ThemeProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Next messages' }));
+    await waitFor(() => expect(client.report.mock.calls.map(([r]) => r.evidenceCursor).slice(-2)).toEqual(['quotes', null]));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Next messages' }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByRole('button', { name: /^Taylor/ })).toBeTruthy();
+    expect(screen.queryByText(/couldn’t load/)).toBeNull();
+  });
+  it('doesn’t start again and again when every place in the list is refused', async () => {
+    const client = fixture();
+    client.report.mockImplementation(async request => {
+      if (request.subjectId !== null) throw new FindingsClientError('error', '', 'invalid');
+      const result = reportFixture(request);
+      result.row_page.items.push({ ...structuredClone(result.row_page.items[0]), subject_id: 7, literal_key: 'other' });
+      result.row_page.total = 2;
+      return result;
+    });
+    render(<ThemeProvider theme={theme}><PageHeader /><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+      client={client} onRefreshBaseline={vi.fn()} /></ThemeProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: /other.*fans/ }));
+    await waitFor(() => expect(client.report.mock.calls.map(([r]) => r.subjectId)).toEqual([null, 7, null, 7]));
+    expect(await screen.findByText(/couldn’t load/)).toBeTruthy();
+    expect(client.report).toHaveBeenCalledTimes(4);
   });
   it('verifies the two distinct senders in the actual saved preview shape and keeps generic previews separate', async () => {
     const value = recurringSavedFixture(), id = value.output.contribution_id;
@@ -200,7 +307,7 @@ describe('Recurring mentions', () => {
     await screen.findByRole('button', { name: /^Taylor/ });
     client.evidence.mockImplementation(async (ref) => findingsSource(ref, { direction: 'outbound' }));
     fireEvent.click(screen.getByRole('button', { name: /^Riley/ }));
-    await screen.findByText(/couldn’t open this message/);
+    await screen.findByRole('button', { name: /This message couldn’t load/ }, { timeout: 5000 });
     expect(screen.queryByRole('article', { name: 'Inbound message' })).toBeNull();
     expect(refresh).not.toHaveBeenCalled();
   });
@@ -249,28 +356,52 @@ it('opens a long phrase without overflowing and keeps timeout feedback in the qu
     client={client} onRefreshBaseline={vi.fn()} /></ThemeProvider>);
   const title = await screen.findByRole('heading', { name: label });
   expect(getComputedStyle(title).overflowWrap).toBe('anywhere');
-  fireEvent.click(screen.getByRole('button', { name: /^Taylor/ }));
-  expect(await screen.findByText('Opening this message took too long.')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('This message can’t be opened right now.')).toBeTruthy();
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(screen.getByRole('button', { name: /^Taylor/ }));
+    await act(async () => vi.advanceTimersByTimeAsync(3100));
+    expect(screen.getByRole('button', { name: /This message couldn’t load/ })).toBeTruthy();
+    expect(title.isConnected).toBe(true);
+  } finally { vi.useRealTimers(); }
 });
 
-it('offers a local retry only after the saved report lookup is unavailable', async () => {
+it('marks the title when the lookup of a newer report fails, and keeps the shown one', async () => {
   const refresh = vi.fn();
-  const previous = analyticsStore.getState().publicationStatus;
+  const { publicationStatus, publicationFailure } = analyticsStore.getState();
+  try {
+    render(<ThemeProvider theme={theme}><PageHeader /><RecurringMentionsReport account={findingsAccount} baseline={findingsBaselineFixture}
+      client={fixture()} onRefreshBaseline={refresh} /></ThemeProvider>);
+    const title = await screen.findByRole('heading', { level: 2 });
+    act(() => analyticsStore.setState({ publicationStatus: 'available', publicationFailure: {
+      recovery: 'repeats', since: Date.now(), next: null, answer: null } }));
+    expect(screen.getByRole('button', { name: /Your report couldn’t update/ })).toBeTruthy();
+    expect(title.isConnected).toBe(true);
+  } finally {
+    act(() => analyticsStore.setState({ publicationStatus, publicationFailure }));
+  }
+});
+
+it('offers another try only where the lookup of the saved report can succeed with it', async () => {
+  const refresh = vi.fn();
+  const { publicationStatus, publicationFailure } = analyticsStore.getState();
   analyticsStore.setState({ publicationStatus: 'pending' });
   try {
     render(<ThemeProvider theme={theme}><RecurringMentionsReport account={findingsAccount} baseline={null}
       client={fixture()} onRefreshBaseline={refresh} /></ThemeProvider>);
     expect(screen.queryByRole('button', { name: /Try again|Check for report updates/ })).toBeNull();
-    act(() => analyticsStore.setState({ publicationStatus: 'unavailable' }));
-    const status = screen.getByText('The saved report is unavailable right now.');
-    expect(status.textContent).toBe('The saved report is unavailable right now.');
-    expect(status.compareDocumentPosition(screen.getByRole('button', { name: 'Try again' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(refresh).toHaveBeenCalledTimes(1);
+    act(() => analyticsStore.setState({ publicationStatus: 'unavailable', publicationFailure: null }));
+    expect(screen.getByText('Your report isn’t ready yet.')).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+    for (const recovery of ['repeats', 'none'] as const) {
+      act(() => analyticsStore.setState({ publicationFailure: { recovery,
+        since: Date.now(), next: null, answer: null } }));
+      if (recovery === 'none') expect(screen.getByText('Your report isn’t available for this account.')).toBeTruthy();
+      else expect(screen.getByRole('button', { name: /Your report couldn’t load/ })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    }
+    expect(refresh).not.toHaveBeenCalled();
   } finally {
-    act(() => analyticsStore.setState({ publicationStatus: previous }));
+    act(() => analyticsStore.setState({ publicationStatus, publicationFailure }));
   }
 });
 
@@ -462,6 +593,79 @@ it('expands one fan in place and opens the earlier message with its own referenc
   expect(refreshed.isConnected).toBe(false);
 });
 
+describe('The earlier messages of a fan that can’t be read', () => {
+  const client = fixture();
+  const page = reportFixture();
+  page.evidence_page.items[0].additional_messages = 1;
+  const row = page.row_page.items[0];
+  row.supporting_messages = row.occurrences = 3;
+  page.coverage = { ...page.coverage!, complete_messages: 3, uncertain_messages: 0 };
+  const next = { ...structuredClone(page), publication: { ...page.publication, publication_id: nextBaseline.publication_id } };
+  const earlier = async (request: RecurringReportRequest) => {
+    const answer = structuredClone(page);
+    const [old] = answer.evidence_page.items;
+    old.additional_messages = 0;
+    old.text = old.text.replace('and item', 'in the past');
+    old.reference = { ...old.reference, message_ref: 'm1:' + 'c'.repeat(64), report_publication: request.baseline.publication_id };
+    return { ...answer, publication: { ...page.publication, publication_id: request.baseline.publication_id }, speaker_ref: old.speaker_ref,
+      evidence_page: { ...answer.evidence_page, total: 1, items: [old] } };
+  };
+  const view = (value: typeof page) => <ThemeProvider theme={theme}>
+    <RecurringMentionsReport account={findingsAccount} baseline={{ ...findingsBaselineFixture, ...value.publication }}
+      client={client} onRefreshBaseline={vi.fn()} initialPage={value} />
+  </ThemeProvider>;
+  const fan = () => screen.getAllByRole('button', { name: /^Taylor/ })[0].parentElement!;
+  const usable = () => [screen.getByRole('button', { name: 'Export report' }), screen.getAllByRole('button', { name: /^Taylor/ })[0]]
+    .map(button => !(button as HTMLButtonElement).disabled);
+  beforeEach(() => { client.report.mockReset().mockImplementation(earlier); });
+  afterEach(() => vi.useRealTimers());
+
+  it.each([
+    ['refused', () => Promise.reject(new FindingsClientError('unavailable', '')), 0, /Earlier messages are no longer available\.$/],
+    ['unreadable', () => Promise.reject(new FindingsContractError()), 2900, null],
+    ['failing', () => Promise.reject(new FindingsClientError('error', '')), 2900, null],
+    ['without an answer', () => new Promise<never>(() => {}), 11_900, null],
+  ])('leaves the new report usable: %s', async (_, answer, quietly, words) => {
+    const mounted = render(view(page));
+    fireEvent.click(await screen.findByRole('button', { name: '1 more from this fan' }));
+    await screen.findByRole('button', { name: /in the past/ });
+    client.report.mockReset().mockImplementation(answer);
+    stopClock();
+    mounted.rerender(view(next));
+    await until(() => expect(client.report).toHaveBeenCalledOnce());
+    if (quietly) {
+      await pass(quietly);
+      expect(fan().textContent).toMatch(/Loading…$/);
+      await pass(2200);
+    }
+    if (words) await until(() => expect(fan().textContent).toMatch(words));
+    else expect(screen.getByRole('button', { name: /Earlier messages couldn’t load/ })).toBeTruthy();
+    expect(usable()).toEqual([true, true]);
+    const reads = client.report.mock.calls.length;
+    await pass(60_000);
+    if (!quietly) expect(client.report).toHaveBeenCalledTimes(reads);
+    client.report.mockImplementation(earlier);
+    if (quietly) await pass(45_000);
+    else return;
+    await until(() => expect(fan().textContent).toMatch(/in the past.*Show less$/));
+  });
+
+  it('repeats the first read by itself, and a new report replaces it', async () => {
+    client.report.mockRejectedValue(new FindingsClientError('error', ''));
+    stopClock();
+    const mounted = render(view(page));
+    await until(() => expect(screen.getByRole('button', { name: '1 more from this fan' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '1 more from this fan' }));
+    await until(() => expect(client.report).toHaveBeenCalledOnce());
+    await pass(2000);
+    await until(() => expect(client.report).toHaveBeenCalledTimes(2));
+    client.report.mockImplementation(earlier);
+    mounted.rerender(view(next));
+    await until(() => expect(fan().textContent).toMatch(/in the past.*Show less$/));
+    expect(client.report.mock.lastCall![0].baseline.publication_id).toBe(nextBaseline.publication_id);
+  });
+});
+
 it('withdraws the phrase, count, names and open card at expiry even during a replacement read', async () => {
   const client = fixture();
   const page = reportFixture();
@@ -596,6 +800,55 @@ it('keeps the first 20 positions and a visible selection when an arrival displac
   expect(screen.getByRole('button', { name: 'Next phrases' })).toHaveProperty('disabled', false);
   fireEvent.click(reveal);
   expect(screen.getByRole('button', { name: /phrase 01/ })).toBeTruthy();
+});
+
+describe('The messages of a phrase that can’t be read', () => {
+  async function choose(error: Error) {
+    const { client } = fullPageUpdate();
+    await screen.findByRole('heading', { name: 'phrase 02' });
+    const read = client.report.getMockImplementation()!;
+    client.report.mockRejectedValue(error);
+    stopClock();
+    fireEvent.click(screen.getByRole('button', { name: /phrase 03/ }));
+    await until(() => expect(client.report).toHaveBeenCalledOnce());
+    const pressed = () => screen.getAllByRole('button', { pressed: true }).map(row => row.dataset.resultKey);
+    return { client, pressed, answer: () => client.report.mockImplementation(read) };
+  }
+  const pane = () => screen.getByRole('region', { name: 'phrase 03' }).textContent;
+  afterEach(() => vi.useRealTimers());
+
+  it('leaves the phrases and the name of the chosen one, and repeats by itself', async () => {
+    const { pressed, answer } = await choose(new FindingsClientError('error', 'failed'));
+    await pass(2900);
+    expect(pane()).toMatch(/^phrase 03\d+ fans · \d+ messages$/);
+    await pass(100);
+    expect(screen.getByRole('button', { name: 'Messages couldn’t load. Show details' })).toBeTruthy();
+    expect(pressed()).toEqual(['phrase 03']);
+    expect([screen.queryByRole('alert'), screen.queryByRole('button', { name: 'Try again' })]).toEqual([null, null]);
+    answer();
+    await pass(30_000);
+    await until(() => expect(pane()).not.toMatch(/couldn’t load|Loading/));
+    expect(pressed()).toEqual(['phrase 03']);
+  });
+  it('returns to the phrase before it', async () => {
+    const { pressed, answer } = await choose(new FindingsClientError('unavailable', 'refused'));
+    await until(() => expect(screen.getByText('These messages are no longer available.')).toBeTruthy());
+    expect([pressed(), screen.queryByRole('alert'), screen.queryByRole('button', { name: 'Try again' })]).toEqual([['phrase 03'], null, null]);
+    answer();
+    fireEvent.click(screen.getByRole('button', { name: /phrase 02/ }));
+    await until(() => expect(screen.getByRole('region', { name: 'phrase 02' }).textContent).not.toMatch(/Loading|available/));
+    expect(pressed()).toEqual(['phrase 02']);
+  });
+  it('offers another try after an answer that can’t be read', async () => {
+    const { client, pressed, answer } = await choose(new FindingsContractError());
+    await pass(3100);
+    expect(screen.getByRole('button', { name: 'Messages couldn’t load. Show details' })).toBeTruthy();
+    expect(client.report.mock.calls.length).toBeGreaterThan(1);
+    answer();
+    await pass(30_000);
+    await until(() => expect(pane()).not.toMatch(/couldn’t load|Loading/));
+    expect(pressed()).toEqual(['phrase 03']);
+  });
 });
 
 it('closes the old quote and resets message paging when the same message also contains the visible replacement phrase', async () => {

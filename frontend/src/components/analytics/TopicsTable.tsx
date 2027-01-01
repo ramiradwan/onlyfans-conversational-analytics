@@ -8,9 +8,9 @@ import {
 } from '../../analytics';
 import { componentTokens, layoutTokens } from '../../theme';
 import { barArrival } from '../../theme/presentationMotion';
+import { ReadShape } from '../ui/ReadShape';
 import { ReservedRegion } from '../ui/ReservedRegion';
 import { ResultSlot } from '../ui/ResultSlot';
-import { ComingValue } from '../ui/Skeletons';
 
 // The table shows once its panel holds topicTableMinWidth, and the list shows below that.
 const tableFits = `@container topics (min-width: ${componentTokens.analytics.topicTableMinWidth})`;
@@ -76,8 +76,8 @@ interface TopicRow {
 }
 
 // Rows as high as the finished ones, so the topics take their places.
-const comingRows: TopicRow[] = ['6.5em', '5em', '7.5em', '5.5em', '6em'].map((width) =>
-  ({ id: width, name: <ComingValue width={width} radius={4} />, bar: 0, values: null }));
+const comingRows: TopicRow[] = ['6.5em', '5em', '7.5em', '5.5em', '6em'].map((width, index) =>
+  ({ id: width, name: <ReadShape kind="text" width={width} step={index} />, bar: 0, values: null }));
 
 function topicRows(topics: readonly AnalyticsTopicMetric[]): TopicRow[] {
   const maximum = Math.max(1, ...topics.map((topic) => topic.volume));
@@ -128,15 +128,15 @@ export function TopicsTable({ topics }: TopicsTableProps) {
   const rows = topics ? topicRows(topics) : comingRows;
   const countWidth = `${Math.max(3, ...rows.map(({ values }) => values?.count.length ?? 0))}ch`;
   const columnStyle = { '--topic-count-width': countWidth } as CSSProperties;
-  const track = (bar: number) => <BarTrack aria-hidden="true" data-visual="topic-track"><Bar style={{ width: `${bar}%` }} /></BarTrack>;
+  const track = (bar: number, step: number) => <BarTrack aria-hidden="true" data-visual="topic-track">{topics ? <Bar style={{ width: `${bar}%` }} /> : <ReadShape kind="bar" step={step} />}</BarTrack>;
 
   const list = (
     <ul aria-label="Topics">
-      {rows.map(({ id, name, bar, values }) => (
+      {rows.map(({ id, name, bar, values }, index) => (
         <NarrowTopic key={id}>
           <Typography component="p" variant="subtitle2">{name}</Typography>
           <MagnitudeCell $labelled>
-            {track(bar)}
+            {track(bar, index)}
             <Typography component="span" variant="body2" sx={{ fontVariantNumeric: 'tabular-nums' }}>
               {values ? <><Typography component="span" variant="numericBody">{values.count}</Typography> messages</> : '\u00a0'}
             </Typography>
@@ -160,17 +160,17 @@ export function TopicsTable({ topics }: TopicsTableProps) {
         </tr>
       </thead>
       <tbody>
-        {rows.map(({ id, name, bar, values }) => (
+        {rows.map(({ id, name, bar, values }, index) => (
           <tr role="row" key={id}>
             <td>{name}</td>
             <td>
               <MagnitudeCell>
-                {track(bar)}
+                {track(bar, index)}
                 <Typography component="span" variant="numericBody">{values?.count ?? '\u00a0'}</Typography>
               </MagnitudeCell>
             </td>
-            <td>{values?.share}</td>
-            <td>{values?.trend}</td>
+            <td>{values?.share ?? <ReadShape kind="text" width={44} step={index} />}</td>
+            <td>{values?.trend ?? <ReadShape kind="text" width={52} step={index} />}</td>
           </tr>
         ))}
       </tbody>

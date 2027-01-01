@@ -1,49 +1,57 @@
-import { ZodError } from 'zod';
-
-import { bridgeTransportStore, isAway, type BridgeTransportStore } from './transportStore';
-import { AnalyticsClientError, AnalyticsContractError } from '../analytics';
+import { bridgeTransportStore, isAway } from './transportStore';
+import { AnalyticsClientError } from '../analytics';
 import { FindingsClientError } from '../analytics/findingsClient';
-import { FindingsContractError } from '../analytics/findingsContract';
-import { LiteralsContractError } from '../analytics/literalsContract';
-import { analyticsDeadline, readiness, type Store } from '../services/startupReadiness';
+import { MessageApiError } from '../services/messageApi';
+import { QuestionApiError } from '../services/questionApi';
+import { analyticsDeadline, answerTo, type ReadSignal, type Store } from '../services/startupReadiness';
+import { CONNECTION_GRACE_MS } from '../utils/connectionGrace';
+import { recoveryOfStatus, type ReadFailure, type Recovery } from '../utils/failure';
 
-function canRepeat(error: unknown) {
-  if (error instanceof AnalyticsClientError) return !error.status || error.status >= 500;
-  if (error instanceof FindingsClientError) return error.retryable;
-  return !(error instanceof AnalyticsContractError || error instanceof FindingsContractError ||
-    error instanceof LiteralsContractError || error instanceof ZodError || error instanceof SyntaxError ||
-    error instanceof DOMException && error.name === 'AbortError');
+/** What follows a failed read. */
+export function recoveryOf(error: unknown): Recovery {
+  if (error instanceof QuestionApiError && error.state === 'stale') return 'none';
+  if (error instanceof FindingsClientError) return error.recovery;
+  return error instanceof AnalyticsClientError || error instanceof QuestionApiError || error instanceof MessageApiError
+    ? recoveryOfStatus(error.status) : 'repeats';
 }
 
-// The deadline belongs to one attempt. The quiet interval spans all its retries. A lost connection ends the attempt,
-// and the next one starts when it is back.
+// The deadline belongs to one attempt. The quiet interval starts with the first and spans the others. A lost connection ends the attempt.
+// The next one starts after a pause, or at once when the connection or the window is back.
 export class ResultRead {
-  private timer?: ReturnType<typeof setTimeout>;
   private notice?: ReturnType<typeof setTimeout>;
   private started?: number;
   private delay = 2000;
   private stopWaiting?: () => void;
+  private failure?: ReadFailure;
+  private shown = false;
+  private signal?: AbortSignal;
 
-  constructor(private readonly store: Store = 'analytics',
-    private readonly transport: Pick<BridgeTransportStore, 'getState' | 'subscribe'> = bridgeTransportStore) {}
+  constructor(private readonly store: Store,
+    private readonly transport: { getState(): Parameters<typeof isAway>[0]; subscribe(listener: () => void): () => void } = bridgeTransportStore) {}
 
-  get retrying() { return this.timer !== undefined || this.stopWaiting !== undefined; }
+  get retrying() { return this.failure?.recovery === 'repeats'; }
 
   reset() {
     this.stopWaiting?.();
     this.stopWaiting = undefined;
-    clearTimeout(this.timer);
+    this.startOver();
+    this.shown = false;
+    this.failure = undefined;
+  }
+
+  private startOver() {
     clearTimeout(this.notice);
-    this.started = this.notice = this.timer = undefined;
+    this.started = this.notice = undefined;
     this.delay = 2000;
   }
 
-  async run<T>(controller: AbortController, load: () => Promise<T>) {
+  async run<T>(controller: AbortController, load: (signal: ReadSignal) => Promise<T>) {
+    this.signal = controller.signal;
     const checkConnection = () => { if (isAway(this.transport.getState())) controller.abort(new TypeError('No connection')); };
     checkConnection();
     controller.signal.throwIfAborted();
-    clearTimeout(this.timer);
-    this.started ??= Date.now();
+    this.stopWaiting?.();
+    this.started ??= performance.now();
     const { signal } = controller;
     const cancel = analyticsDeadline(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), this.store);
     const stopped = Promise.withResolvers<never>();
@@ -51,7 +59,7 @@ export class ResultRead {
     signal.addEventListener('abort', abort);
     const unsubscribe = this.transport.subscribe(checkConnection);
     try {
-      return await Promise.race([load(), stopped.promise]);
+      return await Promise.race([load(signal as ReadSignal), stopped.promise]);
     } finally {
       cancel();
       unsubscribe();
@@ -59,25 +67,56 @@ export class ResultRead {
     }
   }
 
-  failed(error: unknown, repeat: () => void, show?: () => void) {
-    if (!canRepeat(error)) { this.reset(); return false; }
-    const next = () => { if (!readiness() || readiness()?.[this.store] === 'ready') repeat(); };
-    if (isAway(this.transport.getState())) {
+  /** Repeats a read that can still succeed. `show` tells the page about the failure: at once when nothing follows,
+   * else once the quiet interval is over and again for every later failure. */
+  failed(error: unknown, repeat: () => void, show?: (failure: ReadFailure) => void) {
+    const { signal } = this;
+    const recovery = recoveryOf(error);
+    const status = error instanceof QuestionApiError || error instanceof MessageApiError || error instanceof AnalyticsClientError
+      ? error.status : null;
+    const answer = (signal && answerTo(signal)) ?? (status ? String(status) : null);
+    const failure = { recovery, since: this.failure?.since ?? Date.now(), next: null,
+      answer: answer !== '200' ? answer : signal?.aborted ? null : 'unreadable' };
+    if (recovery !== 'repeats') {
       this.reset();
-      this.stopWaiting = this.transport.subscribe(() => {
-        if (isAway(this.transport.getState())) return;
-        this.reset();
-        next();
-      });
-      return true;
+      this.failure = failure;
+      show?.(failure);
+      return false;
     }
-    clearTimeout(this.timer);
-    this.timer = setTimeout(next, this.delay);
-    this.delay = Math.min(30000, 2 * this.delay);
-    if (show && !this.notice) {
-      const remaining = 12000 - (Date.now() - (this.started ?? Date.now()));
-      if (remaining > 0) this.notice = setTimeout(show, remaining);
-      else show();
+    this.stopWaiting?.();
+    let away = isAway(this.transport.getState());
+    if (away) this.startOver();
+    const told = { ...failure, next: away ? null : Date.now() + this.delay };
+    this.failure = told;
+    // A repeat can start while its store isn't ready. The read then waits for it, without its deadline.
+    const again = () => {
+      if (away) return;
+      this.stopWaiting?.();
+      // A returning window or connection can bring the next attempt forward.
+      if (this.shown && (!told.next || told.next > Date.now())) show?.({ ...told, next: Date.now() });
+      repeat();
+    };
+    const timer = away ? undefined : setTimeout(again, this.delay);
+    const connection = this.transport.subscribe(() => {
+      if (isAway(this.transport.getState())) away = true;
+      else if (away) { away = false; this.startOver(); again(); }
+    });
+    const seen = () => { if (!away && !document.hidden) again(); };
+    document.addEventListener('visibilitychange', seen);
+    this.stopWaiting = () => {
+      this.stopWaiting = undefined;
+      clearTimeout(timer);
+      connection();
+      document.removeEventListener('visibilitychange', seen);
+    };
+    if (!away) this.delay = Math.min(30000, 2 * this.delay);
+    if (show) {
+      // The last failure decides what the page says.
+      clearTimeout(this.notice);
+      const tell = () => { this.shown = true; show(told); };
+      const remaining = CONNECTION_GRACE_MS - (performance.now() - (this.started ??= performance.now()));
+      if (this.shown || !away && remaining <= 0) tell();
+      else if (!away) this.notice = setTimeout(tell, remaining);
     }
     return true;
   }

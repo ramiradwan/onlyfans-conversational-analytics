@@ -1,5 +1,5 @@
 import { Alert, Button, Link, MenuItem, Stack, TextField, Typography } from '@mui/material';
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useStore } from 'zustand';
 
 import { MessageCard } from './MessageCard';
@@ -9,6 +9,7 @@ import { previewEngineAcquisitionApi, type EngineAcquisitionApi } from '../../ap
 import { watchModel } from '../../hooks/watchModel';
 import type { BridgeSessionPayload } from '../../protocol';
 import { nlpDependenciesApi, type NlpDependencyProfile } from '../../services/nlpDependenciesApi';
+import type { Failure } from '../../services/startupCopy';
 import { textAnalysisScopeHeld, textAnalysisScopeKey, textAnalysisScopeReady } from '../../store/textAnalysisExecutionStore';
 import { createTextAnalysisPreviewStore } from '../../store/textAnalysisPreviewStore';
 import { bridgeTransportStore } from '../../store/transportStore';
@@ -16,6 +17,8 @@ import { useUserRole, useUserStore } from '../../store/userStore';
 import { EngineDependencyControls } from '../EngineDependencyControls';
 import { approvedTextAnalysisProfile, type TextAnalysisControlProps } from '../TextAnalysisExecutionControls';
 import { Panel, SectionHeader } from '../ui';
+import { Missing } from '../ui/Missing';
+import { ReadShape } from '../ui/ReadShape';
 
 const number = new Intl.NumberFormat();
 const taskLabel = (task: string) => task === 'message_topics' ? 'Topics' : 'Exact mentions';
@@ -96,9 +99,19 @@ function Summary({ item, offset, ready, onPage, onSource }: { item: PreviewSumma
     </Stack>
   </Stack>;
 }
-export function TextAnalysisPreviews(props: PreviewProps) {
+
+function PreviewPanel({ children, failure, recurring }: { children?: ReactNode; failure?: Failure; recurring?: boolean }) {
+  return <Panel component="section" aria-label="Text analysis previews">
+    <SectionHeader failure={failure ?? null} title={recurring ? 'Preview recurring mentions' : 'Text analysis previews'}
+      summary={recurring ? 'See a phrase that at least two fans used.' : 'See a preview from your recent messages.'} />
+    {children ?? <Missing failure={failure}><ReadShape kind="text" width="70%" /></Missing>}
+  </Panel>;
+}
+
+export function TextAnalysisPreviews(props: PreviewProps & { accessUnknown?: boolean }) {
   const transport = props.transport ?? bridgeTransportStore;
   const context = useSyncExternalStore(transport.subscribe, transport.getState, transport.getState), role = useUserRole();
+  if (props.accessUnknown) return <PreviewPanel failure={{ missing: 'analytics', recovery: 'invalid' }} />;
   return <PreviewSession key={textAnalysisScopeKey(context, role, props.creatorAccountId)} {...props} transport={transport}
     session={context.session} ready={textAnalysisScopeReady(context, role, props.creatorAccountId)} />;
 }
@@ -146,18 +159,14 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
   const engineAccount = textAnalysisScopeHeld(transport.getState(), useUserStore.getState().role, creatorAccountId) ? creatorAccountId : null;
   return <Stack spacing={2}>
     <EngineDependencyControls account={engineAccount} api={engineApi} selection={recurringProfile ? engineApi.selection : 'preview'} />
-    <Panel component="section" aria-label="Text analysis previews">
-      <SectionHeader
-        title={recurringProfile ? 'Preview recurring mentions' : 'Text analysis previews'}
-        summary={recurringProfile ? 'See a phrase that at least two fans used.' : 'See a preview from your recent messages.'}
-      />
+    <PreviewPanel failure={state.readFailure} recurring={Boolean(recurringProfile)}>
       <Stack spacing={1.75} sx={{ minWidth: 0, overflowWrap: 'anywhere' }} data-journey-state="textanalysis.preview_controls">
-        <Typography role="status" variant="body2" sx={{ minHeight: '1.25rem', lineHeight: '1.25rem', color: 'text.secondary' }}>
+        {state.readFailure ? <Missing failure={state.readFailure}><ReadShape kind="text" width="70%" /></Missing> : <Typography role="status" variant="body2" sx={{ minHeight: '1.25rem', lineHeight: '1.25rem', color: 'text.secondary' }}>
           {state.readStatus === 'waiting' ? 'Waiting for previews…'
             : state.readStatus === 'signedOut' ? <>Session ended. <Link href="/">Sign in again</Link></>
             : state.readStatus === 'creator' ? <Link href="/">Sign in as the creator</Link>
             : state.busy && 'Checking…'}
-        </Typography>
+        </Typography>}
         {state.message && <Alert severity="info">{state.message}</Alert>}
         {state.recoveryOverflow && <Alert severity="warning">Earlier previews still need checking. You can’t start a new one yet.</Alert>}
         {state.recoveryConflict && <Alert severity="warning">We couldn’t check an earlier preview. You can’t start a new one yet.</Alert>}
@@ -227,6 +236,6 @@ function PreviewSession({ creatorAccountId, client, dependenciesApi = nlpDepende
         </Stack>}
       </Stack>
       <MessageCard origin="preview" state={state} actions={store.actions} />
-    </Panel>
+    </PreviewPanel>
   </Stack>;
 }

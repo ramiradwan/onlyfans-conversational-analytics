@@ -4,24 +4,25 @@ import {
   Popover,
   Stack,
   Typography,
-  useMediaQuery,
 } from '@mui/material';
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 
 import { protocolRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import { BrowserExtensionControls } from '../components/BrowserExtensionControls';
 import { CommercialActivationControls } from '../components/CommercialActivationControls';
 import { DashboardOverview, type OverviewProgress } from '../components/dashboard/DashboardOverview';
-import { RecentConversations } from '../components/dashboard/RecentConversations';
+import { OpenInbox, RecentConversations } from '../components/dashboard/RecentConversations';
 import { ReportOverviewRow } from '../components/dashboard/ReportOverviewRow';
 import { MessageHistoryControls } from '../components/MessageHistoryControls';
 import { DashboardConnection, OnboardingEmptyActivity } from '../components/OnboardingEmptyActivity';
 import { SetupPrompt } from '../components/SetupPrompt';
+import { Missing, RestartAdvice, RestartExplained, useReadLight } from '../components/ui/Missing';
 import { OnboardingAction, OnboardingCard, OnboardingSpot, OnboardingStatus } from '../components/ui/OnboardingCard';
+import { ReadShape } from '../components/ui/ReadShape';
 import { RecentConversationsSkeleton } from '../components/ui/Skeletons';
 import { StartupStatus } from '../components/ui/StartupStatus';
-import { StartupCard } from '../components/ui/StateCard';
 import { useInterrupted } from '../hooks/useInterrupted';
+import { quiet, usePageStatus } from '../hooks/usePageStatus';
 import { usePermissions } from '../hooks/usePermissions';
 import { useStartupMessage } from '../hooks/useStartupMessage';
 import type { AnalyticsMetric, HistoricalCoverage } from '../protocol';
@@ -32,7 +33,7 @@ import {
 } from '../services/capabilityLicenseApi';
 import { desktopOnboardingApi, selectAnalysisReadiness, selectCollectionContinuation, selectFullPresentationIntent, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import type { HistorySettingsApi } from '../services/historySettingsApi';
-import { isFailure } from '../services/startupCopy';
+import { asFailure, type Failure } from '../services/startupCopy';
 import { InboxCommandRefused } from '../services/startupReadiness';
 import {
   bridgeTransportStore,
@@ -48,8 +49,8 @@ import {
   coverageProgressPercent,
   formatAdditiveMetric,
   humanizeCoverageReason,
-  humanizeProjectionReason,
   isConfigurationAligned,
+  isCounted,
   isFullyCurrent,
   summarizeMetricEvidence,
   type DataReadiness,
@@ -58,6 +59,7 @@ import {
 import {
   catchingUp,
   extensionConnection,
+  inboxFailure,
   protocolErrorText,
   setupIncomplete,
   SOFTWARE_UPDATE_REQUIRED_TEXT,
@@ -72,8 +74,8 @@ const DETAILS_BUTTON_SX = {
   minWidth: 0,
   px: 0,
 } as const;
-const ISSUE_TONE = { info: 'pending', warning: 'attention', error: 'error' } as const;
-
+/** Lets a text of two lines stand in the row of a button without making it higher, also with large text. */
+const TWO_LINES_IN_ROW = '-7px';
 
 type CreatorDashboardState = Omit<
   Pick<
@@ -106,7 +108,7 @@ type CreatorDashboardState = Omit<
     | 'status'
   > | null;
   protocolError: Pick<NonNullable<BridgeTransportState['protocolError']>, 'code' | 'fatal'> | null;
-  system: Pick<NonNullable<BridgeTransportState['system']>, 'readiness'> | null;
+  system: Pick<NonNullable<BridgeTransportState['system']>, 'readiness' | 'processing_mode' | 'detail'> | null;
 };
 
 interface CreatorDashboardStore {
@@ -134,54 +136,21 @@ function getIssue(
   if (softwareUpdateRequired && !protocolError?.fatal) return {
     title: SOFTWARE_UPDATE_REQUIRED_TEXT, detail: '', severity: 'warning',
   };
-  if (protocolError !== null) {
-    if (recoveryClass(protocolRecovery, protocolError.code) === 'version_incompatible') return {
-      title: protocolErrorText(protocolError), detail: '', severity: 'error', updatesStopped: protocolError.fatal,
-    };
-    if (!protocolError.fatal && hasDisplayedNumbers && state.readModelState !== 'resyncing') return {
-      title: 'Couldn’t check the latest update. Showing your saved counts.', detail: '', severity: 'warning',
-      updatesStopped: state.readModelState === 'degraded',
-    };
-    return {
-      detail: protocolErrorText(protocolError),
-      severity: protocolError.fatal ? 'error' : 'warning',
-      title: 'Connection problem',
-      updatesStopped: protocolError.fatal,
-    };
-  }
+  if (protocolError && recoveryClass(protocolRecovery, protocolError.code) === 'version_incompatible') return {
+    title: protocolErrorText(protocolError), detail: '', severity: 'error', updatesStopped: protocolError.fatal,
+  };
+  if (protocolError?.fatal) return { detail: '', severity: 'error', title: protocolErrorText(protocolError), updatesStopped: true };
+  if (protocolError || inboxFailure('dashboard', state)) return null;
   if (state.readModelState === 'resyncing') {
     return {
-      detail: hasDisplayedNumbers ? 'Showing your last numbers.' : '',
+      detail: '',
       severity: 'info',
       title: 'Refreshing your numbers',
     };
   }
-  if (state.readModelState === 'degraded' && state.connection === 'connected') {
-    return {
-      detail: '', severity: 'warning', updatesStopped: true,
-      title: hasDisplayedNumbers ? 'Couldn’t check the latest update. Showing your saved counts.'
-        : state.viewRevision === null ? 'Numbers unavailable' : 'Updates unavailable',
-    };
-  }
-  if (state.system?.readiness === 'unavailable') {
-    return {
-      detail: humanizeProjectionReason(
-        state.projection.reason,
-        '',
-      ),
-      severity: 'error',
-      title: 'Numbers unavailable',
-    };
-  }
+  if (state.readModelState === 'degraded') return null;
   if (state.viewRevision === null) return null;
-  if (state.projection.status === 'unavailable') {
-    return {
-      detail: '',
-      severity: 'error',
-      title: 'Numbers unavailable',
-    };
-  }
-  if (state.projection.status === 'pending') {
+  if (state.projection.status === 'pending' && !hasDisplayedNumbers) {
     return {
       detail: '',
       severity: 'info',
@@ -216,10 +185,7 @@ function directionSplit(
   outbound: AnalyticsMetric | null | undefined,
   readiness: DataReadiness,
 ): { received: number; sent: number; sample: { count: number; asOf: string } | null } | null {
-  if (readiness.projection.status !== 'current') return null;
-  if (typeof inbound?.value !== 'number' || typeof outbound?.value !== 'number'
-    || inbound.projection_revision !== readiness.projection.projected_revision
-    || outbound.projection_revision !== readiness.projection.projected_revision) return null;
+  if (!isCounted(inbound, readiness.projection) || !isCounted(outbound, readiness.projection)) return null;
   const count = inbound.value + outbound.value;
   const sameSample = Number.isSafeInteger(count) && count === inbound.sample_size && count === outbound.sample_size
     && inbound.as_of === outbound.as_of && inbound.basis === outbound.basis
@@ -233,26 +199,28 @@ function directionSplit(
 function NumbersBasis({
   evidence,
   messagesCounted,
+  notice,
   sample,
   updatesStopped,
 }: {
-  evidence: MetricEvidence;
+  /** Without evidence there are no numbers to explain. Their lines keep their place, and the notice stands there. */
+  evidence: MetricEvidence | null;
   messagesCounted: number | null;
+  notice: ReactNode;
   sample: NonNullable<ReturnType<typeof directionSplit>>['sample'];
   updatesStopped: boolean;
 }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const open = anchor !== null;
+  const open = evidence !== null && anchor !== null;
   const detailsId = useId();
   const titleId = useId();
-  const popoverEdge = useMediaQuery((theme) => theme.breakpoints.up('sm')) ? 'right' : 'left';
   const updated = updatesStopped ? formatLocal(sample?.asOf ?? null, LOCAL_TIME_FORMAT) : null;
-  const start = formatLocal(evidence.observedStart, LOCAL_DATE_FORMAT);
-  const end = formatLocal(evidence.observedEnd, LOCAL_DATE_FORMAT);
+  const start = formatLocal(evidence?.observedStart ?? null, LOCAL_DATE_FORMAT);
+  const end = formatLocal(evidence?.observedEnd ?? null, LOCAL_DATE_FORMAT);
   const rows = [
     {
       label: 'Counts include',
-      value: evidence.partial ? 'Messages synced so far' : 'Your full message history',
+      value: evidence?.partial ? 'Messages synced so far' : 'Your full message history',
     },
     {
       label: 'Messages counted',
@@ -265,31 +233,40 @@ function NumbersBasis({
   ];
 
   return (
-    <Box>
-      <Stack
-        direction={{ xs: 'column', sm: 'row' }}
-        spacing={{ xs: 0.5, sm: 2 }}
-        useFlexGap
-        sx={{ alignItems: { xs: 'flex-start', sm: 'center' }, justifyContent: 'space-between' }}
-      >
-        {sample && sample.count > 0 && <Typography data-dashboard-saved-basis variant="body2" sx={{ color: 'text.secondary' }}>
-          {`Based on ${NUMBER_FORMAT.format(sample.count)} messages saved on this computer so far.${updated ? ` Last updated ${updated}.` : ''}`}
-        </Typography>}
+    <Box data-region-content sx={{ pt: { xs: 1.5, sm: 2.5 } }}>
+      <Box sx={{
+        containerType: 'inline-size', display: 'grid', alignItems: 'center', columnGap: { xs: 1, sm: 2 }, rowGap: 0.5,
+        gridTemplateColumns: { xs: 'minmax(0, 1fr) auto', sm: 'minmax(0, 3fr) minmax(0, 2fr) auto' },
+        gridTemplateRows: { xs: 'auto minmax(calc(1.422rem + 8px), auto)', sm: 'auto' },
+        gridTemplateAreas: { xs: '"basis details" "notice notice"', sm: '"basis notice details"' },
+      }}>
+        {/* A phone has room for the longer text and for the notice from the start, so they move nothing when they come.
+            Where it is narrow, or the text is large, the longer text takes three lines.
+            A wider screen gives the notice a column of its own, so it doesn't move with this text. */}
+        <Box sx={{ gridArea: 'basis', gridColumnEnd: { sm: notice ? 'basis-end' : 'notice-end' }, typography: 'body2', minBlockSize: { xs: '2lh', sm: 0 }, my: { sm: TWO_LINES_IN_ROW },
+          '@container (max-width: 21.5rem)': { minBlockSize: '3lh' } }}>
+          {!evidence && !notice && <ReadShape kind="text" width="min(100%, 520px)" step={3} />}
+          {evidence && sample && sample.count > 0 && <Typography data-dashboard-saved-basis variant="body2" sx={{ color: 'text.secondary' }}>
+            {`Based on ${NUMBER_FORMAT.format(sample.count)} messages saved on this computer so far.${updated ? ` Last updated ${updated}.` : ''}`}
+          </Typography>}
+        </Box>
+        {notice && <Box sx={{ gridArea: evidence ? 'notice' : { xs: '1 / 1 / 2 / -1', sm: 'basis' }, alignSelf: 'stretch', display: 'grid', alignContent: { xs: evidence ? 'center' : 'start', sm: 'center' },
+          my: { xs: evidence ? TWO_LINES_IN_ROW : 0, sm: TWO_LINES_IN_ROW } }}>{notice}</Box>}
         <Button
           aria-controls={open ? detailsId : undefined}
           aria-expanded={open}
           aria-haspopup="dialog"
           onClick={(event) => setAnchor(event.currentTarget)}
           size="small"
-          // Details keeps the end of the row whether or not the basis caption shows.
-          sx={{ ...DETAILS_BUTTON_SX, whiteSpace: 'nowrap', flexShrink: 0, marginInlineStart: { sm: 'auto' } }}
+          // Details keeps the end of the row whether or not a text stands there.
+          sx={{ ...DETAILS_BUTTON_SX, gridArea: 'details', justifySelf: 'end', whiteSpace: 'nowrap', visibility: evidence ? undefined : 'hidden' }}
         >
           Details
         </Button>
-      </Stack>
+      </Box>
       <Popover
         anchorEl={anchor}
-        anchorOrigin={{ horizontal: popoverEdge, vertical: 'bottom' }}
+        anchorOrigin={{ horizontal: 'right', vertical: 'bottom' }}
         id={detailsId}
         onClose={() => setAnchor(null)}
         open={open}
@@ -300,7 +277,7 @@ function NumbersBasis({
             sx: { maxWidth: 360, p: 2 },
           },
         }}
-        transformOrigin={{ horizontal: popoverEdge, vertical: 'top' }}
+        transformOrigin={{ horizontal: 'right', vertical: 'top' }}
       >
         <Typography component="h2" id={titleId} variant="subtitle2" sx={{ mb: 1 }}>
           How these numbers are counted
@@ -387,7 +364,8 @@ export default function CreatorDashboardView({
   const analysis = selectAnalysisReadiness(desktop, state.creatorAccountId);
   const fullAnalyticsReady = analysis.checking ? undefined : analysis.value === null ? null
     : analysis.value.commercial_authority === 'active' && analysis.value.analysis_admission === 'admitted';
-  const startup = useStartupMessage('inbox');
+  const openingMessage = useStartupMessage('dashboard');
+  const startup = typeof openingMessage === 'string' ? openingMessage : null;
   const hasSnapshot = state.viewRevision !== null;
   const readiness: DataReadiness = {
     verified: state.messagesVerified,
@@ -422,9 +400,7 @@ export default function CreatorDashboardView({
   const canShowCollection = collection.current && !activationInProgress && state.creatorAccountId && browser
     && (collection.reviewNeeded || collection.paused) && (collection.actionable || fullAnalyticsReady === true)
     ? state.creatorAccountId : null;
-  const visibleMetrics = metrics.filter(metric => metric?.value !== null && metric?.value !== undefined
-    && metric.projection_revision === readiness.projection.projected_revision
-    && readiness.projection.status === 'current');
+  const visibleMetrics = metrics.filter(metric => isCounted(metric, readiness.projection));
   const hasActivity = state.conversations.length > 0 || visibleMetrics.some(metric => typeof metric?.value === 'number' && metric.value > 0);
   const compact = hasActivity && fullAnalyticsReady === true && !browser?.legal_review_required && browser?.site_access === 'granted';
   const collectionReview = canShowCollection ? collection.paused
@@ -454,8 +430,13 @@ export default function CreatorDashboardView({
   const split = directionSplit(analytics?.inbound_messages, analytics?.outbound_messages, readiness);
   const progress = hasSnapshot ? historyProgress(state.coverage) : null;
   const allZero = !hasActivity && visibleMetrics.length === metrics.length && visibleMetrics.every(metric => metric?.value === 0);
-  const issue = getIssue(state, hasSnapshot && !allZero && visibleMetrics.length > 0,
-    browser?.history_error_code === 'software_update_required');
+  const issue = getIssue(state, hasSnapshot && !allZero && visibleMetrics.length > 0, browser?.history_error_code === 'software_update_required');
+  const missing: Failure | null = !issue && state.connection === 'connected'
+    ? asFailure(openingMessage) ?? inboxFailure('dashboard', state) ?? (state.readModelState === 'degraded' ? { missing: 'dashboard', recovery: 'repeats' } : null)
+    : null;
+  const refused = missing?.recovery === 'none';
+  usePageStatus(missing ? quiet : null);
+  const failed = issue !== null && (issue.severity === 'error' || Boolean(issue.updatesStopped));
   const currentEmpty = hasSnapshot && !hasActivity && issue === null && collecting
     && fullAnalyticsReady === true && analysis.availability === 'current';
   const emptySample = hasSnapshot && allZero && state.coverage.status === 'complete' && fullAnalyticsReady === true && split?.sample?.count === 0
@@ -467,73 +448,77 @@ export default function CreatorDashboardView({
   const hideEmptyOverview = unverifiedEmpty || completeEmpty || waitingForMessages
     || allZero && state.coverage.phase === 'complete' && state.coverage.status === 'partial'
     || !hasActivity && (collectionReview !== null || Boolean(showSetup && !showCommercial));
-  const overviewLoading = !hasSnapshot || allZero;
+  const light = useReadLight(missing);
+  const withoutNumbers = !hasSnapshot || allZero || Boolean(missing && !visibleMetrics.length);
   const showActivation = showCommercial && (showSetup
     || collectionReview && activationAdmitted && !desktop.pending && !collection.reviewOperation);
   const connectionSummary = <DashboardConnection browser={browser} connection={connection}
-    checkingMessages={catchingUp(state)} action={compact ? collectionReview : null}
-    desktopConnected={state.connection === 'connected'} canViewSettings={canViewSettings && !collectionReview} />;
+    checkingMessages={catchingUp(state) && !missing} action={compact ? collectionReview : null}
+    desktopConnected={state.connection === 'connected' && hasSnapshot} canViewSettings={canViewSettings && !collectionReview} />;
+  const opening = !startup && !state.creatorAccountId && !hasSnapshot && issue === null;
+  const showOverview = Boolean(missing) || (!startup || hasSnapshot) && !opening && !hideEmptyOverview;
   const continuation = (!compact && collectionReview) || showActivation ? <Stack spacing={1}>
     {!compact && collectionReview}
     {showActivation && <CommercialActivationControls api={activationApi} onboarding={onboardingApi} creatorAccountId={state.creatorAccountId}
       presentationIntent={fullIntent} dashboard />}
   </Stack> : historyPrompt ?? (hasActivity ? null : showSetup ? <SetupPrompt title="Set up your browser to see your message counts" />
     : completeEmpty || unverifiedEmpty || waitingForMessages ? <OnboardingEmptyActivity unverified={unverifiedEmpty} waitingForMessages={waitingForMessages} collectionOn={collecting} />
-      : hasSnapshot && fullAnalyticsReady === true ? connectionSummary : null);
-  const opening = !startup && !state.creatorAccountId && !hasSnapshot && issue === null;
-  const updatesStopped = Boolean(collection.current && collection.paused || issue?.updatesStopped || state.connection === 'disconnected');
+      : !showOverview && hasSnapshot && fullAnalyticsReady === true ? connectionSummary : null);
+  const updatesStopped = Boolean(collection.current && collection.paused || issue?.updatesStopped || missing && state.connection === 'connected' || state.connection === 'disconnected');
   const obscured = startup && hasSnapshot ? { visibility: 'hidden', '& *': { visibility: 'hidden' } } : undefined;
   const startupPlace = { pt: 2, position: hasSnapshot ? 'absolute' : 'static', insetInline: 0 } as const;
-  const showOverview = (!startup || hasSnapshot) && !opening && !hideEmptyOverview;
-  const showBasis = !overviewLoading && !hideEmptyOverview && evidence !== null;
-  const showRecent = hasSnapshot && state.conversations.length > 0;
-  const recentLoading = !startup && showOverview && !hasSnapshot && state.creatorAccountId !== null
-    && issue?.severity !== 'error' && !issue?.updatesStopped;
+  const showRecent = !refused && hasSnapshot && state.conversations.length > 0;
+  // Conversations that haven't come yet, or that couldn't be prepared, have their place.
+  const recentPlace = !refused && showOverview && !showRecent
+    && (!hasSnapshot || state.projection.canonical_revision > state.projection.projected_revision || missing !== null);
+  // One or two lines stand in the middle of their row, so another notice is another element.
+  const notice = issue && (!startup || hasSnapshot) && <Box key={issue.title} role="alert" sx={{
+    '& .onboarding-status > svg': { inlineSize: 20, blockSize: 20, flexShrink: 0 },
+    '& .onboarding-status[data-tone="pending"] > svg': {
+      animation: 'none',
+      '& > circle': { animation: 'onboarding-pending 1s linear infinite', transformOrigin: 'center' },
+      '@media (prefers-reduced-motion: reduce)': { '& > circle': { animation: 'none' } },
+    } }}>
+    <OnboardingStatus tone={issue.severity === 'info' ? 'pending' : 'failure'} live={false}>
+      {[issue.title, issue.detail].filter(Boolean).join('. ')}
+    </OnboardingStatus>
+  </Box>;
   const setupTask = [opening, showSetup, showActivation, Boolean(collectionReview),
     Boolean(historyPrompt), Boolean(continuation)].join(':');
 
   return (
-    <Box data-scroll-container sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pb: 3, ...ringRoom }}>
-      <Stack data-dashboard-task sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}>
+    // Contained, so that Chrome doesn't report the numbers as moved when the page starts or stops scrolling.
+    <Box data-scroll-container sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', contain: 'layout style paint', pb: 3, ...ringRoom }}>
+      <Stack data-read={light} data-dashboard-task sx={{ maxWidth: componentTokens.shell.dashboardMaxWidth, mx: 'auto', width: '100%' }}>
         <Typography component="h1" variant="h4" data-dashboard-heading>Dashboard</Typography>
-        <Box data-reserved-region="dashboard-connection" sx={{ position: 'relative' }} data-dashboard-section={`${hasActivity}:${Boolean(startup)}`}>
-          {startup && (isFailure(startup)
-            ? <Box sx={startupPlace}><StartupCard message={startup} /></Box>
-            : <StartupStatus message={startup} sx={startupPlace} />)}
-          {hasActivity && <Box sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>{connectionSummary}</Box>}
+        <Box data-reserved-region="dashboard-connection" sx={{ position: 'relative' }} data-dashboard-section={`${showOverview}:${Boolean(startup)}`}>
+          {startup && <StartupStatus message={startup} sx={startupPlace} />}
+          <RestartAdvice failure={missing} />
+          {showOverview && <Box sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>{connectionSummary}</Box>}
         </Box>
-        <Box data-reserved-region="dashboard-overview" data-dashboard-section={`${showOverview}:${overviewLoading}:${Boolean(progress)}`}>
+        <Box data-reserved-region="dashboard-overview" data-dashboard-section={String(showOverview)}>
           {showOverview && <Box data-region-content sx={{ ...obscured, pt: { xs: 1.5, sm: 2.5 } }}>
-            <DashboardOverview key={state.creatorAccountId} isLoading={overviewLoading} conversations={format(analytics?.total_conversations)}
+            {refused ? <Missing failure={missing}>{null}</Missing> : <DashboardOverview failure={missing} key={state.creatorAccountId} isLoading={withoutNumbers && (!failed || Boolean(missing))} conversations={format(analytics?.total_conversations)}
               messages={format(analytics?.total_messages)} progress={progress}
               progressUnknown={state.connection !== 'connected' && progress?.percent === null} received={format(analytics?.inbound_messages)}
-              sent={format(analytics?.outbound_messages)} split={split} />
+              sent={format(analytics?.outbound_messages)} split={split} />}
           </Box>}
         </Box>
-        <Box data-reserved-region="dashboard-basis" sx={obscured} data-dashboard-section={String(showBasis)}>
-          {showBasis && <Box data-region-content sx={{ pt: { xs: 1.5, sm: 2.5 } }}>
-            <NumbersBasis evidence={evidence} messagesCounted={visibleMetrics.includes(analytics?.total_messages)
-              ? analytics?.total_messages?.sample_size ?? null : null} sample={split?.sample ?? null} updatesStopped={updatesStopped} />
-          </Box>}
+        {/* These lines have their room from the first frame, and a notice stands in them. */}
+        <Box data-reserved-region="dashboard-basis" sx={{ ...obscured, pb: '7px', mb: '-7px' }} data-dashboard-section={String(showOverview)}>
+          {!refused && showOverview && <NumbersBasis evidence={withoutNumbers ? null : evidence} messagesCounted={isCounted(analytics?.total_messages, readiness.projection)
+            ? analytics.total_messages.sample_size ?? null : null} notice={notice} sample={split?.sample ?? null} updatesStopped={updatesStopped} />}
         </Box>
-        <Box data-reserved-region="dashboard-notice" data-dashboard-section={issue?.title ?? ''}
-          sx={{ ...obscured, '& .onboarding-status > svg': { inlineSize: 20, blockSize: 20, flexShrink: 0 },
-            '& .onboarding-status[data-tone="pending"] > svg': {
-              animation: 'none',
-              '& > circle': { animation: 'onboarding-pending 1s linear infinite', transformOrigin: 'center' },
-              '@media (prefers-reduced-motion: reduce)': { '& > circle': { animation: 'none' } },
-            } }}>
-          {issue && (!startup || hasSnapshot) && <Box data-region-content role="alert" sx={{ pt: { xs: 1.5, sm: 2.5 } }}>
-            <OnboardingStatus tone={ISSUE_TONE[issue.severity]} live={false}>
-              {[issue.title, issue.detail].filter(Boolean).join('. ')}
-            </OnboardingStatus>
-          </Box>}
+        <Box data-reserved-region="dashboard-notice" sx={obscured} data-dashboard-section={showOverview ? '' : issue?.title ?? ''}>
+          {!showOverview && notice && <Box data-region-content sx={{ pt: { xs: 1.5, sm: 2.5 } }}>{notice}</Box>}
         </Box>
-        <Box data-reserved-region="dashboard-recent" sx={obscured} data-dashboard-section={String(showRecent || recentLoading)}>
+        <Box data-reserved-region="dashboard-recent" sx={obscured} data-dashboard-section={showRecent ? 'list' : String(recentPlace)}>
           {showRecent && <Box data-region-content style={{ paddingBlockStart: 20 }}>
             <RecentConversations conversations={state.conversations} removals={state.removals} showInboxLink={canViewInbox} />
           </Box>}
-          {recentLoading && <Box data-region-content style={{ paddingBlockStart: 20 }}><RecentConversationsSkeleton /></Box>}
+          {recentPlace && <Box data-region-content style={{ paddingBlockStart: 20 }}>
+              <RecentConversationsSkeleton action={canViewInbox && <OpenInbox />} />
+          </Box>}
         </Box>
         <Box data-reserved-region="dashboard-setup" data-dashboard-section={setupTask}
           sx={{ ...obscured, '& [data-surface-emphasis]': surfaceArrival(0, true) }}>
@@ -541,7 +526,7 @@ export default function CreatorDashboardView({
             status={<OnboardingStatus tone="pending">Checking your connection.</OnboardingStatus>} /></Box>
             : continuation && <Box data-region-content style={{ paddingBlockStart: 20 }}>{continuation}</Box>}
         </Box>
-        {showOverview && <Box sx={{ ...obscured, '&:empty': { display: 'none' } }}><ReportOverviewRow /></Box>}
+        {showOverview && <Box sx={{ ...obscured, '&:empty': { display: 'none' } }}><RestartExplained.Provider value={missing?.recovery === 'restart'}><ReportOverviewRow /></RestartExplained.Provider></Box>}
       </Stack>
     </Box>
   );

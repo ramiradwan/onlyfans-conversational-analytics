@@ -22,6 +22,7 @@ import type {
 import { removedAfter } from '../services/startupReadiness';
 import { connectionGrace, createConnectionGrace } from '../utils/connectionGrace';
 import { coverageProgressPercent, messagesCurrent } from '../utils/dataReadiness';
+import type { ReadFailure } from '../utils/failure';
 
 export type BridgeConnectionState =
   | 'idle'
@@ -65,7 +66,10 @@ export interface ConversationMessageState {
   readRevision: number | null;
   generatedAt: string | null;
   status: MessagePageStatus;
-  error: string | null;
+  /** What follows the read that failed. One that the app repeats stays until it brings the messages. */
+  failure: ReadFailure | null;
+  /** The last read of earlier messages failed. The messages shown don't depend on it. */
+  earlier?: ReadFailure | null;
 }
 
 export interface BridgeTransportState {
@@ -98,7 +102,7 @@ export interface BridgeTransportState {
   storage?: SystemStatePayload['storage'];
   publications?: SystemStatePayload['publications'];
   companion: CompanionStatePayload | null;
-  protocolError: ProtocolErrorPayload | null;
+  protocolError: (ProtocolErrorPayload & { since?: number }) | null;
 }
 
 export type TransportListener = (changes?: readonly StateChange[]) => void;
@@ -123,7 +127,7 @@ export interface BridgeTransportStore {
     mode?: 'replace' | 'prepend',
     expectedProjectionEpoch?: number,
   ): 'applied' | 'stale' | 'invalid';
-  failMessagePage(conversationId: string, detail: string): void;
+  failMessagePage(conversationId: string, failure: ReadFailure, mode?: 'replace' | 'prepend'): void;
   clearMessagePage(conversationId: string): void;
   clearMessageCache(): void;
   setPresence(presence: PresenceStatePayload): void;
@@ -252,9 +256,11 @@ function emptyMessagePage(coverage = unknownConversationCoverage()): Conversatio
     readRevision: null,
     generatedAt: null,
     status: 'idle',
-    error: null,
+    failure: null,
   };
 }
+
+const repeating = (page: ConversationMessageState) => page.failure?.recovery === 'repeats' ? page.failure : null;
 
 function initialState(): BridgeTransportState {
   const coverage = { ...UNKNOWN_COVERAGE };
@@ -329,7 +335,9 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
         }, Math.min(2147483647, Math.max(0, Date.parse(live.expires_at) - Date.now())));
       }
     }
-    if (state.viewRevision === null || state.protocolError?.fatal) { established = false; grace.dispose(); }
+    // A first start has nothing to miss until an attempt to connect has failed.
+    const first = state.viewRevision === null && (grace.getSnapshot() === 'connected' ? state.connection !== 'reconnecting' : state.connection === 'connected');
+    if (first || state.protocolError?.fatal) { established = false; grace.dispose(); }
     else if (state.connection !== 'connected') grace.observe(false, true);
     else if (state.readModelState === 'realtime' && state.agent) {
       const lost = state.agent.status !== 'connected' || state.catchupFreshness?.reason === 'extension_offline';
@@ -357,7 +365,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
 
   // The open conversation stays on screen, marked by a null projection, until its replacement.
   const awaitPage = (conversationId: string, page: ConversationMessageState): ConversationMessageState =>
-    ({ ...page, projection: null, projectionGeneration: null, status: 'idle', error: null, reading: placeIn(conversationId) });
+    ({ ...page, projection: null, projectionGeneration: null, status: 'idle', failure: repeating(page), reading: placeIn(conversationId) });
 
   const messageLimit = (conversationId: string) =>
     DEFAULT_MESSAGE_PAGE_SIZE *
@@ -575,8 +583,8 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
       publish({ messagePages: pages });
     },
     beginMessagePage(conversationId) {
-      publishMessagePage(conversationId, { ...(state.messagePages[conversationId] ?? emptyMessagePage(conversationOf(conversationId)?.coverage)),
-        status: 'loading', error: null });
+      const page = state.messagePages[conversationId] ?? emptyMessagePage(conversationOf(conversationId)?.coverage);
+      publishMessagePage(conversationId, { ...page, status: 'loading', failure: repeating(page), earlier: page.earlier?.recovery === 'repeats' ? page.earlier : null });
       return messageProjectionEpoch;
     },
     applyMessagePage(page, mode = 'replace', expectedProjectionEpoch = undefined) {
@@ -650,13 +658,15 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
         readRevision: page.read_revision,
         generatedAt: page.generated_at,
         status: 'ready',
-        error: null,
+        failure: null,
       });
       return 'applied';
     },
-    failMessagePage(conversationId, detail) {
+    failMessagePage(conversationId, failure, mode = 'replace') {
       const current = state.messagePages[conversationId] ?? emptyMessagePage();
-      publishMessagePage(conversationId, { ...current, items: current.projection ? current.items : [], status: 'error', error: detail });
+      publishMessagePage(conversationId, mode === 'prepend' ? { ...current, status: 'ready', earlier: failure }
+        // The messages shown stay, unless they are refused now or the creator opened another one.
+        : { ...current, items: failure.recovery === 'none' || placeIn(conversationId) && reading!.opening ? [] : current.items, status: 'error', failure });
     },
     clearMessagePage(conversationId) {
       if (reading?.conversationId === conversationId) reading = undefined;
@@ -704,7 +714,7 @@ export function createBridgeTransportStore(grace = createConnectionGrace()): Bri
     setProtocolError(error) {
       if (error.fatal && ['unauthorized', 'wrong_role', 'identity_conflict'].includes(error.code)) store.reset();
       publish({
-        protocolError: { ...error },
+        protocolError: { ...error, since: state.protocolError?.code === error.code ? state.protocolError.since : Date.now() },
         connection: error.fatal ? 'error' : state.connection,
       });
     },

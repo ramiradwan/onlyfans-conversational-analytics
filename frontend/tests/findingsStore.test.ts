@@ -241,13 +241,13 @@ describe('findings store', () => {
     await store.actions.openSource(ref); expect(store.getState().source).not.toBeNull();
     vi.mocked(api.evidence).mockResolvedValueOnce(findingsSource({ ...ref, source_version_digest: `sha256:${'9'.repeat(64)}` }));
     await store.actions.openSource(ref);
-    expect(store.getState().source).toBeNull(); expect(store.getState().sourceError).toBe('We couldn’t open this message.');
+    expect(store.getState().source).toBeNull(); expect(store.getState().sourceLoading).toBe(true);
   });
   it('refuses mixed immutable snapshots across evidence pages', async () => {
     const api = setup(); await ready();
     vi.mocked(api.read).mockImplementationOnce(async (request) => ({ ...findingsResponse(request), publication: { ...findingsResponse(request).publication, publication_revision: 3, publication_id: '1123456789ab4def8123456789abcdef' } }));
     await store.actions.read(1);
-    expect(store.getState().result).toBeNull(); expect(store.getState().status).toBe('error');
+    expect(store.getState().result).toBeNull(); expect(store.getState().status).toBe('loading');
   });
   it('retains a subset snapshot across pages and rejects a changed task declaration', async () => {
     const api = setup({ read: vi.fn(async (request) => parseFindings(findingsSubsetResponse(request), request)) }); await ready();
@@ -256,7 +256,7 @@ describe('findings store', () => {
     expect(store.getState().result?.evidence_page.items[0].reference.span).toEqual({ start: 14, end: 18 });
     vi.mocked(api.read).mockImplementationOnce(async (request) => parseFindings(findingsSubsetResponse(request, ['message_topics', 'concept_mentions']), request));
     await store.actions.read(1);
-    expect(store.getState().result).toBeNull(); expect(store.getState().status).toBe('error');
+    expect(store.getState().result).toBeNull(); expect(store.getState().status).toBe('loading');
   });
   it('requests ten messages without a conversation filter and aborts all work on disposal', async () => {
     const api = setup(); await ready();
@@ -269,7 +269,8 @@ it('distinguishes a quote timeout from a failed verification', async () => {
   setup({ evidence: limitedQuestions.evidence });
   await ready();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState().sourceError).toBe('Opening this message took too long.');
+  expect(store.getState().sourceLoading).toBe(true);
+    expect(store.getState().sourceFailure).toBeNull();
   expect(store.getState().source).toBeNull();
 });
 
@@ -277,7 +278,7 @@ it('clears a quote whose report is no longer available', async () => {
   setup({ evidence: async () => { throw new QuestionApiError('stale', 'Expired', true); } });
   await ready();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.', retrySource: undefined });
+  expect(store.getState()).toMatchObject({ source: null, sourceFailure: { recovery: 'none' } });
 });
 
 it('keeps the selected quote until the next findings publication arrives', async () => {

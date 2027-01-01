@@ -5,6 +5,9 @@ const cell = { gridArea: '1 / 1', minWidth: 0 };
 
 const Cover = createContext({ covered: false, takeFocus: () => {} });
 
+/** Whether a cover stands over this part. */
+export const useCovered = () => useContext(Cover).covered;
+
 /**
  * Whether a menu or dialog of the content is open. It stands outside the content, so it closes under a cover and opens
  * again after it.

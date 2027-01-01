@@ -34,6 +34,14 @@ const stacked = `@container (max-width: ${row.stackedRowMaxWidth})`;
 /** The padding is the link's own, so the whole width of the card is clickable and shows it. */
 const rowLayout = { columnGap: 2, px: { xs: 2.5, md: 3 }, py: 1.5 };
 
+export function OpenInbox() {
+  return (
+    <Button component={RouterLink} endIcon={<ArrowForwardIcon />} size="small" sx={{ whiteSpace: 'nowrap', flexShrink: 0 }} to="/inbox">
+      Open inbox
+    </Button>
+  );
+}
+
 export interface RecentConversationsProps {
   conversations: readonly ConversationSummary[];
   /** The number of removals before the conversations were read. */
@@ -76,11 +84,7 @@ export function RecentConversations({
         <Typography component="h2" id={headingId} variant="h6">
           Recent conversations
         </Typography>
-        {showInboxLink && (
-          <Button component={RouterLink} endIcon={<ArrowForwardIcon />} size="small" sx={{ whiteSpace: 'nowrap', flexShrink: 0 }} to="/inbox">
-            Open inbox
-          </Button>
-        )}
+        {showInboxLink && <OpenInbox />}
       </Box>
       <List disablePadding>
         {recent.map((conversation, index) => {

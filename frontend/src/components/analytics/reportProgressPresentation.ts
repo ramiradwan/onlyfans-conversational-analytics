@@ -1,9 +1,11 @@
 import { formatFileSize } from '../../analytics/formatAnalytics';
 import type { useRecurringReport } from '../../hooks/useRecurringReport';
 import type { ReportModelProgress } from '../../services/nlpDependenciesApi';
+import type { Failure } from '../../services/startupCopy';
 
 export interface ReportProgress {
   title: string;
+  failure?: Failure;
   detail?: string;
   total?: number;
   processed?: number;
@@ -15,8 +17,9 @@ const n = new Intl.NumberFormat().format;
 
 export function reportProgressPresentation(files: ReportModelProgress, observation: ReturnType<typeof useRecurringReport>, uncertain = false): ReportProgress {
   const { current, complete, kind, minutes } = observation;
-  if (!current) return { title: kind === 'denied' ? 'We couldn’t check report progress.'
-    : kind === 'error' ? 'Couldn’t check progress. The app keeps trying.' : 'Checking report progress…' };
+  if (!current) return kind === 'denied' || kind === 'error'
+    ? { title: '', failure: { missing: 'progress', recovery: kind === 'denied' ? 'none' : 'invalid' } }
+    : { title: 'Checking report progress…' };
   const paused = current.mode === 'paused';
   if (files.phase !== 'ready') {
     const op = files.operation;

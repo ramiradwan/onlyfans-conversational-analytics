@@ -1,9 +1,11 @@
 import MoreHorizOutlined from '@mui/icons-material/MoreHorizOutlined';
 import { Box, Button, IconButton, Menu, MenuItem, Typography, type SxProps, type Theme, type TypographyProps } from '@mui/material';
 import { useEffect, useId, useState, type ReactNode } from 'react';
+import { ReadSign } from './Missing';
 
 import type { StatusTone } from './StatusChip';
 import { StatusText } from './StatusText';
+import type { Failure } from '../../services/startupCopy';
 import { componentTokens } from '../../theme/generated/tokens';
 
 /** A section's status. A section types its labels with the list it gives its header, so the header holds room for each. */
@@ -111,6 +113,7 @@ function SectionMenu({ items, title }: { items: readonly SectionMenuItem[]; titl
 
 /** Settings card heading: an optional icon, title, summary, status announced on change, and a menu of rare actions. */
 export function SectionHeader({
+  failure,
   headingProps,
   icon,
   menu,
@@ -121,6 +124,7 @@ export function SectionHeader({
   summary,
   title,
 }: {
+  failure?: Failure | null;
   headingProps?: Pick<TypographyProps<'h2'>, 'id' | 'ref' | 'sx' | 'tabIndex'>;
   icon?: ReactNode;
   menu?: readonly SectionMenuItem[];
@@ -199,14 +203,18 @@ export function SectionHeader({
               {icon}
             </Box>
           )}
-          <Typography component="h2" variant="h6" {...heading} sx={[{ overflowWrap: 'anywhere' }, ...list(headingSx)]}>
-            {title}
-          </Typography>
+          <Box sx={{ display: 'flex', alignItems: 'center' }}>
+            <Typography component="h2" variant="h6" {...heading} sx={[{ overflowWrap: 'anywhere' }, ...list(headingSx)]}>
+              {title}
+            </Typography>
+            {failure !== undefined && <ReadSign failure={failure} />}
+          </Box>
         </Box>
         {hasStatus && (
           <Box aria-live="polite" sx={(theme) => ({
             ...titleLineBox(theme),
             gridArea: 'status',
+            visibility: failure && !status ? 'hidden' : undefined,
             justifyContent: 'flex-end',
             // Stacked, the status sits under the title, clear of the icon. The indent gives way to a label that needs the room.
             [stacked]: {

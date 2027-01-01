@@ -30,7 +30,7 @@ pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 INSERT, COUNT = "INSERT INTO entries VALUES (zeroblob(100))", "SELECT count(*) FROM entries"
 # What the app sets when it opens or makes a file, or does with a PRAGMA that takes a value.
 NOT_LEFT_OVER = {"key", "cipher_memory_security", "cipher_plaintext_header_size", "journal_mode", "user_version",
-                 "wal_checkpoint", "table_info", "index_info", "index_list"}
+                 "wal_checkpoint", "table_info", "index_info", "index_list", "integrity_check"}
 LONG = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400000) SELECT count(*) FROM n"
 STORES = dict(canonical=CanonicalSQLite, auth=AuthSQLite, analytics=ProjectionsDatabase,
               inbox=lambda path, **options: ProjectionsSQLite(path, key_scope=PROJECTION_KEY_SCOPE, **options))
@@ -510,24 +510,26 @@ def test_a_borrow_never_creates_a_missing_store(store, operation, state, monkeyp
     assert not store.path.exists() and count(store) == 0
 
 
-def damage(store, *, schema) -> None:
-    """Overwrite a page of the file under the connection that stays open."""
+def damage(store, *, schema=False, table="entries") -> bytes:
+    """Overwrite a page of the file under the connection that stays open, and return the whole file."""
     with store.read() as connection:
         roots = {row[0] for row in connection.execute("SELECT rootpage FROM sqlite_schema")}
         page = next(number for number in range(2, 100) if number not in roots) if schema else connection.execute(
-            "SELECT rootpage FROM sqlite_schema WHERE name='entries'").fetchone()[0]
+            "SELECT rootpage FROM sqlite_schema WHERE name=?", (table,)).fetchone()[0]
         assert connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    whole = store.path.read_bytes()
     with store.path.open("r+b") as file:
         file.seek((page - 1) * 4096 + 100)
         file.write(bytes(1000))
     mark_sound(store.path)
+    return whole
 
 
 @named(*STORES)
 def test_the_next_read_meets_a_damaged_page(store, running):
     add(store)
     assert entries(store) == 1
-    damage(store, schema=False)
+    damage(store)
     with pytest.raises(sqlite3.DatabaseError):
         entries(store)
     assert store.path not in database_module._SOUND

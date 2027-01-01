@@ -50,6 +50,7 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
   const open = anchor !== null;
   const popoverId = useId();
   const titleId = useId();
+  const errorId = useId();
 
   useEffect(() => setDraft(rangeDates(value)), [value]);
 
@@ -65,9 +66,10 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
     setAnchor(null);
   };
 
+  const reversed = Boolean(draft.startDate && draft.endDate && draft.startDate > draft.endDate);
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    apply(draft);
+    if (!reversed) apply(draft);
   };
 
   return (
@@ -136,14 +138,18 @@ export function AnalyticsFilterRow({ value, onApply }: AnalyticsFilterRowProps) 
               type="date"
               size="small"
               label="End date"
+              error={reversed}
               value={draft.endDate}
               onChange={(event) => setDraft((current) => ({ ...current, endDate: event.target.value }))}
-              slotProps={{ inputLabel: { shrink: true } }}
+              slotProps={{ inputLabel: { shrink: true }, htmlInput: { 'aria-describedby': reversed ? errorId : undefined } }}
             />
+            <Typography id={errorId} variant="caption" color="error" sx={{ gridColumn: '1 / -1', visibility: reversed ? 'visible' : 'hidden' }}>
+              Choose a valid date range.
+            </Typography>
           </DateFields>
           <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
             <Button onClick={close} type="button">Cancel</Button>
-            <Button type="submit" variant="contained" disabled={interrupted}>Apply</Button>
+            <Button type="submit" variant="contained" disabled={interrupted || reversed}>Apply</Button>
           </Stack>
         </Stack>
       </Popover>

@@ -945,7 +945,6 @@ test('real MV3 capture proves exact ordering, durable replay, and alarm recovery
           loading: await bridgePage.getByText('Loading messages…', { exact: true }).count(),
           unavailable: await bridgePage.getByText("Messages couldn’t load.", { exact: true }).count(),
           noStored: await bridgePage.getByText('No messages saved yet', { exact: true }).count(),
-          tryAgain: await bridgePage.getByRole('button', { name: 'Try again' }).count(),
         };
         throw new Error(
           `${error.message}\nFinal Inbox state: ${JSON.stringify(ui)}`

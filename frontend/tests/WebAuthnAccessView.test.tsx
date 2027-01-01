@@ -109,13 +109,19 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     close = close;
   });
   let opening = action === 'startup';
+  let unavailable = opening;
   let metrics = 0;
   const opened = () => act(async () => { events.dispatchEvent(new MessageEvent('stores', { data: '{}' })); });
   const request = vi.fn(async (path: string) => {
     if (path.endsWith('/metrics')) {
-      if (++metrics === 1) return Response.json({ detail: { availability: 'building' } }, { status: 503 });
+      if (++metrics === 4) return new Response(null, { status: 500 });
+      if (metrics === 1) return Response.json({ detail: { availability: 'building' } }, { status: 503 });
       if (metrics === 2) return Response.json({ detail: { availability: 'error' } }, { status: 503, headers: { 'Retry-After': '5' } });
       return Response.json({ creator_metrics: { conversation_count: 2, message_count: 3, inbound_message_count: 2, outbound_message_count: 1 } });
+    }
+    if (unavailable && path.endsWith('/view')) {
+      unavailable = false;
+      return Response.json({ detail: 'storage_unavailable' }, { status: 503 });
     }
     if (opening && path.endsWith('/view')) {
       opening = false;
@@ -141,6 +147,10 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     <SavedDataView />
   </ThemeProvider>);
   if (action === 'startup') {
+    expect(await screen.findByText(/Quit the app from its icon/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Unlock saved data' })).toBeNull();
+    expect(screen.getByRole('button', { name: /Your inbox couldn’t load/ }).getAttribute('data-phase')).toBe('closed');
+    await opened();
     expect(await screen.findByText('Opening your inbox…')).toBeTruthy();
     // One line says why the page waits, and the other one keeps its place.
     expect(getComputedStyle(screen.getByText('Opening your saved data…')).visibility).toBe('hidden');
@@ -155,10 +165,14 @@ it.each(['Lock saved data', 'Lock the app', 'startup'])('claims one native Open 
     expect(await screen.findByText('Getting your analytics ready…')).toBeTruthy();
     await opened();
     // The program tries again by itself, so the line asks for nothing.
-    expect(await screen.findByText('We couldn’t open your analytics. The app keeps trying.')).toBeTruthy();
+    expect(await screen.findByText('Analytics couldn’t load.')).toBeTruthy();
     await opened();
     expect(await screen.findByText('Messages: 3')).toBeTruthy();
     expect(metrics).toBe(3);
+    fireEvent.click(screen.getByRole('button', { name: 'View saved metrics' }));
+    expect((await screen.findByRole('button', { name: /Analytics couldn’t update/ })).getAttribute('data-phase')).toBe('closed');
+    expect(screen.getByText('Messages: 3')).toBeTruthy();
+    expect(document.querySelector('[data-reserved-region=saved-data-status] [data-placeholder]')).toBeNull();
   }
   await waitFor(() => expect(subscribe).toHaveBeenCalledWith('access', expect.any(Function)));
   if (action === 'Lock saved data') {
@@ -955,7 +969,7 @@ async function savedDeletion(kind: 'single' | 'all', mode: 'wait' | 'recover' | 
   if (mode === 'lock') fireEvent.click(screen.getByRole('button', { name: 'Lock saved data' }));
   push(mode === 'unavailable' ? 'storage_unavailable' : 'ready');
   await advance(1000);
-  if (mode === 'unavailable') expect(screen.getByText(/couldn’t open your inbox/)).toBeTruthy();
+  if (mode === 'unavailable') expect(screen.getByText(/Your inbox couldn’t load/)).toBeTruthy();
   if (mode === 'recover' || mode === 'wait') expect(screen.getByText(kind === 'single' ? 'Message deleted.' : 'Saved data deleted.')).toBeTruthy();
   if (mode === 'second') expect(screen.queryByText('Opening your inbox…')).toBeNull();
   push('ready');

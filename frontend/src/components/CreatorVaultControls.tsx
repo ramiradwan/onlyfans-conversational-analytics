@@ -17,13 +17,15 @@ import {
 import { useLayoutEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 
 import { Panel, quietNoteSx, SectionHeader, SettingRow, useRevealHold } from './ui';
+import { Missing } from './ui/Missing';
 import { formatDateLabel, formatMessageTime } from '../analytics/formatAnalytics';
-import { useStartupMessage } from '../hooks/useStartupMessage';
+import { startupText, type Failure } from '../services/startupCopy';
 import { StatusLine } from './ui/ReservedRegion';
 import { VaultRowsSkeleton } from './ui/Skeletons';
 import { StartupStatus } from './ui/StartupStatus';
 import { useSettingsRead } from '../hooks/useCommittedRead';
 import { usePermissions } from '../hooks/usePermissions';
+import { useStartupMessage } from '../hooks/useStartupMessage';
 import {
   CreatorVaultApiError, creatorVaultApi as defaultCreatorVaultApi,
   type CreatorVaultApi,
@@ -101,6 +103,8 @@ export function CreatorVaultControls({
   const archiveTitleId = useId();
   const archiveChoiceId = useId();
   const startup = useStartupMessage('inbox');
+  const [readError, setReadError] = useState<Failure | null>(null);
+  const failure = startup ? null : readError;
   const download = useRef<AbortController | null>(null);
   useRevealHold(loading && !startup);
 
@@ -111,7 +115,7 @@ export function CreatorVaultControls({
     && !accepted.status.deletion_operation && accepted.session === current.session && accepted.vault === current.storage?.vault;
   const scope = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
-    setAccepted(null); setNotice(null); setError(null);
+    setAccepted(null); setNotice(null); setError(null); setReadError(null);
     if (!isCreator) setLoading(false);
   }, [api, isCreator, transport.creatorAccountId]);
   // A choice counts for the policy it was made on.
@@ -134,6 +138,7 @@ export function CreatorVaultControls({
         setConfirmOpen(false); setEditingArchive(false);
         setNotice(null);
       }
+      setReadError(null);
       setAccepted({ status: next, session, vault: storage?.vault });
       setError(null);
       return true;
@@ -141,10 +146,14 @@ export function CreatorVaultControls({
       if (signal.aborted) return false;
       setAccepted(null);
       setError(null);
-      return cause instanceof CreatorVaultApiError && [401, 403].includes(cause.status ?? 0);
+      const status = cause instanceof CreatorVaultApiError ? cause.status : null;
+      const denied = status === 401 || status === 403;
+      setReadError({ missing: denied ? 'conversations' : 'inbox', recovery: denied ? 'none' : 'invalid', answer: status ? String(status) : undefined });
+      return denied;
     } finally { if (!signal.aborted) setLoading(false); }
   }, () => {
     setAccepted(null); setLoading(false);
+    setReadError({ missing: 'inbox', recovery: 'invalid', answer: null });
   });
 
   const run = async (command: CreatorVaultCommand) => {
@@ -247,11 +256,12 @@ export function CreatorVaultControls({
       '& .MuiButton-outlined:not(.Mui-disabled)': { color: 'action.selectedForeground' },
     }}>
       <Stack data-journey-state="desktop.stored_messages" spacing={0}>
-        <SectionHeader icon={<Inventory2Outlined />} sx={{ pb: 1.5 }} title="Stored messages" />
+        <SectionHeader failure={failure} icon={<Inventory2Outlined />} sx={{ pb: 1.5 }} title="Stored messages" />
 
-        {loading && (startup ? <StartupStatus message={startup} /> : <VaultRowsSkeleton />)}
+        {(loading || failure) && (typeof startup === 'string' ? <StartupStatus message={startup} />
+          : <Missing failure={failure}><VaultRowsSkeleton /></Missing>)}
 
-        {!loading && (
+        {!loading && !failure && (
           <>
             <SettingRow
               action={(
@@ -296,10 +306,10 @@ export function CreatorVaultControls({
             />
           </>
         )}
-        {!loading && (
+        {!loading && !failure && (
           <Box sx={{ display: 'flex', gap: 1 }}>
             <Box sx={{ flex: 1, minWidth: 0 }}>
-              {startup ? <StartupStatus message={startup} /> : <StatusLine
+              {typeof startup === 'string' ? <StartupStatus message={startup} /> : <StatusLine
                 id="vault-feedback" size={{ xs: 20, sm: 20 }}
                 tone={error ? 'error' : 'secondary'}
                 text={!editingArchive && error ? error : notice ?? (status?.deletion_operation ? 'Deleting messages…' : null)}
@@ -368,7 +378,7 @@ export function CreatorVaultControls({
             {editing && <Button sx={{ alignSelf: 'flex-start' }} onClick={() => {
               closeArchive(); setPending({ kind: 'disable' }); setConfirmOpen(true);
             }} disabled={waiting}>Turn off archive</Button>}
-            {startup ? <StartupStatus message={startup} /> : <StatusLine id="archive-feedback" text={error} tone="error" />}
+            {startup ? <StartupStatus message={startupText(startup)} /> : <StatusLine id="archive-feedback" text={error} tone="error" />}
           </Stack>
         </DialogContent>
         <DialogActions>

@@ -1,3 +1,4 @@
+import type { Failure } from './startupCopy';
 import type { BridgeTransportState, BridgeTransportStore } from '../store/transportStore';
 
 type Transport = { getState(): Partial<Pick<BridgeTransportState, 'storage'>> } & Partial<Pick<BridgeTransportStore, 'subscribe'>>;
@@ -13,6 +14,10 @@ export function notifyAnalysis() {
 function canPass(failure: unknown) {
   const status = (failure as { status?: unknown } | null)?.status;
   return typeof status !== 'number' || status < 400 || status >= 500 || [408, 425, 429].includes(status);
+}
+
+export function analysisFailure(missing: Failure['missing'], next?: number): Failure {
+  return { missing, recovery: next ? 'repeats' : 'invalid', next };
 }
 
 /** Reads on return to the page, after an action in another window and when the program says that the state changed. */
@@ -43,8 +48,11 @@ export function followAnalysis(read: () => Promise<void>, blocked: () => boolean
   /** Reads after a pause, also when an action left its outcome open. */
   const later = () => {
     clearTimeout(retry);
-    if (!stopped) retry = setTimeout(refresh, delay + Math.random() * 500);
+    if (stopped) return;
+    const pause = delay + Math.random() * 500;
+    retry = setTimeout(refresh, pause);
     delay = Math.min(delay * 2, 30_000);
+    return Date.now() + pause;
   };
   return { refresh, drain, changed, later, notify: () => channel?.postMessage(null),
   /** Every read reports what failed in it, because nothing else announces that a missing answer would come now. */

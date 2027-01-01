@@ -213,7 +213,6 @@ export const storyUnavailableState: AnalyticsReadState = {
   status: 'unavailable',
   data: null,
   isRefreshing: false,
-  message: "Analytics aren't available for this account yet.",
 };
 export const storyBuildingState: AnalyticsReadState = {
   status: 'building',
@@ -242,8 +241,8 @@ export const storyErrorState: AnalyticsReadState = {
   status: 'error',
   data: null,
   isRefreshing: false,
-  message: 'The app keeps trying.',
-  recovery: 'repeats',
+  message: null,
+  failure: { recovery: 'repeats', since: Date.now(), next: null, answer: '500' },
   previousStatus: null,
 };
 

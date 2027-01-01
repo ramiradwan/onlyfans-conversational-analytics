@@ -133,7 +133,7 @@ describe('preview recovery and saved output state', () => {
     expect(store.getState().source?.items[0].text.slice(8, 12)).toBe('echo');
     api.evidence.mockRejectedValueOnce(new TextAnalysisApiError('conflict', 409)); await store.actions.openSource(mention);
     expect(store.getState()).toMatchObject({ saved: null, source: null, sourceLoading: false,
-      sourceError: 'This message is no longer available.', retrySource: undefined });
+      sourceFailure: { recovery: 'none' } });
   });
   it.each(['session', 'disconnect', 'role'] as const)('clears saved/source state and ignores delayed source reads after %s changes', async (change) => {
     const { api, saved } = await fixture(); await store.actions.openSaved(saved.output.contribution_id);
@@ -248,7 +248,7 @@ it('lets the reader reopen a preview quote after the local time limit', async ()
     const read = store.actions.openSource(reference);
     await vi.advanceTimersByTimeAsync(12_000);
     await read;
-    expect(store.getState().sourceError).toBe('Opening this message took too long.');
+    expect(store.getState().sourceFailure).toMatchObject({ recovery: 'repeats' });
     expect(store.getState().saved).toBe(saved);
     expect(store.getState().source).toBeNull();
   } finally { vi.useRealTimers(); }

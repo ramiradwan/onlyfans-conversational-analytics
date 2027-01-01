@@ -13,7 +13,7 @@ import { theme } from '../src/theme';
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 const reference = findingsResponse().evidence_page.items[0].reference;
 const card = (source: EvidenceContext | null) => <ThemeProvider theme={theme}>
-  <MessageCard state={{ source, sourceLoading: !source, sourceError: null }} actions={{ closeSource: vi.fn() }} />
+  <MessageCard state={{ source, sourceLoading: !source, sourceFailure: null }} actions={{ closeSource: vi.fn() }} />
 </ThemeProvider>;
 
 it.each([true, false])('places the original first and inside the reply, nearby=%s', nearby => {
@@ -79,7 +79,7 @@ it('returns keyboard focus to the opener on Escape', async () => {
     const [open, setOpen] = useState(false);
     return <>
       <button onClick={() => setOpen(true)}>View</button>
-      <MessageCard state={{ source: open ? findingsSource(reference) : null, sourceLoading: false, sourceError: null }}
+      <MessageCard state={{ source: open ? findingsSource(reference) : null, sourceLoading: false, sourceFailure: null }}
         actions={{ closeSource: () => setOpen(false) }} />
     </>;
   }
@@ -110,7 +110,7 @@ it.each(['on arrival', 'after waking'])('clears expired preview text and surroun
   const clock = vi.spyOn(Date, 'now').mockReturnValue(when === 'on arrival' ? deadline : deadline - 60_000);
   function Preview() {
     const [active, setActive] = useState(true);
-    return <MessageCard origin="preview" state={{ source: active ? source : null, sourceLoading: false, sourceError: null }}
+    return <MessageCard origin="preview" state={{ source: active ? source : null, sourceLoading: false, sourceFailure: null }}
       actions={{ closeSource: () => { close(); setActive(false); } }} />;
   }
   render(<ThemeProvider theme={theme}><Preview /></ThemeProvider>);

@@ -5,9 +5,12 @@ import type {
   LiveFreshness,
   ProtocolErrorPayload,
   ProjectionState,
+  SystemStatePayload,
 } from '../protocol';
 import { isConfigurationAligned } from './dataReadiness';
+import type { Recovery } from './failure';
 import { protocolRecovery, recoveryClass } from '../../shared-setup/recovery.js';
+import { appError, type Failure } from '../services/startupCopy';
 
 /**
  * Plain-language status copy for creators. Views derive every status sentence from
@@ -65,6 +68,27 @@ export function extensionLabel(connection: ExtensionConnection): (typeof EXTENSI
   }
 }
 
+/** What follows when the app couldn't prepare the inbox and the counts. Only a new start rebuilds a damaged inbox.
+ * Null while nothing failed. */
+export function preparationRecovery(system: Pick<SystemStatePayload, 'readiness' | 'processing_mode' | 'detail'> | null) {
+  return (system?.readiness !== 'unavailable' ? null : system.detail === 'projection_damaged' ? 'restart'
+    : system.processing_mode === 'resyncing' ? 'repeats' : 'none') satisfies Recovery | null;
+}
+
+export function inboxFailure(missing: 'conversations' | 'dashboard', state: {
+  protocolError: (Pick<ProtocolErrorPayload, 'code' | 'fatal'> & { since?: number }) | null;
+  projection: Pick<ProjectionState, 'status'>;
+  system: (NonNullable<Parameters<typeof preparationRecovery>[0]> & { updated_at?: string }) | null;
+}): Failure | null {
+  const { system, protocolError } = state;
+  const recovery = preparationRecovery(system);
+  if (recovery === 'none' || state.projection.status === 'unavailable') return { missing, recovery: 'none' };
+  if (recovery) return { missing, recovery, answer: system?.detail ?? undefined,
+    since: system?.updated_at ? Date.parse(system.updated_at) : undefined };
+  if (!protocolError || protocolError.fatal || protocolError.code === 'unsupported_version') return null;
+  return { missing, recovery: 'invalid', answer: protocolError.code, since: protocolError.since };
+}
+
 export function catchingUp(state: { messagesVerified?: boolean; catchupFreshness?: CatchupFreshness | null }) {
   return !state.messagesVerified && state.catchupFreshness?.reason !== 'history_off';
 }
@@ -84,7 +108,7 @@ export function protocolErrorText(error: Pick<ProtocolErrorPayload, 'code' | 'fa
   if (classification === 'version_incompatible') return 'The app and this page use different versions.';
   return error.fatal
     ? 'The app couldn’t continue the connection.'
-    : 'We couldn’t open the latest update.';
+    : appError;
 }
 
 /** True until the creator has started message history for the first time. */

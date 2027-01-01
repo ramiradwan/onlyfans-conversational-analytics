@@ -3,11 +3,14 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { Component, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { usePageStatus, type PageStatus } from '../src/hooks/usePageStatus';
+import { Covered } from '../src/components/ui/Covered';
+import { ReadSign } from '../src/components/ui/Missing';
+import { quiet, usePageStatus, type PageStatus } from '../src/hooks/usePageStatus';
 import { AppAppBar, getStatusPresentation } from '../src/layouts/AppAppBar';
 import type { BridgeTransportState } from '../src/store/transportStore';
 import { bridgeTransportStore, createBridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
+import { startWith } from './programFixture';
 
 const AS_OF = '2026-07-19T12:00:00Z';
 
@@ -119,18 +122,17 @@ describe('the status of the open page', () => {
     act(() => bridgeTransportStore.setConnection('connected'));
     const { rerender } = render(view(<Page status={null} />));
     const messages = labels();
-    expect(messages).toHaveLength(2);
+    expect(messages).toEqual([]);
     rerender(view(<Page status={counting} />));
     expect(labels()).toEqual(Array(2).fill(counting.label));
     fireEvent.click(screen.getAllByRole('button', { name: /^Status: / })[0]!);
     const details = screen.getByRole('dialog', { name: 'Status details' });
     expect(within(details).getByText('Getting your analytics ready')).toBeTruthy();
     expect(within(details).getByText(counting.sentence)).toBeTruthy();
-    // The status of the messages stays available beside it.
-    expect(within(details).getByText('Messages').nextElementSibling!.textContent).toBe(messages[0]);
+    expect(within(details).queryByText('Messages')).toBeNull();
 
     act(() => bridgeTransportStore.setConnection('reconnecting'));
-    expect(labels()).toEqual(Array(2).fill('Connecting…'));
+    expect(labels()).toEqual(Array(2).fill(counting.label));
     // The first start of the app has no words of its own.
     act(() => bridgeTransportStore.setConnection('handshaking'));
     expect(labels()).toEqual(Array(2).fill(counting.label));
@@ -151,6 +153,35 @@ describe('the status of the open page', () => {
     rerender(view(<Page status={counting} broken />));
     expect(labels()).toEqual(messages);
     report.mockRestore();
+  });
+
+  it.each(['page', 'part'] as const)('keeps the status of the other when the %s of a page and its part ends first', (first) => {
+    act(() => bridgeTransportStore.setConnection('connected'));
+    const own = { page: counting, part: { ...counting, label: 'Checking topics' } };
+    const both = (page: PageStatus | null, part: PageStatus | null) => view(<><Page status={page} /><Page status={part} /></>);
+    const { rerender } = render(both(null, null));
+    const messages = labels();
+    rerender(both(own.page, own.part));
+    rerender(first === 'page' ? both(null, own.part) : both(own.page, null));
+    expect(labels()).toEqual(Array(2).fill(own[first === 'page' ? 'part' : 'page'].label));
+    rerender(both(null, null));
+    expect(labels()).toEqual(messages);
+  });
+
+  it('keeps the header independent of a failed read in a visible or covered chat', () => {
+    act(() => bridgeTransportStore.setConnection('connected'));
+    const page = (cover: ReactNode) => view(<Covered cover={cover}>
+      <ReadSign failure={{ missing: 'messages', recovery: 'repeats', answer: '500' }} />
+    </Covered>);
+    const { rerender } = render(view(null));
+    const previous = labels();
+    rerender(page(null));
+    expect(labels()).toEqual(previous);
+    expect(screen.getByRole('button', { name: /Messages couldn’t load/ })).toBeTruthy();
+    rerender(page(<Page status={counting} />));
+    expect(labels()).toEqual(Array(2).fill(counting.label));
+    rerender(page(null));
+    expect(labels()).toEqual(previous);
   });
 });
 
@@ -176,8 +207,7 @@ describe('AppBar freshness authority', () => {
     bridgeTransportStore.setConnection('reconnecting');
     render(<ThemeProvider theme={theme}><AppAppBar onDrawerToggle={() => {}} /></ThemeProvider>);
     const places = [...document.querySelectorAll('[data-reserved-region="freshness-status"]')];
-    fireEvent.click(screen.getAllByRole('button', { name: 'Status: Connecting…. Show details' })[0]!);
-    expect(screen.getByRole('dialog', { name: 'Status details' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Status/ })).toBeNull();
 
     act(() => bridgeTransportStore.setConnection('handshaking'));
     expect(screen.queryByRole('dialog', { name: 'Status details' })).toBeNull();
@@ -195,6 +225,17 @@ describe('AppBar freshness authority', () => {
     for (const input of [state(), partialState('paused'), partialState('backfilling'), state({ projection: { ...state().projection, status: 'unavailable' } }), state({ agent: { ...state().agent!, applied_config_revision: null } })]) {
       expect(getStatusPresentation(input).label).toBe('Catching up');
     }
+  });
+  it('says what follows when the app can’t prepare the inbox', () => {
+    const system = { ...state().system!, readiness: 'unavailable' as const };
+    for (const [change, label] of [
+      [{ processing_mode: 'resyncing', detail: 'projection_failed' }, 'Catching up'],
+      [{ detail: 'projection_damaged' }, 'Conversations couldn’t load'],
+      [{}, 'Conversations unavailable'],
+    ] as const) expect(getStatusPresentation(state({ system: { ...system, ...change } })).label).toBe(label);
+    // At the start only the progress of the start says that the inbox can't be opened.
+    const stop = startWith({ inbox: 'unavailable' });
+    try { expect(getStatusPresentation(state({ system: null })).label).toBe('Conversations couldn’t load'); } finally { stop(); }
   });
   it('does not show a settled result while current same-account collection is restricted', () => {
     const catchupFreshness = { status: 'current' as const, gap_epoch: 1, check_id: null, evaluated_at: AS_OF, reason: null, uncertain_since: null, last_closed_at: AS_OF, observing_since: AS_OF };
@@ -242,7 +283,7 @@ describe('AppBar freshness authority', () => {
       { catchupFreshness: { ...catchupFreshness, last_closed_at: null } },
     ]) expect(getStatusPresentation({ ...base, ...patch }).label).toBe('Catching up');
     expect(getStatusPresentation(state({ catchupFreshness: { ...catchupFreshness, status: 'paused', reason: 'applying_settings' } })).label).toBe('Applying collection settings');
-    expect(getStatusPresentation(state({ catchupFreshness, viewRevision: null })).label).toBe('Catching up');
-    expect(getStatusPresentation(state({ catchupFreshness, connection: 'disconnected' })).label).toBe('Reconnecting…');
+    expect(getStatusPresentation(state({ catchupFreshness, viewRevision: null })).label).toBe('');
+    expect(getStatusPresentation(state({ catchupFreshness, connection: 'disconnected' })).label).toBe('');
   });
 });

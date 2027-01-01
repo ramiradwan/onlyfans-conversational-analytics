@@ -6,14 +6,20 @@ import type { EvidenceContext, QuestionEvidence } from './questionContract';
 import { findingsRecovery, recoveryClass } from '../../shared-setup/recovery.js';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
-import { readStoreData } from '../services/startupReadiness';
+import { readStoreData, type ReadSignal } from '../services/startupReadiness';
+import { recoveryOfStatus, type Recovery } from '../utils/failure';
 
 export class FindingsClientError extends Error {
-  constructor(readonly state: 'building' | 'unavailable' | 'error', message: string, readonly retryable = state !== 'unavailable',
-    readonly expired = false) { super(message); }
+  constructor(readonly state: 'building' | 'unavailable' | 'error', message?: string,
+    readonly recovery: Recovery = state === 'unavailable' ? 'none' : 'repeats', readonly expired = false) { super(message); }
+}
+/** An answer that says no more than its status. */
+export function failedRead(status: number) {
+  const recovery = recoveryOfStatus(status);
+  return new FindingsClientError(recovery === 'none' ? 'unavailable' : 'error', undefined, recovery);
 }
 export interface FindingsClient {
-  read(request: FindingsRequest, signal?: AbortSignal): Promise<FindingsResponse>;
+  read(request: FindingsRequest, signal?: ReadSignal): Promise<FindingsResponse>;
   evidence(reference: QuestionEvidence, signal?: AbortSignal): Promise<EvidenceContext>;
 }
 export function buildFindingsUrl(request: FindingsRequest): string {
@@ -43,10 +49,10 @@ export async function readBoundedFindingsJson(response: Response, limitBytes = 1
     }
     const data = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.byteLength; }
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
+    try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)); } catch { throw new FindingsContractError(); }
   } finally { reader.releaseLock(); }
 }
-export async function readFindingsPublication(account: string, signal: AbortSignal) {
+export async function readFindingsPublication(account: string, signal: ReadSignal) {
   const response = await readStoreData('findings', fetch, FINDINGS + '/publication', {
     credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
   });
@@ -54,11 +60,12 @@ export async function readFindingsPublication(account: string, signal: AbortSign
     const value = await readBoundedFindingsJson(response, 4096).catch(() => null);
     const detail = value && typeof value === 'object' && 'detail' in value ? value.detail : null;
     if (detail && typeof detail === 'object' && 'availability' in detail && detail.availability === 'building') {
-      throw new FindingsClientError('building', labels.waiting, true, 'code' in detail && detail.code === 'report_expired');
+      throw new FindingsClientError('building', labels.waiting, 'repeats', 'code' in detail && detail.code === 'report_expired');
     }
   }
-  if (!response.ok) throw new FindingsClientError(response.status === 401 || response.status === 403 ? 'unavailable' : 'error',
-    labels.unavailable, response.status >= 500);
+  // Nothing is saved for this account yet.
+  if (response.status === 404) return null;
+  if (!response.ok) throw failedRead(response.status);
   const ready = findingsReadiness.parse(await readBoundedFindingsJson(response, 16_384));
   if (ready.publication.account_ref !== await expectedAccountRef(account)) throw new FindingsContractError();
   return ready.availability === 'available' ? ready.publication : null;
@@ -73,7 +80,7 @@ export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: (
       try {
         const result = await readStoreData('findings', fetcher, buildFindingsUrl(request), { method: 'GET', credentials: 'same-origin',
           cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal });
-        if (result.status === 401 || result.status === 403) throw new FindingsClientError('unavailable', 'Your session ended.');
+        if ([401, 403, 404].includes(result.status)) throw failedRead(result.status);
         const value = result.ok ? await readBoundedFindingsJson(result) : await readBoundedFindingsJson(result).catch(() => null);
         if (!result.ok) {
           const detail = value && typeof value === 'object' && 'detail' in value && value.detail
@@ -82,16 +89,15 @@ export function createFindingsClient(options: { fetcher?: typeof fetch; csrf?: (
           const passing = 'retryable' in detail && detail.retryable === true;
           const classification = recoveryClass(findingsRecovery, code);
           if (classification === 'operation_pending') throw new FindingsClientError('building', labels.waiting);
-          if (classification === 'invariant_failed') throw new FindingsClientError('error', 'We couldn’t open the saved results.', passing);
-          if (classification === 'owner_unavailable' || result.status === 503 && classification === null) throw new FindingsClientError('unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.', passing || classification === null);
-          throw new FindingsClientError('error', 'Text analysis results could not be loaded.', result.status >= 500);
+          if (classification === 'invariant_failed') throw new FindingsClientError('error', 'We couldn’t open the saved results.');
+          if (classification === 'owner_unavailable' || result.status === 503 && classification === null) throw new FindingsClientError('unavailable', 'Text analysis is unavailable for this saved analysis. Other analytics remain available.', passing || classification === null ? 'repeats' : 'none');
+          throw failedRead(result.status);
         }
         const parsed = request.view === 'grouped' ? await parseGroupedFindings(value, request) : parseFindings(value, request);
         if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
         return parsed;
       } catch (error) {
         if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-        if (error instanceof SyntaxError) throw new FindingsContractError();
         if (error instanceof FindingsClientError || error instanceof FindingsContractError) throw error;
         throw new FindingsClientError('error', 'The app could not be reached.');
       }

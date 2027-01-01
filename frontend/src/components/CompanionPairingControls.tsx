@@ -14,8 +14,11 @@ import {
   type CompanionPairingApi,
   type CompanionPairingStatus,
 } from '../services/companionPairingApi';
-import { startupCopy } from '../services/startupCopy';
+import { closedInbox, startupText } from '../services/startupCopy';
+import { componentTokens } from '../theme';
+import { Missing } from './ui/Missing';
 import { OnboardingStatus } from './ui/OnboardingCard';
+import { ReadShape } from './ui/ReadShape';
 import { ReservedRegion } from './ui/ReservedRegion';
 import { StartupStatus } from './ui/StartupStatus';
 import { useCommittedRead } from '../hooks/useCommittedRead';
@@ -25,7 +28,6 @@ import { browserControlApi, type BrowserControlApi } from '../services/browserCo
 import { answered, desktopInteractionFailure, desktopOnboardingApi, selectBrowserFeedback, type DesktopOnboardingApi } from '../services/desktopOnboarding';
 import { InboxCommandRefused } from '../services/startupReadiness';
 import { bridgeTransportStore } from '../store/transportStore';
-import { componentTokens } from '../theme';
 import {
   EXTENSION_LABELS,
   extensionConnection,
@@ -50,7 +52,7 @@ function remainingLabel(seconds: number): string {
 interface PairingListFeedback {
   pins: CompanionPairingStatus[] | null;
   unavailable: boolean;
-  failed: boolean;
+  failed: 'read' | 'action' | null;
   busy: boolean;
 }
 
@@ -80,6 +82,7 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
   const [disconnectItems, setDisconnectItems] = useState<readonly SectionMenuItem[] | null>(null);
   const [showFeedback, setShowFeedback] = useState(false);
   const lastKnownCount = listFeedback?.pins?.length ?? null;
+  const listFailure = !embedded && listFeedback?.failed === 'read' ? { missing: 'connections' as const, recovery: 'invalid' as const } : null;
   const connectedCount = listFeedback?.failed ? null : lastKnownCount;
   const openingRef = useRef(false);
   const current = useRef<CompanionPairingStatus | null>(null);
@@ -251,10 +254,10 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
           : status.state === 'revoked' ? 'This browser extension was disconnected.'
             : status.state === 'declined' ? 'Connection declined.'
               : 'Connection cancelled.' : starting && !manualRecovery && !pairingFeedback ? 'Waiting for the extension…' : null;
-  const unavailable = listFeedback?.unavailable || browserFeedback === startupCopy.inbox.unavailable;
+  const unavailable = listFeedback?.unavailable || browserFeedback === startupText(closedInbox);
   const feedback = [...new Set([
     browserFeedback,
-    listFeedback?.failed ? 'Checking connected extensions…' : null,
+    listFeedback?.failed && !listFailure ? 'Checking connected extensions…' : null,
     pairingFeedback?.message ?? entryError,
     failed && !manualRecovery ? 'The app can’t check the connection right now.' : null,
   ].filter((text): text is string => text !== null))].join(' ') || null;
@@ -287,10 +290,11 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
       {!embedded && <SectionHeader
         icon={<ExtensionOutlined />}
         menu={disconnectItems ?? undefined}
-        status={sectionStatus}
+        failure={listFailure}
+        status={listFailure && !connected ? null : sectionStatus}
         statusLabels={BROWSER_STATUS_LABELS}
         title="Browser extension"
-        summary={!connected && lastKnownCount === 0 ? 'Connect the extension to this app' : undefined}
+        summary={!connected && connectedCount === 0 ? 'Connect the extension to this app' : undefined}
       />}
       {embedded && sectionStatus && <Typography role="status">{sectionStatus.label}</Typography>}
       <AdmittedPairings
@@ -319,9 +323,10 @@ function PairingAttemptControls({ api, appConnected, browserApi, onboarding, con
         )}
         <Stack data-reserved-region="browser-feedback" direction="row" spacing={1} useFlexGap aria-live="polite"
           sx={{ minHeight: '1.25rem', flexWrap: 'wrap', alignItems: 'flex-start' }}>
+          {listFailure && !lastKnownCount && <Missing failure={listFailure}><ReadShape kind="text" width="9rem" /></Missing>}
           {attemptFeedback && <Typography data-region-content variant="body2" role="status"
             sx={{ color: 'text.secondary', lineHeight: '1.25rem', overflowWrap: 'anywhere' }}>{attemptFeedback}</Typography>}
-          {unavailable ? <StartupStatus message={startupCopy.inbox.unavailable} /> : feedback && <Button data-region-content size="small" onClick={() => setShowFeedback(true)}
+          {unavailable ? <StartupStatus message={startupText(closedInbox)} /> : feedback && <Button data-region-content size="small" onClick={() => setShowFeedback(true)}
             sx={{ minWidth: 0, minHeight: '1.25rem', p: 0, lineHeight: '1.25rem', color: 'text.secondary' }}>Browser alert</Button>}
         </Stack>
       </Box>
@@ -409,7 +414,7 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBro
   onMenu: (items: readonly SectionMenuItem[] | null) => void;
 }) {
   const [pins, setPins] = useState<CompanionPairingStatus[]>([]);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<PairingListFeedback['failed']>(null);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<CompanionPairingStatus | null>(null);
   const [checked, setChecked] = useState(false);
@@ -428,11 +433,11 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBro
     }
     return () => {
       setPins(values);
-      setFailed(false);
+      setFailed(null);
       setBusy(false);
       setChecked(true);
     };
-  }, () => { setFailed(true); setBusy(false); setChecked(true); });
+  }, () => { setFailed('read'); setBusy(false); setChecked(true); });
   useLayoutEffect(() => {
     onFeedback({ pins: checked ? pins : null, failed, unavailable, busy });
   }, [checked, pins, failed, unavailable, busy, onFeedback]);
@@ -451,11 +456,11 @@ function AdmittedPairings({ api, browserApi, connection, creatorAccountId, onBro
       if (controller.signal.aborted || binding !== bridgeTransportStore.getState().session) return;
       const next = pins.filter((value) => value.pairing_id !== pin.pairing_id);
       setPins(next);
-      setFailed(false);
+      setFailed(null);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof InboxCommandRefused && error.reason === 'unavailable') setUnavailable(true);
-      else setFailed(true);
+      else setFailed('action');
     } finally { if (!controller.signal.aborted) setBusy(false); list.resume(); }
   };
   useEffect(() => {

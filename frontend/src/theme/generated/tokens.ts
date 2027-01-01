@@ -1237,6 +1237,14 @@ export const componentTokens = {
     "insightsPaneMinWidth": "17rem",
     "paneTitleHeight": "2.5rem"
   },
+  "readShape": {
+    "dark": {
+      "textStroke": "oklch(40.1833% 0.01630 159.27)"
+    },
+    "light": {
+      "textStroke": "oklch(88.3958% 0.01216 79.78)"
+    }
+  },
   "reserved": {
     "actionRow": 48,
     "essentialNotice": {

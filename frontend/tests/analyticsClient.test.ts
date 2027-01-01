@@ -46,8 +46,9 @@ describe('analytics client boundary', () => {
       );
       const thrown = await fetchAnalyticsUpdate({ fetcher }).catch((error: unknown) => error);
       expect(thrown).toBeInstanceOf(AnalyticsClientError);
-      expect(thrown).toMatchObject({ status, code, availability, retryable });
+      expect(thrown).toMatchObject({ status, code, availability });
       expect((thrown as Error).message).not.toContain('safe ');
+      if (status !== 422 && availability !== 'building') expect((thrown as Error).message).toBe('');
       expect(thrown).not.toHaveProperty('body');
       expect(thrown).not.toHaveProperty('response');
     }

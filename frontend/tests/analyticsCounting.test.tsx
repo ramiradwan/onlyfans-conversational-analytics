@@ -52,7 +52,7 @@ function service(messages: string[]) {
     const { startDate, endDate } = rangeDates(range);
     const inRange = trend().filter(({ date }) => (!startDate || date >= at(startDate)) && (!endDate || date <= at(endDate)));
     if (counted !== undefined && !(startDate && counted && counted <= startDate)) {
-      throw new AnalyticsClientError({ status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building', retryable: true,
+      throw new AnalyticsClientError({ status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building',
         days: inRange.length ? [inRange[0].date.slice(0, 10), inRange.at(-1)!.date.slice(0, 10)] : [] });
     }
     const update = analyticsUpdateFixture();
@@ -82,7 +82,7 @@ function service(messages: string[]) {
 function Page() {
   const state = useStore(store);
   return <><PageHeader /><AnalyticsPresentation state={state.state} dateRange={state.dateRange} diskFull={state.diskFull}
-    onDateRangeChange={(range) => void state.actions.setDateRange(range)} onRetry={() => void state.actions.refresh()} /></>;
+    onDateRangeChange={(range) => void state.actions.setDateRange(range)} /></>;
 }
 
 async function open(world: Service) {
@@ -156,7 +156,10 @@ it('grows by whole days, shows the averages once at the end and changes no value
   expect(range()).toBe('Last 30 days');
   expect(extent()).toEqual([formatDateLabel(back(29), 'UTC'), formatDateLabel(TODAY, 'UTC')]);
   expect([replies(), topics(), marks().size]).toEqual([coming, [], 0]);
-  const all = shade();
+  expect(document.querySelector('[data-placeholder="chart"]')).toBeTruthy();
+  const axis = document.querySelector('[data-visual="tone-baseline"]')!;
+  const all = Number(axis.getAttribute('x1')) - Number(axis.getAttribute('x2'));
+  expect(all).toBeGreaterThan(0);
   expect(pageStatus()).toEqual({ label: WAITING, sentence: 'A value appears when all its messages are counted.', icon: 'ring' });
 
   let before = values();
@@ -256,7 +259,7 @@ it('opens on all messages when the last 30 days have none, and decides that once
   const empty = panels();
   expect([range(), line(), tone(), replies()]).toEqual(['Last 30 days', '', 'No results for these dates.', ['—', '—', '—']]);
   expect(within(region('Topics')).getByText('No topics found for these dates.')).toBeTruthy();
-  for (const panel of empty) expect(panel).not.toMatch(/aria-busy="true"|coming-value/);
+  for (const panel of empty) expect(panel).not.toMatch(/aria-busy="true"|data-placeholder/);
   await choose('All time');
   world.count(back(40));
   await pass(1000);
@@ -365,7 +368,7 @@ it.each([['days', 20], ['a whole period', 29]])('takes %s counted before a remov
   const shown = values();
   expect(marks().size).toBe(counted);
   world.read.mockRejectedValueOnce(new AnalyticsClientError({ status: 503, code: 'analytics_projection_building', message: 'Building', availability: 'building',
-    retryable: true, days: [back(29), TODAY] }));
+    days: [back(29), TODAY] }));
   ready(1);
   await pass(1000);
   const reads = world.read.mock.calls.length;
@@ -449,18 +452,18 @@ it('leaves the header alone while 100 messages a minute arrive and each read tak
   stop();
 });
 
-it('says so when new messages can’t be read for 12 seconds, and takes it back with the next answer', async () => {
+it('marks a failed renewal, and takes it back with the next answer', async () => {
   const world = service(daysBack(40));
   world.count(undefined);
   await open(world);
   const shown = values();
   const answer = world.read.getMockImplementation()!;
-  world.read.mockRejectedValue(new AnalyticsClientError({ status: 500, code: 'failed', message: 'The app keeps trying.', retryable: true }));
+  world.read.mockRejectedValue(new AnalyticsClientError({ status: 500, code: 'failed', message: 'Failure' }));
   world.message(TODAY);
-  await pass(11_000);
-  expect([line(), values()]).toEqual(['Updating your analytics…', shown]);
+  await pass(2500);
   await pass(2000);
-  const failing = { label: 'Couldn’t refresh analytics', sentence: 'The app keeps trying. Your last results are shown below.', icon: 'dot' };
+  const failing = { label: '', sentence: '', icon: undefined };
+  expect(screen.getByRole('button', { name: /Analytics couldn’t update/ })).toBeTruthy();
   expect([pageStatus(), values()]).toEqual([failing, shown]);
   // It is true: the page asks again. And it stays while that goes on.
   const reads = world.read.mock.calls.length;
@@ -476,50 +479,86 @@ it('keeps no results of the earlier dates when the chosen ones can’t be read',
   const world = service(daysBack(80));
   world.count(undefined);
   await open(world);
-  world.read.mockRejectedValue(new AnalyticsClientError({ status: 500, code: 'failed', message: 'The app keeps trying.', retryable: true }));
+  world.read.mockRejectedValue(new AnalyticsClientError({ status: 500, code: 'failed', message: 'Failure' }));
   await choose('Last 90 days');
   expect([marks().size, replies(), topics()]).toEqual([0, coming, []]);
   await pass(13_000);
-  expect([pageStatus(), replies()]).toEqual([emptyHeader, []]);
-  expect(screen.getByRole('alert').textContent).toBe('Analytics couldn’t loadThe app keeps trying.');
+  expect(pageStatus().label).toBe('');
+  expect(screen.getAllByRole('button', { name: /couldn’t load/ })).toHaveLength(1);
+  expect(replies()).toEqual(coming);
 });
 
 it('doesn’t promise another try when there is none', async () => {
   const world = service(daysBack(40));
   world.count(undefined);
   await open(world);
-  world.read.mockRejectedValue(new AnalyticsClientError({ status: 422, code: 'range', message: 'Choose a valid date range.', retryable: false }));
+  world.read.mockRejectedValue(new AnalyticsClientError({ status: 422, code: 'range', message: 'Choose a valid date range.' }));
   world.message(TODAY);
   await pass(1000);
-  expect(pageStatus()).toMatchObject({ label: 'Couldn’t refresh analytics', sentence: 'Choose a valid date range. Your last results are shown below.' });
+  expect(pageStatus().label).toBe('');
+  expect(screen.getByRole('button', { name: /Analytics couldn’t update/ })).toBeTruthy();
+  expect(screen.queryByText('Choose a valid date range.')).toBeNull();
   const reads = world.read.mock.calls.length;
   await pass(120_000);
   expect(world.read).toHaveBeenCalledTimes(reads);
 });
 
+it('keeps the numbers when a refresh can’t be read, and asks again automatically', async () => {
+  const world = service(daysBack(40));
+  const answer = world.read.getMockImplementation()!;
+  world.count(undefined);
+  await open(world);
+  const shown = range();
+  world.read.mockRejectedValue(new AnalyticsContractError());
+  world.message(TODAY);
+  await pass(4000);
+  expect(pageStatus().label).toBe('');
+  expect(screen.getByRole('button', { name: /Analytics couldn’t update/ })).toBeTruthy();
+  expect(range()).toBe(shown);
+  const reads = world.read.mock.calls.length;
+  await pass(60_000);
+  expect(world.read.mock.calls.length).toBeGreaterThan(reads);
+  world.read.mockImplementation(answer);
+  await pass(30_000);
+  expect(screen.queryByRole('button', { name: /Analytics couldn’t update/ })).toBeNull();
+});
+
+it('offers no other try for dates that are refused', async () => {
+  const world = service(daysBack(40));
+  world.read.mockRejectedValue(new AnalyticsClientError({ status: 422, code: 'range', message: 'Choose a valid date range.' }));
+  await open(world);
+  expect(screen.getByRole('button', { name: /Analytics couldn’t load/ })).toBeTruthy();
+  expect(screen.queryByText('Choose a valid date range.')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  const reads = world.read.mock.calls.length;
+  await pass(60_000);
+  expect(world.read).toHaveBeenCalledTimes(reads);
+});
+
 it.each([
-  ['a refusal', 403, 'This account can’t view these analytics.'],
-  ['a service that can’t answer', 503, 'The app keeps trying.'],
-])('offers no button for %s', async (_, status, sentence) => {
+  ['a refusal', 403, 'Analytics aren’t available for this account.'],
+  ['a service that can’t answer', 503, null],
+])('offers no button for %s', async (_, status, words) => {
   const world = service(daysBack(40));
   world.read.mockImplementation(() => fetchAnalyticsUpdate({ fetcher: async () => new Response(null, { status }) }));
   await open(world);
   await pass(13_000);
-  expect(screen.getByRole('alert').textContent).toBe('Analytics couldn’t load' + sentence);
+  if (words) expect(screen.getByText(words).closest('[role="alert"]')).toBeNull();
+  else expect(screen.getAllByRole('button', { name: /couldn’t load/ })).toHaveLength(1);
 });
 
-it('offers another try when an answer couldn’t be read', async () => {
+it('repeats the read when an answer couldn’t be read', async () => {
   const world = service(daysBack(40));
   const answer = world.read.getMockImplementation()!;
   world.read.mockRejectedValue(new AnalyticsContractError());
   await open(world);
-  expect(screen.getByRole('alert').textContent).toBe('Analytics couldn’t loadTry again');
+  await pass(3100);
+  expect(screen.getAllByRole('button', { name: /couldn’t load/ })).toHaveLength(1);
   const reads = world.read.mock.calls.length;
   await pass(60_000);
-  expect(world.read).toHaveBeenCalledTimes(reads);
+  expect(world.read.mock.calls.length).toBeGreaterThan(reads);
   world.read.mockImplementation(answer);
-  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  await pass(0);
+  await pass(30_000);
   expect(screen.queryByRole('alert')).toBeNull();
   expect(world.read.mock.calls.length).toBeGreaterThan(reads);
 });

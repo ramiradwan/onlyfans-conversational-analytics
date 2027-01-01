@@ -8,9 +8,11 @@ import { useRecurringAccess, useRecurringReport } from '../../hooks/useRecurring
 import { useQuietReturn, useResultLayout } from '../../hooks/useStartupMessage';
 import { watchModel } from '../../hooks/watchModel';
 import { reportModelProgress, type ReportModelProgress } from '../../services/nlpDependenciesApi';
-import { startupCopy } from '../../services/startupCopy';
+import { asFailure, startingLine } from '../../services/startupCopy';
 import { reportProgressPresentation } from '../analytics/reportProgressPresentation';
 import { Panel } from '../ui';
+import { Missing, ReadSign } from '../ui/Missing';
+import { ReadShape } from '../ui/ReadShape';
 import { ResultSlot } from '../ui/ResultSlot';
 import { WaitingWords } from '../ui/StartupStatus';
 
@@ -29,10 +31,12 @@ function LicensedReportRow({ account, scope, profile, client, checkAccess }: {
   const summary = reportProgressPresentation(files, report);
   const meter = summary.total && summary.processed != null ? { total: summary.total, now: summary.processed } : null;
   const paused = report.current?.mode === 'paused';
-  const title = startup ?? (paused ? 'Report paused' : report.complete ? 'Full report ready' : report.kind === 'error' ? 'Report progress' : 'Making your full report');
+  const failure = asFailure(startup) ?? summary.failure;
+  const stale = report.progressLost ? { missing: 'report' as const, recovery: 'invalid' as const } : null;
+  const title = typeof startup === 'string' ? startup : (paused ? 'Report paused' : report.complete ? 'Full report ready' : report.kind === 'error' ? summary.title : 'Making your full report');
   const caption = report.complete && report.current
     ? new Intl.NumberFormat().format(report.current.discovered) + (report.current.discovered === 1 ? ' message in total' : ' messages in total')
-    : report.kind === 'error' ? 'Checking report progress…' : [paused ? null : summary.title,
+    : report.kind === 'error' ? '' : [paused ? null : summary.title,
       meter ? meter.now.toLocaleString() + ' of ' + meter.total.toLocaleString() : paused || !report.current?.scan_complete ? summary.detail : null,
       summary.estimate].filter(Boolean).join(' · ');
   const titleLive = useQuietReturn(renewing, title);
@@ -41,11 +45,12 @@ function LicensedReportRow({ account, scope, profile, client, checkAccess }: {
   if (!renewing && !report.current && report.kind !== 'error') return null;
   return <Panel component="section" aria-label="Report preparation" sx={{ mt: 2.5, gap: 1 }}>
     <Stack direction="row" sx={{ alignItems: 'baseline', justifyContent: 'space-between', gap: 1 }}>
-      <Box sx={{ minWidth: 0 }}>
-        <WaitingWords variant="subtitle2" renewing={renewing}>{startupCopy.report.starting}</WaitingWords>
-        <Box role="status" aria-live={titleLive}><ResultSlot empty={renewing}>
+      <Box sx={{ minWidth: 0, display: 'flex', alignItems: 'center', flex: 1 }}>
+        <WaitingWords variant="subtitle2" renewing={renewing}>{startingLine.report}</WaitingWords>
+        {failure ? <Missing failure={failure} sx={{ flex: 1 }}><ReadShape kind="text" width="90%" /></Missing> : <Box role="status" aria-live={titleLive}><ResultSlot empty={renewing}>
           <Typography variant="subtitle2" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>{title}</Typography>
-        </ResultSlot></Box>
+        </ResultSlot></Box>}
+        <ReadSign failure={failure ?? stale} retained={Boolean(stale)} />
       </Box>
       <Button component={RouterLink} endIcon={<ArrowForwardIcon />} size="small" sx={{ whiteSpace: 'nowrap', flexShrink: 0, minWidth: 136 }} to="/analytics#recurring-report">{complete ? 'Open report' : 'View progress'}</Button>
     </Stack>

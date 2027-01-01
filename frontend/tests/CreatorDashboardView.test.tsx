@@ -1,4 +1,5 @@
 import { recheck } from '../src/services/startupReadiness';
+import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
 import { startWith } from './programFixture';
 import { ThemeProvider } from '@mui/material/styles';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -14,6 +15,7 @@ import type {
   HistorySettings,
   ProjectionState,
   StateSnapshotPayload,
+  SystemStatePayload,
 } from '../src/protocol';
 
 import { createBridgeTransportStore } from '../src/store/transportStore';
@@ -255,11 +257,11 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('region', { name: 'Loading recent conversations…' })).toBeNull();
     act(() => store.bindAccount(ACCOUNT_ID));
-    expect(overview().getByRole('group', { name: 'Messages' }).querySelector('[data-region-content]')?.textContent).toBe('—');
+    expect(overview().getByRole('group', { name: 'Messages' }).querySelector('[data-placeholder="number"]')).toBeTruthy();
     const loading = screen.getByRole('region', { name: 'Loading recent conversations…', busy: true });
     expect(within(loading).getByRole('heading', { name: 'Recent conversations' })).toBeTruthy();
-    expect(within(loading).getByText('Loading…')).toBeTruthy();
-    expect(loading.querySelectorAll('[data-recent-placeholder-row]')).toHaveLength(3);
+    expect(within(loading).getByRole('link', { name: 'Open inbox' }).getAttribute('href')).toBe('/inbox');
+    expect(loading.querySelectorAll('[data-recent-placeholder-row]')).toHaveLength(4);
     expect(screen.queryByText('Checking setup…')).toBeNull();
     act(() => { store.applySnapshot(snapshot()); });
     expect(screen.queryByRole('region', { name: 'Loading recent conversations…' })).toBeNull();
@@ -344,7 +346,7 @@ describe('CreatorDashboardView', () => {
     useUserStore.getState().actions.setUserRole(null);
     await renderDashboard(store);
     expect(screen.getByRole('heading', { name: 'Waiting for messages' })).toBeTruthy();
-    expect(screen.queryByText(/Numbers unavailable|Waiting for numbers/)).toBeNull();
+    expect(screen.queryByText(/couldn’t load|Waiting for numbers/)).toBeNull();
     expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
   });
 
@@ -449,7 +451,9 @@ describe('CreatorDashboardView', () => {
       const store = readyStore();
       mountDashboard(store, readinessSource(true));
       act(() => { store.markDisconnected(); store.setConnection('reconnecting'); });
+      expect(screen.queryByRole('button', { name: /Your numbers couldn’t update/ })).toBeNull();
       act(() => vi.advanceTimersByTime(2999));
+      expect(screen.queryByRole('button', { name: /Your numbers couldn’t update/ })).toBeNull();
       expect(screen.queryByText('Reconnecting to the app…')).toBeNull();
       expectStat('Messages', '19');
       act(() => vi.advanceTimersByTime(1));
@@ -469,8 +473,18 @@ describe('CreatorDashboardView', () => {
     const store = readyStore();
     await renderDashboard(store);
     act(() => { store.markDisconnected(); store.setConnection('connected'); });
-    expect(screen.getByText('Couldn’t check the latest update. Showing your saved counts.')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByText(`${SAVED_BASIS} ${LAST_UPDATED}`, { exact: true })).toBeTruthy();
+  });
+
+  it('names the failed dashboard read when there are no counts', async () => {
+    const store = readyStore(snapshot({ analyticsView: analytics([null, null, null, null], 'synced_subset', 0) }));
+    await renderDashboard(store);
+    act(() => store.setProtocolError({ code: 'internal_error', fatal: false, retryable: true, detail: 'Private', related_message_id: null }));
+    const sign = screen.getByRole('button', { name: 'Your numbers couldn’t load. Show details' });
+    expect(sign.closest('[data-read="resting"]')).toBeTruthy();
+    fireEvent.click(sign);
+    expect(screen.getByRole('dialog').textContent).toMatch(/internal_error · \d+:\d+/);
   });
 
   it('shows the update-required copy only for the classified software update', async () => {
@@ -762,7 +776,7 @@ describe('CreatorDashboardView', () => {
 
   it('does not offer history for a different creator', async () => {
     const { api, browserApi } = historyReviewFixture('other-creator');
-    await screen.findByText('Message history settings are unavailable for this account.');
+    await screen.findByText('Message history settings aren’t available for this account.');
     expect(screen.queryByRole('button', { name: 'Review message history' })).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(api.update).not.toHaveBeenCalled();
@@ -907,16 +921,15 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByText('No messages to show yet')).toBeNull();
   });
 
-  it('keeps the place of the progress when the last chat is saved', async () => {
+  it('takes the progress away when the last chat is saved', async () => {
     const coverage: HistoricalCoverage = { ...COMPLETE_COVERAGE, status: 'partial', phase: 'backfilling',
       discovered_conversations: 4, complete_conversations: 2, complete_as_of: null };
     const store = readyStore(snapshot({ analyticsView: analytics([1, 1, 1, 0], 'synced_subset'), coverage }));
     await renderDashboard(store);
-    const place = overview().getByRole('progressbar').parentElement!;
+    expect(overview().getByText('History 50% synced')).toBeTruthy();
     await act(async () => store.applySnapshot(snapshot({ coverage: COMPLETE_COVERAGE, viewRevision: 2 })));
-    expect(place.isConnected).toBe(true);
-    expect(getComputedStyle(place).visibility).toBe('hidden');
-    expect(place.textContent).toBe('');
+    expect(overview().queryByRole('progressbar')).toBeNull();
+    expect(overview().queryByText(/History/)).toBeNull();
   });
 
   it('shows available metrics while setup readiness remains unknown', () => {
@@ -997,7 +1010,7 @@ describe('CreatorDashboardView', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     const caption = screen.getByText(SAVED_BASIS);
     const details = screen.getByRole('button', { name: 'Details' });
-    expect(caption.nextElementSibling).toBe(details);
+    expect(caption.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(details.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByText('Messages counted', { exact: true })).toBeNull();
     fireEvent.click(details);
@@ -1099,12 +1112,9 @@ describe('CreatorDashboardView', () => {
 
     await renderDashboard(store);
 
-    expectStat('Conversations', '—');
-    expectStat('Messages', '—');
-    const alert = screen.getByRole('alert');
-    expect(alert.textContent).toContain('Numbers unavailable');
-    expect(alert.textContent).not.toContain('projection_generation_failed');
-    expect(alert.textContent).not.toMatch(/keep syncing|in the meantime|will appear/iu);
+    expect(screen.getByText('Your numbers aren’t available for this account.')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Overview' })).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('reports missing counts through resync and disconnect without a recovery promise', async () => {
@@ -1139,13 +1149,26 @@ describe('CreatorDashboardView', () => {
     expectStat('Messages', '19');
 
     act(() => store.setConnection('connected'));
-    const alert = screen.getByRole('alert');
-    expect(alert.textContent).toBe('Couldn’t check the latest update. Showing your saved counts.');
-    expect(alert.textContent).not.toMatch(/reconnecting|paused|until/iu);
+    expect(screen.queryByRole('alert')).toBeNull();
     expectStat('Messages', '19');
   });
 
-  it.each(['pending', 'degraded', 'unavailable', 'empty'] as const)(
+  it('keeps the last counts while newer messages wait to be counted', async () => {
+    const store = readyStore(snapshot({
+      projection: { ...CURRENT_PROJECTION, status: 'pending', canonical_revision: 7, reason: 'projection_lag' },
+    }));
+    await renderDashboard(store);
+    expectStat('Messages', '19');
+    expectSplit('Received', '11');
+    expect(screen.getByText(SAVED_BASIS)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    // The numbers of another revision than the listed one aren't shown.
+    act(() => { store.applySnapshot(snapshot({ viewRevision: 2, analyticsView: analytics([1, 20, 11, 9], 'complete', 5),
+      projection: { ...CURRENT_PROJECTION, status: 'pending', canonical_revision: 7, reason: 'projection_lag' } })); });
+    expectStat('Messages', '—');
+  });
+
+  it.each(['degraded', 'unavailable', 'empty'] as const)(
     'does not claim last numbers are displayed when %s metrics render as unknown',
     async (caseName) => {
       const store = readyStore(snapshot({
@@ -1155,6 +1178,11 @@ describe('CreatorDashboardView', () => {
         },
       }));
       await renderDashboard(store);
+      if (caseName === 'unavailable') {
+        expect(screen.getByText('Your numbers aren’t available for this account.')).toBeTruthy();
+        expect(document.querySelector('[data-phase]')).toBeNull();
+        return;
+      }
       expectStat('Messages', '—');
 
       act(() => store.beginResync());
@@ -1164,8 +1192,93 @@ describe('CreatorDashboardView', () => {
         store.markDisconnected();
         store.setConnection('connected');
       });
-      expect(screen.getByRole('alert').textContent).toBe('Updates unavailable');
-      expectStat('Messages', '—');
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(overview().getByRole('group', { name: 'Messages' }).querySelector('[data-placeholder="number"]')).toBeTruthy();
+    },
+  );
+
+  const preparing = (failed: boolean, detail: string | null = 'projection_failed'): SystemStatePayload => ({ creator_account_id: ACCOUNT_ID, updated_at: AS_OF,
+    processing_mode: failed && detail === 'projection_failed' ? 'resyncing' : 'realtime', readiness: failed ? 'unavailable' : 'ready',
+    detail: failed ? detail : null });
+
+  it('keeps the counts and the conversations while new messages can’t be prepared', async () => {
+    const store = readyStore();
+    render(<PageHeader />);
+    await renderDashboard(store);
+    const [list, before] = [screen.getByRole('region', { name: 'Recent conversations' }), pageStatus()];
+    act(() => store.setSystem(preparing(true)));
+    expect(screen.getByRole('button', { name: 'Your numbers couldn’t update. Show details' })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText(`${SAVED_BASIS} ${LAST_UPDATED}`)).toBeTruthy();
+    expectStat('Messages', '19');
+    expectSplit('Sent', '8');
+    expect(list.isConnected && within(list).getByText('Alpha Fan')).toBeTruthy();
+    expect(pageStatus()).toEqual(emptyHeader);
+    act(() => store.setSystem(preparing(false)));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(pageStatus()).toEqual(before);
+  });
+
+  it.each(['the list is refreshed', 'the connection has a problem'])('says first that new messages can’t be prepared, also while %s', async other => {
+    const store = readyStore();
+    await renderDashboard(store);
+    act(() => {
+      if (other === 'the list is refreshed') store.beginResync();
+      else store.setProtocolError({ code: 'internal_error', message: 'Failed.', fatal: false, retryable: true, details: {} } as never);
+    });
+    const check = () => expect(other === 'the connection has a problem'
+      ? screen.getByRole('button', { name: /Your numbers couldn’t update/ }) : screen.getByRole('alert')).toBeTruthy();
+    check();
+    for (const detail of ['projection_failed', null, 'projection_damaged']) {
+      act(() => store.setSystem(preparing(true, detail)));
+      expect(screen.queryByRole('alert')).toBeNull();
+      if (detail) expect(screen.getByRole('button', { name: /Your numbers couldn’t update/ })).toBeTruthy();
+      else expect(screen.getByText('Your numbers aren’t available for this account.')).toBeTruthy();
+    }
+    act(() => store.setSystem(preparing(false)));
+    check();
+  });
+
+  it('asks for a new start in the place of the numbers once the inbox is damaged', async () => {
+    const store = readyStore();
+    render(<PageHeader />);
+    await renderDashboard(store);
+    act(() => store.setSystem(preparing(true, 'projection_damaged')));
+    expect(screen.getByRole('button', { name: /Your numbers couldn’t update/ }).getAttribute('data-phase')).toBe('closed');
+    expect(screen.getAllByText(/Quit the app/)).toHaveLength(1);
+    expectStat('Messages', '19');
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(pageStatus()).toEqual(emptyHeader);
+    act(() => store.setSystem(preparing(false)));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expectStat('Messages', '19');
+  });
+
+  it.each([['repeats', 'projection_failed', null, ''],
+    ['is refused', null, 'Your numbers aren’t available for this account.', 'Conversations aren’t available for this account.']])(
+    'says what couldn’t be prepared and keeps the place of the conversations when the work %s', async (_name, detail, text, list) => {
+      const store = readyStore({ ...snapshot({ analyticsView: analytics([null, null, null, null], 'synced_subset', 0),
+        projection: { ...CURRENT_PROJECTION, status: 'pending', projected_revision: 0, projected_at: null, reason: 'projection_lag' } }),
+        conversations: [] });
+      await renderDashboard(store);
+      const place = screen.getByRole('region', { name: 'Loading recent conversations…', busy: true });
+      const rows = place.querySelectorAll('[data-recent-placeholder-row]');
+      expect(getComputedStyle(rows[0]).visibility).toBe('visible');
+      act(() => store.setSystem(preparing(true, detail)));
+      if (text) {
+        expect(screen.getByText(text)).toBeTruthy();
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(place.isConnected).toBe(false);
+        return;
+      } else {
+        expect(screen.getByRole('button', { name: /Your numbers couldn’t load/ })).toBeTruthy();
+        expect(screen.queryByRole('alert')).toBeNull();
+      }
+      expect(within(place).getByRole('link', { name: 'Open inbox' })).toBeTruthy();
+      expect(place.textContent).toBe('Recent conversationsOpen inbox' + list);
+      // The rows only keep the height.
+      expect([...place.querySelectorAll('[data-recent-placeholder-row]')]).toEqual([...rows]);
+      expect(getComputedStyle(rows[0]).visibility).toBe(text ? 'hidden' : 'visible');
     },
   );
 

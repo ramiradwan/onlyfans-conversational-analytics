@@ -42,10 +42,18 @@ describe('freshness evidence', () => {
   });
   it('says what the app does about a lost connection, and marks it only when it lasts', () => {
     const lost = (interrupted: boolean) => presentFreshness({ freshness: fresh('current'), bridge: 'reconnecting', interrupted, snapshotUsable: true, now, timeZone: 'UTC' });
-    expect(lost(false)).toMatchObject({ label: 'Reconnecting…', tone: 'unknown' });
-    expect(lost(true)).toMatchObject({ label: 'Reconnecting…', tone: 'attention' });
+    expect([lost(false).label, lost(true).label]).toEqual(['', '']);
     // The app is connected, so it can't bring back what is missing.
     expect(presentFreshness({ freshness: fresh('current'), bridge: 'connected', interrupted: true, snapshotUsable: true, now, timeZone: 'UTC' })).toMatchObject({ label: 'Extension not connected', tone: 'attention' });
+  });
+  it.each([
+    ['restart', 'Conversations couldn’t load', 'Quit the app from its icon next to the clock, then open it again.'],
+    ['none', 'Conversations unavailable', 'Conversations aren’t available for this account.'],
+  ] as const)('says that the app can’t prepare the inbox instead of that it catches up (%s)', (preparation, label, sentence) => {
+    const input = { freshness: fresh('current'), bridge: 'connected', preparation, snapshotUsable: false, now, timeZone: 'UTC' } as const;
+    expect(presentFreshness(input)).toEqual({ label, title: preparation === 'none' ? sentence : label + '.', sentence: preparation === 'none' ? '' : sentence, icon: preparation === 'none' ? 'none' : 'dot', tone: preparation === 'none' ? 'unknown' : 'attention' });
+    expect(presentFreshness({ ...input, bridge: 'reconnecting' }).label).toBe('');
+    expect(presentFreshness({ ...input, interrupted: true }).label).toBe('Extension not connected');
   });
   it('never reuses a previous closure during a check', () => {
     expect(present(fresh('checking', 'canary')).label).toBe('Checking messages');
@@ -116,12 +124,12 @@ describe('shared interruption grace', () => {
       first.unmount();
       const second = draw();
       act(() => { store.setConnection('handshaking'); vi.advanceTimersByTime(999); });
-      expect(status(second).dataset.tone).not.toBe('attention');
+      expect(second.queryByRole('button', { name: /^Status: / })).toBeNull();
       act(() => vi.advanceTimersByTime(1));
-      expect(status(second).dataset.tone).toBe('attention');
-      expect(status(second).textContent).toBe('Reconnecting…');
+    expect(status(second).dataset.tone).toBe('unknown');
+    expect(status(second).textContent).toMatch(/^(Updated |Some things couldn’t load)/);
       act(() => store.setConnection('connected'));
-      expect(status(second).textContent).not.toBe('Reconnecting…');
+      expect(status(second).textContent).not.toBe('');
       expect(store.getState().readModelState).toBe('degraded');
       act(recover);
       expect(status(second).dataset.tone).not.toBe('attention');
@@ -207,7 +215,7 @@ it('keeps the popover action pending and shows unavailable when the inbox cannot
     expect(button).toHaveProperty('disabled', true);
     act(() => { stop.push({ inbox: 'unavailable' }); });
     await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(view.getByText(/couldn’t open your inbox/)).toBeTruthy();
+    expect(view.getByText(/Your inbox couldn’t load/)).toBeTruthy();
     expect(view.queryByRole('alert')).toBeNull();
     expect(request.mock.calls.filter(([url]) => url.endsWith('/open'))).toHaveLength(1);
   } finally { stop(); meta.remove(); vi.unstubAllGlobals(); }

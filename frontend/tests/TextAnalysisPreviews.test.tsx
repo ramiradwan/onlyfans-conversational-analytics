@@ -410,11 +410,11 @@ describe('preview list recovery', () => {
     x.api[read].mockRejectedValueOnce(new TextAnalysisApiError(kind, status));
     const { card, prepare } = await show(x);
     expect(prepare.disabled).toBe(true);
-    const notice = card.getByRole('status');
+    expect(card.getByRole('button', { name: /Analytics couldn’t load/ })).toBeTruthy();
     await advance(1500);
     expect(x.api[read]).toHaveBeenCalledTimes(2);
     expect(prepare.disabled).toBe(false);
-    expect(notice.textContent).toBe('');
+    expect(card.getByRole('status').textContent).toBe('');
     await advance(60_000);
     expect(x.api[read]).toHaveBeenCalledTimes(2);
     expect(x.api.prepare).not.toHaveBeenCalled();
@@ -443,7 +443,7 @@ describe('preview list recovery', () => {
     x.api.savedList.mockRejectedValueOnce(failed).mockRejectedValueOnce(failed).mockReturnValueOnce(answer.promise);
     const { card, prepare } = await show(x);
     const line = card.getByRole('status');
-    expect(line.textContent).toBe('Waiting for previews…');
+    expect(line.textContent).toBe('Analytics couldn’t load.');
     expect(card.queryByText(/retained previews|check status/i)).toBeNull();
     await advance(1500);
     expect(x.api.savedList).toHaveBeenCalledTimes(2);
@@ -452,14 +452,14 @@ describe('preview list recovery', () => {
     expect(prepare.disabled).toBe(true);
     await act(async () => answer.resolve({ items: [], next_after: null }));
     expect(prepare.disabled).toBe(false);
-    expect(line.textContent).toBe('');
+    expect(card.getByRole('status').textContent).toBe('');
   });
 
   it('stops scheduled reads when disconnected and resumes on reconnect', async () => {
     const x = fixture();
     x.api.savedList.mockRejectedValueOnce(new TextAnalysisApiError('unknown'));
     const { card } = await show(x);
-    expect(card.getByRole('status').textContent).toBe('Waiting for previews…');
+    expect(card.getByRole('button', { name: /Analytics couldn’t load/ })).toBeTruthy();
     act(() => x.transport.markDisconnected());
     expect(screen.queryByText('Waiting for connection…')).toBeNull();
     await advance(60_000);

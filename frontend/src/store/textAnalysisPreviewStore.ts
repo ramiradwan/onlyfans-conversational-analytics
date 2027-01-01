@@ -1,11 +1,13 @@
 import { createStore } from 'zustand';
+import { quoteRead } from './quoteRead';
 
 import { textAnalysisScopeKey, textAnalysisScopeReady, type TextAnalysisContext, type TextAnalysisRole } from './textAnalysisExecutionStore';
 import { literalKey, subjectKey } from '../analytics/literalsContract';
 import { expectedAccountRef, evidenceKey, parseEvidenceContext, type QuestionEvidence, type EvidenceContext } from '../analytics/questionContract';
 import { parsePreviewOutcome, textAnalysisCanonicalJson, type ClientIntentCursor, type PreviewOutcome, type SavedPreview } from '../analytics/textAnalysisContract';
-import { followAnalysis } from '../services/localAnalysis';
-import { missingMessage, quoteFailure, QuoteTimeoutError } from '../services/questionApi';
+import { analysisFailure, followAnalysis } from '../services/localAnalysis';
+import { QuestionApiError } from '../services/questionApi';
+import type { Failure } from '../services/startupCopy';
 import { onResultsRemoved } from '../services/startupReadiness';
 import { textAnalysisApi, TextAnalysisApiError } from '../services/textAnalysisApi';
 import { createTextAnalysisClient, type TextAnalysisClient, type TextAnalysisLifetime, type TextAnalysisObservation } from '../services/textAnalysisClient';
@@ -14,6 +16,7 @@ export interface TextAnalysisPreviewState {
   binding: string;
   busy: boolean;
   readStatus: 'waiting' | 'signedOut' | 'creator' | null;
+  readFailure?: Failure;
   message: string | null;
   outcome: PreviewOutcome | null;
   saved: SavedPreview | null;
@@ -25,11 +28,11 @@ export interface TextAnalysisPreviewState {
   recoveryConflict: boolean;
   source: EvidenceContext | null;
   sourceLoading: boolean;
-  sourceError: string | null; retrySource?: () => void;
+  sourceFailure: Failure | null;
 }
-const initial: TextAnalysisPreviewState = { binding: '', busy: false, message: null, readStatus: 'waiting',
+const initial: TextAnalysisPreviewState = { binding: '', busy: false, readFailure: undefined, message: null, readStatus: 'waiting',
   outcome: null, saved: null, savedIds: [], nextSaved: null, observations: [], nextIntent: null, recoveryOverflow: false, recoveryConflict: false,
-  source: null, sourceLoading: false, sourceError: null, retrySource: undefined };
+  source: null, sourceLoading: false, sourceFailure: null };
 function nonterminal(value: TextAnalysisObservation) {
   return (value.state === 'resolved' || value.state === 'confirmable') && value.intent.kind !== 'enrollment_command'
     && 'request' in value.result && ['prepared', 'pending', 'running'].includes(value.result.receipt.state);
@@ -70,7 +73,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
     const selected = passive && store.getState().saved;
     const pending = passive ? store.getState().observations.find(item => item.state !== 'resolved' || nonterminal(item)) : undefined;
     const lifetime = begin();
-    if (!passive) store.setState({ busy: true, readStatus: 'waiting', message: null, saved: null, source: null, sourceError: null, retrySource: undefined, sourceLoading: false });
+    if (!passive) store.setState({ busy: true, readStatus: 'waiting', message: null, saved: null, source: null, sourceFailure: null, sourceLoading: false });
     else if (store.getState().readStatus) store.setState({ busy: true, readStatus: 'waiting' });
     const [intents, saved, selection] = await Promise.allSettled([client.restore(afterIntent, lifetime, pending, passive),
       client.api.savedList(afterSaved, lifetime.signal), selected && client.api.saved(selected.output.contribution_id, lifetime.signal)]);
@@ -85,17 +88,17 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
       ? denied.reason.status === 403 ? 'creator' : 'signedOut'
       : failures.length ? 'waiting' : null;
     const items = intents.status === 'fulfilled' ? intents.value.items.filter((item) => item.locator.kind !== 'enrollment_command') : [];
-    watcher?.settled(...failures.map(({ reason }) => reason as unknown), ...items.flatMap(item => item.state === 'unknown' ? [item.error] : []));
+    const next = watcher?.settled(...failures.map(({ reason }) => reason as unknown), ...items.flatMap(item => item.state === 'unknown' ? [item.error] : []));
     const observations = intents.status === 'fulfilled' ? mergeObservations(items) : store.getState().observations;
     const outcome = refreshedOutcome(items, pending);
     const valid = !selected || (selection.status === 'fulfilled' && saved.status === 'fulfilled'
       && textAnalysisCanonicalJson(selection.value) === textAnalysisCanonicalJson(selected));
     store.setState({ busy: false, observations, outcome,
-      ...(!valid && { saved: null, source: null, sourceError: null, retrySource: undefined }),
+      ...(!valid && { saved: null, source: null, sourceFailure: null }),
       nextIntent: intents.status === 'fulfilled' ? intents.value.next_after : store.getState().nextIntent,
       savedIds: saved.status === 'fulfilled' ? saved.value.items.map((item) => item.contribution_id) : [],
       nextSaved: saved.status === 'fulfilled' ? saved.value.next_after : null,
-      readStatus, message: null });
+      readStatus, readFailure: !denied && failures.length ? analysisFailure('analytics', next) : undefined, message: null });
     if (pending && !selected && outcome?.receipt.state === 'committed' && outcome.request.external_key === pending.locator.key) {
       await openSaved(outcome.receipt.contribution_id);
     }
@@ -145,7 +148,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
         const { source, saved } = store.getState();
         const unaffected = source && saved?.output.source_count === 1 && !affected(source.location.conversation_id);
         invalidate();
-        store.setState({ busy: false, savedIds: [], nextSaved: null, sourceLoading: false, sourceError: null, retrySource: undefined,
+        store.setState({ busy: false, savedIds: [], nextSaved: null, sourceLoading: false, sourceFailure: null,
           ...(!unaffected && { outcome: null, saved: null, source: null }) });
         if (enabled) watcher?.refresh();
       });
@@ -166,7 +169,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   }
   async function observe(work: (lifetime: TextAnalysisLifetime) => Promise<TextAnalysisObservation>) {
     if (!enabled || store.getState().busy) return;
-    const lifetime = begin(); store.setState({ busy: true, message: null, saved: null, source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
+    const lifetime = begin(); store.setState({ busy: true, message: null, saved: null, source: null, sourceLoading: false, sourceFailure: null });
     try {
       const incoming = await work(lifetime); if (!lifetime.active()) return;
       const value = remember(incoming); if (value === null || store.getState().recoveryConflict) return;
@@ -177,7 +180,7 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
           const output = await client.api.saved(outcome.receipt.contribution_id, lifetime.signal);
           const expected = await expectedAccountRef(account!); if (!lifetime.active()) return;
           if (!output.output.summaries.every((summary) => summary.evidence.every((item) => item.reference.account_ref === expected))) throw new Error('Account changed');
-          store.setState({ saved: output });
+          store.setState({ saved: output, readFailure: undefined });
         }
       }
       if (lifetime.active()) store.setState({ message: value.state === 'resolved' || value.state === 'confirmable' ? null
@@ -221,21 +224,26 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
   }
   async function openSaved(id: string) {
     if (!enabled || store.getState().busy) return;
-    const lifetime = begin(); store.setState({ busy: true, saved: null, outcome: null, source: null, sourceError: null, retrySource: undefined, sourceLoading: false, message: null });
+    const lifetime = begin(); store.setState({ busy: true, saved: null, outcome: null, source: null, sourceFailure: null, sourceLoading: false, message: null });
     try {
       const output = await client.api.saved(id, lifetime.signal), expected = await expectedAccountRef(account!);
       if (!lifetime.active()) return;
       if (!output.output.summaries.every((summary) => summary.evidence.every((entry) => entry.reference.account_ref === expected))) throw new Error('Account changed');
-      store.setState({ saved: output });
-    } catch { if (lifetime.active()) { store.setState({ message: 'We couldn’t open this saved preview.' }); watcher?.later(); } }
+      store.setState({ saved: output, readFailure: undefined });
+    } catch { if (lifetime.active()) { store.setState({ readFailure: { missing: 'analytics', recovery: 'invalid' } }); watcher?.later(); } }
     finally { if (lifetime.active()) { store.setState({ busy: false }); void watcher?.drain(); } }
   }
-  async function openSource(reference: QuestionEvidence, retried = false) {
+  async function openSource(reference: QuestionEvidence) {
     const output = store.getState().saved;
     if (!enabled || store.getState().busy || !output?.output.summaries.some((item) => item.evidence.some((entry) => evidenceKey(entry.reference) === evidenceKey(reference)))) return;
-    const lifetime = begin(); store.setState({ source: null, sourceLoading: true, sourceError: null, retrySource: undefined });
-    try {
-      const context = parseEvidenceContext(await client.api.evidence(output.output.contribution_id, reference, lifetime.signal), reference);
+    const lifetime = begin(); store.setState({ source: null, sourceLoading: true, sourceFailure: null });
+    await quoteRead('analytics', lifetime.signal, async attempt => {
+      const context = parseEvidenceContext(await client.api.evidence(output.output.contribution_id, reference, attempt).catch(error => {
+        if (error instanceof TextAnalysisApiError && (error.status === 404 || error.status === 409)) {
+          throw new QuestionApiError('stale', 'This message is no longer available.');
+        }
+        throw error;
+      }), reference);
       const source = context.items[context.anchor_index];
       if (output.schema_version === 'text-analysis-preview-saved.v2') {
         const span = source.browser_span;
@@ -243,22 +251,18 @@ export function createTextAnalysisPreviewStore(client: TextAnalysisClient = crea
         const label = output.output.summaries[0].literal_key;
         const folded = output.disclosure.selection_policy.revision === '2';
         if (source.direction !== 'inbound' || !exact || (folded ? subjectKey(exact) !== subjectKey(label) : exact !== label)) {
-          throw new Error('The saved occurrence changed.');
+          throw new QuestionApiError('stale', 'This message is no longer available.');
         }
       }
-      if (lifetime.active()) store.setState({ source: context, sourceLoading: false });
-    } catch (error) {
-      if (!lifetime.active()) return;
-      const retry = retried ? undefined : () => { if (lifetime.active()) void openSource(reference, true); };
-      const unavailable = error instanceof TextAnalysisApiError && (error.status === 404 || error.status === 409);
-      store.setState({ saved: error instanceof QuoteTimeoutError ? output : null, source: null, sourceLoading: false,
-        ...(unavailable ? missingMessage : quoteFailure(error, retry)) });
-    } finally { if (lifetime.active()) void watcher?.drain(); }
+      return context;
+    }, (source, sourceFailure) => store.setState({ source, sourceLoading: !source && !sourceFailure, sourceFailure,
+      ...(sourceFailure?.recovery === 'none' && { saved: null }) }));
+    if (lifetime.active()) void watcher?.drain();
   }
   function closeSource() {
     const state = store.getState();
-    if (!state.busy && (state.source || state.sourceLoading || state.sourceError)) invalidate();
-    store.setState({ source: null, sourceLoading: false, sourceError: null, retrySource: undefined });
+    if (!state.busy && (state.source || state.sourceLoading || state.sourceFailure)) invalidate();
+    store.setState({ source: null, sourceLoading: false, sourceFailure: null });
     void watcher?.drain();
   }
   function stop() { stopRemovals?.(); stopRemovals = undefined; watcher?.stop(); watcher = undefined; invalidate(); }

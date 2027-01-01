@@ -1,4 +1,4 @@
-import { Button, Dialog, DialogActions, DialogContent, DialogTitle, Link, List,
+import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Link, List,
   ListItem, ListItemText, Paper, Stack, Typography } from '@mui/material';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
@@ -7,10 +7,11 @@ import { followSavedEntry } from '../../shared-setup/saved-data-entry';
 import { requestLocalAssertion, webauthnApi, windowsHelloHeaders, type LoginOptions } from '../../shared-setup/webauthn';
 import { formatMessageTime } from '../analytics/formatAnalytics';
 import { OnboardingWorkspace } from '../components/OnboardingWorkspace';
-import { ReservedNotice } from '../components/ui/ReservedRegion';
+import { Missing, ReadSign } from '../components/ui/Missing';
+import { ReadShape } from '../components/ui/ReadShape';
 import { StoredVersionNote } from '../components/ui/StoredVersionNote';
 import { exportSavedJson } from '../services/savedDataExport';
-import { startupCopy } from '../services/startupCopy';
+import { asFailure, startingLine, type Startup } from '../services/startupCopy';
 import { inboxCommand, InboxCommandRefused, storeFailure } from '../services/startupReadiness';
 import { usePasskeyOpen } from '../services/usePasskeyOpen';
 
@@ -64,7 +65,7 @@ function received({ type }: Event) {
 }
 
 // A read that a store refuses is asked again when the stores change after the question. A failed one does not wait for that.
-async function readSaved(path: string, signal: AbortSignal, csrf: string, status: (text: string) => void,
+async function readSaved(path: string, signal: AbortSignal, csrf: string, status: (text: Startup) => void,
   { body, beforeDelete }: { body?: object; beforeDelete?: boolean } = {}) {
   const analytics = path === 'metrics' || path.startsWith('results');
   for (;;) {
@@ -82,7 +83,8 @@ async function readSaved(path: string, signal: AbortSignal, csrf: string, status
     void response.body?.cancel().catch(() => undefined);
     if (beforeDelete && failure === 'unavailable') throw new InboxCommandRefused(failure);
     const retrying = response.headers.has('Retry-After') && failure === 'unavailable';
-    status(analytics ? startupCopy.analytics[retrying ? 'retrying' : failure] : startupCopy.inbox[failure]);
+    const missing = analytics ? 'analytics' : 'inbox';
+    status(failure === 'starting' ? startingLine[missing] : { missing, recovery: analytics && retrying ? 'repeats' : 'restart', since: Date.now(), answer: '503' });
     await new Promise<void>(resolve => {
       void next.stores.promise.then(resolve);
       if (failure === 'unavailable') void next.access.promise.then(resolve);
@@ -100,7 +102,9 @@ export function SavedDataView() {
   const [results, setResults] = useState<ResultPage | null>(null);
   const [shownResult, setShownResult] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<SavedMetrics | null>(null);
-  const [waiting, setWaiting] = useState('');
+  const [waiting, setWaiting] = useState<Startup>('');
+  const failure = asFailure(waiting);
+  const retained = failure?.missing === 'analytics' && Boolean(metrics || results?.items.length || shownResult);
   const [notice, setNotice] = useState('');
   const [permission, setPermission] = useState(false);
   const [nativeEntryReady, setNativeEntryReady] = useState(false);
@@ -178,7 +182,8 @@ export function SavedDataView() {
     const controller = new AbortController();
     current.current = controller;
     const { signal } = controller;
-    setBusy(true); setNotice(''); setConfirming(null); setPermission(false);
+    let unavailable: Startup = '';
+    setBusy(true); setWaiting(''); setNotice(''); setConfirming(null); setPermission(false);
     try {
       const csrf = session?.csrf;
       if (action === 'unlock') {
@@ -277,6 +282,10 @@ export function SavedDataView() {
       }
       if (action === 'refresh') { lock(); return; }
       if (error instanceof Locked || action === 'lock' || action === 'unlock') lock();
+      if (!(error instanceof Locked || error instanceof NoSavedMetrics) && ['more', 'metrics', 'results', 'open-result'].includes(action)) {
+        unavailable = { missing: action === 'more' ? 'earlierMessages' : 'analytics', recovery: 'invalid', since: Date.now() };
+        return;
+      }
       setShownResult(null);
       setMetrics(null);
       if (error instanceof NoSavedMetrics) {
@@ -289,7 +298,7 @@ export function SavedDataView() {
         : error instanceof Locked ? 'Unlock your saved data again.' : 'The request did not finish. Open your saved data again to check it.');
     } finally {
       if (current.current === controller) {
-        current.current = null; setBusy(false); setWaiting('');
+        current.current = null; setBusy(false); setWaiting(unavailable);
         const next = pending.current;
         pending.current = null;
         next?.();
@@ -310,10 +319,14 @@ export function SavedDataView() {
   return <OnboardingWorkspace>
     <Paper variant="outlined" sx={{ p: { xs: 2, sm: 4 } }}>
       <Stack spacing={2}>
-        <Typography component="h1" variant="h4">Saved data</Typography>
-        <div style={{ marginBlock: 0 }}><ReservedNotice id="saved-data-status" label="Saved data" status={waiting} notice={null}
-          shortStatus={waiting === startupCopy.analytics.starting ? 'Opening results…'
-            : waiting === startupCopy.inbox.starting ? 'Opening inbox…' : waiting === startupCopy.inbox.unavailable ? 'Can’t open inbox' : 'Can’t open analytics'} /></div>
+        <Stack direction="row" sx={{ alignItems: 'center' }}>
+          <Typography component="h1" variant="h4">Saved data</Typography>
+          <ReadSign failure={failure} retained={retained} />
+        </Stack>
+        <Box data-reserved-region="saved-data-status" sx={{ minHeight: 44 }}>
+          {failure ? <Missing failure={failure}>{!retained && <ReadShape kind="text" width="75%" />}</Missing>
+            : <Typography role="status">{typeof waiting === 'string' && waiting}</Typography>}
+        </Box>
         {archive?.deletion_pending ? <>
           <Typography role="status">Deleting saved data…</Typography>
           {lockButton}
@@ -359,7 +372,7 @@ export function SavedDataView() {
           <Typography role="status" sx={{ py: 1, visibility: waiting ? 'hidden' : undefined }}>Opening your saved data…</Typography>
         </> : <>
           <Typography>Use your passkey to open your saved messages and analysis on this computer.</Typography>
-          <Button variant="contained" disabled={busy} onClick={() => void act('unlock')}>
+          <Button variant="contained" disabled={busy || Boolean(failure)} onClick={() => void act('unlock')}>
             {busy ? 'Waiting for your passkey…' : 'Unlock saved data'}
           </Button>
           {permission && nativePresentation && !busy && <Button onClick={() => void openPasskeySettings()}>Open Windows settings</Button>}

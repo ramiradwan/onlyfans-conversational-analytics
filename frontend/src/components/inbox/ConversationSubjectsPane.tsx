@@ -9,42 +9,50 @@ import {
 } from '../../analytics/conversationSubjects';
 import { FindingsClientError } from '../../analytics/findingsClient';
 import type { FindingsPublication } from '../../analytics/findingsPublication';
+import { useResultsConnection } from '../../hooks/useInterrupted';
 import { useReportExpiry } from '../../hooks/useReportExpiry';
 import { useReportReset, useResultLayout, useRetrying, useSavedResults, useStartupState } from '../../hooks/useStartupMessage';
-import { keepsTrying, quitAndOpen } from '../../services/startupCopy';
+import { failureWords } from '../../services/startupCopy';
 import { readiness as startupReadiness, resultVersion } from '../../services/startupReadiness';
 import { analyticsStoreActions, type AnalyticsStoreState } from '../../store/analyticsStore';
-import { ResultRead } from '../../store/resultRead';
+import { recoveryOf, ResultRead } from '../../store/resultRead';
 import { bridgeTransportStore } from '../../store/transportStore';
+import type { ReadFailure } from '../../utils/failure';
+import { Missing, ReadSign, Unavailable } from '../ui/Missing';
 import { ResultSlot } from '../ui/ResultSlot';
 import { MessageShapes, SubjectShapes } from '../ui/Skeletons';
 import { WaitingWords } from '../ui/StartupStatus';
 
 type Props = { account: string; conversationId: string; fan: string; baseline: FindingsPublication | null;
-  readiness: AnalyticsStoreState['publicationStatus']; close: ReactNode;
+  hasMessages?: boolean; publicationFailure?: ReadFailure | null;
+  readiness: AnalyticsStoreState['publicationStatus']; close: ReactNode; hidden?: boolean;
   opened: string | null; onOpen: (subject: string | null) => void; onShowInChat: (words: SavedWords) => void };
 
-const unavailableReason = {
-  participant_unavailable: 'The fan in this conversation couldn’t be identified.',
-  no_saved_sources: 'No messages are saved for this conversation.',
-  assessment_incomplete: 'Some of this fan’s messages haven’t been checked.',
-  task_not_declared: 'It isn’t available for this account.',
-  not_prepared: 'It hasn’t been worked out for this account yet.',
-  capacity: 'There wasn’t enough space to save the subjects.',
-} as const;
+const unavailable = {
+  participant_unavailable: { title: 'The fan in this conversation couldn’t be identified.' },
+  no_saved_sources: { title: 'No messages are saved for this conversation.' },
+  assessment_incomplete: { title: 'Some of this fan’s messages haven’t been checked.' },
+  task_not_declared: { title: failureWords({ missing: 'subjects', recovery: 'none' }).title },
+  not_prepared: { title: 'Subjects aren’t ready yet.' },
+  capacity: { title: 'There wasn’t enough space to save the subjects.' },
+};
 
 function expired(report: ConversationSubjectsReport) {
   return report.expires_at !== null && Date.parse(report.expires_at) <= Date.now();
 }
 
 const places = (list: HTMLElement) => [...list.querySelectorAll<HTMLElement>('[data-subject], [data-mention]')];
+// In line with the words of the tiles.
+const beside = { px: 2.25, pt: 1.25 };
 const placeName = ({ dataset }: HTMLElement) => dataset.subject ?? dataset.mention!;
 
-export function ConversationSubjectsPane({ account, conversationId, fan, baseline, readiness, close, opened, onOpen, onShowInChat }: Props) {
+export function ConversationSubjectsPane({ account, conversationId, fan, baseline, readiness, publicationFailure = null,
+  hasMessages = false, close, hidden, opened, onOpen, onShowInChat }: Props) {
   const client = useMemo(() => createConversationSubjectsClient(), []);
   const [repeats] = useState(() => new ResultRead('fan'));
   // Before the first report of the account there is nothing to read, and a new one is announced. A removal only renews it.
   const absent = !baseline && readiness !== 'renewing';
+  const connection = useResultsConnection();
   const unprepared = absent && readiness === 'unavailable';
   const newest = useResultLayout(baseline?.publication_id ?? null, '');
   const [report, setReport] = useState<ConversationSubjectsReport | null>(null);
@@ -60,7 +68,7 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
   // The subject whose messages have been read since it was opened. The list already has the words of one of them.
   const [ready, setReady] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [error, setError] = useState<'repeating' | 'final' | null>(null);
+  const [error, setError] = useState<ReadFailure | null>(null);
   const pages = useRef(1);
   const earlier = useRef(false);
   // A removal in any of these conversations concerns this fan.
@@ -77,13 +85,13 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
   const closed = useStartupState('fan') === 'unavailable';
   const retrying = useRetrying();
   // A removal can take minutes, and the read is refused until it is over.
-  const failure = error === 'repeating' && (report || findings === 'starting') ? null : error;
+  const failure = unprepared ? publicationFailure : error?.recovery === 'repeats' && findings === 'starting' ? null : error;
   const waiting = !report && !absent && !failure;
   const known = useResultLayout(report && true, false);
   const { blocked, renewing: returning } = useSavedResults('report', Boolean(report), waiting, 'findings', chats.current);
   const renewing = returning || known && waiting && !blocked;
 
-  const { load, clear, attempt: wordsAttempt, wordsOf } = useSavedWords(client.evidence, refused);
+  const { load, clear, attempt: wordsAttempt, failure: wordsFailure, wordsOf } = useSavedWords(client.evidence, refused);
   const clearReport = useCallback(() => {
     pending.current?.abort();
     pending.current = null;
@@ -107,13 +115,16 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
   }, [clearReport, readAgain, repeats]);
   useReportReset(renew, () => chats.current);
 
-  const repeatLater = useCallback((reason: unknown) => repeats.failed(reason, readAgain, () => setError('repeating')), [readAgain, repeats]);
-  function refused() {
+  const repeatLater = useCallback((reason: unknown) => repeats.failed(reason, readAgain, setError), [readAgain, repeats]);
+  const end = useCallback(() => {
+    setLoading(false);
+    void analyticsStoreActions.refreshFindings();
+  }, []);
+  function refused(reason: unknown = refusedReport()) {
     clearReport();
-    setLoading(true);
-    repeatLater(refusedReport());
+    if (repeatLater(reason)) setLoading(true);
+    else end();
   }
-
   const inside = () => pointer.current || Boolean(scroll.current?.querySelector(':focus-visible'));
   const find = (rows: readonly FanSubject[]) => rows.findIndex(row => subjectName(row) === openedNow.current);
 
@@ -126,11 +137,11 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
     const started = resultVersion('findings');
     const oldest = latest.current[find(latest.current)]?.mentions.at(-1);
     setLoading(true);
-    void repeats.run(controller, async () => {
+    void repeats.run(controller, async signal => {
       // The service only looks for removals in the conversations of its own page.
       const covered = new Set(shown ? chats.current : []);
       const next = async (position: { rowCursor?: string | null; subjectId?: number }) => {
-        const part = await client.read({ account, conversationId, ...position, normalization: last?.normalization_sha256 }, controller.signal);
+        const part = await client.read({ account, conversationId, ...position, normalization: last?.normalization_sha256 }, signal);
         part.conversations.forEach(id => covered.add(id));
         return part;
       };
@@ -214,12 +225,13 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
       pending.current = null;
       const refusedRead = reason instanceof FindingsClientError && reason.state === 'building';
       if (!repeatLater(reason)) {
-        clearReport();
-        pages.current = 1;
-        earlier.current = false;
-        setError('final');
-        setLoading(false);
-        void analyticsStoreActions.refreshFindings();
+        const recovery = recoveryOf(reason);
+        if (!report || recovery === 'none') {
+          clearReport();
+          pages.current = 1;
+          earlier.current = false;
+        }
+        end();
       } else if (refusedRead || repeat) {
         clearReport();
         // The removal can be over before its refusal arrives.
@@ -245,8 +257,8 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
   useEffect(() => { if (findings === 'ready' && repeats.retrying) readAgain(); }, [findings, readAgain, repeats]);
   useEffect(() => () => repeats.reset(), [repeats]);
   useEffect(() => {
-    if (failure !== 'final') return;
-    // Only another report or another connection can answer now. A new report starts its own read.
+    if (!failure || failure.recovery === 'repeats') return;
+    // Without a press, only another report or another connection can answer now. A new report starts its own read.
     let { session } = bridgeTransportStore.getState();
     return bridgeTransportStore.subscribe(() => {
       const next = bridgeTransportStore.getState().session;
@@ -312,49 +324,69 @@ export function ConversationSubjectsPane({ account, conversationId, fan, baselin
     settle();
     onOpen(null);
   }
-  function more(messages: boolean) {
+  function readOn(messages: boolean) {
     if (adding) return;
     if (messages) earlier.current = true;
     else pages.current += 1;
+    repeats.reset();
+    setError(null);
     setAdding(true);
     read(report);
   }
 
-  const reading = total !== null && report ? { read: total - report.reading.unread, total } : null;
+  const reason = report?.unavailable_reason;
+  const unfinished = reason === 'assessment_incomplete' && report!.reading.unread > 0;
+  const note = reason && !unfinished ? unavailable[reason === 'no_saved_sources' && hasMessages ? 'not_prepared' : reason] : null;
+  const reading = !note && total !== null && report ? { read: total - report.reading.unread, total } : null;
   const atLeast = report !== null && !isExact(report.reading, total);
-  const trouble = closed || failure !== null;
-  const advice = closed && !retrying ? quitAndOpen : (closed || failure === 'repeating') && keepsTrying;
-  const unfinished = report?.unavailable_reason === 'assessment_incomplete' && report.reading.unread > 0;
+  const problem = closed ? { missing: 'subjects' as const, recovery: retrying ? 'repeats' as const : 'restart' as const }
+    : failure ? { missing: 'subjects' as const, ...failure }
+      : unprepared && connection === 'failed' ? { missing: 'subjects' as const, recovery: 'invalid' as const } : null;
+  const trouble = (closed || !report) && Boolean(problem);
+  const sign = <ReadSign failure={hidden || adding ? null : problem} retained={!renewing && subjects.length > 0} />;
+  const more = (earlier: boolean) => {
+    const part = failure && { missing: earlier ? 'earlierMessages' as const : 'moreSubjects' as const, ...failure };
+    return <Box sx={earlier ? { pt: 1.25 } : { pb: 1 }}>{adding && failure
+      ? <Missing failure={part} sx={{ height: 44, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        {earlier ? 'Earlier messages' : 'More subjects'}<ReadSign failure={part} />
+      </Missing>
+      : <MoreButton loading={adding} onClick={() => readOn(earlier)}>{earlier ? 'Show earlier messages' : 'Show more'}</MoreButton>}</Box>;
+  };
   const paused = report !== null && report.reading.paused && report.reading.unread > 0;
-  const shapes = !trouble && !subjects.length && !nothing && !unprepared && !paused && (!report?.unavailable_reason || unfinished);
+  const shapes = trouble || !subjects.length && !nothing && !unprepared && !paused && !note;
   const messages = subject && { ...subject, mentions: subject.mentions.filter(({ reference }) => ready === opened && wordsOf(reference)) };
+  const shapesOfMessages = subject && <MessageShapes nextDays={subject.mentions.map(nextDay)} />;
   // An opened subject also takes the place of the title, so its area is a new one and not the moved list.
-  return <FanCard close={close} title={opened === null || trouble} tile={messages && !renewing ? index : undefined}>
+  return <FanCard sign={sign} close={close} title={opened === null || trouble || !messages && Boolean(problem)} tile={messages && !renewing ? index : undefined}>
     <Box key={String(opened === null)} ref={scroll} tabIndex={-1} data-reading-viewport aria-busy={loading} data-reserved-region="conversation-subjects-content" data-region-role="scroll"
       onPointerEnter={() => { pointer.current = true; }} onPointerLeave={() => { pointer.current = false; if (!inside()) settle(); }}
       onBlur={event => { if (!pointer.current && !event.currentTarget.contains(event.relatedTarget)) settle(); }}
       sx={{ flex: 1, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable', pl: 1.25, pt: messages ? 0 : 1.25, '&:focus-visible': { outline: 'none' },
         // The scroll bar is the space on the right. Where it takes no room, the content keeps that space itself.
         '& > [data-result-slot]': { width: 'min(100%, 100cqi - 20px)' } }}>
-      <WaitingWords renewing={renewing || shapes && !reading} sx={{ px: '18px', transform: 'translateY(14px)' }}>Finding subjects…</WaitingWords>
+      <WaitingWords renewing={renewing || shapes && !reading && !problem} sx={{ px: '18px', transform: 'translateY(14px)' }}>Finding subjects…</WaitingWords>
       <ResultSlot empty={renewing} placeholder={<Box sx={{ position: 'sticky', top: 0, pt: messages ? 1.25 : 0 }}><SubjectShapes /></Box>}>
         <Box role="status">
-          {trouble ? <FanNote>{advice}</FanNote>
-            : nothing ? <FanNote quiet title="Nothing raised yet">Subjects show up here as this fan raises them.</FanNote>
-              : unprepared ? <FanNote title="Nothing to show yet">What this fan raises shows up here once the app has checked their messages.</FanNote>
-                : paused && !subjects.length ? <FanNote title="Reading was paused">To continue, go to Settings.</FanNote>
-                  : report?.unavailable_reason && !shapes && <FanNote>{unavailableReason[report.unavailable_reason]}</FanNote>}
+          {!trouble && (nothing ? <FanNote quiet title="Nothing raised yet">Subjects show up here as this fan raises them.</FanNote>
+            : unprepared ? <Unavailable>{unavailable.not_prepared.title}</Unavailable>
+              : paused && !subjects.length ? <FanNote title="Reading was paused">To continue, go to Settings.</FanNote>
+                : note && <Unavailable>{note.title}</Unavailable>)}
         </Box>
-        {shapes && <SubjectShapes />}
+        {shapes && <Missing failure={problem}><SubjectShapes /></Missing>}
         {messages ? <>
-          <OpenedSubject row={messages} index={index} atLeast={atLeast} back={back} onBack={showList} />
-          <Box sx={{ p: '8px 0 16px', '& > ul + button': { mt: 1.25 } }}>
-            {messages.mentions.length ? <SubjectMessages mentions={messages.mentions} wordsOf={wordsOf} onShow={onShowInChat} /> : <MessageShapes nextDays={subject.mentions.map(nextDay)} />}
-            {messages.earlier && messages.mentions.length > 0 && <MoreButton loading={adding} onClick={() => more(true)}>Show earlier messages</MoreButton>}
+          <OpenedSubject sign={wordsFailure && messages.mentions.length < subject.mentions.length
+            ? <ReadSign failure={{ missing: 'topicMessages', ...wordsFailure }} retained={messages.mentions.length > 0} /> : sign} row={messages} index={index} atLeast={atLeast} back={back} onBack={showList} />
+          <Box sx={{ p: '8px 0 16px' }}>
+            {messages.mentions.length > 0 && <SubjectMessages mentions={messages.mentions} wordsOf={wordsOf} onShow={onShowInChat} />}
+            {wordsFailure && messages.mentions.length < subject.mentions.length
+              ? <Missing failure={{ missing: 'topicMessages', ...wordsFailure }} sx={{ ...beside, minHeight: 48 }}>
+                {!messages.mentions.length && shapesOfMessages}
+              </Missing>
+              : messages.mentions.length ? messages.earlier && more(true) : shapesOfMessages}
           </Box>
         </> : report && subjects.length > 0 && <>
           <SubjectList rows={subjects} report={report} now={now} atLeast={atLeast} fan={fan} wordsOf={wordsOf} onOpen={open} />
-          {report.row_page.has_more && <MoreButton loading={adding} onClick={() => more(false)}>Show more</MoreButton>}
+          {report.row_page.has_more && more(false)}
         </>}
       </ResultSlot>
     </Box>

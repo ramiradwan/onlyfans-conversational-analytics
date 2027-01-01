@@ -8,7 +8,7 @@ import { FIXED_NOW, startHarness } from './capture.mjs';
 import { auditScrolling, installWatcher, readWatcher } from './shift-watcher.mjs';
 import { renderSurfaceState, SURFACE_STATES } from '../../extension/qualification/surface-fixtures.mjs';
 import { openActivationReview, publishActivation } from './desktop-decision-fixtures.mjs';
-import { FAN_CARD_SCREENS, fanCard, prepareFanCard, showFanCard } from './fan-card-fixtures.mjs';
+import { FAN_CARD_SCREENS, failFanCard, fanCard, mendFanCard, prepareFanCard, showFanCard } from './fan-card-fixtures.mjs';
 import { checkReadingPositions, measureDashboardMismatch, measureFindingsStates, measureOfferPrice } from './review-contracts.mjs';
 import { checkAllTopics, prepareFindings } from './screen-matrix.mjs';
 
@@ -605,6 +605,40 @@ for (const width of [390, 1440]) for (const fontScale of [1, 1.25]) test(`activa
   } finally { await page.close(); }
 });
 
+for (const [width, fontScale] of [[320, 1], [360, 1], [390, 1], [390, 1.25], [1440, 1]]) for (const total of [18_406, 1_234_567]) test(`what the numbers are based on moves nothing when it gets longer or an update fails at ${width} and ${fontScale}x text with ${total} messages`, async () => {
+  const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
+  try {
+    await page.addInitScript((scale) => { new MutationObserver(() => { if (document.documentElement && !document.documentElement.style.fontSize) document.documentElement.style.fontSize = (16 * scale) + 'px'; }).observe(document, { childList: true, subtree: true }); }, fontScale);
+    await page.goto(harness.base + '?workspace=home&state=populated');
+    await page.waitForFunction(() => window.__workspaceFixture);
+    await page.evaluate(total => {
+      const fixture = window.__workspaceFixture;
+      const { analytics } = fixture.sample();
+      const { total_messages, inbound_messages, outbound_messages } = analytics;
+      inbound_messages.value = total - outbound_messages.value;
+      total_messages.value = inbound_messages.sample_size = outbound_messages.sample_size = total;
+      fixture.snapshot('populated', { analytics, view_revision: fixture.state().viewRevision + 1 });
+    }, total);
+    const region = page.locator('[data-reserved-region="dashboard-basis"]');
+    const text = `Based on ${total.toLocaleString('en-US')} messages saved on this computer so far.`;
+    await region.getByText(text, { exact: true }).waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const places = async () => {
+      await settle(page);
+      const { x } = await region.getByRole('button', { name: 'Details', exact: true }).boundingBox();
+      return { details: x, list: (await page.locator('[data-reserved-region="dashboard-recent"]').boundingBox()).y };
+    };
+    const before = await places();
+    await page.evaluate(() => { window.__workspaceFixture.disconnected(); window.__workspaceFixture.connection('disconnected'); });
+    await region.getByText(text + ' Last updated').waitFor();
+    assert.deepEqual(await places(), before);
+    await page.evaluate(() => window.__workspaceFixture.connection('connected'));
+    await settle(page);
+    assert.equal(await region.getByRole('alert').count(), 0);
+    assert.deepEqual(await places(), before);
+  } finally { await page.close(); }
+});
+
 for (const width of [320, 390, 1440]) for (const fontScale of [1, 2]) test(`recent conversations show four rows without scrolling at ${width} and ${fontScale}x text`, async () => {
   const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
   try {
@@ -798,7 +832,8 @@ for (const reducedMotion of ['reduce', 'no-preference']) {
       await start('ready');
       await chat.focus();
       await start('unavailable');
-      assert.match(await focused(), /^We couldn’t open your inbox\./);
+      const sign = page.getByRole('button', { name: /^Conversations couldn’t load/ });
+      assert(await sign.evaluate(node => document.activeElement.contains(node)));
       await start('starting');
       await start('ready');
       assert.equal(await focused(), name);
@@ -822,7 +857,7 @@ test('messages of one line take the places of their shapes in an opened subject'
       const { x, y, width, height } = node.getBoundingClientRect();
       return { x, y, width, height };
     }));
-    const shapes = fanCard(page).locator('.MuiSkeleton-root'), exchanges = fanCard(page).getByRole('listitem');
+    const shapes = fanCard(page).locator('[data-placeholder="bar"], [data-placeholder="message"]:not([data-placeholder="bar"] ~ *)'), exchanges = fanCard(page).getByRole('listitem');
     await shapes.nth(2).waitFor();
     const waiting = await places(shapes);
     answer();
@@ -832,6 +867,49 @@ test('messages of one line take the places of their shapes in an opened subject'
 });
 
 /** Opens the inbox at the newest message with the card closed, and with sixty earlier messages where the chat has to scroll. */
+for (const [width, height] of [[1440, 900], [390, 844]]) for (const name of ['failed-more', 'failed-earlier', 'failed-refresh']) {
+  test(`after ${name}, the card keeps the details in reach and moves nothing at ${width}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce', timezoneId: 'UTC' });
+    try {
+      await page.clock.setFixedTime(FIXED_NOW);
+      await prepareFanCard(page, name);
+      await page.goto(harness.base + '?workspace=inbox&state=populated&stability=subjects');
+      const before = name === 'failed-earlier' ? 'detail' : 'list';
+      await showFanCard(page, before);
+      await FAN_CARD_SCREENS[before](page).waitFor();
+      const card = fanCard(page), area = card.locator('[data-reading-viewport]');
+      if (name !== 'failed-refresh') {
+        await card.getByRole('button', { name: /^Show (more|earlier messages)$/ }).evaluate(node => node.scrollIntoView({ block: 'end' }));
+      }
+      await settle(page);
+      const places = () => area.evaluate(node => [...node.querySelectorAll('li, h3')].map(item => [item.textContent, Math.round(item.getBoundingClientRect().top)]));
+      const first = await places();
+      assert(first.length > 2);
+      await failFanCard(page, name);
+      const mark = FAN_CARD_SCREENS[name](page);
+      await mark.waitFor();
+      await settle(page);
+      assert.equal(await card.getByRole('button', { name: /Try again/ }).count(), 0);
+      if (name !== 'failed-refresh') {
+        const box = await mark.boundingBox();
+        assert(box.height >= 32 && box.width >= 32 && box.y >= 0 && box.y + box.height <= height);
+      }
+      assert.deepEqual(await places(), first, 'The failure moves what the card shows');
+      if (name !== 'failed-refresh') return;
+      await mark.focus();
+      if (width === 390) {
+        await mark.press('Enter');
+        await page.getByRole('button', { name: 'Copy details' }).focus();
+      }
+      mendFanCard(page);
+      await mark.waitFor({ state: 'hidden' });
+      await settle(page);
+      assert(await card.evaluate(node => node.contains(document.activeElement)), 'Focus left the recovered card');
+      assert.deepEqual(await places(), first, 'The newer subjects move although they are the same');
+    } finally { await page.close(); }
+  });
+}
+
 async function openInbox(width, { long = false, height = 900 } = {}) {
   const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce', timezoneId: 'UTC' });
   await page.clock.setFixedTime(FIXED_NOW);
@@ -1273,7 +1351,7 @@ test('a new status in the Dashboard rows moves nothing beside it', async () => {
     }));
     const before = await places();
     await page.evaluate(() => window.__workspaceFixture.disconnected());
-    await page.getByRole('button', { name: /^Status: Reconnecting/ }).waitFor();
+    await page.getByRole('button', { name: /^Status: (Updated |Some things couldn’t load)/ }).waitFor();
     assert.equal(await row.getByText('Catching up', { exact: true }).count(), 0, 'Only the program knows the current extension status');
     assert.deepEqual(await places(), before);
     await page.evaluate(() => { const fixture = window.__workspaceFixture; fixture.agent({ ...fixture.agentSample(), status: 'disconnected' }); });
@@ -1743,8 +1821,8 @@ for (const workspace of ['inbox', 'settings', 'home']) {
       await page.clock.fastForward(3100);
       await settle(page);
       const status = page.locator('[data-reserved-region="freshness-status"]:visible button');
-      assert.equal(await status.getAttribute('data-tone'), 'attention');
-      assert.match(await status.getAttribute('aria-label'), /^Status: Reconnecting/);
+      assert.equal(await status.getAttribute('data-tone'), 'unknown');
+      assert.match(await status.getAttribute('aria-label'), /^Status: (Updated |Some things couldn’t load)/);
       assert.equal(await page.locator('main').getByText(/reconnecting|interrupted/i).count(), 0);
       assert.deepEqual(await next.boundingBox(), start);
     } finally { await page.close(); }
@@ -1764,7 +1842,7 @@ for (const workspace of ['inbox', 'settings', 'home']) test('unverified collecti
     });
     await settle(page);
     assert.equal(await page.locator('[data-reserved-region="freshness-status"]:visible').innerText(), 'Catching up');
-    assert.equal(await page.getByText(/New messages are saved as they arrive|Updates unavailable/).count(), 0);
+    assert.equal(await page.getByText(/New messages are saved as they arrive|can’t be (shown|counted) right now/).count(), 0);
     if (workspace !== 'inbox') assert(await page.locator('main').getByText('Catching up').count() > 0);
     await page.evaluate(() => window.__workspaceFixture.browser(null));
     await settle(page);

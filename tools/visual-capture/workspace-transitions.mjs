@@ -98,7 +98,7 @@ export async function driveWorkspaceDetails(page, view, step, unseen) {
     }
   }
   if (view === 'inbox') {
-    const conversationId = sample.conversations[0].conversation_id;
+    const conversationId = sample.conversations[1].conversation_id;
     const message = await push('messageSample', conversationId);
     for (const prior of ['empty', 'populated']) for (const state of ['pending', 'empty', 'success', 'error', 'long', 'attachment', 'prepend']) {
       await push('resetMessagePage', conversationId); await settle(page);
@@ -107,7 +107,7 @@ export async function driveWorkspaceDetails(page, view, step, unseen) {
       await step(`message:${prior}:${state}`, async () => {
         await push('resetMessagePage', conversationId); await settle(page);
         if (state === 'pending') await push('beginMessagePage', conversationId);
-        else if (state === 'error') await push('failMessagePage', conversationId, unseen);
+        else if (state === 'error') await push('failMessagePage', conversationId, 'retry');
         else await push('messagePage', { ...message, items: state === 'empty' ? [] : message.items.map((item, index) => ({ ...item,
           message_id: state === 'prepend' ? `older-${index}` : item.message_id,
           text: state === 'long' ? unseen : state === 'attachment' ? null : item.text,

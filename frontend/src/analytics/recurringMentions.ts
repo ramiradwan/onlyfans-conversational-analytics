@@ -1,13 +1,13 @@
 import { z } from 'zod';
 
-import { readBoundedFindingsJson } from './findingsClient';
-import { instantMicros } from './findingsContract';
+import { failedRead, readBoundedFindingsJson } from './findingsClient';
+import { FindingsContractError, instantMicros } from './findingsContract';
 import { publication, samePublication, reportPin, type FindingsPublication } from './findingsPublication';
 import { literalKey, subjectKey } from './literalsContract';
 import { evidenceKey, reportEvidence } from './questionContract';
 import { FINDINGS } from '../config/endpoints';
 import { createQuestionApi } from '../services/questionApi';
-import { readStoreData } from '../services/startupReadiness';
+import { ownRead, readStoreData, type ReadSignal } from '../services/startupReadiness';
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -80,7 +80,7 @@ export type RecurringReportRequest = {
 };
 
 function check(condition: unknown): asserts condition {
-  if (!condition) throw new Error('The saved recurring mentions could not be verified.');
+  if (!condition) throw new FindingsContractError();
 }
 // Python ranks normalized spellings by Unicode scalar, including characters outside the BMP.
 function phraseBefore(left: string, right: string) {
@@ -177,17 +177,16 @@ function checkPage(report: RecurringReport | RecurringExportPage, request: Recur
 export class ReportPublicationChanged extends Error {}
 
 export const savedPhraseGroupingUnavailable = 'We can’t show phrases for this report.';
-export const savedReportReadError = 'We couldn’t open the saved report.';
 
 const changedPublication = z.object({ detail: z.object({ code: z.literal('report_publication_changed') }) });
 
 export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(globalThis)) {
   const sources = createQuestionApi({ fetcher, store: 'findings' });
-  const get = (url: string, signal: AbortSignal, access = false) => readStoreData('findings', fetcher, url, {
+  const get = (url: string, signal?: ReadSignal, access = false) => readStoreData('findings', fetcher, url, {
     method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
     headers: { Accept: 'application/json' }, signal,
   }, access);
-  async function readPage(request: RecurringReportRequest, signal: AbortSignal, exporting = false) {
+  async function readPage(request: RecurringReportRequest, signal?: ReadSignal, exporting = false) {
     const params = new URLSearchParams({
       ...reportPin(request.baseline),
       row_limit: String(request.limit), evidence_limit: String(request.evidenceLimit ?? request.limit),
@@ -199,28 +198,28 @@ export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(gl
     if (request.subjectId !== null) params.set('subject_id', String(request.subjectId));
     if (request.normalization !== null) params.set('expected_normalization_sha256', request.normalization);
     const response = await get(`${FINDINGS}/recurring-mentions?${params}`, signal);
-    if (response.status === 503 && changedPublication.safeParse(await readBoundedFindingsJson(response, 4096)).success) {
+    if (response.status === 503 && changedPublication.safeParse(await readBoundedFindingsJson(response, 4096).catch(() => null)).success) {
       throw new ReportPublicationChanged();
     }
-    check(response.ok);
+    if (!response.ok) throw failedRead(response.status);
     return readBoundedFindingsJson(response);
   }
   return {
     evidence: sources.evidence,
     async capability(signal: AbortSignal): Promise<PaidInsightsCapability | null> {
       // Access determines which report to show while the data is opening.
-      const response = await get('/api/v1/nlp/paid-insights', signal, true);
+      const response = await get('/api/v1/nlp/paid-insights', ownRead(signal), true);
       if (response.status === 401 || response.status === 403 || response.status === 404) return null;
       check(response.ok);
       return paidInsightsCapability.parse(await readBoundedFindingsJson(response));
     },
     async exportPage(request: RecurringReportRequest, signal: AbortSignal) {
-      const result = exportSchema.parse(await readPage(request, signal, true));
+      const result = exportSchema.parse(await readPage(request, ownRead(signal), true));
       check(result.subject_id === null);
       checkPage(result, request);
       return result;
     },
-    async report(request: RecurringReportRequest, signal: AbortSignal) {
+    async report(request: RecurringReportRequest, signal?: ReadSignal) {
       return parseRecurringReport(await readPage(request, signal), request);
     },
   };
@@ -229,7 +228,7 @@ export function createRecurringMentionsClient(fetcher = globalThis.fetch.bind(gl
 export type RecurringMentionsClient = ReturnType<typeof createRecurringMentionsClient>;
 
 export async function readEarlier(client: RecurringMentionsClient, report: RecurringReport, item: MentionEvidence,
-  signal: AbortSignal, evidenceCursor: string | null = null) {
+  signal: ReadSignal, evidenceCursor: string | null = null) {
   const page = await client.report({ baseline: report.publication, normalization: report.normalization_sha256,
     subjectId: item.subject_id, speakerRef: item.speaker_ref, rowCursor: report.row_page.cursor, evidenceCursor, limit: 20 }, signal);
   signal.throwIfAborted();

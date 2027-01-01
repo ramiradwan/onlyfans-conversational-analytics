@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { EvidenceContext, QuestionEvidence } from '../analytics/questionContract';
-import { startupCopy, stepCopy } from '../services/startupCopy';
+import { startingLine, stepCopy, type Failure, type Startup } from '../services/startupCopy';
 import { namedStep, onResultsRemoved, readiness, removedAfter, resultVersion, subscribeReadiness, subscribeSteps, type Store } from '../services/startupReadiness';
 import type { FindingsState, FindingsStore } from '../store/findingsStore';
 import type { LiteralsState, LiteralsStore } from '../store/literalsStore';
 import { fingerprint } from '../utils/fingerprint';
+
+type Surface = keyof typeof startingLine;
 
 export function useStartupState(store: Store) {
   return useSyncExternalStore(subscribeReadiness, readiness)?.[store];
@@ -23,9 +25,13 @@ export function useRetrying() {
   return useSyncExternalStore(subscribeReadiness, readiness)?.retrying === true;
 }
 
-function useFailureLine(surface: keyof typeof startupCopy) {
-  const retrying = useRetrying();
-  return retrying && surface !== 'inbox' ? startupCopy[surface].retrying : startupCopy[surface].unavailable;
+const stores: Record<Surface, Store> = { inbox: 'inbox', conversations: 'inbox', dashboard: 'inbox',
+  analytics: 'analytics', questions: 'analytics', topics: 'findings', report: 'findings' };
+
+// The program prepares the analytics and the report again by itself. An inbox that didn't open needs a new start.
+function useFailedStart(surface: Surface): Failure {
+  const repeats = useRetrying() && stores[surface] !== 'inbox';
+  return { missing: surface, recovery: repeats ? 'repeats' : 'restart' };
 }
 
 // The line for a longer step of the start, in place of the general one.
@@ -33,28 +39,28 @@ function useStepLine(store: Store) {
   return stepCopy(useSyncExternalStore(subscribeSteps, () => namedStep(store)));
 }
 
-export function useStartupMessage(surface: keyof typeof startupCopy, renewing = false) {
-  const store = surface === 'report' ? 'findings' : surface;
+export function useStartupMessage(surface: Surface, renewing = false): Startup | null {
+  const store = stores[surface];
   const state = useStartupState(store);
   const step = useStepLine(store);
-  const failure = useFailureLine(surface);
-  if (state === 'starting' && !renewing) return step ?? startupCopy[surface].starting;
+  const failure = useFailedStart(surface);
+  if (state === 'starting' && !renewing) return step ?? startingLine[surface];
   return state === 'unavailable' ? failure : null;
 }
 
 // Only a surface that already displayed results reserves their space. The results of one fan pass the fan's conversations.
-export function useSavedResults(surface: 'analytics' | 'report', shown: boolean, pending: boolean,
-  kind: 'metrics' | 'findings' = surface === 'analytics' ? 'metrics' : 'findings', conversations?: readonly string[]) {
+export function useSavedResults(surface: 'analytics' | 'topics' | 'questions' | 'report', shown: boolean, pending: boolean,
+  kind: 'metrics' | 'findings' = stores[surface] === 'analytics' ? 'metrics' : 'findings', conversations?: readonly string[]) {
   const store = conversations ? 'fan' : kind === 'metrics' ? 'analytics' : 'findings';
   const state = useStartupState(store);
   const step = useStepLine(store);
-  const failure = useFailureLine(surface);
+  const failure = useFailedStart(surface);
   const version = useSyncExternalStore(subscribeReadiness, () => resultVersion(kind, conversations));
   const [last, setLast] = useState<number | null>(null);
   const blocked = state === 'starting' || state === 'unavailable';
   if (!blocked && shown && last !== version) setLast(version);
   const renewing = state !== 'unavailable' && last !== null && (blocked || (pending && last !== version));
-  const startup = !blocked || renewing ? null : state === 'unavailable' ? failure : step ?? startupCopy[surface].starting;
+  const startup: Startup | null = !blocked || renewing ? null : state === 'unavailable' ? failure : step ?? startingLine[surface];
   return { version, blocked, renewing, startup, shownBefore: last !== null };
 }
 
@@ -123,7 +129,9 @@ export function useFindingSource(state: FindingsState | LiteralsState, actions: 
     const item = matches?.find(entry => entry.reference.span?.start === span?.start) ?? matches?.[0];
     if (item) void actions.openSource(item.reference);
   });
-  return { state: { ...state, ...dialog.display }, actions: { ...actions,
+  // A message that was chosen during a refresh opens with its result, so a failed refresh doesn't leave it loading.
+  const stalled = waiting && state.status === 'error' && dialog.display.sourceLoading;
+  return { state: { ...state, ...dialog.display, ...(stalled && { sourceLoading: false, sourceFailure: state.failure && { missing: 'message' as const, ...state.failure } }) }, actions: { ...actions,
     openSource: async (ref: QuestionEvidence) => waiting ? dialog.defer(ref) : actions.openSource(ref),
     closeSource: () => { dialog.cancel(); actions.closeSource(); },
   } };

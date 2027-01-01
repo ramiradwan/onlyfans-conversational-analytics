@@ -2,47 +2,47 @@ import { Box, LinearProgress, Stack } from '@mui/material';
 import { useState, type ReactNode } from 'react';
 
 import type { AnalyticsDateRange, AnalyticsReadState } from '../../analytics';
-import { usePageStatus, type PageStatus } from '../../hooks/usePageStatus';
+import { quiet, usePageStatus, type PageStatus } from '../../hooks/usePageStatus';
 import { useLongGap, useStartupMessage, useStartupState } from '../../hooks/useStartupMessage';
-import { isFailure, startupCopy } from '../../services/startupCopy';
+import { asFailure, startingLine, type Startup } from '../../services/startupCopy';
+import { Missing } from '../ui/Missing';
 import { ReservedNotice } from '../ui/ReservedRegion';
-import { AnalyticsSummarySkeleton } from '../ui/Skeletons';
+import { GraphSummarySkeleton } from '../ui/Skeletons';
 import { WaitingWords } from '../ui/StartupStatus';
-import { StartupCard, StateCard } from '../ui/StateCard';
+import { StateCard } from '../ui/StateCard';
 import { VisuallyHidden } from '../ui/VisuallyHidden';
 
 const waiting = (label: string, sentence: string): PageStatus => ({ label, sentence, waiting: true });
 const problem = (label: string, sentence: string): PageStatus => ({ label, sentence, waiting: false });
 
-const sentences = (...parts: (string | null)[]) => parts.filter(Boolean).join(' ');
+const lastResults = 'Your last results are shown below.';
+const estimateLabel = 'Early estimates';
+const estimates = 'The results below are early estimates.';
 
 /** The card in place of results that can't be shown, or null. */
-function stateCard(state: AnalyticsReadState, startup: string | null, status?: PageStatus, onRetry?: () => void) {
-  if (startup && isFailure(startup)) return <StartupCard message={startup} status={status} />;
+function stateCard(state: AnalyticsReadState, status?: PageStatus) {
   // The service answers so only while it has nothing stored for the account.
   if (state.status === 'unavailable') return <StateCard kind="empty" title="No messages to show yet"
     body="Results will appear when the app receives messages." status={status} />;
-  if (state.status !== 'error' || state.data) return null;
-  return <StateCard title="Analytics couldn’t load" body={state.message} status={status}
-    onRetry={state.recovery === 'retry' ? onRetry : undefined} />;
+  return null;
 }
 
 export interface SummaryFrameProps {
   state: AnalyticsReadState;
   /** The line for a start of the app that is still running or failed. */
-  startup: string | null;
+  startup: Startup | null;
   dateRange: AnalyticsDateRange | null;
   /** These dates have no messages, and that is known. */
   empty: boolean;
   diskFull?: boolean;
   children: ReactNode;
-  onRetry?: () => void;
 }
 
 /** Cards that stay in place while their values are missing. The header says what goes on. */
-export function SummaryFrame({ state, startup, dateRange, empty, diskFull = false, children, onRetry }: SummaryFrameProps) {
+export function SummaryFrame({ state, startup, dateRange, empty, diskFull = false, children }: SummaryFrameProps) {
   const full = diskFull ? problem('Disk full · free some space', 'Messages can’t be counted until there’s more space.') : undefined;
-  const card = stateCard(state, startup, full, onRetry);
+  const card = stateCard(state, full);
+  const failure = asFailure(startup) ?? (state.status === 'error' && state.failure ? { missing: 'analytics' as const, ...state.failure } : null);
   const missing = !card && !empty && !state.data;
   // Said at once: the program counts, or someone has chosen other dates.
   const counting = missing && state.status === 'building' && state.counting;
@@ -60,14 +60,15 @@ export function SummaryFrame({ state, startup, dateRange, empty, diskFull = fals
   if (next !== spoken) setSpoken(next);
 
   usePageStatus(card ? null : full ? full
-    : state.status === 'error' ? problem('Couldn’t refresh analytics', sentences(state.message, 'Your last results are shown below.'))
+    : asFailure(startup) ? quiet
+    : state.status === 'error' ? null
     : !told ? null
-    : missing ? waiting(startup ?? startupCopy.analytics.starting, 'A value appears when all its messages are counted.')
-    : waiting('Updating your analytics…', 'Your last results are shown below.'));
+    : missing ? waiting(typeof startup === 'string' ? startup : startingLine.analytics, 'A value appears when all its messages are counted.')
+    : waiting('Updating your analytics…', lastResults));
 
   return (
     <>
-      {card ?? children}
+      {card ?? <Missing failure={failure}>{children}</Missing>}
       <VisuallyHidden role="status">{spoken === 'ready' ? 'Your analytics are ready' : null}</VisuallyHidden>
     </>
   );
@@ -76,20 +77,21 @@ export function SummaryFrame({ state, startup, dateRange, empty, diskFull = fals
 export interface AnalyticsStateFrameProps {
   state: AnalyticsReadState;
   children?: ReactNode;
-  onRetry?: () => void;
 }
 
-export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsStateFrameProps) {
+export function AnalyticsStateFrame({ state, children }: AnalyticsStateFrameProps) {
   const renewing = state.status === 'renewing';
   const startup = useStartupMessage('analytics', renewing);
   const long = useLongGap(renewing);
   const [shown, setShown] = useState(false);
   if (state.data && !shown) setShown(true);
-  const card = stateCard(state, startup, undefined, onRetry);
+  const card = stateCard(state);
+  const failure = asFailure(startup) ?? (state.status === 'error' && state.failure ? { missing: 'analytics' as const, ...state.failure } : null);
   if (card) return card;
+  if (failure && (!state.data || failure.recovery === 'none')) return <Missing failure={failure}><GraphSummarySkeleton /></Missing>;
   // Results that this view has not shown yet are still loading, not renewing.
   if (startup || state.status === 'loading' || (renewing && !shown) || (state.status === 'building' && !state.data)) {
-    return <AnalyticsSummarySkeleton message={startup ?? (state.status === 'loading' && state.message || startupCopy.analytics.starting)} />;
+    return <GraphSummarySkeleton message={typeof startup === 'string' ? startup : state.status === 'loading' && state.message || startingLine.analytics} />;
   }
 
   const isBaselineFrame =
@@ -97,27 +99,20 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
     ((state.status === 'error' || state.status === 'building') &&
       state.previousStatus === 'baseline');
 
-  // One notice per frame: a refresh or its failure takes the place of the early-estimate warning.
+  // A retained estimate still needs a label. Only the sign explains a failed update.
   const notice =
     state.status === 'building'
       ? {
           severity: 'info' as const,
           title: 'Updating your analytics',
           detail: `${state.message} ${
-            isBaselineFrame ? 'The results below are early estimates.' : 'Your last results are shown below.'
+            isBaselineFrame ? estimates : lastResults
           }`,
         }
-      : state.status === 'error'
-        ? {
-            severity: 'error' as const,
-            title: 'Couldn’t refresh',
-            detail: sentences(state.message,
-              isBaselineFrame ? 'The early estimates below are still available.' : 'Your last results are shown below.'),
-          }
-        : isBaselineFrame
+        : state.status === 'baseline'
           ? {
               severity: 'warning' as const,
-              title: 'Early estimates',
+              title: estimateLabel,
               detail: `${state.message} Use them to spot trends, not for exact numbers.`,
             }
           : null;
@@ -129,7 +124,8 @@ export function AnalyticsStateFrame({ state, children, onRetry }: AnalyticsState
         {/* On a narrow screen both sentences have to fit into the one line of the strip. */}
         <WaitingWords renewing={renewing} sx={{ typography: { xs: 'caption', sm: 'body2' }, lineHeight: { xs: '1rem', sm: '1.25rem' } }}>Updating your analytics…</WaitingWords>
         <ReservedNotice id="analytics-notice" label="Analytics" shortStatus={isBaselineFrame ? 'Last estimates' : 'Last results'}
-          status={state.isRefreshing ? isBaselineFrame ? 'Your last results are early estimates.' : 'Your last results are shown below.' : null}
+          status={state.isRefreshing ? isBaselineFrame ? 'Your last results are early estimates.' : lastResults
+            : state.status === 'error' && isBaselineFrame ? estimateLabel : null}
           notice={!state.isRefreshing && notice ? { title: notice.title, body: notice.detail, severity: notice.severity } : null} />
       </Box>
       <Box sx={{ height: 4, visibility: state.isRefreshing || long ? 'visible' : 'hidden' }}><LinearProgress aria-label="Refreshing analytics" /></Box>

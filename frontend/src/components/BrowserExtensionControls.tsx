@@ -14,7 +14,7 @@ import {
 } from '../services/browserControlApi';
 import { captureOperation } from '../services/captureOperation';
 import { desktopInteractionFailure, desktopOnboardingApi, selectBrowserFeedback, selectCollectionContinuation, type DesktopOnboardingApi } from '../services/desktopOnboarding';
-import { startupCopy } from '../services/startupCopy';
+import { closedInbox, startupText } from '../services/startupCopy';
 import { InboxCommandRefused } from '../services/startupReadiness';
 import type { ExtensionConnection } from '../utils/statusCopy';
 import { OnboardingAction, OnboardingCard, OnboardingSpot } from './ui/OnboardingCard';
@@ -135,7 +135,7 @@ export function BrowserExtensionControls({ api, browser, canManage, connection, 
   ) : undefined);
 
   const captureFailure = recoveryClass(captureRecovery, pending?.status);
-  const feedbackText = notice === 'unavailable' ? startupCopy.inbox.unavailable : browser === null ? null
+  const feedbackText = notice === 'unavailable' ? startupText(closedInbox) : browser === null ? null
     : captureFailure === 'outcome_unknown' ? 'Your change hasn’t been confirmed.'
       : captureFailure === 'authorization_refused' ? 'The app couldn’t change collection of OnlyFans activity.'
         : captureFailure === 'browser_disconnected' || notice === 'unreachable' ? 'The browser extension is not connected right now.'

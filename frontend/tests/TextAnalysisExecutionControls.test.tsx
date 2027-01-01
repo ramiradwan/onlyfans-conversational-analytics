@@ -202,8 +202,7 @@ describe('Account processing controls', () => {
     expect(feedbackRegion().className).toBe(classes);
     x.api.current.mockRejectedValueOnce(new TextAnalysisApiError('unavailable'));
     fireEvent.focus(window);
-    await screen.findAllByText('Needs attention');
-    await readFeedback(/Analysis settings aren’t available right now/);
+    expect((await screen.findByRole('button', { name: /Analysis settings couldn’t load/ })).getAttribute('data-phase')).toBe('waiting');
     expect(feedbackRegion()).toBe(region);
     expect(feedbackRegion().className).toBe(classes);
     x.api.current.mockReturnValueOnce(next.promise);
@@ -234,7 +233,8 @@ describe('Account processing controls', () => {
     await screen.findAllByText('Needs attention');
     fireEvent.click(await screen.findByRole('button', { name: 'Show details' }));
     const details = await screen.findByRole('dialog', { name: 'Details' });
-    expect(details.textContent).toContain('Analysis settings aren’t available right now.');
+    expect(details.textContent).not.toContain('Analysis settings couldn’t load.');
+    expect(document.querySelector('[data-phase=waiting]')).toBeTruthy();
     expect(details.textContent).toContain('An earlier change doesn’t match. Analysis can’t change yet.');
     expect(x.api.command).not.toHaveBeenCalled();
     act(() => x.transport.markDisconnected());
@@ -244,10 +244,9 @@ describe('Account processing controls', () => {
   });
 
   it('keeps management unavailable when the original-owner view cannot be read', async () => {
-    const x = fixture(); x.api.current.mockRejectedValue(new TextAnalysisApiError('conflict'));
+    const x = fixture(); x.api.current.mockRejectedValue(new TextAnalysisApiError('conflict', 409));
     render(x.view());
-    await screen.findAllByText('Needs attention');
-    await readFeedback(/Analysis settings aren’t available right now/);
+    expect((await screen.findByRole('button', { name: /Analysis settings couldn’t load/ })).getAttribute('data-phase')).toBe('closed');
     expect(screen.queryByText('Off')).toBeNull();
     expect(x.api.retain).not.toHaveBeenCalled(); expect(x.api.command).not.toHaveBeenCalled();
   });

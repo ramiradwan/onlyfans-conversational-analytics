@@ -14,6 +14,7 @@ import { useFindingSource, useSavedResults } from '../../hooks/useStartupMessage
 import { createLiteralsStore, literalsBinding, type LiteralsStore } from '../../store/literalsStore';
 import type { BridgeTransportStore } from '../../store/transportStore';
 import { useOpenUncovered } from '../ui/Covered';
+import { Missing, ReadSign } from '../ui/Missing';
 import { ResultSlot } from '../ui/ResultSlot';
 import { FindingsTableSkeleton } from '../ui/Skeletons';
 import { WaitingWords } from '../ui/StartupStatus';
@@ -27,7 +28,7 @@ interface Props {
 export function LiteralFindings({ renewing, baseline, direction, conversation, category, controller, transport }: Props) {
   const store = useMemo(() => controller ?? createLiteralsStore(), [controller]);
   const state = useStore(store); const binding = literalsBinding(baseline, direction, conversation, category);
-  const { version, blocked, renewing: loading } = useSavedResults('report', Boolean(state.result), Boolean(renewing || state.status === 'loading'));
+  const { version, blocked, renewing: loading } = useSavedResults('topics', Boolean(state.result), Boolean(renewing || state.status === 'loading'));
   useEffect(() => {
     const sync = () => store.actions.setContext(baseline, transport.getState(), direction, conversation, category);
     const stop = transport.subscribe(sync); sync();
@@ -37,7 +38,7 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
   const result = state.binding === binding ? state.result : null;
   const rows = result?.row_page; const evidence = result?.evidence_page;
   const dialog = useFindingSource(state, store.actions, loading || Boolean(renewing)
-    || Boolean(result && result.publication.publication_id !== baseline?.publication_id));
+    || Boolean(result && (state.status === 'error' || result.publication.publication_id !== baseline?.publication_id)));
   const showType = rows?.items.some(row => row.label_status === 'resolved');
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const detailsOpen = useOpenUncovered(Boolean(anchor));
@@ -46,15 +47,12 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
   const coverage = result?.extraction;
   const groups = result?.normalization_coverage;
   useEffect(() => { if (!coverage && !loading) setAnchor(null); }, [coverage, loading]);
-  return <ChartPanel title="Phrases in messages" description="See which phrases come up most often. Quotes keep the original spelling.">
+  const failure = state.failure && { missing: 'phrases' as const, ...state.failure };
+  return <ChartPanel action={<ReadSign failure={failure} retained={Boolean(result) && !loading} />} title="Phrases in messages" description="See which phrases come up most often. Quotes keep the original spelling.">
     <Stack spacing={1.5}><Box><WaitingWords renewing={loading} silent={renewing}>Loading saved phrases…</WaitingWords><ResultSlot empty={loading}><Stack spacing={1.5} sx={{ fontVariantNumeric: 'tabular-nums' }}>
-      {state.status === 'loading' && !result && <FindingsTableSkeleton />}
-      {state.status === 'error' ? <Typography role="alert">Phrases couldn’t load.</Typography>
-        : state.message && <Typography role="status">{state.message}</Typography>}
-      {(baseline || renewing) && !result && state.status !== 'loading' && <Stack direction="row">
-        <Button size="small" variant="outlined" disabled={interrupted} onClick={() => void store.actions.load()}>
-          {state.status === 'idle' ? 'Show phrases' : 'Try again'}
-        </Button>
+      {!result && (state.status === 'loading' || failure) && <Missing failure={failure}><FindingsTableSkeleton failed={Boolean(failure)} /></Missing>}
+      {(baseline || renewing) && !result && state.status === 'idle' && <Stack direction="row">
+        <Button size="small" variant="outlined" disabled={interrupted} onClick={() => void store.actions.load()}>Show phrases</Button>
       </Stack>}
       {result?.availability === 'unavailable' && <Typography role="status">{result.unavailable_reason === 'task_not_declared'
         ? 'This report does not include phrases.' : result.unavailable_reason === 'capacity'
@@ -119,6 +117,6 @@ export function LiteralFindings({ renewing, baseline, direction, conversation, c
         </Popover>
       </Stack>}
     </Stack>
-    <MessageCard {...dialog} />
+    <MessageCard origin="topics" {...dialog} />
   </ChartPanel>;
 }

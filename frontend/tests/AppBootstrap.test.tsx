@@ -163,7 +163,7 @@ describe('signed Bridge role bootstrap', () => {
   });
 
   it('describes an unreadable update without a verification instruction', () => {
-    expect(protocolErrorText({ code: 'validation_failed', fatal: false })).toBe('We couldn’t open the latest update.');
+    expect(protocolErrorText({ code: 'validation_failed', fatal: false })).toBe('The app ran into an error.');
   });
 
   it('uses the session-ended copy without a manual reload instruction', () => {

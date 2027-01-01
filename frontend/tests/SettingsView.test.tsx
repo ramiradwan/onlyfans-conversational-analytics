@@ -551,7 +551,9 @@ it.each([401, 403, 422])('does not repeat a definite history settings read refus
   render(<ThemeProvider theme={theme}><SettingsView api={api} /></ThemeProvider>);
   await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
   expect(api.get).toHaveBeenCalledOnce();
-  expect(screen.getByText('Message history settings couldn’t be loaded.')).toBeTruthy();
+  const unavailable = status === 401 || status === 403;
+  expect(screen.getByText(unavailable ? 'Message history settings aren’t available for this account.' : 'Message history settings couldn’t load.')).toBeTruthy();
+  expect(Boolean(document.querySelector('[data-phase=closed]'))).toBe(!unavailable);
   expect(api.update).not.toHaveBeenCalled();
 });
 
@@ -751,7 +753,7 @@ it('shows inbox unavailability on a refused history change without uncertain rec
     render(<ThemeProvider theme={theme}><SettingsView api={{ ...api, get }} /></ThemeProvider>);
     const toggle = await screen.findByRole('switch', { name: 'Add older messages' });
     fireEvent.click(toggle);
-    expect(await screen.findByText(/couldn’t open your inbox/)).toBeTruthy();
+    expect(await screen.findByText(/Your inbox couldn’t load/)).toBeTruthy();
     expect(get).toHaveBeenCalledOnce();
     expect(screen.queryByText(/change hasn’t been confirmed/)).toBeNull();
   } finally { stop(); vi.unstubAllGlobals(); }

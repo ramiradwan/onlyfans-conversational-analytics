@@ -131,6 +131,9 @@ it.each([[404, false], [409, false], [503, true]])('after the failure %s asks ag
     render(x.view());
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(x.paths().length > 1).toBe(again);
+    expect(screen.getByRole('button', { name: /Your report couldn’t load/ })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Check payment|Check preview/ })).toBeNull();
   } finally { vi.useRealTimers(); }
 });
 

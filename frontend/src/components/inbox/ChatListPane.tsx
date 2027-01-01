@@ -32,11 +32,14 @@ import { PaneHeader } from './PaneHeader';
 import { useInterrupted } from '../../hooks/useInterrupted';
 import { useOutdated, useStartupMessage } from '../../hooks/useStartupMessage';
 import type { ConversationRecord, InboxResult, StateSnapshotPayload } from '../../protocol';
+import { startupText, type Failure } from '../../services/startupCopy';
 import { currentBinding } from '../../services/startupReadiness';
 import { websocketService } from '../../services/websocketService';
 import { bridgeTransportStore, conversationLatestMessage } from '../../store/transportStore';
 import { componentTokens, effectTokens } from '../../theme';
 import { messagePreview } from '../../utils/sanitizeMessageHtml';
+import { ChatListPlaceholder } from '../placeholders';
+import { Missing, ReadSign } from '../ui/Missing';
 import { BoundedSummary, ReservedValue } from '../ui/ReservedRegion';
 
 const Pane = styled(Paper)(({ theme }) => ({
@@ -120,13 +123,6 @@ const EmptyState = styled(Box)(({ theme }) => ({
   textAlign: 'center',
 }));
 
-const QUIET_ROWS = [
-  { name: '52%', preview: '78%', opacity: 0.78 },
-  { name: '44%', preview: '66%', opacity: 0.52 },
-  { name: '58%', preview: '72%', opacity: 0.3 },
-  { name: '46%', preview: '56%', opacity: 0.14 },
-] as const;
-
 interface ChatListPaneProps {
   window?: StateSnapshotPayload['window'];
   verified?: boolean;
@@ -134,6 +130,7 @@ interface ChatListPaneProps {
   /** The number of removals before the conversations were read. */
   removals?: number;
   isLoading: boolean;
+  failure?: Failure | null;
   canSelectConversation?(conversationId: string): boolean;
   onSelectConversation(conversationId: string): void;
   selectedConversationId: string | null;
@@ -145,6 +142,7 @@ export function ChatListPane({
   conversations,
   removals,
   isLoading,
+  failure = null,
   canSelectConversation,
   onSelectConversation,
   selectedConversationId,
@@ -159,7 +157,7 @@ export function ChatListPane({
     [conversations, inbox],
   );
   const startup = useStartupMessage('inbox');
-  const hideCounts = Boolean(startup);
+  const hideCounts = Boolean(startup) || isLoading;
   // The program answers every search. The whole list is still here without it.
   const interrupted = useInterrupted();
   const hasActiveFilters = query.trim().length > 0 || filter !== 'all';
@@ -228,32 +226,28 @@ export function ChatListPane({
 
   return (
     <Pane data-reserved-region="chat-list" data-region-role="scroll" elevation={0} role="region" aria-labelledby="conversations-title">
-      {/* The title and count share a baseline in the vertically centered row. */}
-      <PaneHeader sx={{ alignContent: 'center', alignItems: 'baseline', flexWrap: 'wrap' }}>
+      <PaneHeader sx={{ alignItems: 'center', justifyContent: 'flex-start', flexWrap: 'nowrap' }}>
         <Typography id="conversations-title" component="h2" variant="subtitle1">
           Conversations
         </Typography>
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-          <Typography
-            variant="caption"
-            sx={{ visibility: hideCounts ? 'hidden' : undefined, color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}
-          >
-            {isLoading ? null : remote && !result ? `— of ${total}` : hasActiveFilters ? (
-              `${result?.total ?? filteredConversations.length} of ${total}`
-            ) : (
-              <ReservedValue id="chat-count" value={total || (verified ? 0 : null)} />
-            )}
-          </Typography>
-        </Stack>
+        <ReadSign failure={failure} retained={!isLoading && filteredConversations.length > 0} />
+        <Typography variant="caption" sx={{ visibility: hideCounts ? 'hidden' : undefined,
+          color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}>
+          {isLoading ? null : remote && !result ? `— of ${total}` : hasActiveFilters ? (
+            `${result?.total ?? filteredConversations.length} of ${total}`
+          ) : (
+            <ReservedValue id="chat-count" value={total || (verified ? 0 : null)} />
+          )}
+        </Typography>
       </PaneHeader>
 
-      {!isLoading && (conversations.length > 0 || vacant) && (
-        <FilterBar>
+      {(isLoading || conversations.length > 0 || vacant) && (
+        <FilterBar inert={isLoading} sx={{ opacity: isLoading ? .5 : 1 }}>
           <SearchFieldBox>
             <SearchRoundedIcon sx={{ fontSize: 18, flexShrink: 0 }} aria-hidden="true" />
             <InputBase
               value={query}
-              disabled={interrupted}
+              disabled={interrupted || isLoading}
               onChange={(event) => { setPages([]); setQuery(event.target.value); }}
               placeholder="Search fans or messages"
               inputProps={{ 'aria-label': 'Search conversations' }}
@@ -282,6 +276,7 @@ export function ChatListPane({
           </SearchFieldBox>
           <ToggleButtonGroup
             exclusive
+            disabled={isLoading}
             fullWidth
             size="small"
             value={filter}
@@ -296,10 +291,10 @@ export function ChatListPane({
               },
             }}
           >
-            <ToggleButton value="all" disabled={interrupted && query.length > 0}>
+            <ToggleButton value="all" disabled={isLoading || interrupted && query.length > 0}>
               All<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({total})</span>
             </ToggleButton>
-            <ToggleButton value="unread" disabled={interrupted}>
+            <ToggleButton value="unread" disabled={isLoading || interrupted}>
               Unread<span style={{ visibility: hideCounts ? 'hidden' : undefined }}>&nbsp;({unreadTotal || (verified ? 0 : '—')})</span>
             </ToggleButton>
           </ToggleButtonGroup>
@@ -308,33 +303,9 @@ export function ChatListPane({
 
       <ScrollArea data-region-content data-reading-viewport ref={scroll} onScroll={follow}>
         {isLoading || vacant && !remote ? (
-          <Box role="status" aria-live="polite" aria-label="Loading conversations">
-            {QUIET_ROWS.map((row, index) => (
-              <Stack
-                key={index}
-                direction="row"
-                spacing={2}
-                sx={{
-                  alignItems: 'center',
-                  borderBottom: '1px solid',
-                  borderColor: 'divider',
-                  minHeight: 72,
-                  opacity: row.opacity,
-                  px: 2,
-                  py: 1.5,
-                }}
-              >
-                <Box
-                  aria-hidden="true"
-                  sx={{ bgcolor: 'placeholder', borderRadius: '50%', flexShrink: 0, height: 38, width: 38 }}
-                />
-                <Stack spacing={0.85} sx={{ flex: 1, minWidth: 0 }}>
-                  <Box aria-hidden="true" sx={{ bgcolor: 'placeholder', borderRadius: 1, height: 11, width: row.name }} />
-                  <Box aria-hidden="true" sx={{ bgcolor: 'placeholder', borderRadius: 1, height: 9, width: row.preview }} />
-                </Stack>
-              </Stack>
-            ))}
-          </Box>
+          <Missing failure={failure} sx={{ '& > p': { px: 2, pt: 1.5 } }}><Box role="status" aria-live="polite" aria-label={failure ? undefined : 'Loading conversations'}>
+            <ChatListPlaceholder />
+          </Box></Missing>
         ) : conversations.length === 0 && !vacant ? (
           <EmptyState>
             <Typography component="p" variant="body1">
@@ -376,7 +347,7 @@ export function ChatListPane({
                     disabled={disabled}
                     selected={selected}
                     aria-current={selected ? 'true' : undefined}
-                    aria-label={startup ?? (outdated ? result ? 'Searching…' : 'Loading messages…'
+                    aria-label={startup ? startupText(startup) : (outdated ? result ? 'Searching…' : 'Loading messages…'
                       : 'Conversation with ' + title + ', ' + unreadLabel + (incomplete ? ', incomplete history' : ''))}
                     onClick={disabled ? undefined : () => onSelectConversation(conversation.conversation_id)}
                   >

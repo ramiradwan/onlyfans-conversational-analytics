@@ -45,8 +45,7 @@ vi.mock('../src/routing/AppRouter', () => ({
 const inbox = 'Opening your inbox…';
 const analytics = 'Getting your analytics ready…';
 const report = 'Getting your report ready…';
-const quitAndOpen = 'Quit the app from its tray icon, then open it to try again.';
-const keepsTrying = 'The app keeps trying.';
+const quitAndOpen = 'Quit the app from its icon next to the clock, then open it again.';
 const starting = () => Response.json({ detail: 'starting' }, { status: 503 });
 const everyStore = (state: string) => ({ inbox: state, findings: state, analytics: state });
 let program: ReturnType<typeof programFixture>;
@@ -72,8 +71,9 @@ function status(text: string, count = 1) {
   for (const element of elements) expect(element.closest('header [aria-live="polite"], [role="status"][aria-live="polite"]')).toBeTruthy();
 }
 
-/** The card of each failure: what failed, then what to do. */
-const failures = () => screen.queryAllByRole('alert').map(card => [...card.querySelectorAll('h2, p')].map(line => line.textContent).join('|'));
+/** The title of each failed read across the mounted pages. */
+const failures = () => screen.queryAllByRole('button', { name: /couldn’t (load|update)\. Show details$/ })
+  .map(button => button.getAttribute('aria-label')!.replace(' Show details', ''));
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -122,6 +122,7 @@ it('connects at once, takes every state from the connection and asks for nothing
   await advance(60_000);
   expect(request).not.toHaveBeenCalled();
   await push({ analytics: 'ready' });
+  await advance(50);
   expect(analyticsStore.getState().state.data).toBeTruthy();
   expect(screen.queryByText(analytics)).toBeNull();
   status(inbox);
@@ -336,10 +337,8 @@ it('returns to starting on a message read and repeats the read only after readin
 
 it('uses unavailable copy only for a reported failure and recovers from it', async () => {
   await open(everyStore('unavailable'));
-  expect(failures().sort()).toEqual([
-    `We couldn’t open your analytics.|${quitAndOpen}`, `We couldn’t open your inbox.|${quitAndOpen}`,
-    `We couldn’t open your report.|${quitAndOpen}`, `We couldn’t open your report.|${quitAndOpen}`,
-  ]);
+  expect(failures().sort()).toEqual(['Analytics couldn’t load.', 'Conversations couldn’t load.', 'Your report couldn’t load.', 'Your report couldn’t load.']);
+  expect(screen.getAllByText(quitAndOpen)).toHaveLength(4);
   expect(screen.getByText('Change dates').closest('[inert]')).toBeTruthy();
   await push(everyStore('ready'));
   await advance(50);
@@ -349,14 +348,13 @@ it('uses unavailable copy only for a reported failure and recovers from it', asy
 
 it('asks for a restart only for a failure that does not end by itself', async () => {
   await open({ inbox: 'ready', findings: 'unavailable', analytics: 'unavailable', retrying: true });
-  const cards = (advice: string) => [`We couldn’t open your analytics.|${advice}`, ...Array(2).fill(`We couldn’t open your report.|${advice}`)];
-  const heading = screen.getByRole('heading', { name: 'We couldn’t open your analytics.' });
-  expect(failures().sort()).toEqual(cards(keepsTrying));
+  const titles = ['Analytics couldn’t load.', 'Your report couldn’t load.', 'Your report couldn’t load.'];
+  expect(failures().sort()).toEqual(titles);
   expect(screen.queryByText(/Quit the app/)).toBeNull();
   await push({ retrying: undefined });
-  expect(heading.isConnected).toBe(true);
-  expect(failures().sort()).toEqual(cards(quitAndOpen));
-  expect(document.body.textContent).not.toContain(keepsTrying);
+  expect(failures().sort()).toEqual(titles);
+  expect(screen.getAllByText(quitAndOpen)).toHaveLength(3);
+  expect(document.body.textContent).not.toContain('The app keeps trying.');
   await push({ retrying: true });
   expect(screen.queryByText(/Quit the app/)).toBeNull();
 });
@@ -473,7 +471,7 @@ it.each(['storage_unavailable', 'projection_unavailable', 'analytics_projection_
       void createMessageApi().getPage({ conversationId: 'sample', signal: abort.signal }).catch(() => null);
     }
     await advance();
-    expect(failures()).toEqual([`We couldn’t open your ${analyticsFailure ? 'analytics' : 'inbox'}.|${quitAndOpen}`]);
+    expect(failures()).toEqual([analyticsFailure ? 'Analytics couldn’t load.' : 'Conversations couldn’t load.']);
     expect(screen.queryByText(detail)).toBeNull();
     abort.abort();
     await advance(2000);
@@ -706,7 +704,7 @@ it.each(['report_expired', 'report_waiting_for_capture'])('removes the saved rep
     expect(cleared).toHaveBeenCalledTimes(expired ? 1 : 0);
     expect(analyticsStore.getState().state).toBe(old.state);
     await advance(5000);
-    expect(analyticsStore.getState().publicationFailed).toBeFalsy();
+    expect(analyticsStore.getState().publicationFailure).toBeNull();
     expect(cleared).toHaveBeenCalledTimes(expired ? 1 : 0);
     request.mockImplementation(previous);
     workspace.publish('a', 4, 'ready');
@@ -850,20 +848,15 @@ it.each(['building', 'starting', 'limit', 'limit starting', 'timeout'])('retries
     expect(analyticsStore.getState().state.data).toBe(old.state.data);
     expect(analyticsStore.getState().publication).toBe(old.publication);
     workspace.publish('a', 2, 'ready');
-    await advance(mode === 'timeout' ? 19999 : 1);
+    await advance(1999);
     expect(send).toHaveBeenCalledOnce();
-    if (mode === 'timeout') await advance(1);
-    else if (mode.endsWith('starting')) {
-      workspace.publish('a', 2, 'starting');
-      workspace.publish('a', 2, 'ready');
-    } else workspace.publish('b', 3, 'ready');
-    await advance();
+    await advance(1);
     expect(send).toHaveBeenCalledTimes(2);
     if (mode.startsWith('limit')) {
       workspace.publish('c', 4, 'ready');
       await advance(40000);
-      expect(send).toHaveBeenCalledTimes(3);
-      expect(questions.getState().status).not.toBe('running');
+      expect(send.mock.calls.length).toBeGreaterThan(3);
+      expect(questions.getState().answerFailure?.recovery).toBe('repeats');
     } else {
       await run;
       expect(questions.getState().result).toEqual(answer());

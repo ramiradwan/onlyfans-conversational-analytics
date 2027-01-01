@@ -224,7 +224,7 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
     expect(discoveries).toBe(0);
     const freshness = view.locator('[data-reserved-region="freshness-status"]:visible');
     await expect(freshness).toBeVisible();
-    await expect(freshness).not.toHaveText(/Reconnecting|Catching up/);
+    await expect(freshness).not.toHaveText(/Some things couldn’t load|Catching up/);
     const settled = await freshness.innerText();
     const status = freshness.locator('[data-tone]');
     const tone = await status.getAttribute('data-tone');
@@ -236,11 +236,11 @@ test('paired Agent heartbeat advances without capture traffic', async () => {
       await view.getByRole('link', { name, exact: true }).click();
       await sleep(2000);
       await expect(alarm).toBeHidden();
-      await expect(view.getByText('Up to date', { exact: true }).first()).toBeHidden();
+      await expect(freshness).toHaveText(settled);
       if (seconds === 4) {
         await sleep(2000);
-        await expect(alarm).toBeVisible();
-        await expect(freshness).toHaveText('Reconnecting…');
+        await expect(status).toHaveAttribute('data-tone', 'unknown');
+        await expect(freshness).toHaveText(/^(Updated |Some things couldn’t load)/);
       }
       await expect.poll(() => queued.filter(([socket]) => socket !== previous && socket === link)
         .map(([, frame]) => JSON.parse(frame).type), { message: 'Reconnect before releasing ' + name }).toContain('agent.state');

@@ -51,8 +51,9 @@ export function dynamicSequence(view, width) {
   // response-order matrix still exercises all 24 permutations independently.
   const pending = view === 'home' ? ['onboarding.readiness'] : view === 'inbox' ? ['message.getPage'] : ['pairing.pins', 'history.get', 'vault.get', 'onboarding.readiness'];
   for (const key of pending) add(`response:${key}`);
+  if (view !== 'settings') for (const inbox of ['counted', 'uncounted']) add(`preparation:${inbox}:failed`, `preparation:${inbox}:repeated`);
   for (const state of ['reconnecting', 'disconnected', 'connected', 'error', 'connected']) add(`bridge:${state}`, `grace:${state}:2999`, `grace:${state}:3000`);
-  if (view === 'inbox') add('message:pending', 'message:error');
+  if (view === 'inbox') add('message:pending', 'message:error', 'message:repeated');
   if (view === 'settings') {
     const keys = ['pairing.pins', 'history.get', 'onboarding.readiness', 'vault.get'];
     for (const order of permutations(keys)) for (const key of order) add(`fixture-api:response-order:${order.join(',')}:${key}`);

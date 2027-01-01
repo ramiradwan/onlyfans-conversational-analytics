@@ -1,4 +1,4 @@
-import { inboxCommand, readStoreData } from './startupReadiness';
+import { inboxCommand, ownRead, readStoreData } from './startupReadiness';
 export type CreatorVaultPolicyType =
   | 'disabled'
   | 'finite'
@@ -236,7 +236,7 @@ export function createCreatorVaultApi(
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
           method: 'GET',
-          signal,
+          signal: ownRead(signal),
         }),
         parseStatus,
         'Creator Vault status request',
@@ -265,7 +265,7 @@ export function createCreatorVaultApi(
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
           method: 'GET',
-          signal,
+          signal: ownRead(signal),
         }),
         parseExport,
         'Creator Vault export',

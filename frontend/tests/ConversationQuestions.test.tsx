@@ -9,7 +9,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ConversationQuestions } from '../src/components/analytics/ConversationQuestions';
-import { activityWeekMs, parseQuestionResult } from '../src/analytics/questionContract';
+import { activityWeekMs, parseQuestionResult, QuestionContractError } from '../src/analytics/questionContract';
 import { formatMessageTime } from '../src/analytics/formatAnalytics';
 import { localMinute } from '../src/analytics/questionWindow';
 import type { QuestionApi } from '../src/services/questionApi';
@@ -18,7 +18,7 @@ import { createQuestionStore, type QuestionStore } from '../src/store/questionSt
 import type { StateDeltaPayload, StateSnapshotPayload } from '../src/protocol';
 import { createBridgeTransportStore, type BridgeTransportStore } from '../src/store/transportStore';
 import { theme } from '../src/theme';
-import { PageHeader, pageStatus } from './pageHeader';
+import { emptyHeader, PageHeader, pageStatus } from './pageHeader';
 import { answer, catalog, context, evidence, NOW, limitedQuestions } from './questionFixture';
 import { announcements, longGap, pass } from './renewal';
 
@@ -70,7 +70,7 @@ describe('Conversation questions', () => {
     let pass!: () => void;
     let refuse!: () => void;
     check.mockImplementationOnce(() => new Promise(resolve => { pass = () => resolve(evidence()); }))
-      .mockImplementationOnce(() => new Promise((_, reject) => { refuse = () => reject(new Error()); }));
+      .mockImplementationOnce(() => new Promise((_, reject) => { refuse = () => reject(new QuestionApiError('stale', 'Removed')); }));
     apply(8, { type: 'message.tail.delete', message_id: 'unrelated', conversation_id: 'another-chat' });
     await waitFor(() => expect(check).toHaveBeenCalledOnce());
     expect(dialog.contains(history)).toBe(true);
@@ -81,7 +81,7 @@ describe('Conversation questions', () => {
     await act(async () => pass());
     expect(dialog.querySelector('blockquote, ol')).toBeNull();
     await act(async () => refuse());
-    expect(await within(dialog).findByText('We couldn’t open this message.')).toBeTruthy();
+    expect(await within(dialog).findByText('This message is no longer available.')).toBeTruthy();
     expect(dialog.querySelector('blockquote, ol')).toBeNull();
     expect(controller.getState().result).toBeTruthy();
   });
@@ -93,17 +93,18 @@ describe('Conversation questions', () => {
     expect(screen.getByText('Messages up to ' + formatMessageTime(value.question.cutoff) + '.')).toBeTruthy();
     expect(screen.getByText('No later reply')).toBeTruthy();
   });
-  it('shows startup first and then explains that the app is connecting', async () => {
+  it('shows startup before the wait for the first saved results', async () => {
     const stop = startWith({ inbox: 'starting', findings: 'starting', analytics: 'starting' });
     try {
       setup();
-      act(() => controller.actions.setContext({ ...context(), connection: 'connecting', readModelState: 'loading' }));
+      act(() => controller.actions.setContext({ ...context(), connection: 'connecting', readModelState: 'loading',
+        projection: { ...context().projection, projected_revision: 0, projected_at: null, status: 'pending', reason: 'projection_lag' } }));
       expect(pageStatus()).toMatchObject({ label: 'Getting your analytics ready…', sentence: 'You can run a question after that.' });
       expect(screen.queryByText(/Questions are unavailable/)).toBeNull();
     } finally { act(stop); }
-    expect(screen.getByText('Questions are unavailable while the app connects.')).toBeTruthy();
+    expect(screen.getByText('Questions aren’t ready yet.')).toBeTruthy();
   });
-  it('clips long errors in the same fixed status row without scrolling', async () => {
+  it('keeps the feedback row in place and leaves exception text out of the page', async () => {
     const message = 'Try a shorter range. '.repeat(30).trim();
     setup({ answer: async () => { throw new QuestionApiError('error', message); } });
     const run = screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement;
@@ -111,7 +112,8 @@ describe('Conversation questions', () => {
     const status = document.querySelector<HTMLElement>('[data-question-status]')!;
     const height = getComputedStyle(status).height;
     fireEvent.click(run);
-    await screen.findByText(message);
+    await screen.findByRole('button', { name: /The answer couldn’t load/ }, { timeout: 5000 });
+    expect(screen.queryByText(message)).toBeNull();
     expect(document.querySelector('[data-question-status]')).toBe(status);
     expect(getComputedStyle(status).height).toBe(height);
     expect(getComputedStyle(status).overflow).toBe('clip');
@@ -243,7 +245,8 @@ describe('Conversation questions', () => {
     setup({ answer: async () => { throw new QuestionApiError(state, `Synthetic ${state} message`); } });
     await waitFor(() => expect((screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole('button', { name: 'Run question' }));
-    await screen.findByText(`Synthetic ${state} message`);
+    await screen.findByRole('button', { name: /The answer couldn’t load/ }, { timeout: 5000 });
+    expect(screen.queryByText(/Synthetic .* message/)).toBeNull();
     expect(screen.queryByRole('table')).toBeNull();
   });
   it('clears source text and results immediately after the account changes', async () => {
@@ -263,7 +266,7 @@ describe('Conversation questions', () => {
     expect(screen.getByText(/Choose an end date/)).toBeTruthy();
     act(() => controller.actions.setContext({ ...context(), connection: 'disconnected' }));
     expect(button.disabled).toBe(true);
-    const notice = 'Questions are unavailable while the app connects.';
+    const notice = 'You can’t run a question right now.';
     expect(screen.getByText(notice)).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-16' } });
     expect(screen.getByText(notice)).toBeTruthy();
@@ -278,11 +281,51 @@ describe('Conversation questions', () => {
   });
 });
 
-it('shows unavailable questions without old results', async () => {
-  setup({ catalog: async () => { throw new QuestionApiError('unavailable', 'Questions are unavailable.'); } });
-  await screen.findByText('Questions are unavailable.');
-  expect(screen.queryByRole('table')).toBeNull();
-  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+it('says it when questions aren’t available for the account and offers nothing', async () => {
+  const { api } = setup({ catalog: vi.fn(async () => { throw Object.assign(new QuestionApiError('unavailable', 'Synthetic refusal'), { status: 403 }); }) });
+  expect(await screen.findByText('Questions aren’t available for this account.')).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Run question' }).hasAttribute('disabled')).toBe(true);
+  expect(document.querySelector('[data-phase], [data-placeholder]')).toBeNull();
+  expect(api.catalog).toHaveBeenCalledOnce();
+});
+
+it('reads the list again by itself and says so only when that lasts', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(NOW);
+  let fails = true;
+  const { api } = setup({ catalog: vi.fn(async () => {
+    if (fails) throw new QuestionApiError('error', 'Synthetic failure');
+    return catalog;
+  }) });
+  await pass(2000);
+  expect(screen.getByText('Loading available questions…')).toBeTruthy();
+  const start = screen.getByLabelText<HTMLInputElement>('Start date');
+  start.focus();
+  // A change in the form leaves the read of the list alone.
+  fireEvent.change(start, { target: { value: '2026-09-16' } });
+  await pass(1000);
+  expect(screen.getByRole('button', { name: /Questions couldn’t load/ })).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Run question' }).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  expect(pageStatus().label).toBe('');
+  const before = vi.mocked(api.catalog).mock.calls.length;
+  fails = false;
+  await pass(30_000);
+  expect(api.catalog).toHaveBeenCalledTimes(before + 1);
+  expect(screen.queryByText(/couldn’t load/)).toBeNull();
+  expect((screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement).disabled).toBe(false);
+  expect([document.activeElement, start.value]).toEqual([start, '2026-09-16']);
+});
+
+it('asks for an unreadable list again by itself', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(NOW);
+  const { api } = setup({ catalog: vi.fn<QuestionApi['catalog']>().mockRejectedValueOnce(new QuestionContractError()).mockResolvedValue(catalog) });
+  await pass(0);
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  await pass(2000);
+  expect(api.catalog).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect((screen.getByRole('button', { name: 'Run question' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
 it('keeps question controls separate from the summary charts', async () => {
@@ -302,12 +345,12 @@ it('keeps question controls separate from the summary charts', async () => {
 it('keeps question results available for another attempt after a quote timeout', async () => {
   setup({ evidence: limitedQuestions.evidence });
   await run();
+  vi.useFakeTimers(); vi.setSystemTime(NOW);
   fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
-  expect(await screen.findByText('Opening this message took too long.')).toBeTruthy();
+  await pass(3000);
+  expect(screen.getByRole('button', { name: /This message couldn’t load/ })).toBeTruthy();
   expect(controller.getState().result).not.toBeNull();
   expect(controller.getState().source).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('This message can’t be opened right now.')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
 });
 
@@ -315,8 +358,10 @@ it('rechecks the same source after one retry', async () => {
   const request = vi.fn<QuestionApi['evidence']>().mockImplementationOnce(limitedQuestions.evidence).mockResolvedValueOnce(evidence());
   setup({ evidence: request });
   await run();
+  vi.useFakeTimers(); vi.setSystemTime(NOW);
   fireEvent.click(screen.getByRole('button', { name: /View source 1/ }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+  await pass(2000);
+  vi.useRealTimers();
   expect(await screen.findByRole('dialog', { name: 'Riley Morgan' })).toBeTruthy();
   expect(request.mock.calls.map(([ref]) => ref)).toEqual(Array(2).fill(evidence().reference));
 });
@@ -331,7 +376,7 @@ it('takes the open list of questions away under a failure and brings it back aft
     expect(screen.getByRole('listbox')).toBeTruthy();
     act(() => stop.push({ analytics: 'unavailable' }));
     await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
-    expect(document.activeElement!.contains(screen.getByRole('alert'))).toBe(true);
+    expect(document.activeElement?.querySelector('[data-read=resting]')).toBeTruthy();
     act(() => stop.push());
     expect((await screen.findByRole('listbox')).contains(document.activeElement)).toBe(true);
   } finally { cleanup(); act(stop); }

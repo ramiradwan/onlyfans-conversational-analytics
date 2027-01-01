@@ -1,22 +1,30 @@
 import { currentCheck } from './dataReadiness';
+import type { MissingPart } from './failure';
+import type { preparationRecovery } from './statusCopy';
+import { formatTimestamp } from '../components/inbox/inboxModel';
 import type { CatchupFreshness } from '../protocol';
+import { failureWords, quitAndOpen, readLabel, readTitle } from '../services/startupCopy';
 import type { BridgeConnectionState } from '../store/transportStore';
 
 export interface FreshnessPresentation {
   label: string;
   title: string;
   sentence: string;
-  icon: 'dot' | 'ring' | 'ring-active' | 'pause';
+  icon: 'none' | 'dot' | 'ring' | 'ring-active' | 'pause';
   tone: 'settled' | 'checking' | 'unknown' | 'attention' | 'user' | 'error';
   action?: { label: string; destination: 'settings' | 'creator' | 'setup' };
+  /** What the details say about something that isn't here because a read fails. */
+  missing?: MissingPart;
 }
 export interface FreshnessInput {
   freshness: CatchupFreshness | null | undefined;
   bridge: BridgeConnectionState;
-  /** The connection stayed away for longer than its grace. */
+  /** The extension stayed away for longer than the grace. */
   interrupted?: boolean;
-  /** Nothing has come from the program yet, so there is no connection to restore. */
+  /** Nothing has come from the program yet. */
   first?: boolean;
+  /** Why the app couldn’t prepare the inbox. */
+  preparation?: Exclude<ReturnType<typeof preparationRecovery>, 'repeats'>;
   snapshotUsable: boolean;
   now: Date;
   timeZone: string;
@@ -49,22 +57,28 @@ const paused: Record<string, FreshnessPresentation> = {
 };
 export const collectionRestriction = (reason: 'capture_off' | 'user_paused'): FreshnessPresentation => paused[reason]!;
 const unknown: FreshnessPresentation = { label: 'Catching up', title: 'Catching up', sentence: 'New messages appear here as the app catches up.', icon: 'ring', tone: 'unknown' };
+const unprepared: Record<NonNullable<FreshnessInput['preparation']>, FreshnessPresentation> = {
+  restart: { label: readLabel('conversations'), title: readTitle('conversations'), sentence: quitAndOpen, icon: 'dot', tone: 'attention' },
+  none: { label: 'Conversations unavailable', title: failureWords({ missing: 'conversations', recovery: 'none' }).title, sentence: '', icon: 'none', tone: 'unknown' },
+};
 /** A header without a status. Its region keeps the size. */
 export const noStatus: FreshnessPresentation = { label: '', title: '', sentence: '', icon: 'ring', tone: 'unknown' };
+// Only a connection failure belongs here. A page reports its own missing results.
+export function missingStatus(missing: MissingPart, now: Date, timeZone: string): FreshnessPresentation {
+  const label = missing.shown != null ? 'Updated ' + formatTimestamp(new Date(missing.shown).toISOString(), now, timeZone) : 'Some things couldn’t load';
+  return { label, title: label, icon: 'ring', tone: 'unknown', sentence: '', missing };
+}
 const behind: Record<string, string> = {
-  awaiting_check: 'A check is scheduled and starts automatically.',
   daily_cap: 'Today’s checks are used up. The next check runs tomorrow.',
   check_incomplete: 'The app hasn’t finished checking your messages.',
   not_observing: 'The extension is not currently observing new messages.',
 };
 
-export function presentFreshness({ freshness, bridge, interrupted, first, snapshotUsable, now, timeZone }: FreshnessInput): FreshnessPresentation {
-  if (bridge !== 'connected') return {
-    ...(first ? { label: 'Connecting…', title: 'Connecting', sentence: 'The app is connecting.' }
-      : { label: 'Reconnecting…', title: 'Reconnecting', sentence: 'The app is reconnecting.' }),
-    ...(interrupted ? { icon: 'dot', tone: 'attention' } : { icon: 'ring', tone: 'unknown' }) };
-  // Only the extension can be away while the app is connected.
+export function presentFreshness({ freshness, bridge, interrupted, first, preparation, snapshotUsable, now, timeZone }: FreshnessInput): FreshnessPresentation {
+  if (bridge !== 'connected') return noStatus;
   if (interrupted) return paused.extension_offline!;
+  if (preparation) return unprepared[preparation];
+  if (first) return noStatus;
   if (!snapshotUsable || !freshness) return unknown;
   if (freshness.status === 'paused') return paused[freshness.reason ?? ''] ?? {
     label: 'Paused · needs attention', title: 'Needs attention', sentence: 'New messages are paused. Open Settings to see what to do.', icon: 'dot', tone: 'attention', action: settings,
@@ -76,7 +90,7 @@ export function presentFreshness({ freshness, bridge, interrupted, first, snapsh
   if (freshness.status === 'behind') {
     const date = freshness.uncertain_since && formatSlotDateTime(freshness.uncertain_since, now, timeZone);
     if (!date) return freshness.reason === 'check_incomplete' ? { ...unknown, sentence: behind.check_incomplete } : unknown;
-    return { label: `Behind since ${date}`, title: 'Messages may be missing', sentence: behind[freshness.reason ?? ''] ?? behind.awaiting_check,
+    return { label: `Behind since ${date}`, title: 'Messages may be missing', sentence: behind[freshness.reason ?? ''] ?? '',
       icon: 'dot', tone: 'attention', ...(freshness.reason === 'not_observing' ? { action: creator } : {}) };
   }
   if (!currentCheck(freshness)) return unknown;

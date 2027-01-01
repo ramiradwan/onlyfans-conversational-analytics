@@ -25,7 +25,7 @@ from app.persistence.history import InboxSearch, ProjectionCursorStale, Projecti
 from app.persistence.retention import CreatorVaultRetention, RetentionPolicyError
 from app.services import retention_maintenance
 from app.services.derived_deletion import DerivedDeletionService
-from app.transport.manager import InMemoryTransportManager
+from app.transport.manager import FailedProjection, InMemoryTransportManager
 from tests.test_projection_v2 import (
     ACCOUNT, STREAM, chat, commit_message_delta, commit_seed, envelope, identity, raw_message,
 )
@@ -551,6 +551,10 @@ def test_a_refused_archive_policy_closes_the_inbox(three, monkeypatch):
     monkeypatch.setenv("OFCA_CREATOR_VAULT_INDEFINITE_GATE", "closed")
     status, _, readiness = told(three)
     assert (status, readiness) == ("unavailable", "unavailable")
+    # Work that fails at the same time does not turn the refusal into something that passes.
+    manager = InMemoryTransportManager(three.stores)
+    manager._projection_failures[ACCOUNT] = FailedProjection(since=time.monotonic() - 60, delay=30)
+    assert manager.system_state_payload(ACCOUNT)["processing_mode"] == "realtime"
     for read in (three.owner.window_snapshot, three.owner.inbox_window):
         with pytest.raises(ProjectionReplayPending):
             read(ACCOUNT)

@@ -65,19 +65,19 @@ describe('literal findings store', () => {
     const other = structuredClone(first.evidence_page.items[0].reference); other.message_ref = `m1:${'f'.repeat(64)}`;
     await store.actions.openSource(other); expect(api.evidence).not.toHaveBeenCalled();
     vi.mocked(api.read).mockImplementationOnce(async (r) => { const value = literalsResponse(r); value.normalization_sha256 = `sha256:${'a'.repeat(64)}`; return value; });
-    await store.actions.pageEvidence(1); expect(store.getState().status).toBe('error'); expect(store.getState().result).toBeNull();
+    await store.actions.pageEvidence(1); expect(store.getState().status).toBe('loading'); expect(store.getState().result).toBeNull();
   });
   it('invalidates a selected source immediately when the session changes', async () => {
     setup(); await store.actions.load(); await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
     expect(store.getState().source).not.toBeNull();
     store.actions.setContext(baseline, { ...context(), creatorAccountId: 'other-account' }, 'all');
-    expect(store.getState().source).toBeNull(); await vi.waitFor(() => expect(store.getState().status).toBe('error'));
+    expect(store.getState().source).toBeNull(); await vi.waitFor(() => expect(store.getState().status).toBe('loading'));
     expect(store.getState().result).toBeNull();
   });
   it('rejects a highlighted surface that differs from a known literal value', async () => {
     setup({ evidence: async (r) => ({ ...findingsSource(r), text: findingsSource(r).text.replace('item', 'xxxx') }) });
     await store.actions.load(); await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-    expect(store.getState().source).toBeNull(); expect(store.getState().sourceError).not.toBeNull();
+    expect(store.getState().source).toBeNull(); expect(store.getState().sourceLoading).toBe(true);
   });
   it('rejects evidence total drift when returning to the first page', async () => {
     const api = setup(); await store.actions.load(); await store.actions.pageEvidence(1);
@@ -86,7 +86,7 @@ describe('literal findings store', () => {
       return parseLiterals(value, r);
     });
     await store.actions.pageEvidence(0);
-    expect(store.getState().status).toBe('error'); expect(store.getState().result).toBeNull();
+    expect(store.getState().status).toBe('loading'); expect(store.getState().result).toBeNull();
   });
 });
 
@@ -94,7 +94,8 @@ it('distinguishes a quote timeout from a failed verification', async () => {
   setup({ evidence: limitedQuestions.evidence });
   await store.actions.load();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState().sourceError).toBe('Opening this message took too long.');
+  expect(store.getState().sourceLoading).toBe(true);
+    expect(store.getState().sourceFailure).toBeNull();
   expect(store.getState().source).toBeNull();
 });
 
@@ -102,5 +103,5 @@ it('clears a quote whose report is no longer available', async () => {
   setup({ evidence: async () => { throw new QuestionApiError('stale', 'Expired', true); } });
   await store.actions.load();
   await store.actions.openSource(store.getState().result!.evidence_page.items[0].reference);
-  expect(store.getState()).toMatchObject({ source: null, sourceError: 'This message is no longer available.', retrySource: undefined });
+  expect(store.getState()).toMatchObject({ source: null, sourceFailure: { recovery: 'none' } });
 });

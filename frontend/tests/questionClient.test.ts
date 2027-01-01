@@ -2,9 +2,9 @@ import { webcrypto } from 'node:crypto';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { expectedAccountRef, parseQuestionResult, parseEvidenceContext } from '../src/analytics/questionContract';
+import { expectedAccountRef, parseQuestionResult, parseEvidenceContext, QuestionContractError } from '../src/analytics/questionContract';
 import { initialQuestionDates, makeQuestionPlan } from '../src/analytics/questionWindow';
-import { createQuestionApi, quoteFailure } from '../src/services/questionApi';
+import { createQuestionApi } from '../src/services/questionApi';
 import { findingsResponse, findingsSource } from '../src/story-only/findingsFixtures';
 import { ACCOUNT, ACCOUNT_REF, answer, catalog, evidence, limitedQuestions, NOW, plan, stalledBody } from './questionFixture';
 
@@ -85,13 +85,14 @@ describe('Question client', () => {
       new Response(JSON.stringify({ detail: { code: 'unknown', message: 'synthetic-private-text' } }), { status }) });
     try { await api.answer(plan); expect.fail('Request should fail'); } catch (error) {
       expect(String(error)).not.toContain('synthetic-private-text');
+      expect(String(error)).not.toContain('Choose a valid date range.');
     }
   });
   it('accepts the disabled pricing catalog and rejects oversized responses', async () => {
     const api = createQuestionApi({ fetcher: async () => new Response(JSON.stringify(catalog)) });
     expect((await api.catalog()).questions[1].enabled).toBe(false);
     const huge = createQuestionApi({ fetcher: async () => new Response('x'.repeat(1_048_577)) });
-    await expect(huge.catalog()).rejects.toThrow('couldn’t open');
+    await expect(huge.catalog()).rejects.toThrow(QuestionContractError);
   });
 });
 describe('Question calendar windows', () => {
@@ -125,18 +126,16 @@ it.each([true, false])('reads the card once and pins only report evidence (repor
 it('withdraws an unavailable message without retrying it', async () => {
   const fetcher = vi.fn(async () => Response.json({ detail: { code: 'analytics_evidence_unavailable' } }, { status: 404 }));
   const client = createQuestionApi({ csrf: () => 'synthetic', fetcher });
-  expect(await client.evidence(evidence().reference).catch(quoteFailure)).toEqual({
-    sourceError: 'This message is no longer available.', retrySource: undefined,
-  });
+  await expect(client.evidence(evidence().reference)).rejects.toMatchObject({ state: 'stale', status: 404 });
   expect(fetcher).toHaveBeenCalledOnce();
 });
 
 describe('Question limits', () => {
   it('distinguishes quote limits from questions, the catalog and clearing', async () => {
     await expect(limitedQuestions.evidence(evidence().reference)).rejects.toThrow('Opening this message took too long.');
-    await expect(limitedQuestions.answer(plan)).rejects.toThrow('This question could not be completed. Try again.');
-    await expect(limitedQuestions.catalog()).rejects.toThrow('This request could not be completed. Try again.');
-    await expect(limitedQuestions.clear()).rejects.toThrow('This request could not be completed. Try again.');
+    await expect(limitedQuestions.answer(plan)).rejects.toMatchObject({ state: 'unavailable', message: '' });
+    await expect(limitedQuestions.catalog()).rejects.toMatchObject({ state: 'unavailable', message: '' });
+    await expect(limitedQuestions.clear()).rejects.toMatchObject({ state: 'unavailable', message: '' });
   });
   it('distinguishes the quote timer from cancellation and a lost connection', async () => {
     vi.useFakeTimers();

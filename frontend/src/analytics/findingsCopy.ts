@@ -9,10 +9,10 @@ export const from = { inbound: 'Fans', outbound: 'You', all: 'Both' };
 export const labels = {
   tab: 'Topics', direction: 'Messages from', show: 'Show', groups: 'Groups', all: 'All',
   first: 'Your first insights are ready', seen: 'Insights', checking: 'Checking insights…',
-  unavailable: 'Insights aren’t available right now.', keepsTrying: 'The app keeps trying.', waiting: 'Your topics aren’t ready yet.',
-  count: 'How this is counted', retry: 'Try again', close: 'Close', next: 'Next', previous: 'Previous',
+  waiting: 'Your topics aren’t ready yet.',
+  count: 'How this is counted', close: 'Close', next: 'Next', previous: 'Previous',
   nextMessages: 'Next messages', previousMessages: 'Previous messages', opening: 'Opening messages…',
-  noMessages: 'No messages to show.', failed: 'We couldn’t open these messages.',
+  noMessages: 'No messages to show.',
   partial: 'Partly read', repeat: 'Same message', one: 'All from one conversation',
   partly: 'Only in partly read messages', denominator: 'Percentages count the messages read in full.',
   include: 'Message counts also include partly read messages.',

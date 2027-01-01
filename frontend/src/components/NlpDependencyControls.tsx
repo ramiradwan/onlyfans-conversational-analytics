@@ -6,6 +6,8 @@ import { EngineDependencyControls } from './EngineDependencyControls';
 import { TextAnalysisExecutionControls } from './TextAnalysisExecutionControls';
 import { TextAnalysisReissueControls } from './TextAnalysisReissueControls';
 import { Panel, SectionHeader, useReportedStatus, useRevealHold, type SectionMenuItem, type SectionStatus } from './ui';
+import { Missing } from './ui/Missing';
+import { ReadShape } from './ui/ReadShape';
 import { formatFileSize } from '../analytics/formatAnalytics';
 import { StatusLine } from './ui/ReservedRegion';
 import type { EngineAcquisitionApi } from '../api/engineAcquisition';
@@ -113,7 +115,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   const [status, setStatus] = useState<NlpDependencyStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
-  const [readFailure, setReadFailure] = useState<'authentication' | 'authorization' | 'unavailable' | null>(null);
+  const [readFailure, setReadFailure] = useState<'authentication' | 'authorization' | 'unavailable' | 'command' | null>(null);
   const [review, setReview] = useState<{ profile: NlpDependencyProfile; plan: NlpDependencyPlan } | null>(null);
   const [removal, setRemoval] = useState<NlpDependencyProfile | null>(null);
   const session = useSyncExternalStore(bridgeTransportStore.subscribe, bridgeTransportStore.getState).session;
@@ -123,13 +125,13 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   const requestVersion = useRef(0);
   const active = (signal: AbortSignal, version: number) => Boolean(account && !signal.aborted
     && version === requestVersion.current && bridgeTransportStore.getState().creatorAccountId === account);
-  const failRead = (cause: unknown) => {
+  const failRead = (cause: unknown, command = false) => {
     if (cause instanceof NlpDependenciesHttpError && [401, 403].includes(cause.status)) {
       setStatus(null);
     }
     setError(true);
     setReadFailure(cause instanceof NlpDependenciesHttpError && cause.status === 401 ? 'authentication'
-      : cause instanceof NlpDependenciesHttpError && cause.status === 403 ? 'authorization' : 'unavailable');
+      : cause instanceof NlpDependenciesHttpError && cause.status === 403 ? 'authorization' : command ? 'command' : 'unavailable');
     setReview(null);
     setRemoval(null);
   };
@@ -163,7 +165,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
           || !matchesPlan(matching[0], quote)) throw new Error('Profile changed');
         setReview({ profile: matching[0], plan: quote });
       }
-    } catch (cause) { if (active(signal, version) && !isAway(bridgeTransportStore.getState())) failRead(cause); }
+    } catch (cause) { if (active(signal, version) && !isAway(bridgeTransportStore.getState())) failRead(cause, true); }
     finally { if (active(signal, version)) setBusy(false); }
   };
   const unavailable = !account || !status?.configured || readFailure !== null;
@@ -187,8 +189,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   const feedback = [
     busy ? 'Updating text analysis settings…' : null,
     readFailure === 'authentication' ? 'Sign in again to see your downloads.' : null,
-    readFailure === 'authorization' ? 'Text analysis isn’t enabled for this account.' : null,
-    readFailure === 'unavailable' ? 'Waiting for download details…' : null,
+    readFailure === 'command' ? 'Waiting for download details…' : null,
     loading ? 'Checking text analysis availability…' : null,
     !loading && unavailable && readFailure === null ? account ? 'Text analysis isn’t set up on this computer.'
       : 'Text analysis needs compatible files and setup on this computer.' : null,
@@ -208,9 +209,10 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
     return matches.length === 1 ? name : name + ' ' + (matches.indexOf(profile) + 1);
   };
   const phases = new Set(profiles.map(item => reportModelProgress(status, item.profile_sha256).phase));
-  const headerStatus: SectionStatus<(typeof DEPENDENCY_STATUS_LABELS)[number]> | null = loading || busy
+  const failure = readFailure === 'unavailable' || readFailure === 'authorization'
+    ? { missing: 'analysisSettings' as const, recovery: readFailure === 'authorization' ? 'none' as const : 'invalid' as const } : null;
+  const headerStatus: SectionStatus<(typeof DEPENDENCY_STATUS_LABELS)[number]> | null = failure ? null : loading || busy
     ? { label: 'Checking…', tone: 'default' }
-    : readFailure === 'unavailable' ? { label: 'Unavailable', tone: 'default' }
     : error || pending?.state === 'interrupted' ? { label: 'Needs attention', tone: 'warning' }
     : unavailable ? { label: 'Unavailable', tone: 'default' }
     : phases.size > 1 ? null
@@ -237,15 +239,15 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
   useReportedStatus(onStatus, headerStatus);
   const feedbackLine = <StatusLine id="dependency-feedback" size={{ xs: 20, sm: 20 }} text={feedback || null}
     summary={error ? 'Needs attention' : loading || busy ? 'Checking…' : unavailable ? 'Unavailable' : 'Status'}
-    detailsOnly quietSummary tone={error ? 'error' : 'secondary'} />;
+    detailsOnly quietSummary tone={error && !failure ? 'error' : 'secondary'} />;
   const notice = <>
-    {profiles.length > 0 && (!readFailure || readFailure === 'unavailable') ? null : feedbackLine}
+    {profiles.length > 0 && readFailure !== 'authentication' ? null : <>{failure && <Missing failure={failure}><ReadShape kind="text" width="70%" /></Missing>}{feedbackLine}</>}
     {readFailure === 'authentication' && <Button component="a" href="/">Sign in again</Button>}
   </>;
   return (
     <Panel component="section" aria-label={preferredProfile ? 'Download for your report' : 'Optional text analysis'}>
       <SectionHeader
-        icon={<ManageSearchOutlined />}
+        failure={failure} icon={<ManageSearchOutlined />}
         title={preferredProfile ? 'Download for your report' : 'Optional text analysis'}
         summary={preferredProfile ? 'Your report uses this download.' : 'Find topics and mentions in your messages.'}
         status={headerStatus}
@@ -260,7 +262,7 @@ export function ModelDownloadControls({ api = nlpDependenciesApi, account, onSta
           {profiles.length === 0 && <Typography variant="body2">No downloads available.</Typography>}
           {profiles.map(profile => {
             const { phase, operation: op } = reportModelProgress(status, profile.profile_sha256);
-            const description = unavailable ? 'Waiting for download details…'
+            const description = readFailure === 'command' ? 'Waiting for download details…'
               : phase === 'acquiring' ? 'Downloading.' : phase === 'paused' ? 'Download paused.'
               : phase === 'interrupted' && !op?.in_flight && !op?.retry_scheduled
                 ? op?.transfer_issue ? 'Approval expired.' : 'Approval needed.'

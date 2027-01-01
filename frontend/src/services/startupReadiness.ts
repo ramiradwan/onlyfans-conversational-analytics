@@ -1,4 +1,4 @@
-import { startupCopy } from './startupCopy';
+import { closedInbox, startupText } from './startupCopy';
 import type { Removals } from '../protocol';
 
 export type Store = 'inbox' | 'findings' | 'analytics' | 'fan';
@@ -198,6 +198,16 @@ export function waitForReady(store: Store, signal?: AbortSignal | null, command 
   });
 }
 
+const answers = new WeakMap<AbortSignal, string>();
+/** How the program answered the last read with this signal: its own code, else the HTTP status. Null without an answer. */
+export const answerTo = (signal: AbortSignal) => answers.get(signal) ?? null;
+
+export function recordAnswer(signal: AbortSignal, status: number, value: unknown) {
+  const detail = value && typeof value === 'object' && 'detail' in value ? value.detail : null;
+  const code = detail && typeof detail === 'object' && 'code' in detail ? detail.code : detail;
+  answers.set(signal, !String(status).startsWith('2') && typeof code === 'string' && /^\w+$/.test(code) ? code : String(status));
+}
+
 export async function storeFailure(response: Response, mode: 'read' | 'savedAnalytics' | 'command', signal?: AbortSignal | null) {
   const reader = response.clone().body?.getReader();
   if (!reader) return;
@@ -223,6 +233,7 @@ export async function storeFailure(response: Response, mode: 'read' | 'savedAnal
     }
     const detail = JSON.parse(text + decoder.decode())?.detail;
     const code = typeof detail === 'string' ? detail : detail?.code;
+    if (signal) recordAnswer(signal, response.status, { detail });
     if (mode === 'savedAnalytics' && detail?.availability === 'building') return 'starting';
     if (mode === 'savedAnalytics' && detail?.availability === 'error') return 'unavailable';
     if (code === 'starting' && (mode !== 'command' || detail === 'starting')) return 'starting';
@@ -240,7 +251,7 @@ export async function storeFailure(response: Response, mode: 'read' | 'savedAnal
 
 export class InboxCommandRefused extends Error {
   constructor(readonly reason: 'starting' | 'unavailable') {
-    super(reason === 'unavailable' ? startupCopy.inbox.unavailable : 'The change was not confirmed.');
+    super(reason === 'unavailable' ? startupText(closedInbox) : 'The change was not confirmed.');
   }
 }
 
@@ -284,17 +295,28 @@ export async function inboxCommand<T>(request: typeof fetch, attempt: (send: typ
   }
 }
 
-export async function readStoreData(store: Store, request: typeof fetch, url: string | URL, init: RequestInit, checkAccess = false) {
+declare const followed: unique symbol;
+/** `ResultRead.run` hands out this signal, so a read that takes one can't go past the shared rule for failures. */
+export type ReadSignal = AbortSignal & { readonly [followed]: true };
+/** For a read that follows a press, or whose own surface tells how it failed. */
+export const ownRead = (signal?: AbortSignal) => signal as ReadSignal | undefined;
+
+export async function readStoreData(store: Store, request: typeof fetch, url: string | URL,
+  init: RequestInit & { signal: ReadSignal | undefined }, checkAccess = false) {
   const owner = session;
+  const { signal } = init;
   if (!owner) return request(url, init);
   for (;;) {
-    if (!checkAccess && current?.[store] !== 'ready') await waitForReady(store, init.signal);
+    if (!checkAccess && current?.[store] !== 'ready') await waitForReady(store, signal);
     checkAccess = false;
-    if (session !== owner || init.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    if (session !== owner || signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    if (signal) answers.delete(signal);
     const response = await scoped(request)(url, init);
-    const failure = response.status === 503 && !init.signal?.aborted && await storeFailure(response, 'read', init.signal);
+    if (signal) answers.set(signal, String(response.status));
+    const reason = !response.ok && !signal?.aborted && await storeFailure(response, 'read', signal);
+    const failure = response.status === 503 && reason;
     if (session !== owner) throw new DOMException('Cancelled', 'AbortError');
-    if (!failure || init.signal?.aborted) return response;
+    if (!failure || signal?.aborted) return response;
     void response.body?.cancel().catch(() => undefined);
     recheck(store, failure);
   }

@@ -1,7 +1,7 @@
 import { Alert, Button, Stack, Typography } from '@mui/material';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
-import { followAnalysis } from '../../services/localAnalysis';
+import { analysisFailure, followAnalysis } from '../../services/localAnalysis';
 import {
   textAnalysisAcquisitionApi, type AcquisitionFlow, type AcquisitionKind,
   type AcquisitionStatus, type TextAnalysisAcquisitionApi,
@@ -10,6 +10,8 @@ import { textAnalysisScopeReady } from '../../store/textAnalysisExecutionStore';
 import { bridgeTransportStore, type BridgeTransportStore } from '../../store/transportStore';
 import { useUserStore } from '../../store/userStore';
 import { Panel, SectionHeader } from '../ui';
+import { Missing } from '../ui/Missing';
+import { ReadShape } from '../ui/ReadShape';
 
 type Props = {
   kind: AcquisitionKind; account: string; scope: string; canAcquire: boolean; acquired: boolean;
@@ -23,7 +25,9 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
   const paid = kind === 'paid';
   const [status, setStatus] = useState<AcquisitionStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<ReturnType<typeof analysisFailure> | 'action' | null>(null);
+  const failed = failure !== null;
+  const readFailure = failure === 'action' ? null : failure;
   const life = useRef<AbortController | null>(null);
   const running = useRef(false);
   const observer = useRef<ReturnType<typeof followAnalysis> | null>(null);
@@ -41,8 +45,8 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
       const request = ++sequence.current;
       try {
         const saved = await api.status(kind, controller.signal);
-        if (!controller.signal.aborted && active() && sequence.current === request) { setStatus(saved); setFailed(false); watcher.settled(); }
-      } catch (reason) { if (!controller.signal.aborted && active() && sequence.current === request) { setFailed(true); watcher.settled(reason); } }
+        if (!controller.signal.aborted && active() && sequence.current === request) { setStatus(saved); setFailure(null); watcher.settled(); }
+      } catch (reason) { if (!controller.signal.aborted && active() && sequence.current === request) { setFailure(analysisFailure('report', watcher.settled(reason))); } }
     };
     const watcher = observer.current = followAnalysis(observe, () => running.current, transport);
     watcher.refresh();
@@ -59,7 +63,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
       setStatus((previous) => previous && { ...previous, current: next });
       if (next.state === 'adopted') onAdopt();
     };
-    running.current = true; sequence.current += 1; setBusy(true); setFailed(false);
+    running.current = true; sequence.current += 1; setBusy(true); setFailure(null);
     try {
       if (action === 'status') {
         const next = await api.status(kind, signal);
@@ -83,7 +87,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
           adopt(await api.submit(kind, current.flow_id, current.review.review_id, signal));
         }
       }
-    } catch { if (valid()) { setFailed(true); observer.current?.later(); } }
+    } catch { if (valid()) { setFailure('action'); observer.current?.later(); } }
     finally {
       running.current = false;
       if (valid()) { setBusy(false); observer.current?.notify(); void observer.current?.drain(); }
@@ -111,8 +115,9 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
   const openLabel = paid ? 'Open test checkout' : 'Sign in';
   const state = flow?.state;
   return <Panel component="section" id={paid ? 'unlock' : undefined} tabIndex={paid ? -1 : undefined} aria-label={paid ? 'Full report purchase' : 'Preview access'}>
-    <SectionHeader title={paid ? 'Full report on recurring mentions' : 'One free preview'} />
+    <SectionHeader failure={readFailure} title={paid ? 'Full report on recurring mentions' : 'One free preview'} />
     <Stack spacing={1.5}>
+      {readFailure && !status && <Missing failure={readFailure}><ReadShape kind="text" width="70%" /></Missing>}
       {available ? <Typography role="status">{paid ? 'Full report unlocked.' : 'One preview is available on this computer.'}</Typography> : <>
         {(!flow || terminal || state === 'prepared') && (paid ? <>
           <Typography>This one-time €9.99 test purchase covers version 1 of the text analysis module, including updates to that version. Use test payment details in Stripe. No real money is charged.</Typography>
@@ -127,7 +132,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
         {(state === 'confirming' || state === 'authorized') && <Typography role="status">Select {checkLabel} to continue.</Typography>}
         {state === 'adopted' && <Typography role="status">{failed ? 'Access was saved on this computer.' : 'Done.'}</Typography>}
         {terminal && <Typography role="status">{paid ? 'The checkout request' : 'The preview request'} {state === 'expired' ? 'expired.' : 'was cancelled.'}</Typography>}
-        {(failed || state === 'unavailable') && <Alert severity="warning">The app couldn’t verify access. On the original request, choose {checkLabel}.</Alert>}
+        {(failure === 'action' || state === 'unavailable') && <Alert severity="warning">The app couldn’t verify access. On the original request, choose {checkLabel}.</Alert>}
         <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
           {!failed && eligible && (!flow || terminal || state === 'prepared' || state === 'awaiting_browser' && !flow.navigation_available) &&
             <Button variant="contained" disabled={busy || !ready} onClick={() => void act('begin')}>{initialLabel}</Button>}
@@ -137,7 +142,7 @@ export function RecurringMentionsAcquisition({ kind, account, scope, canAcquire,
             <Button variant="contained" disabled={busy || !ready} onClick={() => void act('submit')}>{paid ? 'Activate on this computer' : 'Allow one preview'}</Button>}
           {!failed && flow && !terminal && state !== 'adopted' &&
             <Button variant="outlined" disabled={busy || !ready} onClick={() => void act('read')}>{checkLabel}</Button>}
-          {(failed || state === 'adopted') && <Button variant="outlined" disabled={busy || !ready} onClick={() => void act('status')}>{checkLabel}</Button>}
+          {(failure === 'action' || !failed && state === 'adopted') && <Button variant="outlined" disabled={busy || !ready} onClick={() => void act('status')}>{checkLabel}</Button>}
         </Stack>
       </>}
     </Stack>

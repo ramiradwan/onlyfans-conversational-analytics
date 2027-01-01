@@ -421,7 +421,7 @@ it('replaces a pending processing check with unavailable analytics in settings',
     expect(current).toHaveBeenCalledOnce();
     expect(screen.getAllByText('Checking…').length).toBeGreaterThan(0);
     act(() => recheck('analytics', 'unavailable'));
-    expect(screen.getByText(/couldn’t open your analytics/).closest('[aria-live="polite"]')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Analytics couldn’t load/ }).getAttribute('data-phase')).toBe('closed');
     expect(screen.queryAllByText('Checking…')).toHaveLength(0);
     expect(current).toHaveBeenCalledOnce();
   } finally { cleanup(); stop(); vi.unstubAllGlobals(); }
@@ -462,7 +462,7 @@ it('shows unavailable in the open archive dialog instead of a generic save failu
     fireEvent.click(archiveButton());
     const dialog = within(screen.getByRole('dialog'));
     fireEvent.click(dialog.getByRole('button', { name: 'Turn on archive' }));
-    expect(await dialog.findByText(/couldn’t open your inbox/)).toBeTruthy();
+    expect(await dialog.findByText(/Your inbox couldn’t load/)).toBeTruthy();
     expect(dialog.queryByText(/couldn’t be saved/)).toBeNull();
   } finally { stop(); vi.unstubAllGlobals(); }
 });
@@ -486,7 +486,7 @@ it('recovers the initial vault read and follows policy and maintenance without r
     render(<ThemeProvider theme={theme}><CreatorVaultControls api={api} /></ThemeProvider>);
     await act(async () => {});
     expect(screen.queryByText(/Reload the page|unavailable|couldn’t check stored messages/i)).toBeNull();
-    expect(screen.getByText('Waiting for storage details…')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Your inbox couldn’t load/ }).getAttribute('data-phase')).toBe('closed');
     await act(async () => { storage('a', 'one'); });
     expect(archiveButton().textContent).toBe('Set up archive');
     expect(api.get).toHaveBeenCalledTimes(2);

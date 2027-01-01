@@ -96,7 +96,8 @@ describe('the summary while its results are renewed', () => {
     for (const name of PANELS) expect(screen.getByRole('region', { name }).textContent).not.toContain('—');
     expect(screen.queryAllByRole('button', { name: /tone, / })).toEqual([]);
     expect(document.querySelector('[data-visual="tone-baseline"]')!.getAttribute('x2'))
-      .toBe(document.querySelector('[data-visual="tone-baseline"]')!.getAttribute('x1'));
+      .not.toBe(document.querySelector('[data-visual="tone-baseline"]')!.getAttribute('x1'));
+    expect(document.querySelector('[data-placeholder="chart"]')).toBeTruthy();
   });
 
   it('says what is coming after 2 seconds, without moving anything, and once', async () => {
@@ -192,7 +193,7 @@ describe('analytics presentation states', () => {
       const card = screen.getByRole('region', { name });
       expect(card.getAttribute('aria-busy')).toBe('true');
       expect(within(card).queryByText('—')).toBeNull();
-      const blocks = card.querySelectorAll('[data-visual="coming-value"]');
+      const blocks = card.querySelectorAll('[data-placeholder]');
       expect(blocks.length).toBeGreaterThan(0);
       for (const block of blocks) expect(block.closest('[aria-hidden="true"]')).toBeTruthy();
     }
@@ -205,7 +206,6 @@ describe('analytics presentation states', () => {
       status: 'unavailable',
       data: null,
       isRefreshing: false,
-      message: 'Analytics aren’t available for this account yet.',
     });
     // The service answers so until the first message, which is no failure.
     expect(screen.queryByRole('alert')).toBeNull();
@@ -233,11 +233,12 @@ describe('analytics presentation states', () => {
       status: 'error',
       data: storyAnalyticsModel,
       isRefreshing: false,
-      message: 'The app keeps trying.',
-      recovery: 'repeats',
+      message: null,
+      failure: { recovery: 'repeats', since: Date.now(), next: null, answer: '500' },
       previousStatus: 'model',
     });
-    expect(pageStatus()).toEqual({ label: 'Couldn’t refresh analytics', sentence: 'The app keeps trying. Your last results are shown below.', icon: 'dot' });
+  expect(pageStatus().label).toBe('');
+  expect(screen.getByRole('button', { name: /Analytics couldn’t update/ })).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getAllByText(formatCount(12)).length).toBeGreaterThan(0);
   });
@@ -258,6 +259,16 @@ describe('analytics dates, units and accessible trend detail', () => {
     expect(summary).toBe(expectedCalendarRange(storyDateRange.startDate, storyDateRange.endDate));
 
     fireEvent.click(screen.getByRole('button', { name: 'Change dates' }));
+    const end = screen.getByLabelText('End date');
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-02-02' } });
+    fireEvent.change(end, { target: { value: '2026-02-01' } });
+    const error = screen.getByText('Choose a valid date range.');
+    expect(document.getElementById(end.getAttribute('aria-describedby')!)).toBe(error);
+    expect(getComputedStyle(error).visibility).toBe('visible');
+    fireEvent.change(end, { target: { value: '2026-02-03' } });
+    expect(end.hasAttribute('aria-describedby')).toBe(false);
+    expect(error.isConnected).toBe(true);
+    expect(getComputedStyle(error).visibility).toBe('hidden');
     for (const label of ['Start date', 'End date']) {
       const fields = screen.getAllByLabelText(label);
       expect(fields.length).toBeGreaterThan(0);
