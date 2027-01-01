@@ -1486,11 +1486,6 @@ class SQLiteAuthenticationStore:
                 raise AuthenticationStateError("Verified grant replacement authority is revoked")
             deadline: datetime | None = None
             if expected is not None:
-                immutable = (
-                    "grant_type", "issuer", "subject", "organization_id", "installation_id",
-                    "installation_key_id", "installation_key_jkt", "creator_account_id",
-                    "membership_id", "approval_id", "approval_revision", "entitlement_id", "product_id",
-                )
                 now = self._now()
                 deadline = self._refresh_deadline(connection, expected, now)
                 if (
@@ -1498,7 +1493,7 @@ class SQLiteAuthenticationStore:
                     or expected.grant_identifier == grant.grant_identifier
                     or deadline is None
                     or not grant.valid_from <= now < grant.expires_at
-                    or any(getattr(expected, field) != getattr(grant, field) for field in immutable)
+                    or any(getattr(expected, field) != getattr(grant, field) for field in _KEPT_BY_A_RENEWAL)
                 ):
                     raise AuthenticationStateError("Verified grant replacement context is stale")
             self._insert_verified_grant(connection, grant)
@@ -1518,6 +1513,7 @@ class SQLiteAuthenticationStore:
                 ),
                 reason="replaced",
             )
+            _remove_replaced_grants(connection, previous_reference_id, _time_text(self._now()))
             self._increment_authorization_epoch(connection)
             if expected is not None:
                 now = self._now()
@@ -1892,6 +1888,8 @@ class SQLiteAuthenticationStore:
                 grant.compact_jws,
             ),
         )
+        if _is_older_than_ended_grant(connection, grant.reference_id):
+            raise AuthenticationStateError("Verified grant is older than an ended one")
         SQLiteAuthenticationStore._ensure_scope(
             connection,
             RevocationKey(RevocationScopeType.VERIFIED_GRANT, grant.reference_id),
@@ -2033,6 +2031,7 @@ class SQLiteAuthenticationStore:
                 ),
             )
             self._insert_bindings(connection, "challenge", challenge_id, snapshots)
+            _remove_expired_challenges(connection, _time_text(now))
             self._increment_authorization_epoch(connection)
         return IssuedChallenge(challenge_id, value, expires_at)
 
@@ -2124,6 +2123,7 @@ class SQLiteAuthenticationStore:
                 ),
             )
             self._insert_bindings(connection, "challenge", challenge_id, snapshots)
+            _remove_expired_challenges(connection, _time_text(now))
             self._increment_authorization_epoch(connection)
         return IssuedChallenge(challenge_id, value, expires_at)
 
@@ -2386,6 +2386,7 @@ class SQLiteAuthenticationStore:
             connection, "bridge_session_grants", "session_id", session_id, grants
         )
         self._insert_bindings(connection, "bridge_session", session_id, snapshots)
+        _remove_ended_sessions(connection, session_id, _time_text(now))
         self._increment_authorization_epoch(connection)
         policy = self._runtime_policy(
             connection,
@@ -2548,6 +2549,7 @@ class SQLiteAuthenticationStore:
                 connection, "runtime_ticket_grants", "ticket_id", ticket_id, grants
             )
             self._insert_bindings(connection, "ticket", ticket_id, snapshots)
+            _remove_expired_tickets(connection, _time_text(now))
             self._increment_authorization_epoch(connection)
         return IssuedTicket(ticket_id, value, issue.expires_at)
 
@@ -5159,3 +5161,104 @@ def _record_value(record: AgentPairing | sqlite3.Row, name: str) -> str:
     if isinstance(record, AgentPairing):
         return str(getattr(record, name))
     return str(record[name])
+
+
+# A write also removes what nothing needs any more, at most this many records of a kind, so an earlier store is
+# cleared step by step. A record that is gone is refused.
+_REMOVED_PER_WRITE = 32
+
+# What the signed text says of a grant. Only a membership names its person there, so the same installation grant,
+# account approval or licence can be recorded for somebody else. Its `issuer` and `subject` come from the caller.
+_SIGNED_FIELDS = (
+    "grant_type", "organization_id", "installation_id", "installation_key_id", "installation_key_jkt",
+    "creator_account_id", "membership_id", "approval_id", "approval_revision", "entitlement_id", "product_id",
+)
+_KEPT_BY_A_RENEWAL = ("issuer", "subject", *_SIGNED_FIELDS)
+_OLDER_IN_LINE = "g.valid_from<p.valid_from AND " + " AND ".join(f"g.{field} IS p.{field}" for field in _SIGNED_FIELDS)
+
+
+def _remove_expired_challenges(connection: sqlite3.Connection, now: str) -> None:
+    for challenge in _expired_names(connection, "auth_challenges", "challenge_id", now):
+        _remove_record(connection, "challenge", ("auth_challenges",), "challenge_id", challenge)
+
+
+def _remove_expired_tickets(connection: sqlite3.Connection, now: str) -> None:
+    for ticket in _expired_names(connection, "runtime_tickets", "ticket_id", now):
+        _remove_record(connection, "ticket", ("runtime_ticket_grants", "runtime_tickets"), "ticket_id", ticket)
+
+
+def _remove_ended_sessions(connection: sqlite3.Connection, newest: str, now: str) -> None:
+    """Remove the ended sessions that prove the same owner of the saved data as the newest one.
+
+    A session stays while a ticket is bound to it or an unfinished pairing depends on it.
+    """
+    if _many_tickets_left(connection, now):
+        return
+    owner = """SELECT grant_type,organization_id,installation_key_jkt,allowed_creator_account_ids FROM bridge_session_grants
+        JOIN verified_grant_references ON reference_id=grant_reference_id WHERE session_id="""
+    for session, in connection.execute(f"""
+        SELECT s.session_id FROM bridge_sessions s JOIN bridge_sessions n ON n.session_id=:newest
+        WHERE (s.revoked_at IS NOT NULL OR s.expires_at<=:now)
+          AND (s.credential_id,s.creator_account_id,s.role)=(n.credential_id,n.creator_account_id,n.role)
+          AND NOT EXISTS ({owner}s.session_id EXCEPT {owner}n.session_id)
+          AND NOT EXISTS ({owner}n.session_id EXCEPT {owner}s.session_id)
+          AND NOT EXISTS (SELECT 1 FROM auth_revocation_bindings b
+            WHERE b.scope_type='bridge_session' AND b.scope_id=s.session_id AND b.object_id<>s.session_id)
+          AND NOT EXISTS (SELECT 1 FROM companion_pairing_windows
+            WHERE s.session_id IN (opening_session_id,confirmation_session_id)
+              AND state IN ('open','offered','awaiting_confirmation','confirmed'))
+        LIMIT :step""", dict(newest=newest, now=now, step=_REMOVED_PER_WRITE)).fetchall():
+        _remove_record(connection, "bridge_session", ("bridge_session_grants", "bridge_sessions"), "session_id", session)
+        connection.execute("DELETE FROM auth_revocation_state WHERE scope_type='bridge_session' AND scope_id=?", (session,))
+
+
+def _remove_replaced_grants(connection: sqlite3.Connection, replaced: str, now: str) -> None:
+    """Remove the replaced grants that were signed before the one replaced last.
+
+    That one stays, because `_is_older_than_ended_grant` needs it to refuse the removed ones.
+    """
+    if _many_tickets_left(connection, now):
+        return
+    for grant, in connection.execute(f"""
+        SELECT g.reference_id FROM verified_grant_references p JOIN verified_grant_references g ON {_OLDER_IN_LINE}
+        JOIN auth_revocation_state r ON r.scope_type='verified_grant' AND r.scope_id=g.reference_id AND r.reason='replaced'
+        WHERE p.reference_id=:replaced
+          -- Keep the decision that hides an older proof of ownership on the same installation key.
+          AND NOT EXISTS (SELECT 1 FROM verified_grant_references u WHERE u.revoked_at IS NULL
+            AND u.grant_type=g.grant_type AND u.installation_id=g.installation_id AND u.valid_from<=g.valid_from
+            AND u.installation_key_id=g.installation_key_id AND u.installation_key_jkt=g.installation_key_jkt)
+          AND NOT EXISTS (SELECT 1 FROM auth_revocation_bindings WHERE scope_type='verified_grant' AND scope_id=g.reference_id)
+          AND NOT EXISTS (SELECT 1 FROM agent_pairing_grants WHERE grant_reference_id=g.reference_id)
+          AND NOT EXISTS (SELECT 1 FROM authorized_account_binding_grants WHERE grant_reference_id=g.reference_id)
+          AND NOT EXISTS (SELECT 1 FROM companion_pairing_windows
+            WHERE g.reference_id IN (installation_grant_reference_id,creator_account_binding_reference_id))
+          -- A pending request can still receive the same approval for this account.
+          AND NOT EXISTS (SELECT 1 FROM provisioning_candidates c WHERE c.state='pending' AND g.grant_type='creator_account_binding'
+            AND c.installation_id=g.installation_id AND c.organization_id=g.organization_id AND c.creator_account_id=g.creator_account_id)
+        LIMIT :step""", dict(replaced=replaced, step=_REMOVED_PER_WRITE)).fetchall():
+        connection.execute("DELETE FROM verified_grant_references WHERE reference_id=?", (grant,))
+        connection.execute("DELETE FROM auth_revocation_state WHERE scope_type='verified_grant' AND scope_id=?", (grant,))
+
+
+def _is_older_than_ended_grant(connection: sqlite3.Connection, reference_id: str) -> bool:
+    """Whether a grant of the same line that was signed later has already ended, for any reason."""
+    return connection.execute(f"""
+        SELECT 1 FROM verified_grant_references g JOIN verified_grant_references p ON {_OLDER_IN_LINE}
+        WHERE g.reference_id=? AND p.revoked_at IS NOT NULL LIMIT 1""", (reference_id,)).fetchone() is not None
+
+
+def _many_tickets_left(connection: sqlite3.Connection, now: str) -> bool:
+    _remove_expired_tickets(connection, now)
+    # Foreign keys to a session and a grant have no index, so each deleted one has every ticket read.
+    return connection.execute("SELECT 1 FROM runtime_tickets LIMIT 1 OFFSET ?", (_REMOVED_PER_WRITE,)).fetchone() is not None
+
+
+def _expired_names(connection: sqlite3.Connection, table: str, key: str, now: str) -> list[str]:
+    rows = connection.execute(f"SELECT {key} FROM {table} WHERE expires_at<=? LIMIT ?", (now, _REMOVED_PER_WRITE))
+    return [name for name, in rows.fetchall()]
+
+
+def _remove_record(connection: sqlite3.Connection, kind: str, tables: tuple[str, ...], key: str, name: str) -> None:
+    connection.execute("DELETE FROM auth_revocation_bindings WHERE object_type=? AND object_id=?", (kind, name))
+    for table in tables:
+        connection.execute(f"DELETE FROM {table} WHERE {key}=?", (name,))
