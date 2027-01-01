@@ -4,6 +4,7 @@
 - Proposed amendment, 29 December 2026. Allow individual deletion of local working copies.
 - Proposed amendment, 23 November 2026. Qualify local access to saved Creator Vault data under OFF-04.
 - Proposed amendment, 26 December 2026. Define when a session check reads `auth.sqlite3`.
+- Proposed amendment, 1 January 2027. Define when access records are removed.
 
 ## Context and problem statement
 
@@ -133,6 +134,12 @@ Each runtime ticket is an opaque value with at least 256 random bits. Brain stor
 - applicable revocation versions and verified-grant boundaries.
 
 Ticket consumption is one transaction that changes one unused, unexpired record to used after all bindings pass. Used records remain as tombstones through their validity window. Network failure does not make a consumed ticket reusable.
+
+A new challenge removes expired challenges. New tickets, new sessions and grant replacements remove expired tickets. Each write removes up to 32 records of each kind. If more than 32 tickets remain, session and grant removal waits for a later write.
+
+A new session can remove ended sessions that prove the same ownership of saved data. A session stays while a ticket or unfinished pairing refers to it. Replacing a grant can remove earlier replacements in the same renewal line once a later-signed grant has also been replaced. Referenced grants stay. A pending account request keeps approvals for the same organization, installation and account. A replaced grant also stays if it hides an older unrevoked grant of the same kind on the same installation and key from the ownership check.
+
+Brain refuses a challenge, ticket or session without a record. A removed grant's signature can still verify. Brain therefore refuses a grant if a later-signed grant of its renewal line has been replaced or revoked. The check applies across users because only a membership names its user in the signed text.
 
 Bridge presents its ticket in `bridge.hello.payload.auth_ticket`. Agent presents its ticket in `agent.hello.payload.auth_ticket` or `AgentConfigGetRequest.auth_ticket`. Invalid tickets produce a fatal `protocol.error` with code `unauthorized` and close code 1008 when safe.
 
