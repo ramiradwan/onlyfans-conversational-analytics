@@ -25,6 +25,10 @@ rotation retains work while an installation change fences the previous runtime.
 
 Catalogue classifications are `normative behavior`, `implementation detail`, `existing regression evidence`, and `measurement/calibration input`. Each entry states its input, precondition, result, mutations, retry behavior, restart behavior, and protected invariant.
 
+The delivery reader replaces unpaired UTF-16 surrogates with U+FFFD throughout the incoming record. Only chat `updated_at` and message `sent_at` accept a complete UTC timestamp in year 0 and use the start of year 1. Protocol and identity checks still apply.
+
+When a refusal blocks subsequent deliveries on the current Agent connection, Brain sets the account's `incomplete` flag. The next completed check clears it. This starts no extra check. Retryable gaps, stale leases, a requested coverage repair and a forced reconnect for a lost upload leave the flag alone.
+
 ### 2.1 Stream admission and session fencing
 
 #### Entry S01: Valid Agent handshake and session establishment
@@ -179,10 +183,10 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` presenting an `event_id` already stored in `raw_ingest_events`, but with differing `source_seq` or differing `change` payload.
 - **Precondition:** `event_id` exists in `raw_ingest_events`.
 - **Expected disposition:** `rejected` with code `invariant_failed`.
-- **Expected state mutation:** None in canonical tables; error logged or conflict recorded.
+- **Expected state mutation:** The current connection marks the check incomplete.
 - **Expected non-mutation:** Checkpoint and canonical entities untouched.
 - **Retryability:** `False`.
-- **Persistent/restart expectation:** Database state unaltered.
+- **Persistent/restart expectation:** The original event remains authoritative.
 - **Protected invariant:** Event identifier immutability.
 
 #### Entry A03: Sequence number reuse with differing event ID
@@ -190,10 +194,10 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Stimulus:** `ingest.delta` with `source_seq <= checkpoint` where `source_seq` was committed for a different `event_id`.
 - **Precondition:** `source_seq` exists in `raw_ingest_events` under a different `event_id`.
 - **Expected disposition:** `rejected` with code `invariant_failed`.
-- **Expected state mutation:** None.
+- **Expected state mutation:** The current connection marks the check incomplete.
 - **Expected non-mutation:** Checkpoint unchanged.
 - **Retryability:** `False`.
-- **Persistent/restart expectation:** No mutation.
+- **Persistent/restart expectation:** The original event retains its sequence number.
 - **Protected invariant:** Source sequence uniqueness per stream.
 
 #### Entry A04: Old sequence replay behind checkpoint
@@ -229,16 +233,16 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Persistent/restart expectation:** No delta admitted without snapshot baseline.
 - **Protected invariant:** Baseline snapshot prerequisite for delta streaming.
 
-#### Entry A07: A saved message arrives with different wording
+#### Entry A07: A saved message arrives with different content
 - **Classification:** `existing regression evidence`
-- **Stimulus:** `ingest.delta` with `message.upsert` for a stored message ID and different text.
-- **Precondition:** The live message belongs to the same account and has the same chat, sender, sent time and direction.
-- **Expected disposition:** `accepted`. A conflicting chat, sender, sent time or direction still raises an invariant violation and leaves the checkpoint unchanged.
+- **Stimulus:** `ingest.delta` with `message.upsert` for a stored message ID and a different text, sender, sent time or direction.
+- **Precondition:** The live message belongs to the same account and chat.
+- **Expected disposition:** `accepted`. A conflicting chat still raises an invariant violation and leaves the checkpoint unchanged.
 - **Expected state mutation:** Advance the checkpoint and record `stored_version_kept` once for the message in `entity_conflicts`. Replace the raw event body with a marker.
-- **Expected non-mutation:** Keep the saved text, event kind and observations unchanged.
+- **Expected non-mutation:** Keep the saved text, sender, sent time, direction, event kind and observations unchanged.
 - **Retryability:** `False`.
-- **Persistent/restart expectation:** The saved wording and its mark survive restart. Repeating the delivery cannot duplicate the mark.
-- **Protected invariant:** Keep the first saved wording without blocking later messages.
+- **Persistent/restart expectation:** The saved version and its mark survive restart. Repeating the delivery cannot duplicate the mark.
+- **Protected invariant:** Keep the first saved version without blocking later messages.
 
 #### Entry A08: Chat platform identity conflict
 - **Classification:** `normative behavior`
@@ -323,7 +327,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Classification:** `normative behavior`
 - **Stimulus:** A creator removes an account's messages, a conversation, a participant or an individual message.
 - **Precondition:** The caller holds deletion authority for the account.
-- **Expected disposition:** Removal is durable. Ordinary delivery of covered content is acknowledged without storing it. A later message is stored even if its parent must be recreated.
+- **Expected disposition:** Removal is durable. Ordinary delivery of covered content is acknowledged without storing it. At participant deletion, map the participant's ID as a chat ID even if the chat is missing, unless a profile or inbound message establishes another owner. This mapping covers records that name only the chat. Earlier deletions keep their existing mappings. A later message can recreate a nameless chat.
 - **Expected state mutation:** Record the latest of the request time, prior cutoff, ordinary send times and import start times in scope. For a single message retain the identifier permanently. Remove the affected rows and queue erasure. A later message can create a nameless chat. Only profile evidence records its owner.
 - **Expected non-mutation:** Earlier content stays absent. A missing timestamp cannot establish later delivery, so the Agent sends a chat without a known activity time as a placeholder with a null `updated_at`. A returned chat cannot claim a history boundary that deletion or expiry removed.
 - **Retryability:** Replayed and staged messages use the same cutoff. Commit requires every received message to be staged or accounted for as deliberately omitted. An unexpected ignored insert fails the transaction.
@@ -523,7 +527,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 - **Precondition:** Upload in `staging` state; all expected chunks and record counts match staged totals; `starting_checkpoint == current_checkpoint`.
 - **Expected disposition:** `accepted` with `snapshot_committed = True`.
 - **Expected state mutation:** In single transaction: staged chats merged to `account_chats`; staged messages merged to `account_messages`; coverage applied; `committed_snapshots` recorded; `ingest_checkpoints.checkpoint` advanced to `through_seq`; `snapshot_uploads.state` set to `'committed'`; staging records purged from `snapshot_chat_records`, `snapshot_message_records`, `snapshot_coverage_records`; canonical revision incremented; `projection_work` queued.
-- **Expected non-mutation:** Tombstones remain in force. A message identity conflict rolls back the snapshot. Different wording alone follows A07 and leaves the saved message unchanged.
+- **Expected non-mutation:** Tombstones remain in force. Agent baseline snapshots contain no message bodies. When the repository merges a snapshot with bodies, a different chat, sender, sent time or direction for a saved message rolls back the snapshot. Different wording alone leaves the saved message unchanged and records the mark from A07.
 - **Retryability:** `False`.
 - **Persistent/restart expectation:** Full committed state survives restart; staging tables empty.
 - **Protected invariant:** Atomic snapshot commit; checkpoint advancement; staging cleanup.
@@ -542,7 +546,7 @@ Catalogue classifications are `normative behavior`, `implementation detail`, `ex
 #### Entry N16: Incomplete snapshot commit attempt
 - **Classification:** `normative behavior`
 - **Stimulus:** Snapshot commit arriving when staged chunks or record counts do not match begin declarations.
-- **Precondition:** `next_chunk_index != chunk_count` or received record counts != expected record counts. A message with different wording counts as received before the merge applies A07.
+- **Precondition:** `next_chunk_index != chunk_count` or received record counts != expected record counts. A message with different wording counts as received before the merge.
 - **Expected disposition:** `rejected` with code `snapshot_incomplete`.
 - **Expected state mutation:** None.
 - **Expected non-mutation:** Checkpoint does NOT advance; staging records remain staged.

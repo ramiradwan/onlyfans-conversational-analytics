@@ -1488,6 +1488,10 @@ class InMemoryTransportManager:
             },
         }
 
+    @_guard_agent_write
+    def record_refused(self, lease: AgentLease) -> None:
+        self.catchup.record_refused(lease.creator_account_id, now=utc_now())
+
     def capture_state_report(self, request):
         lease = self._catchup_rpc_lease(request)
         with agent_authorization(lease.websocket):

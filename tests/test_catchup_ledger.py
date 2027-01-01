@@ -340,6 +340,19 @@ def test_unusable_list_with_no_gap_stays_behind_until_a_completed_check(rig):
     assert r.l.begin(ACCOUNT_ID, request(), now=START)["result"] == "not_needed"
 
 
+def test_a_refused_record_ends_up_to_date_at_once_without_another_reading(rig):
+    r = rig
+    current(r)
+    before = row(r)
+    r.l.record_refused(ACCOUNT_ID, now=r.clock.now)
+    value = state(r)
+    assert (value["status"], value["reason"]) == ("behind", "check_incomplete")
+    assert {name: value for name, value in row(r).items() if before[name] != value} == {"incomplete": 1}
+    assert r.l.begin(ACCOUNT_ID, request(), now=r.clock.now)["result"] == "not_needed"
+    advance(r, 3600)
+    current(r)
+
+
 @pytest.mark.parametrize("hours,opted_in,kind", [(23, True, "canary"), (24, True, "catch_up"), (24, False, "canary")])
 def test_due_hourly_check_becomes_a_daily_catchup_for_capable_agents(rig, hours, opted_in, kind):
     r = rig

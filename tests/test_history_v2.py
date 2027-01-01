@@ -149,7 +149,7 @@ def commit_base_snapshot(repository, *, stream_id: UUID = STREAM_ID, chats: list
     return key, snapshot_id
 
 
-def authorize_history(history) -> None:
+def authorize_history(history, **changes) -> None:
     authorized = history.update_history_settings(
         ACCOUNT_ID,
         expected_revision=0,
@@ -163,7 +163,7 @@ def authorize_history(history) -> None:
             "pages_per_wake": 2,
             "request_interval_ms": 500,
             "retry_limit": 3,
-        },
+        } | changes,
     )
     history.bind_history_config(
         ACCOUNT_ID,
@@ -862,34 +862,26 @@ def test_missing_inventory_members_are_owed_before_close_and_survive_snapshot_re
         assert tuple(c.execute("SELECT state,as_of,closed_at FROM coverage_generations").fetchone()) == ("partial", at, at)
 
 
-@pytest.mark.parametrize(
-    ("field", "replacement"),
-    [
-        ("chat_id", "chat-2"),
-        ("sender_platform_user_id", "fan-other"),
-        ("sent_at", "2026-07-19T10:00:01Z"),
-        ("direction", "outbound"),
-    ],
-)
-def test_changed_text_cannot_mask_an_identity_change(field: str, replacement: str) -> None:
+@pytest.mark.parametrize("changes", [
+    {"sender_platform_user_id": "fan-other"}, {"sent_at": "2026-07-19T10:00:01Z"}, {"direction": "outbound"},
+])
+def test_other_details_keep_the_first_message_with_one_mark(changes: dict) -> None:
     repositories = create_canonical_repositories("memory")
-    key, _ = commit_base_snapshot(
-        repositories.history,
-        chats=[chat("chat-1"), chat("chat-2")],
-        messages=[raw_message("message-1", "chat-1")],
-    )
-    conflicting = raw_message("message-1", "chat-1")
-    conflicting["text"] = "changed"
-    conflicting[field] = replacement
-    with pytest.raises(InvariantViolation, match="immutable message identifier"):
-        repositories.history.commit_delta(
-            key,
-            delta(
-                1,
-                {"type": "message.upsert", "message": conflicting},
-            ),
-        )
-    assert repositories.history.checkpoint(key) == 0
+    history = repositories.history
+    key, _ = commit_base_snapshot(history)
+
+    def stored():
+        with repositories.database.read() as db:
+            return [tuple(row) for row in db.execute("SELECT * FROM account_messages")]
+
+    before = stored()
+    for seq, text in enumerate(("message-1", "alternate"), 1):
+        again = raw_message("message-1") | {"text": text} | changes
+        assert history.commit_delta(key, delta(seq, {"type": "message.upsert", "message": again})).status == "accepted"
+    assert stored() == before
+    with repositories.database.read() as db:
+        marks = db.execute("SELECT entity_id,reason FROM entity_conflicts").fetchall()
+    assert [tuple(mark) for mark in marks] == [("message-1", "stored_version_kept")]
 
 
 @pytest.mark.parametrize("snapshot", [False, True])
@@ -1021,9 +1013,8 @@ def test_tombstones_retire_marks_and_later_replays_cannot_restore_them(kind, sna
 
 def test_delta_entity_conflict_is_durable_and_idempotent() -> None:
     repositories = create_canonical_repositories("memory")
-    key, _ = commit_base_snapshot(repositories.history)
-    conflicting = raw_message("message-1")
-    conflicting["direction"] = "outbound"
+    key, _ = commit_base_snapshot(repositories.history, chats=[chat(), chat("chat-2")])
+    conflicting = raw_message("message-1", "chat-2")
     for _ in range(2):
         with pytest.raises(InvariantViolation, match="immutable message identifier"):
             repositories.history.commit_delta(

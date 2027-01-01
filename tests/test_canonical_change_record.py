@@ -1075,7 +1075,7 @@ def test_removal_gap_scope(database, case):
     ("unread_reason", {("conversation", "first")}),
     ("delete_message", {("conversation", "first"), ("account", "")}),
     ("retention", {("conversation", "second"), ("account", "")}),
-    ("participant", {("conversation", "first"), ("conversation", "second"), ("account", "")}),
+    ("participant", {("conversation", "first"), ("conversation", "second"), ("conversation", "fan"), ("account", "")}),
     ("coverage_head", {("account", "")}),
 ])
 def test_ordinary_write_exact_scopes(database, operation, expected):

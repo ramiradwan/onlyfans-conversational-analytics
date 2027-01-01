@@ -175,12 +175,18 @@ async def _invalid_ingest(
     code: str = "invalid_payload",
     detail: str = "Ingest message failed protocol v2 validation",
     retryable: bool = False,
+    recovering: bool = False,
 ) -> bool:
     message_id = _safe_uuid(document.get("message_id"))
     if message_id is None:
         return False
     payload = document.get("payload")
     event_id = _safe_uuid(payload.get("event_id")) if isinstance(payload, dict) else None
+    # A retry, rebind or requested snapshot can resume delivery without a new check.
+    if not retryable and code != "stale_fence" and not recovering:
+        with suppress(AuthorizationError):
+            await transport_manager.canonical_database.writer.run(transport_manager.record_refused, lease)
+            await transport_manager.broadcast_catchup(lease.creator_account_id)
     await transport_manager.send_agent(
         websocket,
         "ingest.rejected",
@@ -319,11 +325,13 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
             # Other frames can already be in flight. They depend on the refused
             # sequence. A gap response would start another repair for each one.
             return await _invalid_ingest(websocket, lease, message.model_dump(mode="json"),
-                                         code="invariant_failed", detail="Coverage repair is pending")
+                                         code="invariant_failed", detail="Coverage repair is pending", recovering=True)
         ingest = transport_manager.ingest_delta if live else transport_manager.ingest_snapshot
         try:
             outcome = await transport_manager.canonical_database.writer.run(ingest, lease, message.payload)
         except (InvariantViolation, sqlite3.IntegrityError, ValueError) as error:
+            repair = (live and refused is None and isinstance(error, InvariantViolation)
+                      and message.payload.change.type == "coverage.observed")
             await _invalid_ingest(
                 websocket,
                 lease,
@@ -333,9 +341,9 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
                 },
                 code="stale_fence" if isinstance(error, AuthorizationError) else "invariant_failed",
                 detail=str(error) or "Canonical ingestion invariant failed",
+                recovering=repair,
             )
-            if (live and refused is None and isinstance(error, InvariantViolation)
-                    and message.payload.change.type == "coverage.observed"):
+            if repair:
                 lease.refused_coverage_seq = message.payload.source_seq
                 transport_manager.schedule_projection(lease.creator_account_id)
                 _schedule_report_maintenance(lease.creator_account_id, lease.principal_id)
@@ -346,6 +354,7 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
             return True
 
         if outcome.status in {"gap", "rejected"}:
+            rebind = outcome.upload_missing and outcome.snapshot_id == lease.pending_snapshot_id
             await _invalid_ingest(
                 websocket,
                 lease,
@@ -356,11 +365,12 @@ async def _take_agent_message(websocket: WebSocket, lease: AgentLease, message: 
                 code=outcome.code or "invariant_failed",
                 detail=outcome.detail or "Ingestion commit failed",
                 retryable=outcome.retryable,
+                recovering=rebind,
             )
             # Deletion can discard an upload we already acknowledged or offered
             # to resume. Only a new handshake can tell the agent whether to
             # restart the snapshot or replay deltas from a surviving checkpoint.
-            if outcome.upload_missing and outcome.snapshot_id == lease.pending_snapshot_id:
+            if rebind:
                 await websocket.close(code=1013, reason="Rebind")
                 return False
             return True

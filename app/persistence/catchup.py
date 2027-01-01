@@ -192,6 +192,14 @@ class CatchupLedger:
                 r.update(session_present=0, disconnected_at=now.isoformat())
             self._save(c, r)
 
+    def record_refused(self, account, *, now):
+        """Later messages wait behind a refused record. The last check doesn't cover them."""
+        with self.database.transaction() as c:
+            r = self._load(c, account)
+            self._tick(c, r, now)
+            r["incomplete"] = 1
+            self._save(c, r)
+
     def epoch_changed(self, account, *, now, connection=None):
         def apply(c):
             r = self._load(c, account)
