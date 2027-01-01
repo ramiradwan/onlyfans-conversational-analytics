@@ -54,15 +54,6 @@ ENDED_BY_RULE = {
 # Tables without an end yet, each with the activities that make it grow and with what is missing. An entry goes
 # when its table stops growing, and a new one needs a decision that the growth may stay for now.
 NO_END_YET = {
-    "nothing removes a sign-in or a connection of the extension after its expiry": {
-        "a_sign_in": """auth.auth_challenges auth.auth_revocation_bindings auth.auth_revocation_state auth.bridge_session_grants
-                        auth.bridge_sessions auth.runtime_ticket_grants auth.runtime_tickets""",
-        "a_connection_of_the_extension": """auth.auth_challenges auth.auth_revocation_bindings auth.runtime_ticket_grants
-                                            auth.runtime_tickets""",
-    },
-    "nothing removes a grant that a newer one replaced": {
-        "a_refreshed_grant": "auth.auth_revocation_state auth.verified_grant_references",
-    },
     "the identity of a finished analysis refuses its repetition, and stays when its message goes": {
         "text_analysis": "canonical.knowledge_retired_intents canonical.text_analysis_intents",
     },
