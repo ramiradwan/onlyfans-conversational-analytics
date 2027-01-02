@@ -3,9 +3,10 @@ name: MSIX runner feasibility
 # Test the runner on this branch before considering a release check.
 # PASS means a synthetic desktop package registered a local HTTPS feed,
 # opened a window through Explorer and reproduced a redirected lock that
-# its unpackaged copy could not see. GitHub's x64 Windows Server runner
-# uses an administrator account with UAC off. This cannot qualify a normal
-# Windows 11 user, Smart App Control, a production signature or an update.
+# its unpackaged copy could not see. This is a Windows Server administrator
+# session. Check EnableLUA and the administrator prompt policy in the log.
+# No elevation prompt does not establish that UAC is off. This cannot qualify
+# a Windows 11 standard user, Smart App Control, production signing or an update.
 on:
   push:
     branches: [probe/msix-runner-activation]

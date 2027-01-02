@@ -51,9 +51,10 @@ $url = 'https://qualification.example.test/probe.appinstaller'
 if ($PackOnly) { return }
 
 $session = (Get-Process -Id $PID).SessionId
-$uac = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+$policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
-Write-Host "OS=$((Get-CimInstance Win32_OperatingSystem).Caption) build=$([Environment]::OSVersion.Version) session=$session admin=$admin EnableLUA=$uac"
+Write-Host "OS=$((Get-CimInstance Win32_OperatingSystem).Caption) build=$([Environment]::OSVersion.Version) session=$session admin=$admin"
+Write-Host "EnableLUA=$($policy.EnableLUA) ConsentPromptBehaviorAdmin=$($policy.ConsentPromptBehaviorAdmin)"
 $lockDir = "$env:LOCALAPPDATA\ConversationAnalytics.Servicing"
 $control = "$env:LOCALAPPDATA\OnlyFans Conversational Analytics\runner.control"
 if ((Test-Path $lockDir) -or (Test-Path $control) -or (Get-AppxPackage -Name $id.name)) { throw 'Expected a clean runner' }
