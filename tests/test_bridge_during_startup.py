@@ -154,12 +154,15 @@ def states(frames):
             if frame["type"] == "system.state" and "startup" in frame["payload"]]
 
 
+def kept_message(name):
+    """Return a message that no sweep removes while the test runs."""
+    return raw_message(f"message-{name}", name) | {"sent_at": datetime.now(timezone.utc).isoformat()}
+
+
 def seed(account=DEV_ACCOUNT_ID, *, due=True):
     """Add a chat with one message, due for removal unless the test needs it to stay."""
     name = f"due-{uuid4()}"
-    message = raw_message(f"message-{name}", name)
-    if not due:
-        message["sent_at"] = datetime.now(timezone.utc).isoformat()
+    message = raw_message(f"message-{name}", name) if due else kept_message(name)
     commit_seed(SimpleNamespace(history=transport_manager.history), account_id=account, stream_id=uuid4(),
                 chats=[chat(name)], messages=[message])
     transport_manager.projection.catch_up(account)
@@ -484,7 +487,7 @@ def test_every_page_hears_at_once_that_the_inbox_file_is_damaged(inbox, table):
         try:
             name = f"new-{uuid4()}"
             commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID,
-                        stream_id=uuid4(), chats=[chat(name)], messages=[raw_message(f"message-{name}", name)])
+                        stream_id=uuid4(), chats=[chat(name)], messages=[kept_message(name)])
             with pytest.raises(ProjectionDamaged) as raised:
                 run(transport_manager.project_committed_state, DEV_ACCOUNT_ID)
             assert is_unreadable(raised.value.__cause__)
@@ -523,7 +526,7 @@ def test_a_page_hears_that_the_app_keeps_trying_while_the_messages_cannot_be_rea
         the_rest(inbox.client, page, first)
         name = f"new-{uuid4()}"
         commit_seed(SimpleNamespace(history=transport_manager.history), account_id=DEV_ACCOUNT_ID,
-                    stream_id=uuid4(), chats=[chat(name)], messages=[raw_message(f"message-{name}", name)])
+                    stream_id=uuid4(), chats=[chat(name)], messages=[kept_message(name)])
         whole = damage(store, table=table)
         try:
             with suppress(sqlite3.DatabaseError):

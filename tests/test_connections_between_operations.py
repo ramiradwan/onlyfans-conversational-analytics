@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from shutil import copyfile
 from threading import Event, Thread, current_thread
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,7 @@ from app.persistence.migrations import MigrationRunner
 from app.persistence.private_files import apply_private_file_security
 from tests.kept_connections import connections_kept
 from tests.message_analysis_fixture import World
+from tests.wait_support import TEST_WAIT_SECONDS
 
 pytestmark = [pytest.mark.ci_tier("integration"), pytest.mark.windows_compat]
 
@@ -516,7 +518,13 @@ def damage(store, *, schema=False, table="entries") -> bytes:
         roots = {row[0] for row in connection.execute("SELECT rootpage FROM sqlite_schema")}
         page = next(number for number in range(2, 100) if number not in roots) if schema else connection.execute(
             "SELECT rootpage FROM sqlite_schema WHERE name=?", (table,)).fetchone()[0]
-        assert connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        # An app that runs beside the test reads this file and empties its WAL too, and SQLite refuses a second checkpoint
+        # at once. A checkpoint that waits for readers holds up writers, so each try ends without waiting.
+        connection.execute("PRAGMA busy_timeout=0")
+        last = monotonic() + TEST_WAIT_SECONDS
+        while connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            assert monotonic() < last, "The WAL stayed in use."
+            sleep(0.001)
     whole = store.path.read_bytes()
     with store.path.open("r+b") as file:
         file.seek((page - 1) * 4096 + 100)
